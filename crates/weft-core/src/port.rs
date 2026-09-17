@@ -1,0 +1,768 @@
+//! MessagePort carries HTTP transport semantics with bounded resources; Connect handles all business codecs.
+use crate::{client::Client, rpc::Handler, service::Owner, stats::Stats, transport::Body};
+use bytes::Bytes;
+use connectrpc::{ConnectError, client::ClientBody};
+use http_body::{Body as HttpBody, Frame};
+use http_body_util::{BodyExt, Full};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    pin::Pin,
+    sync::{Arc, Mutex, atomic::Ordering},
+    task::{Context, Poll},
+    time::Duration,
+};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tower::ServiceExt;
+use uniffi_core::async_runtime::{self as rt, CancellationToken};
+
+const MAX_CALLS: usize = 8;
+const CHUNK: usize = 16_384;
+const CREDITS: usize = 2;
+const MAX_FRAME: usize = 104 * 1024;
+const MAX_REQUEST: usize = 96 * 1024;
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+// Matches the server-streaming methods currently supported by CounterService; used only for resource accounting.
+fn is_server_streaming(path: &str) -> bool {
+    matches!(
+        path,
+        "/weft.v1.CounterService/Watch"
+            | "/weft.v1.CounterService/ReplicaWatch"
+            | "/weft.v1.CounterService/SyncWatch"
+            | "/weft.documents.v1.DocumentService/Watch"
+            | "/weft.documents.v1.DocumentService/WatchCatalog"
+            | "/weft.documents.v1.DocumentService/WatchPeer"
+            | "/weft.jobs.v1.JobService/Watch"
+    )
+}
+
+#[derive(Serialize, Deserialize)]
+struct Packet {
+    generation: u32,
+    id: u32,
+    frame: Wire,
+}
+#[derive(Serialize, Deserialize)]
+enum Wire {
+    Request {
+        method: String,
+        uri: String,
+        headers: Vec<(String, Vec<u8>)>,
+        body: Vec<u8>,
+    },
+    Response {
+        status: u16,
+        headers: Vec<(String, Vec<u8>)>,
+    },
+    Data(Vec<u8>),
+    End,
+    Credit,
+    Cancel,
+    Cancelled,
+    Close,
+    Closed,
+    Fault(String),
+}
+struct ClientSlot {
+    head: Option<oneshot::Sender<Result<http::Response<()>, ConnectError>>>,
+    body: mpsc::Sender<Result<Vec<u8>, ConnectError>>,
+    done: watch::Sender<bool>,
+    streaming: bool,
+    cancelling: bool,
+    available_credit: usize,
+}
+struct ServerSlot {
+    stop: CancellationToken,
+    credit: Arc<Semaphore>,
+    streaming: bool,
+}
+struct State {
+    next: u32,
+    clients: HashMap<u32, ClientSlot>,
+    servers: HashMap<u32, ServerSlot>,
+    closing: bool,
+    peer_ack: bool,
+    lost: bool,
+}
+pub struct Endpoint {
+    pub generation: u32,
+    pub stats: Arc<Stats>,
+    state: Mutex<State>,
+    outgoing: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
+    handler: Option<Handler>,
+}
+impl Endpoint {
+    pub fn new(
+        owner: Option<Arc<Owner>>,
+        generation: u32,
+    ) -> Result<(Arc<Self>, mpsc::Receiver<Vec<u8>>), ConnectError> {
+        Self::with_handler(
+            owner.map(|owner| Handler::Owner {
+                owner,
+                allow_proxy: true,
+            }),
+            generation,
+        )
+    }
+    /// Create a server endpoint for a system bridge without a database; forward all calls through the existing Rust Client.
+    pub fn proxy(
+        client: Client,
+        generation: u32,
+    ) -> Result<(Arc<Self>, mpsc::Receiver<Vec<u8>>), ConnectError> {
+        Self::with_handler(Some(Handler::Client(client)), generation)
+    }
+    fn with_handler(
+        handler: Option<Handler>,
+        generation: u32,
+    ) -> Result<(Arc<Self>, mpsc::Receiver<Vec<u8>>), ConnectError> {
+        if generation == 0 {
+            return Err(ConnectError::invalid_argument("generation must be nonzero"));
+        }
+        let (outgoing, receiver) = mpsc::channel(128);
+        Ok((
+            Arc::new(Self {
+                generation,
+                stats: Arc::new(Stats::default()),
+                state: Mutex::new(State {
+                    next: 1,
+                    clients: HashMap::new(),
+                    servers: HashMap::new(),
+                    closing: false,
+                    peer_ack: false,
+                    lost: false,
+                }),
+                outgoing: Mutex::new(Some(outgoing)),
+                handler,
+            }),
+            receiver,
+        ))
+    }
+    pub fn is_client(&self) -> bool {
+        self.handler.is_none()
+    }
+    fn send(&self, id: u32, frame: Wire) -> Result<(), ConnectError> {
+        let bytes = postcard::to_allocvec(&Packet {
+            generation: self.generation,
+            id,
+            frame,
+        })
+        .map_err(|e| ConnectError::internal(e.to_string()))?;
+        if bytes.len() > MAX_FRAME {
+            return Err(ConnectError::resource_exhausted("port frame exceeds bound"));
+        }
+        let result = self
+            .outgoing
+            .lock()
+            .unwrap()
+            .as_ref()
+            .ok_or_else(disconnected)?
+            .try_send(bytes)
+            .map_err(|_| disconnected());
+        if result.is_ok() {
+            self.stats.sent.fetch_add(1, Ordering::Relaxed);
+        }
+        result
+    }
+    pub fn receive(self: &Arc<Self>, bytes: Vec<u8>) -> Result<(), ConnectError> {
+        if bytes.len() > MAX_FRAME {
+            self.peer_lost();
+            return Err(ConnectError::resource_exhausted("port frame exceeds bound"));
+        }
+        let packet: Packet = postcard::from_bytes(&bytes)
+            .map_err(|_| ConnectError::invalid_argument("invalid port envelope"))?;
+        self.stats.received.fetch_add(1, Ordering::Relaxed);
+        if packet.generation != self.generation {
+            self.stats.stale.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        let id = packet.id;
+        match packet.frame {
+            Wire::Request {
+                method,
+                uri,
+                headers,
+                body,
+            } => {
+                let Some(handler) = self.handler.clone() else {
+                    return Err(ConnectError::invalid_argument(
+                        "request sent to client-only endpoint",
+                    ));
+                };
+                if body.len() > MAX_REQUEST
+                    || headers
+                        .iter()
+                        .map(|(k, v)| k.len() + v.len())
+                        .sum::<usize>()
+                        > 16_384
+                {
+                    return Err(ConnectError::resource_exhausted(
+                        "request exceeds port bounds",
+                    ));
+                }
+                let mut request = http::Request::builder()
+                    .method(method.as_str())
+                    .uri(uri.as_str());
+                for (key, value) in headers {
+                    request = request.header(key, value);
+                }
+                let request = request
+                    .body(Full::new(Bytes::from(body)))
+                    .map_err(|_| ConnectError::invalid_argument("invalid HTTP request envelope"))?;
+                let stop = CancellationToken::new();
+                let credit = Arc::new(Semaphore::new(CREDITS));
+                {
+                    let mut state = self.state.lock().unwrap();
+                    if state.closing
+                        || state.lost
+                        || state.servers.len() >= MAX_CALLS
+                        || state.servers.contains_key(&id)
+                        || id == 0
+                    {
+                        drop(state);
+                        self.send(id, Wire::Fault("port admission rejected".into()))?;
+                        return Ok(());
+                    }
+                    state.servers.insert(
+                        id,
+                        ServerSlot {
+                            stop: stop.clone(),
+                            credit: credit.clone(),
+                            streaming: is_server_streaming(request.uri().path()),
+                        },
+                    );
+                }
+                let endpoint = self.clone();
+                crate::spawn(async move {
+                    let work = async {
+                        let response = crate::rpc::service(handler).oneshot(request).await.unwrap();
+                        let (parts, mut body) = response.into_parts();
+                        endpoint.send(
+                            id,
+                            Wire::Response {
+                                status: parts.status.as_u16(),
+                                headers: encode_headers(&parts.headers),
+                            },
+                        )?;
+                        // Acquire consumer credit before polling the Connect body; without credit from the bounded allowance,
+                        // do not pull service items or HTTP data chunks.
+                        loop {
+                            let permit = credit.acquire().await.map_err(|_| disconnected())?;
+                            permit.forget();
+                            let Some(frame) = body.frame().await else {
+                                break;
+                            };
+                            let frame = frame.unwrap();
+                            if let Ok(bytes) = frame.into_data() {
+                                if bytes.is_empty() {
+                                    credit.add_permits(1);
+                                    continue;
+                                }
+                                for (index, chunk) in bytes.chunks(CHUNK).enumerate() {
+                                    if index > 0 {
+                                        credit
+                                            .acquire()
+                                            .await
+                                            .map_err(|_| disconnected())?
+                                            .forget();
+                                    }
+                                    endpoint.send(id, Wire::Data(chunk.to_vec()))?;
+                                }
+                            } else {
+                                credit.add_permits(1);
+                            }
+                        }
+                        drop(body); // Clean up the producer before sending the terminal frame.
+                        Ok::<_, ConnectError>(())
+                    };
+                    let context = rt::CallContext::new(stop);
+                    let result = context.run(work).await.ok();
+                    let cleanup_ok = context.wait_closed().await.is_ok();
+                    endpoint.state.lock().unwrap().servers.remove(&id);
+                    if !cleanup_ok {
+                        endpoint.peer_lost();
+                        return;
+                    }
+                    match result {
+                        None => {
+                            let _ = endpoint.send(id, Wire::Cancelled);
+                        }
+                        Some(Ok(())) => {
+                            let _ = endpoint.send(id, Wire::End);
+                        }
+                        Some(Err(error)) => {
+                            let _ = endpoint.send(id, Wire::Fault(error.to_string()));
+                        }
+                    }
+                });
+            }
+            Wire::Response { status, headers } => {
+                let head = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .clients
+                    .get_mut(&id)
+                    .and_then(|s| s.head.take());
+                if let Some(head) = head {
+                    let mut response = http::Response::builder().status(status);
+                    for (key, value) in headers {
+                        response = response.header(key, value);
+                    }
+                    let _ = head.send(response.body(()).map_err(|_| {
+                        ConnectError::invalid_argument("invalid HTTP response envelope")
+                    }));
+                }
+            }
+            Wire::Data(data) => {
+                if data.len() > CHUNK {
+                    self.peer_lost();
+                    return Err(ConnectError::resource_exhausted(
+                        "response chunk exceeds bound",
+                    ));
+                }
+                let mut state = self.state.lock().unwrap();
+                if let Some(slot) = state.clients.get_mut(&id) {
+                    if slot.cancelling {
+                        return Ok(());
+                    }
+                    if slot.available_credit == 0 {
+                        drop(state);
+                        self.peer_lost();
+                        return Err(ConnectError::resource_exhausted(
+                            "peer exceeded response credit",
+                        ));
+                    }
+                    slot.available_credit -= 1;
+                    let len = data.len() as u64;
+                    self.stats.buffered.fetch_add(len, Ordering::Relaxed);
+                    if slot.body.try_send(Ok(data)).is_err() {
+                        self.stats.buffered.fetch_sub(len, Ordering::Relaxed);
+                        drop(state);
+                        self.peer_lost();
+                        return Err(ConnectError::resource_exhausted(
+                            "peer exceeded response credit",
+                        ));
+                    }
+                }
+            }
+            Wire::Credit => {
+                let state = self.state.lock().unwrap();
+                if let Some(slot) = state.servers.get(&id) {
+                    if slot.credit.available_permits() >= CREDITS {
+                        return Err(ConnectError::invalid_argument("excess credit"));
+                    }
+                    slot.credit.add_permits(1);
+                }
+            }
+            Wire::Cancel => {
+                let state = self.state.lock().unwrap();
+                if let Some(slot) = state.servers.get(&id) {
+                    slot.stop.cancel();
+                } else {
+                    drop(state);
+                    self.send(id, Wire::Cancelled)?;
+                }
+            }
+            Wire::End | Wire::Cancelled => {
+                self.finish(id, None);
+            }
+            Wire::Fault(message) => {
+                self.finish(id, Some(ConnectError::unavailable(message)));
+            }
+            Wire::Close => {
+                {
+                    let mut state = self.state.lock().unwrap();
+                    state.closing = true;
+                    for slot in state.servers.values() {
+                        slot.stop.cancel();
+                    }
+                }
+                let endpoint = self.clone();
+                crate::spawn(async move {
+                    while !endpoint.state.lock().unwrap().servers.is_empty() {
+                        crate::sleep(Duration::from_millis(1)).await;
+                    }
+                    let _ = endpoint.send(0, Wire::Closed);
+                    endpoint.stats.closed.store(true, Ordering::Relaxed);
+                    endpoint.outgoing.lock().unwrap().take();
+                });
+            }
+            Wire::Closed => {
+                self.state.lock().unwrap().peer_ack = true;
+                self.stats.closed.store(true, Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    }
+    fn finish(&self, id: u32, error: Option<ConnectError>) {
+        let slot = self.state.lock().unwrap().clients.remove(&id);
+        if let Some(mut slot) = slot {
+            if let Some(error) = error {
+                if let Some(head) = slot.head.take() {
+                    let _ = head.send(Err(error));
+                } else {
+                    let _ = slot.body.try_send(Err(error));
+                }
+            }
+            slot.done.send_replace(true);
+        }
+    }
+    pub fn peer_lost(&self) {
+        let clients = {
+            let mut state = self.state.lock().unwrap();
+            state.lost = true;
+            state.closing = true;
+            for server in state.servers.values() {
+                server.stop.cancel();
+            }
+            std::mem::take(&mut state.clients)
+        };
+        for (_, mut slot) in clients {
+            if let Some(head) = slot.head.take() {
+                let _ = head.send(Err(disconnected()));
+            } else {
+                let _ = slot.body.try_send(Err(disconnected()));
+            }
+            // Do not set done=true: port loss does not mean the owner acknowledged cleanup.
+        }
+        self.stats.closed.store(true, Ordering::Relaxed);
+        self.outgoing.lock().unwrap().take();
+    }
+    pub async fn send_request(
+        self: &Arc<Self>,
+        request: http::Request<ClientBody>,
+    ) -> Result<http::Response<Body>, ConnectError> {
+        let (parts, body) = request.into_parts();
+        let body = http_body_util::Limited::new(body, MAX_REQUEST)
+            .collect()
+            .await
+            .map_err(|_| ConnectError::resource_exhausted("request exceeds port body bound"))?
+            .to_bytes();
+        let (head_tx, head_rx) = oneshot::channel();
+        let (body_tx, body_rx) = mpsc::channel(CREDITS + 1);
+        let (done_tx, done) = watch::channel(false);
+        let id = {
+            let mut state = self.state.lock().unwrap();
+            if state.closing || state.lost {
+                return Err(disconnected());
+            }
+            if state.clients.len() >= MAX_CALLS {
+                return Err(ConnectError::resource_exhausted(
+                    "8 port calls already active",
+                ));
+            }
+            let id = state.next;
+            state.next = id.checked_add(1).ok_or_else(|| {
+                ConnectError::resource_exhausted("port IDs exhausted; open a new generation")
+            })?;
+            state.clients.insert(
+                id,
+                ClientSlot {
+                    head: Some(head_tx),
+                    body: body_tx,
+                    done: done_tx,
+                    streaming: is_server_streaming(parts.uri.path()),
+                    cancelling: false,
+                    available_credit: CREDITS,
+                },
+            );
+            id
+        };
+        let pending = Pending {
+            endpoint: self.clone(),
+            id,
+            done,
+        };
+        self.send(
+            id,
+            Wire::Request {
+                method: parts.method.to_string(),
+                uri: parts.uri.to_string(),
+                headers: encode_headers(&parts.headers),
+                body: body.to_vec(),
+            },
+        )?;
+        let head = head_rx.await.map_err(|_| disconnected())??;
+        Ok(head.map(|_| {
+            PortBody {
+                pending,
+                receiver: body_rx,
+            }
+            .boxed_unsync()
+        }))
+    }
+    pub async fn wait_idle(&self) -> bool {
+        let wait = async {
+            loop {
+                {
+                    let state = self.state.lock().unwrap();
+                    if state.lost {
+                        return false;
+                    }
+                    if state.clients.is_empty() && state.servers.is_empty() {
+                        return true;
+                    }
+                }
+                crate::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        crate::timeout(CLOSE_TIMEOUT, wait).await.unwrap_or(false)
+    }
+    pub async fn close(self: &Arc<Self>) -> bool {
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.peer_ack {
+                return true;
+            }
+            if state.lost {
+                return false;
+            }
+            state.closing = true;
+            for slot in state.servers.values() {
+                slot.stop.cancel();
+            }
+        }
+        if self.send(0, Wire::Close).is_err() {
+            self.peer_lost();
+            return false;
+        }
+        let endpoint = self.clone();
+        let acknowledged = crate::timeout(CLOSE_TIMEOUT, async move {
+            loop {
+                {
+                    let state = endpoint.state.lock().unwrap();
+                    if state.peer_ack {
+                        return true;
+                    }
+                    if state.lost {
+                        return false;
+                    }
+                }
+                crate::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or(false);
+        if !acknowledged {
+            self.peer_lost();
+        }
+        self.outgoing.lock().unwrap().take();
+        acknowledged
+    }
+    pub fn active_watches(&self) -> u32 {
+        let state = self.state.lock().unwrap();
+        (state.clients.values().filter(|v| v.streaming).count()
+            + state.servers.values().filter(|v| v.streaming).count()) as u32
+    }
+    pub fn active_calls(&self) -> u32 {
+        let state = self.state.lock().unwrap();
+        (state.clients.len() + state.servers.len()) as u32
+    }
+}
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        self.peer_lost();
+    }
+}
+struct Pending {
+    endpoint: Arc<Endpoint>,
+    id: u32,
+    done: watch::Receiver<bool>,
+}
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if *self.done.borrow() {
+            return;
+        }
+        if let Some(slot) = self
+            .endpoint
+            .state
+            .lock()
+            .unwrap()
+            .clients
+            .get_mut(&self.id)
+        {
+            slot.cancelling = true;
+        }
+        let _ = self.endpoint.send(self.id, Wire::Cancel);
+        let mut done = self.done.clone();
+        let endpoint = self.endpoint.clone();
+        if let Some(context) = rt::current_context() {
+            let _ = context.defer_cleanup(async move {
+                let acknowledged = crate::timeout(CLOSE_TIMEOUT, async {
+                    while !*done.borrow_and_update() {
+                        if done.changed().await.is_err() {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .await
+                .unwrap_or(false);
+                // Cleanup closures in the pinned runtime do not return typed errors.
+                // Explicitly preserve the unacknowledged transport outcome without panicking;
+                // WASM panic=abort would destroy the entire realm.
+                // Callers obtain peer acknowledgement through client/endpoint.close().
+                if !acknowledged {
+                    endpoint.peer_lost();
+                }
+            });
+        }
+    }
+}
+struct PortBody {
+    pending: Pending,
+    receiver: mpsc::Receiver<Result<Vec<u8>, ConnectError>>,
+}
+impl HttpBody for PortBody {
+    type Data = Bytes;
+    type Error = ConnectError;
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, ConnectError>>> {
+        match self.receiver.poll_recv(cx) {
+            Poll::Ready(Some(Ok(bytes))) => {
+                self.pending
+                    .endpoint
+                    .stats
+                    .buffered
+                    .fetch_sub(bytes.len() as u64, Ordering::Relaxed);
+                if let Some(slot) = self
+                    .pending
+                    .endpoint
+                    .state
+                    .lock()
+                    .unwrap()
+                    .clients
+                    .get_mut(&self.pending.id)
+                {
+                    slot.available_credit += 1;
+                }
+                let _ = self.pending.endpoint.send(self.pending.id, Wire::Credit);
+                Poll::Ready(Some(Ok(Frame::data(Bytes::from(bytes)))))
+            }
+            Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(error))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+impl Drop for PortBody {
+    fn drop(&mut self) {
+        while let Ok(Ok(data)) = self.receiver.try_recv() {
+            self.pending
+                .endpoint
+                .stats
+                .buffered
+                .fetch_sub(data.len() as u64, Ordering::Relaxed);
+        }
+    }
+}
+fn encode_headers(headers: &http::HeaderMap) -> Vec<(String, Vec<u8>)> {
+    headers
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.as_bytes().to_vec()))
+        .collect()
+}
+fn disconnected() -> ConnectError {
+    ConnectError::unavailable("MessagePort disconnected or output queue full")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::StreamExt;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn three_streams_count_on_both_endpoints_and_cancel_to_zero() {
+        let owner = Owner::open("sqlite::memory:").await.unwrap();
+        let (caller, mut requests) = Endpoint::new(None, 81).unwrap();
+        let (server, mut responses) = Endpoint::new(Some(owner.clone()), 81).unwrap();
+        let server_weak = Arc::downgrade(&server);
+        let caller_weak = Arc::downgrade(&caller);
+        let requests = tokio::spawn(async move {
+            while let Some(bytes) = requests.recv().await {
+                let Some(server) = server_weak.upgrade() else {
+                    break;
+                };
+                server.receive(bytes).unwrap();
+            }
+        });
+        let responses = tokio::spawn(async move {
+            while let Some(bytes) = responses.recv().await {
+                let Some(caller) = caller_weak.upgrade() else {
+                    break;
+                };
+                caller.receive(bytes).unwrap();
+            }
+        });
+        let client = Client::port(caller.clone());
+        let mut counter = client.watch(0, 0);
+        let mut replica = client.replica_watch("port-metrics");
+        let mut sync = client.sync_watch("port-metrics");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            counter.next().await.unwrap().unwrap();
+            replica.next().await.unwrap().unwrap();
+            sync.next().await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(client.stats.calls.load(Ordering::Relaxed), 0);
+        assert_eq!(client.stats.watches.load(Ordering::Relaxed), 3);
+        for endpoint in [&caller, &server] {
+            assert_eq!(endpoint.active_watches(), 3);
+            // active_calls still counts all in-flight requests, including the three streams above.
+            assert_eq!(endpoint.active_calls(), 3);
+        }
+
+        let query_client = client.clone();
+        let query = tokio::spawn(async move { query_client.query(30_000, 0).await });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while caller.active_calls() != 4 || server.active_calls() != 4 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(client.stats.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(client.stats.watches.load(Ordering::Relaxed), 3);
+        assert_eq!(caller.active_watches(), 3);
+        assert_eq!(server.active_watches(), 3);
+        query.abort();
+        assert!(query.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while caller.active_calls() != 3 || server.active_calls() != 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Retain all three consumer handles to verify that explicit close cancels every stream and awaits the peer's cleanup ACK.
+        assert!(client.close().await);
+        assert!(server.wait_idle().await);
+        assert_eq!(client.stats.calls.load(Ordering::Relaxed), 0);
+        assert_eq!(client.stats.watches.load(Ordering::Relaxed), 0);
+        assert_eq!(owner.stats.calls.load(Ordering::Relaxed), 0);
+        assert_eq!(owner.stats.watches.load(Ordering::Relaxed), 0);
+        for endpoint in [&caller, &server] {
+            assert_eq!(endpoint.active_calls(), 0);
+            assert_eq!(endpoint.active_watches(), 0);
+            assert_eq!(endpoint.stats.buffered.load(Ordering::Relaxed), 0);
+        }
+        assert!(counter.next().await.is_none());
+        assert!(replica.next().await.is_none());
+        assert!(sync.next().await.is_none());
+        assert!(caller.close().await);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            requests.await.unwrap();
+            responses.await.unwrap();
+        })
+        .await
+        .unwrap();
+        owner.close().await.unwrap();
+    }
+}

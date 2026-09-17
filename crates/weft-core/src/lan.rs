@@ -1,0 +1,482 @@
+//! Explicitly paired HTTPS and Bearer-authenticated loopback HTTP share authorization dispatch.
+use crate::{
+    file_http::{self, FILE_HTTP_PREFIX, FileHttp, FileHttpBody},
+    rpc::Handler,
+    service::Owner,
+};
+use bytes::Bytes;
+use connectrpc::{
+    ConnectError, ConnectRpcBody,
+    client::{ClientConfig, HttpClient},
+};
+use http::{HeaderValue, Method, StatusCode, header};
+use http_body_util::Full;
+use hyper_util::{
+    rt::{TokioExecutor, TokioIo},
+    service::TowerToHyperService,
+};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use std::{convert::Infallible, io, sync::Arc, time::Duration};
+use subtle::ConstantTimeEq;
+use tokio::{net::TcpListener, task::JoinSet};
+use tower::Service;
+use uniffi_core::async_runtime::CancellationToken;
+
+const FILE_ALLOWED_HEADERS: &str = "range, if-range, if-none-match, if-match";
+
+const ALLOWED_HEADERS: &str = "authorization, content-type, connect-protocol-version, connect-timeout-ms, connect-accept-encoding, connect-content-encoding";
+
+/// Configuration does not expose certificate private keys or bearer tokens; certificates and tokens must be paired out of band.
+#[derive(Clone)]
+pub struct LanConfig {
+    tls: Arc<rustls::ServerConfig>,
+    access: AccessConfig,
+}
+
+/// A shared access boundary for TLS and authenticated loopback; loopback can serve an HTTPS reverse proxy or SSH tunnel.
+/// Do not implement Debug, to keep bearer credentials out of logs.
+#[derive(Clone)]
+pub struct AccessConfig {
+    token: Arc<str>,
+    files: Option<FileAccess>,
+}
+#[derive(Clone)]
+struct FileAccess {
+    store: crate::files::FileStore,
+    http: FileHttp,
+}
+
+impl AccessConfig {
+    pub fn new(token: &str) -> Result<Self, ConnectError> {
+        Ok(Self {
+            token: Arc::from(token_text(token)?),
+            files: None,
+        })
+    }
+
+    pub fn with_files(mut self, store: crate::files::FileStore) -> Self {
+        // Create once during configuration; subsequent connections/requests clone the same registry and reader quota.
+        self.files = Some(FileAccess {
+            http: FileHttp::new(store.clone()),
+            store,
+        });
+        self
+    }
+
+    pub fn file_http(&self) -> Option<FileHttp> {
+        self.files.as_ref().map(|files| files.http.clone())
+    }
+}
+
+impl LanConfig {
+    pub fn from_pem(cert: &[u8], key: &[u8], token: &str) -> Result<Self, ConnectError> {
+        let access = AccessConfig::new(token)?;
+        let certificates = certificates(cert)?;
+        let key = PrivateKeyDer::from_pem_slice(key)
+            .map_err(|_| invalid("invalid LAN private key PEM"))?;
+        // Select ring explicitly so the platform's global provider and feature unification from other dependencies do not affect configuration.
+        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| invalid("invalid LAN TLS protocol configuration"))?
+        .with_no_client_auth()
+        .with_single_cert(certificates, key)
+        .map_err(|_| invalid("invalid LAN certificate or private key"))?;
+        tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        Ok(Self {
+            tls: Arc::new(tls),
+            access,
+        })
+    }
+
+    /// Mount the file service only on authenticated entry points, not on the old TCP fixtures without tokens.
+    pub fn with_files(mut self, store: crate::files::FileStore) -> Self {
+        self.access = self.access.with_files(store);
+        self
+    }
+
+    pub fn file_http(&self) -> Option<FileHttp> {
+        self.access.file_http()
+    }
+}
+
+/// Return the HTTPS transport and default authentication configuration for the same Connect client.
+/// An empty PEM uses Mozilla public CA roots from webpki-roots; a nonempty PEM trusts only the supplied certificates. Both validate names.
+pub fn client_config(
+    url: &str,
+    trusted_pem: &[u8],
+    token: &str,
+) -> Result<(HttpClient, ClientConfig), ConnectError> {
+    let uri: http::Uri = url.parse().map_err(|_| invalid("invalid LAN HTTPS URL"))?;
+    if uri.scheme_str() != Some("https")
+        || uri.authority().is_none()
+        || uri
+            .authority()
+            .is_some_and(|authority| authority.as_str().contains('@'))
+        || uri.query().is_some()
+        || url.contains('#')
+    {
+        return Err(invalid(
+            "LAN URL must be HTTPS without credentials, query or fragment",
+        ));
+    }
+    let mut authorization = HeaderValue::from_str(&format!("Bearer {}", token_text(token)?))
+        .map_err(|_| invalid("invalid LAN token"))?;
+    authorization.set_sensitive(true);
+    let trusted_pem = std::str::from_utf8(trusted_pem)
+        .map_err(|_| invalid("invalid trusted LAN certificate PEM"))?;
+    let client = http_client(trusted_pem)?;
+    let config = ClientConfig::new(uri)
+        .with_protocol(connectrpc::Protocol::Connect)
+        .proto()
+        .with_default_max_message_size(70_000)
+        .with_default_header(header::AUTHORIZATION, authorization);
+    Ok((client, config))
+}
+
+/// Transport constructor for native Client::peer calls; the caller configures the URL and authentication headers.
+/// An empty PEM uses Mozilla roots from the pinned webpki-roots 1.0.9, without reading the OS trust store.
+pub fn http_client(trusted_cert_pem: &str) -> Result<HttpClient, ConnectError> {
+    let mut roots = rustls::RootCertStore::empty();
+    if trusted_cert_pem.is_empty() {
+        // Use consistent Mozilla CA roots across native platforms without disabling certificate chain or hostname validation.
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    } else {
+        for certificate in certificates(trusted_cert_pem.as_bytes())? {
+            roots
+                .add(certificate)
+                .map_err(|_| invalid("invalid trusted LAN certificate"))?;
+        }
+    }
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|_| invalid("invalid LAN TLS protocol configuration"))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Ok(HttpClient::with_tls(Arc::new(tls)))
+}
+
+fn certificates(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, ConnectError> {
+    let certificates = CertificateDer::pem_slice_iter(pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| invalid("invalid LAN certificate PEM"))?;
+    if certificates.is_empty() {
+        return Err(invalid("LAN certificate PEM is empty"));
+    }
+    Ok(certificates)
+}
+
+fn token_text(token: &str) -> Result<&str, ConnectError> {
+    // Allow one conventional newline at the end of the file; other whitespace is not part of the token.
+    let token = token
+        .strip_suffix("\r\n")
+        .or_else(|| token.strip_suffix('\n'))
+        .unwrap_or(token);
+    if !(32..=512).contains(&token.len())
+        || !token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/=".contains(&byte))
+    {
+        return Err(invalid(
+            "LAN token must contain 32 to 512 bearer-token characters",
+        ));
+    }
+    Ok(token)
+}
+
+fn invalid(message: &'static str) -> ConnectError {
+    ConnectError::invalid_argument(message)
+}
+
+/// The caller owns the Owner lifecycle and may also start UDS with the same Owner.
+/// On shutdown, cancel incomplete handshakes and allow up to two seconds to join in-flight connections.
+pub async fn serve_lan(
+    listener: TcpListener,
+    owner: Arc<Owner>,
+    stop: CancellationToken,
+    config: LanConfig,
+) -> io::Result<()> {
+    serve_authenticated(listener, owner, stop, config.access, Some(config.tls)).await
+}
+
+/// Authenticated loopback HTTP entry point for a Caddy HTTPS reverse proxy upstream or SSH tunnel target.
+/// This function neither detects SSH nor terminates TLS; the reverse proxy handles public HTTPS.
+/// Reject non-loopback listeners even when called directly without the server CLI.
+pub async fn serve_ssh_loopback(
+    listener: TcpListener,
+    owner: Arc<Owner>,
+    stop: CancellationToken,
+    access: AccessConfig,
+) -> io::Result<()> {
+    if !listener.local_addr()?.ip().is_loopback() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "authenticated HTTP requires a loopback listener",
+        ));
+    }
+    serve_authenticated(listener, owner, stop, access, None).await
+}
+
+async fn serve_authenticated(
+    listener: TcpListener,
+    owner: Arc<Owner>,
+    stop: CancellationToken,
+    access: AccessConfig,
+    tls: Option<Arc<rustls::ServerConfig>>,
+) -> io::Result<()> {
+    let acceptor = tls.map(tokio_rustls::TlsAcceptor::from);
+    let mut connections = JoinSet::new();
+    let result = loop {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => break Ok(()),
+            Some(_) = connections.join_next() => {},
+            accepted = listener.accept() => {
+                let (stream, _) = match accepted { Ok(value) => value, Err(error) => break Err(error) };
+                let acceptor = acceptor.clone();
+                let cancelled = stop.clone();
+                let owner = owner.clone();
+                let access = access.clone();
+                connections.spawn(async move {
+                    if let Some(acceptor) = acceptor {
+                        let stream = tokio::select! {
+                            biased;
+                            _ = cancelled.cancelled() => return,
+                            handshake = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)) => {
+                                match handshake { Ok(Ok(stream)) => stream, _ => return }
+                            }
+                        };
+                        serve_connection(stream, owner, cancelled, access).await;
+                    } else {
+                        serve_connection(stream, owner, cancelled, access).await;
+                    }
+                });
+            }
+        }
+    };
+    drop(listener);
+    stop.cancel();
+    if tokio::time::timeout(Duration::from_secs(2), async {
+        while connections.join_next().await.is_some() {}
+    })
+    .await
+    .is_err()
+    {
+        connections.abort_all();
+        while connections.join_next().await.is_some() {}
+    }
+    result
+}
+
+async fn serve_connection<S>(
+    stream: S,
+    owner: Arc<Owner>,
+    cancelled: CancellationToken,
+    access: AccessConfig,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let service = authenticated(owner, access);
+    let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+    let connection =
+        builder.serve_connection(TokioIo::new(stream), TowerToHyperService::new(service));
+    tokio::pin!(connection);
+    tokio::select! {
+        _ = &mut connection => {},
+        _ = cancelled.cancelled() => {
+            connection.as_mut().graceful_shutdown();
+            let _ = connection.await;
+        }
+    }
+}
+
+fn authenticated(
+    owner: Arc<Owner>,
+    config: AccessConfig,
+) -> tower::util::BoxCloneService<
+    http::Request<hyper::body::Incoming>,
+    http::Response<FileHttpBody>,
+    Infallible,
+> {
+    tower::util::BoxCloneService::new(tower::service_fn(
+        move |request: http::Request<hyper::body::Incoming>| {
+            let owner = owner.clone();
+            let config = config.clone();
+            async move {
+                let file_route = request.uri().path().starts_with(FILE_HTTP_PREFIX);
+                let mut response = if file_route {
+                    // Limited to this file prefix; actual GET/HEAD requests must still pass FileHttp capability validation.
+                    if has_proxy_header(request.headers()) {
+                        error_response(StatusCode::FORBIDDEN, br#"{"code":"permission_denied","message":"remote routing requires a local endpoint"}"#).map(file_http::connect_body)
+                    } else if request.method() == Method::OPTIONS && valid_file_preflight(&request)
+                    {
+                        empty_response(StatusCode::NO_CONTENT).map(file_http::connect_body)
+                    } else {
+                        match &config.files {
+                            Some(files) => files.http.handle(request).await,
+                            None => error_response(StatusCode::NOT_FOUND, br#"{"code":"unimplemented","message":"file service is not enabled"}"#).map(file_http::connect_body),
+                        }
+                    }
+                } else {
+                    // Connect preflight does not execute RPCs; all other methods first validate the long-lived Bearer token.
+                    let response = if request.method() == Method::OPTIONS
+                        && valid_preflight(&request)
+                    {
+                        empty_response(StatusCode::NO_CONTENT)
+                    } else if !authorized(request.headers(), &config.token) {
+                        let mut response = error_response(
+                            StatusCode::UNAUTHORIZED,
+                            br#"{"code":"unauthenticated","message":"LAN authorization required"}"#,
+                        );
+                        response
+                            .headers_mut()
+                            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+                        response
+                    } else if has_proxy_header(request.headers()) {
+                        error_response(StatusCode::FORBIDDEN, br#"{"code":"permission_denied","message":"remote routing requires a local endpoint"}"#)
+                    } else if request
+                        .uri()
+                        .path()
+                        .rsplit('/')
+                        .next()
+                        .is_some_and(|method| method.eq_ignore_ascii_case("PrivateClientSetConfig"))
+                    {
+                        error_response(StatusCode::FORBIDDEN, br#"{"code":"permission_denied","message":"client configuration requires a local endpoint"}"#)
+                    } else if request
+                        .uri()
+                        .path()
+                        .starts_with("/weft.files.v1.FileService/")
+                    {
+                        match config.files {
+                            // OpenRead ticket issuance and the capability handler above share the same FileHttp.
+                            Some(files) => crate::files::service_with_http(files.store, files.http).call(request).await?,
+                            None => error_response(StatusCode::NOT_FOUND, br#"{"code":"unimplemented","message":"file service is not enabled"}"#),
+                        }
+                    } else {
+                        // The coordinating agent registers public routes such as Counter/DocumentService through rpc::service.
+                        crate::rpc::service(Handler::Owner {
+                            owner,
+                            allow_proxy: false,
+                        })
+                        .call(request)
+                        .await?
+                    };
+                    response.map(file_http::connect_body)
+                };
+                let headers = response.headers_mut();
+                headers.insert("access-control-allow-origin", HeaderValue::from_static("*"));
+                headers.insert(
+                    "access-control-allow-methods",
+                    HeaderValue::from_static(if file_route {
+                        "GET, HEAD, OPTIONS"
+                    } else {
+                        "POST, OPTIONS"
+                    }),
+                );
+                headers.insert(
+                    "access-control-allow-headers",
+                    HeaderValue::from_static(if file_route {
+                        FILE_ALLOWED_HEADERS
+                    } else {
+                        ALLOWED_HEADERS
+                    }),
+                );
+                headers.insert(
+                    "access-control-expose-headers",
+                    HeaderValue::from_static(if file_route {
+                        "etag, content-range, content-length, accept-ranges"
+                    } else {
+                        "x-weft-owner, connect-content-encoding, connect-accept-encoding"
+                    }),
+                );
+                Ok::<_, Infallible>(response)
+            }
+        },
+    ))
+}
+
+fn has_proxy_header(headers: &http::HeaderMap) -> bool {
+    headers.contains_key("x-weft-remote") || headers.contains_key("x-weft-pair")
+}
+
+fn valid_file_preflight(request: &http::Request<hyper::body::Incoming>) -> bool {
+    !has_proxy_header(request.headers())
+        && request.headers().contains_key(header::ORIGIN)
+        && request
+            .headers()
+            .get("access-control-request-method")
+            .is_some_and(|method| method == "GET" || method == "HEAD")
+        && request
+            .headers()
+            .get("access-control-request-headers")
+            .is_none_or(|value| {
+                value.to_str().ok().is_some_and(|value| {
+                    value.split(',').map(str::trim).all(|name| {
+                        FILE_ALLOWED_HEADERS
+                            .split(", ")
+                            .any(|allowed| name.eq_ignore_ascii_case(allowed))
+                    })
+                })
+            })
+}
+
+fn authorized(headers: &http::HeaderMap, token: &str) -> bool {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let Some(value) = values.next() else {
+        return false;
+    };
+    if values.next().is_some() {
+        return false;
+    }
+    let Ok(value) = value.to_str() else {
+        return false;
+    };
+    let Some((scheme, supplied)) = value.split_once(' ') else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("Bearer") && bool::from(supplied.as_bytes().ct_eq(token.as_bytes()))
+}
+
+fn valid_preflight(request: &http::Request<hyper::body::Incoming>) -> bool {
+    request.headers().contains_key(header::ORIGIN)
+        && !has_proxy_header(request.headers())
+        && request
+            .headers()
+            .get("access-control-request-method")
+            .is_some_and(|value| value == "POST")
+        && request
+            .headers()
+            .get("access-control-request-headers")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| {
+                let names: Vec<_> = value.split(',').map(str::trim).collect();
+                names
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case("authorization"))
+                    && names.iter().all(|name| {
+                        ALLOWED_HEADERS
+                            .split(", ")
+                            .any(|allowed| name.eq_ignore_ascii_case(allowed))
+                    })
+            })
+}
+
+fn empty_response(status: StatusCode) -> http::Response<ConnectRpcBody> {
+    let mut response = http::Response::new(ConnectRpcBody::Full(Full::new(Bytes::new())));
+    *response.status_mut() = status;
+    response
+}
+
+fn error_response(status: StatusCode, body: &'static [u8]) -> http::Response<ConnectRpcBody> {
+    let mut response =
+        http::Response::new(ConnectRpcBody::Full(Full::new(Bytes::from_static(body))));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response
+}

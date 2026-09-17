@@ -2,9 +2,38 @@
 
 Shared Rust platform, developed through [Weft Workspace](https://github.com/EverglowStudio/weft-workspace).
 
-This repository is initialized but does not yet contain the extracted product implementation. The validated architecture remains in `weft-demo`; creating this repository does not establish product or SDK readiness.
+This repository contains the shared runtime extracted from the running `weft-demo` architecture. The extraction preserves the existing behavior, tests, persistence formats, and wire protocol.
 
-Scope: Transport and protocol, persistence, synchronization and Loro, state streams, jobs, files, and unified UniFFI bindings.
+## Extracted components
+
+| Path | Responsibility |
+| --- | --- |
+| `crates/weft-storage` | SeaORM persistence for native SQLite/PostgreSQL and browser OPFS SQLite, receipts, synchronization facts, Loro documents, jobs, and pairings. |
+| `crates/weft-core` | Typed clients, database ownership, direct calls, Connect dispatch and byte/HTTP transports, subscriptions, cancellation, peer synchronization, and bounded file transfer. |
+| `crates/weft-ui` | Shared Rust sessions and typed state streams, connection recovery, requests, documents, and replica state. |
+| `proto/weft/v1` | Existing Counter, file, document, and job protocols used by Connect code generation. |
+| `vendor/sqlite-wasm-vfs` | Existing OPFS VFS and its upstream provenance; excluded from workspace membership. |
+
+Counter remains the current running contract, including its coupling to ownership, transports, and UI state. This extraction does not redesign that domain or establish a finished general-purpose SDK. Files retain the current 8 MiB limit.
+
+The demo remains a consumer and owns its FFI facade, binding generation, daemon/server entry points, platform hosts, and end-to-end scenarios. Complete Trove and Aster products, real agents, mobile background execution, and arbitrary-size file/directory synchronization are not implemented by this extraction.
+
+## Standalone build
+
+Install Rust 1.98.0 and `protoc`, then run from this repository root:
+
+```sh
+cargo build --workspace --locked
+cargo test --workspace --locked
+cargo check --workspace --features weft-core/postgres --locked
+cargo check --workspace --target wasm32-unknown-unknown --locked
+```
+
+The toolchain file pins Rust 1.98.0 and includes the WASM target. Cargo defaults to two build jobs with incremental compilation disabled. Set `CARGO_TARGET_DIR` externally to reuse a build cache; no machine-specific target path is configured here. PostgreSQL integration tests additionally require an isolated database; compiling the PostgreSQL feature is not a live database test. WASM compilation is not browser or OPFS runtime validation.
+
+UniFFI Core is pinned to `da4202d47a2f9124b8e2909879e2994a04ed3b2e` in [EverglowStudio/uniffi-rs](https://github.com/EverglowStudio/uniffi-rs), and both Connect runtime and build-time generation are pinned to `290175e3458fad86ffc11b4966a04bd24d7093bf` in [EverglowStudio/connect-rust](https://github.com/EverglowStudio/connect-rust). These are Cargo Git dependencies; standalone builds do not need a demo checkout or nested dependency submodules. Consumers that generate bindings must keep the UniFFI runtime, macros, generator, and host on the same pinned source.
+
+## Development
 
 Development conventions, architecture, plans, validation records, and cross-repository scripts are maintained in the workspace [documentation](https://github.com/EverglowStudio/weft-workspace/tree/main/docs) and [contribution instructions](https://github.com/EverglowStudio/weft-workspace/blob/main/AGENTS.md). Keep this repository focused on code and its English README.
 

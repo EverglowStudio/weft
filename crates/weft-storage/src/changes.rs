@@ -1,0 +1,92 @@
+//! PostgreSQL commit notifications only invalidate snapshots; data is still read through SeaORM.
+//! SQLite is written by the sole Owner, with no idle polling or extra notification connection.
+
+use crate::StoreError;
+
+#[cfg(all(feature = "postgres", not(target_arch = "wasm32")))]
+use sea_orm::sqlx::{PgPool, postgres::PgListener};
+
+#[cfg(all(feature = "postgres", not(target_arch = "wasm32")))]
+pub(crate) const CHANNEL: &str = "weft_counter_changed";
+
+pub struct Changes {
+    #[cfg(all(feature = "postgres", not(target_arch = "wasm32")))]
+    postgres: Option<PostgresChanges>,
+}
+
+#[cfg(all(feature = "postgres", not(target_arch = "wasm32")))]
+struct PostgresChanges {
+    pool: PgPool,
+    listener: Option<PgListener>,
+}
+
+impl Changes {
+    pub(crate) fn local() -> Self {
+        Self {
+            #[cfg(all(feature = "postgres", not(target_arch = "wasm32")))]
+            postgres: None,
+        }
+    }
+
+    #[cfg(all(feature = "postgres", not(target_arch = "wasm32")))]
+    pub(crate) async fn postgres(pool: &PgPool) -> Result<Self, StoreError> {
+        Ok(Self {
+            postgres: Some(PostgresChanges {
+                pool: pool.clone(),
+                listener: Some(listen(pool).await?),
+            }),
+        })
+    }
+
+    /// The Owner reads the initial snapshot only after listening succeeds; notifications and successful re-LISTEN both require a reread.
+    /// Disconnect errors are visible to callers; later calls retry listening at fixed intervals without falling back to polling.
+    pub async fn changed(&mut self) -> Result<(), StoreError> {
+        #[cfg(all(feature = "postgres", not(target_arch = "wasm32")))]
+        if let Some(pg) = &mut self.postgres {
+            let Some(listener) = &mut pg.listener else {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                pg.listener = Some(listen(&pg.pool).await?);
+                return Ok(());
+            };
+            match listener.try_recv().await {
+                // eager_reconnect resubscribes before returning None, avoiding a gap between the snapshot and LISTEN.
+                Ok(_) => return Ok(()),
+                Err(_) => {
+                    pg.listener = None;
+                    return Err(StoreError::Database);
+                }
+            }
+        }
+        std::future::pending().await
+    }
+}
+
+#[cfg(all(feature = "postgres", not(target_arch = "wasm32")))]
+async fn listen(pool: &PgPool) -> Result<PgListener, StoreError> {
+    let mut listener = PgListener::connect_with(pool)
+        .await
+        .map_err(|_| StoreError::Database)?;
+    listener.eager_reconnect(true);
+    listener
+        .listen(CHANNEL)
+        .await
+        .map_err(|_| StoreError::Database)?;
+    Ok(listener)
+}
+
+#[cfg(all(feature = "postgres", not(target_arch = "wasm32")))]
+pub(crate) async fn notify(connection: &impl sea_orm::ConnectionTrait) -> Result<(), StoreError> {
+    use sea_orm::sea_query::{Alias, Expr, Func, Query};
+    // Build the database function name through SeaQuery and bind channel/payload values; do not concatenate SQL.
+    connection
+        .execute(
+            Query::select().expr(
+                Func::cust(Alias::new("pg_notify")).args([Expr::val(CHANNEL), Expr::val("")]),
+            ),
+        )
+        .await?;
+    Ok(())
+}
+
+#[cfg(all(test, feature = "postgres", not(target_arch = "wasm32")))]
+mod tests;

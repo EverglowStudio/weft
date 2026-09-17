@@ -1,0 +1,443 @@
+//! Bounded, read-only CAS HTTP data plane; authenticated Rust Connect OpenRead issues tickets.
+#![cfg(not(target_arch = "wasm32"))]
+
+pub use crate::file_reads::ReadTicket;
+use crate::files::{FileError, FileReader, FileResult, FileStore, validate_hash};
+use bytes::Bytes;
+use connectrpc::ConnectRpcBody;
+use http::{HeaderMap, Method, Request, Response, StatusCode, header};
+use http_body::{Body, Frame, SizeHint};
+use http_body_util::{BodyExt, Empty, combinators::UnsyncBoxBody};
+use std::{
+    collections::HashMap,
+    convert::Infallible,
+    future::Future,
+    io,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    task::{Context, Poll},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    task::JoinHandle,
+};
+
+pub const FILE_HTTP_PREFIX: &str = "/weft/files/";
+pub const MAX_READ_TTL: Duration = Duration::from_secs(300);
+pub const MAX_READ_TICKETS: usize = 1024;
+pub const MAX_HTTP_READERS: usize = 16;
+
+pub type FileHttpBody = UnsyncBoxBody<Bytes, FileError>;
+
+struct Capability {
+    hash: String,
+    // Only GET/HEAD are allowed; the capability grants no other methods or blobs.
+    expires: Instant,
+}
+
+#[derive(Clone)]
+pub struct FileHttp {
+    store: FileStore,
+    tickets: Arc<Mutex<HashMap<String, Capability>>>,
+    readers: Arc<Semaphore>,
+}
+
+impl FileHttp {
+    /// Create once per listener/namespace; OpenRead and the HTTP handler use clones of this instance.
+    pub fn new(store: FileStore) -> Self {
+        Self {
+            store,
+            tickets: Arc::new(Mutex::new(HashMap::new())),
+            readers: Arc::new(Semaphore::new(MAX_HTTP_READERS)),
+        }
+    }
+
+    /// Only call from a Rust OpenRead handler after authentication and blob authorization.
+    /// Tickets are not persisted and expire on restart; new tickets do not evict valid existing tickets.
+    pub async fn issue_read(&self, hash: &str, ttl: Duration) -> FileResult<ReadTicket> {
+        validate_hash(hash)?;
+        if ttl.is_zero() || ttl > MAX_READ_TTL {
+            return Err(FileError::Invalid("read ticket TTL must be in (0, 300s]"));
+        }
+        let permit = self
+            .readers
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| FileError::Busy)?;
+        let store = self.store.clone();
+        let hash = hash.to_owned();
+        let manifest = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            Ok::<_, FileError>(store.open_reader(&hash)?.manifest)
+        })
+        .await??;
+        let mut tickets = self
+            .tickets
+            .lock()
+            .map_err(|_| FileError::Invalid("ticket registry unavailable"))?;
+        let now = Instant::now();
+        tickets.retain(|_, value| value.expires > now);
+        if tickets.len() >= MAX_READ_TICKETS {
+            return Err(FileError::Busy);
+        }
+        let expires_unix_ms = SystemTime::now()
+            .checked_add(ttl)
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .and_then(|time| u64::try_from(time.as_millis()).ok())
+            .ok_or(FileError::Invalid("read ticket clock unavailable"))?;
+        // Two independent UUID v4 values provide 244 bits of entropy using the existing UUID/getrandom dependencies.
+        let token = loop {
+            let token = format!(
+                "{}{}",
+                uuid::Uuid::new_v4().simple(),
+                uuid::Uuid::new_v4().simple()
+            );
+            if !tickets.contains_key(&token) {
+                break token;
+            }
+        };
+        tickets.insert(
+            token.clone(),
+            Capability {
+                hash: manifest.hash.clone(),
+                expires: now + ttl,
+            },
+        );
+        Ok(ReadTicket {
+            path: format!("{FILE_HTTP_PREFIX}{}?cap={token}", manifest.hash),
+            etag: etag(&manifest.hash),
+            hash: manifest.hash,
+            size: manifest.size,
+            expires_unix_ms,
+        })
+    }
+
+    /// B need not be collected or decoded; GET/HEAD request bodies are not read into memory.
+    pub async fn handle<B>(&self, request: Request<B>) -> Response<FileHttpBody> {
+        let (parts, _) = request.into_parts();
+        let Some(hash) = parts.uri.path().strip_prefix(FILE_HTTP_PREFIX) else {
+            return empty(StatusCode::NOT_FOUND);
+        };
+        if validate_hash(hash).is_err() {
+            return empty(StatusCode::BAD_REQUEST);
+        }
+        let Some(token) = parts
+            .uri
+            .query()
+            .and_then(|query| query.strip_prefix("cap="))
+        else {
+            return empty(StatusCode::FORBIDDEN);
+        };
+        // Do not decode paths or percent escapes, or accept duplicate or extra parameters; reject aliases and traversal.
+        if token.len() != 64
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return empty(StatusCode::FORBIDDEN);
+        }
+        let expires = match self.authorize(token, hash) {
+            Some(expires) => expires,
+            None => return empty(StatusCode::FORBIDDEN),
+        };
+        if parts.method != Method::GET && parts.method != Method::HEAD {
+            let mut response = empty(StatusCode::METHOD_NOT_ALLOWED);
+            response
+                .headers_mut()
+                .insert(header::ALLOW, "GET, HEAD".parse().unwrap());
+            return response;
+        }
+        let permit = match self.readers.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => return empty(StatusCode::SERVICE_UNAVAILABLE),
+        };
+        let store = self.store.clone();
+        let hash = hash.to_owned();
+        let reader = match tokio::task::spawn_blocking(move || {
+            Ok::<_, FileError>(PinnedReader {
+                reader: store.open_reader(&hash)?,
+                _permit: permit,
+            })
+        })
+        .await
+        {
+            Ok(Ok(reader)) => reader,
+            Ok(Err(FileError::Io(error))) if error.kind() == io::ErrorKind::NotFound => {
+                return empty(StatusCode::NOT_FOUND);
+            }
+            _ => return empty(StatusCode::INTERNAL_SERVER_ERROR),
+        };
+        if expires <= Instant::now() {
+            return empty(StatusCode::FORBIDDEN);
+        }
+        let size = reader.reader.manifest.size;
+        let tag = etag(&reader.reader.manifest.hash);
+        let mut response = empty(StatusCode::OK);
+        let headers = response.headers_mut();
+        headers.insert(header::ETAG, tag.parse().unwrap());
+        headers.insert(header::ACCEPT_RANGES, "bytes".parse().unwrap());
+        headers.insert(
+            header::CONTENT_TYPE,
+            "application/octet-stream".parse().unwrap(),
+        );
+
+        // Evaluate preconditions before Range; If-Match uses strong comparison, If-None-Match uses weak comparison.
+        if parts.headers.contains_key(header::IF_MATCH)
+            && !matches_etag(&parts.headers, header::IF_MATCH, &tag, false)
+        {
+            *response.status_mut() = StatusCode::PRECONDITION_FAILED;
+            return response;
+        }
+        if matches_etag(&parts.headers, header::IF_NONE_MATCH, &tag, true) {
+            *response.status_mut() = StatusCode::NOT_MODIFIED;
+            return response;
+        }
+        let range = if parts.method == Method::GET && if_range_matches(&parts.headers, &tag) {
+            parse_range(&parts.headers, size)
+        } else {
+            Ok(None)
+        };
+        let (start, end) = match range {
+            Ok(Some((start, end))) => {
+                *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+                response.headers_mut().insert(
+                    header::CONTENT_RANGE,
+                    format!("bytes {start}-{}/{size}", end - 1).parse().unwrap(),
+                );
+                (start, end)
+            }
+            Ok(None) => (0, size),
+            Err(status) => {
+                *response.status_mut() = status;
+                if status == StatusCode::RANGE_NOT_SATISFIABLE {
+                    response.headers_mut().insert(
+                        header::CONTENT_RANGE,
+                        format!("bytes */{size}").parse().unwrap(),
+                    );
+                }
+                response
+                    .headers_mut()
+                    .insert(header::CONTENT_LENGTH, "0".parse().unwrap());
+                return response;
+            }
+        };
+        response.headers_mut().insert(
+            header::CONTENT_LENGTH,
+            (end - start).to_string().parse().unwrap(),
+        );
+        if parts.method == Method::GET && start < end {
+            *response.body_mut() = FileBody {
+                reader: Some(reader),
+                pending: None,
+                position: start,
+                end,
+            }
+            .boxed_unsync();
+        }
+        response
+    }
+
+    fn authorize(&self, token: &str, hash: &str) -> Option<Instant> {
+        let mut tickets = self.tickets.lock().ok()?;
+        let now = Instant::now();
+        tickets.retain(|_, value| value.expires > now);
+        let capability = tickets.get(token)?;
+        (capability.hash == hash).then_some(capability.expires)
+    }
+}
+
+pub fn service(
+    files: FileHttp,
+) -> tower::util::BoxCloneService<Request<hyper::body::Incoming>, Response<FileHttpBody>, Infallible>
+{
+    tower::util::BoxCloneService::new(tower::service_fn(move |request| {
+        let files = files.clone();
+        async move { Ok(files.handle(request).await) }
+    }))
+}
+
+/// Use response.map(connect_body) in the Connect branch of the same hyper/tower listener.
+pub fn connect_body(body: ConnectRpcBody) -> FileHttpBody {
+    body.map_err(|never| -> FileError { match never {} })
+        .boxed_unsync()
+}
+
+fn empty(status: StatusCode) -> Response<FileHttpBody> {
+    let body = Empty::<Bytes>::new()
+        .map_err(|never| -> FileError { match never {} })
+        .boxed_unsync();
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, "private, no-store".parse().unwrap());
+    headers.insert("referrer-policy", "no-referrer".parse().unwrap());
+    headers.insert("x-content-type-options", "nosniff".parse().unwrap());
+    response
+}
+
+fn etag(hash: &str) -> String {
+    format!("\"{hash}\"")
+}
+
+fn matches_etag(headers: &HeaderMap, name: header::HeaderName, tag: &str, weak: bool) -> bool {
+    headers.get_all(name).iter().any(|value| {
+        let Ok(mut value) = value.to_str() else {
+            return false;
+        };
+        if value.trim() == "*" {
+            return true;
+        }
+        // Opaque ETag values may contain commas, so split(',') is not sufficient.
+        while !value.trim().is_empty() {
+            value = value.trim_start();
+            let is_weak = value.starts_with("W/");
+            if is_weak {
+                value = &value[2..];
+            }
+            let Some(rest) = value.strip_prefix('"') else {
+                return false;
+            };
+            let Some(end) = rest.find('"') else {
+                return false;
+            };
+            let candidate = &value[..end + 2];
+            let matched = (weak || !is_weak) && candidate == tag;
+            value = value[end + 2..].trim_start();
+            if !value.is_empty() {
+                let Some(rest) = value.strip_prefix(',') else {
+                    return false;
+                };
+                value = rest;
+            }
+            if matched {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+fn if_range_matches(headers: &HeaderMap, tag: &str) -> bool {
+    let mut values = headers.get_all(header::IF_RANGE).iter();
+    let Some(value) = values.next() else {
+        return true;
+    };
+    // No Last-Modified is provided; dates, weak ETags, and unknown validators produce a full 200 response.
+    values.next().is_none() && value.to_str().is_ok_and(|value| value.trim() == tag)
+}
+
+fn parse_range(headers: &HeaderMap, size: u64) -> Result<Option<(u64, u64)>, StatusCode> {
+    let mut values = headers.get_all(header::RANGE).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    // Multipart is not implemented; ignore duplicate Range headers or multiple ranges and return the full representation.
+    if values.next().is_some() {
+        return Ok(None);
+    }
+    let value = value.to_str().map_err(|_| StatusCode::BAD_REQUEST)?.trim();
+    let Some((unit, range)) = value.split_once('=') else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    if !unit.eq_ignore_ascii_case("bytes") || range.contains(',') {
+        return Ok(None);
+    }
+    let Some((start, end)) = range.split_once('-') else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    let (start, end) = if start.is_empty() {
+        let suffix = decimal(end)?;
+        if suffix == 0 {
+            return Err(StatusCode::RANGE_NOT_SATISFIABLE);
+        }
+        (size.saturating_sub(suffix), size)
+    } else {
+        let start = decimal(start)?;
+        let end = if end.is_empty() {
+            size
+        } else {
+            let last = decimal(end)?;
+            if last < start {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            last.saturating_add(1).min(size)
+        };
+        (start, end)
+    };
+    if start >= size || start >= end {
+        return Err(StatusCode::RANGE_NOT_SATISFIABLE);
+    }
+    Ok(Some((start, end)))
+}
+
+fn decimal(value: &str) -> Result<u64, StatusCode> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    // Unsigned decimal values have no fixed digit limit; oversized ends/suffixes are valid, but oversized starts are unsatisfiable.
+    Ok(value.bytes().fold(0u64, |n, digit| {
+        n.saturating_mul(10).saturating_add(u64::from(digit - b'0'))
+    }))
+}
+
+struct PinnedReader {
+    reader: FileReader,
+    _permit: OwnedSemaphorePermit,
+}
+
+type ReadTask = JoinHandle<FileResult<(PinnedReader, Bytes)>>;
+struct FileBody {
+    reader: Option<PinnedReader>,
+    pending: Option<ReadTask>,
+    position: u64,
+    end: u64,
+}
+
+impl Body for FileBody {
+    type Data = Bytes;
+    type Error = FileError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, FileError>>> {
+        let this = self.get_mut();
+        if this.position == this.end {
+            return Poll::Ready(None);
+        }
+        if this.pending.is_none() {
+            let mut reader = this.reader.take().expect("active body owns reader");
+            let (start, end) = (this.position, this.end);
+            this.pending = Some(tokio::task::spawn_blocking(move || {
+                let bytes = reader.reader.read_at(start, end)?;
+                Ok((reader, bytes))
+            }));
+        }
+        let result = match Pin::new(this.pending.as_mut().unwrap()).poll(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(result) => result.map_err(FileError::from).and_then(|result| result),
+        };
+        this.pending = None;
+        match result {
+            Ok((reader, bytes)) => {
+                this.position += bytes.len() as u64;
+                if this.position < this.end {
+                    this.reader = Some(reader);
+                }
+                Poll::Ready(Some(Ok(Frame::data(bytes))))
+            }
+            Err(error) => {
+                this.position = this.end;
+                Poll::Ready(Some(Err(error)))
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.position == self.end
+    }
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.end - self.position)
+    }
+}

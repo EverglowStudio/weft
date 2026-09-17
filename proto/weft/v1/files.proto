@@ -1,0 +1,46 @@
+syntax = "proto3";
+package weft.files.v1;
+
+// D08 native foreground file proof, exposed only on authenticated LAN TLS routes.
+// Content uses BLAKE3 hashes. Files are limited to 8 MiB, with fixed 32 KiB chunks
+// except for the final chunk, which may be shorter.
+service FileService {
+  rpc Manifest(ManifestRequest) returns (FileManifest);
+  rpc DownloadChunk(DownloadChunkRequest) returns (DownloadChunkResponse);
+  // Tickets are issued only by an authenticated listener after blob authorization;
+  // players use the short-lived ticket for HTTP reads.
+  rpc OpenRead(OpenReadRequest) returns (ReadTicket);
+}
+message ManifestRequest {
+  string hash = 1;
+}
+message FileManifest {
+  string hash = 1;
+  uint64 size = 2;
+  uint32 chunk_size = 3;
+  // At most 256 entries, each exactly 32 bytes.
+  repeated bytes chunk_hashes = 4;
+}
+message DownloadChunkRequest {
+  string hash = 1;
+  uint32 index = 2;
+}
+message DownloadChunkResponse {
+  // At most 32768 bytes. Receivers verify the manifest's chunk hash rather than
+  // trusting the length alone.
+  bytes data = 1;
+}
+message OpenReadRequest {
+  string hash = 1;
+  // 1..=300 seconds; zero does not implicitly select a default.
+  uint32 ttl_seconds = 2;
+}
+message ReadTicket {
+  // /weft/files/{hash}?cap=... relative to the trusted node's origin, not a local
+  // filesystem path.
+  string path = 1;
+  string hash = 2;
+  uint64 size = 3;
+  string etag = 4;
+  uint64 expires_unix_ms = 5;
+}
