@@ -8,6 +8,7 @@ use std::{
     sync::{Arc, Mutex, Weak, atomic::Ordering},
     time::Duration,
 };
+use tracing::Instrument;
 use uniffi_core::async_runtime::CancellationToken;
 #[derive(Clone)]
 pub(crate) enum Backend {
@@ -609,28 +610,59 @@ impl Client {
         }))
     }
     pub async fn close(&self) -> bool {
-        self.stop.cancel();
-        self.stats.closed.store(true, Ordering::Relaxed);
-        let streams = std::mem::take(&mut *self.streams.lock().unwrap());
-        for stream in streams.into_iter().filter_map(|v| v.upgrade()) {
-            stream.close();
-        }
-        let local_closed = crate::timeout(Duration::from_secs(2), async {
-            while self.stats.calls.load(Ordering::Relaxed) != 0 {
-                crate::sleep(Duration::from_millis(1)).await;
+        let started = web_time::Instant::now();
+        let backend = match &self.backend {
+            Backend::Direct(_) => "direct",
+            Backend::Rpc(rpc) => match &rpc.transport {
+                Transport::Port(_) => "port",
+                #[cfg(not(target_arch = "wasm32"))]
+                Transport::Http(_) => "http",
+                #[cfg(target_arch = "wasm32")]
+                Transport::Fetch => "http",
+                #[cfg(all(unix, not(target_arch = "wasm32")))]
+                Transport::Unix(_) => "unix",
+            },
+        };
+        async {
+            self.stop.cancel();
+            self.stats.closed.store(true, Ordering::Relaxed);
+            let streams = std::mem::take(&mut *self.streams.lock().unwrap());
+            for stream in streams.into_iter().filter_map(|v| v.upgrade()) {
+                stream.close();
             }
-        })
+            let local_closed = crate::timeout(Duration::from_secs(2), async {
+                while self.stats.calls.load(Ordering::Relaxed) != 0 {
+                    crate::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .is_ok();
+            let acknowledged = if !local_closed {
+                false
+            } else if let Some(endpoint) = &self.endpoint {
+                endpoint.wait_idle().await
+            } else {
+                // HTTP/Unix provide no server cleanup acknowledgement. Direct cleanup is local.
+                matches!(self.backend, Backend::Direct(_))
+            };
+            // Port idle observes request cleanup acknowledgements; it does not close the endpoint.
+            let ack_supported = self.endpoint.is_some();
+            tracing::info!(
+                name: "client.close.completed",
+                event = "client.close.completed",
+                backend,
+                local_cleanup_completed = local_closed,
+                ack_supported,
+                remote_acknowledged = ack_supported && acknowledged,
+                elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+                calls = self.stats.calls.load(Ordering::Relaxed),
+                watches = self.stats.watches.load(Ordering::Relaxed),
+                "client close completed"
+            );
+            acknowledged
+        }
+        .instrument(tracing::debug_span!("client.close", backend))
         .await
-        .is_ok();
-        if !local_closed {
-            return false;
-        }
-        if let Some(endpoint) = &self.endpoint {
-            return endpoint.wait_idle().await;
-        }
-        // HTTP provides no server cleanup acknowledgement, even after local calls and readers have been dropped.
-        // Cleanup within the same instance can be observed directly.
-        matches!(self.backend, Backend::Direct(_))
     }
 }
 fn options(ms: u32) -> CallOptions {

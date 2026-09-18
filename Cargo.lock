@@ -3641,6 +3641,8 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower",
+ "tracing",
+ "tracing-subscriber",
  "uniffi_core",
  "uuid",
  "wasm-bindgen",

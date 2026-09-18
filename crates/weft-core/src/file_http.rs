@@ -365,7 +365,8 @@ fn parse_range(headers: &HeaderMap, size: u64) -> Result<Option<(u64, u64)>, Sta
         };
         (start, end)
     };
-    if start >= size || start >= end {
+    // End is clamped to size, so this rejects both empty and out-of-bounds ranges.
+    if start >= end {
         return Err(StatusCode::RANGE_NOT_SATISFIABLE);
     }
     Ok(Some((start, end)))

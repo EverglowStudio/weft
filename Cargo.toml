@@ -21,6 +21,7 @@ http-body = "1"
 http-body-util = "0.1"
 futures = "0.3"
 tokio = { version = "1", features = ["sync", "macros", "rt"] }
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 

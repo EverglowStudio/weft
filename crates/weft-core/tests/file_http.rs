@@ -169,6 +169,57 @@ async fn single_ranges_suffix_open_clamped_and_overflow() {
 }
 
 #[tokio::test]
+async fn ten_byte_range_boundaries_and_invalid_header_values() {
+    let (_dir, store, manifest, _) = fixture(10);
+    let http = FileHttp::new(store);
+    let ticket = ticket(&http, &manifest.hash).await;
+    // Literal expectations keep the contract independent of the range parser.
+    for (range, content_range, content_length, body) in [
+        ("bytes=9-", "bytes 9-9/10", "1", &[117][..]),
+        (
+            "bytes=0-9",
+            "bytes 0-9/10",
+            "10",
+            &[0, 13, 26, 39, 52, 65, 78, 91, 104, 117][..],
+        ),
+        (
+            "bytes=-10",
+            "bytes 0-9/10",
+            "10",
+            &[0, 13, 26, 39, 52, 65, 78, 91, 104, 117][..],
+        ),
+    ] {
+        let response = request(&http, &ticket.path, Method::GET, &[("range", range)]).await;
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT, "{range}");
+        assert_eq!(
+            response.headers()[header::CONTENT_RANGE],
+            content_range,
+            "{range}"
+        );
+        assert_eq!(
+            response.headers()[header::CONTENT_LENGTH],
+            content_length,
+            "{range}"
+        );
+        assert_eq!(contents(response).await.as_ref(), body, "{range}");
+    }
+    let non_text = http::HeaderValue::from_bytes(b"bytes=0-\xff").unwrap();
+    assert!(non_text.to_str().is_err());
+    for range in [http::HeaderValue::from_static("bytes0-9"), non_text] {
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri(&ticket.path)
+            .header(header::RANGE, range)
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let response = http.handle(request).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(!response.headers().contains_key(header::CONTENT_RANGE));
+        assert!(contents(response).await.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn empty_file_and_conditions_before_range() {
     let (_dir, store, manifest, _) = fixture(0);
     let http = FileHttp::new(store);

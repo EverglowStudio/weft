@@ -20,6 +20,7 @@ http-body.workspace = true
 http-body-util.workspace = true
 futures.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 postcard = { version = "1", features = ["alloc"] }
@@ -51,5 +52,6 @@ tower = { version = "0.5", features = ["util"] }
 connectrpc-build.workspace = true
 
 [dev-dependencies]
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 tempfile = "3"
 rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
