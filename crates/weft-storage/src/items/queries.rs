@@ -5,8 +5,8 @@ use super::{
 };
 use crate::{Store, repository::db};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, QueryResult, QuerySelect,
-    Set,
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
+    QueryResult, QuerySelect, Set,
     sea_query::{Alias, Cond, Expr, ExprTrait, JoinType, OnConflict, Order, Query, SimpleExpr},
 };
 
@@ -333,6 +333,179 @@ impl Store {
             has_more,
         })
     }
+    /// Merge availability under the same space lock as Item mutations and local choice writes.
+    /// Returns (None, false) for removed/replaced content, and never overwrites selected/source.
+    /// The boolean reports a committed change, so no-op observations need not wake subscribers.
+    pub async fn item_record_file_fact(
+        &self,
+        key: &ItemSpaceKey,
+        item_id: &str,
+        fact: &LocalFileFact,
+        preserve_ready: bool,
+    ) -> ItemResult<(Option<LocalFileState>, bool)> {
+        crdt::validate_key(key)?;
+        crdt::node_id(item_id)?;
+        if fact.size > MAX_ITEM_FILE_BYTES
+            || fact.verified_bytes > fact.size
+            || (fact.status == LocalFileStatus::Ready && fact.verified_bytes != fact.size)
+            || (fact.status == LocalFileStatus::Missing && fact.verified_bytes != 0)
+        {
+            return Err(ItemError::InvalidMutation);
+        }
+        let tx = persistence::begin(self).await?;
+        let result = async {
+            let _ = persistence::lock_space(&tx, key).await?;
+            let row = db!(item::Entity::find_by_id((
+                key.app_id.clone(),
+                key.workspace_id.clone(),
+                item_id.to_owned()
+            ))
+            .one(&tx))?;
+            let Some(row) = row else {
+                return Ok((None, false));
+            };
+            if !row.alive
+                || row.kind != "file"
+                || row.file_hash.as_deref() != Some(fact.hash.as_str())
+                || row.file_size != Some(fact.size as i64)
+            {
+                return Ok((None, false));
+            }
+            let mut state = local_file_in_transaction(&tx, key, item_id, &fact.hash).await?;
+            let previous = state.clone();
+            // Only a Ready fact for the current complete content can suppress later progress.
+            if preserve_ready
+                && state.hash == fact.hash
+                && state.status == LocalFileStatus::Ready
+                && state.verified_bytes == fact.size
+            {
+                return Ok((Some(state), false));
+            }
+            state.hash = fact.hash.clone();
+            state.status = if fact.status == LocalFileStatus::Downloading && !state.selected {
+                if fact.verified_bytes == 0 {
+                    LocalFileStatus::Missing
+                } else {
+                    LocalFileStatus::Failed
+                }
+            } else {
+                fact.status
+            };
+            state.verified_bytes = fact.verified_bytes;
+            if state == previous {
+                return Ok((Some(state), false));
+            }
+            db!(local_file::Entity::insert(local_file_model(key, &state))
+                .on_conflict(
+                    OnConflict::columns([
+                        local_file::Column::AppId,
+                        local_file::Column::WorkspaceId,
+                        local_file::Column::ItemId,
+                    ])
+                    .update_columns([
+                        local_file::Column::Hash,
+                        local_file::Column::Status,
+                        local_file::Column::VerifiedBytes,
+                    ])
+                    .to_owned()
+                )
+                .exec_without_returning(&tx))?;
+            crate::notify_changed(&tx)
+                .await
+                .map_err(|_| ItemError::Database)?;
+            Ok((Some(state), true))
+        }
+        .await;
+        match result {
+            Ok(value) => {
+                db!(tx.commit())?;
+                Ok(value)
+            }
+            Err(error) => {
+                db!(tx.rollback())?;
+                Err(error)
+            }
+        }
+    }
+
+    /// Change only selection/source, preserving the current availability under the space lock.
+    /// None retains the latest source, not a source captured by an earlier caller snapshot.
+    /// Pairing authorization remains the caller's responsibility, as with other local storage APIs.
+    pub async fn item_set_file_choice(
+        &self,
+        key: &ItemSpaceKey,
+        item_id: &str,
+        source_pairing_id: Option<&str>,
+        selected: bool,
+    ) -> ItemResult<LocalFileState> {
+        crdt::validate_key(key)?;
+        crdt::node_id(item_id)?;
+        if source_pairing_id.is_some_and(|id| !crdt::valid_id(id)) {
+            return Err(ItemError::InvalidMutation);
+        }
+        let tx = persistence::begin(self).await?;
+        let result = async {
+            let _ = persistence::lock_space(&tx, key).await?;
+            let row = db!(item::Entity::find_by_id((
+                key.app_id.clone(),
+                key.workspace_id.clone(),
+                item_id.to_owned()
+            ))
+            .one(&tx))?
+            .ok_or(ItemError::NotFound)?;
+            if !row.alive {
+                return Err(ItemError::NotFound);
+            }
+            if row.kind != "file" {
+                return Err(ItemError::InvalidMutation);
+            }
+            let hash = row.file_hash.ok_or(ItemError::Schema)?;
+            let mut state = local_file_in_transaction(&tx, key, item_id, &hash).await?;
+            let previous = state.clone();
+            if let Some(source) = source_pairing_id {
+                state.source_pairing_id = Some(source.to_owned());
+            }
+            if selected && state.source_pairing_id.is_none() {
+                return Err(ItemError::InvalidMutation);
+            }
+            state.selected = selected;
+            if state == previous {
+                return Ok(state);
+            }
+            db!(local_file::Entity::insert(local_file_model(key, &state))
+                .on_conflict(
+                    OnConflict::columns([
+                        local_file::Column::AppId,
+                        local_file::Column::WorkspaceId,
+                        local_file::Column::ItemId,
+                    ])
+                    .update_columns([
+                        local_file::Column::SourcePairingId,
+                        local_file::Column::Selected,
+                    ])
+                    .to_owned()
+                )
+                .exec_without_returning(&tx))?;
+            crate::notify_changed(&tx)
+                .await
+                .map_err(|_| ItemError::Database)?;
+            Ok(state)
+        }
+        .await;
+        match result {
+            Ok(value) => {
+                db!(tx.commit())?;
+                Ok(value)
+            }
+            Err(error) => {
+                db!(tx.rollback())?;
+                Err(error)
+            }
+        }
+    }
+
+    /// Replace a complete trusted state. Concurrent runtime facts and choices use the narrow
+    /// methods above so an earlier caller snapshot cannot overwrite another writer's fields.
     pub async fn item_set_local_file(
         &self,
         key: &ItemSpaceKey,
@@ -412,6 +585,45 @@ impl Store {
         }
     }
 }
+
+async fn local_file_in_transaction(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+    item_id: &str,
+    hash: &str,
+) -> ItemResult<LocalFileState> {
+    let row = db!(local_file::Entity::find_by_id((
+        key.app_id.clone(),
+        key.workspace_id.clone(),
+        item_id.to_owned()
+    ))
+    .one(tx))?;
+    match row {
+        Some(row) => local_state(row),
+        None => Ok(LocalFileState {
+            item_id: item_id.to_owned(),
+            hash: hash.to_owned(),
+            source_pairing_id: None,
+            selected: false,
+            status: LocalFileStatus::Missing,
+            verified_bytes: 0,
+        }),
+    }
+}
+
+fn local_file_model(key: &ItemSpaceKey, state: &LocalFileState) -> local_file::ActiveModel {
+    local_file::ActiveModel {
+        app_id: Set(key.app_id.clone()),
+        workspace_id: Set(key.workspace_id.clone()),
+        item_id: Set(state.item_id.clone()),
+        hash: Set(state.hash.clone()),
+        source_pairing_id: Set(state.source_pairing_id.clone()),
+        selected: Set(state.selected),
+        status: Set(status_name(state.status).into()),
+        verified_bytes: Set(state.verified_bytes as i64),
+    }
+}
+
 fn status_name(status: LocalFileStatus) -> &'static str {
     match status {
         LocalFileStatus::Missing => "missing",

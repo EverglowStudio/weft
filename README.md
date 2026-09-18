@@ -8,11 +8,11 @@ This repository contains the shared runtime extracted from the running `weft-dem
 
 | Path | Responsibility |
 | --- | --- |
-| `crates/weft-storage` | SeaORM persistence for native SQLite/PostgreSQL and browser OPFS SQLite, platform identity, Loro documents and receipts, jobs, and pairings. |
+| `crates/weft-storage` | SeaORM persistence for native SQLite/PostgreSQL and browser OPFS SQLite, platform identity, Loro documents and graph Items, SQL projections, receipts, jobs, and pairings. |
 | `crates/weft-core` | Typed clients, database ownership, direct calls, Connect dispatch and byte/HTTP transports, subscriptions, cancellation, peer synchronization, and bounded file transfer. |
 | `crates/weft-ui` | Document sessions and typed state streams, plus common connection phases and UI errors. |
 | `tools/weft-bindgen` | Native binding-generator CLI in an independent Cargo workspace, using the pinned UniFFI submodule. |
-| `proto/weft/v1` | File, document, and job protocols used by Connect code generation. |
+| `proto/weft/v1` | Item, file, document, and job protocols used by Connect code generation. |
 | `vendor/sqlite-wasm-vfs` | Existing OPFS VFS and its upstream provenance; excluded from workspace membership. |
 
 Counter, Echo, replica operation logs, their Connect protocol and UI sessions belong to `weft-demo-storage`, `weft-demo-core`, and `weft-demo-ui` in the demo repository. Weft has no Counter API or compatibility re-export. Loro version-vector counters and generic resource/operation metrics remain platform concerns. Files retain the current 8 MiB limit.
@@ -57,7 +57,19 @@ The database identity lives in `weft_metadata`, independently of application tab
 
 ## Development
 
-Document persistence keeps Loro update bytes as the authoritative history. A transaction restores that history once, retains validated metadata for projection and acknowledgments, and commits new updates, the projection, and command receipts together. Local edits reuse their candidate document. Receipts store a domain-separated BLAKE3 digest of the complete canonical command instead of repeated document text. The internal document layout is version 2; older database layouts are rejected without migration. The document content schema remains version 1.
+Document persistence keeps Loro update bytes as the authoritative history. Transactions commit updates, projection, and command receipts together. A bounded cache reuses exclusively owned document candidates; rollback discards the candidate. Periodic checkpoints plus the remaining updates accelerate cold mutation recovery, while raw pending dependencies remain recoverable. Existing corruption checks still scan historical bytes. Receipts store a domain-separated BLAKE3 digest of the canonical command. The internal document layout is version 3; older layouts are rejected without migration. The document content schema remains version 1.
+
+## Items and files
+
+`weft_core::items` exposes typed folder, document, and file Items. Each application/workspace owns a LoroDoc containing a LoroGraph; node operation IDs are stable Item IDs. Edges support multiple parents, cycles, and parallel relationships. Documents use LoroText bodies, arbitrary properties merge per key and project to JSON, and file descriptors reference immutable BLAKE3 CAS content. Item identity is independent of content hash. EAV definitions and query planning are not implemented.
+
+Five new SQL tables store space headers/checkpoints, raw updates/receipts, Item projections, edge projections, and node-local file choices/facts. Indexed `item_children`/`item_parents` queries use bounded keyset pages and omit document bodies. `item_get` reads the SQL projection; mutation/import restores a checkpoint and unapplied tail on a cache miss. Dirty graph records drive incremental projection. No transitive closure or materialized filesystem-path tables are maintained.
+
+The direct/Connect `ItemService` shares Owner cancellation and database ownership. Persistent pairings synchronize raw Item updates separately from the existing document catalog, validating complete durable acknowledgments before advancing cursors. Metadata synchronization does not download file bytes. Native hosts attach their CAS once with `Owner::attach_files`, select explicit source pairings with `item_select_file`, and observe `item_file_worker_failure` alongside listener shutdown. Owner close stops and drains managed file work before closing storage. Local choices are stored per Item and do not replicate.
+
+`item_open_read` obtains the existing short-lived authenticated HTTP GET/HEAD/Range capability without selecting or saving a blob. Native local reads use a verified `item_file_path`. Files remain limited to 8 MiB each. WASM supports Item metadata and remote reading; native CAS selection/import is explicitly unimplemented on WASM. Trove's `Library` owns bounded directory-import batches and partial/cancelled import reports.
+
+The workspace `just perf-items --sizes 100 1000 10000 --samples 5 --warmup 1` builds the `item_scale` example and captures independent-process SQL query, edit, reopen, and real HTTP catchup measurements with CPU/RSS evidence. It is a baseline with no timing threshold. Full checkpoints retain history, so cold mutation recovery is not constant time. See the workspace [Item implementation record](https://github.com/EverglowStudio/weft-workspace/tree/main/docs/implementations/weft-platform/2026-09-19-items-graph-storage) for measured scope and limitations.
 
 `DocumentService.ImportMany` accepts 1–64 updates totaling at most 48 KiB and returns ordered per-batch durable/applied acknowledgments with one final snapshot. Conflicting IDs, invalid updates, and capacity failures roll back the entire SQL transaction. Peer synchronization uses this operation and advances its source cursor only after validating every acknowledgment. Single-update import remains available through the same storage implementation. Loro is pinned to the EverglowStudio fork's exact Git revision for the borrowed Updates-only batch importer; ordinary snapshot and binary wire encodings are unchanged.
 

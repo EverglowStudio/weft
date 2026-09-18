@@ -4,6 +4,7 @@ fn main() {
             "../../proto/weft/v1/files.proto",
             "../../proto/weft/v1/documents.proto",
             "../../proto/weft/v1/jobs.proto",
+            "../../proto/weft/v1/items.proto",
         ])
         .includes(&["../../proto"])
         .generate_json(true)

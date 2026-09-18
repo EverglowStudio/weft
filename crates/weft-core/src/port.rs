@@ -19,8 +19,10 @@ use uniffi_core::async_runtime::{self as rt, CancellationToken};
 const MAX_CALLS: usize = 8;
 const CHUNK: usize = 16_384;
 const CREDITS: usize = 2;
-const MAX_FRAME: usize = 104 * 1024;
-const MAX_REQUEST: usize = 96 * 1024;
+// Item import pages carry bounded raw CRDT batches. Requests remain admitted by
+// the existing eight-call limit; streamed responses retain 16 KiB data frames.
+const MAX_REQUEST: usize = crate::items::MAX_ITEM_MESSAGE;
+const MAX_FRAME: usize = MAX_REQUEST + 24 * 1024;
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Serialize, Deserialize)]

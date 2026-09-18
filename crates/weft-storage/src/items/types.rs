@@ -133,6 +133,7 @@ pub enum ItemMutation {
     SetProperty {
         item: ItemRef,
         key: String,
+        #[serde(with = "property_value")]
         value: Option<serde_json::Value>,
     },
     SetBody {
@@ -161,6 +162,39 @@ pub enum ItemMutation {
     RestoreEdge {
         edge_id: String,
     },
+}
+
+// Option<Value> alone serializes both removal and setting JSON null as null. Keep the Rust
+// API while giving commands one unambiguous representation for transport and receipt digests.
+mod property_value {
+    use serde::{Deserialize, Deserializer, Serializer, ser::SerializeMap};
+    use serde_json::Value;
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct SetValue {
+        value: Value,
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &Option<Value>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(value) => {
+                let mut object = serializer.serialize_map(Some(1))?;
+                object.serialize_entry("value", value)?;
+                object.end()
+            }
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Value>, D::Error> {
+        Ok(Option::<SetValue>::deserialize(deserializer)?.map(|set| set.value))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,6 +256,16 @@ pub struct LocalFileState {
     pub hash: String,
     pub source_pairing_id: Option<String>,
     pub selected: bool,
+    pub status: LocalFileStatus,
+    pub verified_bytes: u64,
+}
+
+/// A verified observation of one content revision. It cannot change the node's file choice.
+/// The caller must verify CAS bytes before supplying Ready.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalFileFact {
+    pub hash: String,
+    pub size: u64,
     pub status: LocalFileStatus,
     pub verified_bytes: u64,
 }

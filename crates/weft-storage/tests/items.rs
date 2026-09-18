@@ -40,6 +40,125 @@ fn id(id: &str) -> ItemRef {
 async fn memory() -> Store {
     Store::open("sqlite::memory:").await.unwrap()
 }
+
+#[test]
+fn property_removal_and_json_null_have_distinct_command_serialization() {
+    let remove = ItemMutation::SetProperty {
+        item: temp("item"),
+        key: "value".into(),
+        value: None,
+    };
+    let set_null = ItemMutation::SetProperty {
+        item: temp("item"),
+        key: "value".into(),
+        value: Some(serde_json::Value::Null),
+    };
+    let remove_json = serde_json::to_value(&remove).unwrap();
+    let null_json = serde_json::to_value(&set_null).unwrap();
+    assert_eq!(remove_json["value"], serde_json::Value::Null);
+    assert_eq!(null_json["value"], serde_json::json!({"value": null}));
+    assert_ne!(
+        serde_json::to_vec(&remove).unwrap(),
+        serde_json::to_vec(&set_null).unwrap()
+    );
+    assert_eq!(
+        serde_json::from_value::<ItemMutation>(remove_json).unwrap(),
+        remove
+    );
+    assert_eq!(
+        serde_json::from_value::<ItemMutation>(null_json).unwrap(),
+        set_null
+    );
+    for value in [
+        serde_json::json!(false),
+        serde_json::json!(0),
+        serde_json::json!([null]),
+        serde_json::json!({"value": null}),
+    ] {
+        let mutation = ItemMutation::SetProperty {
+            item: temp("item"),
+            key: "value".into(),
+            value: Some(value),
+        };
+        assert_eq!(
+            serde_json::from_slice::<ItemMutation>(&serde_json::to_vec(&mutation).unwrap())
+                .unwrap(),
+            mutation
+        );
+    }
+}
+
+#[tokio::test]
+async fn property_removal_and_json_null_conflict_under_the_same_command_id() {
+    let store = memory().await;
+    let key = key();
+    let created = store
+        .item_mutate(&key, "seed", None, &[create("item", ItemKind::Folder)])
+        .await
+        .unwrap();
+    let item_id = &created.created_items["item"];
+    let set_null = [ItemMutation::SetProperty {
+        item: id(item_id),
+        key: "value".into(),
+        value: Some(serde_json::Value::Null),
+    }];
+    let remove = [ItemMutation::SetProperty {
+        item: id(item_id),
+        key: "value".into(),
+        value: None,
+    }];
+    store
+        .item_mutate(&key, "set-null", None, &set_null)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .item_mutate(&key, "set-null", None, &set_null)
+            .await
+            .unwrap()
+            .receipt
+            .duplicate
+    );
+    assert_eq!(
+        store.item_mutate(&key, "set-null", None, &remove).await,
+        Err(ItemError::Conflict)
+    );
+    let properties = store
+        .item_get(&key, item_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .properties;
+    assert_eq!(properties.get("value"), Some(&serde_json::Value::Null));
+
+    store
+        .item_mutate(&key, "remove", None, &remove)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .item_mutate(&key, "remove", None, &remove)
+            .await
+            .unwrap()
+            .receipt
+            .duplicate
+    );
+    assert_eq!(
+        store.item_mutate(&key, "remove", None, &set_null).await,
+        Err(ItemError::Conflict)
+    );
+    assert!(
+        !store
+            .item_get(&key, item_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .properties
+            .contains_key("value")
+    );
+    store.close().await.unwrap();
+}
+
 async fn forward(a: &Store, b: &Store, key: &ItemSpaceKey) {
     let mut after = 0;
     loop {

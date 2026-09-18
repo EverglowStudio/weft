@@ -56,7 +56,7 @@ pub(crate) async fn execute(store: &Store, command: Command) {
         }
     }
 }
-fn map_key(app: &str, workspace: &str, id: &str) -> Result<String, ConnectError> {
+pub(crate) fn map_key(app: &str, workspace: &str, id: &str) -> Result<String, ConnectError> {
     for part in [app, workspace, id] {
         if part.is_empty()
             || part.len() > 128
@@ -69,7 +69,7 @@ fn map_key(app: &str, workspace: &str, id: &str) -> Result<String, ConnectError>
     }
     Ok(format!("{app}/{workspace}/{id}"))
 }
-fn client(record: &PairingRecord) -> Result<Client, ConnectError> {
+pub(crate) fn client(record: &PairingRecord) -> Result<Client, ConnectError> {
     match &record.route {
         PairingRoute::Https => Client::peer(
             &record.base_url,
@@ -202,6 +202,7 @@ impl Owner {
 }
 
 pub(crate) struct PeerSession {
+    pub(crate) items: Arc<crate::item_sync::ItemPeerSession>,
     state: watch::Receiver<PeerStatus>,
     stop: CancellationToken,
     done: watch::Receiver<bool>,
@@ -209,6 +210,7 @@ pub(crate) struct PeerSession {
 }
 impl PeerSession {
     fn start(owner: Weak<Owner>, record: PairingRecord) -> Arc<Self> {
+        let items = crate::item_sync::ItemPeerSession::start(owner.clone(), record.clone());
         let initial = PeerStatus {
             pairing_id: record.id.clone(),
             peer: record.base_url.clone(),
@@ -224,6 +226,7 @@ impl PeerSession {
         let (complete, done) = watch::channel(!record.enabled);
         let stop = CancellationToken::new();
         let session = Arc::new(Self {
+            items,
             state,
             stop: stop.clone(),
             done,
@@ -265,6 +268,7 @@ impl PeerSession {
     }
     async fn close(&self) {
         self.stop.cancel();
+        self.items.close().await;
         let mut done = self.done.clone();
         while !*done.borrow_and_update() {
             if done.changed().await.is_err() {

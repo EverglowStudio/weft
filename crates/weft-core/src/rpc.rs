@@ -74,6 +74,9 @@ pub const STREAMING_METHODS: &[&str] = &[
     "/weft.documents.v1.DocumentService/WatchCatalog",
     "/weft.documents.v1.DocumentService/WatchPeer",
     "/weft.jobs.v1.JobService/Watch",
+    "/weft.items.v1.ItemService/Watch",
+    "/weft.items.v1.ItemService/WatchPeer",
+    "/weft.items.v1.ItemService/WatchFile",
 ];
 
 pub fn router(handler: Handler) -> connectrpc::Router {
@@ -82,7 +85,8 @@ pub fn router(handler: Handler) -> connectrpc::Router {
         handler.clone(),
         connectrpc::Router::new(),
     );
-    crate::proto::weft::jobs::v1::JobServiceExt::register(handler, router)
+    let router = crate::proto::weft::jobs::v1::JobServiceExt::register(handler.clone(), router);
+    crate::proto::weft::items::v1::ItemServiceExt::register(handler, router)
 }
 pub fn service(handler: Handler) -> Service {
     configured_service(router(handler))
@@ -92,9 +96,9 @@ pub fn configured_service(router: connectrpc::Router) -> Service {
     connectrpc::ConnectRpcService::new(router)
         .with_limits(
             connectrpc::Limits::default()
-                .with_max_request_body_size(96 * 1024)
-                .with_max_message_size(crate::documents::MAX_DOCUMENT_MESSAGE)
-                .with_element_memory_limit(crate::documents::MAX_DOCUMENT_MEMORY),
+                .with_max_request_body_size(crate::items::MAX_ITEM_MESSAGE)
+                .with_max_message_size(crate::items::MAX_ITEM_MESSAGE)
+                .with_element_memory_limit(crate::items::MAX_ITEM_MESSAGE * 2),
         )
         .with_deadline_policy(connectrpc::DeadlinePolicy::new().with_enforce_on_streams(true))
 }

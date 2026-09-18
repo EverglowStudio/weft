@@ -874,7 +874,7 @@ async fn postgres_separate_owner_watch_observes_document_commit() {
 async fn large_document_rpc_contract(client: &Client, key: &DocumentKey) {
     use buffa::Message;
 
-    const REQUEST_BYTES: usize = 96 * 1024;
+    const REQUEST_BYTES: usize = weft_core::items::MAX_ITEM_MESSAGE;
     const RESPONSE_BYTES: usize = 1024 * 1024;
     let title = format!("{}!", "题".repeat(341));
     assert_eq!(title.len(), 1024);
@@ -928,7 +928,7 @@ async fn large_document_rpc_contract(client: &Client, key: &DocumentKey) {
         &"x".repeat(REQUEST_BYTES),
     );
     let wire_len = oversized.encode_to_vec().len();
-    assert!(wire_len > REQUEST_BYTES && wire_len < RESPONSE_BYTES);
+    assert!(wire_len > REQUEST_BYTES && wire_len < REQUEST_BYTES + 1024);
     let error = client.doc_edit(oversized).await.unwrap_err();
     assert_eq!(error.code, ErrorCode::ResourceExhausted);
     // Request body errors from both Router and Port contain request; storage capacity errors do not.

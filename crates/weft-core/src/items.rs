@@ -1,0 +1,566 @@
+//! Typed Item commands and SQL queries share one actor and one Connect service.
+mod wire;
+
+use crate::{
+    ConnectError,
+    client::{Backend, Client},
+    proto::weft::items::v1 as pb,
+    rpc::Handler,
+    service::{Operation, Owner, StorageFuture},
+};
+use connectrpc::{RequestContext, Response, ServiceRequest, ServiceResult, ServiceStream};
+use futures::{StreamExt, stream::BoxStream};
+use std::{sync::Arc, time::Duration};
+use tokio::sync::{mpsc, oneshot, watch};
+use uniffi_core::async_runtime::CancellationToken;
+use weft_storage::Store;
+pub use weft_storage::items::*;
+
+pub const MAX_ITEM_MESSAGE: usize = 6 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct ApplyItems {
+    pub space: ItemSpaceKey,
+    pub command_id: String,
+    pub expected_version: Option<ItemVersion>,
+    pub mutations: Vec<ItemMutation>,
+}
+#[derive(Clone, Debug)]
+pub struct GetItem {
+    pub space: ItemSpaceKey,
+    pub item_id: String,
+}
+#[derive(Clone, Debug)]
+pub struct ListItems {
+    pub space: ItemSpaceKey,
+    /// None lists roots. Parents always requires an item ID.
+    pub item_id: Option<String>,
+    pub after: String,
+    pub limit: u32,
+}
+#[derive(Clone, Debug)]
+pub struct PageItems {
+    pub space: ItemSpaceKey,
+    pub after: u64,
+    pub limit: u32,
+}
+#[derive(Clone, Debug)]
+pub struct ImportItems {
+    pub space: ItemSpaceKey,
+    pub entries: Vec<ItemImport>,
+}
+#[derive(Clone, Debug)]
+pub struct SelectItemFile {
+    pub key: GetItem,
+    pub source_pairing_id: Option<String>,
+    pub selected: bool,
+}
+
+pub(crate) fn error(value: ItemError) -> ConnectError {
+    use ItemError::*;
+    match value {
+        InvalidKey | InvalidMutation | InvalidVersion | InvalidBatch | InvalidPage => {
+            ConnectError::invalid_argument(value.to_string())
+        }
+        NotFound => ConnectError::not_found(value.to_string()),
+        Conflict | StaleVersion => ConnectError::aborted(value.to_string()),
+        Capacity => ConnectError::resource_exhausted(value.to_string()),
+        Schema | Crdt => ConnectError::failed_precondition(value.to_string()),
+        Database => ConnectError::unavailable("item database operation failed"),
+    }
+}
+
+/// Sync tasks retain actor channels, never an Owner reference cycle.
+#[derive(Clone)]
+pub(crate) struct ItemAccess {
+    tx: mpsc::Sender<Operation>,
+    pub(crate) changed: watch::Receiver<u64>,
+    pub(crate) stop: CancellationToken,
+    stats: Arc<crate::stats::Stats>,
+}
+impl Owner {
+    pub(crate) fn item_access(&self) -> ItemAccess {
+        ItemAccess {
+            tx: self.tx.clone(),
+            changed: self.change_version.clone(),
+            stop: self.stop.clone(),
+            stats: self.stats.clone(),
+        }
+    }
+}
+impl ItemAccess {
+    pub(crate) async fn submit<T, F>(&self, write: bool, operation: F) -> Result<T, ConnectError>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a Store) -> StorageFuture<'a, Result<T, ConnectError>> + Send + 'static,
+    {
+        if self.stop.is_cancelled() || self.stats.closed.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(ConnectError::failed_precondition("owner is closed"));
+        }
+        let (reply, receive) = oneshot::channel();
+        self.tx
+            .send(Operation::Storage(Box::new(move |store| {
+                Box::pin(async move {
+                    if reply.is_closed() {
+                        return false;
+                    }
+                    let result = operation(store).await;
+                    let changed = write && result.is_ok();
+                    let _ = reply.send(result);
+                    changed
+                })
+            })))
+            .await
+            .map_err(|_| ConnectError::unavailable("owner unavailable"))?;
+        receive
+            .await
+            .map_err(|_| ConnectError::unavailable("owner unavailable"))?
+    }
+
+    pub(crate) async fn item_apply(
+        &self,
+        request: ApplyItems,
+    ) -> Result<ItemMutationResult, ConnectError> {
+        self.submit(true, move |store| {
+            Box::pin(async move {
+                store
+                    .item_mutate(
+                        &request.space,
+                        &request.command_id,
+                        request.expected_version.as_deref(),
+                        &request.mutations,
+                    )
+                    .await
+                    .map_err(error)
+            })
+        })
+        .await
+    }
+    pub(crate) async fn item_get(&self, request: GetItem) -> Result<Item, ConnectError> {
+        self.submit(false, move |store| {
+            Box::pin(async move {
+                store
+                    .item_get(&request.space, &request.item_id)
+                    .await
+                    .map_err(error)?
+                    .ok_or_else(|| error(ItemError::NotFound))
+            })
+        })
+        .await
+    }
+    pub(crate) async fn item_children(&self, request: ListItems) -> Result<ItemList, ConnectError> {
+        self.submit(false, move |store| {
+            Box::pin(async move {
+                store
+                    .item_children(
+                        &request.space,
+                        request.item_id.as_deref(),
+                        &request.after,
+                        request.limit,
+                    )
+                    .await
+                    .map_err(error)
+            })
+        })
+        .await
+    }
+    pub(crate) async fn item_parents(&self, request: ListItems) -> Result<ItemList, ConnectError> {
+        self.submit(false, move |store| {
+            Box::pin(async move {
+                let id = request
+                    .item_id
+                    .as_deref()
+                    .ok_or_else(|| error(ItemError::InvalidKey))?;
+                store
+                    .item_parents(&request.space, id, &request.after, request.limit)
+                    .await
+                    .map_err(error)
+            })
+        })
+        .await
+    }
+    pub(crate) async fn item_state(
+        &self,
+        key: ItemSpaceKey,
+    ) -> Result<ItemSpaceState, ConnectError> {
+        self.submit(false, move |store| {
+            Box::pin(async move { store.item_state(&key).await.map_err(error) })
+        })
+        .await
+    }
+    pub(crate) async fn item_page(&self, request: PageItems) -> Result<ItemRawPage, ConnectError> {
+        self.submit(false, move |store| {
+            Box::pin(async move {
+                store
+                    .item_page(&request.space, request.after, request.limit)
+                    .await
+                    .map_err(error)
+            })
+        })
+        .await
+    }
+    pub(crate) async fn item_import(
+        &self,
+        request: ImportItems,
+    ) -> Result<ItemImportResult, ConnectError> {
+        self.submit(true, move |store| {
+            Box::pin(async move {
+                store
+                    .item_import_many(&request.space, &request.entries)
+                    .await
+                    .map_err(error)
+            })
+        })
+        .await
+    }
+    pub(crate) async fn item_rebuild(
+        &self,
+        key: ItemSpaceKey,
+    ) -> Result<ItemSpaceState, ConnectError> {
+        self.submit(true, move |store| {
+            Box::pin(async move { store.item_rebuild(&key).await.map_err(error) })
+        })
+        .await
+    }
+    pub(crate) fn item_watch(
+        &self,
+        key: ItemSpaceKey,
+    ) -> BoxStream<'static, Result<ItemSpaceState, ConnectError>> {
+        let access = self.clone();
+        let mut changed = self.changed.clone();
+        let guard = self.stats.watch();
+        Box::pin(async_stream::try_stream! {
+            let _guard = guard;
+            let mut last = access.item_state(key.clone()).await?;
+            yield last.clone();
+            loop {
+                let refresh = tokio::select! { biased;
+                    _ = access.stop.cancelled() => break,
+                    value = changed.changed() => { if value.is_err() { break; } true },
+                    _ = crate::sleep(Duration::from_secs(2)) => false,
+                };
+                if refresh { last = access.item_state(key.clone()).await?; }
+                yield last.clone();
+            }
+        })
+    }
+}
+
+macro_rules! owner_method {
+    ($name:ident, $request:ty, $response:ty) => {
+        pub async fn $name(&self, request: $request) -> Result<$response, ConnectError> {
+            self.item_access().$name(request).await
+        }
+    };
+}
+impl Owner {
+    owner_method!(item_apply, ApplyItems, ItemMutationResult);
+    owner_method!(item_get, GetItem, Item);
+    owner_method!(item_children, ListItems, ItemList);
+    owner_method!(item_parents, ListItems, ItemList);
+    owner_method!(item_state, ItemSpaceKey, ItemSpaceState);
+    owner_method!(item_page, PageItems, ItemRawPage);
+    owner_method!(item_import, ImportItems, ItemImportResult);
+    owner_method!(item_rebuild, ItemSpaceKey, ItemSpaceState);
+    pub fn item_watch(
+        &self,
+        key: ItemSpaceKey,
+    ) -> BoxStream<'static, Result<ItemSpaceState, ConnectError>> {
+        self.item_access().item_watch(key)
+    }
+}
+
+macro_rules! client_method {
+    ($name:ident, $request:ty, $response:ty, $rpc:ident, $encode:ident) => {
+        pub async fn $name(&self, request: $request) -> Result<$response, ConnectError> {
+            self.run(async {
+                match &self.backend {
+                    Backend::Direct(owner) => owner.$name(request).await,
+                    Backend::Rpc(rpc) => {
+                        let service = pb::ItemServiceClient::new(
+                            rpc.transport.clone(),
+                            rpc.config()
+                                .clone()
+                                .with_default_max_message_size(MAX_ITEM_MESSAGE)
+                                .with_default_element_memory_limit(MAX_ITEM_MESSAGE * 2),
+                        );
+                        service
+                            .$rpc(
+                                wire::$encode(request)?,
+                                connectrpc::client::CallOptions::default()
+                                    .with_timeout(Duration::from_secs(30)),
+                            )
+                            .await?
+                            .into_owned()
+                            .try_into()
+                    }
+                }
+            })
+            .await
+        }
+    };
+}
+impl Client {
+    pub async fn item_file_state(&self, request: GetItem) -> Result<LocalFileState, ConnectError> {
+        self.run(async {
+            match &self.backend {
+                Backend::Direct(owner) => {
+                    owner.item_file_state(request.space, request.item_id).await
+                }
+                Backend::Rpc(rpc) => {
+                    pb::ItemServiceClient::new(rpc.transport.clone(), rpc.config().clone())
+                        .file_state(wire::get(request)?)
+                        .await?
+                        .into_owned()
+                        .try_into()
+                }
+            }
+        })
+        .await
+    }
+    pub async fn item_select_file(
+        &self,
+        request: SelectItemFile,
+    ) -> Result<LocalFileState, ConnectError> {
+        self.run(async {
+            match &self.backend {
+                Backend::Direct(owner) => {
+                    owner
+                        .item_select_file(
+                            request.key.space,
+                            request.key.item_id,
+                            request.source_pairing_id,
+                            request.selected,
+                        )
+                        .await
+                }
+                Backend::Rpc(rpc) => {
+                    pb::ItemServiceClient::new(rpc.transport.clone(), rpc.config().clone())
+                        .select_file(pb::SelectFileRequest {
+                            key: Some(wire::get(request.key)?).into(),
+                            source_pairing_id: request.source_pairing_id,
+                            selected: request.selected,
+                            ..Default::default()
+                        })
+                        .await?
+                        .into_owned()
+                        .try_into()
+                }
+            }
+        })
+        .await
+    }
+    pub fn item_watch_file(
+        &self,
+        request: GetItem,
+    ) -> BoxStream<'static, Result<LocalFileState, ConnectError>> {
+        let client = self.clone();
+        self.shared_watch(async move {
+            match &client.backend {
+                Backend::Direct(owner) => Ok(owner.item_watch_file(request.space, request.item_id)),
+                Backend::Rpc(rpc) => {
+                    let mut response = pb::ItemServiceClient::new(rpc.transport.clone(), rpc.config().clone()).watch_file(wire::get(request)?).await?;
+                    Ok(Box::pin(async_stream::try_stream! { while let Some(value) = response.message().await? { yield LocalFileState::try_from(value.to_owned_message())?; } }) as BoxStream<'static, Result<LocalFileState, ConnectError>>)
+                }
+            }
+        })
+    }
+    client_method!(
+        item_apply,
+        ApplyItems,
+        ItemMutationResult,
+        apply_with_options,
+        apply
+    );
+    client_method!(item_get, GetItem, Item, get_with_options, get);
+    client_method!(
+        item_children,
+        ListItems,
+        ItemList,
+        children_with_options,
+        list
+    );
+    client_method!(
+        item_parents,
+        ListItems,
+        ItemList,
+        parents_with_options,
+        list
+    );
+    client_method!(
+        item_state,
+        ItemSpaceKey,
+        ItemSpaceState,
+        state_with_options,
+        space
+    );
+    client_method!(item_page, PageItems, ItemRawPage, page_with_options, page);
+    client_method!(
+        item_import,
+        ImportItems,
+        ItemImportResult,
+        import_many_with_options,
+        import
+    );
+    client_method!(
+        item_rebuild,
+        ItemSpaceKey,
+        ItemSpaceState,
+        rebuild_with_options,
+        space
+    );
+
+    pub fn item_watch(
+        &self,
+        key: ItemSpaceKey,
+    ) -> BoxStream<'static, Result<ItemSpaceState, ConnectError>> {
+        let client = self.clone();
+        self.shared_watch(async move {
+            match &client.backend {
+                Backend::Direct(owner) => Ok(owner.item_watch(key)),
+                Backend::Rpc(rpc) => {
+                    let service = pb::ItemServiceClient::new(
+                        rpc.transport.clone(),
+                        rpc.config()
+                            .clone()
+                            .with_default_max_message_size(MAX_ITEM_MESSAGE)
+                            .with_default_element_memory_limit(MAX_ITEM_MESSAGE * 2),
+                    );
+                    let mut response = service.watch(wire::space(key)?).await?;
+                    Ok(Box::pin(async_stream::try_stream! {
+                        while let Some(value) = response.message().await? {
+                            yield ItemSpaceState::try_from(value.to_owned_message())?;
+                        }
+                    })
+                        as BoxStream<'static, Result<ItemSpaceState, ConnectError>>)
+                }
+            }
+        })
+    }
+}
+
+macro_rules! handler_method {
+    ($name:ident, $request:ty, $response:ty, $client:ident) => {
+        async fn $name(
+            &self,
+            ctx: RequestContext,
+            request: ServiceRequest<'_, $request>,
+        ) -> ServiceResult<$response> {
+            let request = request.to_owned_message().try_into()?;
+            Ok(Response::new(
+                self.client(&ctx)
+                    .await?
+                    .$client(request)
+                    .await?
+                    .try_into()?,
+            ))
+        }
+    };
+}
+#[allow(refining_impl_trait)]
+impl pb::ItemService for Handler {
+    async fn file_state(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, pb::ItemKey>,
+    ) -> ServiceResult<pb::LocalFileState> {
+        Ok(Response::new(
+            self.client(&ctx)
+                .await?
+                .item_file_state(request.to_owned_message().try_into()?)
+                .await?
+                .try_into()?,
+        ))
+    }
+    async fn select_file(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, pb::SelectFileRequest>,
+    ) -> ServiceResult<pb::LocalFileState> {
+        self.require_local(&ctx)?;
+        let request = request.to_owned_message();
+        let key = request
+            .key
+            .into_option()
+            .ok_or_else(|| ConnectError::invalid_argument("file Item key is required"))?
+            .try_into()?;
+        Ok(Response::new(
+            self.client(&ctx)
+                .await?
+                .item_select_file(SelectItemFile {
+                    key,
+                    source_pairing_id: request.source_pairing_id,
+                    selected: request.selected,
+                })
+                .await?
+                .try_into()?,
+        ))
+    }
+    async fn watch_file(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, pb::ItemKey>,
+    ) -> ServiceResult<ServiceStream<pb::LocalFileState>> {
+        let mut states = self
+            .client(&ctx)
+            .await?
+            .item_watch_file(request.to_owned_message().try_into()?);
+        Ok(Response::new(Box::pin(
+            async_stream::try_stream! { while let Some(value) = states.next().await { yield pb::LocalFileState::try_from(value?)?; } },
+        )
+            as ServiceStream<pb::LocalFileState>))
+    }
+    handler_method!(apply, pb::ApplyRequest, pb::MutationResult, item_apply);
+    handler_method!(get, pb::ItemKey, pb::Item, item_get);
+    handler_method!(children, pb::ListRequest, pb::ItemList, item_children);
+    handler_method!(parents, pb::ListRequest, pb::ItemList, item_parents);
+    handler_method!(state, pb::ItemSpaceKey, pb::SpaceState, item_state);
+    handler_method!(page, pb::PageRequest, pb::RawPage, item_page);
+    handler_method!(
+        import_many,
+        pb::ImportRequest,
+        pb::ImportResult,
+        item_import
+    );
+    handler_method!(rebuild, pb::ItemSpaceKey, pb::SpaceState, item_rebuild);
+
+    async fn watch(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, pb::ItemSpaceKey>,
+    ) -> ServiceResult<ServiceStream<pb::SpaceState>> {
+        let mut states = self
+            .client(&ctx)
+            .await?
+            .item_watch(request.to_owned_message().try_into()?);
+        Ok(Response::new(Box::pin(async_stream::try_stream! {
+            while let Some(value) = states.next().await { yield pb::SpaceState::try_from(value?)?; }
+        }) as ServiceStream<pb::SpaceState>))
+    }
+    async fn pair(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, crate::proto::weft::documents::v1::PairRequest>,
+    ) -> ServiceResult<crate::proto::weft::documents::v1::PeerStatus> {
+        self.require_local(&ctx)?;
+        Ok(Response::new(
+            self.client(&ctx)
+                .await?
+                .item_pair(request.to_owned_message())
+                .await?,
+        ))
+    }
+    async fn watch_peer(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, crate::proto::weft::documents::v1::PeerRequest>,
+    ) -> ServiceResult<ServiceStream<crate::proto::weft::documents::v1::PeerStatus>> {
+        self.require_local(&ctx)?;
+        Ok(Response::new(
+            self.client(&ctx)
+                .await?
+                .item_watch_peer(request.to_owned_message()),
+        ))
+    }
+}

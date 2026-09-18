@@ -13,10 +13,15 @@ pub mod file_http;
 pub mod file_reads;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod files;
+pub mod item_files;
+pub mod item_sync;
+pub mod items;
 pub mod job_rpc;
 pub mod jobs;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod lan;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod managed_files;
 pub mod port;
 pub mod rpc;
 #[cfg(not(target_arch = "wasm32"))]
@@ -71,3 +76,4 @@ where
     }
 }
 pub use connectrpc::{ConnectError, ErrorCode};
+pub use uniffi_core::async_runtime::CancellationToken;

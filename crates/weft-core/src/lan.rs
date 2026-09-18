@@ -66,6 +66,10 @@ impl AccessConfig {
     pub fn file_http(&self) -> Option<FileHttp> {
         self.files.as_ref().map(|files| files.http.clone())
     }
+    /// Attach this same CAS to Owner before serving it. HTTP only reads published blobs.
+    pub fn file_store(&self) -> Option<crate::files::FileStore> {
+        self.files.as_ref().map(|files| files.store.clone())
+    }
 }
 
 impl LanConfig {
@@ -98,6 +102,9 @@ impl LanConfig {
 
     pub fn file_http(&self) -> Option<FileHttp> {
         self.access.file_http()
+    }
+    pub fn file_store(&self) -> Option<crate::files::FileStore> {
+        self.access.file_store()
     }
 }
 

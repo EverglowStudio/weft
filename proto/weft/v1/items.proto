@@ -1,0 +1,71 @@
+syntax = "proto3";
+package weft.items.v1;
+import "weft/v1/documents.proto";
+
+// Metadata and Loro updates use the same generated Connect service on every host.
+service ItemService {
+  rpc Apply(ApplyRequest) returns (MutationResult);
+  rpc Get(ItemKey) returns (Item);
+  rpc Children(ListRequest) returns (ItemList);
+  rpc Parents(ListRequest) returns (ItemList);
+  rpc State(ItemSpaceKey) returns (SpaceState);
+  rpc Page(PageRequest) returns (RawPage);
+  rpc ImportMany(ImportRequest) returns (ImportResult);
+  rpc Watch(ItemSpaceKey) returns (stream SpaceState);
+  rpc Rebuild(ItemSpaceKey) returns (SpaceState);
+  rpc Pair(weft.documents.v1.PairRequest) returns (weft.documents.v1.PeerStatus);
+  rpc WatchPeer(weft.documents.v1.PeerRequest) returns (stream weft.documents.v1.PeerStatus);
+  rpc FileState(ItemKey) returns (LocalFileState);
+  rpc SelectFile(SelectFileRequest) returns (LocalFileState);
+  rpc WatchFile(ItemKey) returns (stream LocalFileState);
+}
+
+message ItemSpaceKey { string app_id = 1; string workspace_id = 2; }
+message ItemKey { ItemSpaceKey space = 1; string id = 2; }
+message PeerVersion { uint64 peer_id = 1; uint32 counter = 2; }
+message SpaceState {
+  ItemSpaceKey key = 1;
+  uint64 peer_id = 2;
+  uint64 head = 3;
+  repeated PeerVersion applied_version = 4;
+  uint32 pending = 5;
+  uint64 item_count = 6;
+  uint64 edge_count = 7;
+}
+message ItemFile { string hash = 1; uint64 size = 2; string media_type = 3; }
+message ItemSummary { string id = 1; string kind = 2; string title = 3; ItemFile file = 4; bool alive = 5; }
+message Item { ItemSummary summary = 1; string properties_json = 2; optional string body = 3; }
+message ItemEdge { string id = 1; string parent = 2; string child = 3; bool alive = 4; bool visible = 5; string properties_json = 6; }
+message ItemEntry { ItemSummary item = 1; ItemEdge edge = 2; }
+message ItemList { repeated ItemEntry entries = 1; string through = 2; bool has_more = 3; }
+message ListRequest { ItemSpaceKey space = 1; string item_id = 2; string after = 3; uint32 limit = 4; }
+
+// The mutation union is the versioned Rust ItemMutation JSON representation.
+// Only metadata commands use JSON; raw CRDT updates remain protobuf bytes.
+// has_expected_version distinguishes an empty initial frontier from no precondition.
+message ApplyRequest {
+  ItemSpaceKey space = 1;
+  string command_id = 2;
+  bool has_expected_version = 3;
+  repeated PeerVersion expected_version = 4;
+  string mutations_json = 5;
+}
+message BatchReceipt { bool durable = 1; bool applied = 2; bool duplicate = 3; string batch_id = 4; uint64 sequence = 5; }
+message CreatedId { string temp_id = 1; string id = 2; }
+message MutationResult { SpaceState state = 1; BatchReceipt receipt = 2; repeated CreatedId created_items = 3; repeated CreatedId created_edges = 4; }
+message ImportEntry { string batch_id = 1; bytes update = 2; }
+message ImportRequest { ItemSpaceKey space = 1; repeated ImportEntry entries = 2; }
+message ImportResult { SpaceState state = 1; repeated BatchReceipt receipts = 2; }
+message Batch { uint64 sequence = 1; string batch_id = 2; bytes update = 3; }
+message PageRequest { ItemSpaceKey space = 1; uint64 after = 2; uint32 limit = 3; }
+message RawPage { SpaceState state = 1; uint64 through = 2; repeated Batch entries = 3; }
+// Node-local selection and verified availability never enter the CRDT journal.
+message LocalFileState {
+  string item_id = 1;
+  string hash = 2;
+  optional string source_pairing_id = 3;
+  bool selected = 4;
+  string status = 5;
+  uint64 verified_bytes = 6;
+}
+message SelectFileRequest { ItemKey key = 1; optional string source_pairing_id = 2; bool selected = 3; }

@@ -22,6 +22,10 @@ pub(crate) enum Operation {
 
 pub struct Owner {
     #[cfg(not(target_arch = "wasm32"))]
+    managed_files: Mutex<Option<Arc<crate::managed_files::ManagedFiles>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    item_file_runtime: Mutex<Option<Arc<crate::item_files::ItemFileRuntime>>>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) job_store: crate::jobs::JobStore<'static>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) job_runtime: tokio::sync::Mutex<Option<crate::jobs::JobRuntime>>,
@@ -100,6 +104,10 @@ impl Owner {
         });
         let owner = Arc::new(Self {
             #[cfg(not(target_arch = "wasm32"))]
+            managed_files: Mutex::new(None),
+            #[cfg(not(target_arch = "wasm32"))]
+            item_file_runtime: Mutex::new(None),
+            #[cfg(not(target_arch = "wasm32"))]
             job_store,
             #[cfg(not(target_arch = "wasm32"))]
             job_runtime: Default::default(),
@@ -168,7 +176,33 @@ impl Owner {
     pub async fn close(&self) -> Result<(), ConnectError> {
         self.stats.closed.store(true, Ordering::Relaxed);
         #[cfg(not(target_arch = "wasm32"))]
+        let selections = {
+            let selections = self.item_file_runtime.lock().unwrap().clone();
+            if let Some(runtime) = &selections {
+                runtime.begin_close();
+            }
+            selections
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let files = {
+            let files = self.managed_files.lock().unwrap().clone();
+            if let Some(files) = &files {
+                files.begin_close();
+            }
+            files
+        };
+        #[cfg(not(target_arch = "wasm32"))]
         let worker_error = self.close_job_workers().await.err();
+        #[cfg(not(target_arch = "wasm32"))]
+        let selection_error = match selections {
+            Some(runtime) => runtime.close().await.err(),
+            None => None,
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let file_error = match files {
+            Some(files) => files.close().await.err(),
+            None => None,
+        };
         self.stop.cancel();
         self.close_document_peers().await;
         let mut done = self.done.clone();
@@ -186,12 +220,77 @@ impl Owner {
         if let Some(error) = worker_error {
             return Err(error);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if file_error.is_some() {
+            return Err(ConnectError::unavailable("file worker shutdown failed"));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(error) = selection_error {
+            return Err(error);
+        }
         result
     }
 }
 impl Drop for Owner {
     fn drop(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(runtime) = self.item_file_runtime.get_mut().unwrap().as_ref() {
+            runtime.begin_close();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(files) = self.managed_files.get_mut().unwrap().as_ref() {
+            files.begin_close();
+        }
         self.stop.cancel();
+    }
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl Owner {
+    /// Attach the node's CAS once. Open FileStore on a blocking worker before calling this.
+    pub fn attach_files(&self, store: crate::files::FileStore) -> Result<(), ConnectError> {
+        let mut slot = self.managed_files.lock().unwrap();
+        let mut selections = self.item_file_runtime.lock().unwrap();
+        self.ensure_open()?;
+        if slot.is_some() {
+            return Err(ConnectError::already_exists("files already attached"));
+        }
+        let files = Arc::new(crate::managed_files::ManagedFiles::new(store));
+        *selections = Some(Arc::new(crate::item_files::ItemFileRuntime::start(
+            self,
+            files.clone(),
+        )));
+        *slot = Some(files);
+        Ok(())
+    }
+    pub fn files(&self) -> Result<Arc<crate::managed_files::ManagedFiles>, ConnectError> {
+        let slot = self.managed_files.lock().unwrap();
+        self.ensure_open()?;
+        slot.clone()
+            .ok_or_else(|| ConnectError::failed_precondition("files are not attached"))
+    }
+    /// Hosts select this failure signal alongside their listener and shutdown signal.
+    /// Call after attach_files; normal shutdown and an unconfigured CAS remain pending.
+    pub async fn item_file_worker_failure(&self) -> ConnectError {
+        let mut failure = self
+            .item_file_runtime
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|runtime| runtime.failure());
+        if let Some(failure) = failure.as_mut() {
+            loop {
+                if let Some(error) = failure.borrow_and_update().clone() {
+                    return error;
+                }
+                if failure.changed().await.is_err() {
+                    if !self.stats.closed.load(Ordering::Relaxed) && !self.stop.is_cancelled() {
+                        return ConnectError::unavailable("Item file worker stopped unexpectedly");
+                    }
+                    break;
+                }
+            }
+        }
+        futures::future::pending().await
     }
 }
 fn closed() -> ConnectError {
