@@ -1,6 +1,6 @@
 [workspace]
 members = ["crates/weft-core", "crates/weft-storage", "crates/weft-ui"]
-exclude = ["vendor/sqlite-wasm-vfs"]
+exclude = ["vendor/sqlite-wasm-vfs", "uniffi-rs", "connect-rust", "loro"]
 resolver = "3"
 
 [workspace.package]
@@ -11,9 +11,10 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
-uniffi_core = { git = "https://github.com/EverglowStudio/uniffi-rs.git", rev = "da4202d47a2f9124b8e2909879e2994a04ed3b2e", features = ["async-runtime", "tokio", "wasm-unstable-single-threaded"] }
-connectrpc = { git = "https://github.com/EverglowStudio/connect-rust.git", rev = "290175e3458fad86ffc11b4966a04bd24d7093bf", default-features = false, features = ["json"] }
-connectrpc-build = { git = "https://github.com/EverglowStudio/connect-rust.git", rev = "290175e3458fad86ffc11b4966a04bd24d7093bf" }
+uniffi_core = { path = "uniffi-rs/uniffi_core", features = ["async-runtime", "tokio", "wasm-unstable-single-threaded"] }
+connectrpc = { path = "connect-rust/connectrpc", default-features = false, features = ["json"] }
+connectrpc-build = { path = "connect-rust/connectrpc-build" }
+loro = { path = "loro/crates/loro", default-features = false }
 buffa = { version = "0.9.2", default-features = false, features = ["std", "fast-utf8", "json"] }
 bytes = "1"
 http = "1"

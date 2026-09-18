@@ -199,15 +199,49 @@ pub async fn serve_lan(
     stop: CancellationToken,
     config: LanConfig,
 ) -> io::Result<()> {
-    serve_authenticated(listener, owner, stop, config.access, Some(config.tls)).await
+    serve_lan_service(
+        listener,
+        crate::rpc::service(Handler::Owner {
+            owner,
+            allow_proxy: false,
+        }),
+        stop,
+        config,
+    )
+    .await
+}
+pub async fn serve_ssh_loopback(
+    listener: TcpListener,
+    owner: Arc<Owner>,
+    stop: CancellationToken,
+    access: AccessConfig,
+) -> io::Result<()> {
+    serve_ssh_loopback_service(
+        listener,
+        crate::rpc::service(Handler::Owner {
+            owner,
+            allow_proxy: false,
+        }),
+        stop,
+        access,
+    )
+    .await
+}
+pub async fn serve_lan_service(
+    listener: TcpListener,
+    service: crate::rpc::Service,
+    stop: CancellationToken,
+    config: LanConfig,
+) -> io::Result<()> {
+    serve_authenticated(listener, service, stop, config.access, Some(config.tls)).await
 }
 
 /// Authenticated loopback HTTP entry point for a Caddy HTTPS reverse proxy upstream or SSH tunnel target.
 /// This function neither detects SSH nor terminates TLS; the reverse proxy handles public HTTPS.
 /// Reject non-loopback listeners even when called directly without the server CLI.
-pub async fn serve_ssh_loopback(
+pub async fn serve_ssh_loopback_service(
     listener: TcpListener,
-    owner: Arc<Owner>,
+    service: crate::rpc::Service,
     stop: CancellationToken,
     access: AccessConfig,
 ) -> io::Result<()> {
@@ -217,12 +251,12 @@ pub async fn serve_ssh_loopback(
             "authenticated HTTP requires a loopback listener",
         ));
     }
-    serve_authenticated(listener, owner, stop, access, None).await
+    serve_authenticated(listener, service, stop, access, None).await
 }
 
 async fn serve_authenticated(
     listener: TcpListener,
-    owner: Arc<Owner>,
+    service: crate::rpc::Service,
     stop: CancellationToken,
     access: AccessConfig,
     tls: Option<Arc<rustls::ServerConfig>>,
@@ -238,7 +272,7 @@ async fn serve_authenticated(
                 let (stream, _) = match accepted { Ok(value) => value, Err(error) => break Err(error) };
                 let acceptor = acceptor.clone();
                 let cancelled = stop.clone();
-                let owner = owner.clone();
+                let service = service.clone();
                 let access = access.clone();
                 connections.spawn(async move {
                     if let Some(acceptor) = acceptor {
@@ -249,9 +283,9 @@ async fn serve_authenticated(
                                 match handshake { Ok(Ok(stream)) => stream, _ => return }
                             }
                         };
-                        serve_connection(stream, owner, cancelled, access).await;
+                        serve_connection(stream, service, cancelled, access).await;
                     } else {
-                        serve_connection(stream, owner, cancelled, access).await;
+                        serve_connection(stream, service, cancelled, access).await;
                     }
                 });
             }
@@ -273,13 +307,13 @@ async fn serve_authenticated(
 
 async fn serve_connection<S>(
     stream: S,
-    owner: Arc<Owner>,
+    service: crate::rpc::Service,
     cancelled: CancellationToken,
     access: AccessConfig,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let service = authenticated(owner, access);
+    let service = authenticated(service, access);
     let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
     let connection =
         builder.serve_connection(TokioIo::new(stream), TowerToHyperService::new(service));
@@ -294,7 +328,7 @@ async fn serve_connection<S>(
 }
 
 fn authenticated(
-    owner: Arc<Owner>,
+    service: crate::rpc::Service,
     config: AccessConfig,
 ) -> tower::util::BoxCloneService<
     http::Request<hyper::body::Incoming>,
@@ -303,7 +337,7 @@ fn authenticated(
 > {
     tower::util::BoxCloneService::new(tower::service_fn(
         move |request: http::Request<hyper::body::Incoming>| {
-            let owner = owner.clone();
+            let service = service.clone();
             let config = config.clone();
             async move {
                 let file_route = request.uri().path().starts_with(FILE_HTTP_PREFIX);
@@ -356,13 +390,7 @@ fn authenticated(
                             None => error_response(StatusCode::NOT_FOUND, br#"{"code":"unimplemented","message":"file service is not enabled"}"#),
                         }
                     } else {
-                        // The coordinating agent registers public routes such as Counter/DocumentService through rpc::service.
-                        crate::rpc::service(Handler::Owner {
-                            owner,
-                            allow_proxy: false,
-                        })
-                        .call(request)
-                        .await?
+                        service.clone().call(request).await?
                     };
                     response.map(file_http::connect_body)
                 };

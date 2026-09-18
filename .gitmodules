@@ -1,0 +1,9 @@
+[submodule "uniffi-rs"]
+	path = uniffi-rs
+	url = https://github.com/EverglowStudio/uniffi-rs.git
+[submodule "connect-rust"]
+	path = connect-rust
+	url = https://github.com/EverglowStudio/connect-rust.git
+[submodule "loro"]
+	path = loro
+	url = https://github.com/EverglowStudio/loro.git

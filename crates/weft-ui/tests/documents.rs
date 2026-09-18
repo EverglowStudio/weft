@@ -63,6 +63,10 @@ async fn same_client_two_sessions_observe_edits_and_close_independently() {
         .unwrap();
     ready(&first).await;
     ready(&second).await;
+    let independent = DocumentUiSession::create(client.clone(), key("trove"))
+        .await
+        .unwrap();
+    let untouched = ready(&independent).await.snapshot.unwrap();
     let mut dropped_reader = first.states();
     dropped_reader.next().await.unwrap();
     drop(dropped_reader);
@@ -97,11 +101,16 @@ async fn same_client_two_sessions_observe_edits_and_close_independently() {
         client.doc_query(key("aster")).await.unwrap().text,
         "继续编辑"
     );
-    assert_eq!(client.query(0, 0).await.unwrap().value, 0);
+    let unchanged = client.doc_query(key("trove")).await.unwrap();
+    assert_eq!(unchanged.head, untouched.head);
+    assert_eq!(unchanged.version, untouched.version);
+    assert_eq!(unchanged.text, untouched.text);
+    assert_eq!(current(&independent).await.phase, UiPhase::Ready);
     let mut final_reader = first.states();
     assert_eq!(final_reader.next().await.unwrap().phase, UiPhase::Closed);
     assert!(final_reader.next().await.is_none());
     second.close().await.unwrap();
+    independent.close().await.unwrap();
     assert_eq!(client.stats.watches.load(Ordering::Relaxed), 0);
     assert_eq!(owner.stats.watches.load(Ordering::Relaxed), 0);
     assert_eq!(client.stats.calls.load(Ordering::Relaxed), 0);

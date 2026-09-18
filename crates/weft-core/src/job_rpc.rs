@@ -111,7 +111,7 @@ impl Owner {
     }
     pub async fn job_node(&self, _: NodeRequest) -> Result<NodeInfo, ConnectError> {
         Ok(NodeInfo {
-            node_id: self.query(0).await?.owner_id,
+            node_id: self.identity().to_owned(),
             ..Default::default()
         })
     }
@@ -214,7 +214,7 @@ impl Owner {
         let owner = self.clone();
         Box::pin(async_stream::try_stream! {
             let _guard = owner.stats.watch();
-            let mut changed = owner.replica_changed.clone();
+            let mut changed = owner.change_version.clone();
             #[cfg(not(target_arch = "wasm32"))]
             let mut local = owner.job_store.subscribe().map_err(error)?;
             #[cfg(not(target_arch = "wasm32"))]

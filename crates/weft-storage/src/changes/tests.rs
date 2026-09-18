@@ -13,7 +13,12 @@ async fn committed_notify_rollback_and_listener_gap_resync() {
     Store::migrate(&url).await.unwrap();
     let store = Store::open(&url).await.unwrap();
     let mut changes = store.changes().await.unwrap();
-    let initial = store.query().await.unwrap();
+    let key = crate::documents::DocumentKey {
+        app_id: "platform".into(),
+        workspace_id: uuid::Uuid::new_v4().to_string(),
+        document_id: "notifications".into(),
+    };
+    let initial = store.doc_snapshot(&key).await.unwrap();
     let timeout = Duration::from_secs(3);
     assert!(
         tokio::time::timeout(Duration::from_millis(150), changes.changed())
@@ -23,7 +28,7 @@ async fn committed_notify_rollback_and_listener_gap_resync() {
 
     let connection = Database::connect(&url).await.unwrap();
     let transaction = connection.begin().await.unwrap();
-    notify(&transaction).await.unwrap();
+    notify_changed(&transaction).await.unwrap();
     // Notifications are invisible before commit and remain invisible after rollback.
     assert!(
         tokio::time::timeout(Duration::from_millis(100), changes.changed())
@@ -38,15 +43,26 @@ async fn committed_notify_rollback_and_listener_gap_resync() {
     );
 
     let id = uuid::Uuid::new_v4().to_string();
-    let receipt = store.add(id.clone(), 1, 1024).await.unwrap();
+    let receipt = store
+        .doc_edit(&key, &id, &initial.applied_version, "one", "")
+        .await
+        .unwrap();
     tokio::time::timeout(timeout, changes.changed())
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(store.query().await.unwrap(), receipt);
-    assert_eq!(receipt.revision, initial.revision + 1);
-    store.add(id.clone(), 1, 1024).await.unwrap();
-    assert!(store.add(id, 2, 1024).await.is_err());
+    assert_eq!(store.doc_snapshot(&key).await.unwrap(), receipt.snapshot);
+    assert_eq!(receipt.snapshot.head, initial.head + 1);
+    store
+        .doc_edit(&key, &id, &initial.applied_version, "one", "")
+        .await
+        .unwrap();
+    assert!(
+        store
+            .doc_edit(&key, &id, &initial.applied_version, "conflict", "")
+            .await
+            .is_err()
+    );
     assert!(
         tokio::time::timeout(Duration::from_millis(100), changes.changed())
             .await
@@ -79,7 +95,13 @@ async fn committed_notify_rollback_and_listener_gap_resync() {
         .unwrap();
     // Commit after terminating the connection, then drive the receive loop to restore LISTEN; this commit has no notification to replay.
     let missed = store
-        .add(uuid::Uuid::new_v4().to_string(), 3, 1024)
+        .doc_edit(
+            &key,
+            &uuid::Uuid::new_v4().to_string(),
+            &receipt.snapshot.applied_version,
+            "missed",
+            "",
+        )
         .await
         .unwrap();
     if tokio::time::timeout(timeout, changes.changed())
@@ -92,16 +114,22 @@ async fn committed_notify_rollback_and_listener_gap_resync() {
             .unwrap()
             .unwrap();
     }
-    assert_eq!(store.query().await.unwrap(), missed);
+    assert_eq!(store.doc_snapshot(&key).await.unwrap(), missed.snapshot);
     let next = store
-        .add(uuid::Uuid::new_v4().to_string(), 5, 1024)
+        .doc_edit(
+            &key,
+            &uuid::Uuid::new_v4().to_string(),
+            &missed.snapshot.applied_version,
+            "next",
+            "",
+        )
         .await
         .unwrap();
     tokio::time::timeout(timeout, changes.changed())
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(store.query().await.unwrap(), next);
+    assert_eq!(store.doc_snapshot(&key).await.unwrap(), next.snapshot);
     drop(changes);
     connection.close().await.unwrap();
     tokio::time::timeout(timeout, store.close())

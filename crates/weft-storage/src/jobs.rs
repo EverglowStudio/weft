@@ -355,7 +355,7 @@ impl JobStore<'_> {
     /// The persistent database identity; all workers on this database should use it as their target node.
     /// NAS and cloud databases each retain their own identity.
     pub async fn node_id(&self) -> Result<String, JobError> {
-        let row = db!(crate::entities::counter::Entity::find_by_id(1).one(&*self.connection))?
+        let row = db!(crate::entities::metadata::Entity::find_by_id(1).one(&*self.connection))?
             .ok_or(JobError::Schema)?;
         Ok(row.owner_id)
     }
@@ -827,7 +827,7 @@ fn snapshot(row: entity::Model) -> Result<JobSnapshot, JobError> {
 async fn notify(connection: &impl ConnectionTrait) -> Result<(), JobError> {
     #[cfg(all(feature = "postgres", not(target_arch = "wasm32")))]
     if connection.get_database_backend() == DbBackend::Postgres {
-        crate::changes::notify(connection).await?;
+        crate::notify_changed(connection).await?;
     }
     let _ = connection;
     Ok(())

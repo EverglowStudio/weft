@@ -7,7 +7,7 @@ use crate::StoreError;
 use sea_orm::sqlx::{PgPool, postgres::PgListener};
 
 #[cfg(all(feature = "postgres", not(target_arch = "wasm32")))]
-pub(crate) const CHANNEL: &str = "weft_counter_changed";
+pub(crate) const CHANNEL: &str = "weft_storage_changed";
 
 pub struct Changes {
     #[cfg(all(feature = "postgres", not(target_arch = "wasm32")))]
@@ -74,17 +74,20 @@ async fn listen(pool: &PgPool) -> Result<PgListener, StoreError> {
     Ok(listener)
 }
 
-#[cfg(all(feature = "postgres", not(target_arch = "wasm32")))]
-pub(crate) async fn notify(connection: &impl sea_orm::ConnectionTrait) -> Result<(), StoreError> {
-    use sea_orm::sea_query::{Alias, Expr, Func, Query};
-    // Build the database function name through SeaQuery and bind channel/payload values; do not concatenate SQL.
-    connection
-        .execute(
-            Query::select().expr(
+/// Notify through the caller's transaction; PostgreSQL publishes only on commit.
+/// SQLite uses its sole database actor's local notifications.
+pub async fn notify_changed(connection: &impl sea_orm::ConnectionTrait) -> Result<(), StoreError> {
+    #[cfg(all(feature = "postgres", not(target_arch = "wasm32")))]
+    if connection.get_database_backend() == sea_orm::DbBackend::Postgres {
+        use sea_orm::sea_query::{Alias, Expr, Func, Query};
+        connection
+            .execute(Query::select().expr(
                 Func::cust(Alias::new("pg_notify")).args([Expr::val(CHANNEL), Expr::val("")]),
-            ),
-        )
-        .await?;
+            ))
+            .await?;
+    }
+    #[cfg(not(all(feature = "postgres", not(target_arch = "wasm32"))))]
+    let _ = connection;
     Ok(())
 }
 

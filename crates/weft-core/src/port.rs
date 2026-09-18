@@ -23,20 +23,6 @@ const MAX_FRAME: usize = 104 * 1024;
 const MAX_REQUEST: usize = 96 * 1024;
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
-// Matches the server-streaming methods currently supported by CounterService; used only for resource accounting.
-fn is_server_streaming(path: &str) -> bool {
-    matches!(
-        path,
-        "/weft.v1.CounterService/Watch"
-            | "/weft.v1.CounterService/ReplicaWatch"
-            | "/weft.v1.CounterService/SyncWatch"
-            | "/weft.documents.v1.DocumentService/Watch"
-            | "/weft.documents.v1.DocumentService/WatchCatalog"
-            | "/weft.documents.v1.DocumentService/WatchPeer"
-            | "/weft.jobs.v1.JobService/Watch"
-    )
-}
-
 #[derive(Serialize, Deserialize)]
 struct Packet {
     generation: u32,
@@ -90,19 +76,23 @@ pub struct Endpoint {
     pub stats: Arc<Stats>,
     state: Mutex<State>,
     outgoing: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
-    handler: Option<Handler>,
+    service: Option<crate::rpc::Service>,
+    streaming_methods: &'static [&'static str],
 }
 impl Endpoint {
     pub fn new(
         owner: Option<Arc<Owner>>,
         generation: u32,
     ) -> Result<(Arc<Self>, mpsc::Receiver<Vec<u8>>), ConnectError> {
-        Self::with_handler(
-            owner.map(|owner| Handler::Owner {
-                owner,
-                allow_proxy: true,
+        Self::with_service(
+            owner.map(|owner| {
+                crate::rpc::service(Handler::Owner {
+                    owner,
+                    allow_proxy: true,
+                })
             }),
             generation,
+            crate::rpc::STREAMING_METHODS,
         )
     }
     /// Create a server endpoint for a system bridge without a database; forward all calls through the existing Rust Client.
@@ -110,11 +100,16 @@ impl Endpoint {
         client: Client,
         generation: u32,
     ) -> Result<(Arc<Self>, mpsc::Receiver<Vec<u8>>), ConnectError> {
-        Self::with_handler(Some(Handler::Client(client)), generation)
+        Self::with_service(
+            Some(crate::rpc::service(Handler::Client(client))),
+            generation,
+            crate::rpc::STREAMING_METHODS,
+        )
     }
-    fn with_handler(
-        handler: Option<Handler>,
+    pub fn with_service(
+        service: Option<crate::rpc::Service>,
         generation: u32,
+        streaming_methods: &'static [&'static str],
     ) -> Result<(Arc<Self>, mpsc::Receiver<Vec<u8>>), ConnectError> {
         if generation == 0 {
             return Err(ConnectError::invalid_argument("generation must be nonzero"));
@@ -133,13 +128,14 @@ impl Endpoint {
                     lost: false,
                 }),
                 outgoing: Mutex::new(Some(outgoing)),
-                handler,
+                service,
+                streaming_methods,
             }),
             receiver,
         ))
     }
     pub fn is_client(&self) -> bool {
-        self.handler.is_none()
+        self.service.is_none()
     }
     fn send(&self, id: u32, frame: Wire) -> Result<(), ConnectError> {
         let bytes = postcard::to_allocvec(&Packet {
@@ -184,7 +180,7 @@ impl Endpoint {
                 headers,
                 body,
             } => {
-                let Some(handler) = self.handler.clone() else {
+                let Some(service) = self.service.clone() else {
                     return Err(ConnectError::invalid_argument(
                         "request sent to client-only endpoint",
                     ));
@@ -228,14 +224,14 @@ impl Endpoint {
                         ServerSlot {
                             stop: stop.clone(),
                             credit: credit.clone(),
-                            streaming: is_server_streaming(request.uri().path()),
+                            streaming: self.streaming_methods.contains(&request.uri().path()),
                         },
                     );
                 }
                 let endpoint = self.clone();
                 crate::spawn(async move {
                     let work = async {
-                        let response = crate::rpc::service(handler).oneshot(request).await.unwrap();
+                        let response = service.oneshot(request).await.unwrap();
                         let (parts, mut body) = response.into_parts();
                         endpoint.send(
                             id,
@@ -462,7 +458,7 @@ impl Endpoint {
                     head: Some(head_tx),
                     body: body_tx,
                     done: done_tx,
-                    streaming: is_server_streaming(parts.uri.path()),
+                    streaming: self.streaming_methods.contains(&parts.uri.path()),
                     cancelling: false,
                     available_credit: CREDITS,
                 },
@@ -673,6 +669,7 @@ fn disconnected() -> ConnectError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{client::Client, proto::weft::documents::v1::DocumentKey, service::Owner};
     use futures::StreamExt;
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -700,13 +697,19 @@ mod tests {
             }
         });
         let client = Client::port(caller.clone());
-        let mut counter = client.watch(0, 0);
-        let mut replica = client.replica_watch("port-metrics");
-        let mut sync = client.sync_watch("port-metrics");
+        let key = |id: &str| DocumentKey {
+            app_id: "port-tests".into(),
+            workspace_id: "port-metrics".into(),
+            document_id: id.into(),
+            ..Default::default()
+        };
+        let mut first = client.doc_watch(key("first"));
+        let mut second = client.doc_watch(key("second"));
+        let mut third = client.doc_watch(key("third"));
         tokio::time::timeout(Duration::from_secs(3), async {
-            counter.next().await.unwrap().unwrap();
-            replica.next().await.unwrap().unwrap();
-            sync.next().await.unwrap().unwrap();
+            first.next().await.unwrap().unwrap();
+            second.next().await.unwrap().unwrap();
+            third.next().await.unwrap().unwrap();
         })
         .await
         .unwrap();
@@ -718,8 +721,34 @@ mod tests {
             assert_eq!(endpoint.active_calls(), 3);
         }
 
+        let (entered, waiting) = oneshot::channel();
+        let (release, resumed) = oneshot::channel();
+        let blocker_owner = owner.clone();
+        let blocker = tokio::spawn(async move {
+            blocker_owner
+                .storage(move |store| {
+                    Box::pin(async move {
+                        entered.send(()).unwrap();
+                        resumed.await.unwrap();
+                        store
+                            .doc_snapshot(&weft_storage::documents::DocumentKey {
+                                app_id: "port-tests".into(),
+                                workspace_id: "port-metrics".into(),
+                                document_id: "actor-barrier".into(),
+                            })
+                            .await
+                            .map_err(crate::documents::error)
+                    })
+                })
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(3), waiting)
+            .await
+            .unwrap()
+            .unwrap();
         let query_client = client.clone();
-        let query = tokio::spawn(async move { query_client.query(30_000, 0).await });
+        let query_key = key("queued-query");
+        let query = tokio::spawn(async move { query_client.doc_query(query_key).await });
         tokio::time::timeout(Duration::from_secs(3), async {
             while caller.active_calls() != 4 || server.active_calls() != 4 {
                 tokio::task::yield_now().await;
@@ -741,6 +770,13 @@ mod tests {
         .await
         .unwrap();
 
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), blocker)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
         // Retain all three consumer handles to verify that explicit close cancels every stream and awaits the peer's cleanup ACK.
         assert!(client.close().await);
         assert!(server.wait_idle().await);
@@ -753,9 +789,9 @@ mod tests {
             assert_eq!(endpoint.active_watches(), 0);
             assert_eq!(endpoint.stats.buffered.load(Ordering::Relaxed), 0);
         }
-        assert!(counter.next().await.is_none());
-        assert!(replica.next().await.is_none());
-        assert!(sync.next().await.is_none());
+        assert!(first.next().await.is_none());
+        assert!(second.next().await.is_none());
+        assert!(third.next().await.is_none());
         assert!(caller.close().await);
         tokio::time::timeout(Duration::from_secs(3), async {
             requests.await.unwrap();

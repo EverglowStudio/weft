@@ -1,8 +1,7 @@
 syntax = "proto3";
 package weft.documents.v1;
 
-// Document sync is independent of the demo counter; both IPC and remote calls
-// use these generated Rust methods.
+// Document sync uses these generated Rust methods for both IPC and remote calls.
 service DocumentService {
   rpc Query(DocumentKey) returns (DocumentSnapshot);
   rpc Edit(EditRequest) returns (DocumentAck);

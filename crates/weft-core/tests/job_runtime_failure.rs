@@ -61,7 +61,16 @@ async fn corrupt_job_notifies_host_and_close_preserves_error_after_cleanup() {
         assert_eq!(owner.stats.buffered.load(Ordering::Relaxed), 0);
     }
     assert_eq!(
-        owner.query(0).await.unwrap_err().code,
+        owner
+            .doc_query(weft_core::proto::weft::documents::v1::DocumentKey {
+                app_id: "platform".into(),
+                workspace_id: "failure".into(),
+                document_id: "closed".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code,
         ErrorCode::FailedPrecondition
     );
 }

@@ -1,8 +1,5 @@
-use crate::{proto::weft::v1::*, service::Owner, stats::Stats, transport::Transport};
-use connectrpc::{
-    ConnectError,
-    client::{CallOptions, ClientConfig},
-};
+use crate::{service::Owner, stats::Stats, transport::Transport};
+use connectrpc::{ConnectError, client::ClientConfig};
 use futures::{StreamExt, stream::BoxStream};
 use std::{
     sync::{Arc, Mutex, Weak, atomic::Ordering},
@@ -18,15 +15,12 @@ pub(crate) enum Backend {
 /// Generated services share the same transport/config, keeping IPC and authenticated routing consistent.
 #[derive(Clone)]
 pub(crate) struct RpcBackend {
-    counter: CounterServiceClient<Transport>,
+    config: ClientConfig,
     pub(crate) transport: Transport,
 }
 impl RpcBackend {
     fn new(transport: Transport, config: ClientConfig) -> Self {
-        Self {
-            counter: CounterServiceClient::new(transport.clone(), config),
-            transport,
-        }
+        Self { config, transport }
     }
     pub(crate) fn documents(
         &self,
@@ -46,15 +40,12 @@ impl RpcBackend {
         )
     }
 }
-impl std::ops::Deref for RpcBackend {
-    type Target = CounterServiceClient<Transport>;
-    fn deref(&self) -> &Self::Target {
-        &self.counter
+impl RpcBackend {
+    pub(crate) fn config(&self) -> &ClientConfig {
+        &self.config
     }
-}
-impl std::ops::DerefMut for RpcBackend {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.counter
+    pub(crate) fn config_mut(&mut self) -> &mut ClientConfig {
+        &mut self.config
     }
 }
 #[derive(Clone)]
@@ -64,9 +55,23 @@ pub struct Client {
     pub stats: Arc<Stats>,
     streams: Arc<Mutex<Vec<Weak<dyn WatchCleanup>>>>,
     endpoint: Option<Arc<crate::port::Endpoint>>,
-    pub(crate) shared_watches: Option<(String, Arc<crate::proxy_watch::ProxyWatches>)>,
 }
 impl Client {
+    /// Create an independently cancellable client on the same connection.
+    pub fn independent(&self) -> Self {
+        let mut client = Self::new(self.backend.clone());
+        client.endpoint = self.endpoint.clone();
+        client
+    }
+
+    /// Generated domain clients share transport and configuration with this client.
+    pub fn connection(&self) -> Option<(Transport, ClientConfig)> {
+        match &self.backend {
+            Backend::Rpc(rpc) => Some((rpc.transport.clone(), rpc.config.clone())),
+            Backend::Direct(_) => None,
+        }
+    }
+
     /// Sessions borrowing this client must close with it and must not resubscribe to retired connections.
     pub fn lifetime(&self) -> CancellationToken {
         self.stop.clone()
@@ -82,7 +87,6 @@ impl Client {
             stats: Arc::new(Stats::default()),
             streams: Default::default(),
             endpoint: None,
-            shared_watches: None,
         }
     }
     pub fn port(endpoint: Arc<crate::port::Endpoint>) -> Self {
@@ -236,11 +240,7 @@ impl Client {
     pub fn via_remote(&self, url: &str) -> Result<Self, ConnectError> {
         config(url)?;
         match &self.backend {
-            Backend::Direct(owner) => {
-                let mut client = Self::http(url)?;
-                client.shared_watches = Some((url.to_owned(), owner.proxy_watches.clone()));
-                Ok(client)
-            }
+            Backend::Direct(_) => Self::http(url),
             Backend::Rpc(client) => {
                 let mut routed = client.clone();
                 let value = http::HeaderValue::from_str(url)
@@ -255,7 +255,7 @@ impl Client {
             }
         }
     }
-    pub(crate) async fn run<T>(
+    pub async fn run<T>(
         &self,
         future: impl std::future::Future<Output = Result<T, ConnectError>>,
     ) -> Result<T, ConnectError> {
@@ -265,135 +265,7 @@ impl Client {
         let _guard = self.stats.call();
         tokio::select! { biased; _ = self.stop.cancelled() => Err(ConnectError::canceled("client closed")), result = future => result }
     }
-    pub async fn query(
-        &self,
-        delay_ms: u32,
-        deadline_ms: u32,
-    ) -> Result<CounterSnapshot, ConnectError> {
-        self.run(async {
-            match &self.backend {
-                Backend::Direct(owner) => {
-                    if deadline_ms == 0 {
-                        owner.query(delay_ms).await
-                    } else {
-                        crate::timeout(
-                            Duration::from_millis(deadline_ms.into()),
-                            owner.query(delay_ms),
-                        )
-                        .await?
-                    }
-                }
-                Backend::Rpc(client) => Ok(client
-                    .query_with_options(
-                        QueryRequest {
-                            delay_ms,
-                            ..Default::default()
-                        },
-                        options(deadline_ms),
-                    )
-                    .await?
-                    .into_owned()),
-            }
-        })
-        .await
-    }
-    pub async fn add(
-        &self,
-        command_id: String,
-        delta: i64,
-    ) -> Result<CounterSnapshot, ConnectError> {
-        self.run(async {
-            match &self.backend {
-                Backend::Direct(owner) => owner.add(command_id, delta).await,
-                Backend::Rpc(client) => Ok(client
-                    .add(AddRequest {
-                        command_id,
-                        delta,
-                        ..Default::default()
-                    })
-                    .await?
-                    .into_owned()),
-            }
-        })
-        .await
-    }
-    pub async fn echo(&self, data: Vec<u8>) -> Result<Vec<u8>, ConnectError> {
-        self.run(async {
-            if data.len() > crate::service::MAX_BYTES {
-                return Err(ConnectError::resource_exhausted(
-                    "echo limit is 65536 bytes",
-                ));
-            }
-            match &self.backend {
-                Backend::Direct(owner) => owner.echo(data),
-                Backend::Rpc(client) => Ok(client
-                    .echo(EchoRequest {
-                        data: data.into(),
-                        ..Default::default()
-                    })
-                    .await?
-                    .into_owned()
-                    .data
-                    .to_vec()),
-            }
-        })
-        .await
-    }
-    pub fn watch(
-        &self,
-        deadline_ms: u32,
-        fail_after: u32,
-    ) -> BoxStream<'static, Result<CounterSnapshot, ConnectError>> {
-        if deadline_ms == 0 && fail_after == 0 {
-            if let Some((url, shared)) = &self.shared_watches {
-                let key = (url.clone(), String::new());
-                let shared = shared.clone();
-                // The upstream has its own cancellation identity; no single downstream client.close() may close it.
-                let upstream = Self::new(self.backend.clone());
-                return self.shared_watch(async move {
-                    shared
-                        .counter
-                        .subscribe(key, shared.stop.clone(), move || upstream.watch(0, 0))
-                        .await
-                });
-            }
-        }
-        let client = self.clone();
-        let inner: BoxStream<'static, Result<CounterSnapshot, ConnectError>> = Box::pin(
-            async_stream::stream! {
-                if client.stop.is_cancelled() { return; }
-                let _guard = client.stats.watch();
-                let stream_result: Result<BoxStream<'static, Result<CounterSnapshot, ConnectError>>, ConnectError> = match &client.backend {
-                    Backend::Direct(owner) => Ok(owner.watch(fail_after)),
-                    Backend::Rpc(rpc) => match rpc.watch_with_options(WatchRequest { fail_after, ..Default::default() }, options(deadline_ms)).await {
-                        Err(error) => Err(error),
-                        Ok(mut rpc_stream) => Ok(Box::pin(async_stream::stream! {
-                            loop {
-                                match rpc_stream.message().await {
-                                    Ok(Some(value)) => yield Ok(value.to_owned_message()),
-                                    Ok(None) => break,
-                                    Err(error) => { yield Err(error); break; }
-                                }
-                            }
-                        })),
-                    }
-                };
-                let mut stream = match stream_result { Ok(stream) => stream, Err(error) => { yield Err(error); return; } };
-                let deadline = if deadline_ms == 0 { None } else { Some(web_time::Instant::now() + Duration::from_millis(deadline_ms.into())) };
-                loop {
-                    let next = async { tokio::select! { biased; _ = client.stop.cancelled() => None, next = stream.next() => next } };
-                    let item = if let Some(deadline) = deadline {
-                        match crate::timeout(deadline.saturating_duration_since(web_time::Instant::now()), next).await {
-                            Ok(item) => item, Err(error) => Some(Err(error)),
-                        }
-                    } else { next.await };
-                    match item { None => break, Some(Ok(value)) => yield Ok(value), Some(Err(error)) => { yield Err(error); break; } }
-                }
-            },
-        );
-        self.managed_watch(inner)
-    }
-    pub(crate) fn shared_watch<T: Send + 'static>(
+    pub fn shared_watch<T: Send + 'static>(
         &self,
         future: impl std::future::Future<
             Output = Result<BoxStream<'static, Result<T, ConnectError>>, ConnectError>,
@@ -418,7 +290,7 @@ impl Client {
             }
         }))
     }
-    pub(crate) fn managed_watch<T: Send + 'static>(
+    pub fn managed_watch<T: Send + 'static>(
         &self,
         inner: BoxStream<'static, Result<T, ConnectError>>,
     ) -> BoxStream<'static, Result<T, ConnectError>> {
@@ -435,179 +307,6 @@ impl Client {
         streams.retain(|s| s.strong_count() > 0);
         streams.push(Arc::downgrade(&cleanup));
         Box::pin(WatchHandle(state))
-    }
-    pub async fn replica_page(
-        &self,
-        request: ReplicaPageRequest,
-    ) -> Result<ReplicaPage, ConnectError> {
-        self.run(async {
-            match &self.backend {
-                Backend::Direct(owner) => owner.replica_page(request).await,
-                Backend::Rpc(client) => Ok(client
-                    .replica_page_with_options(request, options(5000))
-                    .await?
-                    .into_owned()),
-            }
-        })
-        .await
-    }
-    pub async fn replica_cursor(
-        &self,
-        request: ReplicaCursorRequest,
-    ) -> Result<ReplicaCursor, ConnectError> {
-        self.run(async {
-            match &self.backend {
-                Backend::Direct(owner) => owner.replica_cursor(request).await,
-                Backend::Rpc(client) => Ok(client
-                    .replica_cursor_with_options(request, options(5000))
-                    .await?
-                    .into_owned()),
-            }
-        })
-        .await
-    }
-    pub async fn replica_import(
-        &self,
-        request: ReplicaImportRequest,
-    ) -> Result<ReplicaSnapshot, ConnectError> {
-        self.run(async {
-            match &self.backend {
-                Backend::Direct(owner) => owner.replica_import(request).await,
-                Backend::Rpc(client) => Ok(client
-                    .replica_import_with_options(request, options(5000))
-                    .await?
-                    .into_owned()),
-            }
-        })
-        .await
-    }
-    pub async fn sync_configure(
-        &self,
-        request: SyncConfigRequest,
-    ) -> Result<SyncStatus, ConnectError> {
-        self.run(async {
-            match &self.backend {
-                Backend::Direct(owner) => owner.sync_configure(request).await,
-                Backend::Rpc(client) => Ok(client
-                    .sync_configure_with_options(request, options(5000))
-                    .await?
-                    .into_owned()),
-            }
-        })
-        .await
-    }
-    pub async fn replica_query(&self, workspace: &str) -> Result<ReplicaSnapshot, ConnectError> {
-        self.run(async {
-            match &self.backend {
-                Backend::Direct(owner) => owner.replica_query(workspace).await,
-                Backend::Rpc(client) => Ok(client
-                    .replica_query_with_options(
-                        WorkspaceRequest {
-                            workspace_id: workspace.into(),
-                            ..Default::default()
-                        },
-                        options(5000),
-                    )
-                    .await?
-                    .into_owned()),
-            }
-        })
-        .await
-    }
-    pub async fn replica_add(
-        &self,
-        workspace: &str,
-        operation_id: String,
-        delta: i64,
-    ) -> Result<ReplicaSnapshot, ConnectError> {
-        let request = ReplicaAddRequest {
-            workspace_id: workspace.into(),
-            operation_id,
-            delta,
-            ..Default::default()
-        };
-        self.run(async {
-            match &self.backend {
-                Backend::Direct(owner) => owner.replica_add(request).await,
-                Backend::Rpc(client) => Ok(client
-                    .replica_add_with_options(request, options(5000))
-                    .await?
-                    .into_owned()),
-            }
-        })
-        .await
-    }
-    pub fn replica_watch(
-        &self,
-        workspace: &str,
-    ) -> BoxStream<'static, Result<ReplicaSnapshot, ConnectError>> {
-        if let Some((url, shared)) = &self.shared_watches {
-            let key = (url.clone(), workspace.to_owned());
-            let shared = shared.clone();
-            let upstream = Self::new(self.backend.clone());
-            let workspace = workspace.to_owned();
-            return self.shared_watch(async move {
-                shared
-                    .replica
-                    .subscribe(key, shared.stop.clone(), move || {
-                        upstream.replica_watch(&workspace)
-                    })
-                    .await
-            });
-        }
-        let client = self.clone();
-        let workspace = workspace.to_owned();
-        let guard = self.stats.watch();
-        self.managed_watch(Box::pin(async_stream::try_stream!{
-            let _guard=guard;
-            let mut inner:BoxStream<'static,Result<ReplicaSnapshot,ConnectError>>=match &client.backend{
-                Backend::Direct(owner)=>owner.replica_watch(&workspace),
-                Backend::Rpc(rpc)=>{
-                    let mut response=rpc.replica_watch(WorkspaceRequest{workspace_id:workspace.clone(),..Default::default()}).await?;
-                    Box::pin(async_stream::try_stream!{while let Some(value)=response.message().await?{yield value.to_owned_message();}})
-                },
-            };
-            loop{
-                let item=tokio::select!{biased;_=client.stop.cancelled()=>break,item=inner.next()=>item};
-                match item{Some(Ok(v))=>yield v,Some(Err(e))=>Err(e)?,None=>break}
-            }
-        }))
-    }
-    pub fn sync_watch(
-        &self,
-        workspace: &str,
-    ) -> BoxStream<'static, Result<SyncStatus, ConnectError>> {
-        if let Some((url, shared)) = &self.shared_watches {
-            let key = (url.clone(), workspace.to_owned());
-            let shared = shared.clone();
-            let upstream = Self::new(self.backend.clone());
-            let workspace = workspace.to_owned();
-            return self.shared_watch(async move {
-                shared
-                    .sync
-                    .subscribe(key, shared.stop.clone(), move || {
-                        upstream.sync_watch(&workspace)
-                    })
-                    .await
-            });
-        }
-        let client = self.clone();
-        let workspace = workspace.to_owned();
-        let guard = self.stats.watch();
-        self.managed_watch(Box::pin(async_stream::try_stream!{
-            let _guard=guard;
-            let mut inner:BoxStream<'static,Result<SyncStatus,ConnectError>>=match &client.backend{
-                Backend::Direct(owner)=>owner.sync_watch(&workspace).await?,
-                Backend::Rpc(rpc)=>{
-                    let mut response=rpc.sync_watch(WorkspaceRequest{workspace_id:workspace.clone(),..Default::default()}).await?;
-                    Box::pin(async_stream::try_stream!{while let Some(value)=response.message().await?{yield value.to_owned_message();}})
-                },
-            };
-            loop{
-                let item=tokio::select!{biased;_=client.stop.cancelled()=>break,item=inner.next()=>item};
-                match item{Some(Ok(v))=>yield v,Some(Err(e))=>Err(e)?,None=>break}
-            }
-        }))
     }
     pub async fn close(&self) -> bool {
         let started = web_time::Instant::now();
@@ -663,13 +362,6 @@ impl Client {
         }
         .instrument(tracing::debug_span!("client.close", backend))
         .await
-    }
-}
-fn options(ms: u32) -> CallOptions {
-    if ms == 0 {
-        CallOptions::default()
-    } else {
-        CallOptions::default().with_timeout(Duration::from_millis(ms.into()))
     }
 }
 fn config(url: &str) -> Result<ClientConfig, ConnectError> {

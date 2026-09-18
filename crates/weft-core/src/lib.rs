@@ -18,18 +18,15 @@ pub mod jobs;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod lan;
 pub mod port;
-mod proxy_watch;
-pub mod replica;
 pub mod rpc;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod server;
 pub mod service;
 pub mod stats;
-pub mod sync;
 pub mod transport;
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 compile_error!("weft requires non-atomics single-realm WASM");
-pub(crate) fn sleep(duration: std::time::Duration) -> futures::future::BoxFuture<'static, ()> {
+pub fn sleep(duration: std::time::Duration) -> futures::future::BoxFuture<'static, ()> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         Box::pin(uniffi_core::async_runtime::sleep(duration))
@@ -41,14 +38,14 @@ pub(crate) fn sleep(duration: std::time::Duration) -> futures::future::BoxFuture
         ))
     }
 }
-pub(crate) async fn timeout<F: std::future::Future>(
+pub async fn timeout<F: std::future::Future>(
     duration: std::time::Duration,
     future: F,
 ) -> Result<F::Output, connectrpc::ConnectError> {
     match futures::future::select(Box::pin(future), sleep(duration)).await {
         futures::future::Either::Left((v, _)) => Ok(v),
         futures::future::Either::Right(_) => Err(connectrpc::ConnectError::deadline_exceeded(
-            "demo deadline exceeded",
+            "deadline exceeded",
         )),
     }
 }

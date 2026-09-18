@@ -257,7 +257,7 @@ impl Store {
 
 async fn lock_capacity(transaction: &DatabaseTransaction) -> Result<(), PairingError> {
     // UPDATE acquires the PG row lock or SQLite write lock before reading capacity, serializing creation and deletion across connections.
-    // The separate guard row leaves counter/document state unchanged and requires neither an in-process Mutex nor raw SQL.
+    // The separate guard row leaves document state unchanged and requires neither an in-process Mutex nor raw SQL.
     let result = db!(guard::Entity::update_many()
         .col_expr(guard::Column::Id, Expr::value(1))
         .filter(guard::Column::Id.eq(1))

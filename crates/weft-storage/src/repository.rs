@@ -1,7 +1,7 @@
-use crate::entities::{counter, receipt, replica_cursor, replica_fact, replica_workspace};
+use crate::entities::metadata;
 use sea_orm::{
-    ActiveModelTrait, ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbBackend,
-    DbErr, EntityTrait, QuerySelect, Schema, Set, TransactionTrait, sea_query::OnConflict,
+    ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbBackend, DbErr, EntityTrait,
+    Schema, Set, TransactionTrait, sea_query::OnConflict,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
@@ -24,39 +24,10 @@ macro_rules! db {
 pub(crate) use db;
 
 const SCHEMA_VERSION: i32 = 1;
-const COUNTER_ID: i32 = 1;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Snapshot {
-    pub owner_id: String,
-    pub value: i64,
-    pub revision: u64,
-}
+const METADATA_ID: i32 = 1;
 
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum StoreError {
-    #[error("workspace must contain 1..128 ASCII letters, digits, hyphens, underscores or dots")]
-    InvalidWorkspace,
-    #[error(
-        "operation requires an id of 1..128 bytes, counter.add.v1 and a canonical signed i64 payload"
-    )]
-    InvalidOperation,
-    #[error("remote replica id must contain 1..128 UTF-8 bytes")]
-    InvalidReplica,
-    #[error(
-        "page must be contiguous, contain at most 64 entries and use signed BIGINT sequence bounds"
-    )]
-    InvalidPage,
-    #[error("remote cursor changed; read the durable cursor before retrying")]
-    CursorConflict,
-    #[error("commandId must contain 1..128 UTF-8 bytes")]
-    InvalidCommand,
-    #[error("commandId was already used with another delta")]
-    Conflict,
-    #[error("receipt capacity reached; receipts are never evicted")]
-    Capacity,
-    #[error("counter or revision overflow")]
-    Overflow,
     #[error("unsupported database URL")]
     InvalidDatabase,
     #[error("database schema is unavailable or unsupported; run the server migration first")]
@@ -121,23 +92,12 @@ impl Store {
             store.bootstrap().await?;
         }
         // PG service processes only validate; a separate migration process executes DDL.
-        let row = db!(counter::Entity::find_by_id(COUNTER_ID).one(&store.connection))
+        let row = db!(metadata::Entity::find_by_id(METADATA_ID).one(&store.connection))
             .map_err(|_| StoreError::Schema)?
             .ok_or(StoreError::Schema)?;
-        if row.schema_version != SCHEMA_VERSION || row.revision < 0 {
+        if row.schema_version != SCHEMA_VERSION {
             return Err(StoreError::Schema);
         }
-        // Read all columns even when new tables are empty; a normal PG open does not execute DDL.
-        db!(replica_workspace::Entity::find()
-            .limit(1)
-            .all(&store.connection))
-        .map_err(|_| StoreError::Schema)?;
-        db!(replica_fact::Entity::find().limit(1).all(&store.connection))
-            .map_err(|_| StoreError::Schema)?;
-        db!(replica_cursor::Entity::find()
-            .limit(1)
-            .all(&store.connection))
-        .map_err(|_| StoreError::Schema)?;
         crate::documents::validate_schema(&store.connection)
             .await
             .map_err(|_| StoreError::Schema)?;
@@ -163,44 +123,39 @@ impl Store {
                     .then_some(sea_orm::SqliteTransactionMode::Immediate),
                 ..Default::default()
             }))?;
+        if self.connection.get_database_backend() == DbBackend::Sqlite {
+            use sea_orm::sea_query::{Alias, Expr, ExprTrait, Query};
+            let tables = db!(transaction.query_all(
+                Query::select()
+                    .column(Alias::new("name"))
+                    .from(Alias::new("sqlite_schema"))
+                    .and_where(Expr::col(Alias::new("type")).eq("table")),
+            ))?;
+            let names = tables
+                .iter()
+                .map(|row| row.try_get::<String>("", "name"))
+                .collect::<Result<Vec<_>, _>>()?;
+            // An existing platform database must already have its identity. Never
+            // silently initialize a new node identity over a different layout.
+            if names.iter().any(|name| name.starts_with("weft_"))
+                && !names.iter().any(|name| name == "weft_metadata")
+            {
+                return Err(StoreError::Schema);
+            }
+        }
         let schema = Schema::new(self.connection.get_database_backend());
         db!(transaction.execute(
             schema
-                .create_table_from_entity(counter::Entity)
+                .create_table_from_entity(metadata::Entity)
                 .if_not_exists()
         ))?;
-        db!(transaction.execute(
-            schema
-                .create_table_from_entity(receipt::Entity)
-                .if_not_exists()
-        ))?;
-        db!(transaction.execute(
-            schema
-                .create_table_from_entity(replica_workspace::Entity)
-                .if_not_exists()
-        ))?;
-        db!(transaction.execute(
-            schema
-                .create_table_from_entity(replica_fact::Entity)
-                .if_not_exists()
-        ))?;
-        db!(transaction.execute(
-            schema
-                .create_table_from_entity(replica_cursor::Entity)
-                .if_not_exists()
-        ))?;
-        for mut index in schema.create_index_from_entity(replica_fact::Entity) {
-            db!(transaction.execute(index.if_not_exists()))?;
-        }
-        db!(counter::Entity::insert(counter::ActiveModel {
-            id: Set(COUNTER_ID),
+        db!(metadata::Entity::insert(metadata::ActiveModel {
+            id: Set(METADATA_ID),
             schema_version: Set(SCHEMA_VERSION),
             owner_id: Set(format!("owner-{}", uuid::Uuid::new_v4())),
-            value: Set(0),
-            revision: Set(0),
         })
         .on_conflict(
-            OnConflict::column(counter::Column::Id)
+            OnConflict::column(metadata::Column::Id)
                 .do_nothing()
                 .to_owned()
         )
@@ -214,10 +169,19 @@ impl Store {
         Ok(())
     }
 
-    pub async fn query(&self) -> Result<Snapshot, StoreError> {
-        let row = db!(counter::Entity::find_by_id(COUNTER_ID).one(&self.connection))?
+    /// Borrow the platform connection without creating another pool or storage owner.
+    pub fn connection(&self) -> &DatabaseConnection {
+        &self.connection
+    }
+
+    /// The persistent identity shared by platform services and domain repositories.
+    pub async fn identity(&self) -> Result<String, StoreError> {
+        let row = db!(metadata::Entity::find_by_id(METADATA_ID).one(&self.connection))?
             .ok_or(StoreError::Schema)?;
-        snapshot(row.owner_id, row.value, row.revision)
+        if row.schema_version != SCHEMA_VERSION {
+            return Err(StoreError::Schema);
+        }
+        Ok(row.owner_id)
     }
 
     /// Subscribe to notifications before querying the initial value to avoid missing commits during subscription setup.
@@ -229,66 +193,6 @@ impl Store {
         Ok(crate::Changes::local())
     }
 
-    pub async fn add(
-        &self,
-        id: String,
-        delta: i64,
-        max_receipts: usize,
-    ) -> Result<Snapshot, StoreError> {
-        if id.is_empty() || id.len() > 128 {
-            return Err(StoreError::InvalidCommand);
-        }
-        let transaction = db!(self.connection.begin())?;
-        let query = counter::Entity::find_by_id(COUNTER_ID);
-        // The sole database actor serializes SQLite commits; PG row locks cover all service processes.
-        let query = if self.connection.get_database_backend() == DbBackend::Postgres {
-            query.lock_exclusive()
-        } else {
-            query
-        };
-        let current = db!(query.one(&transaction))?.ok_or(StoreError::Schema)?;
-        if let Some(previous) = db!(receipt::Entity::find_by_id(id.clone()).one(&transaction))? {
-            db!(transaction.rollback())?;
-            return if previous.delta == delta {
-                snapshot(current.owner_id, previous.value, previous.revision)
-            } else {
-                Err(StoreError::Conflict)
-            };
-        }
-        // Each new command adds exactly one receipt and one revision in the same transaction, with no eviction.
-        if current.revision < 0 || current.revision as u64 >= max_receipts as u64 {
-            db!(transaction.rollback())?;
-            return Err(StoreError::Capacity);
-        }
-        let Some(value) = current.value.checked_add(delta) else {
-            db!(transaction.rollback())?;
-            return Err(StoreError::Overflow);
-        };
-        let Some(revision) = current.revision.checked_add(1) else {
-            db!(transaction.rollback())?;
-            return Err(StoreError::Overflow);
-        };
-        let owner_id = current.owner_id.clone();
-        let mut row: counter::ActiveModel = current.into();
-        row.value = Set(value);
-        row.revision = Set(revision);
-        db!(row.update(&transaction))?;
-        db!(receipt::ActiveModel {
-            command_id: Set(id),
-            delta: Set(delta),
-            value: Set(value),
-            revision: Set(revision),
-        }
-        .insert(&transaction))?;
-        #[cfg(all(feature = "postgres", not(target_arch = "wasm32")))]
-        if self.connection.get_database_backend() == DbBackend::Postgres {
-            // Use the same transaction as the data and receipt. Rollback sends no notification, and commit failure cannot publish false success.
-            crate::changes::notify(&transaction).await?;
-        }
-        db!(transaction.commit())?;
-        snapshot(owner_id, value, revision)
-    }
-
     pub async fn close(self) -> Result<(), StoreError> {
         db!(self.connection.close_by_ref())?;
         drop(self.connection);
@@ -296,13 +200,4 @@ impl Store {
         self._lease.release()?;
         Ok(())
     }
-}
-
-fn snapshot(owner_id: String, value: i64, revision: i64) -> Result<Snapshot, StoreError> {
-    let revision = u64::try_from(revision).map_err(|_| StoreError::Schema)?;
-    Ok(Snapshot {
-        owner_id,
-        value,
-        revision,
-    })
 }

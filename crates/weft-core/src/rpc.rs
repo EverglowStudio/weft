@@ -1,8 +1,6 @@
 //! The generated Connect dispatcher and direct clients share the same Rust service.
-use crate::{client::Client, proto::weft::v1::*, service::Owner};
-use connectrpc::{
-    ConnectError, RequestContext, Response, ServiceRequest, ServiceResult, ServiceStream,
-};
+use crate::{client::Client, service::Owner};
+use connectrpc::{ConnectError, RequestContext};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -68,174 +66,29 @@ impl Handler {
         }
     }
 }
-#[allow(refining_impl_trait)]
-impl CounterService for Handler {
-    async fn query(
-        &self,
-        ctx: RequestContext,
-        request: ServiceRequest<'_, QueryRequest>,
-    ) -> ServiceResult<CounterSnapshot> {
-        let value = self
-            .client(&ctx)
-            .await?
-            .query(request.delay_ms, remaining(&ctx))
-            .await?;
-        Ok(Response::new(value).with_header("x-weft-owner", "weft-rust"))
-    }
-    async fn add(
-        &self,
-        ctx: RequestContext,
-        request: ServiceRequest<'_, AddRequest>,
-    ) -> ServiceResult<CounterSnapshot> {
-        let value = self
-            .client(&ctx)
-            .await?
-            .add(request.command_id.to_string(), request.delta)
-            .await?;
-        Ok(Response::new(value))
-    }
-    async fn echo(
-        &self,
-        ctx: RequestContext,
-        request: ServiceRequest<'_, EchoRequest>,
-    ) -> ServiceResult<EchoResponse> {
-        let data = self.client(&ctx).await?.echo(request.data.to_vec()).await?;
-        Ok(Response::new(EchoResponse {
-            data: data.into(),
-            ..Default::default()
-        }))
-    }
-    async fn watch(
-        &self,
-        ctx: RequestContext,
-        request: ServiceRequest<'_, WatchRequest>,
-    ) -> ServiceResult<ServiceStream<CounterSnapshot>> {
-        let stream = self
-            .client(&ctx)
-            .await?
-            .watch(remaining(&ctx), request.fail_after);
-        Ok(Response::new(stream))
-    }
-    async fn replica_query(
-        &self,
-        ctx: RequestContext,
-        request: ServiceRequest<'_, WorkspaceRequest>,
-    ) -> ServiceResult<ReplicaSnapshot> {
-        Ok(Response::new(
-            self.client(&ctx)
-                .await?
-                .replica_query(&request.workspace_id)
-                .await?,
-        ))
-    }
-    async fn replica_add(
-        &self,
-        ctx: RequestContext,
-        request: ServiceRequest<'_, ReplicaAddRequest>,
-    ) -> ServiceResult<ReplicaSnapshot> {
-        Ok(Response::new(
-            self.client(&ctx)
-                .await?
-                .replica_add(
-                    &request.workspace_id,
-                    request.operation_id.to_string(),
-                    request.delta,
-                )
-                .await?,
-        ))
-    }
-    async fn replica_page(
-        &self,
-        ctx: RequestContext,
-        request: ServiceRequest<'_, ReplicaPageRequest>,
-    ) -> ServiceResult<ReplicaPage> {
-        Ok(Response::new(
-            self.client(&ctx)
-                .await?
-                .replica_page(request.to_owned_message())
-                .await?,
-        ))
-    }
-    async fn replica_cursor(
-        &self,
-        ctx: RequestContext,
-        request: ServiceRequest<'_, ReplicaCursorRequest>,
-    ) -> ServiceResult<ReplicaCursor> {
-        Ok(Response::new(
-            self.client(&ctx)
-                .await?
-                .replica_cursor(request.to_owned_message())
-                .await?,
-        ))
-    }
-    async fn replica_import(
-        &self,
-        ctx: RequestContext,
-        request: ServiceRequest<'_, ReplicaImportRequest>,
-    ) -> ServiceResult<ReplicaSnapshot> {
-        Ok(Response::new(
-            self.client(&ctx)
-                .await?
-                .replica_import(request.to_owned_message())
-                .await?,
-        ))
-    }
-    async fn sync_configure(
-        &self,
-        ctx: RequestContext,
-        request: ServiceRequest<'_, SyncConfigRequest>,
-    ) -> ServiceResult<SyncStatus> {
-        if matches!(
-            self,
-            Handler::Owner {
-                allow_proxy: false,
-                ..
-            }
-        ) || (ctx.header("x-weft-remote").is_some() || ctx.header("x-weft-pair").is_some())
-        {
-            return Err(ConnectError::permission_denied(
-                "sync configuration requires a local endpoint",
-            ));
-        }
-        Ok(Response::new(
-            self.client(&ctx)
-                .await?
-                .sync_configure(request.to_owned_message())
-                .await?,
-        ))
-    }
-    async fn replica_watch(
-        &self,
-        ctx: RequestContext,
-        request: ServiceRequest<'_, WorkspaceRequest>,
-    ) -> ServiceResult<ServiceStream<ReplicaSnapshot>> {
-        Ok(Response::new(
-            self.client(&ctx)
-                .await?
-                .replica_watch(&request.workspace_id),
-        ))
-    }
-    async fn sync_watch(
-        &self,
-        ctx: RequestContext,
-        request: ServiceRequest<'_, WorkspaceRequest>,
-    ) -> ServiceResult<ServiceStream<SyncStatus>> {
-        Ok(Response::new(
-            self.client(&ctx).await?.sync_watch(&request.workspace_id),
-        ))
-    }
-}
-fn remaining(ctx: &RequestContext) -> u32 {
-    ctx.time_remaining()
-        .map(|d| d.as_millis().clamp(1, u32::MAX as u128) as u32)
-        .unwrap_or(0)
-}
-pub fn service(handler: Handler) -> connectrpc::ConnectRpcService<connectrpc::Router> {
+pub type Service = connectrpc::ConnectRpcService<connectrpc::Router>;
+
+/// Method metadata belongs to registered services, not to the byte transport.
+pub const STREAMING_METHODS: &[&str] = &[
+    "/weft.documents.v1.DocumentService/Watch",
+    "/weft.documents.v1.DocumentService/WatchCatalog",
+    "/weft.documents.v1.DocumentService/WatchPeer",
+    "/weft.jobs.v1.JobService/Watch",
+];
+
+pub fn router(handler: Handler) -> connectrpc::Router {
     let handler = Arc::new(handler);
-    let router = CounterServiceExt::register(handler.clone(), connectrpc::Router::new());
-    let router =
-        crate::proto::weft::documents::v1::DocumentServiceExt::register(handler.clone(), router);
-    let router = crate::proto::weft::jobs::v1::JobServiceExt::register(handler, router);
+    let router = crate::proto::weft::documents::v1::DocumentServiceExt::register(
+        handler.clone(),
+        connectrpc::Router::new(),
+    );
+    crate::proto::weft::jobs::v1::JobServiceExt::register(handler, router)
+}
+pub fn service(handler: Handler) -> Service {
+    configured_service(router(handler))
+}
+/// Apply platform limits and stream deadlines to an application-composed router.
+pub fn configured_service(router: connectrpc::Router) -> Service {
     connectrpc::ConnectRpcService::new(router)
         .with_limits(
             connectrpc::Limits::default()

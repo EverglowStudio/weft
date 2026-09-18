@@ -8,13 +8,13 @@ This repository contains the shared runtime extracted from the running `weft-dem
 
 | Path | Responsibility |
 | --- | --- |
-| `crates/weft-storage` | SeaORM persistence for native SQLite/PostgreSQL and browser OPFS SQLite, receipts, synchronization facts, Loro documents, jobs, and pairings. |
+| `crates/weft-storage` | SeaORM persistence for native SQLite/PostgreSQL and browser OPFS SQLite, platform identity, Loro documents and receipts, jobs, and pairings. |
 | `crates/weft-core` | Typed clients, database ownership, direct calls, Connect dispatch and byte/HTTP transports, subscriptions, cancellation, peer synchronization, and bounded file transfer. |
-| `crates/weft-ui` | Shared Rust sessions and typed state streams, connection recovery, requests, documents, and replica state. |
-| `proto/weft/v1` | Existing Counter, file, document, and job protocols used by Connect code generation. |
+| `crates/weft-ui` | Document sessions and typed state streams, plus common connection phases and UI errors. |
+| `proto/weft/v1` | File, document, and job protocols used by Connect code generation. |
 | `vendor/sqlite-wasm-vfs` | Existing OPFS VFS and its upstream provenance; excluded from workspace membership. |
 
-Counter remains the current running contract, including its coupling to ownership, transports, and UI state. This extraction does not redesign that domain or establish a finished general-purpose SDK. Files retain the current 8 MiB limit.
+Counter, Echo, replica operation logs, their Connect protocol and UI sessions belong to `weft-demo-storage`, `weft-demo-core`, and `weft-demo-ui` in the demo repository. Weft has no Counter API or compatibility re-export. Loro version-vector counters and generic resource/operation metrics remain platform concerns. Files retain the current 8 MiB limit.
 
 The demo remains a consumer and owns its FFI facade, binding generation, daemon/server entry points, platform hosts, and end-to-end scenarios. Complete Trove and Aster products, real agents, mobile background execution, and arbitrary-size file/directory synchronization are not implemented by this extraction.
 
@@ -23,6 +23,7 @@ The demo remains a consumer and owns its FFI facade, binding generation, daemon/
 Install Rust 1.98.0 and `protoc`, then run from this repository root:
 
 ```sh
+git submodule update --init --recursive
 cargo build --workspace --locked
 cargo test --workspace --locked
 cargo check --workspace --features weft-core/postgres --locked
@@ -31,7 +32,25 @@ cargo check --workspace --target wasm32-unknown-unknown --locked
 
 The toolchain file pins Rust 1.98.0 and includes the WASM target. Cargo defaults to two build jobs with incremental compilation disabled. Set `CARGO_TARGET_DIR` externally to reuse a build cache; no machine-specific target path is configured here. PostgreSQL integration tests additionally require an isolated database; compiling the PostgreSQL feature is not a live database test. WASM compilation is not browser or OPFS runtime validation.
 
-UniFFI Core is pinned to `da4202d47a2f9124b8e2909879e2994a04ed3b2e` in [EverglowStudio/uniffi-rs](https://github.com/EverglowStudio/uniffi-rs), and both Connect runtime and build-time generation are pinned to `290175e3458fad86ffc11b4966a04bd24d7093bf` in [EverglowStudio/connect-rust](https://github.com/EverglowStudio/connect-rust). These are Cargo Git dependencies; standalone builds do not need a demo checkout or nested dependency submodules. Consumers that generate bindings must keep the UniFFI runtime, macros, generator, and host on the same pinned source.
+Weft owns three gitlink-pinned fork submodules, excluded from its three-crate Cargo workspace:
+
+| Submodule | Responsibility |
+| --- | --- |
+| `uniffi-rs/` | Runtime, macros, and binding generation |
+| `connect-rust/` | Connect runtime and code generation |
+| `loro/` | Document CRDT and batch import |
+
+The selected Weft revision's gitlinks are the version locks; final E03 revisions are recorded with its validation evidence.
+
+Standalone builds use relative path dependencies. Fixed Git consumers resolve the platform and nested fork packages from the same full Weft revision. Connect uses Tokio timers on native targets and gloo-timers directly on WASM, without depending on UniFFI; the original UniFFI URL root patch is no longer needed. Binding generation must use the resolved platform's fork, keeping runtime, macros, generator, and generated host on one source. The UniFFI generator uses resolved package sources, removes Cargo's revision query from repository URLs, and pins host dependencies to the full resolved commit. No demo checkout is required to build Weft.
+
+## Storage composition
+
+`weft_storage::Store::connection()` borrows the existing SeaORM connection. Application repositories use it without creating a second pool or database owner. `weft_core::service::Owner::storage` and `storage_write` run closures on the platform's serial database actor; `storage_write` publishes a local change wakeup after success. Dropping a queued call skips its closure. A started operation runs to completion, including transaction commit or rollback, and `Owner::close` waits for it before closing storage. Wakeups are not durable acknowledgments.
+
+`weft_core::service::StorageFuture<'a, T>` is the public return type for storage closures: native targets use `futures::future::BoxFuture` (`Send`), while WASM uses `LocalBoxFuture` so browser SQLite work stays inside its owning database actor and realm. The submitted closure and its result still require `Send + 'static`; the future borrows the actor's `Store` for `'a`. A local WASM future does not permit moving the database connection between Workers.
+
+The database identity lives in `weft_metadata`, independently of application tables. SQLite initialization rejects existing `weft_` tables without `weft_metadata`; ordinary PostgreSQL open validates the platform schema and requires explicit initialization. Old layouts are not migrated or supported. Application services can compose `rpc::router` with their own generated services and use `rpc::configured_service` and `port::Endpoint::with_service` for the shared transport.
 
 ## Development
 
@@ -44,6 +63,8 @@ Document persistence keeps Loro update bytes as the authoritative history. A tra
 For optional local performance samples, run `cargo run --example quality_baseline --profile profiling --locked -- --samples 3 --warmup 1`. The default scenarios measure SQLite document visibility, job cancellation/close, and bounded HTTP file transfer/cancel/resume, with separate phases and real cleanup assertions. Explicit `--scenario document_scale`, `sync_catchup`, or `lifecycle` select scale/history/concurrency, offline peer catchup, or repeated open/edit/close measurements. See the [measurement contract](crates/weft-core/examples/quality_baseline/README.md). The workspace `just perf` runner builds separately, captures CPU/RSS and environment evidence, and compares explicit compatible reports. The optimized profile keeps symbols; its first build can be expensive. These checks are optional and set no timing threshold.
 
 `cargo run --example document_storage_footprint --profile profiling --locked` measures a fixed 64 KiB document after three seed edits and twelve single-byte edits. It reports receipt payload accounting and actual closed SQLite file sizes, verifies reopening and history rebuild, and uses a temporary database. File sizes include all tables, indexes and free pages; receipt accounting excludes SQL overhead. This fixture reports storage sizes rather than latency.
+
+E03 source and consumer validation, including the final repository revisions, is tracked in the workspace [E03 record](https://github.com/EverglowStudio/weft-workspace/blob/main/docs/implementations/weft-platform/2026-09-18-runtime-extraction/E03-implementation.md). Earlier PG, Node, and Web results do not validate the newly generated E03 artifacts.
 
 Development conventions, architecture, plans, validation records, and cross-repository scripts are maintained in the workspace [documentation](https://github.com/EverglowStudio/weft-workspace/tree/main/docs) and [contribution instructions](https://github.com/EverglowStudio/weft-workspace/blob/main/AGENTS.md). Keep this repository focused on code and its English README.
 

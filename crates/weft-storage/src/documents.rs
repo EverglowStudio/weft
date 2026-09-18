@@ -1072,7 +1072,7 @@ async fn save_document(tx: &DatabaseTransaction, row: &document::Model) -> Resul
     // Query/Page do not trigger notifications, avoiding a loop where subscription rereads produce more notifications.
     #[cfg(all(feature = "postgres", not(target_arch = "wasm32")))]
     if tx.get_database_backend() == DbBackend::Postgres {
-        crate::changes::notify(tx)
+        crate::notify_changed(tx)
             .await
             .map_err(|_| DocumentError::Database)?;
     }
@@ -1297,7 +1297,7 @@ mod tests {
     #[cfg(feature = "postgres")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires an isolated WEFT_TEST_DATABASE_URL PostgreSQL fixture"]
-    async fn postgres_existing_documents_do_not_lock_counter_or_other_documents() {
+    async fn postgres_existing_documents_do_not_lock_metadata_or_other_documents() {
         use std::time::Duration;
         let url = std::env::var("WEFT_TEST_DATABASE_URL").expect("isolated PostgreSQL fixture");
         Store::migrate(&url).await.unwrap();
@@ -1315,7 +1315,7 @@ mod tests {
         a.doc_snapshot(&other).await.unwrap();
         let held = a.connection.begin().await.unwrap();
         lock_document(&held, &k).await.unwrap();
-        crate::entities::counter::Entity::find_by_id(1)
+        crate::entities::metadata::Entity::find_by_id(1)
             .lock_exclusive()
             .one(&held)
             .await
@@ -1325,7 +1325,7 @@ mod tests {
             b.doc_edit(&other, "independent", &[], "not blocked", ""),
         )
         .await
-        .expect("unrelated document must not wait for held document/counter locks")
+        .expect("unrelated document must not wait for held document/identity locks")
         .unwrap();
         assert!(written.durable);
         held.rollback().await.unwrap();

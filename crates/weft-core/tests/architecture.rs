@@ -5,60 +5,114 @@ use std::{
 };
 use uniffi_core::async_runtime::{self as rt, CallContext, CancellationToken};
 use weft_core::{
-    ErrorCode,
-    client::Client,
-    port::Endpoint,
-    service::{MAX_RECEIPTS, Owner},
+    ErrorCode, client::Client, port::Endpoint, proto::weft::documents::v1::*, service::Owner,
 };
 
-async fn assert_fixture(client: &Client) {
-    assert_eq!(client.query(0, 0).await.unwrap().value, 0);
-    let receipt = client
-        .add("first".into(), 9_007_199_254_740_993)
-        .await
-        .unwrap();
-    assert_eq!(receipt.value, 9_007_199_254_740_993);
+fn key() -> DocumentKey {
+    DocumentKey {
+        app_id: "platform".into(),
+        workspace_id: "architecture".into(),
+        document_id: "fixture".into(),
+        ..Default::default()
+    }
+}
+
+fn edit(id: &str, version: &[PeerVersion], text: &str) -> EditRequest {
+    EditRequest {
+        key: Some(key()).into(),
+        command_id: id.into(),
+        expected_version: version.to_vec(),
+        title: "Document transport fixture".into(),
+        text: text.into(),
+        ..Default::default()
+    }
+}
+
+async fn assert_fixture(client: &Client, local: bool) {
+    let initial = client.doc_query(key()).await.unwrap();
+    assert_eq!(initial.head, 0);
+    assert_eq!(initial.text, "");
+    let request = edit("first", &initial.version, "9_007_199_254_740_993 🧵");
+    let receipt = client.doc_edit(request.clone()).await.unwrap();
+    assert!(receipt.durable && receipt.applied && !receipt.duplicate);
+    let snapshot = receipt.snapshot.as_option().unwrap().clone();
+    assert_eq!(snapshot.text, request.text);
+    let duplicate = client.doc_edit(request.clone()).await.unwrap();
+    assert!(duplicate.duplicate && duplicate.durable && duplicate.applied);
+    assert_eq!(duplicate.snapshot, receipt.snapshot);
+    assert_eq!(duplicate.sequence, receipt.sequence);
     assert_eq!(
-        client.add("first".into(), receipt.value).await.unwrap(),
-        receipt
+        client
+            .doc_edit(EditRequest {
+                text: "conflict".into(),
+                ..request
+            })
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Aborted
     );
     assert_eq!(
-        client.add("first".into(), 1).await.unwrap_err().code,
-        ErrorCode::AlreadyExists
-    );
-    assert_eq!(
-        client.add("".into(), 1).await.unwrap_err().code,
+        client
+            .doc_edit(edit("", &snapshot.version, "invalid"))
+            .await
+            .unwrap_err()
+            .code,
         ErrorCode::InvalidArgument
     );
-    let bytes: Vec<u8> = (0..65_536).map(|v| (v % 256) as u8).collect();
-    assert_eq!(client.echo(bytes.clone()).await.unwrap(), bytes);
     assert_eq!(
-        client.echo(vec![0; 65_537]).await.unwrap_err().code,
+        client
+            .doc_edit(edit("too-large", &snapshot.version, &"x".repeat(65_537)))
+            .await
+            .unwrap_err()
+            .code,
         ErrorCode::ResourceExhausted
     );
-    let mut watch = client.watch(0, 0);
-    assert_eq!(watch.next().await.unwrap().unwrap().value, receipt.value);
-    let added = client.add("second".into(), -3).await.unwrap();
-    assert_eq!(watch.next().await.unwrap().unwrap(), added);
+    let mut watch = client.doc_watch(key());
+    assert_eq!(watch.next().await.unwrap().unwrap(), snapshot);
+    let added = client
+        .doc_edit(edit("second", &snapshot.version, "second 📝"))
+        .await
+        .unwrap();
+    let added = added.snapshot.as_option().unwrap();
+    let visible = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let visible = watch.next().await.unwrap().unwrap();
+            // Document streams may repeat their latest snapshot as a heartbeat.
+            if visible.head >= added.head {
+                break visible;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(visible, *added);
     drop(watch);
+    let page = client
+        .doc_page(PageRequest {
+            key: Some(key()).into(),
+            limit: 64,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.head, 2);
+    assert_eq!(page.updates.len(), 2);
+    if local {
+        assert_eq!(client.doc_rebuild(key()).await.unwrap(), *added);
+    } else {
+        assert_eq!(
+            client.doc_rebuild(key()).await.unwrap_err().code,
+            ErrorCode::PermissionDenied
+        );
+    }
+    assert_eq!(client.doc_query(key()).await.unwrap(), *added);
+    let mut invalid = client.doc_watch(DocumentKey::default());
     assert_eq!(
-        client.query(200, 15).await.unwrap_err().code,
-        ErrorCode::DeadlineExceeded
+        invalid.next().await.unwrap().unwrap_err().code,
+        ErrorCode::InvalidArgument
     );
-    let mut watch = client.watch(0, 1);
-    assert!(watch.next().await.unwrap().is_ok());
-    assert_eq!(
-        watch.next().await.unwrap().unwrap_err().code,
-        ErrorCode::ResourceExhausted
-    );
-    assert!(watch.next().await.is_none());
-    let mut watch = client.watch(25, 0);
-    assert!(watch.next().await.unwrap().is_ok());
-    assert_eq!(
-        watch.next().await.unwrap().unwrap_err().code,
-        ErrorCode::DeadlineExceeded
-    );
-    drop(watch);
+    assert!(invalid.next().await.is_none());
 }
 async fn await_watches_zero(owner: &Owner) {
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -74,32 +128,14 @@ async fn await_watches_zero(owner: &Owner) {
 async fn direct_receipts_errors_stream_lifetime() {
     let owner = Owner::open("sqlite::memory:").await.unwrap();
     let client = Client::direct(owner.clone());
-    assert_fixture(&client).await;
+    assert_fixture(&client, true).await;
     await_watches_zero(&owner).await;
-    let mut watch = client.watch(0, 0);
+    let mut watch = client.doc_watch(key());
     watch.next().await.unwrap().unwrap();
     assert!(client.close().await);
     assert_eq!(owner.stats.watches.load(Ordering::Relaxed), 0);
     assert!(watch.next().await.is_none());
-    assert_eq!(owner.query(0).await.unwrap().revision, 2);
-    owner.close().await.unwrap();
-}
-#[tokio::test]
-async fn finite_receipts_do_not_evict_idempotency() {
-    let owner = Owner::open("sqlite::memory:").await.unwrap();
-    for id in 0..MAX_RECEIPTS {
-        owner.add(format!("{id}"), 1).await.unwrap();
-    }
-    assert_eq!(
-        owner
-            .add("overflow-capacity".into(), 1)
-            .await
-            .unwrap_err()
-            .code,
-        ErrorCode::ResourceExhausted
-    );
-    assert_eq!(owner.add("0".into(), 1).await.unwrap().revision, 1);
-    assert_eq!(owner.query(0).await.unwrap().revision, MAX_RECEIPTS as u64);
+    assert_eq!(owner.doc_query(key()).await.unwrap().head, 2);
     owner.close().await.unwrap();
 }
 struct Pair {
@@ -140,7 +176,10 @@ async fn real_connect_over_bytes_and_cleanup_ack() {
     let owner = Owner::open("sqlite::memory:").await.unwrap();
     let pair = port_pair(owner.clone(), 7);
     let context = CallContext::new(CancellationToken::new());
-    context.run(assert_fixture(&pair.client)).await.unwrap();
+    context
+        .run(assert_fixture(&pair.client, true))
+        .await
+        .unwrap();
     context.wait_closed().await.unwrap();
     assert!(pair.caller.wait_idle().await);
     await_watches_zero(&owner).await;
@@ -155,10 +194,14 @@ async fn real_connect_over_bytes_and_cleanup_ack() {
 async fn byte_transport_backpressure_cancel_and_peer_loss() {
     let owner = Owner::open("sqlite::memory:").await.unwrap();
     let pair = port_pair(owner.clone(), 11);
-    let mut watch = pair.client.watch(0, 0);
+    let mut watch = pair.client.doc_watch(key());
     watch.next().await.unwrap().unwrap();
     for i in 0..100 {
-        owner.add(format!("b{i}"), 1).await.unwrap();
+        let current = owner.doc_query(key()).await.unwrap();
+        owner
+            .doc_edit(edit(&format!("b{i}"), &current.version, &i.to_string()))
+            .await
+            .unwrap();
     }
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert!(pair.caller.stats.buffered.load(Ordering::Relaxed) <= 32_768);
@@ -177,7 +220,7 @@ async fn generation_filter_and_admission_limit() {
     let owner = Owner::open("sqlite::memory:").await.unwrap();
     let (caller, mut bytes) = Endpoint::new(None, 40).unwrap();
     let client = Client::port(caller.clone());
-    let call = tokio::spawn(async move { client.query(0, 0).await });
+    let call = tokio::spawn(async move { client.doc_query(key()).await });
     let request = bytes.recv().await.unwrap();
     let (server, _) = Endpoint::new(Some(owner.clone()), 41).unwrap();
     server.receive(request).unwrap();
@@ -205,7 +248,7 @@ async fn native_http_and_unix_use_same_dispatcher() {
             .unwrap();
     });
     let client = Client::http(&url).unwrap();
-    assert_fixture(&client).await;
+    assert_fixture(&client, false).await;
     assert!(!client.close().await); // Connect HTTP provides no peer cleanup ACK.
     await_watches_zero(&owner).await;
     #[cfg(unix)]
@@ -221,13 +264,23 @@ async fn native_http_and_unix_use_same_dispatcher() {
                 .unwrap();
         });
         let client = Client::unix(path.to_str().unwrap()).unwrap();
-        assert_eq!(client.query(0, 0).await.unwrap().revision, 2);
-        assert_eq!(client.add("uds".into(), 1).await.unwrap().revision, 3);
-        let mut stream = client.watch(0, 1);
-        stream.next().await.unwrap().unwrap();
+        let current = client.doc_query(key()).await.unwrap();
+        assert_eq!(current.head, 2);
+        let receipt = client
+            .doc_edit(edit("uds", &current.version, "unix"))
+            .await
+            .unwrap();
+        assert_eq!(receipt.snapshot.as_option().unwrap().head, 3);
+        let mut stream = client.doc_watch(key());
+        assert_eq!(
+            stream.next().await.unwrap().unwrap(),
+            *receipt.snapshot.as_option().unwrap()
+        );
+        drop(stream);
+        let mut stream = client.doc_watch(DocumentKey::default());
         assert_eq!(
             stream.next().await.unwrap().unwrap_err().code,
-            ErrorCode::ResourceExhausted
+            ErrorCode::InvalidArgument
         );
         drop(stream);
         client.close().await;
@@ -255,13 +308,13 @@ async fn port_owner_routes_remote_generated_http_client() {
     let pair = port_pair(local.clone(), 4);
     let routed = pair.client.via_remote(&url).unwrap();
     let context = CallContext::new(CancellationToken::new());
-    context.run(assert_fixture(&routed)).await.unwrap();
+    context.run(assert_fixture(&routed, false)).await.unwrap();
     context.wait_closed().await.unwrap();
-    assert_eq!(local.query(0).await.unwrap().revision, 0);
-    assert_eq!(remote.query(0).await.unwrap().revision, 2);
+    assert_eq!(local.doc_query(key()).await.unwrap().head, 0);
+    assert_eq!(remote.doc_query(key()).await.unwrap().head, 2);
     assert_ne!(
-        local.query(0).await.unwrap().owner_id,
-        remote.query(0).await.unwrap().owner_id
+        local.doc_query(key()).await.unwrap().replica_id,
+        remote.doc_query(key()).await.unwrap().replica_id
     );
     assert!(pair.caller.close().await);
     stop.cancel();
@@ -277,12 +330,12 @@ async fn byte_transport_rejects_ninth_concurrent_call() {
     let mut calls = Vec::new();
     for _ in 0..8 {
         let client = client.clone();
-        calls.push(tokio::spawn(async move { client.query(0, 0).await }));
+        calls.push(tokio::spawn(async move { client.doc_query(key()).await }));
         frames.recv().await.unwrap();
     }
     assert_eq!(endpoint.active_calls(), 8);
     assert_eq!(
-        client.query(0, 0).await.unwrap_err().code,
+        client.doc_query(key()).await.unwrap_err().code,
         ErrorCode::ResourceExhausted
     );
     endpoint.peer_lost();
@@ -304,7 +357,7 @@ async fn forced_loss_during_managed_stream_cleanup_is_unacknowledged_not_panic()
     let context = CallContext::new(CancellationToken::new());
     context
         .run(async {
-            let mut stream = pair.client.watch(0, 0);
+            let mut stream = pair.client.doc_watch(key());
             stream.next().await.unwrap().unwrap();
             pair.caller.peer_lost();
             pair.server.peer_lost();

@@ -12,7 +12,7 @@ use std::{sync::Arc, time::Duration};
 use tokio::sync::oneshot;
 use weft_storage::{Store, documents as db};
 
-// A full catalog holds up to 128 documents with up to 256 peers each; the counter's 70 KiB response limit is insufficient.
+// A full catalog holds up to 128 documents with up to 256 peers each and needs a 1 MiB response limit.
 pub(crate) const MAX_DOCUMENT_MESSAGE: usize = 1024 * 1024;
 pub(crate) const MAX_DOCUMENT_MEMORY: usize = 4 * 1024 * 1024;
 
@@ -315,7 +315,7 @@ macro_rules! owner_method {
 #[derive(Clone)]
 pub(crate) struct DocumentAccess {
     tx: tokio::sync::mpsc::Sender<Operation>,
-    replica_changed: tokio::sync::watch::Receiver<u64>,
+    change_version: tokio::sync::watch::Receiver<u64>,
     pub(crate) stop: uniffi_core::async_runtime::CancellationToken,
     stats: Arc<crate::stats::Stats>,
 }
@@ -333,7 +333,7 @@ impl Owner {
     pub(crate) fn document_access(&self) -> DocumentAccess {
         DocumentAccess {
             tx: self.tx.clone(),
-            replica_changed: self.replica_changed.clone(),
+            change_version: self.change_version.clone(),
             stop: self.stop.clone(),
             stats: self.stats.clone(),
         }
@@ -384,7 +384,7 @@ impl DocumentAccess {
         key: DocumentKey,
     ) -> BoxStream<'static, Result<DocumentSnapshot, ConnectError>> {
         let owner = self.clone();
-        let mut changed = self.replica_changed.clone();
+        let mut changed = self.change_version.clone();
         let guard = self.stats.watch();
         Box::pin(async_stream::try_stream! {
             let _guard = guard;
@@ -448,7 +448,7 @@ impl DocumentAccess {
         scope: DocumentScope,
     ) -> BoxStream<'static, Result<DocumentCatalog, ConnectError>> {
         let owner = self.clone();
-        let mut changed = self.replica_changed.clone();
+        let mut changed = self.change_version.clone();
         let guard = self.stats.watch();
         Box::pin(async_stream::try_stream! {
             let _guard = guard;

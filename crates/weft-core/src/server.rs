@@ -16,6 +16,21 @@ pub async fn serve_tcp(
     owner: Arc<Owner>,
     stop: CancellationToken,
 ) -> io::Result<()> {
+    serve_tcp_service(
+        listener,
+        crate::rpc::service(Handler::Owner {
+            owner,
+            allow_proxy: false,
+        }),
+        stop,
+    )
+    .await
+}
+pub async fn serve_tcp_service(
+    listener: tokio::net::TcpListener,
+    service: crate::rpc::Service,
+    stop: CancellationToken,
+) -> io::Result<()> {
     let mut connections = JoinSet::new();
     let result = loop {
         tokio::select! {
@@ -24,7 +39,7 @@ pub async fn serve_tcp(
             Some(_) = connections.join_next() => {},
             accepted = listener.accept() => {
                 let (stream, _) = match accepted { Ok(value) => value, Err(error) => break Err(error) };
-                let service = cors(owner.clone());
+                let service = cors(service.clone());
                 let cancelled = stop.clone();
                 connections.spawn(async move {
                     let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
@@ -52,6 +67,22 @@ pub async fn serve_unix(
     owner: Arc<Owner>,
     stop: CancellationToken,
 ) -> io::Result<()> {
+    serve_unix_service(
+        listener,
+        crate::rpc::service(Handler::Owner {
+            owner,
+            allow_proxy: true,
+        }),
+        stop,
+    )
+    .await
+}
+#[cfg(unix)]
+pub async fn serve_unix_service(
+    listener: tokio::net::UnixListener,
+    service: crate::rpc::Service,
+    stop: CancellationToken,
+) -> io::Result<()> {
     let mut connections = JoinSet::new();
     let result = loop {
         tokio::select! {
@@ -61,7 +92,7 @@ pub async fn serve_unix(
             accepted = listener.accept() => {
                 let (stream, _) = match accepted { Ok(value) => value, Err(error) => break Err(error) };
                 // Only the local daemon's UDS allows further forwarding to remote HTTP.
-                let service = crate::rpc::service(Handler::Owner { owner: owner.clone(), allow_proxy: true });
+                let service = service.clone();
                 let cancelled = stop.clone();
                 connections.spawn(async move {
                     let builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
@@ -96,7 +127,7 @@ async fn drain_connections(connections: &mut JoinSet<()>) {
     }
 }
 fn cors(
-    owner: Arc<Owner>,
+    service: crate::rpc::Service,
 ) -> tower::util::BoxCloneService<
     http::Request<hyper::body::Incoming>,
     http::Response<ConnectRpcBody>,
@@ -104,10 +135,7 @@ fn cors(
 > {
     tower::util::BoxCloneService::new(tower::service_fn(
         move |request: http::Request<hyper::body::Incoming>| {
-            let mut service = crate::rpc::service(Handler::Owner {
-                owner: owner.clone(),
-                allow_proxy: false,
-            });
+            let mut service = service.clone();
             async move {
                 let mut response = if request.method() == http::Method::OPTIONS {
                     http::Response::builder()

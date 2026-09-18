@@ -1,4 +1,4 @@
-//! Separate document entities; do not reuse the row that serializes counter operations.
+//! Document entities with per-document serialization and durable update receipts.
 pub(super) mod workspace {
     use sea_orm::entity::prelude::*;
     #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]

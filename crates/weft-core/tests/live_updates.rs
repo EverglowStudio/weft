@@ -1,7 +1,11 @@
 #![cfg(feature = "postgres")]
 use futures::StreamExt;
 use std::time::{Duration, Instant};
-use weft_core::{client::Client, service::Owner};
+use weft_core::{
+    client::Client,
+    proto::weft::documents::v1::{DocumentKey, EditRequest},
+    service::Owner,
+};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires an isolated WEFT_TEST_DATABASE_URL PostgreSQL fixture"]
@@ -12,27 +16,49 @@ async fn independent_owners_push_commits_without_periodic_reads() {
     let two = Owner::open(&url).await.unwrap();
     let writer = Client::direct(one.clone());
     let reader = Client::direct(two.clone());
-    let mut updates = reader.watch(0, 0);
+    let key = DocumentKey {
+        app_id: "platform".into(),
+        workspace_id: uuid::Uuid::new_v4().to_string(),
+        document_id: "live-updates".into(),
+        ..Default::default()
+    };
+    let mut updates = reader.doc_watch(key.clone());
     let initial = updates.next().await.unwrap().unwrap();
+    let mut current = initial.clone();
     let mut times = Vec::new();
-    for step in 1..=24 {
+    for step in 1u64..=24 {
         let start = Instant::now();
         let added = writer
-            .add(uuid::Uuid::new_v4().to_string(), 1)
+            .doc_edit(EditRequest {
+                key: Some(key.clone()).into(),
+                command_id: uuid::Uuid::new_v4().to_string(),
+                expected_version: current.version.clone(),
+                text: step.to_string(),
+                ..Default::default()
+            })
             .await
             .unwrap();
-        let seen = tokio::time::timeout(Duration::from_secs(3), updates.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        let seen = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let seen = updates.next().await.unwrap().unwrap();
+                // Ignore cached heartbeat snapshots; only a committed update can advance head.
+                if seen.head >= initial.head + step {
+                    break seen;
+                }
+            }
+        })
+        .await
+        .unwrap();
         times.push(start.elapsed().as_micros());
-        assert_eq!(seen, added);
-        assert_eq!(seen.revision, initial.revision + step);
+        assert!(added.durable && added.applied);
+        assert_eq!(seen, *added.snapshot.as_option().unwrap());
+        assert_eq!(seen.head, initial.head + step);
+        assert_eq!(seen.text, step.to_string());
+        current = seen;
     }
     times.sort_unstable();
     println!(
-        "D07 command-start-to-other-owner-watch us: samples={} p50={} p95={} max={}",
+        "Document command-start-to-other-owner-watch us: samples={} p50={} p95={} max={}",
         times.len(),
         times[11],
         times[22],
