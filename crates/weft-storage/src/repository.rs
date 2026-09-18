@@ -47,6 +47,7 @@ impl From<DbErr> for StoreError {
 
 pub struct Store {
     pub(crate) connection: DatabaseConnection,
+    pub(crate) document_cache: std::sync::Mutex<crate::documents::DocumentCache>,
     // Field drop order releases the SQLite connection before closing the OPFS handle.
     #[cfg(target_arch = "wasm32")]
     _lease: crate::browser::Lease,
@@ -81,6 +82,7 @@ impl Store {
         let connection = db!(Database::connect(options))?;
         Ok(Self {
             connection,
+            document_cache: Default::default(),
             #[cfg(target_arch = "wasm32")]
             _lease: lease,
         })

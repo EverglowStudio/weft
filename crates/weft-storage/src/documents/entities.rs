@@ -58,6 +58,29 @@ pub(super) mod inbox {
         #[sea_orm(unique_key = "document_sequence")]
         pub sequence: i64,
         pub raw: Vec<u8>,
+        pub raw_digest: Vec<u8>,
+    }
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}
+pub(super) mod checkpoint {
+    use sea_orm::entity::prelude::*;
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "weft_document_checkpoint")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub app_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub workspace_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub document_id: String,
+        pub head: i64,
+        pub raw_bytes: i64,
+        pub operations: i64,
+        pub peers: Vec<u8>,
+        pub snapshot: Vec<u8>,
+        pub digest: Vec<u8>,
     }
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
     pub enum Relation {}
