@@ -1,6 +1,6 @@
 [workspace]
 members = ["crates/weft-core", "crates/weft-storage", "crates/weft-ui"]
-exclude = ["vendor/sqlite-wasm-vfs", "uniffi-rs", "connect-rust", "loro"]
+exclude = ["vendor/sqlite-wasm-vfs", "uniffi-rs", "connect-rust", "loro", "tools/weft-bindgen"]
 resolver = "3"
 
 [workspace.package]

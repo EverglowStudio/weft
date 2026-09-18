@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "weft-bindgen"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+publish = false
+
+[dependencies]
+uniffi = { path = "../../uniffi-rs/uniffi", default-features = false, features = ["cli-javascript", "cli-ohos"] }
+
+[profile.dev]
+debug = 0
+[profile.release]
+debug = 0
+strip = "debuginfo"

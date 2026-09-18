@@ -11,12 +11,13 @@ This repository contains the shared runtime extracted from the running `weft-dem
 | `crates/weft-storage` | SeaORM persistence for native SQLite/PostgreSQL and browser OPFS SQLite, platform identity, Loro documents and receipts, jobs, and pairings. |
 | `crates/weft-core` | Typed clients, database ownership, direct calls, Connect dispatch and byte/HTTP transports, subscriptions, cancellation, peer synchronization, and bounded file transfer. |
 | `crates/weft-ui` | Document sessions and typed state streams, plus common connection phases and UI errors. |
+| `tools/weft-bindgen` | Native binding-generator CLI in an independent Cargo workspace, using the pinned UniFFI submodule. |
 | `proto/weft/v1` | File, document, and job protocols used by Connect code generation. |
 | `vendor/sqlite-wasm-vfs` | Existing OPFS VFS and its upstream provenance; excluded from workspace membership. |
 
 Counter, Echo, replica operation logs, their Connect protocol and UI sessions belong to `weft-demo-storage`, `weft-demo-core`, and `weft-demo-ui` in the demo repository. Weft has no Counter API or compatibility re-export. Loro version-vector counters and generic resource/operation metrics remain platform concerns. Files retain the current 8 MiB limit.
 
-The demo remains a consumer and owns its FFI facade, binding generation, daemon/server entry points, platform hosts, and end-to-end scenarios. Complete Trove and Aster products, real agents, mobile background execution, and arbitrary-size file/directory synchronization are not implemented by this extraction.
+The demo remains a consumer and owns its FFI facade, binding build orchestration, daemon/server entry points, platform hosts, and end-to-end scenarios. Complete Trove and Aster products, real agents, mobile background execution, and arbitrary-size file/directory synchronization are not implemented by this extraction.
 
 ## Standalone build
 
@@ -43,6 +44,8 @@ Weft owns three gitlink-pinned fork submodules, excluded from its three-crate Ca
 The selected Weft revision's gitlinks are the version locks; final E03 revisions are recorded with its validation evidence.
 
 Standalone builds use relative path dependencies. Fixed Git consumers resolve the platform and nested fork packages from the same full Weft revision. Connect uses Tokio timers on native targets and gloo-timers directly on WASM, without depending on UniFFI; the original UniFFI URL root patch is no longer needed. Binding generation must use the resolved platform's fork, keeping runtime, macros, generator, and generated host on one source. The UniFFI generator uses resolved package sources, removes Cargo's revision query from repository URLs, and pins host dependencies to the full resolved commit. No demo checkout is required to build Weft.
+
+The generator is a separate workspace so CLI features do not enter runtime builds. Build it with `cargo build --manifest-path tools/weft-bindgen/Cargo.toml --locked`. Its path dependency also makes the UniFFI facade and generator packages discoverable to Cargo Git consumers; Cargo does not automatically scan nested Git repositories.
 
 ## Storage composition
 
