@@ -12,7 +12,7 @@ postgres = ["sea-orm/sqlx-postgres", "sea-orm/runtime-tokio-rustls", "dep:tokio"
 [dependencies]
 thiserror.workspace = true
 blake3 = "1"
-loro = { git = "https://github.com/EverglowStudio/loro.git", rev = "a40b7ccaf8b4798a18fdbd8a062e9db542322f2d", default-features = false }
+loro = { git = "https://github.com/EverglowStudio/loro.git", rev = "5831e3d23e2768cd8b26311acee268f819173aaf", default-features = false }
 uuid = { version = "1", features = ["v4", "js"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
