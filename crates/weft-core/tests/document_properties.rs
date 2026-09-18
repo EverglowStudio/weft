@@ -170,6 +170,36 @@ fn bounded_document_retry_conflict_and_namespace_properties() {
     );
     let owner = runtime.block_on(Owner::open(&database)).unwrap();
     let client = Client::direct(owner.clone());
+    // NUL is rejected by the shared SQLite/PostgreSQL text contract. Keep it
+    // as a negative example, including a valid retry of the rejected command.
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let key = DocumentKey {
+                app_id: "aster".into(),
+                workspace_id: "invalid-text".into(),
+                document_id: "document".into(),
+                ..Default::default()
+            };
+            let initial = client.doc_query(key.clone()).await.unwrap();
+            for (text, title) in [("\0\t\r\n", ""), ("body", "title\0")] {
+                let invalid = edit(&key, "retry", &initial.version, text, title);
+                assert_eq!(
+                    client.doc_edit(invalid).await.unwrap_err().code,
+                    ErrorCode::FailedPrecondition
+                );
+                assert_eq!(client.doc_query(key.clone()).await.unwrap(), initial);
+            }
+            let saved = client
+                .doc_edit(edit(&key, "retry", &initial.version, "valid", ""))
+                .await
+                .unwrap();
+            assert!(saved.durable && saved.applied && !saved.duplicate);
+            assert_eq!(saved.sequence, 1);
+            assert_eq!(saved.snapshot.as_option().unwrap().text, "valid");
+        })
+        .await
+        .expect("invalid document text contract timed out");
+    });
     let run_case = |text: &str, title: &str, retries| {
         runtime.block_on(async {
             tokio::time::timeout(
@@ -185,7 +215,7 @@ fn bounded_document_retry_conflict_and_namespace_properties() {
     for (text, title) in [
         ("hello", "title"),
         ("中文\n👩🏽‍🚀e\u{301}", "文档 📝"),
-        ("\0\t\r\n", ""),
+        ("\t\r\n", ""),
     ] {
         run_case(text, title, 3).unwrap();
     }
@@ -200,8 +230,8 @@ fn bounded_document_retry_conflict_and_namespace_properties() {
     // TestRunner reports the minimized input on failure; no random artifact is
     // written into the source tree. Promote regressions into fixed examples above.
     let strategy = (
-        proptest::collection::vec(any::<char>(), 0..48),
-        proptest::collection::vec(any::<char>(), 0..16),
+        proptest::collection::vec(proptest::char::range('\u{1}', char::MAX), 0..48),
+        proptest::collection::vec(proptest::char::range('\u{1}', char::MAX), 0..16),
         1usize..5,
     );
     let result = runner.run(&strategy, |(body, title, retries)| {
