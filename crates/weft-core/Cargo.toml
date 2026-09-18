@@ -55,3 +55,8 @@ connectrpc-build.workspace = true
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 tempfile = "3"
 rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+proptest = { version = "=1.10.0", default-features = false, features = ["std"] }
+serde_json = "1"
+sea-orm = { version = "=2.0.2", default-features = false, features = ["sqlx-sqlite", "runtime-tokio"] }
