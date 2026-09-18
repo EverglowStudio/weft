@@ -651,7 +651,16 @@ impl Transfer {
             let runtime = tokio::runtime::Handle::current();
             let progress = sender.clone();
             let result = tokio::task::spawn_blocking(move || {
-                runtime.block_on(download(store, remote, &hash, &cancelled, &progress))
+                use crate::diagnostics::{Observation, Operation, Outcome};
+                let observation = Observation::begin(Operation::FileTransfer);
+                let result =
+                    runtime.block_on(download(store, remote, &hash, &cancelled, &progress));
+                observation.finish(match &result {
+                    Ok(_) => Outcome::Succeeded,
+                    Err(FileError::Cancelled) => Outcome::Interrupted,
+                    Err(_) => Outcome::Failed,
+                });
+                result
             })
             .await
             .map_err(FileError::from)

@@ -35,6 +35,10 @@ UniFFI Core is pinned to `da4202d47a2f9124b8e2909879e2994a04ed3b2e` in [Everglow
 
 ## Development
 
+`weft_core::diagnostics` exposes bounded operation counters and latency buckets; libraries emit events without installing a subscriber or starting an exporter. Counters describe attempts, not durable job state or remote acknowledgements. Hosts that call `Owner::start_job_workers` must observe `Owner::job_worker_failure()` and shut down their services before closing the Owner. Fatal workers stop their peers and preserve the error for `close`; they never exit the host process directly.
+
+For an optional local performance sample, run `cargo run --example quality_baseline --profile profiling --locked -- 3`. This measures SQLite document visibility, job cancellation/close, and bounded HTTP file transfer/cancel/resume, checking resource cleanup and emitting JSON. The separate optimized profile keeps symbols; its first build can be expensive. This is not part of the default development checks and sets no timing threshold.
+
 Development conventions, architecture, plans, validation records, and cross-repository scripts are maintained in the workspace [documentation](https://github.com/EverglowStudio/weft-workspace/tree/main/docs) and [contribution instructions](https://github.com/EverglowStudio/weft-workspace/blob/main/AGENTS.md). Keep this repository focused on code and its English README.
 
 Commit and push changes here before updating the workspace submodule pointer. The workspace pins exact commits; a branch name alone is not a version lock.

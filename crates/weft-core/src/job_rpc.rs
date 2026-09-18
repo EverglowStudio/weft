@@ -80,6 +80,26 @@ impl Owner {
         Ok(())
     }
     #[cfg(not(target_arch = "wasm32"))]
+    /// Wait for a fatal worker failure so the host can shut down and flush logs.
+    /// Call after start_job_workers; without workers, or after normal close, this remains pending.
+    pub async fn job_worker_failure(&self) -> ConnectError {
+        let mut failure = {
+            let runtime = self.job_runtime.lock().await;
+            runtime.as_ref().map(crate::jobs::JobRuntime::failure)
+        };
+        if let Some(failure) = failure.as_mut() {
+            loop {
+                if let Some(value) = failure.borrow_and_update().clone() {
+                    return error(value);
+                }
+                if failure.changed().await.is_err() {
+                    break;
+                }
+            }
+        }
+        futures::future::pending().await
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) async fn close_job_workers(&self) -> Result<(), ConnectError> {
         // Keep the runtime until all workers finish cleanup; callers that cancel close can wait again.
         let mut runtime = self.job_runtime.lock().await;

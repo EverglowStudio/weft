@@ -120,23 +120,24 @@ pub(crate) async fn execute(store: &Store, command: Command) -> bool {
             if reply.is_closed() {
                 return false;
             }
-            let result = async {
-                let k = required_key(request.key.as_option())?;
-                let vv: Vec<_> = request
-                    .expected_version
-                    .iter()
-                    .map(|v| db::DocumentPeerVersion {
-                        peer_id: v.peer_id,
-                        counter: v.counter,
-                    })
-                    .collect();
-                store
-                    .doc_edit(&k, &request.command_id, &vv, &request.text, &request.title)
-                    .await
-                    .map(receipt)
-                    .map_err(error)
-            }
-            .await;
+            let result =
+                crate::diagnostics::observe(crate::diagnostics::Operation::DocumentEdit, async {
+                    let k = required_key(request.key.as_option())?;
+                    let vv: Vec<_> = request
+                        .expected_version
+                        .iter()
+                        .map(|v| db::DocumentPeerVersion {
+                            peer_id: v.peer_id,
+                            counter: v.counter,
+                        })
+                        .collect();
+                    store
+                        .doc_edit(&k, &request.command_id, &vv, &request.text, &request.title)
+                        .await
+                        .map(receipt)
+                        .map_err(error)
+                })
+                .await;
             let changed = result.is_ok();
             let _ = reply.send(result);
             changed
@@ -145,20 +146,21 @@ pub(crate) async fn execute(store: &Store, command: Command) -> bool {
             if reply.is_closed() {
                 return false;
             }
-            let result = async {
-                if request.schema_version != 1 {
-                    return Err(ConnectError::invalid_argument(
-                        "unsupported document schema",
-                    ));
-                }
-                let k = required_key(request.key.as_option())?;
-                store
-                    .doc_import(&k, &request.batch_id, &request.update)
-                    .await
-                    .map(receipt)
-                    .map_err(error)
-            }
-            .await;
+            let result =
+                crate::diagnostics::observe(crate::diagnostics::Operation::DocumentImport, async {
+                    if request.schema_version != 1 {
+                        return Err(ConnectError::invalid_argument(
+                            "unsupported document schema",
+                        ));
+                    }
+                    let k = required_key(request.key.as_option())?;
+                    store
+                        .doc_import(&k, &request.batch_id, &request.update)
+                        .await
+                        .map(receipt)
+                        .map_err(error)
+                })
+                .await;
             let changed = result.as_ref().is_ok_and(|v| !v.duplicate);
             let _ = reply.send(result);
             changed

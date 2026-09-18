@@ -3,6 +3,7 @@ pub mod proto {
     include!(concat!(env!("OUT_DIR"), "/_connectrpc.rs"));
 }
 pub mod client;
+pub mod diagnostics;
 pub mod document_sync;
 pub mod documents;
 #[cfg(target_arch = "wasm32")]

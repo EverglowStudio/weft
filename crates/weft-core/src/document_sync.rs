@@ -405,66 +405,69 @@ async fn reconcile(
     cursors: &mut HashMap<(bool, String, String), u64>,
     status: &watch::Sender<PeerStatus>,
 ) -> Result<bool, ConnectError> {
-    if left.has_more || right.has_more {
-        return Err(ConnectError::resource_exhausted(
-            "incomplete document catalog",
-        ));
-    }
-    let mut docs = BTreeMap::new();
-    for entry in left.documents.iter().chain(&right.documents) {
-        let k = entry
-            .key
-            .as_option()
-            .ok_or_else(|| ConnectError::data_loss("document catalog key missing"))?;
-        if k.app_id != scope.app_id || k.workspace_id != scope.workspace_id {
-            return Err(ConnectError::data_loss("document catalog scope mismatch"));
+    crate::diagnostics::observe(crate::diagnostics::Operation::DocumentSync, async {
+        if left.has_more || right.has_more {
+            return Err(ConnectError::resource_exhausted(
+                "incomplete document catalog",
+            ));
         }
-        docs.insert(k.document_id.clone(), k.clone());
-    }
-    if docs.len() > 128 {
-        return Err(ConnectError::resource_exhausted(
-            "document scope exceeds 128 documents",
-        ));
-    }
-    let mut pending = false;
-    for k in docs.into_values() {
-        let r = remote.doc_query(k.clone()).await?;
-        if r.key.as_option() != Some(&k) {
-            return Err(ConnectError::data_loss("document snapshot key mismatch"));
+        let mut docs = BTreeMap::new();
+        for entry in left.documents.iter().chain(&right.documents) {
+            let k = entry
+                .key
+                .as_option()
+                .ok_or_else(|| ConnectError::data_loss("document catalog key missing"))?;
+            if k.app_id != scope.app_id || k.workspace_id != scope.workspace_id {
+                return Err(ConnectError::data_loss("document catalog scope mismatch"));
+            }
+            docs.insert(k.document_id.clone(), k.clone());
         }
-        copy_updates(
-            remote,
-            local,
-            &k,
-            &r.replica_id,
-            r.head,
-            true,
-            cursors,
-            status,
-        )
-        .await?;
-        let l = local.doc_query(k.clone()).await?;
-        if l.key.as_option() != Some(&k) {
-            return Err(ConnectError::data_loss("document snapshot key mismatch"));
+        if docs.len() > 128 {
+            return Err(ConnectError::resource_exhausted(
+                "document scope exceeds 128 documents",
+            ));
         }
-        copy_updates(
-            local,
-            remote,
-            &k,
-            &l.replica_id,
-            l.head,
-            false,
-            cursors,
-            status,
-        )
-        .await?;
-        let current_remote = remote.doc_query(k.clone()).await?;
-        if current_remote.key.as_option() != Some(&k) {
-            return Err(ConnectError::data_loss("document snapshot key mismatch"));
+        let mut pending = false;
+        for k in docs.into_values() {
+            let r = remote.doc_query(k.clone()).await?;
+            if r.key.as_option() != Some(&k) {
+                return Err(ConnectError::data_loss("document snapshot key mismatch"));
+            }
+            copy_updates(
+                remote,
+                local,
+                &k,
+                &r.replica_id,
+                r.head,
+                true,
+                cursors,
+                status,
+            )
+            .await?;
+            let l = local.doc_query(k.clone()).await?;
+            if l.key.as_option() != Some(&k) {
+                return Err(ConnectError::data_loss("document snapshot key mismatch"));
+            }
+            copy_updates(
+                local,
+                remote,
+                &k,
+                &l.replica_id,
+                l.head,
+                false,
+                cursors,
+                status,
+            )
+            .await?;
+            let current_remote = remote.doc_query(k.clone()).await?;
+            if current_remote.key.as_option() != Some(&k) {
+                return Err(ConnectError::data_loss("document snapshot key mismatch"));
+            }
+            pending |= l.pending != 0 || current_remote.pending != 0;
         }
-        pending |= l.pending != 0 || current_remote.pending != 0;
-    }
-    Ok(pending)
+        Ok(pending)
+    })
+    .await
 }
 async fn copy_updates(
     source: &SyncClient,

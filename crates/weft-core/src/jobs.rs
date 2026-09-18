@@ -11,13 +11,14 @@ pub use native::{JobRuntime, JobRuntimeConfig};
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use super::*;
+    use crate::diagnostics::{Observation, Operation, Outcome};
     use futures::{
         FutureExt,
         future::{BoxFuture, Shared},
     };
     use std::time::Duration;
-    use tokio::sync::Mutex;
-    use uniffi_core::async_runtime::CancellationToken;
+    use tokio::sync::{Mutex, watch};
+    use uniffi_core::async_runtime::{CancellationToken, TaskHandle};
     use weft_storage::jobs::{validate_id, validate_lease};
 
     #[derive(Clone, Debug)]
@@ -43,6 +44,7 @@ mod native {
 
     pub struct JobRuntime {
         stop: CancellationToken,
+        failure: watch::Receiver<Option<JobError>>,
         // This mutex only guards shutdown and waiting; it does not serialize job execution.
         tasks: Mutex<Vec<Shared<BoxFuture<'static, Result<(), JobError>>>>>,
     }
@@ -55,23 +57,14 @@ mod native {
                 .map(|_| store.subscribe())
                 .collect::<Result<Vec<_>, _>>()?;
             let stop = CancellationToken::new();
+            let (failure, failed) = watch::channel(None);
             let tasks = signals
                 .into_iter()
                 .map(|signal| {
                     let worker =
                         crate::spawn(run(store.clone(), config.clone(), stop.clone(), signal));
-                    let closing = stop.clone();
-                    // Observe results immediately instead of waiting until close to discover that a worker has exited.
-                    // run recovers from database errors; other errors or panics must make the node exit with a failure.
-                    let task = crate::spawn(async move {
-                        let result = worker.wait().await.unwrap_or(Err(JobError::WorkerStopped));
-                        if let Err(error) = &result {
-                            if !closing.is_cancelled() {
-                                fail_service(error);
-                            }
-                        }
-                        result
-                    });
+                    // Notify the host immediately; it owns service shutdown and log flushing.
+                    let task = crate::spawn(supervise(worker, stop.clone(), failure.clone()));
                     async move { task.wait().await.map_err(|_| JobError::WorkerStopped)? }
                         .boxed()
                         .shared()
@@ -79,8 +72,15 @@ mod native {
                 .collect();
             Ok(Self {
                 stop,
+                failure: failed,
                 tasks: Mutex::new(tasks),
             })
+        }
+
+        /// Subscribe to the first fatal worker failure. Normal close emits no failure.
+        /// Hosts must observe this signal and close their service; this library never exits the process.
+        pub fn failure(&self) -> watch::Receiver<Option<JobError>> {
+            self.failure.clone()
         }
 
         /// Cooperatively stop and await all workers before Owner closes the shared connection pool.
@@ -110,14 +110,27 @@ mod native {
         }
     }
 
-    fn fail_service(error: &JobError) -> ! {
-        use std::io::Write;
-        // JobError contains no database URL or SQL; a logging failure must not prevent the service from exiting.
-        let _ = writeln!(
-            std::io::stderr(),
-            "fatal persistent job worker failure: {error}"
-        );
-        std::process::exit(1)
+    async fn supervise(
+        worker: TaskHandle<Result<(), JobError>>,
+        stop: CancellationToken,
+        failure: watch::Sender<Option<JobError>>,
+    ) -> Result<(), JobError> {
+        let result = worker.wait().await.unwrap_or(Err(JobError::WorkerStopped));
+        if let Err(error) = &result {
+            if !stop.is_cancelled() {
+                failure.send_if_modified(|first| {
+                    if first.is_some() {
+                        return false;
+                    }
+                    *first = Some(error.clone());
+                    true
+                });
+                stop.cancel();
+                // JobError variants contain only fixed categories, never database URLs or SQL.
+                tracing::error!(event = "job.worker.failed", error = %error);
+            }
+        }
+        result
     }
 
     async fn retry_delay(stop: &CancellationToken, delay_ms: u64) -> bool {
@@ -144,10 +157,18 @@ mod native {
                 .claim(&config.target_node, &config.worker_id, config.lease_ms)
                 .await
             {
-                Ok(Some(claim)) => (
-                    "execution",
-                    execute(&store, &claim, &config, &stop).await.map(|_| true),
-                ),
+                Ok(Some(claim)) => {
+                    let observation = Observation::begin(Operation::JobAttempt);
+                    let result = execute(&store, &claim, &config, &stop).await;
+                    observation.finish(if result.is_err() {
+                        Outcome::Failed
+                    } else if stop.is_cancelled() {
+                        Outcome::Interrupted
+                    } else {
+                        Outcome::Succeeded
+                    });
+                    ("execution", result.map(|_| true))
+                }
                 Ok(None) => ("claim", Ok(false)),
                 Err(error) => ("claim", Err(error)),
             };
@@ -156,10 +177,11 @@ mod native {
             match outcome {
                 Err(JobError::Database) => {
                     if backoff_ms == 100 && !stop.is_cancelled() {
-                        use std::io::Write;
-                        let _ = writeln!(
-                            std::io::stderr(),
-                            "persistent job worker database error during {phase}; retrying fresh claims with bounded backoff"
+                        tracing::warn!(
+                            event = "job.worker.retry",
+                            phase,
+                            retry_ms = backoff_ms,
+                            error = "database"
                         );
                     }
                     if !retry_delay(&stop, backoff_ms).await {
@@ -234,6 +256,54 @@ mod native {
             {
                 snapshot = store.heartbeat(claim, config.lease_ms).await?;
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[tokio::test]
+        async fn fatal_worker_notifies_host_and_stops_peers_without_exiting() {
+            let stop = CancellationToken::new();
+            let peer_stop = stop.clone();
+            let peer = crate::spawn(async move {
+                peer_stop.cancelled().await;
+            });
+            let (sender, mut receiver) = watch::channel(None);
+            let worker = crate::spawn(async { Err(JobError::Schema) });
+            let monitor = crate::spawn(supervise(worker, stop.clone(), sender));
+            tokio::time::timeout(Duration::from_secs(2), receiver.changed())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(*receiver.borrow(), Some(JobError::Schema));
+            assert_eq!(monitor.wait().await.unwrap(), Err(JobError::Schema));
+            assert!(stop.is_cancelled());
+            tokio::time::timeout(Duration::from_secs(2), peer.wait())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+
+        #[tokio::test]
+        async fn worker_panic_is_a_failure_but_normal_close_is_not() {
+            let (sender, receiver) = watch::channel(None);
+            let worker = crate::spawn(async { panic!("worker test panic") });
+            assert_eq!(
+                supervise(worker, CancellationToken::new(), sender).await,
+                Err(JobError::WorkerStopped)
+            );
+            assert_eq!(*receiver.borrow(), Some(JobError::WorkerStopped));
+
+            let (sender, receiver) = watch::channel(None);
+            let stop = CancellationToken::new();
+            stop.cancel();
+            assert_eq!(
+                supervise(crate::spawn(async { Ok(()) }), stop, sender).await,
+                Ok(())
+            );
+            assert_eq!(*receiver.borrow(), None);
         }
     }
 }
