@@ -1,0 +1,270 @@
+//! The serialized Item storage contract. IDs are canonical Loro creation-ID strings.
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub const MAX_ITEM_PAGE: u32 = 128;
+pub const MAX_ITEM_MUTATIONS: usize = 1024;
+pub const MAX_ITEM_BATCH_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_ITEM_PAGE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_ITEM_IMPORT_BATCHES: usize = 64;
+pub const MAX_ITEM_TITLE_BYTES: usize = 1024;
+pub const MAX_ITEM_BODY_BYTES: usize = 64 * 1024;
+pub const MAX_ITEM_PROPERTIES_BYTES: usize = 16 * 1024;
+pub const MAX_ITEM_FILE_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_SPACE_ITEMS: usize = 100_000;
+pub const MAX_SPACE_EDGES: usize = 300_000;
+pub const MAX_SPACE_HISTORY_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_SPACE_PROJECTION_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_SPACE_BATCHES: usize = 65_536;
+pub const MAX_SPACE_OPERATIONS: u64 = 4 * 1024 * 1024;
+pub const MAX_SPACE_PEERS: usize = 1024;
+pub const MAX_ITEM_CACHE_SPACES: usize = 2;
+pub const MAX_ITEM_CACHE_BYTES: usize = 32 * 1024 * 1024;
+/// Recovery discovery fails with Capacity rather than silently omitting selected scopes.
+pub const MAX_SELECTED_ITEM_SPACES: usize = 256;
+
+pub type ItemProperties = BTreeMap<String, serde_json::Value>;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ItemSpaceKey {
+    pub app_id: String,
+    pub workspace_id: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemKind {
+    Folder,
+    Document,
+    File,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemFile {
+    pub hash: String,
+    pub size: u64,
+    pub media_type: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemPeerVersion {
+    pub peer_id: u64,
+    pub counter: u32,
+}
+pub type ItemVersion = Vec<ItemPeerVersion>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemSpaceState {
+    pub key: ItemSpaceKey,
+    pub peer_id: u64,
+    /// Local durable update sequence, not a causal version or remote cursor.
+    pub head: u64,
+    pub applied_version: ItemVersion,
+    pub pending: u32,
+    pub item_count: u64,
+    pub edge_count: u64,
+}
+
+/// A bounded listing row: never contains body or arbitrary properties.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemSummary {
+    pub id: String,
+    pub kind: ItemKind,
+    pub title: String,
+    pub file: Option<ItemFile>,
+    pub alive: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Item {
+    pub summary: ItemSummary,
+    pub properties: ItemProperties,
+    pub body: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ItemEdge {
+    pub id: String,
+    pub parent: String,
+    pub child: String,
+    pub alive: bool,
+    pub visible: bool,
+    pub properties: ItemProperties,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ItemEntry {
+    pub item: ItemSummary,
+    /// None only for the root listing (visible items without incoming visible edges).
+    pub edge: Option<ItemEdge>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ItemList {
+    pub entries: Vec<ItemEntry>,
+    /// An opaque keyset cursor scoped to this exact space, direction, and parent/child.
+    pub through: String,
+    pub has_more: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemRef {
+    Id(String),
+    /// Refers to an earlier Create operation in this same atomic batch.
+    Temp(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum ItemMutation {
+    Create {
+        temp_id: String,
+        kind: ItemKind,
+        title: String,
+        properties: ItemProperties,
+        body: Option<String>,
+        file: Option<ItemFile>,
+    },
+    SetTitle {
+        item: ItemRef,
+        title: String,
+    },
+    SetProperty {
+        item: ItemRef,
+        key: String,
+        value: Option<serde_json::Value>,
+    },
+    SetBody {
+        item: ItemRef,
+        body: String,
+    },
+    SetFile {
+        item: ItemRef,
+        file: ItemFile,
+    },
+    Delete {
+        item: ItemRef,
+    },
+    Restore {
+        item: ItemRef,
+    },
+    Link {
+        temp_id: String,
+        parent: ItemRef,
+        child: ItemRef,
+        properties: ItemProperties,
+    },
+    Unlink {
+        edge_id: String,
+    },
+    RestoreEdge {
+        edge_id: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemBatchReceipt {
+    pub durable: bool,
+    pub applied: bool,
+    pub duplicate: bool,
+    pub batch_id: String,
+    pub sequence: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemMutationResult {
+    pub state: ItemSpaceState,
+    pub receipt: ItemBatchReceipt,
+    pub created_items: BTreeMap<String, String>,
+    pub created_edges: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemImport {
+    pub batch_id: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemImportResult {
+    pub state: ItemSpaceState,
+    pub receipts: Vec<ItemBatchReceipt>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemBatch {
+    pub sequence: u64,
+    pub batch_id: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemRawPage {
+    pub state: ItemSpaceState,
+    pub through: u64,
+    pub entries: Vec<ItemBatch>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalFileStatus {
+    Missing,
+    Downloading,
+    Ready,
+    Failed,
+}
+
+/// This node's facts only. The caller must verify CAS bytes before publishing Ready.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalFileState {
+    pub item_id: String,
+    pub hash: String,
+    pub source_pairing_id: Option<String>,
+    pub selected: bool,
+    pub status: LocalFileStatus,
+    pub verified_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalFileList {
+    pub entries: Vec<LocalFileState>,
+    pub through: String,
+    pub has_more: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ItemError {
+    #[error("invalid item identity or space key")]
+    InvalidKey,
+    #[error("invalid item mutation or metadata")]
+    InvalidMutation,
+    #[error("invalid causal version")]
+    InvalidVersion,
+    #[error("invalid update batch")]
+    InvalidBatch,
+    #[error("invalid query cursor or limit")]
+    InvalidPage,
+    #[error("item or edge not found")]
+    NotFound,
+    #[error("command or batch identity conflicts with existing content")]
+    Conflict,
+    #[error("space version changed")]
+    StaleVersion,
+    #[error("item storage capacity reached")]
+    Capacity,
+    #[error("item storage schema or projection is inconsistent")]
+    Schema,
+    #[error("CRDT operation failed")]
+    Crdt,
+    #[error("database operation failed")]
+    Database,
+}
+
+pub type ItemResult<T> = Result<T, ItemError>;
+
+impl From<sea_orm::DbErr> for ItemError {
+    fn from(_: sea_orm::DbErr) -> Self {
+        Self::Database
+    }
+}

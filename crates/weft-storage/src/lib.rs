@@ -7,6 +7,7 @@ mod browser;
 mod changes;
 pub mod documents;
 mod entities;
+pub mod items;
 pub mod jobs;
 pub mod pairings;
 mod repository;

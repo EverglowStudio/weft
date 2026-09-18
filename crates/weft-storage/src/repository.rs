@@ -48,6 +48,7 @@ impl From<DbErr> for StoreError {
 pub struct Store {
     pub(crate) connection: DatabaseConnection,
     pub(crate) document_cache: std::sync::Mutex<crate::documents::DocumentCache>,
+    pub(crate) item_cache: std::sync::Mutex<crate::items::ItemCache>,
     // Field drop order releases the SQLite connection before closing the OPFS handle.
     #[cfg(target_arch = "wasm32")]
     _lease: crate::browser::Lease,
@@ -83,6 +84,7 @@ impl Store {
         Ok(Self {
             connection,
             document_cache: Default::default(),
+            item_cache: Default::default(),
             #[cfg(target_arch = "wasm32")]
             _lease: lease,
         })
@@ -104,6 +106,9 @@ impl Store {
             .await
             .map_err(|_| StoreError::Schema)?;
         crate::jobs::validate_schema(&store.connection).await?;
+        crate::items::validate_schema(&store.connection)
+            .await
+            .map_err(|_| StoreError::Schema)?;
         crate::pairings::check_schema(&store.connection).await?;
         Ok(store)
     }
@@ -166,6 +171,9 @@ impl Store {
             .await
             .map_err(|_| StoreError::Database)?;
         crate::jobs::create_schema(&transaction).await?;
+        crate::items::create_schema(&transaction)
+            .await
+            .map_err(|_| StoreError::Database)?;
         crate::pairings::create_schema(&transaction).await?;
         db!(transaction.commit())?;
         Ok(())

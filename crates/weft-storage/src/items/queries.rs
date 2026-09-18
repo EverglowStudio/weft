@@ -1,0 +1,442 @@
+use super::{
+    crdt,
+    entities::{item, local_file},
+    persistence, *,
+};
+use crate::{Store, repository::db};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, QueryResult, QuerySelect,
+    Set,
+    sea_query::{Alias, Cond, Expr, ExprTrait, JoinType, OnConflict, Order, Query, SimpleExpr},
+};
+
+fn col(table: &str, column: &str) -> Expr {
+    Expr::col((Alias::new(table), Alias::new(column)))
+}
+fn eq_col(left_table: &str, left: &str, right_table: &str, right: &str) -> SimpleExpr {
+    col(left_table, left).eq(col(right_table, right))
+}
+
+fn encode_cursor(
+    key: &ItemSpaceKey,
+    direction: &str,
+    anchor: Option<&str>,
+    id: &str,
+) -> ItemResult<String> {
+    serde_json::to_string(&(key, direction, anchor, id)).map_err(|_| ItemError::InvalidPage)
+}
+fn decode_cursor(
+    key: &ItemSpaceKey,
+    direction: &str,
+    anchor: Option<&str>,
+    after: &str,
+) -> ItemResult<String> {
+    if after.is_empty() {
+        return Ok(String::new());
+    }
+    // Allow JSON escaping of both bounded scope strings plus the anchor and row ID.
+    if after.len() > 2048 {
+        return Err(ItemError::InvalidPage);
+    }
+    let (scope, saved_direction, saved_anchor, id): (ItemSpaceKey, String, Option<String>, String) =
+        serde_json::from_str(after).map_err(|_| ItemError::InvalidPage)?;
+    if &scope != key || saved_direction != direction || saved_anchor.as_deref() != anchor {
+        return Err(ItemError::InvalidPage);
+    }
+    if anchor.is_some() && direction != "local" {
+        crdt::edge_id(&id).map_err(|_| ItemError::InvalidPage)?;
+    } else {
+        crdt::node_id(&id).map_err(|_| ItemError::InvalidPage)?;
+    }
+    Ok(id)
+}
+fn validate_page(key: &ItemSpaceKey, limit: u32) -> ItemResult<()> {
+    crdt::validate_key(key)?;
+    if !(1..=MAX_ITEM_PAGE).contains(&limit) {
+        Err(ItemError::InvalidPage)
+    } else {
+        Ok(())
+    }
+}
+fn file(
+    hash: Option<String>,
+    size: Option<i64>,
+    media: Option<String>,
+) -> ItemResult<Option<ItemFile>> {
+    match (hash, size, media) {
+        (None, None, None) => Ok(None),
+        (Some(hash), Some(size), Some(media_type)) if size >= 0 => {
+            let f = ItemFile {
+                hash,
+                size: size as u64,
+                media_type,
+            };
+            crdt::validate_file(&f).map_err(|_| ItemError::Schema)?;
+            Ok(Some(f))
+        }
+        _ => Err(ItemError::Schema),
+    }
+}
+fn summary(row: &QueryResult) -> ItemResult<ItemSummary> {
+    let kind = crdt::parse_kind(&row.try_get::<String>("", "kind")?)?;
+    let file = file(
+        row.try_get("", "file_hash")?,
+        row.try_get("", "file_size")?,
+        row.try_get("", "media_type")?,
+    )?;
+    if (kind == ItemKind::File) != file.is_some() {
+        return Err(ItemError::Schema);
+    }
+    let title = row.try_get::<String>("", "title")?;
+    crdt::validate_text(&title, MAX_ITEM_TITLE_BYTES).map_err(|_| ItemError::Schema)?;
+    Ok(ItemSummary {
+        id: row.try_get("", "item_id")?,
+        kind,
+        title,
+        file,
+        alive: row.try_get("", "alive")?,
+    })
+}
+
+impl Store {
+    /// Bounded discovery of local selections; no Item body or CRDT state is loaded.
+    pub async fn item_selected_spaces(&self) -> ItemResult<Vec<ItemSpaceKey>> {
+        let rows = db!(local_file::Entity::find()
+            .select_only()
+            .columns([local_file::Column::AppId, local_file::Column::WorkspaceId])
+            .filter(local_file::Column::Selected.eq(true))
+            .distinct()
+            .order_by_asc(local_file::Column::AppId)
+            .order_by_asc(local_file::Column::WorkspaceId)
+            .limit(MAX_SELECTED_ITEM_SPACES as u64 + 1)
+            .into_tuple::<(String, String)>()
+            .all(&self.connection))?;
+        if rows.len() > MAX_SELECTED_ITEM_SPACES {
+            return Err(ItemError::Capacity);
+        }
+        Ok(rows
+            .into_iter()
+            .map(|(app_id, workspace_id)| ItemSpaceKey {
+                app_id,
+                workspace_id,
+            })
+            .collect())
+    }
+
+    pub async fn item_get(&self, key: &ItemSpaceKey, item_id: &str) -> ItemResult<Option<Item>> {
+        crdt::validate_key(key)?;
+        crdt::node_id(item_id)?;
+        let Some(row) = db!(item::Entity::find_by_id((
+            key.app_id.clone(),
+            key.workspace_id.clone(),
+            item_id.to_owned()
+        ))
+        .one(&self.connection))?
+        else {
+            return Ok(None);
+        };
+        let kind = crdt::parse_kind(&row.kind)?;
+        let file = file(row.file_hash, row.file_size, row.media_type)?;
+        if (kind == ItemKind::File) != file.is_some()
+            || (kind == ItemKind::Document) != row.body.is_some()
+        {
+            return Err(ItemError::Schema);
+        }
+        crdt::validate_text(&row.title, MAX_ITEM_TITLE_BYTES)?;
+        if let Some(body) = &row.body {
+            crdt::validate_text(body, MAX_ITEM_BODY_BYTES)?;
+        }
+        let properties: ItemProperties =
+            serde_json::from_str(&row.properties).map_err(|_| ItemError::Schema)?;
+        crdt::properties_json(&properties)?;
+        Ok(Some(Item {
+            summary: ItemSummary {
+                id: row.item_id,
+                kind,
+                title: row.title,
+                file,
+                alive: row.alive,
+            },
+            properties,
+            body: row.body,
+        }))
+    }
+
+    pub async fn item_children(
+        &self,
+        key: &ItemSpaceKey,
+        parent: Option<&str>,
+        after: &str,
+        limit: u32,
+    ) -> ItemResult<ItemList> {
+        self.item_list(key, "children", parent, after, limit).await
+    }
+    pub async fn item_parents(
+        &self,
+        key: &ItemSpaceKey,
+        child: &str,
+        after: &str,
+        limit: u32,
+    ) -> ItemResult<ItemList> {
+        self.item_list(key, "parents", Some(child), after, limit)
+            .await
+    }
+
+    async fn item_list(
+        &self,
+        key: &ItemSpaceKey,
+        direction: &str,
+        anchor: Option<&str>,
+        after: &str,
+        limit: u32,
+    ) -> ItemResult<ItemList> {
+        validate_page(key, limit)?;
+        if let Some(id) = anchor {
+            crdt::node_id(id)?;
+        }
+        let after_id = decode_cursor(key, direction, anchor, after)?;
+        let mut query = Query::select();
+        // Explicit columns guarantee that directory reads never fetch body/properties or a CRDT checkpoint.
+        for column in [
+            "item_id",
+            "kind",
+            "title",
+            "file_hash",
+            "file_size",
+            "media_type",
+            "alive",
+        ] {
+            query.expr_as(col("i", column), Alias::new(column));
+        }
+        query
+            .from_as(Alias::new("weft_item"), Alias::new("i"))
+            .and_where(col("i", "app_id").eq(&key.app_id))
+            .and_where(col("i", "workspace_id").eq(&key.workspace_id))
+            .and_where(col("i", "alive").eq(true))
+            .limit(u64::from(limit) + 1);
+        if let Some(anchor) = anchor {
+            let (anchor_column, neighbor_column) = if direction == "parents" {
+                ("child_id", "parent_id")
+            } else {
+                ("parent_id", "child_id")
+            };
+            query
+                .join_as(
+                    JoinType::InnerJoin,
+                    Alias::new("weft_item_edge"),
+                    Alias::new("e"),
+                    Cond::all()
+                        .add(eq_col("e", "app_id", "i", "app_id"))
+                        .add(eq_col("e", "workspace_id", "i", "workspace_id"))
+                        .add(eq_col("e", neighbor_column, "i", "item_id")),
+                )
+                .and_where(col("e", anchor_column).eq(anchor))
+                .and_where(col("e", "visible").eq(true))
+                .and_where(col("e", "edge_id").gt(after_id))
+                .order_by((Alias::new("e"), Alias::new("edge_id")), Order::Asc);
+            for column in ["edge_id", "parent_id", "child_id", "properties"] {
+                query.expr_as(col("e", column), Alias::new(format!("edge_{column}")));
+            }
+        } else {
+            let incoming = Query::select()
+                .expr(Expr::val(1))
+                .from_as(Alias::new("weft_item_edge"), Alias::new("e"))
+                .and_where(eq_col("e", "app_id", "i", "app_id"))
+                .and_where(eq_col("e", "workspace_id", "i", "workspace_id"))
+                .and_where(eq_col("e", "child_id", "i", "item_id"))
+                .and_where(col("e", "visible").eq(true))
+                .to_owned();
+            query
+                .and_where(Expr::exists(incoming).not())
+                .and_where(col("i", "item_id").gt(after_id))
+                .order_by((Alias::new("i"), Alias::new("item_id")), Order::Asc);
+        }
+        let mut rows = db!(self.connection.query_all(&query))?;
+        let has_more = rows.len() > limit as usize;
+        rows.truncate(limit as usize);
+        let mut through = after.to_owned();
+        let mut entries = Vec::with_capacity(rows.len());
+        for row in rows {
+            let item = summary(&row)?;
+            let edge = if anchor.is_some() {
+                let id: String = row.try_get("", "edge_edge_id")?;
+                through = encode_cursor(key, direction, anchor, &id)?;
+                let properties: ItemProperties =
+                    serde_json::from_str(&row.try_get::<String>("", "edge_properties")?)
+                        .map_err(|_| ItemError::Schema)?;
+                crdt::properties_json(&properties)?;
+                Some(ItemEdge {
+                    id,
+                    parent: row.try_get("", "edge_parent_id")?,
+                    child: row.try_get("", "edge_child_id")?,
+                    alive: true,
+                    visible: true,
+                    properties,
+                })
+            } else {
+                through = encode_cursor(key, direction, anchor, &item.id)?;
+                None
+            };
+            entries.push(ItemEntry { item, edge });
+        }
+        Ok(ItemList {
+            entries,
+            through,
+            has_more,
+        })
+    }
+
+    pub async fn item_local_file(
+        &self,
+        key: &ItemSpaceKey,
+        item_id: &str,
+    ) -> ItemResult<Option<LocalFileState>> {
+        crdt::validate_key(key)?;
+        crdt::node_id(item_id)?;
+        db!(local_file::Entity::find_by_id((
+            key.app_id.clone(),
+            key.workspace_id.clone(),
+            item_id.to_owned()
+        ))
+        .one(&self.connection))?
+        .map(local_state)
+        .transpose()
+    }
+    pub async fn item_local_files(
+        &self,
+        key: &ItemSpaceKey,
+        after: &str,
+        limit: u32,
+    ) -> ItemResult<LocalFileList> {
+        validate_page(key, limit)?;
+        let id = decode_cursor(key, "local", None, after)?;
+        let mut rows = db!(local_file::Entity::find()
+            .filter(local_file::Column::AppId.eq(&key.app_id))
+            .filter(local_file::Column::WorkspaceId.eq(&key.workspace_id))
+            .filter(local_file::Column::ItemId.gt(id))
+            .order_by_asc(local_file::Column::ItemId)
+            .limit(u64::from(limit) + 1)
+            .all(&self.connection))?;
+        let has_more = rows.len() > limit as usize;
+        rows.truncate(limit as usize);
+        let entries = rows
+            .into_iter()
+            .map(local_state)
+            .collect::<ItemResult<Vec<_>>>()?;
+        let through = match entries.last() {
+            Some(e) => encode_cursor(key, "local", None, &e.item_id)?,
+            None => after.to_owned(),
+        };
+        Ok(LocalFileList {
+            entries,
+            through,
+            has_more,
+        })
+    }
+    pub async fn item_set_local_file(
+        &self,
+        key: &ItemSpaceKey,
+        state: &LocalFileState,
+    ) -> ItemResult<LocalFileState> {
+        crdt::validate_key(key)?;
+        crdt::node_id(&state.item_id)?;
+        if state
+            .source_pairing_id
+            .as_ref()
+            .is_some_and(|id| !crdt::valid_id(id))
+        {
+            return Err(ItemError::InvalidMutation);
+        }
+        let tx = persistence::begin(self).await?;
+        let result = async {
+            let _ = persistence::lock_space(&tx, key).await?;
+            let row = db!(item::Entity::find_by_id((
+                key.app_id.clone(),
+                key.workspace_id.clone(),
+                state.item_id.clone()
+            ))
+            .one(&tx))?
+            .ok_or(ItemError::NotFound)?;
+            if row.kind != "file" || row.file_hash.as_deref() != Some(state.hash.as_str()) {
+                return Err(ItemError::StaleVersion);
+            }
+            let size = row.file_size.ok_or(ItemError::Schema)?;
+            if size < 0
+                || state.verified_bytes > size as u64
+                || (state.status == LocalFileStatus::Ready && state.verified_bytes != size as u64)
+                || (state.status == LocalFileStatus::Missing && state.verified_bytes != 0)
+            {
+                return Err(ItemError::InvalidMutation);
+            }
+            db!(local_file::Entity::insert(local_file::ActiveModel {
+                app_id: Set(key.app_id.clone()),
+                workspace_id: Set(key.workspace_id.clone()),
+                item_id: Set(state.item_id.clone()),
+                hash: Set(state.hash.clone()),
+                source_pairing_id: Set(state.source_pairing_id.clone()),
+                selected: Set(state.selected),
+                status: Set(status_name(state.status).into()),
+                verified_bytes: Set(state.verified_bytes as i64),
+            })
+            .on_conflict(
+                OnConflict::columns([
+                    local_file::Column::AppId,
+                    local_file::Column::WorkspaceId,
+                    local_file::Column::ItemId
+                ])
+                .update_columns([
+                    local_file::Column::Hash,
+                    local_file::Column::SourcePairingId,
+                    local_file::Column::Selected,
+                    local_file::Column::Status,
+                    local_file::Column::VerifiedBytes
+                ])
+                .to_owned()
+            )
+            .exec_without_returning(&tx))?;
+            crate::notify_changed(&tx)
+                .await
+                .map_err(|_| ItemError::Database)?;
+            Ok(state.clone())
+        }
+        .await;
+        match result {
+            Ok(value) => {
+                db!(tx.commit())?;
+                Ok(value)
+            }
+            Err(error) => {
+                db!(tx.rollback())?;
+                Err(error)
+            }
+        }
+    }
+}
+fn status_name(status: LocalFileStatus) -> &'static str {
+    match status {
+        LocalFileStatus::Missing => "missing",
+        LocalFileStatus::Downloading => "downloading",
+        LocalFileStatus::Ready => "ready",
+        LocalFileStatus::Failed => "failed",
+    }
+}
+fn local_state(row: local_file::Model) -> ItemResult<LocalFileState> {
+    let status = match row.status.as_str() {
+        "missing" => LocalFileStatus::Missing,
+        "downloading" => LocalFileStatus::Downloading,
+        "ready" => LocalFileStatus::Ready,
+        "failed" => LocalFileStatus::Failed,
+        _ => return Err(ItemError::Schema),
+    };
+    if row.verified_bytes < 0 || row.verified_bytes as u64 > MAX_ITEM_FILE_BYTES {
+        return Err(ItemError::Schema);
+    }
+    Ok(LocalFileState {
+        item_id: row.item_id,
+        hash: row.hash,
+        source_pairing_id: row.source_pairing_id,
+        selected: row.selected,
+        status,
+        verified_bytes: row.verified_bytes as u64,
+    })
+}

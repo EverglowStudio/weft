@@ -3705,6 +3705,8 @@ dependencies = [
  "loro",
  "sea-orm",
  "sea-orm-sync",
+ "serde",
+ "serde_json",
  "sqlite-wasm-rs",
  "sqlite-wasm-vfs",
  "tempfile",
