@@ -39,7 +39,7 @@ Weft owns three gitlink-pinned fork submodules, excluded from its three-crate Ca
 | --- | --- |
 | `uniffi-rs/` | Runtime, macros, and binding generation |
 | `connect-rust/` | Connect runtime and code generation |
-| `loro/` | Document CRDT and batch import |
+| `loro/` | Document CRDT, batch import and native LoroGraph directed property multigraph |
 
 The selected Weft revision's gitlinks are the version locks; final E03 revisions are recorded with its validation evidence.
 
