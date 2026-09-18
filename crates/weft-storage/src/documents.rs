@@ -1,15 +1,21 @@
 //! Bounded Loro document persistence. Raw updates, projections, and command receipts commit in the same SQL transaction.
 //! PG writers restore/edit under the document row lock; they neither cache candidate state nor publish ACKs before commit.
 mod entities;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod optimization_tests;
 
 use crate::{Store, repository::db};
 use entities::{document, inbox, receipt, workspace};
-use loro::{ContainerType, EncodedBlobMode, ExportMode, LoroDoc, LoroValue, VersionVector};
+use loro::{
+    ContainerType, EncodedBlobMode, ExportMode, ImportBlobMetadata, LoroDoc, LoroValue,
+    VersionVector,
+};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, DbErr,
     EntityTrait, QueryFilter, QueryOrder, QuerySelect, Schema, Set, TransactionTrait,
     sea_query::OnConflict,
 };
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const DOCUMENT_SCHEMA: &str = "weft.document.text.v1";
 pub const MAX_DOCUMENT_TEXT_BYTES: usize = 64 * 1024;
@@ -25,7 +31,9 @@ pub const MAX_DOCUMENT_PAGE: u32 = 64;
 pub const MAX_WORKSPACE_DOCUMENTS: i32 = 128;
 // Also bound the operation count represented by compressed encodings, including pending operations and duplicate raw updates.
 pub const MAX_DOCUMENT_OPERATIONS: u64 = 256 * 1024;
-const SCHEMA_VERSION: i32 = 1;
+// Internal SQL layout version; the document/RPC schema remains v1.
+const SCHEMA_VERSION: i32 = 2;
+const COMMAND_DIGEST_BYTES: usize = 32;
 
 type Result<T> = std::result::Result<T, DocumentError>;
 
@@ -62,6 +70,26 @@ pub struct DocumentReceipt {
     pub batch_id: String,
     pub sequence: u64,
     pub snapshot: DocumentSnapshot,
+}
+/// One raw update in an atomic, bounded import request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentImport {
+    pub batch_id: String,
+    pub bytes: Vec<u8>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentBatchReceipt {
+    pub durable: bool,
+    pub applied: bool,
+    pub duplicate: bool,
+    pub batch_id: String,
+    pub sequence: u64,
+}
+/// Every receipt is evaluated against this one final transaction projection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentImportResult {
+    pub snapshot: DocumentSnapshot,
+    pub receipts: Vec<DocumentBatchReceipt>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DocumentBatch {
@@ -158,6 +186,13 @@ pub async fn validate_schema(conn: &impl ConnectionTrait) -> Result<()> {
     db!(document::Entity::find().limit(1).all(conn)).map_err(|_| DocumentError::Schema)?;
     db!(inbox::Entity::find().limit(1).all(conn)).map_err(|_| DocumentError::Schema)?;
     db!(receipt::Entity::find().limit(1).all(conn)).map_err(|_| DocumentError::Schema)?;
+    if db!(document::Entity::find()
+        .filter(document::Column::SchemaVersion.ne(SCHEMA_VERSION))
+        .one(conn))?
+    .is_some()
+    {
+        return Err(DocumentError::Schema);
+    }
     Ok(())
 }
 
@@ -230,6 +265,7 @@ impl Store {
         }
         let expected = encode_version(expected_version)?;
         validate_text(text, title)?;
+        let digest = command_digest(key, command_id, &expected, text, title);
         let tx = db!(self.connection.begin())?;
         let result = async {
             let mut row = lock_document(&tx, key).await?;
@@ -241,7 +277,10 @@ impl Store {
             ))
             .one(&tx))?
             {
-                if old.expected_version != expected || old.text != text || old.title != title {
+                if old.command_digest.len() != COMMAND_DIGEST_BYTES {
+                    return Err(DocumentError::Schema);
+                }
+                if old.command_digest != digest {
                     return Err(DocumentError::Conflict);
                 }
                 let batch = db!(inbox::Entity::find_by_id((
@@ -252,18 +291,24 @@ impl Store {
                 ))
                 .one(&tx))?
                 .ok_or(DocumentError::Schema)?;
-                return make_receipt(&row, old.batch_id, old.sequence, true, &batch.raw);
+                return make_receipt(
+                    &row,
+                    old.batch_id,
+                    old.sequence,
+                    true,
+                    &metadata(&batch.raw)?,
+                );
             }
             if row.applied_version != expected {
                 return Err(DocumentError::StaleVersion);
             }
-            let receipt_size = expected.len() + text.len() + title.len() + command_id.len();
+            let receipt_size = COMMAND_DIGEST_BYTES + command_id.len();
             if row.receipt_count as usize >= MAX_DOCUMENT_RECEIPTS
                 || row.receipt_bytes as usize + receipt_size > MAX_DOCUMENT_RECEIPT_BYTES
             {
                 return Err(DocumentError::Capacity);
             }
-            let raw = load_raw(&tx, &row).await?;
+            let mut raw = load_raw(&tx, &row).await?;
             let candidate = replay(&raw)?;
             // Verify that raw updates match the projection before any edit; corruption requires an explicit rebuild.
             verify_projection(&row, &candidate, &raw)?;
@@ -290,15 +335,17 @@ impl Store {
                 .export(ExportMode::updates(&before))
                 .map_err(|_| DocumentError::Crdt)?;
             let batch_id = uuid::Uuid::new_v4().to_string();
-            append(&tx, &mut row, &batch_id, &bytes, raw).await?;
+            let index = raw.push(batch_id.clone(), bytes)?;
+            check_history(&raw)?;
+            // The edited candidate already contains this update. Never replay the history again.
+            project(&mut row, &candidate, &raw)?;
+            append_rows(&tx, &mut row, &raw, index).await?;
             db!(receipt::ActiveModel {
                 app_id: Set(key.app_id.clone()),
                 workspace_id: Set(key.workspace_id.clone()),
                 document_id: Set(key.document_id.clone()),
                 command_id: Set(command_id.to_owned()),
-                expected_version: Set(expected),
-                text: Set(text.to_owned()),
-                title: Set(title.to_owned()),
+                command_digest: Set(digest.to_vec()),
                 batch_id: Set(batch_id.clone()),
                 sequence: Set(row.head),
             }
@@ -306,7 +353,7 @@ impl Store {
             row.receipt_count += 1;
             row.receipt_bytes += receipt_size as i64;
             save_document(&tx, &row).await?;
-            make_receipt(&row, batch_id, row.head, false, &bytes)
+            make_receipt(&row, batch_id, row.head, false, &raw.metadata[index])
         }
         .await;
         finish(tx, result).await
@@ -325,26 +372,102 @@ impl Store {
         if bytes.len() > MAX_DOCUMENT_BATCH_BYTES {
             return Err(DocumentError::Capacity);
         }
+        let result = self
+            .doc_import_many(
+                key,
+                &[DocumentImport {
+                    batch_id: batch_id.to_owned(),
+                    bytes: bytes.to_vec(),
+                }],
+            )
+            .await?;
+        let ack = result
+            .receipts
+            .into_iter()
+            .next()
+            .ok_or(DocumentError::Schema)?;
+        Ok(DocumentReceipt {
+            durable: ack.durable,
+            applied: ack.applied,
+            duplicate: ack.duplicate,
+            batch_id: ack.batch_id,
+            sequence: ack.sequence,
+            snapshot: result.snapshot,
+        })
+    }
+
+    /// Atomically import 1..=64 updates totaling at most 48 KiB, without chunking.
+    /// New IDs receive consecutive local sequences in first-appearance order.
+    /// ACKs share the final projection and are returned only after SQL commit.
+    pub async fn doc_import_many(
+        &self,
+        key: &DocumentKey,
+        entries: &[DocumentImport],
+    ) -> Result<DocumentImportResult> {
+        validate_key(key)?;
+        if entries.is_empty() {
+            return Err(DocumentError::InvalidBatch);
+        }
+        if entries.len() > MAX_DOCUMENT_PAGE as usize {
+            return Err(DocumentError::Capacity);
+        }
+        let mut total = 0usize;
+        for entry in entries {
+            if !valid_id(&entry.batch_id) {
+                return Err(DocumentError::InvalidBatch);
+            }
+            total = total
+                .checked_add(entry.bytes.len())
+                .ok_or(DocumentError::Capacity)?;
+            if entry.bytes.len() > MAX_DOCUMENT_BATCH_BYTES || total > MAX_DOCUMENT_PAGE_BYTES {
+                return Err(DocumentError::Capacity);
+            }
+        }
         let tx = db!(self.connection.begin())?;
         let result = async {
             let mut row = lock_document(&tx, key).await?;
-            if let Some(old) = db!(inbox::Entity::find_by_id((
-                key.app_id.clone(),
-                key.workspace_id.clone(),
-                key.document_id.clone(),
-                batch_id.to_owned(),
-            ))
-            .one(&tx))?
-            {
-                if old.raw != bytes {
-                    return Err(DocumentError::Conflict);
-                }
-                return make_receipt(&row, batch_id.to_owned(), old.sequence, true, &old.raw);
+            if let Some(retried) = retry_imports(&tx, &row, entries).await? {
+                return Ok(retried);
             }
-            let raw = load_raw(&tx, &row).await?;
-            append(&tx, &mut row, batch_id, bytes, raw).await?;
+            // Mixed/new requests recover the full authoritative history exactly once.
+            let mut history = load_raw(&tx, &row).await?;
+            let first_new = history.raw.len();
+            let mut receipts = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let (index, duplicate) = match history.ids.get(&entry.batch_id) {
+                    Some(&index) => {
+                        if history.raw[index] != entry.bytes {
+                            return Err(DocumentError::Conflict);
+                        }
+                        (index, true)
+                    }
+                    None => (
+                        history.push(entry.batch_id.clone(), entry.bytes.clone())?,
+                        false,
+                    ),
+                };
+                receipts.push(DocumentBatchReceipt {
+                    durable: true,
+                    applied: false,
+                    duplicate,
+                    batch_id: entry.batch_id.clone(),
+                    sequence: index as u64 + 1,
+                });
+            }
+            // Always use a fresh candidate. Any import/schema error drops it, even if Loro
+            // partially changed its oplog or state before returning the error.
+            let candidate = replay(&history)?;
+            project(&mut row, &candidate, &history)?;
+            append_rows(&tx, &mut row, &history, first_new).await?;
             save_document(&tx, &row).await?;
-            make_receipt(&row, batch_id.to_owned(), row.head, false, bytes)
+            let snapshot = snapshot(&row)?;
+            for ack in &mut receipts {
+                ack.applied = batch_applied(
+                    &snapshot.applied_version,
+                    &history.metadata[ack.sequence as usize - 1],
+                );
+            }
+            Ok(DocumentImportResult { snapshot, receipts })
         }
         .await;
         finish(tx, result).await
@@ -577,21 +700,13 @@ fn make_receipt(
     batch_id: String,
     sequence: i64,
     duplicate: bool,
-    bytes: &[u8],
+    meta: &ImportBlobMetadata,
 ) -> Result<DocumentReceipt> {
     if sequence <= 0 || sequence > row.head {
         return Err(DocumentError::Schema);
     }
     let snapshot = snapshot(row)?;
-    let meta = metadata(bytes)?;
-    let applied = meta.partial_end_vv.iter().all(|(peer, end)| {
-        snapshot
-            .applied_version
-            .iter()
-            .find(|v| v.peer_id == *peer)
-            .map_or(0, |v| v.counter)
-            >= *end as u32
-    });
+    let applied = batch_applied(&snapshot.applied_version, meta);
     Ok(DocumentReceipt {
         durable: true,
         applied,
@@ -601,6 +716,97 @@ fn make_receipt(
         snapshot,
     })
 }
+/// The caller holds the document row lock. Pure retries inspect only requested raw
+/// batches and use the committed projection, just like the original single-import path.
+async fn retry_imports(
+    tx: &DatabaseTransaction,
+    row: &document::Model,
+    entries: &[DocumentImport],
+) -> Result<Option<DocumentImportResult>> {
+    let ids = entries
+        .iter()
+        .map(|entry| entry.batch_id.as_str())
+        .collect::<BTreeSet<_>>();
+    let existing = db!(inbox_query(&key_of(row))
+        .filter(inbox::Column::BatchId.is_in(ids.iter().copied()))
+        .limit(u64::from(MAX_DOCUMENT_PAGE))
+        .all(tx))?
+    .into_iter()
+    .map(|batch| (batch.batch_id.clone(), batch))
+    .collect::<BTreeMap<_, _>>();
+    if existing.len() != ids.len() {
+        // Do not parse metadata here: the full-history path will validate each row once.
+        return Ok(None);
+    }
+    for entry in entries {
+        let batch = &existing[&entry.batch_id];
+        // Check every occurrence, including repeated IDs within the same request.
+        if batch.raw != entry.bytes {
+            return Err(DocumentError::Conflict);
+        }
+        if batch.sequence <= 0 || batch.sequence > row.head {
+            return Err(DocumentError::Schema);
+        }
+    }
+    let snapshot = snapshot(row)?;
+    let mut receipts_by_id = BTreeMap::new();
+    for (batch_id, batch) in existing {
+        let meta = metadata(&batch.raw)?;
+        receipts_by_id.insert(
+            batch_id.clone(),
+            DocumentBatchReceipt {
+                durable: true,
+                applied: batch_applied(&snapshot.applied_version, &meta),
+                duplicate: true,
+                batch_id,
+                sequence: batch.sequence as u64,
+            },
+        );
+    }
+    let receipts = entries
+        .iter()
+        .map(|entry| receipts_by_id[&entry.batch_id].clone())
+        .collect();
+    Ok(Some(DocumentImportResult { snapshot, receipts }))
+}
+
+fn batch_applied(applied: &[DocumentPeerVersion], meta: &ImportBlobMetadata) -> bool {
+    meta.partial_end_vv.iter().all(|(peer, end)| {
+        applied
+            .binary_search_by_key(peer, |v| v.peer_id)
+            .map(|index| applied[index].counter)
+            .unwrap_or(0)
+            >= *end as u32
+    })
+}
+
+/// Length-delimited UTF-8/binary fields avoid delimiter and field-boundary ambiguity.
+/// `expected` has already passed canonical, ordered VV validation.
+fn command_digest(
+    key: &DocumentKey,
+    command_id: &str,
+    expected: &[u8],
+    text: &str,
+    title: &str,
+) -> [u8; COMMAND_DIGEST_BYTES] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"weft.document.edit.command\0");
+    hash.update(&1u32.to_be_bytes());
+    for field in [
+        key.app_id.as_bytes(),
+        key.workspace_id.as_bytes(),
+        key.document_id.as_bytes(),
+        command_id.as_bytes(),
+        expected,
+        text.as_bytes(),
+        title.as_bytes(),
+    ] {
+        hash.update(&(field.len() as u64).to_be_bytes());
+        hash.update(field);
+    }
+    *hash.finalize().as_bytes()
+}
+
 fn version(vv: &VersionVector) -> Result<DocumentVersion> {
     let mut result = Vec::with_capacity(vv.len());
     for (&peer_id, &counter) in vv.iter() {
@@ -658,7 +864,32 @@ fn decode_version(bytes: &[u8]) -> Result<DocumentVersion> {
     Ok(result)
 }
 
-async fn load_raw(tx: &DatabaseTransaction, row: &document::Model) -> Result<Vec<Vec<u8>>> {
+/// Transaction-local validated metadata. Raw bytes remain the only durable authority.
+#[derive(Default)]
+struct History {
+    raw: Vec<Vec<u8>>,
+    metadata: Vec<ImportBlobMetadata>,
+    ids: BTreeMap<String, usize>,
+    bytes: usize,
+}
+impl History {
+    fn push(&mut self, batch_id: String, bytes: Vec<u8>) -> Result<usize> {
+        if self.raw.len() >= MAX_DOCUMENT_BATCHES
+            || self.bytes + bytes.len() > MAX_DOCUMENT_HISTORY_BYTES
+        {
+            return Err(DocumentError::Capacity);
+        }
+        let meta = metadata(&bytes)?;
+        let index = self.raw.len();
+        self.bytes += bytes.len();
+        self.ids.insert(batch_id, index);
+        self.metadata.push(meta);
+        self.raw.push(bytes);
+        Ok(index)
+    }
+}
+
+async fn load_raw(tx: &DatabaseTransaction, row: &document::Model) -> Result<History> {
     let rows = db!(inbox_query(&key_of(row))
         .order_by_asc(inbox::Column::Sequence)
         .limit(MAX_DOCUMENT_BATCHES as u64 + 1)
@@ -666,19 +897,17 @@ async fn load_raw(tx: &DatabaseTransaction, row: &document::Model) -> Result<Vec
     if rows.len() != row.head as usize {
         return Err(DocumentError::Schema);
     }
-    let mut raw = Vec::with_capacity(rows.len());
-    let mut total = 0;
+    let mut history = History::default();
     for (index, batch) in rows.into_iter().enumerate() {
         if batch.sequence != index as i64 + 1 || batch.raw.len() > MAX_DOCUMENT_BATCH_BYTES {
             return Err(DocumentError::Schema);
         }
-        total += batch.raw.len();
-        raw.push(batch.raw);
+        history.push(batch.batch_id, batch.raw)?;
     }
-    if total != row.raw_bytes as usize {
+    if history.bytes != row.raw_bytes as usize {
         return Err(DocumentError::Schema);
     }
-    Ok(raw)
+    Ok(history)
 }
 
 fn metadata(bytes: &[u8]) -> Result<loro::ImportBlobMetadata> {
@@ -690,18 +919,20 @@ fn metadata(bytes: &[u8]) -> Result<loro::ImportBlobMetadata> {
     if !matches!(meta.mode, EncodedBlobMode::Updates) {
         return Err(DocumentError::InvalidBatch);
     }
+    for (&peer, &end) in meta.partial_end_vv.iter() {
+        let start = meta.partial_start_vv.get(&peer).copied().unwrap_or(0);
+        if start < 0 || end < start {
+            return Err(DocumentError::InvalidBatch);
+        }
+    }
     Ok(meta)
 }
-fn check_history(raw: &[Vec<u8>]) -> Result<()> {
-    let mut peers = std::collections::BTreeSet::new();
+fn check_history(raw: &History) -> Result<()> {
+    let mut peers = BTreeSet::new();
     let mut operations = 0u64;
-    for bytes in raw {
-        let meta = metadata(bytes)?;
+    for meta in &raw.metadata {
         for (&peer, &end) in meta.partial_end_vv.iter() {
             let start = meta.partial_start_vv.get(&peer).copied().unwrap_or(0);
-            if start < 0 || end < start {
-                return Err(DocumentError::InvalidBatch);
-            }
             operations += (end - start) as u64;
             peers.insert(peer);
         }
@@ -711,12 +942,23 @@ fn check_history(raw: &[Vec<u8>]) -> Result<()> {
     }
     Ok(())
 }
-fn replay(raw: &[Vec<u8>]) -> Result<LoroDoc> {
+fn replay(raw: &History) -> Result<LoroDoc> {
     check_history(raw)?;
     let doc = LoroDoc::new();
-    // Replay each raw update into a new doc; do not restore from a snapshot that loses pending operations.
-    for bytes in raw {
-        doc.import(bytes).map_err(|_| DocumentError::InvalidBatch)?;
+    // Batched import preserves pending operations while avoiding per-update state checkout.
+    // The candidate is never reused after an error; library rollback is not assumed.
+    match raw.raw.as_slice() {
+        [] => {}
+        // This candidate is new and has no prior pending state. A single import
+        // avoids the batch guard/checkout overhead measured for one-update histories.
+        [bytes] => {
+            doc.import(bytes).map_err(|_| DocumentError::InvalidBatch)?;
+        }
+        _ => {
+            let updates: Vec<_> = raw.raw.iter().map(Vec::as_slice).collect();
+            doc.import_updates_batch(&updates)
+                .map_err(|_| DocumentError::InvalidBatch)?;
+        }
     }
     Ok(doc)
 }
@@ -753,12 +995,11 @@ fn projection(doc: &LoroDoc) -> Result<(String, String)> {
     validate_text(&text, &title)?;
     Ok((text, title))
 }
-fn project(row: &mut document::Model, doc: &LoroDoc, raw: &[Vec<u8>]) -> Result<()> {
+fn project(row: &mut document::Model, doc: &LoroDoc, raw: &History) -> Result<()> {
     let (text, title) = projection(doc)?;
     let applied = doc.state_vv();
     let mut pending = 0;
-    for bytes in raw {
-        let meta = metadata(bytes)?;
+    for meta in &raw.metadata {
         if meta
             .partial_end_vv
             .iter()
@@ -773,7 +1014,7 @@ fn project(row: &mut document::Model, doc: &LoroDoc, raw: &[Vec<u8>]) -> Result<
     row.pending = pending;
     Ok(())
 }
-fn verify_projection(row: &document::Model, doc: &LoroDoc, raw: &[Vec<u8>]) -> Result<()> {
+fn verify_projection(row: &document::Model, doc: &LoroDoc, raw: &History) -> Result<()> {
     let mut projected = row.clone();
     project(&mut projected, doc, raw)?;
     if projected.text != row.text
@@ -785,33 +1026,35 @@ fn verify_projection(row: &document::Model, doc: &LoroDoc, raw: &[Vec<u8>]) -> R
     }
     Ok(())
 }
-async fn append(
+async fn append_rows(
     tx: &DatabaseTransaction,
     row: &mut document::Model,
-    batch_id: &str,
-    bytes: &[u8],
-    mut raw: Vec<Vec<u8>>,
+    history: &History,
+    first_new: usize,
 ) -> Result<()> {
-    if bytes.len() > MAX_DOCUMENT_BATCH_BYTES
-        || row.head as usize >= MAX_DOCUMENT_BATCHES
-        || row.raw_bytes as usize + bytes.len() > MAX_DOCUMENT_HISTORY_BYTES
-    {
-        return Err(DocumentError::Capacity);
-    }
-    raw.push(bytes.to_vec());
-    let candidate = replay(&raw)?;
-    project(row, &candidate, &raw)?;
-    row.head += 1;
-    row.raw_bytes += bytes.len() as i64;
-    db!(inbox::ActiveModel {
-        app_id: Set(row.app_id.clone()),
-        workspace_id: Set(row.workspace_id.clone()),
-        document_id: Set(row.document_id.clone()),
-        batch_id: Set(batch_id.to_owned()),
-        sequence: Set(row.head),
-        raw: Set(bytes.to_vec()),
-    }
-    .insert(tx))?;
+    // At most 64 * 6 bind parameters, including SQLite's conservative parameter limit.
+    let mut inserts = history
+        .ids
+        .iter()
+        .filter(|(_, index)| **index >= first_new)
+        .map(|(batch_id, &index)| (index, batch_id))
+        .collect::<Vec<_>>();
+    inserts.sort_unstable_by_key(|(index, _)| *index);
+    db!(
+        inbox::Entity::insert_many(inserts.into_iter().map(|(index, batch_id)| {
+            inbox::ActiveModel {
+                app_id: Set(row.app_id.clone()),
+                workspace_id: Set(row.workspace_id.clone()),
+                document_id: Set(row.document_id.clone()),
+                batch_id: Set(batch_id.clone()),
+                sequence: Set(index as i64 + 1),
+                raw: Set(history.raw[index].clone()),
+            }
+        }))
+        .exec_without_returning(tx)
+    )?;
+    row.head = history.raw.len() as i64;
+    row.raw_bytes = history.bytes as i64;
     Ok(())
 }
 async fn save_document(tx: &DatabaseTransaction, row: &document::Model) -> Result<()> {
@@ -877,8 +1120,11 @@ mod tests {
         let outcome: Result<()> = async {
             let mut row = lock_document(&tx, &key()).await?;
             let bytes = raw();
-            let history = load_raw(&tx, &row).await?;
-            append(&tx, &mut row, "fault-batch", &bytes, history).await?;
+            let mut history = load_raw(&tx, &row).await?;
+            let index = history.push("fault-batch".into(), bytes.clone())?;
+            let candidate = replay(&history)?;
+            project(&mut row, &candidate, &history)?;
+            append_rows(&tx, &mut row, &history, index).await?;
             if stage >= 1 {
                 save_document(&tx, &row).await?;
             }
@@ -888,16 +1134,21 @@ mod tests {
                     workspace_id: Set(row.workspace_id.clone()),
                     document_id: Set(row.document_id.clone()),
                     command_id: Set("retry-command".into()),
-                    expected_version: Set(Vec::new()),
-                    text: Set("candidate 文本".into()),
-                    title: Set("candidate".into()),
+                    command_digest: Set(command_digest(
+                        &key(),
+                        "retry-command",
+                        &[],
+                        "candidate 文本",
+                        "candidate",
+                    )
+                    .to_vec()),
                     batch_id: Set("fault-batch".into()),
                     sequence: Set(row.head),
                 }
                 .insert(&tx)
                 .await?;
                 row.receipt_count += 1;
-                row.receipt_bytes += 64;
+                row.receipt_bytes += (COMMAND_DIGEST_BYTES + "retry-command".len()) as i64;
                 save_document(&tx, &row).await?;
             }
             // All candidate writes have occurred; now cause a real primary-key conflict to simulate SQL failure.

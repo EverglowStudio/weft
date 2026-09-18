@@ -76,11 +76,7 @@ pub(super) mod receipt {
         pub document_id: String,
         #[sea_orm(primary_key, auto_increment = false)]
         pub command_id: String,
-        pub expected_version: Vec<u8>,
-        #[sea_orm(column_type = "Text")]
-        pub text: String,
-        #[sea_orm(column_type = "Text")]
-        pub title: String,
+        pub command_digest: Vec<u8>,
         pub batch_id: String,
         pub sequence: i64,
     }

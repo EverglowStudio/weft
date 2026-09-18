@@ -301,7 +301,7 @@ macro_rules! sync_method {
 impl SyncClient {
     sync_method!(doc_query, DocumentKey, DocumentSnapshot);
     sync_method!(doc_page, PageRequest, DocumentPage);
-    sync_method!(doc_import, ImportRequest, DocumentAck);
+    sync_method!(doc_import_many, ImportManyRequest, ImportManyResponse);
     fn doc_watch_catalog(
         &self,
         scope: DocumentScope,
@@ -500,35 +500,130 @@ async fn copy_updates(
         {
             return Err(ConnectError::data_loss("invalid document journal page"));
         }
-        for entry in page.updates {
-            if entry.sequence != after + 1 {
+        let mut through = after;
+        for entry in &page.updates {
+            if entry.sequence != through + 1 {
                 return Err(ConnectError::data_loss("document journal gap"));
             }
-            let ack = destination
-                .doc_import(ImportRequest {
-                    key: Some(key.clone()).into(),
-                    batch_id: entry.batch_id.clone(),
-                    update: entry.update,
-                    schema_version: 1,
-                    ..Default::default()
-                })
-                .await?;
-            if !ack.durable
-                || ack.batch_id != entry.batch_id
-                || ack.sequence == 0
-                || ack.snapshot.as_option().and_then(|s| s.key.as_option()) != Some(key)
-            {
-                return Err(ConnectError::data_loss(
-                    "document durable acknowledgment mismatch",
-                ));
-            }
-            after = entry.sequence;
-            cursors.insert(index.clone(), after);
-            status.send_modify(|s| s.durable_batches = s.durable_batches.saturating_add(1));
+            through = entry.sequence;
         }
-        if after != page.through {
+        if through != page.through {
             return Err(ConnectError::data_loss("document journal through mismatch"));
         }
+        let request = ImportManyRequest {
+            key: Some(key.clone()).into(),
+            updates: page
+                .updates
+                .iter()
+                .map(|entry| ImportEntry {
+                    batch_id: entry.batch_id.clone(),
+                    update: entry.update.clone(),
+                    ..Default::default()
+                })
+                .collect(),
+            schema_version: 1,
+            ..Default::default()
+        };
+        let response = destination.doc_import_many(request).await?;
+        verify_import_receipts(key, &page.updates, &response)?;
+        // Advance the source cursor only after every receipt for the atomic page is verified.
+        after = through;
+        cursors.insert(index.clone(), after);
+        status.send_modify(|s| {
+            s.durable_batches = s
+                .durable_batches
+                .saturating_add(response.receipts.len() as u64);
+        });
     }
     Ok(())
+}
+
+fn verify_import_receipts(
+    key: &DocumentKey,
+    updates: &[DocumentUpdate],
+    response: &ImportManyResponse,
+) -> Result<(), ConnectError> {
+    let snapshot = response.snapshot.as_option().ok_or_else(|| {
+        ConnectError::data_loss("document durable acknowledgment missing snapshot")
+    })?;
+    if snapshot.key.as_option() != Some(key)
+        || snapshot.schema_version != 1
+        || response.receipts.len() != updates.len()
+        || response.receipts.iter().zip(updates).any(|(ack, entry)| {
+            !ack.durable
+                || ack.batch_id != entry.batch_id
+                || ack.sequence == 0
+                || ack.sequence > snapshot.head
+        })
+    {
+        return Err(ConnectError::data_loss(
+            "document durable acknowledgment mismatch",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod batch_ack_tests {
+    use super::*;
+
+    #[test]
+    fn only_complete_durable_receipts_can_advance_a_page() {
+        let key = DocumentKey {
+            app_id: "trove".into(),
+            workspace_id: "w".into(),
+            document_id: "d".into(),
+            ..Default::default()
+        };
+        let updates: Vec<_> = ["a", "b"]
+            .into_iter()
+            .map(|id| DocumentUpdate {
+                batch_id: id.into(),
+                ..Default::default()
+            })
+            .collect();
+        let response = ImportManyResponse {
+            snapshot: Some(DocumentSnapshot {
+                key: Some(key.clone()).into(),
+                schema_version: 1,
+                head: 3,
+                ..Default::default()
+            })
+            .into(),
+            receipts: ["a", "b"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, id)| BatchAck {
+                    batch_id: id.into(),
+                    durable: true,
+                    applied: false,
+                    sequence: i as u64 + 1,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        // A durable pending update still permits the journal cursor to advance.
+        assert!(verify_import_receipts(&key, &updates, &response).is_ok());
+        let mut truncated = response.clone();
+        truncated.receipts.pop();
+        assert!(verify_import_receipts(&key, &updates, &truncated).is_err());
+        let mut reordered = response.clone();
+        reordered.receipts.swap(0, 1);
+        assert!(verify_import_receipts(&key, &updates, &reordered).is_err());
+        let mut uncommitted = response.clone();
+        uncommitted.receipts[1].durable = false;
+        assert!(verify_import_receipts(&key, &updates, &uncommitted).is_err());
+        for sequence in [0, 4] {
+            let mut invalid_sequence = response.clone();
+            invalid_sequence.receipts[1].sequence = sequence;
+            assert!(verify_import_receipts(&key, &updates, &invalid_sequence).is_err());
+        }
+        let mut wrong_key = key.clone();
+        wrong_key.document_id = "elsewhere".into();
+        assert!(verify_import_receipts(&wrong_key, &updates, &response).is_err());
+        let mut absent = response;
+        absent.snapshot = None.into();
+        assert!(verify_import_receipts(&key, &updates, &absent).is_err());
+    }
 }

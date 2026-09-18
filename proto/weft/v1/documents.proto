@@ -7,6 +7,7 @@ service DocumentService {
   rpc Query(DocumentKey) returns (DocumentSnapshot);
   rpc Edit(EditRequest) returns (DocumentAck);
   rpc Import(ImportRequest) returns (DocumentAck);
+  rpc ImportMany(ImportManyRequest) returns (ImportManyResponse);
   rpc Page(PageRequest) returns (DocumentPage);
   rpc Catalog(CatalogRequest) returns (DocumentCatalog);
   rpc Watch(DocumentKey) returns (stream DocumentSnapshot);
@@ -33,6 +34,11 @@ message DocumentSnapshot {
 message DocumentAck { bool durable = 1; bool applied = 2; string batch_id = 3; DocumentSnapshot snapshot = 4; bool duplicate = 5; uint64 sequence = 6; }
 message EditRequest { DocumentKey key = 1; string command_id = 2; repeated PeerVersion expected_version = 3; string title = 4; string text = 5; }
 message ImportRequest { DocumentKey key = 1; string batch_id = 2; bytes update = 3; uint32 schema_version = 4; }
+// One bounded transaction. Receipts follow input order and share its final snapshot.
+message ImportEntry { string batch_id = 1; bytes update = 2; }
+message ImportManyRequest { DocumentKey key = 1; repeated ImportEntry updates = 2; uint32 schema_version = 3; }
+message BatchAck { bool durable = 1; bool applied = 2; string batch_id = 3; bool duplicate = 4; uint64 sequence = 5; }
+message ImportManyResponse { DocumentSnapshot snapshot = 1; repeated BatchAck receipts = 2; }
 message PageRequest { DocumentKey key = 1; uint64 after = 2; uint32 limit = 3; }
 message DocumentUpdate { uint64 sequence = 1; string batch_id = 2; bytes update = 3; }
 message DocumentPage { string replica_id = 1; uint64 head = 2; uint64 through = 3; repeated DocumentUpdate updates = 4; }

@@ -584,6 +584,142 @@ async fn http_connect_reports_per_batch_durable_applied_and_recovers_pending_aft
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn http_import_many_is_atomic_bounded_and_recovers_pending_after_restart() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = format!("sqlite:{}", directory.path().join("batch.db").display());
+    let source = Owner::open("sqlite::memory:").await.unwrap();
+    let writer = Client::direct(source.clone());
+    let key = key(&scope(), "batch");
+    let mut current = writer.doc_query(key.clone()).await.unwrap();
+    for (id, body) in [
+        ("one", "前因"),
+        ("two", "前因 + 中间"),
+        ("three", "前因 + 中间 + 结果 🦀"),
+    ] {
+        current = writer
+            .doc_edit(edit(&key, id, &current.version, body))
+            .await
+            .unwrap()
+            .snapshot
+            .into_option()
+            .unwrap();
+    }
+    let updates = writer.doc_page(page(&key)).await.unwrap().updates;
+    assert_eq!(updates.len(), 3);
+    let request = |indexes: &[usize]| ImportManyRequest {
+        key: Some(key.clone()).into(),
+        updates: indexes
+            .iter()
+            .map(|&i| ImportEntry {
+                batch_id: updates[i].batch_id.clone(),
+                update: updates[i].update.clone(),
+                ..Default::default()
+            })
+            .collect(),
+        schema_version: 1,
+        ..Default::default()
+    };
+
+    let receiver = Node::open(&database).await;
+    let http = receiver.client();
+    let pending = http.doc_import_many(request(&[2, 1])).await.unwrap();
+    assert_eq!(pending.receipts.len(), 2);
+    assert!(
+        pending
+            .receipts
+            .iter()
+            .all(|r| r.durable && !r.applied && !r.duplicate)
+    );
+    let saved = pending.snapshot.into_option().unwrap();
+    assert_eq!(saved.head, 2);
+    assert_eq!(saved.pending, 2);
+    http.close().await;
+    idle(&receiver.owner).await;
+    receiver.close().await;
+
+    let receiver = Node::open(&database).await;
+    let http = receiver.client();
+    assert_eq!(http.doc_query(key.clone()).await.unwrap(), saved);
+    let mut invalid = request(&[0]);
+    invalid.updates.push(ImportEntry {
+        batch_id: "invalid-tail".into(),
+        update: vec![0, 1, 2].into(),
+        ..Default::default()
+    });
+    assert_eq!(
+        http.doc_import_many(invalid).await.unwrap_err().code,
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(http.doc_query(key.clone()).await.unwrap(), saved);
+    let mut wrong_schema = request(&[0]);
+    wrong_schema.schema_version = 2;
+    assert_eq!(
+        http.doc_import_many(wrong_schema).await.unwrap_err().code,
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        http.doc_import_many(request(&[])).await.unwrap_err().code,
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        http.doc_import_many(request(&[0; 65]))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::ResourceExhausted
+    );
+    let mut too_large = request(&[0]);
+    too_large.updates[0].update = vec![0; 48 * 1024 + 1].into();
+    assert_eq!(
+        http.doc_import_many(too_large).await.unwrap_err().code,
+        ErrorCode::ResourceExhausted
+    );
+    let mut conflict = request(&[0, 2]);
+    conflict.updates[1].update = updates[0].update.clone();
+    assert_eq!(
+        http.doc_import_many(conflict).await.unwrap_err().code,
+        ErrorCode::Aborted
+    );
+    assert_eq!(http.doc_query(key.clone()).await.unwrap(), saved);
+
+    let mut states = http.doc_watch(key.clone());
+    matching(&mut states, |s| s.head == 2).await;
+    let result = http.doc_import_many(request(&[0, 2, 1])).await.unwrap();
+    assert!(result.receipts.iter().all(|r| r.durable && r.applied));
+    assert_eq!(
+        result
+            .receipts
+            .iter()
+            .map(|r| (r.sequence, r.duplicate))
+            .collect::<Vec<_>>(),
+        [(3, false), (1, true), (2, true)]
+    );
+    let final_snapshot = result.snapshot.into_option().unwrap();
+    assert_eq!(final_snapshot.text, current.text);
+    assert_eq!(final_snapshot.version, current.version);
+    assert_eq!(final_snapshot.pending, 0);
+    assert_eq!(matching(&mut states, |s| s.head == 3).await, final_snapshot);
+    let duplicate = http.doc_import_many(request(&[0; 64])).await.unwrap();
+    assert_eq!(duplicate.receipts.len(), 64);
+    assert!(
+        duplicate
+            .receipts
+            .iter()
+            .all(|r| r.duplicate && r.durable && r.applied && r.sequence == 3)
+    );
+    assert_eq!(duplicate.snapshot.as_option(), Some(&final_snapshot));
+    http.close().await;
+    ended(&mut states).await;
+    idle(&receiver.owner).await;
+    receiver.close().await;
+    let reopened = Owner::open(&database).await.unwrap();
+    assert_eq!(reopened.doc_query(key).await.unwrap(), final_snapshot);
+    close_owner(&reopened).await;
+    writer.close().await;
+    close_owner(&source).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn closing_direct_and_http_clients_releases_dormant_document_state_readers() {
     let node = Node::open("sqlite::memory:").await;
     let scope = scope();

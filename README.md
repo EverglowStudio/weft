@@ -2,7 +2,7 @@
 
 Shared Rust platform, developed through [Weft Workspace](https://github.com/EverglowStudio/weft-workspace).
 
-This repository contains the shared runtime extracted from the running `weft-demo` architecture. The extraction preserves the existing behavior, tests, persistence formats, and wire protocol.
+This repository contains the shared runtime extracted from the running `weft-demo` architecture and its subsequent storage and synchronization improvements.
 
 ## Extracted components
 
@@ -35,9 +35,15 @@ UniFFI Core is pinned to `da4202d47a2f9124b8e2909879e2994a04ed3b2e` in [Everglow
 
 ## Development
 
+Document persistence keeps Loro update bytes as the authoritative history. A transaction restores that history once, retains validated metadata for projection and acknowledgments, and commits new updates, the projection, and command receipts together. Local edits reuse their candidate document. Receipts store a domain-separated BLAKE3 digest of the complete canonical command instead of repeated document text. The internal document layout is version 2; older database layouts are rejected without migration. The document content schema remains version 1.
+
+`DocumentService.ImportMany` accepts 1–64 updates totaling at most 48 KiB and returns ordered per-batch durable/applied acknowledgments with one final snapshot. Conflicting IDs, invalid updates, and capacity failures roll back the entire SQL transaction. Peer synchronization uses this operation and advances its source cursor only after validating every acknowledgment. Single-update import remains available through the same storage implementation. Loro is pinned to the EverglowStudio fork's exact Git revision for the borrowed Updates-only batch importer; ordinary snapshot and binary wire encodings are unchanged.
+
 `weft_core::diagnostics` exposes bounded operation counters and latency buckets; libraries emit events without installing a subscriber or starting an exporter. Counters describe attempts, not durable job state or remote acknowledgements. Hosts that call `Owner::start_job_workers` must observe `Owner::job_worker_failure()` and shut down their services before closing the Owner. Fatal workers stop their peers and preserve the error for `close`; they never exit the host process directly.
 
 For optional local performance samples, run `cargo run --example quality_baseline --profile profiling --locked -- --samples 3 --warmup 1`. The default scenarios measure SQLite document visibility, job cancellation/close, and bounded HTTP file transfer/cancel/resume, with separate phases and real cleanup assertions. Explicit `--scenario document_scale`, `sync_catchup`, or `lifecycle` select scale/history/concurrency, offline peer catchup, or repeated open/edit/close measurements. See the [measurement contract](crates/weft-core/examples/quality_baseline/README.md). The workspace `just perf` runner builds separately, captures CPU/RSS and environment evidence, and compares explicit compatible reports. The optimized profile keeps symbols; its first build can be expensive. These checks are optional and set no timing threshold.
+
+`cargo run --example document_storage_footprint --profile profiling --locked` measures a fixed 64 KiB document after three seed edits and twelve single-byte edits. It reports receipt payload accounting and actual closed SQLite file sizes, verifies reopening and history rebuild, and uses a temporary database. File sizes include all tables, indexes and free pages; receipt accounting excludes SQL overhead. This fixture reports storage sizes rather than latency.
 
 Development conventions, architecture, plans, validation records, and cross-repository scripts are maintained in the workspace [documentation](https://github.com/EverglowStudio/weft-workspace/tree/main/docs) and [contribution instructions](https://github.com/EverglowStudio/weft-workspace/blob/main/AGENTS.md). Keep this repository focused on code and its English README.
 

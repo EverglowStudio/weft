@@ -84,6 +84,11 @@ not arbitrary pasted text or full-document rewrites. Seed growth is capped at
 histories because full-text command receipts have an existing 1 MiB limit per
 document. The 64 KiB row therefore stays within the real accepted workload.
 
+That receipt rationale describes the original baseline. Digest receipts now permit
+longer histories within the same byte limit; this matrix and its workload metadata
+remain fixed for comparable before/after samples, rather than expanding the input
+while measuring an optimization.
+
 Each prefix has these ordered suffixes: `_open`, `_seed`, `_watch_initial`,
 `_history_edits`, `_watch_visible`, `_close`, `_reopen_query`, `_journal_rebuild`,
 `_reopen_close`. Database open, seeding and cleanup are included. Every document

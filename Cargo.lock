@@ -980,8 +980,7 @@ dependencies = [
 [[package]]
 name = "generic-btree"
 version = "0.10.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0c1bce85c110ab718fd139e0cc89c51b63bd647b14a767e24bdfc77c83df79b"
+source = "git+https://github.com/EverglowStudio/loro.git?rev=a40b7ccaf8b4798a18fdbd8a062e9db542322f2d#a40b7ccaf8b4798a18fdbd8a062e9db542322f2d"
 dependencies = [
  "arref",
  "heapless 0.9.3",
@@ -1592,8 +1591,7 @@ dependencies = [
 [[package]]
 name = "loro"
 version = "1.16.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7fcab151bb96d4bf8589fb42275fe3f4111d733edb98da2562752a093280cad4"
+source = "git+https://github.com/EverglowStudio/loro.git?rev=a40b7ccaf8b4798a18fdbd8a062e9db542322f2d#a40b7ccaf8b4798a18fdbd8a062e9db542322f2d"
 dependencies = [
  "enum-as-inner 0.6.1",
  "generic-btree",
@@ -1608,8 +1606,7 @@ dependencies = [
 [[package]]
 name = "loro-common"
 version = "1.16.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2146b353a56b0a743f8643725cb9f42dfe209665939b59db901ecea732a3ab29"
+source = "git+https://github.com/EverglowStudio/loro.git?rev=a40b7ccaf8b4798a18fdbd8a062e9db542322f2d#a40b7ccaf8b4798a18fdbd8a062e9db542322f2d"
 dependencies = [
  "arbitrary",
  "enum-as-inner 0.6.1",
@@ -1626,8 +1623,7 @@ dependencies = [
 [[package]]
 name = "loro-delta"
 version = "1.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "96f381e7fb5d4bf5605b4f4a9241f3adf61403ded978d757552004c8302cccbb"
+source = "git+https://github.com/EverglowStudio/loro.git?rev=a40b7ccaf8b4798a18fdbd8a062e9db542322f2d#a40b7ccaf8b4798a18fdbd8a062e9db542322f2d"
 dependencies = [
  "arrayvec",
  "enum-as-inner 0.5.1",
@@ -1638,8 +1634,7 @@ dependencies = [
 [[package]]
 name = "loro-internal"
 version = "1.16.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "26d86659b029a6faedddf8a0d7c4d017e04a96a7acf784cd979266303f39139b"
+source = "git+https://github.com/EverglowStudio/loro.git?rev=a40b7ccaf8b4798a18fdbd8a062e9db542322f2d#a40b7ccaf8b4798a18fdbd8a062e9db542322f2d"
 dependencies = [
  "append-only-bytes",
  "arref",
@@ -1685,8 +1680,7 @@ dependencies = [
 [[package]]
 name = "loro-kv-store"
 version = "1.16.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "841e206d3749fd14f23e64985be230dad2b2199da1d381c44c3dd0d2b9583fcc"
+source = "git+https://github.com/EverglowStudio/loro.git?rev=a40b7ccaf8b4798a18fdbd8a062e9db542322f2d#a40b7ccaf8b4798a18fdbd8a062e9db542322f2d"
 dependencies = [
  "bytes",
  "ensure-cov",
@@ -1702,8 +1696,7 @@ dependencies = [
 [[package]]
 name = "loro-rle"
 version = "1.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "76400c3eea6bb39b013406acce964a8db39311534e308286c8d8721baba8ee20"
+source = "git+https://github.com/EverglowStudio/loro.git?rev=a40b7ccaf8b4798a18fdbd8a062e9db542322f2d#a40b7ccaf8b4798a18fdbd8a062e9db542322f2d"
 dependencies = [
  "append-only-bytes",
  "num",
@@ -1719,8 +1712,7 @@ checksum = "3f3d053a135388e6b1df14e8af1212af5064746e9b87a06a345a7a779ee9695a"
 [[package]]
 name = "loro_fractional_index"
 version = "1.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aca7180674d0273ddf37049a5efcde4547fd5330d24abb7519bb9d9eb6780d5b"
+source = "git+https://github.com/EverglowStudio/loro.git?rev=a40b7ccaf8b4798a18fdbd8a062e9db542322f2d#a40b7ccaf8b4798a18fdbd8a062e9db542322f2d"
 dependencies = [
  "once_cell",
  "rand 0.8.8",
@@ -3719,6 +3711,7 @@ dependencies = [
 name = "weft-storage"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "futures",
  "js-sys",
  "loro",

@@ -21,6 +21,7 @@ pub(crate) enum Command {
     Query(DocumentKey, Reply<DocumentSnapshot>),
     Edit(EditRequest, Reply<DocumentAck>),
     Import(ImportRequest, Reply<DocumentAck>),
+    ImportMany(ImportManyRequest, Reply<ImportManyResponse>),
     Page(PageRequest, Reply<DocumentPage>),
     Catalog(CatalogRequest, Reply<DocumentCatalog>),
     Rebuild(DocumentKey, Reply<DocumentSnapshot>),
@@ -165,6 +166,64 @@ pub(crate) async fn execute(store: &Store, command: Command) -> bool {
             let _ = reply.send(result);
             changed
         }
+        Command::ImportMany(request, reply) => {
+            if reply.is_closed() {
+                return false;
+            }
+            let result =
+                crate::diagnostics::observe(crate::diagnostics::Operation::DocumentImport, async {
+                    if request.schema_version != 1 {
+                        return Err(ConnectError::invalid_argument(
+                            "unsupported document schema",
+                        ));
+                    }
+                    let k = required_key(request.key.as_option())?;
+                    if request.updates.len() > db::MAX_DOCUMENT_PAGE as usize
+                        || request
+                            .updates
+                            .iter()
+                            .try_fold(0usize, |total, entry| {
+                                total
+                                    .checked_add(entry.update.len())
+                                    .filter(|size| *size <= db::MAX_DOCUMENT_PAGE_BYTES)
+                            })
+                            .is_none()
+                    {
+                        return Err(error(db::DocumentError::Capacity));
+                    }
+                    let updates: Vec<_> = request
+                        .updates
+                        .into_iter()
+                        .map(|entry| db::DocumentImport {
+                            batch_id: entry.batch_id,
+                            bytes: entry.update.to_vec(),
+                        })
+                        .collect();
+                    let imported = store.doc_import_many(&k, &updates).await.map_err(error)?;
+                    Ok::<_, ConnectError>(ImportManyResponse {
+                        snapshot: Some(snapshot(imported.snapshot)).into(),
+                        receipts: imported
+                            .receipts
+                            .into_iter()
+                            .map(|entry| BatchAck {
+                                durable: entry.durable,
+                                applied: entry.applied,
+                                batch_id: entry.batch_id,
+                                duplicate: entry.duplicate,
+                                sequence: entry.sequence,
+                                ..Default::default()
+                            })
+                            .collect(),
+                        ..Default::default()
+                    })
+                })
+                .await;
+            let changed = result
+                .as_ref()
+                .is_ok_and(|v| v.receipts.iter().any(|entry| !entry.duplicate));
+            let _ = reply.send(result);
+            changed
+        }
         Command::Page(request, reply) => {
             let result = async {
                 let k = required_key(request.key.as_option())?;
@@ -282,6 +341,12 @@ impl Owner {
     owner_method!(doc_query, DocumentKey, DocumentSnapshot, Query);
     owner_method!(doc_edit, EditRequest, DocumentAck, Edit);
     owner_method!(doc_import, ImportRequest, DocumentAck, Import);
+    owner_method!(
+        doc_import_many,
+        ImportManyRequest,
+        ImportManyResponse,
+        ImportMany
+    );
     owner_method!(doc_page, PageRequest, DocumentPage, Page);
     owner_method!(doc_catalog, CatalogRequest, DocumentCatalog, Catalog);
     owner_method!(doc_rebuild, DocumentKey, DocumentSnapshot, Rebuild);
@@ -306,7 +371,12 @@ impl Owner {
 }
 impl DocumentAccess {
     owner_method!(doc_query, DocumentKey, DocumentSnapshot, Query);
-    owner_method!(doc_import, ImportRequest, DocumentAck, Import);
+    owner_method!(
+        doc_import_many,
+        ImportManyRequest,
+        ImportManyResponse,
+        ImportMany
+    );
     owner_method!(doc_page, PageRequest, DocumentPage, Page);
     owner_method!(doc_catalog, CatalogRequest, DocumentCatalog, Catalog);
     pub fn doc_watch(
@@ -421,6 +491,12 @@ impl Client {
     client_method!(doc_query, DocumentKey, DocumentSnapshot, query_with_options);
     client_method!(doc_edit, EditRequest, DocumentAck, edit_with_options);
     client_method!(doc_import, ImportRequest, DocumentAck, import_with_options);
+    client_method!(
+        doc_import_many,
+        ImportManyRequest,
+        ImportManyResponse,
+        import_many_with_options
+    );
     client_method!(doc_page, PageRequest, DocumentPage, page_with_options);
     client_method!(
         doc_catalog,
@@ -504,6 +580,18 @@ impl DocumentService for Handler {
             self.client(&ctx)
                 .await?
                 .doc_import(r.to_owned_message())
+                .await?,
+        ))
+    }
+    async fn import_many(
+        &self,
+        ctx: RequestContext,
+        r: ServiceRequest<'_, ImportManyRequest>,
+    ) -> ServiceResult<ImportManyResponse> {
+        Ok(Response::new(
+            self.client(&ctx)
+                .await?
+                .doc_import_many(r.to_owned_message())
                 .await?,
         ))
     }

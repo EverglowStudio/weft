@@ -4,9 +4,9 @@ use loro::{ExportMode, IdSpan, JsonListOp, JsonOpContent, LoroDoc};
 use weft_storage::{
     Store,
     documents::{
-        DocumentError, DocumentKey, DocumentSnapshot, MAX_DOCUMENT_BATCH_BYTES,
-        MAX_DOCUMENT_HISTORY_BYTES, MAX_DOCUMENT_PAGE_BYTES, MAX_DOCUMENT_TEXT_BYTES,
-        MAX_WORKSPACE_DOCUMENTS,
+        DocumentError, DocumentImport, DocumentKey, DocumentSnapshot, MAX_DOCUMENT_BATCH_BYTES,
+        MAX_DOCUMENT_HISTORY_BYTES, MAX_DOCUMENT_OPERATIONS, MAX_DOCUMENT_PAGE,
+        MAX_DOCUMENT_PAGE_BYTES, MAX_DOCUMENT_TEXT_BYTES, MAX_WORKSPACE_DOCUMENTS,
     },
 };
 
@@ -605,4 +605,413 @@ async fn postgres_shared_peer_serializes_edits_and_syncs_with_sqlite() {
     sqlite.close().await.unwrap();
     Arc::try_unwrap(a).ok().unwrap().close().await.unwrap();
     Arc::try_unwrap(b).ok().unwrap().close().await.unwrap();
+}
+
+fn import(batch_id: &str, bytes: &[u8]) -> DocumentImport {
+    DocumentImport {
+        batch_id: batch_id.to_owned(),
+        bytes: bytes.to_vec(),
+    }
+}
+
+async fn atomic_import_contract(store: &Store, k: &DocumentKey) {
+    let (first, second) = chain(711);
+    store.doc_import(k, "old", &first).await.unwrap();
+    let (_, pending) = chain(712);
+    let result = store
+        .doc_import_many(
+            k,
+            &[
+                import("second", &second),
+                import("old", &first),
+                import("second", &second),
+                import("pending", &pending),
+                import("alias", &first),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.snapshot.head, 4);
+    assert_eq!(result.snapshot.pending, 1);
+    assert_eq!(result.snapshot.text, "Bé\nA🧑🏽‍💻");
+    assert_eq!(
+        result
+            .receipts
+            .iter()
+            .map(|r| r.sequence)
+            .collect::<Vec<_>>(),
+        [2, 1, 2, 3, 4]
+    );
+    assert_eq!(
+        result
+            .receipts
+            .iter()
+            .map(|r| r.duplicate)
+            .collect::<Vec<_>>(),
+        [false, true, true, false, false]
+    );
+    assert_eq!(
+        result
+            .receipts
+            .iter()
+            .map(|r| r.applied)
+            .collect::<Vec<_>>(),
+        [true, true, true, false, true]
+    );
+    assert!(result.receipts.iter().all(|r| r.durable));
+    assert_eq!(store.doc_snapshot(k).await.unwrap(), result.snapshot);
+    let page = store.doc_page(k, 0, 64).await.unwrap();
+    assert_eq!(
+        page.entries
+            .iter()
+            .map(|e| e.batch_id.as_str())
+            .collect::<Vec<_>>(),
+        ["old", "second", "pending", "alias"]
+    );
+    // Both an intra-request collision and a collision with a stored ID roll back preceding entries.
+    for entries in [
+        vec![import("retry", &first), import("retry", &second)],
+        vec![import("retry", &first), import("old", &second)],
+        vec![import("retry", &first), import("invalid", &[0; 20])],
+        vec![
+            import("retry", &first),
+            import("invalid", &malformed_list_update()),
+        ],
+    ] {
+        assert!(store.doc_import_many(k, &entries).await.is_err());
+        assert_eq!(store.doc_snapshot(k).await.unwrap(), result.snapshot);
+        assert_eq!(store.doc_page(k, 0, 64).await.unwrap(), page);
+    }
+    assert_eq!(
+        store
+            .doc_import_many(k, &[import("retry", &first), import("old", &second)])
+            .await,
+        Err(DocumentError::Conflict)
+    );
+    let fixed = store
+        .doc_import_many(k, &[import("retry", &first), import("invalid", &second)])
+        .await
+        .unwrap();
+    assert_eq!(
+        fixed
+            .receipts
+            .iter()
+            .map(|r| r.sequence)
+            .collect::<Vec<_>>(),
+        [5, 6]
+    );
+    assert!(
+        fixed
+            .receipts
+            .iter()
+            .all(|r| !r.duplicate && r.applied && r.durable)
+    );
+    assert_eq!(store.doc_rebuild(k).await.unwrap(), fixed.snapshot);
+}
+
+#[tokio::test]
+async fn sqlite_atomic_import_mixed_duplicates_conflicts_and_rollback() {
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    atomic_import_contract(&store, &key("atomic")).await;
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_atomic_import_schema_failure_rolls_back_new_document() {
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    let k = key("new-rollback");
+    let (first, second) = chain(720);
+    let bad = LoroDoc::new();
+    bad.get_map("meta")
+        .insert("other-field", "not allowed")
+        .unwrap();
+    let invalid = bad.export(ExportMode::all_updates()).unwrap();
+    assert_eq!(
+        store
+            .doc_import_many(&k, &[import("first", &first), import("second", &invalid)])
+            .await,
+        Err(DocumentError::Schema)
+    );
+    assert!(
+        store
+            .doc_list(&k.app_id, &k.workspace_id, "", 64)
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    let good = store
+        .doc_import_many(&k, &[import("first", &first), import("second", &second)])
+        .await
+        .unwrap();
+    assert_eq!(good.snapshot.head, 2);
+    assert!(good.receipts.iter().all(|r| !r.duplicate && r.applied));
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_atomic_import_unlocks_pending_in_batch_and_after_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("atomic-pending.db").display());
+    let (a0, a1, b0_b1, expected) = pending_unlock_fixture();
+    let store = Store::open(&url).await.unwrap();
+    let k = key("same-batch");
+    let result = store
+        .doc_import_many(
+            &k,
+            &[
+                import("a1", &a1),
+                import("b", &b0_b1),
+                import("a0", &a0),
+                import("a1", &a1),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.snapshot.text, expected.get_text("body").to_string());
+    assert_eq!(result.snapshot.pending, 0);
+    assert!(result.receipts.iter().all(|r| r.applied && r.durable));
+    assert_eq!(result.receipts[3].sequence, 1);
+    assert!(result.receipts[3].duplicate);
+    let k = key("restart-batch");
+    let pending = store
+        .doc_import_many(&k, &[import("a1", &a1), import("b", &b0_b1)])
+        .await
+        .unwrap();
+    assert_eq!(pending.snapshot.pending, 2);
+    assert!(pending.receipts.iter().all(|r| !r.applied && r.durable));
+    store.close().await.unwrap();
+    let store = Store::open(&url).await.unwrap();
+    let result = store
+        .doc_import_many(
+            &k,
+            &[import("a1", &a1), import("a0", &a0), import("b", &b0_b1)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.snapshot.text, expected.get_text("body").to_string());
+    assert_eq!(result.snapshot.pending, 0);
+    assert_eq!(
+        result
+            .receipts
+            .iter()
+            .map(|r| r.sequence)
+            .collect::<Vec<_>>(),
+        [1, 3, 2]
+    );
+    assert_eq!(
+        result
+            .receipts
+            .iter()
+            .map(|r| r.duplicate)
+            .collect::<Vec<_>>(),
+        [true, false, true]
+    );
+    assert!(result.receipts.iter().all(|r| r.applied));
+    assert_eq!(store.doc_rebuild(&k).await.unwrap(), result.snapshot);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_atomic_import_page_limits_count_duplicate_inputs() {
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    let k = key("page-limit");
+    let before = store.doc_snapshot(&k).await.unwrap();
+    assert_eq!(
+        store.doc_import_many(&k, &[]).await,
+        Err(DocumentError::InvalidBatch)
+    );
+    let (first, _) = chain(730);
+    let entries = (0..MAX_DOCUMENT_PAGE)
+        .map(|_| import("same", &first))
+        .collect::<Vec<_>>();
+    assert!(entries.iter().map(|e| e.bytes.len()).sum::<usize>() <= MAX_DOCUMENT_PAGE_BYTES);
+    let result = store.doc_import_many(&k, &entries).await.unwrap();
+    assert_eq!(result.receipts.len(), MAX_DOCUMENT_PAGE as usize);
+    assert_eq!(result.snapshot.head, 1);
+    assert!(!result.receipts[0].duplicate);
+    assert!(
+        result.receipts[1..]
+            .iter()
+            .all(|r| r.duplicate && r.sequence == 1)
+    );
+    let mut too_many = entries;
+    too_many.push(import("same", &first));
+    assert_eq!(
+        store.doc_import_many(&k, &too_many).await,
+        Err(DocumentError::Capacity)
+    );
+    assert_eq!(
+        store
+            .doc_import_many(
+                &k,
+                &[import("oversize", &vec![0; MAX_DOCUMENT_BATCH_BYTES + 1])]
+            )
+            .await,
+        Err(DocumentError::Capacity)
+    );
+    // Total-byte bounds apply before parsing, including duplicates; exactly the byte limit reaches blob validation.
+    assert_eq!(
+        store
+            .doc_import_many(&k, &[import("limit", &vec![0; MAX_DOCUMENT_PAGE_BYTES])])
+            .await,
+        Err(DocumentError::InvalidBatch)
+    );
+    assert_eq!(
+        store
+            .doc_import_many(
+                &k,
+                &[
+                    import("same", &vec![0; MAX_DOCUMENT_PAGE_BYTES / 2 + 1]),
+                    import("same", &vec![0; MAX_DOCUMENT_PAGE_BYTES / 2])
+                ]
+            )
+            .await,
+        Err(DocumentError::Capacity)
+    );
+    assert_eq!(store.doc_snapshot(&k).await.unwrap(), result.snapshot);
+    assert_eq!(before.head, 0);
+    let unique = (0..MAX_DOCUMENT_PAGE)
+        .map(|i| import(&format!("new-{i:02}"), &first))
+        .collect::<Vec<_>>();
+    let full = store
+        .doc_import_many(&key("full-page"), &unique)
+        .await
+        .unwrap();
+    assert_eq!(full.snapshot.head, u64::from(MAX_DOCUMENT_PAGE));
+    for (i, receipt) in full.receipts.iter().enumerate() {
+        assert_eq!(receipt.sequence, i as u64 + 1);
+        assert!(!receipt.duplicate && receipt.durable && receipt.applied);
+    }
+    assert_eq!(
+        store
+            .doc_page(&key("full-page"), 0, 64)
+            .await
+            .unwrap()
+            .entries
+            .len(),
+        64
+    );
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_atomic_import_operation_capacity_counts_duplicate_updates_and_pending() {
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    for pending in [false, true] {
+        let doc = LoroDoc::new();
+        doc.set_peer_id(740).unwrap();
+        let atoms = MAX_DOCUMENT_TEXT_BYTES / 2;
+        doc.get_text("body").insert(0, &"a".repeat(atoms)).unwrap();
+        doc.commit();
+        let seed = doc.export(ExportMode::all_updates()).unwrap();
+        let vv = doc.oplog_vv();
+        // A range deletion represents many operations in a small update. Repeated
+        // literal text inserts would hit the byte limit before the operation limit.
+        doc.get_text("body").delete(0, atoms).unwrap();
+        doc.commit();
+        let raw = doc.export(ExportMode::updates(&vv)).unwrap();
+        let meta = LoroDoc::decode_import_blob_meta(&raw, true).unwrap();
+        let operations = (meta.partial_end_vv.get(&740).unwrap()
+            - meta.partial_start_vv.get(&740).copied().unwrap_or(0))
+            as u64;
+        assert_eq!(operations, atoms as u64);
+        let seeded = u64::from(!pending);
+        let count = MAX_DOCUMENT_OPERATIONS / operations - seeded;
+        let entries = (0..count)
+            .map(|i| import(&format!("alias-{i}"), &raw))
+            .collect::<Vec<_>>();
+        assert!(entries.iter().map(|e| e.bytes.len()).sum::<usize>() <= MAX_DOCUMENT_PAGE_BYTES);
+        let k = key(if pending {
+            "pending-operations"
+        } else {
+            "duplicate-operations"
+        });
+        if !pending {
+            store.doc_import(&k, "seed", &seed).await.unwrap();
+        }
+        let result = store.doc_import_many(&k, &entries).await.unwrap();
+        assert_eq!(result.snapshot.head, count + seeded);
+        assert_eq!(
+            result.snapshot.pending,
+            if pending { count as u32 } else { 0 }
+        );
+        assert!(result.receipts.iter().all(|r| r.applied != pending));
+        assert_eq!(
+            store.doc_import_many(&k, &[import("over", &raw)]).await,
+            Err(DocumentError::Capacity)
+        );
+        assert_eq!(store.doc_snapshot(&k).await.unwrap(), result.snapshot);
+        let retry = store.doc_import_many(&k, &entries).await.unwrap();
+        assert!(retry.receipts.iter().all(|r| r.duplicate));
+        assert_eq!(retry.snapshot, result.snapshot);
+    }
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_command_digest_unicode_field_boundaries_and_version_conflicts() {
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    let k = key("digest");
+    let first = store
+        .doc_edit(&k, "unicode", &[], "你好é", "🧑🏽‍💻")
+        .await
+        .unwrap();
+    assert!(
+        store
+            .doc_edit(&k, "unicode", &[], "你好é", "🧑🏽‍💻")
+            .await
+            .unwrap()
+            .duplicate
+    );
+    for (text, title) in [("你好", "é🧑🏽‍💻"), ("你好e\u{301}", "🧑🏽‍💻")] {
+        assert_eq!(
+            store.doc_edit(&k, "unicode", &[], text, title).await,
+            Err(DocumentError::Conflict)
+        );
+    }
+    assert_eq!(
+        store
+            .doc_edit(
+                &k,
+                "unicode",
+                &first.snapshot.applied_version,
+                "你好é",
+                "🧑🏽‍💻"
+            )
+            .await,
+        Err(DocumentError::Conflict)
+    );
+    assert_eq!(store.doc_snapshot(&k).await.unwrap(), first.snapshot);
+    store.close().await.unwrap();
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires an isolated WEFT_TEST_DATABASE_URL PostgreSQL fixture"]
+async fn postgres_atomic_import_contract_and_concurrent_retries() {
+    let url = std::env::var("WEFT_TEST_DATABASE_URL").expect("isolated PostgreSQL fixture");
+    Store::migrate(&url).await.unwrap();
+    let a = Store::open(&url).await.unwrap();
+    let b = Store::open(&url).await.unwrap();
+    atomic_import_contract(&a, &key(&uuid::Uuid::new_v4().to_string())).await;
+    let k = key(&uuid::Uuid::new_v4().to_string());
+    let (first, second) = chain(751);
+    let entries = [import("second", &second), import("first", &first)];
+    let (one, two) = tokio::join!(
+        a.doc_import_many(&k, &entries),
+        b.doc_import_many(&k, &entries)
+    );
+    let one = one.unwrap();
+    let two = two.unwrap();
+    assert_eq!(one.snapshot, two.snapshot);
+    assert_eq!(one.snapshot.head, 2);
+    assert_eq!(one.snapshot.pending, 0);
+    for (left, right) in one.receipts.iter().zip(&two.receipts) {
+        assert_eq!(left.sequence, right.sequence);
+        assert_ne!(left.duplicate, right.duplicate);
+        assert!(left.applied && right.applied && left.durable && right.durable);
+    }
+    a.close().await.unwrap();
+    b.close().await.unwrap();
 }
