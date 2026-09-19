@@ -8,8 +8,8 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use crate::files::{
-    FileError, FileRemote, FileResult, FileStore, Manifest, Transfer, TransferPhase, TransferState,
-    validate_hash,
+    FileError, FileReader, FileRemote, FileResult, FileStore, Manifest, Transfer, TransferPhase,
+    TransferState, validate_hash,
 };
 use futures::{
     FutureExt,
@@ -93,6 +93,19 @@ impl ManagedFiles {
         validate_hash(hash)?;
         let (reply, receive) = oneshot::channel();
         self.submit(Command::ReadyPath {
+            hash: hash.to_owned(),
+            reply,
+        })?;
+        receive_result(receive).await
+    }
+
+    /// Open a fixed hash/size with a scoped descriptor pin, without scanning the entire object.
+    /// The returned reader outlives the queue and must be used on a native blocking worker.
+    /// Closing this runtime stops admission; already-returned readers remain valid until dropped.
+    pub async fn open_reader(&self, hash: &str) -> ManagedFileResult<FileReader> {
+        validate_hash(hash)?;
+        let (reply, receive) = oneshot::channel();
+        self.submit(Command::OpenReader {
             hash: hash.to_owned(),
             reply,
         })?;
@@ -211,6 +224,10 @@ enum Command {
         hash: String,
         reply: oneshot::Sender<FileResult<PathBuf>>,
     },
+    OpenReader {
+        hash: String,
+        reply: oneshot::Sender<FileResult<FileReader>>,
+    },
     Download(Download),
 }
 
@@ -221,6 +238,9 @@ impl Command {
                 let _ = reply.send(Err(FileError::Cancelled));
             }
             Self::ReadyPath { reply, .. } => {
+                let _ = reply.send(Err(FileError::Cancelled));
+            }
+            Self::OpenReader { reply, .. } => {
                 let _ = reply.send(Err(FileError::Cancelled));
             }
             Self::Download(download) => {
@@ -262,6 +282,16 @@ async fn run(
                     CancellationToken::new(),
                     reply,
                     move |store, stop| store.ready_path_cancellable(&hash, &stop),
+                )
+                .await
+            }
+            Command::OpenReader { hash, reply } => {
+                blocking(
+                    store.clone(),
+                    &stop,
+                    CancellationToken::new(),
+                    reply,
+                    move |store, _stop| store.open_reader(&hash),
                 )
                 .await
             }
@@ -341,7 +371,7 @@ impl Download {
         tokio::pin!(waiting);
         let mut cancelling = false;
         let mut observing = true;
-        let result = loop {
+        let mut result = loop {
             tokio::select! { biased;
                 _ = lifetime.cancelled(), if !cancelling => {
                     cancellation.cancel();
@@ -365,6 +395,9 @@ impl Download {
             }
         };
         let state = progress.borrow().clone();
+        if result.is_ok() && (lifetime.is_cancelled() || self.stop.is_cancelled()) {
+            result = Err(FileError::Cancelled);
+        }
         self.finish(result, Some(state))
     }
 

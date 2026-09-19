@@ -2,6 +2,7 @@ use super::{
     CHECKPOINT_BYTES, CHUNK_SIZE, DOWNLOAD_CONCURRENCY, FileError, FileRemote, FileResult,
     FileStore, check_cancelled,
     disk::verify_file,
+    layout::sync_parent,
     manifest::{ManifestFile, write_header},
     validate_hash,
 };
@@ -133,7 +134,7 @@ async fn download(
     check_cancelled(stop)?;
     let _writer = store.writer()?;
     // Published content can recover offline, but only after checking every chunk and the root.
-    if store.path(hash, "blob")?.try_exists()? {
+    if store.object_path(hash)?.try_exists()? {
         let summary = store.manifest(hash)?;
         states.send_modify(|state| {
             state.total_bytes = summary.size;
@@ -149,7 +150,8 @@ async fn download(
 
     let mut manifest = fetch_manifest(&store, &*remote, hash, stop, states).await?;
     check_cancelled(stop)?;
-    let partial_path = store.path(hash, "part")?;
+    let partial_path = store.partial_path(hash)?;
+    store.prepare_parent(&partial_path)?;
     let mut partial = OpenOptions::new()
         .read(true)
         .write(true)
@@ -177,9 +179,16 @@ async fn download(
     states.send_modify(|state| state.phase = TransferPhase::Verifying);
     verify_file(&mut partial, &mut manifest, stop)?;
     check_cancelled(stop)?;
-    let destination = store.path(hash, "blob")?;
-    fs::rename(&partial_path, &destination)?;
-    store.sync_parent()?;
+    let progress_manifest = store.progress_manifest_path(hash)?;
+    store.publish_manifest(&progress_manifest, &manifest.summary, stop)?;
+    let destination = store.publish_object(&partial_path, &manifest.summary, stop)?;
+    // Only our resumable state is removed, after the final object name is durable. A failure
+    // before this point retains the verified prefix for a fresh scan on the next attempt.
+    drop(partial);
+    drop(manifest);
+    fs::remove_file(&partial_path)?;
+    fs::remove_file(&progress_manifest)?;
+    sync_parent(&partial_path)?;
     states.send_modify(|state| state.phase = TransferPhase::Ready);
     Ok(destination)
 }
@@ -220,8 +229,15 @@ async fn fetch_manifest(
             .ok_or(FileError::Invalid("manifest page offset overflow"))?;
     }
     // Do not open or modify a partial blob until the entire new table is validated and durable.
-    store.publish_manifest(staged, &summary, stop)?;
-    store.load_manifest(hash)
+    staged.file.sync_all()?;
+    let destination = store.progress_manifest_path(hash)?;
+    store.prepare_parent(&destination)?;
+    check_cancelled(stop)?;
+    // This is node-local, untrusted recovery state, not a published manifest. A new attempt
+    // replaces it only after fetching a complete table, then rehashes ALL retained bytes.
+    fs::rename(&staged.path, &destination)?;
+    sync_parent(&destination)?;
+    ManifestFile::open(&destination, hash)
 }
 
 fn recover_partial(
@@ -357,7 +373,8 @@ fn sync_progress(
     states: &watch::Sender<TransferState>,
 ) -> FileResult<()> {
     partial.sync_all()?;
-    store.sync_parent()?;
+    let hash = states.borrow().hash.clone();
+    sync_parent(&store.partial_path(&hash)?)?;
     states.send_modify(|state| state.verified_bytes = prefix);
     Ok(())
 }
@@ -387,16 +404,23 @@ mod tests {
             fs::write(&source, &bytes).unwrap();
             let store = FileStore::open(directory.path().join("cas")).unwrap();
             let summary = store.import_file(source).unwrap();
-            let partial_path = store.path(&summary.hash, "part").unwrap();
-            fs::rename(store.path(&summary.hash, "blob").unwrap(), &partial_path).unwrap();
+            let partial_path = store.partial_path(&summary.hash).unwrap();
+            store.prepare_parent(&partial_path).unwrap();
+            fs::rename(store.object_path(&summary.hash).unwrap(), &partial_path).unwrap();
+            let progress_manifest = store.progress_manifest_path(&summary.hash).unwrap();
+            fs::rename(
+                store.manifest_path(&summary.hash).unwrap(),
+                &progress_manifest,
+            )
+            .unwrap();
             let partial = OpenOptions::new()
                 .read(true)
                 .write(true)
-                .open(partial_path)
+                .open(&partial_path)
                 .unwrap();
             partial.sync_all().unwrap();
-            store.sync_parent().unwrap();
-            let manifest = store.load_manifest(&summary.hash).unwrap();
+            sync_parent(&partial_path).unwrap();
+            let manifest = ManifestFile::open(&progress_manifest, &summary.hash).unwrap();
             let (states, observed) = watch::channel(TransferState {
                 hash: summary.hash,
                 total_bytes: summary.size,
@@ -428,7 +452,7 @@ mod tests {
         fn assert_retained(&self, verified: u64) {
             let path = self
                 .store
-                .path(&self.manifest.summary.hash, "part")
+                .partial_path(&self.manifest.summary.hash)
                 .unwrap();
             assert_eq!(
                 self.partial.metadata().unwrap().len(),
@@ -440,7 +464,7 @@ mod tests {
             assert!(
                 !self
                     .store
-                    .path(&self.manifest.summary.hash, "blob")
+                    .object_path(&self.manifest.summary.hash)
                     .unwrap()
                     .exists()
             );
@@ -481,7 +505,7 @@ mod tests {
         // entry injects a deterministic read error only after one complete block was verified.
         let table = fixture
             .store
-            .path(&fixture.manifest.summary.hash, "manifest")
+            .progress_manifest_path(&fixture.manifest.summary.hash)
             .unwrap();
         OpenOptions::new()
             .write(true)

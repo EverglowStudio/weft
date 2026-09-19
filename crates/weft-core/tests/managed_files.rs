@@ -231,6 +231,9 @@ async fn close_stops_slow_remote_drains_writer_and_cancels_queued_work() {
         fs::metadata(
             dir.path()
                 .join("cas")
+                .join("progress")
+                .join(&remote.manifest.hash[..2])
+                .join(&remote.manifest.hash[2..4])
                 .join(format!("{}.part", remote.manifest.hash))
         )
         .unwrap()
@@ -379,7 +382,11 @@ async fn import_validation_failure_never_publishes_a_blob_and_does_not_stop_the_
     fs::remove_file(store.ready_path(&manifest.hash).unwrap()).unwrap();
     // Keep a syntactically valid but conflicting immutable manifest. Import must reject it,
     // remove its staging file, and never claim the verified source was published.
-    let manifest_path = root.join(format!("{}.manifest", manifest.hash));
+    let manifest_path = root
+        .join("manifests")
+        .join(&manifest.hash[..2])
+        .join(&manifest.hash[2..4])
+        .join(&manifest.hash);
     let mut corrupt = fs::read(&manifest_path).unwrap();
     *corrupt.last_mut().unwrap() ^= 1;
     fs::write(manifest_path, corrupt).unwrap();
@@ -390,8 +397,15 @@ async fn import_validation_failure_never_publishes_a_blob_and_does_not_stop_the_
         Err(ManagedFileError::File(FileError::Integrity(_)))
     ));
     assert!(files.ready_path(&manifest.hash).await.is_err());
-    assert!(!root.join(format!("{}.blob", manifest.hash)).exists());
-    assert!(!fs::read_dir(&root).unwrap().any(|entry| {
+    assert!(
+        !root
+            .join("objects")
+            .join(&manifest.hash[..2])
+            .join(&manifest.hash[2..4])
+            .join(&manifest.hash)
+            .exists()
+    );
+    assert!(!fs::read_dir(root.join("staging")).unwrap().any(|entry| {
         entry
             .unwrap()
             .file_name()
@@ -538,7 +552,14 @@ async fn cancelled_queued_import_does_not_publish_or_close_the_runtime() {
     ));
     let expected = fs::read(&source).unwrap();
     let hash = blake3::hash(&expected).to_hex().to_string();
-    assert!(!root.join(format!("{hash}.blob")).exists());
+    assert!(
+        !root
+            .join("objects")
+            .join(&hash[..2])
+            .join(&hash[2..4])
+            .join(&hash)
+            .exists()
+    );
     assert_no_staging(&root);
     let imported = files.import_file(&source).await.unwrap();
     assert_eq!(
@@ -564,7 +585,7 @@ fn write_scan_source(path: &Path) -> Manifest {
 }
 
 fn assert_no_staging(root: &Path) {
-    assert!(!fs::read_dir(root).unwrap().any(|entry| {
+    assert!(!fs::read_dir(root.join("staging")).unwrap().any(|entry| {
         entry
             .unwrap()
             .path()
@@ -576,7 +597,7 @@ fn assert_no_staging(root: &Path) {
 async fn started_scan(root: &Path) {
     tokio::time::timeout(DEADLINE, async {
         loop {
-            let started = fs::read_dir(root).unwrap().any(|entry| {
+            let started = fs::read_dir(root.join("staging")).unwrap().any(|entry| {
                 let entry = entry.unwrap();
                 entry.file_name().to_string_lossy().starts_with("import-")
                     && entry
@@ -626,7 +647,14 @@ async fn explicit_import_cancel_stops_a_started_scan_and_releases_its_writer() {
         result,
         Err(ManagedFileError::File(FileError::Cancelled))
     ));
-    assert!(!root.join(format!("{}.blob", expected.hash)).exists());
+    assert!(
+        !root
+            .join("objects")
+            .join(&expected.hash[..2])
+            .join(&expected.hash[2..4])
+            .join(&expected.hash)
+            .exists()
+    );
     assert!(store.ready_path(&expected.hash).is_err());
     assert_no_staging(&root);
     verify_source(&source, &expected);
@@ -658,7 +686,14 @@ async fn owner_close_cancels_a_started_import_scan_and_drains_file_resources() {
         result,
         Err(ManagedFileError::File(FileError::Cancelled))
     ));
-    assert!(!root.join(format!("{}.blob", expected.hash)).exists());
+    assert!(
+        !root
+            .join("objects")
+            .join(&expected.hash[..2])
+            .join(&expected.hash[2..4])
+            .join(&expected.hash)
+            .exists()
+    );
     assert_no_staging(&root);
     verify_source(&source, &expected);
     assert!(owner.lifetime().is_cancelled());
@@ -673,4 +708,70 @@ async fn owner_close_cancels_a_started_import_scan_and_drains_file_resources() {
     let spare = dir.path().join("spare");
     fs::write(&spare, b"owner close drained its blocking writer").unwrap();
     store.import_file(spare).unwrap();
+}
+
+#[tokio::test]
+async fn returned_readers_keep_fixed_content_and_release_pins_after_runtime_close() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("source");
+    fs::write(&source, b"first immutable version").unwrap();
+    let store = FileStore::open(directory.path().join("cas")).unwrap();
+    let files = ManagedFiles::new(store.clone());
+    let first = files.import_file(&source).await.unwrap();
+    let mut reader = files.open_reader(&first.hash).await.unwrap();
+    assert_eq!(store.pin_count(&first.hash).unwrap(), 1);
+    fs::write(&source, b"another published version").unwrap();
+    let second = files.import_file(&source).await.unwrap();
+    assert_ne!(first.hash, second.hash);
+    assert_eq!(reader.manifest(), &first);
+    files.close().await.unwrap();
+    assert!(matches!(
+        files.open_reader(&first.hash).await,
+        Err(ManagedFileError::Closed)
+    ));
+    assert_eq!(store.pin_count(&first.hash).unwrap(), 1);
+    let size = first.size;
+    tokio::task::spawn_blocking(move || {
+        assert_eq!(
+            reader.read_at(0, size).unwrap().as_ref(),
+            b"first immutable version"
+        );
+    })
+    .await
+    .unwrap();
+    assert_eq!(store.pin_count(&first.hash).unwrap(), 0);
+    assert_eq!(store.pin_count(&second.hash).unwrap(), 0);
+}
+
+#[tokio::test]
+async fn close_cancels_queued_reader_requests_without_retaining_pins() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("source");
+    fs::write(&source, b"local content while download is blocked").unwrap();
+    let store = FileStore::open(directory.path().join("cas")).unwrap();
+    let manifest = store.import_file(&source).unwrap();
+    let files = ManagedFiles::new(store.clone());
+    let remote = Remote::new(CHUNK_SIZE + 1, Some(0));
+    let transfer = files
+        .download(remote.clone(), &remote.manifest.hash)
+        .unwrap();
+    remote.wait_until_paused().await;
+    let mut abandoned = Box::pin(files.open_reader(&manifest.hash));
+    assert!(poll!(&mut abandoned).is_pending());
+    drop(abandoned);
+    let mut pending = Box::pin(files.open_reader(&manifest.hash));
+    assert!(poll!(&mut pending).is_pending());
+    tokio::time::timeout(DEADLINE, files.close())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        pending.await,
+        Err(ManagedFileError::File(FileError::Cancelled))
+    ));
+    assert!(matches!(
+        transfer.wait().await,
+        Err(ManagedFileError::File(FileError::Cancelled))
+    ));
+    assert_eq!(store.pin_count(&manifest.hash).unwrap(), 0);
 }

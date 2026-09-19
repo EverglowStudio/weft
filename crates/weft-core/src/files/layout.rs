@@ -1,0 +1,133 @@
+use super::{FileError, FileResult, FileStore, validate_hash};
+use std::{
+    fs::{self, File, OpenOptions},
+    io,
+    path::{Path, PathBuf},
+};
+
+impl FileStore {
+    pub(super) fn object_path(&self, hash: &str) -> FileResult<PathBuf> {
+        self.sharded_path("objects", hash, "")
+    }
+
+    pub(super) fn manifest_path(&self, hash: &str) -> FileResult<PathBuf> {
+        self.sharded_path("manifests", hash, "")
+    }
+
+    pub(super) fn partial_path(&self, hash: &str) -> FileResult<PathBuf> {
+        self.sharded_path("progress", hash, "part")
+    }
+
+    pub(super) fn progress_manifest_path(&self, hash: &str) -> FileResult<PathBuf> {
+        self.sharded_path("progress", hash, "manifest")
+    }
+
+    fn sharded_path(&self, directory: &str, hash: &str, extension: &str) -> FileResult<PathBuf> {
+        validate_hash(hash)?;
+        let mut path = self.root.as_ref().clone();
+        for component in [directory, &hash[..2], &hash[2..4]] {
+            path.push(component);
+            directory_or_missing(&path)?;
+        }
+        path.push(hash);
+        if !extension.is_empty() {
+            path.set_extension(extension);
+        }
+        regular_or_missing(&path)?;
+        Ok(path)
+    }
+
+    // Retain the lock file: unlinking it would allow processes to lock different inodes.
+    pub(super) fn writer(&self) -> FileResult<File> {
+        let path = self.root.join("writer.lock");
+        regular_or_missing(&path)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(fs::TryLockError::WouldBlock) => Err(FileError::Busy),
+            Err(fs::TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
+    /// Create only the explicit destination's parents, flushing every new directory entry.
+    pub(super) fn prepare_parent(&self, destination: &Path) -> FileResult<()> {
+        let relative = destination
+            .parent()
+            .and_then(|parent| parent.strip_prefix(self.root.as_ref()).ok())
+            .ok_or(FileError::Invalid("destination outside file store"))?;
+        let mut path = self.root.as_ref().clone();
+        for component in relative.components() {
+            path.push(component);
+            ensure_directory(&path)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn staging(&self, kind: &str) -> FileResult<StagedFile> {
+        let directory = self.root.join("staging");
+        ensure_directory(&directory)?;
+        let path = directory.join(format!("{kind}-{}.tmp", uuid::Uuid::new_v4()));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        Ok(StagedFile { file, path })
+    }
+}
+
+/// Own only files created by this operation. Cleanup never removes sources or final objects.
+pub(super) struct StagedFile {
+    pub file: File,
+    pub path: PathBuf,
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+pub(super) fn sync_parent(path: &Path) -> FileResult<()> {
+    let parent = path
+        .parent()
+        .ok_or(FileError::Invalid("file has no parent directory"))?;
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+pub(super) fn ensure_directory(path: &Path) -> FileResult<()> {
+    directory_or_missing(path)?;
+    match fs::create_dir(path) {
+        Ok(()) => sync_parent(path),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => directory_or_missing(path),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn directory_or_missing(path: &Path) -> FileResult<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.is_dir() => {
+            Err(FileError::Invalid("non-directory or symlink in file store"))
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(super) fn regular_or_missing(path: &Path) -> FileResult<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.is_file() => {
+            Err(FileError::Invalid("non-regular file or symlink"))
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}

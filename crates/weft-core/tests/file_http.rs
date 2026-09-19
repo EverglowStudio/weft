@@ -455,7 +455,10 @@ async fn no_prefetch_and_each_delivered_chunk_is_verified() {
     let path = dir
         .path()
         .join("store")
-        .join(format!("{}.blob", manifest.hash));
+        .join("objects")
+        .join(&manifest.hash[..2])
+        .join(&manifest.hash[2..4])
+        .join(&manifest.hash);
     let mut file = fs::OpenOptions::new().write(true).open(path).unwrap();
     file.seek(SeekFrom::Start(CHUNK_SIZE as u64)).unwrap();
     file.write_all(b"corrupt").unwrap();
@@ -491,7 +494,10 @@ async fn tail_seek_ignores_unrelated_damage_but_checks_entire_delivered_blocks()
     let path = dir
         .path()
         .join("store")
-        .join(format!("{}.blob", manifest.hash));
+        .join("objects")
+        .join(&manifest.hash[..2])
+        .join(&manifest.hash[2..4])
+        .join(&manifest.hash);
     let mut file = fs::OpenOptions::new().write(true).open(path).unwrap();
     // The bad byte is outside the tiny requested slice, inside its first complete block.
     file.seek(SeekFrom::Start(CHUNK_SIZE as u64 + 101)).unwrap();
@@ -580,14 +586,16 @@ async fn tail_seek_ignores_unrelated_damage_but_checks_entire_delivered_blocks()
 #[tokio::test]
 async fn reader_slots_release_on_drop_and_do_not_queue_unbounded_work() {
     let (_dir, store, manifest, _) = fixture(CHUNK_SIZE + 1);
-    let http = FileHttp::new(store);
+    let http = FileHttp::new(store.clone());
     let ticket = ticket(&http, &manifest.hash).await;
+    assert_eq!(store.pin_count(&manifest.hash).unwrap(), 0);
     let mut responses = Vec::new();
     for _ in 0..MAX_HTTP_READERS {
         let response = request(&http, &ticket.path, Method::GET, &[]).await;
         assert_eq!(response.status(), StatusCode::OK);
         responses.push(response);
     }
+    assert_eq!(store.pin_count(&manifest.hash).unwrap(), MAX_HTTP_READERS);
     assert_eq!(
         request(&http, &ticket.path, Method::GET, &[])
             .await
@@ -601,23 +609,80 @@ async fn reader_slots_release_on_drop_and_do_not_queue_unbounded_work() {
     ));
     drop(responses.pop());
     assert_eq!(
+        store.pin_count(&manifest.hash).unwrap(),
+        MAX_HTTP_READERS - 1
+    );
+    assert_eq!(
         request(&http, &ticket.path, Method::HEAD, &[])
             .await
             .status(),
         StatusCode::OK
     );
     drop(responses);
+    assert_eq!(store.pin_count(&manifest.hash).unwrap(), 0);
     let mut body = request(&http, &ticket.path, Method::GET, &[])
         .await
         .into_body();
     body.frame().await.unwrap().unwrap();
     drop(body);
+    assert_eq!(store.pin_count(&manifest.hash).unwrap(), 0);
     assert_eq!(
         request(&http, &ticket.path, Method::GET, &[])
             .await
             .status(),
         StatusCode::OK
     );
+}
+
+#[tokio::test]
+async fn http_pins_release_at_eof_error_head_and_conditional_response() {
+    let (_dir, store, manifest, bytes) = fixture(CHUNK_SIZE + 19);
+    let http = FileHttp::new(store.clone());
+    let ticket = ticket(&http, &manifest.hash).await;
+    let response = request(&http, &ticket.path, Method::GET, &[("range", "bytes=2-9")]).await;
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(store.pin_count(&manifest.hash).unwrap(), 1);
+    // Keep the exhausted body alive: EOF itself must release its descriptor pin.
+    let mut body = response.into_body();
+    assert_eq!(
+        body.frame()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap()
+            .as_ref(),
+        &bytes[2..10]
+    );
+    assert_eq!(store.pin_count(&manifest.hash).unwrap(), 0);
+    assert!(body.frame().await.is_none());
+
+    let head = request(&http, &ticket.path, Method::HEAD, &[]).await;
+    assert_eq!(head.status(), StatusCode::OK);
+    let conditional = request(
+        &http,
+        &ticket.path,
+        Method::GET,
+        &[("if-none-match", &ticket.etag)],
+    )
+    .await;
+    assert_eq!(conditional.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(store.pin_count(&manifest.hash).unwrap(), 0);
+
+    let object = store.ready_path(&manifest.hash).unwrap();
+    let mut file = fs::OpenOptions::new().write(true).open(object).unwrap();
+    file.write_all(&[bytes[0] ^ 1]).unwrap();
+    file.sync_all().unwrap();
+    let mut body = request(&http, &ticket.path, Method::GET, &[])
+        .await
+        .into_body();
+    assert_eq!(store.pin_count(&manifest.hash).unwrap(), 1);
+    assert!(matches!(
+        body.frame().await.unwrap(),
+        Err(FileError::Integrity(_))
+    ));
+    assert_eq!(store.pin_count(&manifest.hash).unwrap(), 0);
+    assert!(body.frame().await.is_none());
 }
 
 #[tokio::test]
@@ -652,7 +717,14 @@ async fn response_pins_blob_and_manifest_handles_when_either_path_changes() {
         let path = dir
             .path()
             .join("store")
-            .join(format!("{}.{extension}", manifest.hash));
+            .join(if extension == "blob" {
+                "objects"
+            } else {
+                "manifests"
+            })
+            .join(&manifest.hash[..2])
+            .join(&manifest.hash[2..4])
+            .join(&manifest.hash);
         let mut changed = fs::read(&path).unwrap();
         if extension == "blob" {
             changed[0] ^= 1;
@@ -693,7 +765,10 @@ async fn unavailable_and_symlink_blobs_cannot_be_issued_or_read() {
     let path = dir
         .path()
         .join("store")
-        .join(format!("{}.blob", manifest.hash));
+        .join("objects")
+        .join(&manifest.hash[..2])
+        .join(&manifest.hash[2..4])
+        .join(&manifest.hash);
     fs::remove_file(&path).unwrap();
     assert_eq!(
         request(&http, &ticket.path, Method::GET, &[])

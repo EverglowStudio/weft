@@ -1,18 +1,23 @@
 //! Native CAS with bounded manifest pages, verified reads and resumable durable transfers.
+//! Objects use `objects/aa/bb/hash`; WEFTFL02 tables use `manifests/aa/bb/hash`.
+//! Resumable bytes/tables live under `progress/aa/bb/`, and imports use `staging/`.
+//! Flat legacy files are never consulted, migrated or collected. No object GC runs here.
 //! The caller exclusively owns the storage directory; identifiers are BLAKE3 hashes, never remote filenames.
 //! Call synchronous file methods on a native blocking worker.
 
 #![cfg(not(target_arch = "wasm32"))]
 
 mod disk;
+mod layout;
 mod manifest;
 mod network;
+mod reader;
 mod transfer;
 
-pub(crate) use disk::FileReader;
 pub use disk::FileStore;
 pub use manifest::{Manifest, ManifestPage};
 pub use network::{FileClient, FileHandler, FileRemote, service, service_with_http};
+pub use reader::FileReader;
 pub use transfer::{Transfer, TransferPhase, TransferState};
 
 use connectrpc::ConnectError;

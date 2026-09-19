@@ -108,7 +108,10 @@ async fn workload(
         verify(
             directory
                 .join("source-cas")
-                .join(format!("{}.blob", manifest.hash)),
+                .join("objects")
+                .join(&manifest.hash[..2])
+                .join(&manifest.hash[2..4])
+                .join(&manifest.hash),
             &expected,
         ),
     )
@@ -218,8 +221,16 @@ async fn workload(
     drop(cancel_owner);
     let part = directory
         .join("resume-cas")
+        .join("progress")
+        .join(&manifest.hash[..2])
+        .join(&manifest.hash[2..4])
         .join(format!("{}.part", manifest.hash));
-    let blob = part.with_extension("blob");
+    let blob = directory
+        .join("resume-cas")
+        .join("objects")
+        .join(&manifest.hash[..2])
+        .join(&manifest.hash[2..4])
+        .join(&manifest.hash);
     timed(phases, "cancel_prefix_verify", async move {
         tokio::task::spawn_blocking(move || {
             require(

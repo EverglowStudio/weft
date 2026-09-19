@@ -1,20 +1,23 @@
 use super::{
-    CHUNK_SIZE, FileError, FileResult, MAX_FILE_SIZE, Manifest, ManifestPage, check_cancelled,
-    chunk_offset,
+    CHUNK_SIZE, FileError, FileReader, FileResult, MAX_FILE_SIZE, Manifest, ManifestPage,
+    check_cancelled, chunk_offset,
+    layout::{ensure_directory, regular_or_missing, sync_parent},
     manifest::{HEADER_SIZE, ManifestFile, write_header},
+    reader::{Pins, ReadPin},
     validate_hash,
 };
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 use uniffi_core::async_runtime::CancellationToken;
 
 #[derive(Clone)]
 pub struct FileStore {
-    root: Arc<PathBuf>,
+    pub(super) root: Arc<PathBuf>,
+    pins: Pins,
 }
 
 impl FileStore {
@@ -25,38 +28,13 @@ impl FileStore {
         if let Some(parent) = root.parent() {
             File::open(parent)?.sync_all()?;
         }
+        for directory in ["objects", "manifests", "progress", "staging"] {
+            ensure_directory(&root.join(directory))?;
+        }
         Ok(Self {
             root: Arc::new(root),
+            pins: Arc::new(Mutex::new(Default::default())),
         })
-    }
-
-    pub(super) fn path(&self, hash: &str, suffix: &str) -> FileResult<PathBuf> {
-        validate_hash(hash)?;
-        let path = self.root.join(format!("{hash}.{suffix}"));
-        regular_or_missing(&path)?;
-        Ok(path)
-    }
-
-    // Retain the lock file: unlinking it would allow two processes to lock different inodes.
-    pub(super) fn writer(&self) -> FileResult<File> {
-        let path = self.root.join("writer.lock");
-        regular_or_missing(&path)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
-        match file.try_lock() {
-            Ok(()) => Ok(file),
-            Err(fs::TryLockError::WouldBlock) => Err(FileError::Busy),
-            Err(fs::TryLockError::Error(error)) => Err(error.into()),
-        }
-    }
-
-    pub(super) fn sync_parent(&self) -> FileResult<()> {
-        File::open(self.root.as_ref())?.sync_all()?;
-        Ok(())
     }
 
     /// Import without external cancellation. The source is never removed.
@@ -96,16 +74,15 @@ impl FileStore {
         blob.file.sync_all()?;
         check_source(source, &input, &before)?;
         check_cancelled(stop)?;
-        self.publish_manifest(table, &summary, stop)?;
-        // Publishing/comparing a large existing table may take time; recheck source metadata last.
+        // Validate a pre-existing object against the verified candidate BEFORE exposing a new
+        // manifest. Corrupt or incomplete existing objects are never overwritten or repaired.
+        self.verify_existing_object(&summary, &mut manifest, stop)?;
         check_source(source, &input, &before)?;
         check_cancelled(stop)?;
-        let destination = self.path(&summary.hash, "blob")?;
-        // Importing an already-owned blob must not replace the source itself.
-        if fs::canonicalize(source)? != destination {
-            blob.publish(&destination)?;
-        }
-        self.sync_parent()?;
+        self.publish_manifest(&table.path, &summary, stop)?;
+        check_source(source, &input, &before)?;
+        check_cancelled(stop)?;
+        self.publish_object(&blob.path, &summary, stop)?;
         Ok(summary)
     }
 
@@ -121,9 +98,9 @@ impl FileStore {
 
     /// Open independent blob and manifest handles and check only their fixed metadata.
     /// HTTP HEAD/ticket/conditional responses do not attest to the current health of all content.
-    pub(crate) fn open_reader(&self, hash: &str) -> FileResult<FileReader> {
+    pub fn open_reader(&self, hash: &str) -> FileResult<FileReader> {
         let table = self.load_manifest(hash)?;
-        let file = File::open(self.path(hash, "blob")?)?;
+        let file = File::open(self.object_path(hash)?)?;
         let metadata = file.metadata()?;
         if !metadata.is_file() || metadata.len() != table.summary.size {
             return Err(FileError::Integrity("completed file length"));
@@ -132,7 +109,16 @@ impl FileStore {
             file,
             manifest: table.summary.clone(),
             table,
+            _pin: ReadPin::acquire(&self.pins, hash)?,
         })
+    }
+
+    /// Number of live readers opened by this store and its clones, excluding other independently
+    /// opened stores/processes. Descriptor lifetime also pins bytes in the OS. No GC is provided.
+    pub fn pin_count(&self, hash: &str) -> FileResult<usize> {
+        validate_hash(hash)?;
+        let pins = self.pins.lock().unwrap_or_else(|error| error.into_inner());
+        Ok(pins.get(hash).copied().unwrap_or(0))
     }
 
     pub fn chunk(&self, hash: &str, index: u64) -> FileResult<Vec<u8>> {
@@ -158,126 +144,103 @@ impl FileStore {
         let mut reader = self.open_reader(hash)?;
         verify_file(&mut reader.file, &mut reader.table, stop)?;
         reader.file.sync_all()?;
-        self.sync_parent()?;
+        let path = self.object_path(hash)?;
+        sync_parent(&path)?;
+        sync_parent(&self.manifest_path(hash)?)?;
         check_cancelled(stop)?;
-        self.path(hash, "blob")
+        Ok(path)
     }
 
     pub(super) fn load_manifest(&self, hash: &str) -> FileResult<ManifestFile> {
-        ManifestFile::open(&self.path(hash, "manifest")?, hash)
+        ManifestFile::open(&self.manifest_path(hash)?, hash)
     }
 
-    pub(super) fn staging(&self, kind: &str) -> FileResult<StagedFile> {
-        let path = self
-            .root
-            .join(format!("{kind}-{}.tmp", uuid::Uuid::new_v4()));
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
-        Ok(StagedFile {
-            file,
-            path,
-            published: false,
-        })
+    /// Existing object names are immutable, even when their bytes are corrupt. Never replace
+    /// one to make an import succeed; explicit offline repair is outside this store's contract.
+    fn verify_existing_object(
+        &self,
+        summary: &Manifest,
+        candidate: &mut ManifestFile,
+        stop: &CancellationToken,
+    ) -> FileResult<()> {
+        let destination = self.object_path(&summary.hash)?;
+        match File::open(destination) {
+            Ok(mut existing) => verify_file(&mut existing, candidate, stop),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
-    /// A complete table becomes visible atomically. Existing tables are immutable and compared
-    /// one page at a time, without replacing the handles retained by active HTTP readers.
+    /// Publish a sealed object's name without replacing an existing inode. Callers hold the
+    /// writer lock and have fully verified and synced the candidate and its published table.
+    pub(super) fn publish_object(
+        &self,
+        source: &Path,
+        summary: &Manifest,
+        stop: &CancellationToken,
+    ) -> FileResult<PathBuf> {
+        let destination = self.object_path(&summary.hash)?;
+        self.prepare_parent(&destination)?;
+        check_cancelled(stop)?;
+        match fs::hard_link(source, &destination) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                // A raced-in target is not evidence of success: revalidate its bytes and root.
+                let mut reader = self.open_reader(&summary.hash)?;
+                if reader.manifest != *summary {
+                    return Err(FileError::Integrity("immutable object changed"));
+                }
+                verify_file(&mut reader.file, &mut reader.table, stop)?;
+                reader.file.sync_all()?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+        // Publication has committed. Finish durability even if cancellation now races it.
+        sync_parent(&destination)?;
+        Ok(destination)
+    }
+
+    /// Publish an already-verified table without replacing a table retained by live readers.
+    /// A complete durable manifest precedes the object name, so partial bytes are never shared.
     pub(super) fn publish_manifest(
         &self,
-        staged: StagedFile,
+        staged: &Path,
         summary: &Manifest,
         stop: &CancellationToken,
     ) -> FileResult<()> {
         check_cancelled(stop)?;
-        let mut candidate = ManifestFile::open(&staged.path, &summary.hash)?;
+        let mut candidate = ManifestFile::open(staged, &summary.hash)?;
         if candidate.summary != *summary {
             return Err(FileError::Integrity("staged manifest identity"));
         }
-        let destination = self.path(&summary.hash, "manifest")?;
-        if destination.try_exists()? {
-            let mut existing = self.load_manifest(&summary.hash)?;
-            if existing.summary != *summary {
-                return Err(FileError::Integrity("immutable manifest changed"));
-            }
-            let mut start = 0;
-            while start < summary.chunk_count() {
-                check_cancelled(stop)?;
-                let page = candidate.page(start)?;
-                if page != existing.page(start)? {
+        File::open(staged)?.sync_all()?;
+        let destination = self.manifest_path(&summary.hash)?;
+        self.prepare_parent(&destination)?;
+        check_cancelled(stop)?;
+        match fs::hard_link(staged, &destination) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let mut existing = self.load_manifest(&summary.hash)?;
+                if existing.summary != *summary {
                     return Err(FileError::Integrity("immutable manifest changed"));
                 }
-                start = start
-                    .checked_add(page.chunk_hashes.len() as u64)
-                    .ok_or(FileError::Invalid("manifest page offset overflow"))?;
+                let mut start = 0;
+                while start < summary.chunk_count() {
+                    check_cancelled(stop)?;
+                    let page = candidate.page(start)?;
+                    if page != existing.page(start)? {
+                        return Err(FileError::Integrity("immutable manifest changed"));
+                    }
+                    start = start
+                        .checked_add(page.chunk_hashes.len() as u64)
+                        .ok_or(FileError::Invalid("manifest page offset overflow"))?;
+                }
             }
-            return check_cancelled(stop);
+            Err(error) => return Err(error.into()),
         }
-        staged.file.sync_all()?;
-        check_cancelled(stop)?;
-        staged.publish(&destination)?;
-        self.sync_parent()
-    }
-}
-
-pub(crate) struct FileReader {
-    file: File,
-    table: ManifestFile,
-    pub(crate) manifest: Manifest,
-}
-
-impl FileReader {
-    /// Read one chunk intersecting the requested range and verify the entire chunk before
-    /// delivering any of its bytes. Corruption elsewhere does not block a healthy range.
-    pub(crate) fn read_at(&mut self, start: u64, end: u64) -> FileResult<bytes::Bytes> {
-        if start >= end || end > self.manifest.size {
-            return Err(FileError::Invalid("reader range out of bounds"));
-        }
-        let index = start / CHUNK_SIZE as u64;
-        let base = chunk_offset(index)?;
-        let mut bytes = vec![0; self.manifest.chunk_len(index)?];
-        self.file.seek(SeekFrom::Start(base))?;
-        self.file.read_exact(&mut bytes)?;
-        self.table.verify_chunk(index, &bytes)?;
-        let from = (start - base) as usize;
-        let to = (end - base).min(bytes.len() as u64) as usize;
-        Ok(bytes::Bytes::from(bytes).slice(from..to))
-    }
-}
-
-/// Own only files created for this operation; errors and cancellation never remove source data.
-pub(super) struct StagedFile {
-    pub file: File,
-    pub path: PathBuf,
-    published: bool,
-}
-
-impl StagedFile {
-    pub fn publish(mut self, destination: &Path) -> FileResult<()> {
-        fs::rename(&self.path, destination)?;
-        self.published = true;
-        Ok(())
-    }
-}
-
-impl Drop for StagedFile {
-    fn drop(&mut self) {
-        if !self.published {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
-fn regular_or_missing(path: &Path) -> FileResult<()> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if !metadata.is_file() => {
-            Err(FileError::Invalid("non-regular file or symlink"))
-        }
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
+        File::open(&destination)?.sync_all()?;
+        sync_parent(&destination)?;
+        check_cancelled(stop)
     }
 }
 
@@ -367,4 +330,78 @@ pub(super) fn verify_file(
         return Err(FileError::Integrity("whole file hash or length"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn object_publication_never_replaces_an_existing_target_even_after_preflight() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        let bytes = b"sealed content to publish";
+        fs::write(&source, bytes).unwrap();
+        let store = FileStore::open(directory.path().join("cas")).unwrap();
+        let summary = store.import_file(&source).unwrap();
+        let object = store.object_path(&summary.hash).unwrap();
+        let mut staged = store.staging("import").unwrap();
+        staged.file.write_all(bytes).unwrap();
+        staged.file.sync_all().unwrap();
+        let stop = CancellationToken::new();
+        let before = fs::metadata(&object).unwrap();
+        assert_eq!(
+            store.publish_object(&staged.path, &summary, &stop).unwrap(),
+            object
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(before.ino(), fs::metadata(&object).unwrap().ino());
+        }
+        assert_eq!(
+            before.modified().unwrap(),
+            fs::metadata(&object).unwrap().modified().unwrap()
+        );
+
+        // Model a target changed between preflight and the no-replace publication syscall.
+        let corrupt = vec![0; bytes.len()];
+        fs::write(&object, &corrupt).unwrap();
+        assert!(matches!(
+            store.publish_object(&staged.path, &summary, &stop),
+            Err(FileError::Integrity(_))
+        ));
+        assert_eq!(fs::read(&object).unwrap(), corrupt);
+        assert_eq!(fs::read(&staged.path).unwrap(), bytes);
+        assert_eq!(store.pin_count(&summary.hash).unwrap(), 0);
+    }
+
+    #[test]
+    fn cancellation_between_manifest_and_object_publication_is_not_readable_and_retries() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        let bytes = b"complete object after an interrupted publication";
+        fs::write(&source, bytes).unwrap();
+        let root = directory.path().join("cas");
+        let store = FileStore::open(&root).unwrap();
+        let summary = store.import_file(&source).unwrap();
+        let object = store.object_path(&summary.hash).unwrap();
+        fs::remove_file(&object).unwrap();
+        let stop = CancellationToken::new();
+        stop.cancel();
+        assert!(matches!(
+            store.publish_object(&source, &summary, &stop),
+            Err(FileError::Cancelled)
+        ));
+        assert!(!object.exists());
+        assert!(store.open_reader(&summary.hash).is_err());
+        assert!(store.manifest_page(&summary.hash, 0).is_err());
+        drop(store);
+        let reopened = FileStore::open(&root).unwrap();
+        assert_eq!(reopened.import_file(&source).unwrap(), summary);
+        assert_eq!(
+            fs::read(reopened.ready_path(&summary.hash).unwrap()).unwrap(),
+            bytes
+        );
+    }
 }

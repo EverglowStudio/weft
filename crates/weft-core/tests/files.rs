@@ -190,7 +190,12 @@ async fn resume_rehashes_partial_bytes_and_discards_corrupt_or_truncated_suffix(
             .await
             .is_err()
         );
-        let partial = dir.path().join(format!("{}.part", manifest.hash));
+        let partial = dir
+            .path()
+            .join("progress")
+            .join(&manifest.hash[..2])
+            .join(&manifest.hash[2..4])
+            .join(format!("{}.part", manifest.hash));
         let mut file = OpenOptions::new().write(true).open(&partial).unwrap();
         if truncate {
             file.set_len((CHUNK_SIZE + 100) as u64).unwrap();
@@ -232,11 +237,24 @@ async fn corrupted_truncated_and_oversized_responses_never_publish_completion() 
         ));
         assert_eq!(states.borrow().phase, TransferPhase::Failed);
         assert_eq!(states.borrow().verified_bytes, CHUNK_SIZE as u64);
-        assert!(!dir.path().join(format!("{}.blob", manifest.hash)).exists());
+        assert!(
+            !dir.path()
+                .join("objects")
+                .join(&manifest.hash[..2])
+                .join(&manifest.hash[2..4])
+                .join(&manifest.hash)
+                .exists()
+        );
         assert_eq!(
-            fs::metadata(dir.path().join(format!("{}.part", manifest.hash)))
-                .unwrap()
-                .len(),
+            fs::metadata(
+                dir.path()
+                    .join("progress")
+                    .join(&manifest.hash[..2])
+                    .join(&manifest.hash[2..4])
+                    .join(format!("{}.part", manifest.hash))
+            )
+            .unwrap()
+            .len(),
             CHUNK_SIZE as u64
         );
         assert!(store.ready_path(&manifest.hash).is_err());
@@ -260,7 +278,12 @@ async fn cancellation_interrupts_pending_request_and_retains_synced_progress() {
             .await
             .unwrap();
         durable_prefix(&mut states, CHUNK_SIZE as u64).await;
-        let partial = dir.path().join(format!("{}.part", manifest.hash));
+        let partial = dir
+            .path()
+            .join("progress")
+            .join(&manifest.hash[..2])
+            .join(&manifest.hash[2..4])
+            .join(format!("{}.part", manifest.hash));
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while fs::metadata(&partial).unwrap().len() != pause_at * CHUNK_SIZE as u64 {
                 tokio::task::yield_now().await;
@@ -270,6 +293,16 @@ async fn cancellation_interrupts_pending_request_and_retains_synced_progress() {
         .unwrap();
         assert_eq!(states.borrow().phase, TransferPhase::Downloading);
         assert_eq!(states.borrow().verified_bytes, CHUNK_SIZE as u64);
+        let progress_manifest = partial.with_extension("manifest");
+        assert!(progress_manifest.exists());
+        assert!(
+            !dir.path()
+                .join("manifests")
+                .join(&manifest.hash[..2])
+                .join(&manifest.hash[2..4])
+                .join(&manifest.hash)
+                .exists()
+        );
         // Reopening the same directory must not allow concurrent modification of a partial file during download.
         let concurrent = Transfer::download(
             FileStore::open(dir.path()).unwrap(),
@@ -307,6 +340,8 @@ async fn cancellation_interrupts_pending_request_and_retains_synced_progress() {
             (pause_at..manifest.chunk_count()).collect::<Vec<_>>()
         );
         assert_eq!(fs::read(path).unwrap(), bytes);
+        assert!(!partial.exists());
+        assert!(!progress_manifest.exists());
     }
 }
 
@@ -383,7 +418,14 @@ async fn final_whole_hash_is_checked_even_when_every_chunk_hash_matches() {
         Err(FileError::Integrity(_))
     ));
     assert_eq!(states.borrow().phase, TransferPhase::Failed);
-    assert!(!dir.path().join(format!("{fake_hash}.blob")).exists());
+    assert!(
+        !dir.path()
+            .join("objects")
+            .join(&fake_hash[..2])
+            .join(&fake_hash[2..4])
+            .join(&fake_hash)
+            .exists()
+    );
     assert!(store.manifest(&fake_hash).is_err());
     assert!(store.manifest_page(&fake_hash, 0).is_err());
     assert!(store.chunk(&fake_hash, 0).is_err());
@@ -446,7 +488,10 @@ fn completed_storage_detects_modified_content_length_and_manifest() {
                 let path = dir
                     .path()
                     .join("store")
-                    .join(format!("{}.manifest", manifest.hash));
+                    .join("manifests")
+                    .join(&manifest.hash[..2])
+                    .join(&manifest.hash[2..4])
+                    .join(&manifest.hash);
                 let file = OpenOptions::new().write(true).open(path).unwrap();
                 file.set_len(7).unwrap();
             }
@@ -469,7 +514,15 @@ fn storage_symlinks_are_rejected_without_touching_target() {
     assert!(store.import_file(&target).is_err());
     assert_eq!(fs::read(&target).unwrap(), b"do not modify");
     let hash = "0".repeat(64);
-    symlink(&target, root.join(format!("{hash}.manifest"))).unwrap();
+    fs::create_dir_all(root.join("manifests").join(&hash[..2]).join(&hash[2..4])).unwrap();
+    symlink(
+        &target,
+        root.join("manifests")
+            .join(&hash[..2])
+            .join(&hash[2..4])
+            .join(&hash),
+    )
+    .unwrap();
     assert!(store.manifest(&hash).is_err());
 }
 
@@ -822,9 +875,15 @@ async fn real_file_over_one_manifest_page_uses_eight_bounded_ordered_requests() 
     assert_eq!(*remote.pages.lock().unwrap(), [(0, 256), (256, 5)]);
     assert_eq!(states.borrow().verified_bytes, 0);
     assert_eq!(
-        fs::metadata(dir.path().join(format!("{}.part", manifest.hash)))
-            .unwrap()
-            .len(),
+        fs::metadata(
+            dir.path()
+                .join("progress")
+                .join(&manifest.hash[..2])
+                .join(&manifest.hash[2..4])
+                .join(format!("{}.part", manifest.hash))
+        )
+        .unwrap()
+        .len(),
         0
     );
     assert!(destination.manifest(&manifest.hash).is_err());
@@ -934,7 +993,14 @@ async fn malformed_first_and_final_pages_fail_before_downloading_or_sharing() {
             assert_eq!(states.borrow().phase, TransferPhase::Failed);
             assert_eq!(states.borrow().verified_bytes, 0);
             assert_eq!(remote.chunks.load(Ordering::SeqCst), 0);
-            assert!(!dir.path().join(format!("{}.blob", manifest.hash)).exists());
+            assert!(
+                !dir.path()
+                    .join("objects")
+                    .join(&manifest.hash[..2])
+                    .join(&manifest.hash[2..4])
+                    .join(&manifest.hash)
+                    .exists()
+            );
             assert!(store.manifest(&manifest.hash).is_err());
             assert!(store.manifest_page(&manifest.hash, 0).is_err());
         }
@@ -952,7 +1018,10 @@ fn correct_root_with_a_corrupt_persisted_hash_table_never_returns_ready() {
     let path = dir
         .path()
         .join("store")
-        .join(format!("{}.manifest", manifest.hash));
+        .join("manifests")
+        .join(&manifest.hash[..2])
+        .join(&manifest.hash[2..4])
+        .join(&manifest.hash);
     let mut table = OpenOptions::new()
         .read(true)
         .write(true)
@@ -988,7 +1057,12 @@ async fn final_scan_rechecks_the_persisted_table_even_when_downloaded_root_is_co
     let transfer = Transfer::download(store.clone(), remote.clone(), &manifest.hash).unwrap();
     let mut states = transfer.states();
     durable_prefix(&mut states, CHUNK_SIZE as u64).await;
-    let path = directory.path().join(format!("{}.manifest", manifest.hash));
+    let path = directory
+        .path()
+        .join("progress")
+        .join(&manifest.hash[..2])
+        .join(&manifest.hash[2..4])
+        .join(format!("{}.manifest", manifest.hash));
     let mut table = OpenOptions::new()
         .read(true)
         .write(true)
@@ -1012,7 +1086,19 @@ async fn final_scan_rechecks_the_persisted_table_even_when_downloaded_root_is_co
     assert!(
         !directory
             .path()
-            .join(format!("{}.blob", manifest.hash))
+            .join("manifests")
+            .join(&manifest.hash[..2])
+            .join(&manifest.hash[2..4])
+            .join(&manifest.hash)
+            .exists()
+    );
+    assert!(
+        !directory
+            .path()
+            .join("objects")
+            .join(&manifest.hash[..2])
+            .join(&manifest.hash[2..4])
+            .join(&manifest.hash)
             .exists()
     );
     assert!(store.ready_path(&manifest.hash).is_err());

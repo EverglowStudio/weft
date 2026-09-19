@@ -532,6 +532,9 @@ async fn metadata_sync_and_remote_read_do_not_select_or_download() {
         !directory
             .path()
             .join("cas")
+            .join("progress")
+            .join(&manifest.hash[..2])
+            .join(&manifest.hash[2..4])
             .join(format!("{}.part", manifest.hash))
             .exists()
     );
@@ -716,6 +719,9 @@ async fn deselect_cancels_and_reselect_downloads_only_the_unverified_suffix() {
             directory
                 .path()
                 .join("cas")
+                .join("progress")
+                .join(&manifest.hash[..2])
+                .join(&manifest.hash[2..4])
                 .join(format!("{}.part", manifest.hash))
         )
         .unwrap()
@@ -875,7 +881,10 @@ async fn corrupt_network_data_stays_failed_and_retries_with_backoff() {
         !directory
             .path()
             .join("cas")
-            .join(format!("{}.blob", manifest.hash))
+            .join("objects")
+            .join(&manifest.hash[..2])
+            .join(&manifest.hash[2..4])
+            .join(&manifest.hash)
             .exists()
     );
     source.files.corrupt.store(false, Ordering::SeqCst);
@@ -910,7 +919,10 @@ async fn startup_revalidates_persisted_ready_and_detects_cas_corruption() {
         directory
             .path()
             .join("cas")
-            .join(format!("{}.blob", manifest.hash)),
+            .join("objects")
+            .join(&manifest.hash[..2])
+            .join(&manifest.hash[2..4])
+            .join(&manifest.hash),
         damaged,
     )
     .unwrap();
@@ -970,7 +982,10 @@ async fn remote_manifest_size_must_match_item_before_any_chunk_is_requested() {
         !directory
             .path()
             .join("cas")
-            .join(format!("{}.blob", manifest.hash))
+            .join("objects")
+            .join(&manifest.hash[..2])
+            .join(&manifest.hash[2..4])
+            .join(&manifest.hash)
             .exists()
     );
     // Correcting metadata with the same hash must reset this attempt's size/backoff identity.
@@ -1045,6 +1060,9 @@ async fn paged_http_transfer_closes_then_revalidates_bad_prefix_and_resumes() {
     let partial = directory
         .path()
         .join("cas")
+        .join("progress")
+        .join(&manifest.hash[..2])
+        .join(&manifest.hash[2..4])
         .join(format!("{}.part", manifest.hash));
     tokio::time::timeout(WAIT, async {
         while fs::metadata(&partial).unwrap().len() != (19 * CHUNK_SIZE) as u64 {

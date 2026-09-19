@@ -544,7 +544,14 @@ async fn file_sample() -> Result<Sample> {
         "cancelled transfer task is still alive",
     )?;
     require(
-        fs::metadata(destination.join(format!("{}.part", manifest.hash)))?.len()
+        fs::metadata(
+            destination
+                .join("progress")
+                .join(&manifest.hash[..2])
+                .join(&manifest.hash[2..4])
+                .join(format!("{}.part", manifest.hash)),
+        )?
+        .len()
             == CHUNK_SIZE as u64,
         "cancelled prefix was not persisted",
     )?;
