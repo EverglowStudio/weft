@@ -15,7 +15,7 @@ use weft_core::{
         FileHttp, FileHttpBody, MAX_HTTP_READERS, MAX_READ_TICKETS, MAX_READ_TTL, ReadTicket,
         connect_body,
     },
-    files::{CHUNK_SIZE, FileError, FileStore, MAX_FILE_SIZE, Manifest},
+    files::{CHUNK_SIZE, FileError, FileStore, Manifest},
 };
 
 fn fixture(size: usize) -> (TempDir, FileStore, Manifest, Vec<u8>) {
@@ -97,9 +97,10 @@ async fn single_ranges_suffix_open_clamped_and_overflow() {
     let http = FileHttp::new(store);
     let ticket = ticket(&http, &manifest.hash).await;
     let size = bytes.len();
+    let crossing = format!("bytes={}-{}", CHUNK_SIZE - 2, CHUNK_SIZE + 4);
     for (range, start, end) in [
         ("bytes=0-0", 0, 1),
-        ("bytes=32766-32772", CHUNK_SIZE - 2, CHUNK_SIZE + 5),
+        (crossing.as_str(), CHUNK_SIZE - 2, CHUNK_SIZE + 5),
         ("bytes=5-", 5, size),
         ("bytes=-5", size - 5, size),
         ("bytes=-999999999999999999999999999999", 0, size),
@@ -122,9 +123,12 @@ async fn single_ranges_suffix_open_clamped_and_overflow() {
             "{range}"
         );
     }
+    let past_end = format!("bytes={size}-");
     for range in [
-        "bytes=32777-",
+        past_end.as_str(),
         "bytes=-0",
+        "bytes=9223372036854775807-",
+        "bytes=18446744073709551615-",
         "bytes=999999999999999999999999999999-",
     ] {
         let response = request(&http, &ticket.path, Method::GET, &[("range", range)]).await;
@@ -405,8 +409,8 @@ async fn capability_binding_expiry_restart_paths_and_methods() {
 }
 
 #[tokio::test]
-async fn two_readers_maximum_file_and_slow_consumer_have_bounded_frames() {
-    let (_dir, store, manifest, _) = fixture(MAX_FILE_SIZE as usize);
+async fn two_readers_above_eight_mib_and_slow_consumer_have_bounded_frames() {
+    let (_dir, store, manifest, _) = fixture(9 * 1024 * 1024 + 17);
     let http = FileHttp::new(store);
     let ticket = ticket(&http, &manifest.hash).await;
     let (slow, fast) = tokio::join!(
@@ -415,7 +419,7 @@ async fn two_readers_maximum_file_and_slow_consumer_have_bounded_frames() {
     );
     let mut slow = slow.into_body();
     let mut fast = fast.into_body();
-    assert_eq!(slow.size_hint().exact(), Some(MAX_FILE_SIZE));
+    assert_eq!(slow.size_hint().exact(), Some(manifest.size));
     let first = slow.frame().await.unwrap().unwrap().into_data().unwrap();
     assert_eq!(first.len(), CHUNK_SIZE);
     let mut digest = blake3::Hasher::new();
@@ -426,12 +430,12 @@ async fn two_readers_maximum_file_and_slow_consumer_have_bounded_frames() {
         count += bytes.len();
         digest.update(&bytes);
     }
-    assert_eq!(count as u64, MAX_FILE_SIZE);
+    assert_eq!(count as u64, manifest.size);
     assert_eq!(digest.finalize().to_hex().as_str(), manifest.hash);
     // slow need not be polled while fast finishes; resuming slow returns its own second chunk.
     assert_eq!(
         slow.size_hint().exact(),
-        Some(MAX_FILE_SIZE - CHUNK_SIZE as u64)
+        Some(manifest.size - CHUNK_SIZE as u64)
     );
     let next = slow.frame().await.unwrap().unwrap().into_data().unwrap();
     assert_eq!(next.len(), CHUNK_SIZE);
@@ -461,12 +465,116 @@ async fn no_prefetch_and_each_delivered_chunk_is_verified() {
         Err(FileError::Integrity(_))
     ));
     assert!(body.frame().await.is_none());
+    let response = request(&http, &ticket.path, Method::GET, &[]).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
     assert_eq!(
-        request(&http, &ticket.path, Method::GET, &[])
+        body.frame()
             .await
-            .status(),
-        StatusCode::INTERNAL_SERVER_ERROR
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap()
+            .len(),
+        CHUNK_SIZE
     );
+    assert!(matches!(
+        body.frame().await.unwrap(),
+        Err(FileError::Integrity(_))
+    ));
+    assert!(body.frame().await.is_none());
+}
+
+#[tokio::test]
+async fn tail_seek_ignores_unrelated_damage_but_checks_entire_delivered_blocks() {
+    let (dir, store, manifest, bytes) = fixture(9 * 1024 * 1024 + 17);
+    let path = dir
+        .path()
+        .join("store")
+        .join(format!("{}.blob", manifest.hash));
+    let mut file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    // The bad byte is outside the tiny requested slice, inside its first complete block.
+    file.seek(SeekFrom::Start(CHUNK_SIZE as u64 + 101)).unwrap();
+    file.write_all(&[bytes[CHUNK_SIZE + 101] ^ 1]).unwrap();
+    file.sync_all().unwrap();
+    let http = FileHttp::new(store);
+    // Issuing a capability and evaluating metadata conditions do not scan file contents.
+    let ticket = ticket(&http, &manifest.hash).await;
+    let head = request(&http, &ticket.path, Method::HEAD, &[]).await;
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(
+        head.headers()[header::CONTENT_LENGTH],
+        manifest.size.to_string()
+    );
+    assert!(contents(head).await.is_empty());
+    let unchanged = request(
+        &http,
+        &ticket.path,
+        Method::GET,
+        &[("if-none-match", &ticket.etag)],
+    )
+    .await;
+    assert_eq!(unchanged.status(), StatusCode::NOT_MODIFIED);
+    assert!(contents(unchanged).await.is_empty());
+
+    let tail = request(&http, &ticket.path, Method::GET, &[("range", "bytes=-17")]).await;
+    assert_eq!(tail.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        tail.headers()[header::CONTENT_RANGE],
+        format!(
+            "bytes {}-{}/{}",
+            manifest.size - 17,
+            manifest.size - 1,
+            manifest.size
+        )
+    );
+    assert_eq!(contents(tail).await.as_ref(), &bytes[bytes.len() - 17..]);
+    let healthy = request(&http, &ticket.path, Method::GET, &[("range", "bytes=0-6")]).await;
+    assert_eq!(healthy.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(contents(healthy).await.as_ref(), &bytes[..7]);
+
+    let damaged_range = format!("bytes={}-{}", CHUNK_SIZE, CHUNK_SIZE + 1);
+    let damaged = request(
+        &http,
+        &ticket.path,
+        Method::GET,
+        &[("range", &damaged_range)],
+    )
+    .await;
+    assert_eq!(damaged.status(), StatusCode::PARTIAL_CONTENT);
+    let mut body = damaged.into_body();
+    assert!(matches!(
+        body.frame().await.unwrap(),
+        Err(FileError::Integrity(_))
+    ));
+    assert!(body.frame().await.is_none());
+
+    let crossing = format!("bytes={}-{}", CHUNK_SIZE - 2, CHUNK_SIZE + 2);
+    let response = request(&http, &ticket.path, Method::GET, &[("range", &crossing)]).await;
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    let mut body = response.into_body();
+    let mut delivered = Vec::new();
+    let mut failed = false;
+    while let Some(frame) = body.frame().await {
+        match frame {
+            Ok(frame) => delivered.extend_from_slice(&frame.into_data().unwrap()),
+            Err(FileError::Integrity(_)) => {
+                failed = true;
+                break;
+            }
+            Err(error) => panic!("unexpected read failure: {error}"),
+        }
+    }
+    assert!(failed);
+    assert!(
+        delivered.len() <= 2,
+        "no byte from the damaged block may be delivered"
+    );
+    assert_eq!(
+        delivered,
+        &bytes[CHUNK_SIZE - 2..CHUNK_SIZE - 2 + delivered.len()]
+    );
+    assert!(body.frame().await.is_none());
 }
 
 #[tokio::test]
@@ -535,24 +643,46 @@ async fn ticket_registry_is_bounded_without_revoking_live_tickets() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn response_pins_open_file_even_when_published_path_changes() {
-    let (dir, store, manifest, bytes) = fixture(CHUNK_SIZE + 19);
-    let http = FileHttp::new(store);
-    let ticket = ticket(&http, &manifest.hash).await;
-    let response = request(&http, &ticket.path, Method::GET, &[]).await;
-    let path = dir
-        .path()
-        .join("store")
-        .join(format!("{}.blob", manifest.hash));
-    fs::rename(&path, path.with_extension("old")).unwrap();
-    fs::write(&path, vec![0; bytes.len()]).unwrap();
-    assert_eq!(contents(response).await.as_ref(), bytes);
-    assert_eq!(
-        request(&http, &ticket.path, Method::GET, &[])
-            .await
-            .status(),
-        StatusCode::INTERNAL_SERVER_ERROR
-    );
+async fn response_pins_blob_and_manifest_handles_when_either_path_changes() {
+    for extension in ["blob", "manifest"] {
+        let (dir, store, manifest, bytes) = fixture(CHUNK_SIZE + 19);
+        let http = FileHttp::new(store);
+        let ticket = ticket(&http, &manifest.hash).await;
+        let response = request(&http, &ticket.path, Method::GET, &[]).await;
+        let path = dir
+            .path()
+            .join("store")
+            .join(format!("{}.{extension}", manifest.hash));
+        let mut changed = fs::read(&path).unwrap();
+        if extension == "blob" {
+            changed[0] ^= 1;
+        } else {
+            *changed.last_mut().unwrap() ^= 1;
+        }
+        fs::rename(&path, path.with_extension("old")).unwrap();
+        fs::write(&path, changed).unwrap();
+        assert_eq!(contents(response).await.as_ref(), bytes);
+        let replacement = request(&http, &ticket.path, Method::GET, &[]).await;
+        assert_eq!(replacement.status(), StatusCode::OK);
+        let mut body = replacement.into_body();
+        if extension == "manifest" {
+            assert_eq!(
+                body.frame()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .into_data()
+                    .unwrap()
+                    .as_ref(),
+                &bytes[..CHUNK_SIZE]
+            );
+        }
+        assert!(matches!(
+            body.frame().await.unwrap(),
+            Err(FileError::Integrity(_))
+        ));
+        assert!(body.frame().await.is_none());
+    }
 }
 
 #[tokio::test]
@@ -604,7 +734,7 @@ fn rpc_request(method: &str, json: String) -> Request<http_body_util::Full<Bytes
 }
 
 #[tokio::test]
-async fn open_read_rpc_requires_http_mount_and_preserves_manifest_and_chunk() {
+async fn open_read_rpc_requires_http_mount_and_preserves_manifest_page_and_chunk() {
     use tower::ServiceExt;
     use weft_core::{files, proto::weft::files::v1 as wire};
 
@@ -627,6 +757,25 @@ async fn open_read_rpc_requires_http_mount_and_preserves_manifest_and_chunk() {
     let response = service
         .clone()
         .oneshot(rpc_request(
+            "ManifestPage",
+            format!(r#"{{"hash":"{}","start":"0"}}"#, manifest.hash),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let data = response.into_body().collect().await.unwrap().to_bytes();
+    let value: wire::FileManifestPage = buffa::serde_json::from_slice(&data).unwrap();
+    assert_eq!(value.hash, manifest.hash);
+    assert_eq!(value.start, 0);
+    assert_eq!(value.chunk_hashes.len(), 1);
+    assert_eq!(
+        value.chunk_hashes[0].as_slice(),
+        blake3::hash(&bytes).as_bytes()
+    );
+
+    let response = service
+        .clone()
+        .oneshot(rpc_request(
             "DownloadChunk",
             format!(r#"{{"hash":"{}","index":0}}"#, manifest.hash),
         ))
@@ -636,6 +785,21 @@ async fn open_read_rpc_requires_http_mount_and_preserves_manifest_and_chunk() {
     let data = response.into_body().collect().await.unwrap().to_bytes();
     let value: wire::DownloadChunkResponse = buffa::serde_json::from_slice(&data).unwrap();
     assert_eq!(value.data.as_slice(), bytes);
+
+    // A value above u32::MAX must not wrap to the valid page/chunk zero.
+    for (method, field) in [("ManifestPage", "start"), ("DownloadChunk", "index")] {
+        let response = service
+            .clone()
+            .oneshot(rpc_request(
+                method,
+                format!(r#"{{"hash":"{}","{field}":"4294967296"}}"#, manifest.hash),
+            ))
+            .await
+            .unwrap();
+        let data = response.into_body().collect().await.unwrap().to_bytes();
+        let error: buffa::serde_json::Value = buffa::serde_json::from_slice(&data).unwrap();
+        assert_eq!(error["code"], "invalid_argument");
+    }
 
     let response = service
         .oneshot(rpc_request(

@@ -3,7 +3,7 @@
 //! One operation runs at a time, with at most sixteen queued operations. All filesystem work
 //! runs on blocking workers; downloads retain the existing Transfer protocol and writer lock.
 //! Dropping a request handle only detaches its observer. Explicit cancellation or runtime close
-//! stops downloads, while started synchronous I/O is drained before close returns.
+//! stops downloads and scans at chunk boundaries; started I/O is drained before close returns.
 
 #![cfg(not(target_arch = "wasm32"))]
 
@@ -65,11 +65,23 @@ impl ManagedFiles {
 
     /// Copy, validate and durably publish an immutable blob before returning its manifest.
     /// Once queued, dropping this future does not cancel the owned work. Close cancels queued work
-    /// and waits for started scans/fsyncs; a blob completed during close may remain unreferenced.
+    /// and interrupts started scans, then waits for blocking I/O cleanup to finish.
     pub async fn import_file(&self, source: impl AsRef<Path>) -> ManagedFileResult<Manifest> {
+        self.import_file_cancellable(source, CancellationToken::new())
+            .await
+    }
+
+    /// External cancellation and Owner close both stop scanning at chunk boundaries. Returning
+    /// confirms the blocking task has finished cleanup; dropping this future only detaches it.
+    pub async fn import_file_cancellable(
+        &self,
+        source: impl AsRef<Path>,
+        stop: CancellationToken,
+    ) -> ManagedFileResult<Manifest> {
         let (reply, receive) = oneshot::channel();
         self.submit(Command::Import {
             source: source.as_ref().to_owned(),
+            stop,
             reply,
         })?;
         receive_result(receive).await
@@ -192,6 +204,7 @@ async fn receive_result<T>(receive: oneshot::Receiver<FileResult<T>>) -> Managed
 enum Command {
     Import {
         source: PathBuf,
+        stop: CancellationToken,
         reply: oneshot::Sender<FileResult<Manifest>>,
     },
     ReadyPath {
@@ -232,16 +245,24 @@ async fn run(
             },
         };
         let failure = match command {
-            Command::Import { source, reply } => {
-                blocking(store.clone(), &stop, reply, move |store| {
-                    store.import_file(source)
+            Command::Import {
+                source,
+                stop: external,
+                reply,
+            } => {
+                blocking(store.clone(), &stop, external, reply, move |store, stop| {
+                    store.import_file_cancellable(source, &stop)
                 })
                 .await
             }
             Command::ReadyPath { hash, reply } => {
-                blocking(store.clone(), &stop, reply, move |store| {
-                    store.ready_path(&hash)
-                })
+                blocking(
+                    store.clone(),
+                    &stop,
+                    CancellationToken::new(),
+                    reply,
+                    move |store, stop| store.ready_path_cancellable(&hash, &stop),
+                )
                 .await
             }
             Command::Download(download) => download.run(store.clone(), &stop).await,
@@ -262,23 +283,35 @@ async fn run(
 async fn blocking<T: Send + 'static>(
     store: FileStore,
     stop: &CancellationToken,
+    external: CancellationToken,
     reply: oneshot::Sender<FileResult<T>>,
-    operation: impl FnOnce(FileStore) -> FileResult<T> + Send + 'static,
+    operation: impl FnOnce(FileStore, CancellationToken) -> FileResult<T> + Send + 'static,
 ) -> Option<TaskError> {
-    let cancelled = stop.clone();
-    let mut result = tokio::task::spawn_blocking(move || {
-        if cancelled.is_cancelled() {
-            return Err(FileError::Cancelled);
-        }
-        operation(store)
-    })
-    .await
-    .map_err(FileError::from)
-    .and_then(|result| result);
+    if stop.is_cancelled() || external.is_cancelled() {
+        let _ = reply.send(Err(FileError::Cancelled));
+        return None;
+    }
+    // Do not cancel the caller's token when the Owner closes. A private token carries either
+    // cancellation cause into the scanner while the actor retains ownership of the worker join.
+    let cancellation = CancellationToken::new();
+    let worker_stop = cancellation.clone();
+    let mut worker = tokio::task::spawn_blocking(move || operation(store, worker_stop));
+    let joined = tokio::select! { biased;
+        _ = stop.cancelled() => {
+            cancellation.cancel();
+            worker.await
+        },
+        _ = external.cancelled() => {
+            cancellation.cancel();
+            worker.await
+        },
+        result = &mut worker => result,
+    };
+    let mut result = joined.map_err(FileError::from).and_then(|result| result);
     let failure = result.as_ref().err().and_then(worker_failure);
     // Never abandon an in-flight blocking worker. A successful import racing close can leave an
     // unreferenced blob, but does not instruct the caller to publish a new local Ready fact.
-    if result.is_ok() && stop.is_cancelled() {
+    if result.is_ok() && (stop.is_cancelled() || external.is_cancelled()) {
         result = Err(FileError::Cancelled);
     }
     let _ = reply.send(result);

@@ -116,7 +116,7 @@ fn workload(name: &str) -> Value {
         }),
         "file_8mib_transfer_cancel_resume" => json!({
             "storage": "temporary filesystem CAS and SQLite file",
-            "transport": "authenticated loopback HTTP Connect", "file_bytes": MAX_FILE_SIZE,
+            "transport": "authenticated loopback HTTP Connect", "file_bytes": FILE_FIXTURE_BYTES,
             "chunk_bytes": CHUNK_SIZE, "durable_prefix_bytes": CHUNK_SIZE,
             "full_downloads": 1, "cancelled_downloads": 1, "resumed_downloads": 1, "completed_reopens": 1,
             "cancel_gate": "after HTTP chunk 1 arrives, before Transfer receives it",

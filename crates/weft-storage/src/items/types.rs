@@ -10,7 +10,9 @@ pub const MAX_ITEM_IMPORT_BATCHES: usize = 64;
 pub const MAX_ITEM_TITLE_BYTES: usize = 1024;
 pub const MAX_ITEM_BODY_BYTES: usize = 64 * 1024;
 pub const MAX_ITEM_PROPERTIES_BYTES: usize = 16 * 1024;
-pub const MAX_ITEM_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// File sizes and durable progress must fit SQL's signed 64-bit integer columns.
+/// This is a representation bound, not a product quota or a tested filesystem capacity.
+pub const MAX_ITEM_FILE_BYTES: u64 = i64::MAX as u64;
 pub const MAX_SPACE_ITEMS: usize = 100_000;
 pub const MAX_SPACE_EDGES: usize = 300_000;
 pub const MAX_SPACE_HISTORY_BYTES: usize = 128 * 1024 * 1024;

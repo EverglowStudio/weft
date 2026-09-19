@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    files::{FileClient, FileRemote, FileResult, Manifest, TransferPhase},
+    files::{FileClient, FileRemote, FileResult, Manifest, ManifestPage, TransferPhase},
     service::Operation,
 };
 use futures::{
@@ -618,7 +618,21 @@ impl FileRemote for SizedRemote {
         })
     }
 
-    fn chunk<'a>(&'a self, hash: &'a str, index: u32) -> BoxFuture<'a, FileResult<Vec<u8>>> {
+    fn manifest_page<'a>(
+        &'a self,
+        hash: &'a str,
+        start: u64,
+    ) -> BoxFuture<'a, FileResult<ManifestPage>> {
+        Box::pin(async move {
+            crate::timeout(
+                Duration::from_secs(30),
+                self.inner.manifest_page(hash, start),
+            )
+            .await?
+        })
+    }
+
+    fn chunk<'a>(&'a self, hash: &'a str, index: u64) -> BoxFuture<'a, FileResult<Vec<u8>>> {
         Box::pin(async move {
             crate::timeout(Duration::from_secs(30), self.inner.chunk(hash, index)).await?
         })

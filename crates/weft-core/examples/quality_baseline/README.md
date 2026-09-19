@@ -50,16 +50,18 @@ writer's Owner; the second Owner explicitly queries committed visibility.
 The job fixture has one worker and a 60-step job with 1,000 ms steps; timing starts
 once the job is running. Cancellation must occur before all steps finish.
 
-Every file manifest/chunk crosses real authenticated loopback HTTP Connect.
-The 8 MiB transfer first completes and verifies bytes, then cancels a separate
-transfer after the second fetched chunk is held before delivery. Exactly one
-32 KiB chunk must remain durable. Resuming from a reopened FileStore must fetch
-only the missing suffix. A further completed reopen checks the writer lock and
-must fetch no additional chunks. The gate does not simulate network latency.
+Every file manifest, manifest page, and chunk crosses real authenticated loopback
+HTTP Connect. The fixed 8 MiB fixture is independent of the product size limit.
+Its transfer first completes and verifies bytes, then cancels a separate transfer
+after the second fetched chunk is held before delivery. Exactly one 256 KiB chunk
+must remain durable. The gate waits for that durable notification before cancelling,
+even when later chunks are already in flight. Resuming from a reopened FileStore
+must fetch only the missing suffix. A further completed reopen checks the writer
+lock and must fetch no additional chunks. The gate does not simulate network latency.
 All transfer tasks and the HTTP fixture must finish; request counters must be zero.
-`full_first_chunk_roundtrip_ms` measures the first complete Connect chunk response,
+`full_first_chunk_roundtrip_ms` measures the first requested chunk's complete Connect response,
 not the HTTP headers or first network byte. `full_download_mib_per_second` divides
-8 MiB by the first download-to-Ready interval, including manifest, validation and
+8 MiB by the first download-to-Ready interval, including manifest pages, validation and
 durable storage, but excluding the benchmark's subsequent full-content comparison
 and the separate cancel/resume operation. It is application throughput, not raw
 network bandwidth.

@@ -3,6 +3,8 @@
 use futures::{future::BoxFuture, poll};
 use std::{
     fs,
+    io::{Read, Write},
+    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -12,11 +14,13 @@ use std::{
 use tokio::sync::{Notify, watch};
 use uniffi_core::async_runtime::TaskError;
 use weft_core::{
+    CancellationToken,
     files::{
-        CHUNK_SIZE, FileError, FileRemote, FileResult, FileStore, MAX_FILE_SIZE, Manifest,
-        TransferPhase, TransferState,
+        CHUNK_SIZE, FileError, FileRemote, FileResult, FileStore, MAX_MANIFEST_PAGE_CHUNKS,
+        Manifest, ManifestPage, TransferPhase, TransferState,
     },
     managed_files::{MANAGED_FILE_QUEUE_CAPACITY, ManagedFileError, ManagedFiles},
+    service::Owner,
 };
 
 const DEADLINE: Duration = Duration::from_secs(5);
@@ -24,26 +28,22 @@ const DEADLINE: Duration = Duration::from_secs(5);
 struct Remote {
     bytes: Vec<u8>,
     manifest: Manifest,
-    pause_at: Option<u32>,
+    pause_at: Option<u64>,
     manifests: AtomicUsize,
-    requested: Mutex<Vec<u32>>,
+    requested: Mutex<Vec<u64>>,
     paused: Notify,
     release: Notify,
     active: AtomicUsize,
 }
 
 impl Remote {
-    fn new(size: usize, pause_at: Option<u32>) -> Arc<Self> {
+    fn new(size: usize, pause_at: Option<u64>) -> Arc<Self> {
         let bytes = (0..size)
             .map(|index| ((index * 17 + index / 251) % 256) as u8)
             .collect::<Vec<_>>();
         let manifest = Manifest {
             hash: blake3::hash(&bytes).to_hex().to_string(),
             size: size as u64,
-            chunk_hashes: bytes
-                .chunks(CHUNK_SIZE)
-                .map(|chunk| *blake3::hash(chunk).as_bytes())
-                .collect(),
         };
         Arc::new(Self {
             bytes,
@@ -81,7 +81,29 @@ impl FileRemote for Remote {
         })
     }
 
-    fn chunk<'a>(&'a self, hash: &'a str, index: u32) -> BoxFuture<'a, FileResult<Vec<u8>>> {
+    fn manifest_page<'a>(
+        &'a self,
+        hash: &'a str,
+        start: u64,
+    ) -> BoxFuture<'a, FileResult<ManifestPage>> {
+        Box::pin(async move {
+            assert_eq!(hash, self.manifest.hash);
+            let page = ManifestPage {
+                hash: hash.to_owned(),
+                start,
+                chunk_hashes: self
+                    .bytes
+                    .chunks(CHUNK_SIZE)
+                    .skip(start as usize)
+                    .take(MAX_MANIFEST_PAGE_CHUNKS)
+                    .map(|bytes| *blake3::hash(bytes).as_bytes())
+                    .collect(),
+            };
+            page.validate(&self.manifest, start)?;
+            Ok(page)
+        })
+    }
+    fn chunk<'a>(&'a self, hash: &'a str, index: u64) -> BoxFuture<'a, FileResult<Vec<u8>>> {
         Box::pin(async move {
             assert_eq!(hash, self.manifest.hash);
             self.active.fetch_add(1, Ordering::SeqCst);
@@ -115,6 +137,22 @@ async fn phase(
     .expect("the transfer should reach its expected phase")
 }
 
+async fn durable_prefix(states: &mut watch::Receiver<TransferState>, expected: u64) {
+    tokio::time::timeout(DEADLINE, async {
+        loop {
+            if states.borrow_and_update().verified_bytes == expected {
+                return;
+            }
+            states
+                .changed()
+                .await
+                .expect("transfer ended before durable progress");
+        }
+    })
+    .await
+    .expect("the first chunk should be durable while the second is gated");
+}
+
 #[tokio::test]
 async fn close_stops_slow_remote_drains_writer_and_cancels_queued_work() {
     let dir = tempfile::tempdir().unwrap();
@@ -124,9 +162,10 @@ async fn close_stops_slow_remote_drains_writer_and_cancels_queued_work() {
     let transfer = files
         .download(remote.clone(), &remote.manifest.hash)
         .unwrap();
-    let states = transfer.states();
+    let mut states = transfer.states();
     remote.wait_until_paused().await;
-    assert_eq!(remote.active.load(Ordering::SeqCst), 1);
+    durable_prefix(&mut states, CHUNK_SIZE as u64).await;
+    assert!((1..=8).contains(&remote.active.load(Ordering::SeqCst)));
 
     let queued_remote = Remote::new(47, None);
     let queued = files
@@ -212,8 +251,9 @@ async fn explicit_cancel_retains_verified_chunks_and_resumes_only_the_missing_su
     let transfer = files
         .download(remote.clone(), &remote.manifest.hash)
         .unwrap();
-    let states = transfer.states();
+    let mut states = transfer.states();
     remote.wait_until_paused().await;
+    durable_prefix(&mut states, CHUNK_SIZE as u64).await;
     transfer.cancel();
     assert!(matches!(
         tokio::time::timeout(DEADLINE, transfer.wait())
@@ -367,17 +407,19 @@ async fn import_validation_failure_never_publishes_a_blob_and_does_not_stop_the_
 }
 
 #[tokio::test]
-async fn imports_enforce_bounds_and_ready_paths_reverify_content() {
+async fn imports_above_eight_mib_and_ready_paths_reverify_content() {
     let dir = tempfile::tempdir().unwrap();
     let files = ManagedFiles::new(FileStore::open(dir.path().join("cas")).unwrap());
     let source = dir.path().join("source");
-    let oversized = fs::File::create(&source).unwrap();
-    oversized.set_len(MAX_FILE_SIZE + 1).unwrap();
-    drop(oversized);
-    assert!(matches!(
-        files.import_file(&source).await,
-        Err(ManagedFileError::File(FileError::Invalid(_)))
-    ));
+    let bytes = vec![91; 9 * 1024 * 1024 + 17];
+    fs::write(&source, &bytes).unwrap();
+    let large = files.import_file(&source).await.unwrap();
+    assert_eq!(large.size, bytes.len() as u64);
+    assert_eq!(large.hash, blake3::hash(&bytes).to_hex().as_str());
+    assert_eq!(
+        fs::read(files.ready_path(&large.hash).await.unwrap()).unwrap(),
+        bytes
+    );
     assert!(matches!(
         files.import_file(dir.path()).await,
         Err(ManagedFileError::File(FileError::Invalid(_)))
@@ -412,7 +454,10 @@ impl FileRemote for PanickingRemote {
         Box::pin(async { panic!("injected remote worker panic") })
     }
 
-    fn chunk<'a>(&'a self, _: &'a str, _: u32) -> BoxFuture<'a, FileResult<Vec<u8>>> {
+    fn manifest_page<'a>(&'a self, _: &'a str, _: u64) -> BoxFuture<'a, FileResult<ManifestPage>> {
+        Box::pin(async { unreachable!("manifest panics before any page") })
+    }
+    fn chunk<'a>(&'a self, _: &'a str, _: u64) -> BoxFuture<'a, FileResult<Vec<u8>>> {
         Box::pin(async { unreachable!("manifest panics before any chunk") })
     }
 }
@@ -463,4 +508,169 @@ async fn dropping_runtime_cancels_without_a_strong_owner_cycle() {
         Err(ManagedFileError::File(FileError::Cancelled))
     ));
     assert_eq!(remote.active.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn cancelled_queued_import_does_not_publish_or_close_the_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("cas");
+    let store = FileStore::open(&root).unwrap();
+    let files = ManagedFiles::new(store.clone());
+    let remote = Remote::new(CHUNK_SIZE + 7, Some(0));
+    let active = files
+        .download(remote.clone(), &remote.manifest.hash)
+        .unwrap();
+    remote.wait_until_paused().await;
+    let source = dir.path().join("source");
+    fs::write(&source, b"cancelled import must leave the source untouched").unwrap();
+    let cancel = CancellationToken::new();
+    let mut import = Box::pin(files.import_file_cancellable(&source, cancel.clone()));
+    assert!(poll!(import.as_mut()).is_pending());
+    cancel.cancel();
+    active.cancel();
+    assert!(matches!(
+        active.wait().await,
+        Err(ManagedFileError::File(FileError::Cancelled))
+    ));
+    assert!(matches!(
+        tokio::time::timeout(DEADLINE, import).await.unwrap(),
+        Err(ManagedFileError::File(FileError::Cancelled))
+    ));
+    let expected = fs::read(&source).unwrap();
+    let hash = blake3::hash(&expected).to_hex().to_string();
+    assert!(!root.join(format!("{hash}.blob")).exists());
+    assert_no_staging(&root);
+    let imported = files.import_file(&source).await.unwrap();
+    assert_eq!(
+        fs::read(files.ready_path(&imported.hash).await.unwrap()).unwrap(),
+        expected
+    );
+    files.close().await.unwrap();
+}
+
+fn write_scan_source(path: &Path) -> Manifest {
+    let mut file = fs::File::create(path).unwrap();
+    let mut digest = blake3::Hasher::new();
+    let mut block = vec![0; CHUNK_SIZE];
+    for index in 0..260 {
+        block.fill((index % 251) as u8);
+        file.write_all(&block).unwrap();
+        digest.update(&block);
+    }
+    Manifest {
+        hash: digest.finalize().to_hex().to_string(),
+        size: 65 * 1024 * 1024,
+    }
+}
+
+fn assert_no_staging(root: &Path) {
+    assert!(!fs::read_dir(root).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .path()
+            .extension()
+            .is_some_and(|extension| extension == "tmp")
+    }));
+}
+
+async fn started_scan(root: &Path) {
+    tokio::time::timeout(DEADLINE, async {
+        loop {
+            let started = fs::read_dir(root).unwrap().any(|entry| {
+                let entry = entry.unwrap();
+                entry.file_name().to_string_lossy().starts_with("import-")
+                    && entry
+                        .metadata()
+                        .is_ok_and(|metadata| metadata.len() >= CHUNK_SIZE as u64)
+            });
+            if started {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("an import must start copying before this test cancels it");
+}
+
+fn verify_source(path: &Path, expected: &Manifest) {
+    let mut file = fs::File::open(path).unwrap();
+    let mut digest = blake3::Hasher::new();
+    let mut block = vec![0; CHUNK_SIZE];
+    loop {
+        let read = file.read(&mut block).unwrap();
+        if read == 0 {
+            break;
+        }
+        digest.update(&block[..read]);
+    }
+    assert_eq!(file.metadata().unwrap().len(), expected.size);
+    assert_eq!(digest.finalize().to_hex().as_str(), expected.hash);
+}
+
+#[tokio::test]
+async fn explicit_import_cancel_stops_a_started_scan_and_releases_its_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("cas");
+    let store = FileStore::open(&root).unwrap();
+    let files = ManagedFiles::new(store.clone());
+    let source = dir.path().join("source");
+    let expected = write_scan_source(&source);
+    let cancel = CancellationToken::new();
+    let import = files.import_file_cancellable(&source, cancel.clone());
+    let (result, ()) = tokio::join!(import, async {
+        started_scan(&root).await;
+        cancel.cancel();
+    });
+    assert!(matches!(
+        result,
+        Err(ManagedFileError::File(FileError::Cancelled))
+    ));
+    assert!(!root.join(format!("{}.blob", expected.hash)).exists());
+    assert!(store.ready_path(&expected.hash).is_err());
+    assert_no_staging(&root);
+    verify_source(&source, &expected);
+    let spare = dir.path().join("spare");
+    fs::write(&spare, b"writer released after explicit cancellation").unwrap();
+    let manifest = files.import_file(&spare).await.unwrap();
+    assert_eq!(manifest.size, fs::metadata(spare).unwrap().len());
+    files.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn owner_close_cancels_a_started_import_scan_and_drains_file_resources() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("cas");
+    let store = FileStore::open(&root).unwrap();
+    let owner = Owner::open("sqlite::memory:").await.unwrap();
+    owner.attach_files(store.clone()).unwrap();
+    let files = owner.files().unwrap();
+    let source = dir.path().join("source");
+    let expected = write_scan_source(&source);
+    let (result, ()) = tokio::join!(files.import_file(&source), async {
+        started_scan(&root).await;
+        tokio::time::timeout(DEADLINE, owner.close())
+            .await
+            .unwrap()
+            .unwrap();
+    });
+    assert!(matches!(
+        result,
+        Err(ManagedFileError::File(FileError::Cancelled))
+    ));
+    assert!(!root.join(format!("{}.blob", expected.hash)).exists());
+    assert_no_staging(&root);
+    verify_source(&source, &expected);
+    assert!(owner.lifetime().is_cancelled());
+    assert!(matches!(
+        files.import_file(&source).await,
+        Err(ManagedFileError::Closed)
+    ));
+    owner.close().await.unwrap();
+    let weak = Arc::downgrade(&owner);
+    drop(owner);
+    assert!(weak.upgrade().is_none());
+    let spare = dir.path().join("spare");
+    fs::write(&spare, b"owner close drained its blocking writer").unwrap();
+    store.import_file(spare).unwrap();
 }

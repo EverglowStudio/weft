@@ -196,10 +196,10 @@ async fn trusted_tls_token_share_owner_and_stream_then_stop() {
 
 #[tokio::test]
 async fn file_routes_share_tls_auth_and_document_owner() {
-    use weft_core::files::{FileClient, FileRemote, FileStore};
+    use weft_core::files::{CHUNK_SIZE, FileClient, FileRemote, FileStore};
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("source");
-    let contents = vec![42; 32_769];
+    let contents = vec![42; CHUNK_SIZE + 1];
     std::fs::write(&source, &contents).unwrap();
     let store = FileStore::open(root.path().join("files")).unwrap();
     let manifest = store.import_file(&source).unwrap();
@@ -220,13 +220,16 @@ async fn file_routes_share_tls_auth_and_document_owner() {
     let (http, config) = lan::client_config(&url, cert.as_bytes(), TOKEN).unwrap();
     let files = FileClient::new(Transport::Http(http.clone()), config.clone());
     assert_eq!(files.manifest(&manifest.hash).await.unwrap(), manifest);
+    let page = files.manifest_page(&manifest.hash, 0).await.unwrap();
+    page.validate(&manifest, 0).unwrap();
+    assert_eq!(page.chunk_hashes.len(), 2);
     assert_eq!(
         files.chunk(&manifest.hash, 0).await.unwrap(),
-        contents[..32_768]
+        contents[..CHUNK_SIZE]
     );
     assert_eq!(
         files.chunk(&manifest.hash, 1).await.unwrap(),
-        contents[32_768..]
+        contents[CHUNK_SIZE..]
     );
     let documents = DocumentServiceClient::new(Transport::Http(http), config);
     assert_eq!(
@@ -293,6 +296,7 @@ async fn every_rpc_needs_auth_and_lan_never_proxies() {
         QUERY,
         "/unknown",
         "/weft.files.v1.FileService/Manifest",
+        "/weft.files.v1.FileService/ManifestPage",
         "/weft.files.v1.FileService/DownloadChunk",
     ] {
         let (status, headers, body) = request(&http, &node.url, Method::POST, path, &[]).await;

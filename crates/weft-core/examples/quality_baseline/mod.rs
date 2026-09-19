@@ -21,8 +21,8 @@ use weft_core::{
     ConnectError,
     client::Client,
     files::{
-        CHUNK_SIZE, FileClient, FileError, FileRemote, FileResult, FileStore, MAX_FILE_SIZE,
-        Manifest, Transfer, TransferPhase,
+        CHUNK_SIZE, FileClient, FileError, FileRemote, FileResult, FileStore, Manifest,
+        ManifestPage, Transfer, TransferPhase,
     },
     lan::{self, AccessConfig},
     proto::weft::{documents::v1 as doc, jobs::v1 as job},
@@ -31,6 +31,7 @@ use weft_core::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+const FILE_FIXTURE_BYTES: u64 = 8 * 1024 * 1024;
 const WAIT: Duration = Duration::from_secs(30);
 const TOKEN: &str = "quality-fixture-only-0123456789abcdef";
 
@@ -290,7 +291,7 @@ struct ObservedRemote {
     reached: Notify,
     active: AtomicU32,
     bytes: AtomicU64,
-    first_chunk: AtomicU32,
+    first_chunk: AtomicU64,
     first_chunk_roundtrip_us: AtomicU64,
 }
 impl ObservedRemote {
@@ -301,7 +302,7 @@ impl ObservedRemote {
             reached: Notify::new(),
             active: AtomicU32::new(0),
             bytes: AtomicU64::new(0),
-            first_chunk: AtomicU32::new(u32::MAX),
+            first_chunk: AtomicU64::new(u64::MAX),
             first_chunk_roundtrip_us: AtomicU64::new(u64::MAX),
         })
     }
@@ -325,11 +326,21 @@ impl FileRemote for ObservedRemote {
             self.inner.manifest(hash).await
         })
     }
-    fn chunk<'a>(&'a self, hash: &'a str, index: u32) -> BoxFuture<'a, FileResult<Vec<u8>>> {
+    fn manifest_page<'a>(
+        &'a self,
+        hash: &'a str,
+        start: u64,
+    ) -> BoxFuture<'a, FileResult<ManifestPage>> {
+        Box::pin(async move {
+            let _active = Active::new(&self.active);
+            self.inner.manifest_page(hash, start).await
+        })
+    }
+    fn chunk<'a>(&'a self, hash: &'a str, index: u64) -> BoxFuture<'a, FileResult<Vec<u8>>> {
         Box::pin(async move {
             let _active = Active::new(&self.active);
             let first = self.first_chunk.compare_exchange(
-                u32::MAX,
+                u64::MAX,
                 index,
                 Ordering::Relaxed,
                 Ordering::Relaxed,
@@ -355,14 +366,14 @@ impl FileRemote for ObservedRemote {
 async fn file_sample() -> Result<Sample> {
     let directory = tempfile::tempdir()?;
     let source_path = directory.path().join("source");
-    let bytes: Vec<_> = (0..MAX_FILE_SIZE)
+    let bytes: Vec<_> = (0..FILE_FIXTURE_BYTES)
         .map(|i| ((i * 13 + i / 251) % 256) as u8)
         .collect();
     fs::write(&source_path, &bytes)?;
     let source = FileStore::open(directory.path().join("source-cas"))?;
     let manifest = source.import_file(&source_path)?;
     require(
-        manifest.size == 8 * 1024 * 1024,
+        manifest.size == FILE_FIXTURE_BYTES,
         "file scenario must use exactly eight MiB",
     )?;
     let node = Node::open(
@@ -410,8 +421,11 @@ async fn file_sample() -> Result<Sample> {
         partial.clone(),
         &manifest.hash,
     )?;
-    let states = transfer.states();
+    let mut states = transfer.states();
     partial.reached.notified().await;
+    while states.borrow_and_update().verified_bytes != CHUNK_SIZE as u64 {
+        states.changed().await?;
+    }
     require(
         states.borrow().verified_bytes == CHUNK_SIZE as u64,
         "cancellation gate did not retain one durable chunk",
@@ -455,7 +469,7 @@ async fn file_sample() -> Result<Sample> {
         "resume fetched the durable prefix again",
     )?;
     require(
-        resumed.bytes.load(Ordering::Relaxed) == MAX_FILE_SIZE - CHUNK_SIZE as u64,
+        resumed.bytes.load(Ordering::Relaxed) == FILE_FIXTURE_BYTES - CHUNK_SIZE as u64,
         "resume did not fetch exactly the missing suffix",
     )?;
     timer.mark("resume_suffix_verify")?;
@@ -491,7 +505,7 @@ async fn file_sample() -> Result<Sample> {
     resources["file_requests"] = json!(active);
     resources["transfer_tasks_joined"] = json!(true);
     resources["writer_lock_reacquired"] = json!(true);
-    resources["file_bytes"] = json!(MAX_FILE_SIZE);
+    resources["file_bytes"] = json!(FILE_FIXTURE_BYTES);
     resources["http_chunk_payload_bytes"] = json!(payload_bytes);
     resources["resume_prefix_bytes"] = json!(CHUNK_SIZE);
     timer.mark("owner_server_close")?;
@@ -502,7 +516,7 @@ async fn file_sample() -> Result<Sample> {
     );
     sample.metrics.insert(
         "full_download_mib_per_second".into(),
-        (MAX_FILE_SIZE as f64 / 1_048_576.0) / (download_ms / 1000.0),
+        (FILE_FIXTURE_BYTES as f64 / 1_048_576.0) / (download_ms / 1000.0),
     );
     Ok(sample)
 }

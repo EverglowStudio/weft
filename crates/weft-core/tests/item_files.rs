@@ -6,6 +6,7 @@ use connectrpc::{RequestContext, Response, ServiceRequest, ServiceResult};
 use futures::StreamExt;
 use std::{
     fs,
+    io::{Read, Seek, SeekFrom, Write},
     path::Path,
     sync::{
         Arc, Mutex,
@@ -18,7 +19,7 @@ use weft_core::{
     CancellationToken, ConnectError, ErrorCode,
     client::Client,
     file_http::FileHttp,
-    files::{CHUNK_SIZE, FileStore, Manifest},
+    files::{CHECKPOINT_BYTES, CHUNK_SIZE, FileStore, Manifest},
     items::{
         ApplyItems, GetItem, ImportItems, ItemFile, ItemImport, ItemKind, ItemMutation, ItemRef,
         ItemSpaceKey, LocalFileState, LocalFileStatus, PageItems,
@@ -64,7 +65,7 @@ fn bytes(size: usize, salt: usize) -> Vec<u8> {
 
 struct Gate {
     hash: String,
-    index: u32,
+    index: u64,
     entered: CancellationToken,
     release: CancellationToken,
 }
@@ -74,14 +75,17 @@ struct ControlledFiles {
     http: FileHttp,
     gate: Mutex<Option<Arc<Gate>>>,
     manifests: AtomicUsize,
+    pages: Mutex<Vec<(u64, usize)>>,
+    active: AtomicUsize,
+    peak: AtomicUsize,
     attempts: Mutex<Vec<Instant>>,
-    chunks: Mutex<Vec<(String, u32)>>,
+    chunks: Mutex<Vec<(String, u64)>>,
     corrupt: AtomicBool,
     wrong_ticket_size: AtomicU64,
 }
 
 impl ControlledFiles {
-    fn pause(&self, hash: &str, index: u32) -> Arc<Gate> {
+    fn pause(&self, hash: &str, index: u64) -> Arc<Gate> {
         let gate = Arc::new(Gate {
             hash: hash.into(),
             index,
@@ -98,8 +102,18 @@ impl ControlledFiles {
         }
     }
 
-    fn requested(&self) -> Vec<(String, u32)> {
-        self.chunks.lock().unwrap().clone()
+    fn requested(&self) -> Vec<(String, u64)> {
+        let mut requested = self.chunks.lock().unwrap().clone();
+        // Concurrent HTTP requests can reach the service in any order; the exact multiset matters.
+        requested.sort();
+        requested
+    }
+}
+
+struct ActiveChunk<'a>(&'a AtomicUsize);
+impl Drop for ActiveChunk<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -135,8 +149,31 @@ impl wire::FileService for ControlledFiles {
         Ok(Response::new(wire::FileManifest {
             hash: value.hash,
             size: value.size,
-            chunk_size: CHUNK_SIZE as u32,
-            chunk_hashes: value
+            ..Default::default()
+        }))
+    }
+
+    async fn manifest_page(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, wire::ManifestPageRequest>,
+    ) -> ServiceResult<wire::FileManifestPage> {
+        authenticate(&ctx)?;
+        let store = self.store.clone();
+        let hash = request.hash.to_string();
+        let start = request.start;
+        let page = tokio::task::spawn_blocking(move || store.manifest_page(&hash, start))
+            .await
+            .unwrap()
+            .map_err(|_| ConnectError::data_loss("fixture manifest page failed"))?;
+        self.pages
+            .lock()
+            .unwrap()
+            .push((start, page.chunk_hashes.len()));
+        Ok(Response::new(wire::FileManifestPage {
+            hash: page.hash,
+            start: page.start,
+            chunk_hashes: page
                 .chunk_hashes
                 .into_iter()
                 .map(|hash| hash.to_vec().into())
@@ -153,6 +190,9 @@ impl wire::FileService for ControlledFiles {
         authenticate(&ctx)?;
         let hash = request.hash.to_string();
         let index = request.index;
+        let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        let _active = ActiveChunk(&self.active);
+        self.peak.fetch_max(active, Ordering::SeqCst);
         self.chunks.lock().unwrap().push((hash.clone(), index));
         let gate = self.gate.lock().unwrap().clone();
         if let Some(gate) = gate.filter(|gate| gate.hash == hash && gate.index == index) {
@@ -217,6 +257,9 @@ impl Source {
             store,
             gate: Mutex::new(None),
             manifests: AtomicUsize::new(0),
+            pages: Mutex::new(Vec::new()),
+            active: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
             attempts: Mutex::new(Vec::new()),
             chunks: Mutex::new(Vec::new()),
             corrupt: AtomicBool::new(false),
@@ -444,7 +487,7 @@ async fn paused(gate: &Gate) {
 #[tokio::test]
 async fn metadata_sync_and_remote_read_do_not_select_or_download() {
     let source = Source::open().await;
-    let data = bytes(CHUNK_SIZE * 2 + 23, 1);
+    let data = bytes(17 * 1024 * 1024 + 23, 1);
     let (id, manifest) = source.add_file(&data).await;
     let directory = tempfile::tempdir().unwrap();
     let owner = target(directory.path()).await;
@@ -485,6 +528,7 @@ async fn metadata_sync_and_remote_read_do_not_select_or_download() {
     drop(watch);
     assert_eq!(source.files.manifests.load(Ordering::SeqCst), 0);
     assert!(source.files.requested().is_empty());
+    assert!(source.files.pages.lock().unwrap().is_empty());
     assert!(
         !directory
             .path()
@@ -501,6 +545,7 @@ async fn metadata_sync_and_remote_read_do_not_select_or_download() {
     assert!(state.selected);
     assert_eq!(state.source_pairing_id.as_deref(), Some("source"));
     assert_eq!(state.verified_bytes, data.len() as u64);
+    assert_eq!(*source.files.pages.lock().unwrap(), [(0, 69)]);
     assert_eq!(
         fs::read(owner.item_file_path(space(), id).await.unwrap()).unwrap(),
         data
@@ -936,5 +981,132 @@ async fn remote_manifest_size_must_match_item_before_any_chunk_is_requested() {
     assert_eq!(state.verified_bytes, manifest.size);
     assert!(state.selected);
     owner.close().await.unwrap();
+    source.close().await;
+}
+
+fn write_paged_source(path: &Path) -> Manifest {
+    let mut file = fs::File::create(path).unwrap();
+    let mut digest = blake3::Hasher::new();
+    let mut block = vec![0; CHUNK_SIZE];
+    for index in 0..260 {
+        block.fill((index % 251) as u8);
+        file.write_all(&block).unwrap();
+        digest.update(&block);
+    }
+    file.write_all(b"seventeen bytes!!").unwrap();
+    digest.update(b"seventeen bytes!!");
+    Manifest {
+        hash: digest.finalize().to_hex().to_string(),
+        size: 65 * 1024 * 1024 + 17,
+    }
+}
+
+fn verify_large_file(path: &Path, manifest: &Manifest) {
+    let mut file = fs::File::open(path).unwrap();
+    let mut block = vec![0; CHUNK_SIZE];
+    let mut digest = blake3::Hasher::new();
+    loop {
+        let read = file.read(&mut block).unwrap();
+        if read == 0 {
+            break;
+        }
+        digest.update(&block[..read]);
+    }
+    assert_eq!(file.metadata().unwrap().len(), manifest.size);
+    assert_eq!(digest.finalize().to_hex().as_str(), manifest.hash);
+}
+
+#[tokio::test]
+async fn paged_http_transfer_closes_then_revalidates_bad_prefix_and_resumes() {
+    let source = Source::open().await;
+    let input = source.directory.path().join("large-source");
+    let expected = write_paged_source(&input);
+    let store = source.files.store.clone();
+    let manifest = tokio::task::spawn_blocking(move || store.import_file(input))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(manifest, expected);
+    let id = create_file(&source.owner, metadata(&manifest)).await;
+    let gate = source.files.pause(&manifest.hash, 19);
+    let directory = tempfile::tempdir().unwrap();
+    let owner = target(directory.path()).await;
+    pair(&owner, &source, true).await;
+    synchronize(&source, &owner).await;
+    owner
+        .item_select_file(space(), id.clone(), Some("source".into()), true)
+        .await
+        .unwrap();
+    paused(&gate).await;
+    let prefix = state_where(&owner, &id, |state| {
+        state.verified_bytes >= CHECKPOINT_BYTES
+    })
+    .await;
+    assert_eq!(prefix.verified_bytes, CHUNK_SIZE as u64 + CHECKPOINT_BYTES);
+    let partial = directory
+        .path()
+        .join("cas")
+        .join(format!("{}.part", manifest.hash));
+    tokio::time::timeout(WAIT, async {
+        while fs::metadata(&partial).unwrap().len() != (19 * CHUNK_SIZE) as u64 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(WAIT, owner.close())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fs::metadata(&partial).unwrap().len(),
+        (19 * CHUNK_SIZE) as u64
+    );
+    let closed = FileStore::open(directory.path().join("cas")).unwrap();
+    assert!(closed.manifest(&manifest.hash).is_err());
+    assert!(closed.manifest_page(&manifest.hash, 0).is_err());
+    assert!(closed.chunk(&manifest.hash, 0).is_err());
+    assert!(source.files.peak.load(Ordering::SeqCst) <= 8);
+    assert_eq!(*source.files.pages.lock().unwrap(), [(0, 256), (256, 5)]);
+    drop(owner);
+
+    let mut damaged = fs::OpenOptions::new().write(true).open(&partial).unwrap();
+    damaged
+        .seek(SeekFrom::Start(CHUNK_SIZE as u64 + 11))
+        .unwrap();
+    damaged.write_all(&[255]).unwrap();
+    damaged.sync_all().unwrap();
+    drop(damaged);
+    source.files.release();
+    tokio::time::timeout(WAIT, async {
+        while source.files.active.load(Ordering::SeqCst) != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    source.files.chunks.lock().unwrap().clear();
+    source.files.pages.lock().unwrap().clear();
+    source.files.peak.store(0, Ordering::SeqCst);
+    let reopened = target(directory.path()).await;
+    let state = ready(&reopened, &id, &manifest.hash).await;
+    assert!(state.selected);
+    assert_eq!(state.verified_bytes, manifest.size);
+    assert_eq!(
+        source.files.requested(),
+        (1..manifest.chunk_count())
+            .map(|index| (manifest.hash.clone(), index))
+            .collect::<Vec<_>>()
+    );
+    assert!(source.files.peak.load(Ordering::SeqCst) <= 8);
+    verify_large_file(
+        &reopened.item_file_path(space(), id).await.unwrap(),
+        &manifest,
+    );
+    reopened.close().await.unwrap();
+    assert_eq!(source.files.active.load(Ordering::SeqCst), 0);
+    let spare = directory.path().join("spare");
+    fs::write(&spare, b"HTTP resume released its writer").unwrap();
+    closed.import_file(spare).unwrap();
     source.close().await;
 }

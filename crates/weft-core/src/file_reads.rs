@@ -8,7 +8,7 @@ use crate::{
 use connectrpc::{ConnectError, client::CallOptions};
 use std::time::Duration;
 
-pub const MAX_FILE_SIZE: u64 = 8 * 1024 * 1024;
+pub const MAX_FILE_SIZE: u64 = weft_storage::items::MAX_ITEM_FILE_BYTES;
 pub const MAX_READ_TTL_SECONDS: u32 = 300;
 const OPEN_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_TICKET_MESSAGE: usize = 1024;
@@ -178,6 +178,16 @@ mod tests {
                 _ => value.expires_unix_ms = 0,
             }
             assert!(validate_ticket(value, &hash).is_err());
+        }
+    }
+
+    #[test]
+    fn ticket_sizes_preserve_large_file_offsets_without_allocating_content() {
+        let hash = "a".repeat(64);
+        for size in [8 * 1024 * 1024 + 1, u64::from(u32::MAX) + 17, MAX_FILE_SIZE] {
+            let mut value = wire_ticket();
+            value.size = size;
+            assert_eq!(validate_ticket(value, &hash).unwrap().size, size);
         }
     }
 
