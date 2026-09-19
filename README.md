@@ -39,7 +39,7 @@ Weft owns three gitlink-pinned fork submodules, excluded from its three-crate Ca
 | --- | --- |
 | `uniffi-rs/` | Runtime, macros, and binding generation |
 | `connect-rust/` | Connect runtime and code generation |
-| `loro/` | Document CRDT, batch import and native LoroGraph directed property multigraph |
+| `loro/` | Document CRDT, batch import and native LoroGraph directed property multigraph with per-source outgoing edge order |
 
 The selected Weft revision's gitlinks are the version locks; final E03 revisions are recorded with its validation evidence.
 
@@ -64,6 +64,8 @@ Document persistence keeps Loro update bytes as the authoritative history. Trans
 `weft_core::items` exposes typed folder, document, and file Items. Each application/workspace owns a LoroDoc containing a LoroGraph; node operation IDs are stable Item IDs. Edges support multiple parents, cycles, and parallel relationships. Documents use LoroText bodies, arbitrary properties merge per key and project to JSON, and file descriptors reference immutable BLAKE3 CAS content. Item identity is independent of content hash. EAV definitions and query planning are not implemented.
 
 Five new SQL tables store space headers/checkpoints, raw updates/receipts, Item projections, edge projections, and node-local file choices/facts. Indexed `item_children`/`item_parents` queries use bounded keyset pages and omit document bodies. `item_get` reads the SQL projection; mutation/import restores a checkpoint and unapplied tail on a cache miss. Dirty graph records drive incremental projection. No transitive closure or materialized filesystem-path tables are maintained.
+
+The pinned LoroGraph also exposes explicit edge ordering in Rust and WASM: variable-length positions, per-edge LWW conflict resolution, local collision handling, rank/select, and selective undo. Edge endpoints remain immutable. Item SQL keyset queries and the product FFI retain their existing ordering contract; they do not expose this manual graph ordering yet. This development Graph encoding replaces the earlier Graph format without migration; non-Graph container encodings are unchanged.
 
 The direct/Connect `ItemService` shares Owner cancellation and database ownership. Persistent pairings synchronize raw Item updates separately from the existing document catalog, validating complete durable acknowledgments before advancing cursors. Metadata synchronization does not download file bytes. Native hosts attach their CAS once with `Owner::attach_files`, select explicit source pairings with `item_select_file`, and observe `item_file_worker_failure` alongside listener shutdown. Owner close stops and drains managed file work before closing storage. Local choices are stored per Item and do not replicate.
 
