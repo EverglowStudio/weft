@@ -136,7 +136,18 @@ pub fn router(handler: Handler) -> connectrpc::Router {
         handler.clone(),
         connectrpc::Router::new(),
     );
-    crate::proto::weft::items::v1::ItemServiceExt::register(handler, router)
+    let router = crate::proto::weft::items::v1::ItemServiceExt::register(handler.clone(), router);
+    let mut router = crate::proto::weft::relay::v1::RelayServiceExt::register(handler, router);
+    for method in ["Submit", "Query", "Pull", "Acknowledge", "Withdraw"] {
+        router = router.with_route_limits(
+            &format!("/weft.relay.v1.RelayService/{method}"),
+            connectrpc::Limits::default()
+                .with_max_request_body_size(crate::relay::MAX_RELAY_MESSAGE_BYTES)
+                .with_max_message_size(crate::relay::MAX_RELAY_MESSAGE_BYTES)
+                .with_element_memory_limit(crate::relay::MAX_RELAY_MESSAGE_BYTES * 2),
+        );
+    }
+    router
 }
 pub fn service(handler: Handler) -> Service {
     configured_service(router(handler))

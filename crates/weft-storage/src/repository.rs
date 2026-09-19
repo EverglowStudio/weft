@@ -23,7 +23,7 @@ macro_rules! db {
 
 pub(crate) use db;
 
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 const METADATA_ID: i32 = 1;
 
 #[derive(Clone, Debug, thiserror::Error)]
@@ -107,6 +107,7 @@ impl Store {
             .await
             .map_err(|_| StoreError::Schema)?;
         crate::pairings::check_schema(&store.connection).await?;
+        crate::relay::validate_schema(&store.connection).await?;
         Ok(store)
     }
 
@@ -180,6 +181,7 @@ impl Store {
             .await
             .map_err(|_| StoreError::Database)?;
         crate::pairings::create_schema(&transaction).await?;
+        crate::relay::create_schema(&transaction).await?;
         db!(transaction.commit())?;
         Ok(())
     }

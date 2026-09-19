@@ -8,11 +8,11 @@ This repository contains the shared runtime extracted from the running `weft-dem
 
 | Path | Responsibility |
 | --- | --- |
-| `crates/weft-storage` | SeaORM persistence for native SQLite/PostgreSQL and browser OPFS SQLite, platform identity, graph Items and independent Loro bodies, SQL projections, receipts, jobs, and pairings. |
+| `crates/weft-storage` | SeaORM persistence for native SQLite/PostgreSQL and browser OPFS SQLite, platform identity, graph Items and independent Loro bodies, SQL projections, receipts, jobs, pairings, and opaque relay delivery. |
 | `crates/weft-core` | Typed clients, database ownership, direct calls, Connect dispatch and byte/HTTP transports, subscriptions, cancellation, peer synchronization, and bounded file transfer. |
 | `crates/weft-ui` | Item document editing sessions and typed state streams, plus common connection phases and UI errors. |
 | `tools/weft-bindgen` | Native binding-generator CLI in an independent Cargo workspace, using the pinned UniFFI submodule. |
-| `proto/weft/v1` | Item organization/body, file, and job protocols used by Connect code generation. |
+| `proto/weft/v1` | Item organization/body, file, job, and relay protocols used by Connect code generation. |
 | `vendor/sqlite-wasm-vfs` | Existing OPFS VFS and its upstream provenance; excluded from workspace membership. |
 
 Counter, Echo, replica operation logs, their Connect protocol and UI sessions belong to `weft-demo-storage`, `weft-demo-core`, and `weft-demo-ui` in the demo repository. Weft has no Counter API or compatibility re-export. Loro version-vector counters and generic resource/operation metrics remain platform concerns. File transfer bounds buffers and requests independently of file size.
@@ -54,6 +54,44 @@ The generator is a separate workspace so CLI features do not enter runtime build
 `weft_core::service::StorageFuture<'a, T>` is the public return type for storage closures: native targets use `futures::future::BoxFuture` (`Send`), while WASM uses `LocalBoxFuture` so browser SQLite work stays inside its owning database actor and realm. The submitted closure and its result still require `Send + 'static`; the future borrows the actor's `Store` for `'a`. A local WASM future does not permit moving the database connection between Workers.
 
 The database identity lives in `weft_metadata`, independently of application tables. SQLite initialization rejects existing `weft_` tables without `weft_metadata`; ordinary PostgreSQL open validates the platform schema and requires explicit initialization. Old layouts are not migrated or supported. Application services can compose `rpc::router` with their own generated services and use `rpc::configured_service` and `port::Endpoint::with_service` for the shared transport.
+
+## Persistent HTTP relay
+
+`weft_storage::relay` provides opaque command delivery using the existing Store. `weft_core::relay` exposes the same typed `Owner` and `Client` methods over direct calls and generated `weft.relay.v1.RelayService` Connect HTTP/IPC: `relay_submit`, `relay_query`, `relay_pull`, `relay_acknowledge`, and `relay_withdraw`. The relay does not parse Codex or other application payloads, execute commands, or provide an arbitrary-URL forwarding endpoint. Hosts supply existing TLS/token authentication; app/workspace/node identifiers select data, not authentication credentials.
+
+Create `RelayEnvelope::new(RelayTarget { app_id, workspace_id, node_id }, command_id, context, payload)`. Both byte fields are opaque. Its 32-byte BLAKE3 digest covers the ASCII domain tag `weft-relay-envelope-v1`, then app ID, workspace ID, command ID, target node ID, context, and payload in that order, each preceded by its byte length as a little-endian `u64`. Every identity field is 1–128 ASCII alphanumeric, hyphen, underscore, or dot bytes. Submit recomputes the digest. A command ID is unique within app/workspace and permanently bound to its target and digest. A matching retry returns the current durable receipt; changing the target, context, or payload conflicts. Query and ACK require that target and digest; Pull filters all three target fields.
+
+Acceptance, receipt, counters, withdrawal, and ACK use real SeaORM transactions. The independent `weft_relay_metadata` guard row is updated before reading or mutating relay state: PostgreSQL uses a row lock with explicit Read Committed isolation, SQLite an immediate writer transaction. This serializes writers and bounded page assembly across independent pools and OS processes; Owner actor serialization is not the transaction guarantee. Relay schema is 1, and the platform layout is 3. Existing platform layouts are rejected before DDL, with no automatic migration or reset. Normal PG open only validates; initialize a fresh isolated database explicitly with `Store::migrate`/`Owner::migrate`.
+
+`RelayReceipt.sequence` records first acceptance, including withdrawal received before its envelope. `revision` records the latest deliverable state using a database-wide monotonic counter. A withdrawal of an existing command gets a new revision even after its earlier revision was ACKed. Pull sorts by revision, and `RelayPage.through` is exactly the last included revision (the input cursor for an empty page). `has_more` also covers a page cut short by its byte budget, so the first excluded row is never skipped. Pages contain current states, not an immutable event journal. The revision cursor is a paging position, not an ACK; restart at zero to retry all outstanding deliveries.
+
+Withdraw creates a permanent digest/target tombstone even when it arrives first, clears any retained context/payload, and stops future forwarding of those bytes. A late matching envelope returns that tombstone and cannot revive it. A page already returned before withdrawal can still be in flight. Only the application's execution owner arbitrates withdrawal versus dispatch; `withdrawn` is a relay fact, not proof that execution never started. Applications must merge newer relay states before scheduling commands. The relay makes no exactly-once external execution claim.
+
+The receiver commits delivery locally before acknowledging `AcknowledgeRelay { command, revision }`. Only an ACK of the current revision consumes that delivery. An ACK of the original sequence after withdrawal returns the current receipt unchanged; unrelated or future revisions fail. Duplicate ACKs are harmless. ACK and withdrawal release retained business bytes, while command identity, digest, receipt, and tombstone remain permanently reserved. No TTL or automatic identity pruning can let an old command execute again. Query returns receipts, not retained payloads.
+
+| Budget | Limit and behavior |
+| --- | --- |
+| Payload / context | 256 KiB / 16 KiB per envelope; empty byte fields are valid |
+| Pull page | 1–64 entries, at most 1 MiB counted as payload + context + 1 KiB framing/identity allowance per entry |
+| Connect messages | 2 MiB request/message limit for relay routes and responses, allowing protobuf and JSON base64 framing; decode element budget 4 MiB |
+| Retained command identities | 100,000 per database, including ACKed commands and withdrawal-first tombstones; exhausted capacity rejects new IDs but permits retry/ACK/withdraw of existing IDs |
+| Retained business bytes | 256 MiB per database; released by ACK/withdraw; excludes SQL/index/file overhead |
+
+These are admission and buffering bounds, not measured throughput or physical database-size claims. Pull selects at most 65 small candidate rows before loading only the byte-bounded page. It never materializes the whole backlog. Durable receipts are not stored in a second database or process-local queue.
+
+`RelayPuller::new(client, target)` uses the supplied platform client (`Client::peer` for configured HTTPS, or a local HTTP/IPC client) to initiate outbound requests. `next_page()` waits for a nonempty page, polling every 250 ms while idle with a five-second RPC timeout; calls are serialized and there is no background task or delivery queue. Failed calls surface to the host without advancing the cursor. It restarts at zero after each complete pass, so missing ACKs are redelivered. `acknowledge()` is explicit. `close()` cancels requests, idle sleeps, and queued readers without ACKing or withdrawing anything; reconnect starts at zero. Use `Client::independent()` when another service must retain its own lifetime on the same transport. HTTP close does not imply a remote execution/cleanup acknowledgement.
+
+The relay contracts are in `crates/weft-storage/tests/relay.rs` and `crates/weft-core/tests/relay.rs`. They cover real SQLite persistence/reopen, generated Connect HTTP, byte and entry pagination, digest/target isolation, withdrawal-first tombstones, stale ACKs, byte reclamation without identity loss, and puller cancellation/reconnect. The storage race test launches separate OS processes with independent pools, synchronizes their start, and competes on matching/conflicting submits and withdrawal. Live PostgreSQL uses the same persistence/pagination/process and HTTP contracts, explicitly ignored unless selected with an isolated database:
+
+```sh
+cargo test -p weft-storage --test relay --locked
+cargo test -p weft-core --test relay --locked
+# Set WEFT_TEST_DATABASE_URL to a fresh isolated PostgreSQL database, then run sequentially:
+cargo test -p weft-storage --features postgres --test relay postgres_relay_persistence_pagination_and_cross_process_contract --locked -- --ignored --exact
+cargo test -p weft-core --features postgres --test relay postgres_http_durable_delivery_restart_withdrawal_and_target_contract --locked -- --ignored --exact
+```
+
+The ignored `relay_subprocess_worker` is invoked only by its parent contract, not as a standalone suite. Protocol generation or compilation alone is not evidence of PostgreSQL, HTTP, browser, or product execution acceptance.
 
 ## Items and files
 

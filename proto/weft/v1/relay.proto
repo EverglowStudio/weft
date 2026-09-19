@@ -1,0 +1,60 @@
+syntax = "proto3";
+package weft.relay.v1;
+
+// Authenticated hosts expose delivery within their configured data domain.
+// No method accepts a forwarding URL or interprets application command bytes.
+service RelayService {
+  rpc Submit(RelayEnvelope) returns (RelayReceipt);
+  rpc Query(RelayCommand) returns (RelayReceipt);
+  rpc Pull(PullRelay) returns (RelayPage);
+  rpc Acknowledge(AcknowledgeRelay) returns (RelayReceipt);
+  rpc Withdraw(RelayCommand) returns (RelayReceipt);
+}
+
+message RelayTarget {
+  string app_id = 1;
+  string workspace_id = 2;
+  string node_id = 3;
+}
+message RelayCommand {
+  RelayTarget target = 1;
+  string command_id = 2;
+  // 32-byte BLAKE3 of the canonical, length-prefixed v1 envelope.
+  bytes digest = 3;
+}
+message RelayEnvelope {
+  RelayCommand command = 1;
+  bytes context = 2;
+  bytes payload = 3;
+}
+message RelayReceipt {
+  RelayCommand command = 1;
+  uint64 sequence = 2;
+  uint64 revision = 3;
+  // This stops relay forwarding; it is not an execution owner's withdrawal verdict.
+  bool withdrawn = 4;
+  uint64 acknowledged_revision = 5;
+}
+message RelayBody {
+  bytes context = 1;
+  bytes payload = 2;
+}
+message RelayDelivery {
+  RelayReceipt receipt = 1;
+  // Absent for permanent withdrawal tombstones.
+  RelayBody body = 2;
+}
+message PullRelay {
+  RelayTarget target = 1;
+  uint64 after = 2;
+  uint32 limit = 3;
+}
+message RelayPage {
+  repeated RelayDelivery entries = 1;
+  uint64 through = 2;
+  bool has_more = 3;
+}
+message AcknowledgeRelay {
+  RelayCommand command = 1;
+  uint64 revision = 2;
+}
