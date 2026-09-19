@@ -136,15 +136,12 @@ No production body reference or Item schema4 integration is implied.
 ## Centralized verification commands
 
 Run these only while holding the parent agent's build/measurement queue. The
-current worktree uses relative paths to the actual pinned main-checkout Loro
-fork because its nested submodule is empty. Check that checkout against the
-worktree's `HEAD:loro` gitlink. On integration under `weft/experiments`, change the
-two dependency paths to `../../loro/crates/loro` and
-`../../loro/crates/fractional_index`; do not change the fork revision. No root
+relative dependencies use this Weft checkout's pinned `loro/` submodule. Check
+that checkout against `HEAD:loro`; do not change the fork revision. No root
 Cargo file or production crate needs editing.
 
 ```sh
-cd $WORKSPACE/.worktrees/weft-p03/experiments/organization-shards
+cd $WORKSPACE/weft/experiments/organization-shards
 export CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0
 export CARGO_TARGET_DIR=$WORKSPACE/weft-demo/target
 
