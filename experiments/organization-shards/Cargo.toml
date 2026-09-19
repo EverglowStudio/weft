@@ -1,0 +1,37 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "organization-shards"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+publish = false
+
+[dependencies]
+loro = { path = "../../loro/crates/loro", default-features = false }
+fractional_index = { package = "loro_fractional_index", path = "../../loro/crates/fractional_index" }
+sea-orm = { version = "=2.0.2", default-features = false, features = ["macros", "sqlx-sqlite", "sqlx-postgres", "runtime-tokio-rustls", "sqlite-use-returning-for-3_35"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+blake3 = "1"
+sha2 = "0.10"
+unicode-normalization = "0.1"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false
+
+[profile.release]
+debug = 0
+incremental = false
