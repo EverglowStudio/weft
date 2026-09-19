@@ -58,6 +58,43 @@ fn validate_page(key: &ItemSpaceKey, limit: u32) -> ItemResult<()> {
         Ok(())
     }
 }
+
+fn ordered_cursor(
+    key: &ItemSpaceKey,
+    parent: &str,
+    position: &str,
+    id: &str,
+) -> ItemResult<String> {
+    serde_json::to_string(&(key, "ordered_children", parent, position, id))
+        .map_err(|_| ItemError::InvalidPage)
+}
+
+fn decode_ordered_cursor(
+    key: &ItemSpaceKey,
+    parent: &str,
+    after: &str,
+) -> ItemResult<Option<(Vec<u8>, Vec<u8>)>> {
+    if after.is_empty() {
+        return Ok(None);
+    }
+    // A 4096-byte canonical key uses 8192 hex bytes, plus escaped scope/anchor fields.
+    if after.len() > 12 * 1024 {
+        return Err(ItemError::InvalidPage);
+    }
+    let (scope, direction, saved_parent, position, id): (
+        ItemSpaceKey,
+        String,
+        String,
+        String,
+        String,
+    ) = serde_json::from_str(after).map_err(|_| ItemError::InvalidPage)?;
+    if &scope != key || direction != "ordered_children" || saved_parent != parent {
+        return Err(ItemError::InvalidPage);
+    }
+    let position = crdt::position(&position)?.as_bytes().to_vec();
+    let id = crdt::edge_id(&id).map_err(|_| ItemError::InvalidPage)?;
+    Ok(Some((position, crdt::edge_sort(id))))
+}
 fn file(
     hash: Option<String>,
     size: Option<i64>,
@@ -194,7 +231,12 @@ impl Store {
         if let Some(id) = anchor {
             crdt::node_id(id)?;
         }
-        let after_id = decode_cursor(key, direction, anchor, after)?;
+        let ordered = direction == "children" && anchor.is_some();
+        let (after_id, after_order) = if let Some(parent) = anchor.filter(|_| ordered) {
+            (String::new(), decode_ordered_cursor(key, parent, after)?)
+        } else {
+            (decode_cursor(key, direction, anchor, after)?, None)
+        };
         let mut query = Query::select();
         // Explicit columns guarantee that directory reads never fetch body/properties or a CRDT checkpoint.
         for column in [
@@ -231,10 +273,34 @@ impl Store {
                         .add(eq_col("e", neighbor_column, "i", "item_id")),
                 )
                 .and_where(col("e", anchor_column).eq(anchor))
-                .and_where(col("e", "visible").eq(true))
-                .and_where(col("e", "edge_id").gt(after_id))
-                .order_by((Alias::new("e"), Alias::new("edge_id")), Order::Asc);
-            for column in ["edge_id", "parent_id", "child_id", "properties"] {
+                .and_where(col("e", "visible").eq(true));
+            if ordered {
+                if let Some((position, edge_sort)) = after_order {
+                    query
+                        .and_where(
+                            col("e", "position_prefix").gte(crdt::position_prefix(&position)),
+                        )
+                        .cond_where(
+                            Cond::any()
+                                .add(col("e", "position").gt(position.clone()))
+                                .add(
+                                    Cond::all()
+                                        .add(col("e", "position").eq(position))
+                                        .add(col("e", "edge_sort").gt(edge_sort)),
+                                ),
+                        );
+                }
+                // Prefix order is equivalent to full byte order. Only a shared prefix group
+                // needs the full position and immutable ID tie-breaker; long keys stay unindexed.
+                for column in ["position_prefix", "position", "edge_sort"] {
+                    query.order_by((Alias::new("e"), Alias::new(column)), Order::Asc);
+                }
+            } else {
+                query
+                    .and_where(col("e", "edge_id").gt(after_id))
+                    .order_by((Alias::new("e"), Alias::new("edge_id")), Order::Asc);
+            }
+            for column in ["edge_id", "parent_id", "child_id", "properties", "position"] {
                 query.expr_as(col("e", column), Alias::new(format!("edge_{column}")));
             }
         } else {
@@ -260,7 +326,15 @@ impl Store {
             let item = summary(&row)?;
             let edge = if anchor.is_some() {
                 let id: String = row.try_get("", "edge_edge_id")?;
-                through = encode_cursor(key, direction, anchor, &id)?;
+                let position =
+                    loro::GraphPosition::try_from_bytes(row.try_get("", "edge_position")?)
+                        .map_err(|_| ItemError::Schema)?
+                        .to_string();
+                through = if ordered {
+                    ordered_cursor(key, anchor.ok_or(ItemError::InvalidPage)?, &position, &id)?
+                } else {
+                    encode_cursor(key, direction, anchor, &id)?
+                };
                 let properties: ItemProperties =
                     serde_json::from_str(&row.try_get::<String>("", "edge_properties")?)
                         .map_err(|_| ItemError::Schema)?;
@@ -269,6 +343,7 @@ impl Store {
                     id,
                     parent: row.try_get("", "edge_parent_id")?,
                     child: row.try_get("", "edge_child_id")?,
+                    position,
                     alive: true,
                     visible: true,
                     properties,

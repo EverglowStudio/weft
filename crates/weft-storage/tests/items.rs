@@ -25,6 +25,7 @@ fn create(temp: &str, kind: ItemKind) -> ItemMutation {
 }
 fn link(temp: &str, parent: ItemRef, child: ItemRef) -> ItemMutation {
     ItemMutation::Link {
+        order: ItemOrderTarget::End,
         temp_id: temp.into(),
         parent,
         child,

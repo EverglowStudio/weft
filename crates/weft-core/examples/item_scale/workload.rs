@@ -35,6 +35,7 @@ fn create(
 
 fn link(name: &str, parent: ItemRef, child: ItemRef) -> ItemMutation {
     ItemMutation::Link {
+        order: ItemOrderTarget::End,
         temp_id: name.into(),
         parent,
         child,
@@ -281,6 +282,7 @@ impl Seed {
             .collect();
         let mut seen_edges = BTreeSet::new();
         let mut seen_items = BTreeSet::new();
+        let mut previous_order = None;
         let mut cursor = "";
         require(
             pages.len() == expected.len().div_ceil(PAGE_SIZE as usize).max(1),
@@ -307,6 +309,19 @@ impl Seed {
                     .edges
                     .get(&edge.id)
                     .ok_or_else(|| std::io::Error::other("unexpected edge"))?;
+                if !parents {
+                    let (counter, peer) = edge.id.split_once('@').ok_or("invalid edge ID")?;
+                    let order = (
+                        edge.position.as_str(),
+                        peer.parse::<u64>()?,
+                        counter.parse::<u32>()?,
+                    );
+                    require(
+                        previous_order.is_none_or(|previous| previous < order),
+                        "children are not in fractional position / numeric EdgeId order",
+                    )?;
+                    previous_order = Some(order);
+                }
                 let neighbor = if parents { &edge.parent } else { &edge.child };
                 require(
                     pair == &(edge.parent.clone(), edge.child.clone())

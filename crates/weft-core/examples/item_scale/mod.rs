@@ -139,22 +139,63 @@ async fn sample_workload(
         "middle page differs from complete traversal",
     )?;
     let children_pages = pages.len();
+    let original_first = first.entries[0]
+        .edge
+        .as_ref()
+        .ok_or("missing first edge")?
+        .id
+        .clone();
+    let last_edge = pages
+        .last()
+        .and_then(|page| page.entries.last())
+        .and_then(|entry| entry.edge.as_ref())
+        .ok_or("missing last edge")?
+        .id
+        .clone();
     drop(pages);
     drop(first);
     drop(middle);
+
+    let request = fixture.edit(
+        "reorder",
+        &fixture.state.applied_version,
+        ItemMutation::ReorderEdge {
+            edge_id: last_edge.clone(),
+            order: ItemOrderTarget::Start,
+        },
+    );
+    let reordered = timed(phases, "reorder_edge", client.item_apply(request)).await?;
+    receipt(&reordered, fixture.state.head)?;
+    let reordered_page = timed(
+        phases,
+        "children_after_reorder",
+        client.item_children(fixture.list(&fixture.root, String::new())),
+    )
+    .await?;
+    require(
+        reordered_page.entries[0]
+            .edge
+            .as_ref()
+            .is_some_and(|e| e.id == last_edge)
+            && reordered_page.entries[1]
+                .edge
+                .as_ref()
+                .is_some_and(|e| e.id == original_first),
+        "reorder did not change the SQL sequence",
+    )?;
 
     let mut document = fixture.document.clone();
     document.summary.title = "Document after title edit".into();
     let request = fixture.edit(
         "edit-title",
-        &fixture.state.applied_version,
+        &reordered.state.applied_version,
         ItemMutation::SetTitle {
             item: ItemRef::Id(document.summary.id.clone()),
             title: document.summary.title.clone(),
         },
     );
     let title = timed(phases, "edit_title", client.item_apply(request)).await?;
-    receipt(&title, fixture.state.head)?;
+    receipt(&title, reordered.state.head)?;
     fixture.verify_state(&title.state)?;
     require(
         client.item_get(fixture.get(&document.summary.id)).await? == document,
@@ -285,6 +326,13 @@ async fn sample_workload(
         source_pages == target_pages,
         "replicas disagree on directory projection",
     )?;
+    require(
+        source_pages[0].entries[0]
+            .edge
+            .as_ref()
+            .is_some_and(|e| e.id == last_edge),
+        "reordered sequence did not survive reopen and replication",
+    )?;
     fixture
         .verify_extra_relations(&source_http, &document)
         .await?;
@@ -306,7 +354,8 @@ async fn sample_workload(
             "title_and_body_exact": true, "file_descriptor_exact": true,
             "reopen_persisted": true, "first_edit_after_reopen": true,
             "imports_durable_applied": true, "pending_zero": true,
-            "causal_convergence": true, "projection_convergence": true
+            "causal_convergence": true, "projection_convergence": true,
+            "order_persisted_and_converged": true
         }),
     ))
 }
@@ -350,7 +399,7 @@ fn protocol(size: usize) -> Value {
         "file_hash": "valid BLAKE3 fixture hash; descriptor only, no CAS readiness claim",
         "children_page_limit": PAGE_SIZE, "raw_page_batch_limit": RAW_PAGE_BATCHES,
         "raw_bytes_unit": "sum of returned Loro update blob lengths; excludes HTTP/Connect framing",
-        "edits_after_seed": 3, "reopens": 1, "owner_instances": 3, "max_live_owners": 2,
+        "edits_after_seed": 4, "reopens": 1, "owner_instances": 3, "max_live_owners": 2,
         "direct_clients": 2, "http_clients": 2, "http_servers": 2, "watches": 0,
         "runtime_worker_threads": 2,
         "local_transport": "typed direct Client -> Owner actor -> SQLite",
@@ -359,7 +408,7 @@ fn protocol(size: usize) -> Value {
         "catchup_excludes": "background pairing/reconnect/retry, TLS/WAN, file contents",
         "cache_conditions": "fresh Owner at sample start; seed-warmed local queries/edits; new Owner before reopen_get and reopen_first_edit; middle-page cursor obtained by preceding full traversal; OS caches are not flushed",
         "phase_order": ["source_open", "seed", "children_first_page", "children_keyset_all",
-            "children_middle_page", "edit_title", "edit_body", "source_close", "source_reopen",
+            "children_middle_page", "reorder_edge", "children_after_reorder", "edit_title", "edit_body", "source_close", "source_reopen",
             "reopen_get", "reopen_first_edit", "target_open", "http_ready", "http_raw_catchup", "final_close"]
     })
 }
@@ -388,6 +437,8 @@ pub async fn run() -> Result<()> {
                 "children_first_page": "one direct item_children with empty cursor, until SQL summary page is returned",
                 "children_keyset_all": "first direct item_children through final has_more=false; includes cursor handling and collecting every page; starts from empty cursor again",
                 "children_middle_page": "one direct item_children using the actual preceding cursor for floor(size/2/page_limit); follows full traversal; excludes cursor discovery",
+                "reorder_edge": "one direct ReorderEdge moving the last child to Start until durable applied response; excludes edge discovery and validation",
+                "children_after_reorder": "first SQL page after reorder until returned; validation outside timer",
                 "edit_title": "one direct ApplyItems(SetTitle) until durable applied response; request prepared before timer",
                 "edit_body": "one direct ApplyItems(SetBody) until durable applied response; 64 KiB request prepared before timer",
                 "source_close": "close first direct Client then await first Owner::close",

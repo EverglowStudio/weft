@@ -89,6 +89,8 @@ pub struct ItemEdge {
     pub id: String,
     pub parent: String,
     pub child: String,
+    /// Canonical hexadecimal fractional position within this parent's outgoing edges.
+    pub position: String,
     pub alive: bool,
     pub visible: bool,
     pub properties: ItemProperties,
@@ -104,7 +106,9 @@ pub struct ItemEntry {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ItemList {
     pub entries: Vec<ItemEntry>,
-    /// An opaque keyset cursor scoped to this exact space, direction, and parent/child.
+    /// An opaque live keyset cursor scoped to this exact space, direction, and parent/child.
+    /// Children include the last position and immutable ID. Restart after a watch change:
+    /// concurrent reorders can move entries across an already-consumed page boundary.
     pub through: String,
     pub has_more: bool,
 }
@@ -115,6 +119,16 @@ pub enum ItemRef {
     Id(String),
     /// Refers to an earlier Create operation in this same atomic batch.
     Temp(String),
+}
+
+/// A visible gap in one parent's outgoing sequence. Anchors are evaluated only locally.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ItemOrderTarget {
+    Start,
+    End,
+    Before { edge_id: String },
+    After { edge_id: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -157,6 +171,11 @@ pub enum ItemMutation {
         parent: ItemRef,
         child: ItemRef,
         properties: ItemProperties,
+        order: ItemOrderTarget,
+    },
+    ReorderEdge {
+        edge_id: String,
+        order: ItemOrderTarget,
     },
     Unlink {
         edge_id: String,

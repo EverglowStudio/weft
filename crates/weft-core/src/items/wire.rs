@@ -323,10 +323,21 @@ fn edge(value: ItemEdge) -> Result<pb::ItemEdge, ConnectError> {
         alive: value.alive,
         visible: value.visible,
         properties_json: json(&value.properties)?,
+        position: value.position,
         ..Default::default()
     })
 }
 fn from_edge(value: pb::ItemEdge) -> Result<ItemEdge, ConnectError> {
+    if value.position.len() > 8192
+        || value.position.len() % 2 != 0
+        || !value.position.ends_with("80")
+        || !value
+            .position
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+    {
+        return Err(malformed());
+    }
     Ok(ItemEdge {
         id: value.id,
         parent: value.parent,
@@ -334,6 +345,7 @@ fn from_edge(value: pb::ItemEdge) -> Result<ItemEdge, ConnectError> {
         alive: value.alive,
         visible: value.visible,
         properties: parse(&value.properties_json)?,
+        position: value.position,
     })
 }
 impl TryFrom<ItemList> for pb::ItemList {

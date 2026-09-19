@@ -109,7 +109,17 @@ pub(super) async fn project(
                     row.edge_records += 1;
                 }
                 let properties = crdt::properties_json(&value.properties)?;
-                let size = (properties.len() + 192) as i64;
+                let position = crdt::position(&value.position)
+                    .map_err(|_| ItemError::Schema)?
+                    .as_bytes()
+                    .to_vec();
+                let position_prefix = crdt::position_prefix(&position);
+                let edge_sort = crdt::edge_sort(id);
+                let size = (properties.len()
+                    + position.len()
+                    + position_prefix.len()
+                    + edge_sort.len()
+                    + 192) as i64;
                 row.projection_bytes += size;
                 db!(edge::Entity::insert(edge::ActiveModel {
                     app_id: Set(key.app_id.clone()),
@@ -117,6 +127,9 @@ pub(super) async fn project(
                     edge_id: Set(value.id),
                     parent_id: Set(value.parent),
                     child_id: Set(value.child),
+                    position: Set(position),
+                    position_prefix: Set(position_prefix),
+                    edge_sort: Set(edge_sort),
                     alive: Set(value.alive),
                     visible: Set(value.visible),
                     properties: Set(properties),
@@ -131,6 +144,9 @@ pub(super) async fn project(
                     .update_columns([
                         edge::Column::ParentId,
                         edge::Column::ChildId,
+                        edge::Column::Position,
+                        edge::Column::PositionPrefix,
+                        edge::Column::EdgeSort,
                         edge::Column::Alive,
                         edge::Column::Visible,
                         edge::Column::Properties,

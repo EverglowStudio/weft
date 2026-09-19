@@ -6,7 +6,7 @@ use sea_orm::{
     sea_query::{Alias, Index},
 };
 
-pub(super) const SCHEMA_VERSION: i32 = 1;
+pub(super) const SCHEMA_VERSION: i32 = 2;
 
 pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
     let schema = Schema::new(tx.get_database_backend());
@@ -59,7 +59,13 @@ pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
         (
             "weft_item_children",
             "weft_item_edge",
-            vec!["app_id", "workspace_id", "parent_id", "visible", "edge_id"],
+            vec![
+                "app_id",
+                "workspace_id",
+                "parent_id",
+                "visible",
+                "position_prefix",
+            ],
             false,
         ),
         (

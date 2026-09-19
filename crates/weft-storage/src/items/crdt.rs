@@ -1,8 +1,8 @@
 use super::*;
 use loro::{
-    Container, ContainerTrait, EncodedBlobMode, GraphEdgeId, GraphNodeId, Index, LoroDoc,
-    LoroGraph, LoroMap, LoroText, LoroValue, Subscription, ValueOrContainer, VersionVector,
-    event::Diff,
+    Container, ContainerTrait, EncodedBlobMode, GraphEdgeId, GraphNodeId, GraphOrderError,
+    GraphOrderTarget, GraphPosition, Index, LoroDoc, LoroGraph, LoroMap, LoroText, LoroValue,
+    Subscription, ValueOrContainer, VersionVector, event::Diff,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -32,6 +32,42 @@ pub(super) fn edge_id(s: &str) -> ItemResult<GraphEdgeId> {
         return Err(ItemError::InvalidKey);
     }
     Ok(id)
+}
+pub(super) fn edge_sort(id: GraphEdgeId) -> Vec<u8> {
+    let mut bytes = id.peer.to_be_bytes().to_vec();
+    bytes.extend_from_slice(&id.counter.to_be_bytes());
+    bytes
+}
+pub(super) const POSITION_PREFIX_BYTES: usize = 256;
+pub(super) fn position_prefix(position: &[u8]) -> Vec<u8> {
+    position[..position.len().min(POSITION_PREFIX_BYTES)].to_vec()
+}
+pub(super) fn position(hex: &str) -> ItemResult<GraphPosition> {
+    let position = GraphPosition::try_from_hex(hex).map_err(|_| ItemError::InvalidPage)?;
+    if position.to_string() != hex {
+        return Err(ItemError::InvalidPage);
+    }
+    Ok(position)
+}
+fn order_target(order: &ItemOrderTarget) -> ItemResult<GraphOrderTarget> {
+    Ok(match order {
+        ItemOrderTarget::Start => GraphOrderTarget::Start,
+        ItemOrderTarget::End => GraphOrderTarget::End,
+        ItemOrderTarget::Before { edge_id: id } => GraphOrderTarget::Before(edge_id(id)?),
+        ItemOrderTarget::After { edge_id: id } => GraphOrderTarget::After(edge_id(id)?),
+    })
+}
+fn order_error(error: GraphOrderError) -> ItemError {
+    match error {
+        GraphOrderError::PositionTooLong => ItemError::Capacity,
+        GraphOrderError::MissingNode
+        | GraphOrderError::EdgeNotVisible
+        | GraphOrderError::AnchorNotVisible => ItemError::NotFound,
+        GraphOrderError::CrossSource | GraphOrderError::InvalidPosition => {
+            ItemError::InvalidMutation
+        }
+        GraphOrderError::Engine(_) => ItemError::Crdt,
+    }
 }
 pub(super) fn validate_text(value: &str, max: usize) -> ItemResult<()> {
     if value.len() > max {
@@ -151,6 +187,7 @@ impl Watch {
                     if let Diff::Graph(diff) = entry.diff {
                         dirty.nodes.extend(diff.nodes.keys().copied());
                         dirty.edges.extend(diff.edges.keys().copied());
+                        dirty.edges.extend(diff.orders.keys().copied());
                     } else {
                         dirty.invalid_root = true;
                     }
@@ -320,6 +357,7 @@ pub(super) fn read_edge(graph: &LoroGraph, id: GraphEdgeId) -> ItemResult<Option
         id: id.to_string(),
         parent: record.source.to_string(),
         child: record.target.to_string(),
+        position: record.position.to_string(),
         alive: record.alive,
         visible: record.visible,
         properties: read_properties(&meta)?,
@@ -375,6 +413,7 @@ pub(super) fn mutate(doc: &LoroDoc, mutations: &[ItemMutation]) -> ItemResult<Cr
                 parent,
                 child,
                 properties,
+                order,
             } => {
                 if !valid_id(temp_id) || edges.contains_key(temp_id) {
                     return Err(ItemError::InvalidMutation);
@@ -382,13 +421,18 @@ pub(super) fn mutate(doc: &LoroDoc, mutations: &[ItemMutation]) -> ItemResult<Cr
                 let parent = resolve(&graph, parent, &nodes)?;
                 let child = resolve(&graph, child, &nodes)?;
                 let id = graph
-                    .create_edge(parent, child)
-                    .map_err(|_| ItemError::Crdt)?;
+                    .create_edge_at(parent, child, order_target(order)?)
+                    .map_err(order_error)?;
                 write_properties(
                     &graph.edge_meta(id).map_err(|_| ItemError::Crdt)?,
                     properties,
                 )?;
                 edges.insert(temp_id.clone(), id.to_string());
+            }
+            ItemMutation::ReorderEdge { edge_id: id, order } => {
+                graph
+                    .reorder_edge(edge_id(id)?, order_target(order)?)
+                    .map_err(order_error)?;
             }
             ItemMutation::Unlink { edge_id: id } => {
                 let id = edge_id(id)?;

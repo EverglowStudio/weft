@@ -35,7 +35,7 @@ message SpaceState {
 message ItemFile { string hash = 1; uint64 size = 2; string media_type = 3; }
 message ItemSummary { string id = 1; string kind = 2; string title = 3; ItemFile file = 4; bool alive = 5; }
 message Item { ItemSummary summary = 1; string properties_json = 2; optional string body = 3; }
-message ItemEdge { string id = 1; string parent = 2; string child = 3; bool alive = 4; bool visible = 5; string properties_json = 6; }
+message ItemEdge { string id = 1; string parent = 2; string child = 3; bool alive = 4; bool visible = 5; string properties_json = 6; string position = 7; }
 message ItemEntry { ItemSummary item = 1; ItemEdge edge = 2; }
 message ItemList { repeated ItemEntry entries = 1; string through = 2; bool has_more = 3; }
 message ListRequest { ItemSpaceKey space = 1; string item_id = 2; string after = 3; uint32 limit = 4; }

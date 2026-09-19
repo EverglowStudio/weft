@@ -102,6 +102,7 @@ fn temp(id: &str) -> ItemRef {
 }
 fn link(id: &str, parent: ItemRef, child: ItemRef) -> ItemMutation {
     ItemMutation::Link {
+        order: ItemOrderTarget::End,
         temp_id: id.into(),
         parent,
         child,

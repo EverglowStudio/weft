@@ -99,6 +99,11 @@ pub(super) mod edge {
         pub edge_id: String,
         pub parent_id: String,
         pub child_id: String,
+        pub position: Vec<u8>,
+        /// Bounded B-tree key; full positions can exceed PostgreSQL's index tuple limit.
+        pub position_prefix: Vec<u8>,
+        /// Big-endian peer then counter, matching Loro's immutable EdgeId order.
+        pub edge_sort: Vec<u8>,
         pub alive: bool,
         pub visible: bool,
         #[sea_orm(column_type = "Text")]
