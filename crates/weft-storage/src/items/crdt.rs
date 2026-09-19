@@ -1,8 +1,8 @@
 use super::*;
 use loro::{
     Container, ContainerTrait, EncodedBlobMode, GraphEdgeId, GraphNodeId, GraphOrderError,
-    GraphOrderTarget, GraphPosition, Index, LoroDoc, LoroGraph, LoroMap, LoroText, LoroValue,
-    Subscription, ValueOrContainer, VersionVector, event::Diff,
+    GraphOrderTarget, GraphPosition, Index, LoroDoc, LoroGraph, LoroMap, LoroValue, Subscription,
+    ValueOrContainer, VersionVector, event::Diff,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -254,12 +254,6 @@ fn property_map(meta: &LoroMap) -> ItemResult<LoroMap> {
         _ => Err(ItemError::Schema),
     }
 }
-fn text(meta: &LoroMap) -> ItemResult<LoroText> {
-    match meta.get("body") {
-        Some(ValueOrContainer::Container(Container::Text(text))) => Ok(text),
-        _ => Err(ItemError::Schema),
-    }
-}
 fn write_properties(meta: &LoroMap, values: &ItemProperties) -> ItemResult<()> {
     properties_json(values)?;
     let props = meta
@@ -308,21 +302,17 @@ pub(super) fn read_item(graph: &LoroGraph, id: GraphNodeId) -> ItemResult<Option
         return Ok(None);
     };
     let meta = graph.node_meta(id).map_err(|_| ItemError::Crdt)?;
-    check_keys(&meta, &["kind", "title", "properties", "body", "file"])?;
+    check_keys(&meta, &["kind", "title", "properties", "body_ref", "file"])?;
     let kind = parse_kind(&scalar_string(&meta, "kind")?.ok_or(ItemError::Schema)?)?;
     let title = scalar_string(&meta, "title")?.ok_or(ItemError::Schema)?;
     validate_text(&title, MAX_ITEM_TITLE_BYTES)?;
     let properties = read_properties(&meta)?;
-    let body = if kind == ItemKind::Document {
-        let body = text(&meta)?.to_string();
-        validate_text(&body, MAX_ITEM_BODY_BYTES)?;
-        Some(body)
-    } else {
-        if meta.get("body").is_some() {
-            return Err(ItemError::Schema);
-        }
-        None
-    };
+    let body_ref = scalar_string(&meta, "body_ref")?;
+    if (kind == ItemKind::Document && body_ref.as_deref() != Some(id.to_string().as_str()))
+        || (kind != ItemKind::Document && body_ref.is_some())
+    {
+        return Err(ItemError::Schema);
+    }
     let file = if kind == ItemKind::File {
         let file: ItemFile =
             serde_json::from_str(&scalar_string(&meta, "file")?.ok_or(ItemError::Schema)?)
@@ -344,7 +334,7 @@ pub(super) fn read_item(graph: &LoroGraph, id: GraphNodeId) -> ItemResult<Option
             alive: record.alive,
         },
         properties,
-        body,
+        body_ref,
     }))
 }
 pub(super) fn read_edge(graph: &LoroGraph, id: GraphEdgeId) -> ItemResult<Option<ItemEdge>> {
@@ -376,16 +366,13 @@ pub(super) fn mutate(doc: &LoroDoc, mutations: &[ItemMutation]) -> ItemResult<Cr
                 kind,
                 title,
                 properties,
-                body,
                 file,
             } => {
                 if !valid_id(temp_id) || nodes.contains_key(temp_id) {
                     return Err(ItemError::InvalidMutation);
                 }
                 validate_text(title, MAX_ITEM_TITLE_BYTES)?;
-                if (*kind != ItemKind::Document && body.is_some())
-                    || (*kind == ItemKind::File) != file.is_some()
-                {
+                if (*kind == ItemKind::File) != file.is_some() {
                     return Err(ItemError::InvalidMutation);
                 }
                 let id = graph.create_node().map_err(|_| ItemError::Crdt)?;
@@ -396,11 +383,7 @@ pub(super) fn mutate(doc: &LoroDoc, mutations: &[ItemMutation]) -> ItemResult<Cr
                     .map_err(|_| ItemError::Crdt)?;
                 write_properties(&meta, properties)?;
                 if *kind == ItemKind::Document {
-                    let body = body.as_deref().unwrap_or("");
-                    validate_text(body, MAX_ITEM_BODY_BYTES)?;
-                    meta.insert_container("body", LoroText::new())
-                        .map_err(|_| ItemError::Crdt)?
-                        .insert(0, body)
+                    meta.insert("body_ref", id.to_string())
                         .map_err(|_| ItemError::Crdt)?;
                 }
                 if let Some(file) = file {
@@ -484,24 +467,6 @@ pub(super) fn mutate(doc: &LoroDoc, mutations: &[ItemMutation]) -> ItemResult<Cr
                 } else {
                     properties.delete(key).map_err(|_| ItemError::Crdt)?;
                 }
-            }
-            ItemMutation::SetBody { item, body } => {
-                validate_text(body, MAX_ITEM_BODY_BYTES)?;
-                let meta = graph
-                    .node_meta(resolve(&graph, item, &nodes)?)
-                    .map_err(|_| ItemError::Crdt)?;
-                if scalar_string(&meta, "kind")?.as_deref() != Some("document") {
-                    return Err(ItemError::InvalidMutation);
-                }
-                text(&meta)?
-                    .update(
-                        body,
-                        loro::UpdateOptions {
-                            timeout_ms: Some(200.0),
-                            ..Default::default()
-                        },
-                    )
-                    .map_err(|_| ItemError::Crdt)?;
             }
             ItemMutation::SetFile { item, file } => {
                 let meta = graph

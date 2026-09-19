@@ -15,7 +15,7 @@ fn create(size: u64) -> ItemMutation {
         kind: ItemKind::File,
         title: "metadata only".into(),
         properties: Default::default(),
-        body: None,
+
         file: Some(ItemFile {
             hash: "a".repeat(64),
             size,

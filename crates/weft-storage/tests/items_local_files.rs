@@ -26,7 +26,7 @@ async fn stores(url: &str) -> (Store, Store, ItemSpaceKey, String, ItemFile) {
                 kind: ItemKind::File,
                 title: "file".into(),
                 properties: Default::default(),
-                body: None,
+
                 file: Some(file.clone()),
             }],
         )

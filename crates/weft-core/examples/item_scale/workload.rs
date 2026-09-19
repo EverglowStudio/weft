@@ -11,24 +11,19 @@ pub(super) struct Seed {
     pub root: String,
     pub alternates: [String; 2],
     pub document: Item,
+    pub body: ItemBodySnapshot,
     pub file: Item,
     pub state: ItemSpaceState,
     items: BTreeMap<String, ItemSummary>,
     edges: BTreeMap<String, (String, String)>,
 }
 
-fn create(
-    name: &str,
-    kind: ItemKind,
-    body: Option<String>,
-    file: Option<ItemFile>,
-) -> ItemMutation {
+fn create(name: &str, kind: ItemKind, file: Option<ItemFile>) -> ItemMutation {
     ItemMutation::Create {
         temp_id: name.into(),
         kind,
         title: name.into(),
         properties: BTreeMap::new(),
-        body,
         file,
     }
 }
@@ -56,6 +51,108 @@ pub(super) fn receipt(value: &ItemMutationResult, previous_head: u64) -> Result<
     )
 }
 
+pub(super) fn body_receipt(value: &ItemBodyMutationResult, previous_head: u64) -> Result<()> {
+    require(
+        value.receipt.durable
+            && value.receipt.applied
+            && !value.receipt.duplicate
+            && value.receipt.sequence == value.snapshot.state.head
+            && value.snapshot.state.head == previous_head + 1
+            && value.snapshot.state.pending == 0
+            && value.snapshot.state.availability == ItemBodyAvailability::Ready,
+        "body mutation was not a fresh durable applied batch",
+    )
+}
+
+pub(super) fn same_body(actual: &ItemBodySnapshot, expected: &ItemBodySnapshot) -> Result<()> {
+    require(
+        actual.state.key == expected.state.key
+            && actual.text == expected.text
+            && actual.state.head == expected.state.head
+            && actual.state.applied_version == expected.state.applied_version
+            && actual.state.pending == 0
+            && actual.state.availability == ItemBodyAvailability::Ready,
+        "body contents or causal history differ",
+    )
+}
+
+pub(super) async fn catch_up_body(
+    source: &Client,
+    target: &Client,
+    expected: &ItemBodySnapshot,
+) -> Result<serde_json::Value> {
+    let key = &expected.state.key;
+    let mut through = 0;
+    let mut pages = 0;
+    let mut raw_bytes = 0usize;
+    let mut seen = BTreeSet::new();
+    while through < expected.state.head {
+        let page = source
+            .item_body_page(PageItemBody {
+                key: key.clone(),
+                after: through,
+                limit: super::RAW_PAGE_BATCHES,
+            })
+            .await?;
+        require(
+            page.state == expected.state
+                && !page.entries.is_empty()
+                && page.entries.len() <= super::RAW_PAGE_BATCHES as usize,
+            "invalid stable body page",
+        )?;
+        let mut entries = Vec::new();
+        let mut ids = Vec::new();
+        for (index, batch) in page.entries.into_iter().enumerate() {
+            require(
+                batch.key == *key
+                    && batch.schema_version == 1
+                    && batch.sequence == through + index as u64 + 1
+                    && seen.insert(batch.batch_id.clone()),
+                "body page context or sequence differs",
+            )?;
+            raw_bytes += batch.bytes.len();
+            ids.push(batch.batch_id.clone());
+            entries.push(ItemBodyImport {
+                key: batch.key,
+                schema_version: batch.schema_version,
+                batch_id: batch.batch_id,
+                bytes: batch.bytes,
+            });
+        }
+        require(
+            page.through == through + entries.len() as u64 && page.through <= expected.state.head,
+            "invalid body source cursor",
+        )?;
+        let imported = target
+            .item_body_import_many(ImportItemBody {
+                key: key.clone(),
+                entries,
+            })
+            .await?;
+        require(
+            imported.state.key == *key
+                && imported.state.pending == 0
+                && imported.receipts.len() == ids.len(),
+            "invalid body import result",
+        )?;
+        for (receipt, id) in imported.receipts.iter().zip(ids) {
+            require(
+                receipt.batch_id == id && receipt.durable && receipt.applied && !receipt.duplicate,
+                "body import was not durably applied",
+            )?;
+        }
+        through = page.through;
+        pages += 1;
+    }
+    require(
+        seen.len() as u64 == expected.state.head,
+        "body history omitted batches",
+    )?;
+    Ok(
+        serde_json::json!({"pages": pages, "batches": seen.len(), "raw_bytes": raw_bytes, "through": through}),
+    )
+}
+
 fn created(map: &BTreeMap<String, String>, name: &str) -> Result<String> {
     map.get(name)
         .cloned()
@@ -73,9 +170,9 @@ pub(super) async fn seed(client: &Client, size: usize) -> Result<Seed> {
             command_id: "seed-roots".into(),
             expected_version: Some(vec![]),
             mutations: vec![
-                create("wide", ItemKind::Folder, None, None),
-                create("alternate-a", ItemKind::Folder, None, None),
-                create("alternate-b", ItemKind::Folder, None, None),
+                create("wide", ItemKind::Folder, None),
+                create("alternate-a", ItemKind::Folder, None),
+                create("alternate-b", ItemKind::Folder, None),
                 link(
                     "cycle-a-b",
                     ItemRef::Temp("alternate-a".into()),
@@ -133,12 +230,12 @@ pub(super) async fn seed(client: &Client, size: usize) -> Result<Seed> {
         let mut mutations = Vec::with_capacity((end - start) * 2);
         for index in start..end {
             let name = format!("child-{index:05}");
-            let (kind, text, description) = match index {
-                0 => (ItemKind::Document, Some(body.clone()), None),
-                1 => (ItemKind::File, None, Some(file.clone())),
-                _ => (ItemKind::Folder, None, None),
+            let (kind, description) = match index {
+                0 => (ItemKind::Document, None),
+                1 => (ItemKind::File, Some(file.clone())),
+                _ => (ItemKind::Folder, None),
             };
-            mutations.push(create(&name, kind, text, description));
+            mutations.push(create(&name, kind, description));
             mutations.push(link(
                 &name,
                 ItemRef::Id(root.clone()),
@@ -172,7 +269,7 @@ pub(super) async fn seed(client: &Client, size: usize) -> Result<Seed> {
                 special.push(Item {
                     summary: summary.clone(),
                     properties: BTreeMap::new(),
-                    body: (index == 0).then(|| body.clone()),
+                    body_ref: (index == 0).then(|| id.clone()),
                 });
             }
             edges.insert(
@@ -214,11 +311,36 @@ pub(super) async fn seed(client: &Client, size: usize) -> Result<Seed> {
             (parent.clone(), child.clone()),
         );
     }
+    let body_key = ItemBodyKey {
+        space: key.clone(),
+        item_id: document.summary.id.clone(),
+    };
+    let empty = client.item_body_get(body_key.clone()).await?;
+    require(
+        empty.state.head == 1
+            && empty.text.as_deref() == Some("")
+            && empty.state.availability == ItemBodyAvailability::Ready,
+        "new document body was not initialized",
+    )?;
+    let seeded_body = client
+        .item_body_edit(EditItemBody {
+            key: body_key,
+            command_id: "seed-body".into(),
+            expected_version: Some(empty.state.applied_version),
+            text: body.clone(),
+        })
+        .await?;
+    body_receipt(&seeded_body, empty.state.head)?;
+    require(
+        seeded_body.snapshot.text.as_deref() == Some(body.as_str()),
+        "seed body differs from deterministic fixture",
+    )?;
     Ok(Seed {
         key,
         root,
         alternates,
         document,
+        body: seeded_body.snapshot,
         file,
         state: value.state,
         items,
@@ -227,6 +349,12 @@ pub(super) async fn seed(client: &Client, size: usize) -> Result<Seed> {
 }
 
 impl Seed {
+    pub fn body_key(&self) -> ItemBodyKey {
+        ItemBodyKey {
+            space: self.key.clone(),
+            item_id: self.document.summary.id.clone(),
+        }
+    }
     pub fn get(&self, id: &str) -> GetItem {
         GetItem {
             space: self.key.clone(),

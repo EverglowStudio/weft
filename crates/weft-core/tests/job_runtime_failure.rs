@@ -62,11 +62,9 @@ async fn corrupt_job_notifies_host_and_close_preserves_error_after_cleanup() {
     }
     assert_eq!(
         owner
-            .doc_query(weft_core::proto::weft::documents::v1::DocumentKey {
+            .item_state(weft_core::items::ItemSpaceKey {
                 app_id: "platform".into(),
                 workspace_id: "failure".into(),
-                document_id: "closed".into(),
-                ..Default::default()
             })
             .await
             .unwrap_err()

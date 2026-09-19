@@ -10,7 +10,10 @@ use std::{
     time::Instant,
 };
 use weft_core::{client::Client, items::*, service::Owner};
-use workload::{BODY_BYTES, CHILDREN_PER_BATCH, PAGE_SIZE, all_children, receipt, seed};
+use workload::{
+    BODY_BYTES, CHILDREN_PER_BATCH, PAGE_SIZE, all_children, body_receipt, catch_up_body, receipt,
+    same_body, seed,
+};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const USAGE: &str = "Usage: item_scale [--size 100|1000|10000] [--samples 1..100] [--warmup 0..10]\nDefaults: --size 100 --samples 1 --warmup 0. Stdout is one JSON report.";
@@ -202,46 +205,62 @@ async fn sample_workload(
         "title edit changed unexpected fields",
     )?;
 
-    let mut body = document
+    same_body(
+        &client.item_body_get(fixture.body_key()).await?,
+        &fixture.body,
+    )?;
+    let mut body = fixture
         .body
+        .text
         .clone()
         .ok_or_else(|| std::io::Error::other("missing seed body"))?;
     body.replace_range(BODY_BYTES - 1.., "!");
-    document.body = Some(body.clone());
-    let request = fixture.edit(
-        "edit-body",
-        &title.state.applied_version,
-        ItemMutation::SetBody {
-            item: ItemRef::Id(document.summary.id.clone()),
-            body,
-        },
-    );
-    let edited = timed(phases, "edit_body", client.item_apply(request)).await?;
-    receipt(&edited, title.state.head)?;
-    fixture.verify_state(&edited.state)?;
+    let request = EditItemBody {
+        key: fixture.body_key(),
+        command_id: "edit-body".into(),
+        expected_version: Some(fixture.body.state.applied_version.clone()),
+        text: body.clone(),
+    };
+    let edited = timed(phases, "edit_body", client.item_body_edit(request)).await?;
+    body_receipt(&edited, fixture.body.state.head)?;
+    require(
+        edited.snapshot.text.as_ref() == Some(&body),
+        "body ACK differs from expected text",
+    )?;
+    same_body(
+        &client.item_body_get(fixture.body_key()).await?,
+        &edited.snapshot,
+    )?;
+    require(
+        client.item_state(fixture.key.clone()).await? == title.state,
+        "body edit changed organization state",
+    )?;
     require(
         client.item_get(fixture.get(&document.summary.id)).await? == document,
-        "body edit differs from expected text",
+        "body edit changed item metadata",
     )?;
     fixture.verify_extra_relations(&client, &document).await?;
 
     timed(phases, "source_close", close_direct(&client, &owner)).await?;
     let reopened = timed(phases, "source_reopen", resources.open(&database)).await?;
     let reopened_client = resources.direct(reopened.clone());
-    let recovered = timed(
-        phases,
-        "reopen_get",
-        reopened_client.item_get(fixture.get(&document.summary.id)),
-    )
+    let recovered = timed(phases, "reopen_get", async {
+        let item = reopened_client
+            .item_get(fixture.get(&document.summary.id))
+            .await?;
+        let body = reopened_client.item_body_get(fixture.body_key()).await?;
+        Ok::<_, Box<dyn Error>>((item, body))
+    })
     .await?;
     require(
-        recovered == document,
+        recovered.0 == document,
         "document did not survive close/reopen",
     )?;
+    same_body(&recovered.1, &edited.snapshot)?;
     document.summary.title = "Document after reopen".into();
     let request = fixture.edit(
         "reopen-edit",
-        &edited.state.applied_version,
+        &title.state.applied_version,
         ItemMutation::SetTitle {
             item: ItemRef::Id(document.summary.id.clone()),
             title: document.summary.title.clone(),
@@ -253,7 +272,7 @@ async fn sample_workload(
         reopened_client.item_apply(request),
     )
     .await?;
-    receipt(&cold, edited.state.head)?;
+    receipt(&cold, title.state.head)?;
     fixture.verify_state(&cold.state)?;
     require(
         reopened_client
@@ -285,11 +304,11 @@ async fn sample_workload(
     })
     .await?;
 
-    let transfer = timed(
-        phases,
-        "http_raw_catchup",
-        http::catch_up(&source_http, &target_http, &cold.state),
-    )
+    let transfer = timed(phases, "http_raw_catchup", async {
+        let organization = http::catch_up(&source_http, &target_http, &cold.state).await?;
+        let body = catch_up_body(&source_http, &target_http, &edited.snapshot).await?;
+        Ok::<_, Box<dyn Error>>(json!({"organization": organization, "body": body}))
+    })
     .await?;
 
     // Full SQL projection/body checks deliberately run after catchup timing.
@@ -317,6 +336,14 @@ async fn sample_workload(
                 .await?
                 == document,
         "replicated document fields/body differ",
+    )?;
+    same_body(
+        &source_http.item_body_get(fixture.body_key()).await?,
+        &edited.snapshot,
+    )?;
+    same_body(
+        &target_http.item_body_get(fixture.body_key()).await?,
+        &edited.snapshot,
     )?;
     let source_pages = all_children(&source_http, &fixture, size).await?;
     let target_pages = all_children(&target_http, &fixture, size).await?;
@@ -394,7 +421,10 @@ fn protocol(size: usize) -> Value {
         "seed_batches": size.div_ceil(CHILDREN_PER_BATCH) + 2,
         "max_mutations_per_seed_batch": CHILDREN_PER_BATCH * 2,
         "document_body_bytes": BODY_BYTES,
-        "body_pattern": "ASCII 0123456789abcdef repeated; SetBody replaces the last byte with !",
+        "body_pattern": "ASCII 0123456789abcdef repeated; EditItemBody replaces the last byte with !",
+        "measurement_contract": "item-scale-independent-bodies-v2",
+        "historical_comparability": "organization/body initialization, reads and raw transfer are separate APIs; do not compare old embedded-body percentages directly",
+        "body_seed_batches": 2,
         "file_descriptor_bytes": 4096, "file_bytes_materialized_or_transferred": 0,
         "file_hash": "valid BLAKE3 fixture hash; descriptor only, no CAS readiness claim",
         "children_page_limit": PAGE_SIZE, "raw_page_batch_limit": RAW_PAGE_BATCHES,
@@ -433,21 +463,21 @@ pub async fn run() -> Result<()> {
             "workload": protocol(options.size),
             "phase_boundaries": {
                 "source_open": "Owner::open on a fresh source SQLite path until success; no seed",
-                "seed": "construct and durably ApplyItems roots/cycle, width batches, extra parents; includes dependent ID bookkeeping and receipt validation",
+                "seed": "construct and durably ApplyItems roots/cycle, width batches, extra parents, then seed independent body; includes automatic body initialization, ID bookkeeping and receipts",
                 "children_first_page": "one direct item_children with empty cursor, until SQL summary page is returned",
                 "children_keyset_all": "first direct item_children through final has_more=false; includes cursor handling and collecting every page; starts from empty cursor again",
                 "children_middle_page": "one direct item_children using the actual preceding cursor for floor(size/2/page_limit); follows full traversal; excludes cursor discovery",
                 "reorder_edge": "one direct ReorderEdge moving the last child to Start until durable applied response; excludes edge discovery and validation",
                 "children_after_reorder": "first SQL page after reorder until returned; validation outside timer",
                 "edit_title": "one direct ApplyItems(SetTitle) until durable applied response; request prepared before timer",
-                "edit_body": "one direct ApplyItems(SetBody) until durable applied response; 64 KiB request prepared before timer",
+                "edit_body": "one direct EditItemBody until durable applied response; 64 KiB request prepared before timer",
                 "source_close": "close first direct Client then await first Owner::close",
                 "source_reopen": "Owner::open on the existing source SQLite path, new Store/cache",
-                "reopen_get": "first item_get on reopened Owner until SQL projection/body returned; no intervening Item call",
+                "reopen_get": "first metadata item_get followed by independent item_body_get on reopened Owner; both SQL reads are timed",
                 "reopen_first_edit": "first ApplyItems on reopened Owner after get; SetTitle, including CRDT restore and SQL write",
                 "target_open": "Owner::open on a separate fresh target SQLite path",
                 "http_ready": "bind/spawn two authenticated loopback servers, create clients, await source and target Item state RPCs",
-                "http_raw_catchup": "source Page(after=0) through final target Import durable/applied ACK; every Page and Import is real HTTP; includes encoding/decoding, cursor/ACK validation; excludes servers/readiness and post-transfer SQL convergence checks",
+                "http_raw_catchup": "organization Page/Import followed by independent BodyPage/BodyImport from source cursor zero; every call uses real HTTP; includes encoding/decoding and cursor/ACK validation; excludes servers/readiness and post-transfer checks",
                 "final_close": "close all clients, cancel/join both HTTP servers, await all Owners closing (first Owner close is idempotent); counter validation and temp directory removal follow timer"
             },
             "sample_results": samples

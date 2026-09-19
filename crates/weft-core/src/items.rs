@@ -1,5 +1,7 @@
 //! Typed Item commands and SQL queries share one actor and one Connect service.
+mod body;
 mod wire;
+pub use body::{EditItemBody, ImportItemBody, ListItemBodies, PageItemBody, SelectItemBody};
 
 use crate::{
     ConnectError,
@@ -65,7 +67,7 @@ pub(crate) fn error(value: ItemError) -> ConnectError {
         NotFound => ConnectError::not_found(value.to_string()),
         Conflict | StaleVersion => ConnectError::aborted(value.to_string()),
         Capacity => ConnectError::resource_exhausted(value.to_string()),
-        Schema | Crdt => ConnectError::failed_precondition(value.to_string()),
+        Schema | Crdt | BodyNotReady => ConnectError::failed_precondition(value.to_string()),
         Database => ConnectError::unavailable("item database operation failed"),
     }
 }
@@ -145,6 +147,20 @@ impl ItemAccess {
                     .await
                     .map_err(error)?
                     .ok_or_else(|| error(ItemError::NotFound))
+            })
+        })
+        .await
+    }
+    pub(crate) async fn item_snapshot(
+        &self,
+        request: GetItem,
+    ) -> Result<ItemSnapshot, ConnectError> {
+        self.submit(false, move |store| {
+            Box::pin(async move {
+                store
+                    .item_snapshot(&request.space, &request.item_id)
+                    .await
+                    .map_err(error)
             })
         })
         .await
@@ -233,14 +249,21 @@ impl ItemAccess {
         Box::pin(async_stream::try_stream! {
             let _guard = guard;
             let mut last = access.item_state(key.clone()).await?;
+            let mut emitted = web_time::Instant::now();
             yield last.clone();
             loop {
+                let remaining = Duration::from_secs(2).saturating_sub(emitted.elapsed());
                 let refresh = tokio::select! { biased;
                     _ = access.stop.cancelled() => break,
+                    _ = crate::sleep(remaining) => false,
                     value = changed.changed() => { if value.is_err() { break; } true },
-                    _ = crate::sleep(Duration::from_secs(2)) => false,
                 };
-                if refresh { last = access.item_state(key.clone()).await?; }
+                if refresh {
+                    let current = access.item_state(key.clone()).await?;
+                    if current == last { continue; }
+                    last = current;
+                }
+                emitted = web_time::Instant::now();
                 yield last.clone();
             }
         })
@@ -257,6 +280,7 @@ macro_rules! owner_method {
 impl Owner {
     owner_method!(item_apply, ApplyItems, ItemMutationResult);
     owner_method!(item_get, GetItem, Item);
+    owner_method!(item_snapshot, GetItem, ItemSnapshot);
     owner_method!(item_children, ListItems, ItemList);
     owner_method!(item_parents, ListItems, ItemList);
     owner_method!(item_state, ItemSpaceKey, ItemSpaceState);
@@ -374,6 +398,13 @@ impl Client {
         apply
     );
     client_method!(item_get, GetItem, Item, get_with_options, get);
+    client_method!(
+        item_snapshot,
+        GetItem,
+        ItemSnapshot,
+        snapshot_with_options,
+        get
+    );
     client_method!(
         item_children,
         ListItems,
@@ -511,8 +542,75 @@ impl pb::ItemService for Handler {
         )
             as ServiceStream<pb::LocalFileState>))
     }
+    handler_method!(body_get, pb::BodyKey, pb::BodySnapshot, item_body_get);
+    handler_method!(
+        body_edit,
+        pb::BodyEditRequest,
+        pb::BodyMutationResult,
+        item_body_edit
+    );
+    handler_method!(
+        body_import_many,
+        pb::BodyImportRequest,
+        pb::BodyImportResult,
+        item_body_import_many
+    );
+    handler_method!(
+        body_page,
+        pb::BodyPageRequest,
+        pb::BodyRawPage,
+        item_body_page
+    );
+    handler_method!(
+        body_selected,
+        pb::BodyListRequest,
+        pb::BodyList,
+        item_body_selected
+    );
+    async fn body_select(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, pb::BodySelectRequest>,
+    ) -> ServiceResult<pb::BodyState> {
+        self.require_local(&ctx)?;
+        Ok(Response::new(
+            self.client(&ctx)
+                .await?
+                .item_body_select(request.to_owned_message().try_into()?)
+                .await?
+                .try_into()?,
+        ))
+    }
+    async fn body_rebuild(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, pb::BodyKey>,
+    ) -> ServiceResult<pb::BodySnapshot> {
+        self.require_local(&ctx)?;
+        Ok(Response::new(
+            self.client(&ctx)
+                .await?
+                .item_body_rebuild(request.to_owned_message().try_into()?)
+                .await?
+                .try_into()?,
+        ))
+    }
+    async fn body_watch(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, pb::BodyKey>,
+    ) -> ServiceResult<ServiceStream<pb::BodySnapshot>> {
+        let mut states = self
+            .client(&ctx)
+            .await?
+            .item_body_watch(request.to_owned_message().try_into()?);
+        Ok(Response::new(Box::pin(async_stream::try_stream! {
+            while let Some(value) = states.next().await { yield pb::BodySnapshot::try_from(value?)?; }
+        }) as ServiceStream<pb::BodySnapshot>))
+    }
     handler_method!(apply, pb::ApplyRequest, pb::MutationResult, item_apply);
     handler_method!(get, pb::ItemKey, pb::Item, item_get);
+    handler_method!(snapshot, pb::ItemKey, pb::ItemSnapshot, item_snapshot);
     handler_method!(children, pb::ListRequest, pb::ItemList, item_children);
     handler_method!(parents, pb::ListRequest, pb::ItemList, item_parents);
     handler_method!(state, pb::ItemSpaceKey, pb::SpaceState, item_state);
@@ -541,8 +639,8 @@ impl pb::ItemService for Handler {
     async fn pair(
         &self,
         ctx: RequestContext,
-        request: ServiceRequest<'_, crate::proto::weft::documents::v1::PairRequest>,
-    ) -> ServiceResult<crate::proto::weft::documents::v1::PeerStatus> {
+        request: ServiceRequest<'_, pb::PairRequest>,
+    ) -> ServiceResult<pb::PeerStatus> {
         self.require_local(&ctx)?;
         Ok(Response::new(
             self.client(&ctx)
@@ -554,8 +652,8 @@ impl pb::ItemService for Handler {
     async fn watch_peer(
         &self,
         ctx: RequestContext,
-        request: ServiceRequest<'_, crate::proto::weft::documents::v1::PeerRequest>,
-    ) -> ServiceResult<ServiceStream<crate::proto::weft::documents::v1::PeerStatus>> {
+        request: ServiceRequest<'_, pb::PeerRequest>,
+    ) -> ServiceResult<ServiceStream<pb::PeerStatus>> {
         self.require_local(&ctx)?;
         Ok(Response::new(
             self.client(&ctx)

@@ -15,21 +15,11 @@ use tracing::{
 };
 use tracing_subscriber::{Layer, Registry, filter::LevelFilter, layer::Context, prelude::*};
 use uniffi_core::async_runtime::CancellationToken;
-use weft_core::{
-    ErrorCode,
-    client::Client,
-    port::Endpoint,
-    proto::weft::documents::v1::{DocumentKey, EditRequest},
-    service::Owner,
-};
+use weft_core::{ErrorCode, client::Client, items::*, port::Endpoint, service::Owner};
 
-fn key() -> DocumentKey {
-    DocumentKey {
-        app_id: "platform".into(),
-        workspace_id: "observability".into(),
-        document_id: "fixture".into(),
-        ..Default::default()
-    }
+mod support;
+fn key() -> ItemSpaceKey {
+    support::space("observability")
 }
 
 #[derive(Debug, PartialEq)]
@@ -170,16 +160,17 @@ impl Capture {
 async fn direct_close_records_local_cleanup_and_releases_a_live_watch() {
     let owner = Owner::open("sqlite::memory:").await.unwrap();
     let client = Client::direct(owner.clone());
+    let body = support::create_document(&client, &key(), "private-command-marker").await;
     client
-        .doc_edit(EditRequest {
-            key: Some(key()).into(),
-            command_id: "private-command-marker".into(),
-            text: "private-document-marker".into(),
-            ..Default::default()
-        })
+        .item_body_edit(support::edit(
+            &body,
+            "private-command-marker",
+            None,
+            "private-document-marker",
+        ))
         .await
         .unwrap();
-    let mut watch = client.doc_watch(key());
+    let mut watch = client.item_watch(key());
     watch.next().await.unwrap().unwrap();
     assert_eq!(client.stats.watches.load(Ordering::Relaxed), 1);
     let capture = Capture::default();
@@ -214,8 +205,8 @@ async fn http_close_records_info_without_remote_ack_or_sensitive_fields() {
         stop.clone(),
     ));
     let client = Client::authenticated_loopback(&url, token).unwrap();
-    client.doc_query(key()).await.unwrap();
-    let mut watch = client.doc_watch(key());
+    client.item_state(key()).await.unwrap();
+    let mut watch = client.item_watch(key());
     watch.next().await.unwrap().unwrap();
     let capture = Capture::default();
     assert!(
@@ -247,7 +238,7 @@ async fn unix_close_has_no_remote_ack_and_does_not_record_socket_path() {
         stop.clone(),
     ));
     let client = Client::unix(path.to_str().unwrap()).unwrap();
-    client.doc_query(key()).await.unwrap();
+    client.item_state(key()).await.unwrap();
     let capture = Capture::default();
     assert!(
         !client
@@ -281,7 +272,7 @@ async fn port_close_observes_cleanup_ack_without_closing_the_endpoint() {
         }
     });
     let client = Client::port(caller.clone());
-    let mut watch = client.doc_watch(key());
+    let mut watch = client.item_watch(key());
     watch.next().await.unwrap().unwrap();
     let capture = Capture::default();
     assert!(
@@ -316,10 +307,10 @@ async fn dropping_unpolled_or_pending_close_never_records_completion() {
     assert!(capture.spans.lock().unwrap().is_empty());
     assert!(capture.events.lock().unwrap().is_empty());
 
-    // The first poll enqueues a real document query on the actor. The current-thread
+    // The first poll enqueues a real Item state query on the actor. The current-thread
     // runtime cannot run the actor before this test yields. Its completed reply
     // still needs another poll to release the call guard and observe cancellation.
-    let mut call = Box::pin(client.doc_query(key()));
+    let mut call = Box::pin(client.item_state(key()));
     assert!(poll!(call.as_mut()).is_pending());
     assert_eq!(client.stats.calls.load(Ordering::Relaxed), 1);
     let mut close = Box::pin(
@@ -355,7 +346,7 @@ async fn dropping_unpolled_or_pending_close_never_records_completion() {
 async fn local_cleanup_timeout_records_incomplete_cleanup_and_remaining_call() {
     let owner = Owner::open("sqlite::memory:").await.unwrap();
     let client = Client::direct(owner.clone());
-    let mut call = Box::pin(client.doc_query(key()));
+    let mut call = Box::pin(client.item_state(key()));
     assert!(poll!(call.as_mut()).is_pending());
     let capture = Capture::default();
     // Keep the call unpolled so close reaches its existing local cleanup timeout.

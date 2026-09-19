@@ -1,5 +1,7 @@
 //! Protobuf conversion stays in Rust; hosts only transport bytes.
 use super::*;
+mod body;
+pub use body::*;
 use serde::{Serialize, de::DeserializeOwned};
 
 impl TryFrom<LocalFileState> for pb::LocalFileState {
@@ -183,6 +185,7 @@ impl TryFrom<pb::PageRequest> for PageItems {
 }
 pub fn import(value: ImportItems) -> Result<pb::ImportRequest, ConnectError> {
     Ok(pb::ImportRequest {
+        schema_version: 2,
         space: Some(space(value.space)?).into(),
         entries: value
             .entries
@@ -199,6 +202,9 @@ pub fn import(value: ImportItems) -> Result<pb::ImportRequest, ConnectError> {
 impl TryFrom<pb::ImportRequest> for ImportItems {
     type Error = ConnectError;
     fn try_from(value: pb::ImportRequest) -> Result<Self, Self::Error> {
+        if value.schema_version != 2 {
+            return Err(error(ItemError::Schema));
+        }
         if value.entries.len() > MAX_ITEM_IMPORT_BATCHES
             || value.entries.iter().map(|v| v.update.len()).sum::<usize>() > MAX_ITEM_PAGE_BYTES
         {
@@ -300,7 +306,7 @@ impl TryFrom<Item> for pb::Item {
         Ok(Self {
             summary: Some(summary(value.summary)).into(),
             properties_json: json(&value.properties)?,
-            body: value.body,
+            body_ref: value.body_ref,
             ..Default::default()
         })
     }
@@ -311,7 +317,7 @@ impl TryFrom<pb::Item> for Item {
         Ok(Self {
             summary: from_summary(value.summary.into_option().ok_or_else(malformed)?)?,
             properties: parse(&value.properties_json)?,
-            body: value.body,
+            body_ref: value.body_ref,
         })
     }
 }
@@ -491,6 +497,7 @@ impl TryFrom<ItemRawPage> for pb::RawPage {
     type Error = ConnectError;
     fn try_from(value: ItemRawPage) -> Result<Self, Self::Error> {
         Ok(Self {
+            schema_version: 2,
             state: Some(value.state.try_into()?).into(),
             through: value.through,
             entries: value
@@ -510,6 +517,9 @@ impl TryFrom<ItemRawPage> for pb::RawPage {
 impl TryFrom<pb::RawPage> for ItemRawPage {
     type Error = ConnectError;
     fn try_from(value: pb::RawPage) -> Result<Self, Self::Error> {
+        if value.schema_version != 2 {
+            return Err(malformed());
+        }
         if value.entries.len() > MAX_ITEM_IMPORT_BATCHES
             || value.entries.iter().map(|v| v.update.len()).sum::<usize>() > MAX_ITEM_PAGE_BYTES
         {
@@ -532,5 +542,78 @@ impl TryFrom<pb::RawPage> for ItemRawPage {
                 })
                 .collect(),
         })
+    }
+}
+
+impl TryFrom<ItemSnapshot> for pb::ItemSnapshot {
+    type Error = ConnectError;
+    fn try_from(value: ItemSnapshot) -> Result<Self, Self::Error> {
+        Ok(Self {
+            item: Some(value.item.try_into()?).into(),
+            state: Some(value.state.try_into()?).into(),
+            ..Default::default()
+        })
+    }
+}
+impl TryFrom<pb::ItemSnapshot> for ItemSnapshot {
+    type Error = ConnectError;
+    fn try_from(value: pb::ItemSnapshot) -> Result<Self, Self::Error> {
+        Ok(Self {
+            item: value.item.into_option().ok_or_else(malformed)?.try_into()?,
+            state: value
+                .state
+                .into_option()
+                .ok_or_else(malformed)?
+                .try_into()?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn organization_raw_protocol_requires_schema_two() {
+        let key = ItemSpaceKey {
+            app_id: "platform".into(),
+            workspace_id: "wire".into(),
+        };
+        let encoded = import(ImportItems {
+            space: key.clone(),
+            entries: vec![],
+        })
+        .unwrap();
+        assert_eq!(encoded.schema_version, 2);
+        assert!(ImportItems::try_from(encoded.clone()).is_ok());
+        for version in [0, 1, 3] {
+            let mut unsupported = encoded.clone();
+            unsupported.schema_version = version;
+            assert!(ImportItems::try_from(unsupported).is_err());
+        }
+        let page = pb::RawPage::try_from(ItemRawPage {
+            state: ItemSpaceState {
+                key,
+                peer_id: 7,
+                head: 0,
+                applied_version: vec![],
+                pending: 0,
+                item_count: 0,
+                edge_count: 0,
+            },
+            through: 0,
+            entries: vec![],
+        })
+        .unwrap();
+        assert_eq!(page.schema_version, 2);
+        assert!(ItemRawPage::try_from(page.clone()).is_ok());
+        for version in [0, 1, 3] {
+            let mut unsupported = page.clone();
+            unsupported.schema_version = version;
+            assert_eq!(
+                ItemRawPage::try_from(unsupported).unwrap_err().code,
+                crate::ErrorCode::DataLoss
+            );
+        }
     }
 }

@@ -1,0 +1,304 @@
+//! Independently versioned Item text, with node-local selection and bounded watches.
+use super::*;
+
+#[derive(Clone, Debug)]
+pub struct EditItemBody {
+    pub key: ItemBodyKey,
+    pub command_id: String,
+    /// `Some`, including an empty vector, requires an exact body frontier.
+    /// `None` explicitly omits the precondition and has a distinct command digest.
+    pub expected_version: Option<ItemVersion>,
+    pub text: String,
+}
+#[derive(Clone, Debug)]
+pub struct SelectItemBody {
+    pub key: ItemBodyKey,
+    /// Persistent node-local selection; closing a client or session does not clear it.
+    pub selected: bool,
+}
+#[derive(Clone, Debug)]
+pub struct ImportItemBody {
+    /// Target identity. Every entry must carry the same source identity and schema.
+    pub key: ItemBodyKey,
+    pub entries: Vec<ItemBodyImport>,
+}
+#[derive(Clone, Debug)]
+pub struct PageItemBody {
+    pub key: ItemBodyKey,
+    pub after: u64,
+    pub limit: u32,
+}
+#[derive(Clone, Debug)]
+pub struct ListItemBodies {
+    pub space: ItemSpaceKey,
+    pub after: String,
+    pub limit: u32,
+}
+
+impl ItemAccess {
+    pub(crate) async fn item_body_get(
+        &self,
+        key: ItemBodyKey,
+    ) -> Result<ItemBodySnapshot, ConnectError> {
+        self.submit(false, move |store| {
+            Box::pin(async move { store.item_body_get(&key).await.map_err(error) })
+        })
+        .await
+    }
+    pub(crate) async fn item_body_state(
+        &self,
+        key: ItemBodyKey,
+    ) -> Result<ItemBodyState, ConnectError> {
+        self.submit(false, move |store| {
+            Box::pin(async move { store.item_body_state(&key).await.map_err(error) })
+        })
+        .await
+    }
+    pub(crate) async fn item_body_edit(
+        &self,
+        request: EditItemBody,
+    ) -> Result<ItemBodyMutationResult, ConnectError> {
+        self.submit(true, move |store| {
+            Box::pin(async move {
+                crate::diagnostics::observe(
+                    crate::diagnostics::Operation::ItemBodyEdit,
+                    store.item_body_edit(
+                        &request.key,
+                        &request.command_id,
+                        request.expected_version.as_deref(),
+                        &request.text,
+                    ),
+                )
+                .await
+                .map_err(error)
+            })
+        })
+        .await
+    }
+    pub(crate) async fn item_body_select(
+        &self,
+        request: SelectItemBody,
+    ) -> Result<ItemBodyState, ConnectError> {
+        self.submit(true, move |store| {
+            Box::pin(async move {
+                store
+                    .item_body_select(&request.key, request.selected)
+                    .await
+                    .map_err(error)
+            })
+        })
+        .await
+    }
+    pub(crate) async fn item_body_import_many(
+        &self,
+        request: ImportItemBody,
+    ) -> Result<ItemBodyImportResult, ConnectError> {
+        self.submit(true, move |store| {
+            Box::pin(async move {
+                crate::diagnostics::observe(
+                    crate::diagnostics::Operation::ItemBodyImport,
+                    store.item_body_import_many(&request.key, &request.entries),
+                )
+                .await
+                .map_err(error)
+            })
+        })
+        .await
+    }
+    pub(crate) async fn item_body_page(
+        &self,
+        request: PageItemBody,
+    ) -> Result<ItemBodyRawPage, ConnectError> {
+        self.submit(false, move |store| {
+            Box::pin(async move {
+                store
+                    .item_body_page(&request.key, request.after, request.limit)
+                    .await
+                    .map_err(error)
+            })
+        })
+        .await
+    }
+    pub(crate) async fn item_body_selected(
+        &self,
+        request: ListItemBodies,
+    ) -> Result<ItemBodyList, ConnectError> {
+        self.submit(false, move |store| {
+            Box::pin(async move {
+                store
+                    .item_body_selected(&request.space, &request.after, request.limit)
+                    .await
+                    .map_err(error)
+            })
+        })
+        .await
+    }
+    pub(crate) async fn item_body_rebuild(
+        &self,
+        key: ItemBodyKey,
+    ) -> Result<ItemBodySnapshot, ConnectError> {
+        self.submit(true, move |store| {
+            Box::pin(async move { store.item_body_rebuild(&key).await.map_err(error) })
+        })
+        .await
+    }
+    pub(crate) fn item_body_watch(
+        &self,
+        key: ItemBodyKey,
+    ) -> BoxStream<'static, Result<ItemBodySnapshot, ConnectError>> {
+        let access = self.clone();
+        let mut changed = self.changed.clone();
+        let guard = self.stats.watch();
+        Box::pin(async_stream::try_stream! {
+            let _guard = guard;
+            let mut last = access.item_body_get(key.clone()).await?;
+            let mut emitted = web_time::Instant::now();
+            yield last.clone();
+            loop {
+                let remaining = Duration::from_secs(2).saturating_sub(emitted.elapsed());
+                let refresh = tokio::select! { biased;
+                    _ = access.stop.cancelled() => break,
+                    _ = crate::sleep(remaining) => false,
+                    value = changed.changed() => { if value.is_err() { break; } true },
+                };
+                if refresh {
+                    let state = access.item_body_state(key.clone()).await?;
+                    if state == last.state { continue; }
+                    last = access.item_body_get(key.clone()).await?;
+                }
+                // Cached heartbeats never read the text or checkpoint again. Unrelated
+                // writes do not reset the deadline or emit another large snapshot.
+                emitted = web_time::Instant::now();
+                yield last.clone();
+            }
+        })
+    }
+}
+
+macro_rules! method {
+    ($name:ident, $request:ty, $response:ty, $rpc:ident, $encode:ident) => {
+        impl Owner {
+            pub async fn $name(&self, request: $request) -> Result<$response, ConnectError> {
+                self.item_access().$name(request).await
+            }
+        }
+        impl Client {
+            pub async fn $name(&self, request: $request) -> Result<$response, ConnectError> {
+                self.run(async {
+                    match &self.backend {
+                        Backend::Direct(owner) => owner.$name(request).await,
+                        Backend::Rpc(rpc) => {
+                            let service = pb::ItemServiceClient::new(
+                                rpc.transport.clone(),
+                                rpc.config()
+                                    .clone()
+                                    .with_default_max_message_size(MAX_ITEM_MESSAGE)
+                                    .with_default_element_memory_limit(MAX_ITEM_MESSAGE * 2),
+                            );
+                            service
+                                .$rpc(
+                                    wire::$encode(request)?,
+                                    connectrpc::client::CallOptions::default()
+                                        .with_timeout(Duration::from_secs(30)),
+                                )
+                                .await?
+                                .into_owned()
+                                .try_into()
+                        }
+                    }
+                })
+                .await
+            }
+        }
+    };
+}
+method!(
+    item_body_get,
+    ItemBodyKey,
+    ItemBodySnapshot,
+    body_get_with_options,
+    body_key
+);
+method!(
+    item_body_edit,
+    EditItemBody,
+    ItemBodyMutationResult,
+    body_edit_with_options,
+    body_edit
+);
+method!(
+    item_body_select,
+    SelectItemBody,
+    ItemBodyState,
+    body_select_with_options,
+    body_select
+);
+method!(
+    item_body_import_many,
+    ImportItemBody,
+    ItemBodyImportResult,
+    body_import_many_with_options,
+    body_import
+);
+method!(
+    item_body_page,
+    PageItemBody,
+    ItemBodyRawPage,
+    body_page_with_options,
+    body_page
+);
+method!(
+    item_body_selected,
+    ListItemBodies,
+    ItemBodyList,
+    body_selected_with_options,
+    body_list
+);
+method!(
+    item_body_rebuild,
+    ItemBodyKey,
+    ItemBodySnapshot,
+    body_rebuild_with_options,
+    body_key
+);
+
+impl Owner {
+    pub fn item_body_watch(
+        &self,
+        key: ItemBodyKey,
+    ) -> BoxStream<'static, Result<ItemBodySnapshot, ConnectError>> {
+        self.item_access().item_body_watch(key)
+    }
+}
+impl Client {
+    pub fn item_body_watch(
+        &self,
+        key: ItemBodyKey,
+    ) -> BoxStream<'static, Result<ItemBodySnapshot, ConnectError>> {
+        let client = self.clone();
+        self.shared_watch(async move {
+            match &client.backend {
+                Backend::Direct(owner) => Ok(owner.item_body_watch(key)),
+                Backend::Rpc(rpc) => {
+                    let service = pb::ItemServiceClient::new(
+                        rpc.transport.clone(),
+                        rpc.config()
+                            .clone()
+                            .with_default_max_message_size(MAX_ITEM_MESSAGE)
+                            .with_default_element_memory_limit(MAX_ITEM_MESSAGE * 2),
+                    );
+                    let mut response = service.body_watch(wire::body_key(key)?).await?;
+                    Ok(Box::pin(async_stream::try_stream! {
+                        while let Some(value) = response.message().await? {
+                            yield ItemBodySnapshot::try_from(value.to_owned_message())?;
+                        }
+                    })
+                        as BoxStream<
+                            'static,
+                            Result<ItemBodySnapshot, ConnectError>,
+                        >)
+                }
+            }
+        })
+    }
+}

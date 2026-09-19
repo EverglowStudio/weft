@@ -1,0 +1,654 @@
+use super::*;
+use sea_orm::{
+    PaginatorTrait, TransactionTrait,
+    sea_query::{Alias, Table},
+};
+
+async fn document(store: &Store, name: &str) -> ItemBodyKey {
+    let space = ItemSpaceKey {
+        app_id: "body-tests".into(),
+        workspace_id: name.into(),
+    };
+    let result = store
+        .item_mutate(
+            &space,
+            &uuid::Uuid::new_v4().to_string(),
+            None,
+            &[ItemMutation::Create {
+                temp_id: "doc".into(),
+                kind: ItemKind::Document,
+                title: "title".into(),
+                properties: Default::default(),
+                file: None,
+            }],
+        )
+        .await
+        .unwrap();
+    ItemBodyKey {
+        space,
+        item_id: result.created_items["doc"].clone(),
+    }
+}
+fn entry(key: &ItemBodyKey, id: &str, raw: &[u8]) -> ItemBodyImport {
+    ItemBodyImport {
+        key: key.clone(),
+        schema_version: ITEM_BODY_SCHEMA_VERSION,
+        batch_id: id.into(),
+        bytes: raw.into(),
+    }
+}
+async fn saved(store: &Store, key: &ItemBodyKey) -> body_state::Model {
+    body_state::Entity::find_by_id(pk(key))
+        .one(&store.connection)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn command_and_raw_digests_bind_scope_schema_fields_and_optional_version() {
+    let key = ItemBodyKey {
+        space: ItemSpaceKey {
+            app_id: "a".into(),
+            workspace_id: "b".into(),
+        },
+        item_id: "0@1".into(),
+    };
+    let empty = crdt::encode_version(&[]).unwrap();
+    let digest = command_digest(&key, "cmd", None, "你好é");
+    assert_eq!(digest.len(), 32);
+    assert_ne!(digest, command_digest(&key, "cmd", Some(&empty), "你好é"));
+    for other in [
+        ItemBodyKey {
+            space: ItemSpaceKey {
+                app_id: "ab".into(),
+                workspace_id: "".into(),
+            },
+            ..key.clone()
+        },
+        ItemBodyKey {
+            space: ItemSpaceKey {
+                app_id: "a".into(),
+                workspace_id: "bc".into(),
+            },
+            ..key.clone()
+        },
+        ItemBodyKey {
+            item_id: "1@1".into(),
+            ..key.clone()
+        },
+    ] {
+        assert_ne!(digest, command_digest(&other, "cmd", None, "你好é"));
+        assert_ne!(raw_hash(&key, b"raw"), raw_hash(&other, b"raw"));
+        assert_ne!(
+            checkpoint_hash(&key, 1, b"raw"),
+            checkpoint_hash(&other, 1, b"raw")
+        );
+    }
+    assert_ne!(
+        command_digest(&key, "a", None, "bc"),
+        command_digest(&key, "ab", None, "c")
+    );
+    assert_ne!(raw_hash(&key, b"raw"), checkpoint_hash(&key, 1, b"raw"));
+}
+
+#[tokio::test]
+async fn fixed_size_receipts_and_cache_eviction_preserve_long_body_and_retry() {
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    let key = document(&store, "long").await;
+    let original = store.item_body_get(&key).await.unwrap();
+    let text = "a".repeat(MAX_ITEM_BODY_BYTES);
+    let first = store
+        .item_body_edit(&key, "long", Some(&original.state.applied_version), &text)
+        .await
+        .unwrap();
+    for n in 0..10 {
+        let other = document(&store, &format!("evict-{n}")).await;
+        store
+            .item_body_edit(&other, "warm", None, "other")
+            .await
+            .unwrap();
+    }
+    let retry = store
+        .item_body_edit(&key, "long", Some(&original.state.applied_version), &text)
+        .await
+        .unwrap();
+    assert!(retry.receipt.duplicate);
+    assert_eq!(retry.snapshot, first.snapshot);
+    let next = store
+        .item_body_edit(
+            &key,
+            "next",
+            Some(&first.snapshot.state.applied_version),
+            &(text.clone() + ""),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        next.snapshot.state.applied_version,
+        first.snapshot.state.applied_version
+    );
+    let rows = updates(&key).all(&store.connection).await.unwrap();
+    assert!(
+        rows.iter()
+            .filter_map(|r| r.command_digest.as_ref())
+            .all(|d| d.len() == 32)
+    );
+    assert_eq!(rows.iter().filter(|r| r.command_id.is_some()).count(), 2);
+    assert_eq!(store.item_body_rebuild(&key).await.unwrap(), next.snapshot);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn warm_candidates_and_cold_checkpoint_tails_preserve_pending_on_eviction() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("cache.db").display());
+    let store = Store::open(&url).await.unwrap();
+    let key = document(&store, "cache-tail").await;
+    let first = store
+        .item_body_edit(&key, "seed", None, "seed")
+        .await
+        .unwrap();
+    for n in 0..33 {
+        store
+            .item_body_edit(&key, &format!("edit-{n}"), None, &format!("text-{n}"))
+            .await
+            .unwrap();
+    }
+    let row = saved(&store, &key).await;
+    assert_eq!(row.head, 35);
+    assert_eq!(row.checkpoint_head, 32);
+    assert_eq!(store.body_cache_guard().metrics(), (1, 33, 1, 1));
+    let before = store.item_body_get(&key).await.unwrap();
+    let page = store.item_body_page(&key, 0, 64).await.unwrap();
+    store.close().await.unwrap();
+    let store = Store::open(&url).await.unwrap();
+    assert_eq!(store.item_body_get(&key).await.unwrap(), before);
+    assert_eq!(store.item_body_state(&key).await.unwrap(), before.state);
+    assert_eq!(store.body_cache_guard().metrics(), (0, 0, 0, 0));
+    store
+        .item_body_edit(&key, "cold", Some(&before.state.applied_version), "cold")
+        .await
+        .unwrap();
+    assert_eq!(store.body_cache_guard().metrics(), (1, 0, 1, 3));
+    let after = store.item_body_page(&key, 0, 64).await.unwrap();
+    assert_eq!(
+        &after.entries[..page.entries.len()],
+        page.entries.as_slice()
+    );
+    let source = LoroDoc::new();
+    source.set_peer_id(887700).unwrap();
+    let text = source
+        .get_map(root_name(&key).unwrap())
+        .insert_container("text", LoroText::new())
+        .unwrap();
+    text.insert(0, "dependency").unwrap();
+    source.commit();
+    let dependency = source.export(ExportMode::all_updates()).unwrap();
+    let vv = source.oplog_vv();
+    text.insert(0, "pending ").unwrap();
+    let pending = source.export(ExportMode::updates(&vv)).unwrap();
+    let imported = store
+        .item_body_import_many(&key, &[entry(&key, "pending", &pending)])
+        .await
+        .unwrap();
+    assert_eq!(imported.state.pending, 1);
+    for n in 0..8 {
+        let other = document(&store, &format!("evict-pending-{n}")).await;
+        store
+            .item_body_edit(&other, "edit", None, "other")
+            .await
+            .unwrap();
+        assert!(store.body_cache_guard().metrics().0 <= 8);
+    }
+    let restores = store.body_cache_guard().metrics().2;
+    let unlocked = store
+        .item_body_import_many(&key, &[entry(&key, "dependency", &dependency)])
+        .await
+        .unwrap();
+    assert_eq!(unlocked.state.pending, 0);
+    assert_eq!(store.body_cache_guard().metrics().2, restores + 1);
+    let retry = store
+        .item_body_edit(&key, "seed", None, "seed")
+        .await
+        .unwrap();
+    assert!(retry.receipt.duplicate && retry.receipt.applied);
+    assert_eq!(retry.receipt.sequence, first.receipt.sequence);
+    assert_eq!(retry.snapshot.state, unlocked.state);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn projection_and_checkpoint_corruption_require_rebuild_even_after_warm_edit() {
+    for fault in 0..3 {
+        let store = Store::open("sqlite::memory:").await.unwrap();
+        let key = document(&store, "repair").await;
+        let edited = store
+            .item_body_edit(&key, "one", None, "正文🦀")
+            .await
+            .unwrap();
+        store.item_body_rebuild(&key).await.unwrap();
+        let before = saved(&store, &key).await;
+        let mut active: body_state::ActiveModel = before.clone().into();
+        match fault {
+            0 => active.text = Set(Some("wrong".into())),
+            1 => {
+                active.checkpoint_hash = Set(vec![0; 32]);
+                store.body_cache_guard().invalidate(&key);
+            }
+            _ => active.applied_version = Set(crdt::encode_version(&[]).unwrap()),
+        }
+        active.update(&store.connection).await.unwrap();
+        assert_eq!(
+            store.item_body_edit(&key, "retry", None, "new").await,
+            Err(ItemError::Schema)
+        );
+        let repaired = store.item_body_rebuild(&key).await.unwrap();
+        assert_eq!(repaired, edited.snapshot);
+        assert!(
+            store
+                .item_body_edit(&key, "retry", Some(&repaired.state.applied_version), "new")
+                .await
+                .is_ok()
+        );
+        store.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn history_corruption_is_checked_on_new_work_but_pure_retries_check_requested_rows() {
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    let key = document(&store, "corruption").await;
+    store
+        .item_body_edit(&key, "one", None, "one")
+        .await
+        .unwrap();
+    store
+        .item_body_edit(&key, "two", None, "two")
+        .await
+        .unwrap();
+    store.item_body_rebuild(&key).await.unwrap();
+    let page = store.item_body_page(&key, 0, 64).await.unwrap();
+    let before = store.item_body_get(&key).await.unwrap();
+    let row = updates(&key)
+        .order_by_asc(body_update::Column::Sequence)
+        .one(&store.connection)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut active: body_update::ActiveModel = row.into();
+    active.raw = Set(vec![0; 20]);
+    active.update(&store.connection).await.unwrap();
+    let requested = &page.entries[2];
+    let retried = store
+        .item_body_import_many(&key, &[entry(&key, &requested.batch_id, &requested.bytes)])
+        .await
+        .unwrap();
+    assert!(retried.receipts[0].duplicate && retried.receipts[0].applied);
+    assert_eq!(
+        store.item_body_edit(&key, "fresh", None, "new").await,
+        Err(ItemError::Schema)
+    );
+    assert_eq!(
+        store
+            .item_body_import_many(&key, &[entry(&key, "alias", &requested.bytes)])
+            .await,
+        Err(ItemError::Schema)
+    );
+    assert_eq!(store.item_body_rebuild(&key).await, Err(ItemError::Schema));
+    assert_eq!(store.item_body_get(&key).await.unwrap(), before);
+    let requested_row = updates(&key)
+        .filter(body_update::Column::BatchId.eq(&requested.batch_id))
+        .one(&store.connection)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut active: body_update::ActiveModel = requested_row.into();
+    active.raw_hash = Set(vec![0; 32]);
+    active.update(&store.connection).await.unwrap();
+    assert_eq!(
+        store
+            .item_body_import_many(&key, &[entry(&key, &requested.batch_id, &requested.bytes)])
+            .await,
+        Err(ItemError::Schema)
+    );
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn corrupted_command_digest_is_rejected_before_duplicate_ack() {
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    let key = document(&store, "receipt").await;
+    store
+        .item_body_edit(&key, "cmd", None, "text")
+        .await
+        .unwrap();
+    let row = updates(&key)
+        .filter(body_update::Column::CommandId.eq("cmd"))
+        .one(&store.connection)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut active: body_update::ActiveModel = row.into();
+    active.command_digest = Set(Some(vec![0; 31]));
+    active.update(&store.connection).await.unwrap();
+    assert_eq!(
+        store.item_body_edit(&key, "cmd", None, "text").await,
+        Err(ItemError::Schema)
+    );
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn sql_failure_discards_candidate_and_rolls_back_raw_receipt_projection_checkpoint() {
+    for stage in 0..3 {
+        let store = Store::open("sqlite::memory:").await.unwrap();
+        let key = document(&store, "rollback").await;
+        let before = store
+            .item_body_edit(&key, "warm", None, "original")
+            .await
+            .unwrap()
+            .snapshot;
+        let page = store.item_body_page(&key, 0, 64).await.unwrap();
+        let saved_before = saved(&store, &key).await;
+        let tx = persistence::begin(&store).await.unwrap();
+        let result: ItemResult<((), Option<Retained>)> = async {
+            let mut row = lock_body(&tx, &key, false).await?.unwrap();
+            let journal = Journal::load(&tx, &row).await?;
+            let doc = store.body_candidate(&tx, &row, &journal, false).await?;
+            doc.set_peer_id(row.peer_id.parse().unwrap()).unwrap();
+            let before = doc.oplog_vv();
+            let Some(loro::ValueOrContainer::Container(loro::Container::Text(text))) =
+                doc.get_map(root_name(&key)?).get("text")
+            else {
+                panic!()
+            };
+            text.insert(0, "candidate").unwrap();
+            doc.commit();
+            let raw = doc.export(ExportMode::updates(&before)).unwrap();
+            let digest = command_digest(&key, "retry", None, "candidateoriginal");
+            let batch = append(
+                &tx,
+                &mut row,
+                "fault",
+                &raw,
+                (stage >= 1).then_some(("retry", digest.as_slice())),
+            )
+            .await?;
+            if stage >= 2 {
+                finalize(&tx, &mut row, &doc, true).await?;
+            }
+            // Fail after real writes using the same primary key, without hooks or raw SQL.
+            let active: body_update::ActiveModel = batch.into();
+            body_update::Entity::insert(active)
+                .exec_without_returning(&tx)
+                .await?;
+            panic!("duplicate primary key unexpectedly succeeded")
+        }
+        .await;
+        assert_eq!(
+            store.finish_body(&key, tx, result).await,
+            Err(ItemError::Database)
+        );
+        assert_eq!(store.item_body_get(&key).await.unwrap(), before);
+        assert_eq!(store.item_body_page(&key, 0, 64).await.unwrap(), page);
+        assert_eq!(saved(&store, &key).await, saved_before);
+        let retried = store
+            .item_body_edit(&key, "retry", None, "candidateoriginal")
+            .await
+            .unwrap();
+        assert!(!retried.receipt.duplicate);
+        assert_eq!(
+            store.item_body_rebuild(&key).await.unwrap(),
+            retried.snapshot
+        );
+        store.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn organization_and_all_new_bodies_rollback_when_body_sql_fails() {
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    let space = ItemSpaceKey {
+        app_id: "atomic-create".into(),
+        workspace_id: "scope".into(),
+    };
+    store
+        .connection
+        .execute(
+            Table::alter()
+                .table(Alias::new("weft_item_body_update"))
+                .rename_column(Alias::new("raw"), Alias::new("unavailable_raw")),
+        )
+        .await
+        .unwrap();
+    let mutations: Vec<_> = (0..2)
+        .map(|n| ItemMutation::Create {
+            temp_id: format!("d{n}"),
+            kind: ItemKind::Document,
+            title: String::new(),
+            properties: Default::default(),
+            file: None,
+        })
+        .collect();
+    assert_eq!(
+        store.item_mutate(&space, "retry", None, &mutations).await,
+        Err(ItemError::Database)
+    );
+    assert_eq!(
+        super::super::entities::space::Entity::find()
+            .count(&store.connection)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        item::Entity::find().count(&store.connection).await.unwrap(),
+        0
+    );
+    assert_eq!(
+        body_state::Entity::find()
+            .count(&store.connection)
+            .await
+            .unwrap(),
+        0
+    );
+    store
+        .connection
+        .execute(
+            Table::alter()
+                .table(Alias::new("weft_item_body_update"))
+                .rename_column(Alias::new("unavailable_raw"), Alias::new("raw")),
+        )
+        .await
+        .unwrap();
+    let result = store
+        .item_mutate(&space, "retry", None, &mutations)
+        .await
+        .unwrap();
+    assert_eq!(result.created_items.len(), 2);
+    assert_eq!(
+        body_state::Entity::find()
+            .count(&store.connection)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        body_update::Entity::find()
+            .count(&store.connection)
+            .await
+            .unwrap(),
+        2
+    );
+    for item_id in result.created_items.values() {
+        let snapshot = store
+            .item_body_get(&ItemBodyKey {
+                space: space.clone(),
+                item_id: item_id.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(snapshot.text.as_deref(), Some(""));
+        assert!(!snapshot.state.selected);
+    }
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn duplicate_raw_operations_and_pending_peers_keep_capacity_across_checkpoint() {
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    let key = document(&store, "operations").await;
+    let source = LoroDoc::new();
+    source.set_peer_id(8890).unwrap();
+    let text = source
+        .get_map(root_name(&key).unwrap())
+        .insert_container("text", LoroText::new())
+        .unwrap();
+    text.insert(0, &"a".repeat(16 * 1024)).unwrap();
+    source.commit();
+    let raw = source.export(ExportMode::all_updates()).unwrap();
+    let mut accepted = 0;
+    loop {
+        match store
+            .item_body_import_many(&key, &[entry(&key, &format!("copy-{accepted}"), &raw)])
+            .await
+        {
+            Ok(_) => accepted += 1,
+            Err(ItemError::Capacity) => break,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert!(accepted > 1);
+    let before = store.item_body_rebuild(&key).await.unwrap();
+    store.body_cache_guard().invalidate(&key);
+    assert_eq!(
+        store
+            .item_body_import_many(&key, &[entry(&key, "overflow", &raw)])
+            .await,
+        Err(ItemError::Capacity)
+    );
+    assert!(
+        store
+            .item_body_import_many(&key, &[entry(&key, "copy-0", &raw)])
+            .await
+            .unwrap()
+            .receipts[0]
+            .duplicate
+    );
+    assert_eq!(store.item_body_get(&key).await.unwrap(), before);
+    let pending_key = ItemBodyKey {
+        item_id: "0@99887".into(),
+        space: key.space.clone(),
+    };
+    for peer in 0..MAX_ITEM_BODY_PEERS {
+        let source = LoroDoc::new();
+        source.set_peer_id(peer as u64).unwrap();
+        let text = source
+            .get_map(root_name(&pending_key).unwrap())
+            .insert_container("text", LoroText::new())
+            .unwrap();
+        text.insert(0, "base").unwrap();
+        source.commit();
+        let vv = source.oplog_vv();
+        text.insert(0, "pending").unwrap();
+        source.commit();
+        let raw = source.export(ExportMode::updates(&vv)).unwrap();
+        store
+            .item_body_import_many(
+                &pending_key,
+                &[entry(&pending_key, &format!("p{peer}"), &raw)],
+            )
+            .await
+            .unwrap();
+    }
+    let before = store.item_body_rebuild(&pending_key).await.unwrap();
+    assert_eq!(before.state.pending, MAX_ITEM_BODY_PEERS as u32);
+    store.body_cache_guard().invalidate(&pending_key);
+    let extra = LoroDoc::new();
+    extra.set_peer_id(999).unwrap();
+    extra
+        .get_map(root_name(&pending_key).unwrap())
+        .insert_container("text", LoroText::new())
+        .unwrap();
+    let raw = extra.export(ExportMode::all_updates()).unwrap();
+    assert_eq!(
+        store
+            .item_body_import_many(&pending_key, &[entry(&pending_key, "over-peer", &raw)])
+            .await,
+        Err(ItemError::Capacity)
+    );
+    assert_eq!(store.item_body_get(&pending_key).await.unwrap(), before);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn old_body_schema_and_missing_digest_columns_are_rejected() {
+    for physical in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("old.db").display());
+        let store = Store::open(&url).await.unwrap();
+        let key = document(&store, "schema").await;
+        if physical {
+            store
+                .connection
+                .execute(
+                    Table::alter()
+                        .table(Alias::new("weft_item_body_update"))
+                        .rename_column(Alias::new("raw_hash"), Alias::new("old_hash")),
+                )
+                .await
+                .unwrap();
+        } else {
+            let mut row: body_state::ActiveModel = saved(&store, &key).await.into();
+            row.schema_version = Set(0);
+            row.update(&store.connection).await.unwrap();
+        }
+        store.close().await.unwrap();
+        assert!(matches!(
+            Store::open(&url).await,
+            Err(crate::StoreError::Schema)
+        ));
+    }
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires an isolated WEFT_TEST_DATABASE_URL PostgreSQL fixture"]
+async fn postgres_existing_bodies_do_not_lock_space_metadata_or_other_body() {
+    use std::time::Duration;
+    let url = std::env::var("WEFT_TEST_DATABASE_URL").unwrap();
+    Store::migrate(&url).await.unwrap();
+    let a = Store::open(&url).await.unwrap();
+    let b = Store::open(&url).await.unwrap();
+    let workspace = uuid::Uuid::new_v4().to_string();
+    let key = document(&a, &workspace).await;
+    let other = document(&a, &workspace).await;
+    let held = a.connection.begin().await.unwrap();
+    lock_item(&held, &key).await.unwrap();
+    lock_body(&held, &key, false).await.unwrap();
+    crate::entities::metadata::Entity::find_by_id(1)
+        .lock_exclusive()
+        .one(&held)
+        .await
+        .unwrap();
+    super::super::entities::space::Entity::find_by_id((
+        key.space.app_id.clone(),
+        key.space.workspace_id.clone(),
+    ))
+    .lock_exclusive()
+    .one(&held)
+    .await
+    .unwrap();
+    let written = tokio::time::timeout(
+        Duration::from_secs(5),
+        b.item_body_edit(&other, "independent", None, "not blocked"),
+    )
+    .await
+    .expect("unrelated body must not wait for space, metadata or another Item/body")
+    .unwrap();
+    assert!(written.receipt.durable);
+    held.rollback().await.unwrap();
+    a.close().await.unwrap();
+    b.close().await.unwrap();
+}

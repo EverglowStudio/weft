@@ -23,7 +23,7 @@ macro_rules! db {
 
 pub(crate) use db;
 
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 const METADATA_ID: i32 = 1;
 
 #[derive(Clone, Debug, thiserror::Error)]
@@ -47,7 +47,7 @@ impl From<DbErr> for StoreError {
 
 pub struct Store {
     pub(crate) connection: DatabaseConnection,
-    pub(crate) document_cache: std::sync::Mutex<crate::documents::DocumentCache>,
+    pub(crate) body_cache: std::sync::Mutex<crate::items::BodyCache>,
     pub(crate) item_cache: std::sync::Mutex<crate::items::ItemCache>,
     // Field drop order releases the SQLite connection before closing the OPFS handle.
     #[cfg(target_arch = "wasm32")]
@@ -83,7 +83,7 @@ impl Store {
         let connection = db!(Database::connect(options))?;
         Ok(Self {
             connection,
-            document_cache: Default::default(),
+            body_cache: Default::default(),
             item_cache: Default::default(),
             #[cfg(target_arch = "wasm32")]
             _lease: lease,
@@ -102,9 +102,6 @@ impl Store {
         if row.schema_version != SCHEMA_VERSION {
             return Err(StoreError::Schema);
         }
-        crate::documents::validate_schema(&store.connection)
-            .await
-            .map_err(|_| StoreError::Schema)?;
         crate::jobs::validate_schema(&store.connection).await?;
         crate::items::validate_schema(&store.connection)
             .await
@@ -130,25 +127,36 @@ impl Store {
                     .then_some(sea_orm::SqliteTransactionMode::Immediate),
                 ..Default::default()
             }))?;
+        use sea_orm::sea_query::{Alias, Expr, ExprTrait, Func, Query};
+        let mut tables = Query::select();
         if self.connection.get_database_backend() == DbBackend::Sqlite {
-            use sea_orm::sea_query::{Alias, Expr, ExprTrait, Query};
-            let tables = db!(transaction.query_all(
-                Query::select()
-                    .column(Alias::new("name"))
-                    .from(Alias::new("sqlite_schema"))
-                    .and_where(Expr::col(Alias::new("type")).eq("table")),
-            ))?;
-            let names = tables
-                .iter()
-                .map(|row| row.try_get::<String>("", "name"))
-                .collect::<Result<Vec<_>, _>>()?;
-            // An existing platform database must already have its identity. Never
-            // silently initialize a new node identity over a different layout.
-            if names.iter().any(|name| name.starts_with("weft_"))
-                && !names.iter().any(|name| name == "weft_metadata")
-            {
+            tables
+                .column(Alias::new("name"))
+                .from(Alias::new("sqlite_schema"))
+                .and_where(Expr::col(Alias::new("type")).eq("table"));
+        } else {
+            tables
+                .expr_as(Expr::col(Alias::new("table_name")), Alias::new("name"))
+                .from((Alias::new("information_schema"), Alias::new("tables")))
+                .and_where(
+                    Expr::col(Alias::new("table_schema"))
+                        .eq(Func::cust(Alias::new("current_schema"))),
+                );
+        }
+        let names = db!(transaction.query_all(&tables))?
+            .iter()
+            .map(|row| row.try_get::<String>("", "name"))
+            .collect::<Result<Vec<_>, _>>()?;
+        if names.iter().any(|name| name == "weft_metadata") {
+            let metadata = db!(metadata::Entity::find_by_id(METADATA_ID).one(&transaction))
+                .map_err(|_| StoreError::Schema)?
+                .ok_or(StoreError::Schema)?;
+            // Reject old layouts before any DDL, even when all domain tables are empty.
+            if metadata.schema_version != SCHEMA_VERSION {
                 return Err(StoreError::Schema);
             }
+        } else if names.iter().any(|name| name.starts_with("weft_")) {
+            return Err(StoreError::Schema);
         }
         let schema = Schema::new(self.connection.get_database_backend());
         db!(transaction.execute(
@@ -167,9 +175,6 @@ impl Store {
                 .to_owned()
         )
         .exec_without_returning(&transaction))?;
-        crate::documents::create_schema(&transaction)
-            .await
-            .map_err(|_| StoreError::Database)?;
         crate::jobs::create_schema(&transaction).await?;
         crate::items::create_schema(&transaction)
             .await

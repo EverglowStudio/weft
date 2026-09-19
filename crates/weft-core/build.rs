@@ -2,7 +2,6 @@ fn main() {
     connectrpc_build::Config::new()
         .files(&[
             "../../proto/weft/v1/files.proto",
-            "../../proto/weft/v1/documents.proto",
             "../../proto/weft/v1/jobs.proto",
             "../../proto/weft/v1/items.proto",
         ])

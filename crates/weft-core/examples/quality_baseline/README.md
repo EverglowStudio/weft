@@ -36,8 +36,12 @@ warmups and report generation. No timing threshold is applied here.
 
 ## Existing scenarios
 
-These retain the original timing start and all persistence/resource/cancel/resume
-checks. Fixture creation and initial readiness are excluded.
+Named phases retain their persistence/resource/cancel/resume checks. Fixture
+creation and initial readiness are excluded. The SQLite scenario now explicitly
+creates a document Item and initialized empty body before timing; `edit_durable`
+contains a title write and an independent body write. This changes the old
+DocumentService measurement boundary, so its historical percentages are not
+directly comparable. Workload metadata records the new contract.
 
 | Scenario | Ordered phases |
 | --- | --- |
@@ -45,8 +49,8 @@ checks. Fixture creation and initial readiness are excluded.
 | `job_cancel_close` | `cancel_ack`, `cancelled_observed`, `client_watch_close`, `owner_server_close` |
 | `file_8mib_transfer_cancel_resume` | `full_download_ready`, `full_content_verify`, `partial_durable_prefix`, `cancel_join_verify`, `resume_suffix_verify`, `completed_reopen_verify`, `owner_server_close` |
 
-The SQLite scenario uses two Owners of the same file. The watch shares the
-writer's Owner; the second Owner explicitly queries committed visibility.
+The SQLite scenario uses two Owners of the same file. The body watch shares the
+writer's Owner; the second Owner queries committed metadata and body visibility.
 The job fixture has one worker and a 60-step job with 1,000 ms steps; timing starts
 once the job is running. Cancellation must occur before all steps finish.
 
@@ -70,13 +74,14 @@ network bandwidth.
 
 One sample contains all three fixed matrix rows, in order:
 
-| Phase prefix | Body bytes | History edits per document | Concurrent documents/clients | Seed batches per document |
+| Phase prefix | Body bytes | History edits per body | Concurrent bodies/clients | Seed edits per body |
 | --- | ---: | ---: | ---: | ---: |
 | `case_01` | 1,024 | 128 | 1 | 1 |
 | `case_02` | 16,384 | 32 | 2 | 1 |
 | `case_03` | 65,536 | 12 | 4 | 3 |
 
-Each row has a fresh SQLite file and one Owner. Independent client/document
+Every body also has one empty initialization batch from explicit Item creation.
+Each row has a fresh SQLite file and one Owner. Independent client/body
 futures are polled concurrently. This measures the existing Owner's serialization
 and queue behavior, not independent database writers or same-document conflicts.
 Each history edit replaces a distinct trailing ASCII byte, keeping body length
@@ -87,9 +92,11 @@ histories because full-text command receipts have an existing 1 MiB limit per
 document. The 64 KiB row therefore stays within the real accepted workload.
 
 That receipt rationale describes the original baseline. Digest receipts now permit
-longer histories within the same byte limit; this matrix and its workload metadata
-remain fixed for comparable before/after samples, rather than expanding the input
-while measuring an optimization.
+longer histories within the same byte limit; body sizes, seed chunks, history and
+concurrency remain unchanged. Item creation and independent initialization change
+the storage and API boundary; the new workload contract prevents treating this as
+an unchanged DocumentService benchmark. The dedicated `item_body_scale` fixture
+provides the separately archived comparison for the body split.
 
 Each prefix has these ordered suffixes: `_open`, `_seed`, `_watch_initial`,
 `_history_edits`, `_watch_visible`, `_close`, `_reopen_query`, `_journal_rebuild`,
@@ -100,14 +107,16 @@ client/watch/Owner closes and checks zero resource counters for both opens.
 
 ## Sync catchup
 
-Two Owners use distinct temporary SQLite files. One peer session uses the existing
-`Client::doc_pair` API over authenticated loopback HTTP Connect. Each side initially
-authors two 4 KiB documents, and the benchmark establishes synchronization before
+Two Owners use distinct temporary SQLite files. One peer session uses
+`Client::item_pair` over authenticated loopback HTTP Connect. Each side explicitly
+creates two document Items and seeds their bodies with 4 KiB. The organization
+loop discovers their IDs; the local fixture selects those known bodies, and real
+pairing loops transfer their initialization and text. Initial convergence precedes
 disabling the pairing and awaiting remote idle. Each side then edits its own two
-documents 64 times, producing 256 offline edits total. The opposite side must
-still show the original snapshot before reconnect. Each document has 65 journal
-entries; reconnecting the existing session exercises the 64-entry paging API.
-No benchmark code calls `doc_import` or uses a mock sync transport.
+bodies 64 times, producing 256 offline edits total. The opposite side must still
+show the original snapshot before reconnect. Each body has 66 journal entries
+(initialization, seed and 64 edits), exercising the 64-entry paging API. The
+fixture does not directly import raw updates or use a mock sync transport.
 
 Ordered phases: `seed_both_sides`, `initial_pair_converge`, `disconnect_peer`,
 `offline_backlog`, `reconnect_request`, `catchup_visible_ready`,
@@ -118,8 +127,9 @@ Ordered phases: `seed_both_sides`, `initial_pair_converge`, `disconnect_peer`,
 title, version and head with no pending batches, and the peer reports `Ready`
 without an error. Their sum describes request-to-catchup wall time. The session's
 actual `durable_batches` is reported in resources and `metrics.catchup_durable_batches`;
-it can exceed 256 because reconciliation can acknowledge already-known journal
-entries. It is not substituted for projection/persistence assertions.
+it includes organization and body acknowledgments and can exceed 256 because
+reconciliation can acknowledge already-known journal entries. It is not
+substituted for projection/persistence assertions.
 
 The pairing is disabled again, both Owners and the HTTP server are closed, then
 both files are reopened and checked for the converged documents. Setup before
@@ -129,7 +139,8 @@ transport outage, concurrent editing of the same document, or a NAS/cloud test.
 ## Lifecycle checkpoints
 
 One sample repeats 30 open/edit/watch/close cycles against the same SQLite file.
-The first open is empty; each subsequent open must match the preceding snapshot.
+The first open explicitly creates one document Item with an initialized empty
+body at head 1; each subsequent open must match the preceding snapshot.
 Every edit writes a 16 KiB body with one more trailing byte changed, uses a fresh
 command ID, and advances the journal by exactly one. Every watch must end on
 client close, and public counters/lifetimes must be zero/closed before the next

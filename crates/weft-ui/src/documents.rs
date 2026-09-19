@@ -1,19 +1,27 @@
-//! Document editing sessions borrow a Client and independently own bounded commands and a document watch.
-use crate::{CancelOnDrop, UiError, UiPhase};
-use futures::{StreamExt, stream::FuturesUnordered};
-use std::{sync::Arc, time::Duration};
-use tokio::sync::{mpsc, oneshot, watch};
-use uniffi_core::async_runtime::{self as rt, BoxFuture, BoxStream, CancellationToken};
-pub use weft_core::proto::weft::documents::v1::{
-    DocumentAck, DocumentKey, DocumentSnapshot, PeerVersion as DocumentPeerVersion,
-};
-use weft_core::{client::Client, proto::weft::documents::v1::EditRequest};
+//! Editing sessions for existing document Items, with independent metadata and body commands.
+mod commands;
+mod observe;
 
-// The server sends a heartbeat with the same head/version every two seconds; an item must arrive within three heartbeat intervals.
-const WATCH_IDLE_TIMEOUT: Duration = Duration::from_secs(6);
+use crate::{CancelOnDrop, UiError, UiPhase};
+use commands::{Edit, Input, SaveCompletion};
+use futures::{StreamExt, stream::FuturesUnordered};
+use observe::{Channel, Observation, Update};
+use std::sync::Arc;
+use tokio::sync::{mpsc, oneshot, watch};
+use uniffi_core::async_runtime::{BoxFuture, BoxStream, CancellationToken};
+pub use weft_core::items::{
+    ItemBatchReceipt, ItemBodyAvailability, ItemBodyKey, ItemBodyMutationResult, ItemBodySnapshot,
+    ItemBodyState, ItemMutationResult, ItemPeerVersion, ItemSnapshot, ItemSpaceKey, ItemVersion,
+};
+use weft_core::{
+    client::Client,
+    items::{ApplyItems, EditItemBody, GetItem, ItemKind, ItemMutation, ItemRef, SelectItemBody},
+};
+
+const COMMAND_CAPACITY: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DocumentUiOutcome {
+pub enum ItemDocumentUiOutcome {
     Idle,
     Acknowledged,
     Conflict,
@@ -22,119 +30,124 @@ pub enum DocumentUiOutcome {
 }
 
 #[derive(Clone, Debug)]
-pub struct DocumentUiState {
-    pub sequence: u64,
-    pub key: DocumentKey,
-    pub phase: UiPhase,
-    pub snapshot: Option<DocumentSnapshot>,
-    /// Commands in flight in this session; snapshot.pending counts persisted inbox batches awaiting causal dependencies.
+pub struct ItemDocumentSaveState {
+    /// Commands in flight in this channel, independent of persisted causal pending batches.
     pub pending: u32,
     pub last_command_id: String,
-    pub last_expected_version: Option<Vec<DocumentPeerVersion>>,
-    pub outcome: DocumentUiOutcome,
-    /// Only the original ACK proves durable/applied; watch updates do not imply a command commit outcome.
-    pub last_ack: Option<DocumentAck>,
+    pub last_expected_version: Option<ItemVersion>,
+    pub outcome: ItemDocumentUiOutcome,
+    /// Only the original receipt proves a command's durable/applied outcome.
+    pub last_ack: Option<ItemBatchReceipt>,
     pub error: Option<UiError>,
 }
-
-pub struct DocumentUiSession {
-    inbox: mpsc::Sender<Input>,
-    state: watch::Receiver<DocumentUiState>,
-    stop: CancellationToken,
-    done: watch::Receiver<Option<Result<(), UiError>>>,
-}
-#[derive(Clone)]
-struct Edit {
-    command_id: String,
-    expected_version: Option<Vec<DocumentPeerVersion>>,
-    title: String,
-    text: String,
-}
-impl Edit {
-    fn same_request(&self, other: &Self) -> bool {
-        self.command_id == other.command_id
-            && self.title == other.title
-            && self.text == other.text
-            && self.expected_version.as_ref().map(|v| version_key(v))
-                == other.expected_version.as_ref().map(|v| version_key(v))
-    }
-}
-fn version_key(version: &[DocumentPeerVersion]) -> Vec<(u64, u32)> {
-    // Core requires strictly increasing order; retry comparisons must preserve it rather than accept invalid requests that become equal when sorted.
-    version.iter().map(|v| (v.peer_id, v.counter)).collect()
-}
-struct Input {
-    edit: Edit,
-    cancel: CancellationToken,
-    reply: oneshot::Sender<Result<(), UiError>>,
-}
-struct Update {
-    result: Result<DocumentSnapshot, UiError>,
-    exhausted: bool,
-}
-struct Completion {
-    result: Result<DocumentAck, UiError>,
-    reply: oneshot::Sender<Result<(), UiError>>,
-    retry_unknown: bool,
-}
-
-impl DocumentUiSession {
-    pub async fn create(client: Client, key: DocumentKey) -> Result<Arc<Self>, UiError> {
-        if [&key.app_id, &key.workspace_id, &key.document_id]
-            .iter()
-            .any(|part| part.is_empty() || part.len() > 128 || part.contains('\0'))
-        {
-            return Err(UiError::new(
-                "InvalidArgument",
-                "文档应用、工作区和 ID 须为 1..128 UTF-8 字节且不包含 NUL",
-            ));
-        }
-        let state = DocumentUiState {
-            sequence: 1,
-            key,
-            phase: UiPhase::Connecting,
-            snapshot: None,
+impl Default for ItemDocumentSaveState {
+    fn default() -> Self {
+        Self {
             pending: 0,
             last_command_id: String::new(),
             last_expected_version: None,
-            outcome: DocumentUiOutcome::Idle,
+            outcome: ItemDocumentUiOutcome::Idle,
             last_ack: None,
+            error: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ItemDocumentUiState {
+    pub sequence: u64,
+    pub key: ItemBodyKey,
+    /// Connection state; Ready does not imply that the body has been initialized.
+    pub phase: UiPhase,
+    /// Item metadata and organization version always come from one SQL snapshot.
+    pub metadata: Option<ItemSnapshot>,
+    pub body: Option<ItemBodySnapshot>,
+    pub title_save: ItemDocumentSaveState,
+    pub body_save: ItemDocumentSaveState,
+    pub error: Option<UiError>,
+}
+
+pub struct ItemDocumentSession {
+    title_inbox: mpsc::Sender<Input<ItemMutationResult>>,
+    body_inbox: mpsc::Sender<Input<ItemBodyMutationResult>>,
+    state: watch::Receiver<ItemDocumentUiState>,
+    stop: CancellationToken,
+    done: watch::Receiver<Option<Result<(), UiError>>>,
+}
+
+impl ItemDocumentSession {
+    /// Observe an existing, live document Item without changing body selection or initialization.
+    /// This also supports remote and routed Clients; an unavailable body remains unavailable.
+    pub async fn open(client: Client, key: ItemBodyKey) -> Result<Arc<Self>, UiError> {
+        Self::open_with_selection(client, key, false).await
+    }
+
+    /// Explicitly select an existing document's body on the addressed local Owner, then observe it.
+    /// Remote endpoints reject selection, including through a Port bridge; errors are propagated.
+    /// Selection persists after close and never initializes a missing body.
+    pub async fn open_selected(client: Client, key: ItemBodyKey) -> Result<Arc<Self>, UiError> {
+        Self::open_with_selection(client, key, true).await
+    }
+
+    async fn open_with_selection(
+        client: Client,
+        key: ItemBodyKey,
+        select_body: bool,
+    ) -> Result<Arc<Self>, UiError> {
+        let metadata = client.item_snapshot(item_key(&key)).await?;
+        validate_document(&metadata, &key)?;
+        if select_body {
+            client
+                .item_body_select(SelectItemBody {
+                    key: key.clone(),
+                    selected: true,
+                })
+                .await?;
+        }
+        let state = ItemDocumentUiState {
+            sequence: 1,
+            key,
+            phase: UiPhase::Connecting,
+            metadata: Some(metadata),
+            body: None,
+            title_save: ItemDocumentSaveState::default(),
+            body_save: ItemDocumentSaveState::default(),
             error: None,
         };
         let (publish, state_rx) = watch::channel(state.clone());
-        let (inbox, receive) = mpsc::channel(8);
+        let (title_inbox, titles) = mpsc::channel(COMMAND_CAPACITY);
+        let (body_inbox, bodies) = mpsc::channel(COMMAND_CAPACITY);
         let (done_tx, done) = watch::channel(None);
         let stop = CancellationToken::new();
         let actor = Actor {
             client,
             state,
             publish,
-            inbox: receive,
+            titles,
+            bodies,
             stop: stop.clone(),
             jobs: FuturesUnordered::new(),
-            watch_error: None,
-            command_error: None,
-            last_edit: None,
+            metadata_watch: Observation::default(),
+            body_watch: Observation::default(),
+            last_title: None,
+            last_body: None,
         };
         let task = weft_core::spawn(actor.run());
         weft_core::spawn(async move {
-            let result = task
-                .wait()
-                .await
-                .map_err(task_error)
-                .and_then(|value| value);
+            let result = task.wait().await.map_err(task_error).and_then(|v| v);
             done_tx.send_replace(Some(result));
         });
         Ok(Arc::new(Self {
-            inbox,
+            title_inbox,
+            body_inbox,
             state: state_rx,
             stop,
             done,
         }))
     }
 
-    /// Complete snapshots and independent readers, with coalescing for slow consumers; cancelling a reader does not close the session.
-    pub fn states(&self) -> BoxStream<'static, DocumentUiState> {
+    /// Independent, coalescing readers own only a receiver and never keep the session alive.
+    pub fn states(&self) -> BoxStream<'static, ItemDocumentUiState> {
         let mut state = self.state.clone();
         Box::pin(async_stream::stream! {
             loop {
@@ -146,71 +159,94 @@ impl DocumentUiSession {
         })
     }
 
-    /// Capture this session's version at call time. Retries with the same ID retain the original version, never rebase onto a new snapshot.
-    /// If a draft spans watch updates, pass the draft's starting version to edit_expected.
-    pub async fn edit(
+    /// Capture the observed organization version; an identical retry keeps its original version.
+    pub async fn save_title(
         &self,
         command_id: String,
         title: String,
-        text: String,
-    ) -> Result<(), UiError> {
-        let expected_version = {
+    ) -> Result<ItemMutationResult, UiError> {
+        let version = {
             let state = self.state.borrow();
-            if state.last_command_id == command_id {
-                state.last_expected_version.clone()
+            if state.title_save.last_command_id == command_id {
+                state.title_save.last_expected_version.clone()
             } else {
                 state
-                    .snapshot
+                    .metadata
                     .as_ref()
-                    .map(|snapshot| snapshot.version.clone())
+                    .map(|v| v.state.applied_version.clone())
             }
         };
-        self.submit(Edit {
-            command_id,
-            expected_version,
-            title,
-            text,
-        })
-        .await
+        self.submit(&self.title_inbox, Edit::new(command_id, version, title))
+            .await
     }
 
-    pub async fn edit_expected(
+    /// Use a title draft's starting organization version without rebasing it on watch updates.
+    pub async fn save_title_expected(
         &self,
         command_id: String,
-        expected_version: Vec<DocumentPeerVersion>,
+        expected_version: ItemVersion,
         title: String,
-        text: String,
-    ) -> Result<(), UiError> {
-        self.submit(Edit {
-            command_id,
-            expected_version: Some(expected_version),
-            title,
-            text,
-        })
+    ) -> Result<ItemMutationResult, UiError> {
+        self.submit(
+            &self.title_inbox,
+            Edit::new(command_id, Some(expected_version), title),
+        )
         .await
     }
 
-    async fn submit(&self, edit: Edit) -> Result<(), UiError> {
+    /// Capture only the observed body version, never the organization version.
+    pub async fn save_body(
+        &self,
+        command_id: String,
+        text: String,
+    ) -> Result<ItemBodyMutationResult, UiError> {
+        let version = {
+            let state = self.state.borrow();
+            if state.body_save.last_command_id == command_id {
+                state.body_save.last_expected_version.clone()
+            } else {
+                state.body.as_ref().map(|v| v.state.applied_version.clone())
+            }
+        };
+        self.submit(&self.body_inbox, Edit::new(command_id, version, text))
+            .await
+    }
+
+    /// Use a body's draft version; even an empty vector is an explicit precondition.
+    pub async fn save_body_expected(
+        &self,
+        command_id: String,
+        expected_version: ItemVersion,
+        text: String,
+    ) -> Result<ItemBodyMutationResult, UiError> {
+        self.submit(
+            &self.body_inbox,
+            Edit::new(command_id, Some(expected_version), text),
+        )
+        .await
+    }
+
+    async fn submit<R>(&self, inbox: &mpsc::Sender<Input<R>>, edit: Edit) -> Result<R, UiError> {
         if self.stop.is_cancelled() {
             return Err(UiError::closed());
         }
         let cancel = CancelOnDrop(CancellationToken::new());
         let (reply, receive) = oneshot::channel();
-        // Reject a full queue immediately to avoid accumulating unbounded waiting senders carrying text outside the queue.
-        self.inbox
+        // A full queue rejects immediately, without unbounded waiting senders holding draft text.
+        inbox
             .try_send(Input {
                 edit,
                 cancel: cancel.0.clone(),
                 reply,
             })
             .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => busy(),
+                mpsc::error::TrySendError::Full(_) => commands::busy(),
                 mpsc::error::TrySendError::Closed(_) => UiError::closed(),
             })?;
         receive.await.unwrap_or_else(|_| Err(UiError::closed()))
     }
 
-    /// Idempotent; waits for CallContext cleanup of this session's commands/watch without closing the borrowed Client/Owner.
+    /// Cancel and drain this session's calls and watches without closing the borrowed Client/Owner.
     pub async fn close(&self) -> Result<(), UiError> {
         self.stop.cancel();
         let mut done = self.done.clone();
@@ -220,52 +256,72 @@ impl DocumentUiSession {
             }
             done.changed()
                 .await
-                .map_err(|_| UiError::new("Internal", "文档 UI 任务意外退出"))?;
+                .map_err(|_| UiError::new("Internal", "Item 文档 UI 任务意外退出"))?;
         }
     }
 }
-impl Drop for DocumentUiSession {
+impl Drop for ItemDocumentSession {
     fn drop(&mut self) {
         self.stop.cancel();
     }
 }
 
+enum Completion {
+    Title(SaveCompletion<ItemMutationResult>),
+    Body(SaveCompletion<ItemBodyMutationResult>),
+}
 struct Actor {
     client: Client,
-    state: DocumentUiState,
-    publish: watch::Sender<DocumentUiState>,
-    inbox: mpsc::Receiver<Input>,
+    state: ItemDocumentUiState,
+    publish: watch::Sender<ItemDocumentUiState>,
+    titles: mpsc::Receiver<Input<ItemMutationResult>>,
+    bodies: mpsc::Receiver<Input<ItemBodyMutationResult>>,
     stop: CancellationToken,
     jobs: FuturesUnordered<BoxFuture<'static, Completion>>,
-    watch_error: Option<UiError>,
-    command_error: Option<UiError>,
-    last_edit: Option<Edit>,
+    metadata_watch: Observation,
+    body_watch: Observation,
+    last_title: Option<Edit>,
+    last_body: Option<Edit>,
 }
 impl Actor {
     async fn run(mut self) -> Result<(), UiError> {
         let client_lifetime = self.client.lifetime();
         let (tx, mut updates) = mpsc::channel(8);
-        let observer = weft_core::spawn(observe(
-            self.client.clone(),
-            self.state.key.clone(),
-            tx,
-            self.stop.clone(),
-        ));
+        let observers = [Channel::Metadata, Channel::Body].map(|channel| {
+            weft_core::spawn(observe::run(
+                self.client.clone(),
+                self.state.key.clone(),
+                channel,
+                tx.clone(),
+                self.stop.clone(),
+            ))
+        });
+        drop(tx);
         loop {
             tokio::select! { biased;
                 _ = self.stop.cancelled() => break,
                 _ = client_lifetime.cancelled() => break,
                 Some(done) = self.jobs.next(), if !self.jobs.is_empty() => self.complete(done),
                 Some(update) = updates.recv() => self.update(update),
-                input = self.inbox.recv() => match input { Some(input) => self.start(input), None => break },
+                input = self.titles.recv() => match input { Some(input) => self.start_title(input), None => break },
+                input = self.bodies.recv() => match input { Some(input) => self.start_body(input), None => break },
             }
         }
         self.stop.cancel();
-        self.inbox.close();
-        while let Some(input) = self.inbox.recv().await {
+        self.titles.close();
+        self.bodies.close();
+        while let Some(input) = self.titles.recv().await {
             let _ = input.reply.send(Err(UiError::closed()));
         }
-        let cleanup = observer.wait().await.map_err(task_error);
+        while let Some(input) = self.bodies.recv().await {
+            let _ = input.reply.send(Err(UiError::closed()));
+        }
+        let mut cleanup = Ok(());
+        for observer in observers {
+            if let Err(error) = observer.wait().await {
+                cleanup = cleanup.and(Err(task_error(error)));
+            }
+        }
         while let Some(done) = self.jobs.next().await {
             self.complete(done);
         }
@@ -273,233 +329,190 @@ impl Actor {
         self.emit();
         cleanup
     }
+
     fn emit(&mut self) {
         self.state.sequence += 1;
         self.state.error = self
-            .command_error
+            .state
+            .title_save
+            .error
             .clone()
-            .or_else(|| self.watch_error.clone());
+            .or_else(|| self.state.body_save.error.clone())
+            .or_else(|| self.metadata_watch.error.clone())
+            .or_else(|| self.body_watch.error.clone());
         self.publish.send_replace(self.state.clone());
     }
-    fn merge(&mut self, value: DocumentSnapshot, authoritative: bool) {
-        if let Some(old) = &self.state.snapshot {
-            if old.replica_id == value.replica_id {
-                if value.head < old.head {
+
+    fn merge_body(&mut self, value: ItemBodySnapshot, authoritative: bool) {
+        if let Some(old) = &self.state.body {
+            if old.state.peer_id == value.state.peer_id {
+                if value.state.head < old.state.head {
                     return;
                 }
             } else if !authoritative {
                 return;
             }
         }
-        self.state.snapshot = Some(value);
+        self.state.body = Some(value);
     }
+
     fn update(&mut self, update: Update) {
-        match update.result {
-            Ok(value) => {
-                self.merge(value, true);
-                self.watch_error = None;
-                self.state.phase = UiPhase::Ready;
+        match update {
+            Update::Metadata(value) => {
+                let stale = self.state.metadata.as_ref().is_some_and(|old| {
+                    old.state.peer_id == value.state.peer_id && value.state.head < old.state.head
+                });
+                if !stale {
+                    self.state.metadata = Some(value);
+                }
+                self.metadata_watch.ready();
             }
-            Err(error) => {
-                self.watch_error = Some(error);
-                self.state.phase = if update.exhausted {
-                    UiPhase::Disconnected
-                } else {
-                    UiPhase::Reconnecting
-                };
+            Update::Body(value) => {
+                self.merge_body(value, true);
+                self.body_watch.ready();
             }
+            Update::Failed {
+                channel,
+                error,
+                exhausted,
+            } => match channel {
+                Channel::Metadata => self.metadata_watch.failed(error, exhausted),
+                Channel::Body => self.body_watch.failed(error, exhausted),
+            },
         }
+        self.state.phase = self.metadata_watch.combined_phase(&self.body_watch);
         self.emit();
     }
-    fn start(&mut self, input: Input) {
-        let retry_unknown = self.state.outcome == DocumentUiOutcome::OutcomeUnknown;
-        let rejection = if input.cancel.is_cancelled() {
-            Some(UiError::cancelled())
-        } else if self.state.pending != 0 {
-            Some(busy())
-        } else if retry_unknown
-            && !self
-                .last_edit
-                .as_ref()
-                .is_some_and(|old| old.same_request(&input.edit))
-        {
-            Some(UiError::unknown(
-                "上一条提交结果不确定；仅可显式重试原 ID、版本和内容",
-            ))
-        } else if input.edit.expected_version.is_none() {
-            Some(UiError::new("Unavailable", "尚未观察到文档版本"))
-        } else if input.edit.command_id.is_empty()
-            || input.edit.command_id.len() > 128
-            || input.edit.command_id.contains('\0')
-        {
-            Some(UiError::new(
-                "InvalidArgument",
-                "命令 ID 须为 1..128 UTF-8 字节且不包含 NUL",
-            ))
-        } else {
-            None
+
+    fn restriction(&self, body: bool) -> Option<UiError> {
+        let Some(metadata) = &self.state.metadata else {
+            return Some(UiError::new("Unavailable", "尚未观察到 Item 元数据"));
         };
-        if let Some(error) = rejection {
-            // An in-flight or uncertain command remains the sole last command; rejecting a request must not erase it.
-            if self.state.pending == 0 && !retry_unknown {
-                self.command_error = Some(error.clone());
-                self.state.outcome = DocumentUiOutcome::Failure;
+        if let Err(error) = validate_document(metadata, &self.state.key) {
+            return Some(error);
+        }
+        if body
+            && !self.state.body.as_ref().is_some_and(|v| {
+                v.state.availability == ItemBodyAvailability::Ready && v.text.is_some()
+            })
+        {
+            return Some(UiError::new("FailedPrecondition", "Item 正文尚未初始化"));
+        }
+        None
+    }
+
+    fn start_title(&mut self, input: Input<ItemMutationResult>) {
+        let restriction = self.restriction(false);
+        let retry = match commands::prepare(
+            &input,
+            &mut self.state.title_save,
+            &mut self.last_title,
+            restriction,
+        ) {
+            Ok(retry) => retry,
+            Err(error) => {
+                self.emit();
+                let _ = input.reply.send(Err(error));
+                return;
             }
-            self.emit();
-            let _ = input.reply.send(Err(error));
-            return;
-        }
-        self.state.last_command_id = input.edit.command_id.clone();
-        self.state.last_expected_version = input.edit.expected_version.clone();
-        self.last_edit = Some(input.edit.clone());
-        self.state.last_ack = None;
-        if !retry_unknown {
-            self.command_error = None;
-            self.state.outcome = DocumentUiOutcome::Idle;
-        }
-        self.state.pending = 1;
+        };
         self.emit();
         let client = self.client.clone();
         let key = self.state.key.clone();
-        let stop = self.stop.clone();
-        let task = weft_core::spawn(async move {
-            let edit = input.edit;
-            tokio::select! { biased;
-                _ = stop.cancelled() => Err(interrupted()),
-                _ = input.cancel.cancelled() => Err(interrupted()),
-                result = client.doc_edit(EditRequest {
-                    key: Some(key).into(), command_id: edit.command_id,
-                    expected_version: edit.expected_version.unwrap_or_default(),
-                    title: edit.title, text: edit.text, ..Default::default()
-                }) => result.map_err(UiError::write),
-            }
+        let edit = input.edit.clone();
+        let write = Box::pin(async move {
+            client
+                .item_apply(ApplyItems {
+                    space: key.space,
+                    command_id: edit.command_id,
+                    expected_version: edit.expected_version,
+                    mutations: vec![ItemMutation::SetTitle {
+                        item: ItemRef::Id(key.item_id),
+                        title: edit.value,
+                    }],
+                })
+                .await
         });
-        self.jobs.push(Box::pin(async move {
-            let result = task.wait().await.map_err(|_| interrupted()).and_then(|v| v);
-            Completion {
-                result,
-                reply: input.reply,
-                retry_unknown,
-            }
-        }));
+        let completion = commands::dispatch(input, self.stop.clone(), retry, write);
+        self.jobs
+            .push(Box::pin(async move { Completion::Title(completion.await) }));
     }
-    fn complete(&mut self, done: Completion) {
-        self.state.pending = 0;
-        match &done.result {
-            Ok(ack) => {
-                if let Some(snapshot) = ack.snapshot.as_option() {
-                    self.merge(snapshot.clone(), false);
-                }
-                self.state.last_ack = Some(ack.clone());
-                self.state.outcome = DocumentUiOutcome::Acknowledged;
-                self.command_error = None;
-            }
+
+    fn start_body(&mut self, input: Input<ItemBodyMutationResult>) {
+        let restriction = self.restriction(true);
+        let retry = match commands::prepare(
+            &input,
+            &mut self.state.body_save,
+            &mut self.last_body,
+            restriction,
+        ) {
+            Ok(retry) => retry,
             Err(error) => {
-                self.state.outcome = if done.retry_unknown || error.code == "OutcomeUnknown" {
-                    DocumentUiOutcome::OutcomeUnknown
-                } else if error.code == "Conflict" {
-                    DocumentUiOutcome::Conflict
-                } else {
-                    DocumentUiOutcome::Failure
-                };
-                self.command_error = Some(if done.retry_unknown {
-                    interrupted()
-                } else {
-                    error.clone()
-                });
+                self.emit();
+                let _ = input.reply.send(Err(error));
+                return;
+            }
+        };
+        self.emit();
+        let client = self.client.clone();
+        let key = self.state.key.clone();
+        let edit = input.edit.clone();
+        let write = Box::pin(async move {
+            client
+                .item_body_edit(EditItemBody {
+                    key,
+                    command_id: edit.command_id,
+                    expected_version: edit.expected_version,
+                    text: edit.value,
+                })
+                .await
+        });
+        let completion = commands::dispatch(input, self.stop.clone(), retry, write);
+        self.jobs
+            .push(Box::pin(async move { Completion::Body(completion.await) }));
+    }
+
+    fn complete(&mut self, completion: Completion) {
+        match completion {
+            Completion::Title(done) => {
+                // An organization ACK contains no Item snapshot. Only the observer's JOIN can
+                // replace metadata; never combine its old title with the ACK's newer version.
+                commands::finish(&mut self.state.title_save, &done, |v| &v.receipt);
+                self.emit();
+                let _ = done.reply.send(done.result);
+            }
+            Completion::Body(done) => {
+                if let Ok(value) = &done.result {
+                    self.merge_body(value.snapshot.clone(), false);
+                }
+                commands::finish(&mut self.state.body_save, &done, |v| &v.receipt);
+                self.emit();
+                let _ = done.reply.send(done.result);
             }
         }
-        self.emit();
-        let _ = done.reply.send(done.result.map(|_| ()));
     }
 }
 
-async fn observe(
-    client: Client,
-    key: DocumentKey,
-    tx: mpsc::Sender<Update>,
-    stop: CancellationToken,
-) {
-    let mut failures: u32 = 0;
-    loop {
-        if stop.is_cancelled() {
-            return;
-        }
-        // Each attempt must finish its own CallContext cleanup before the watch can be recreated.
-        let task = weft_core::spawn(observe_once(
-            client.clone(),
-            key.clone(),
-            tx.clone(),
-            stop.clone(),
+fn item_key(key: &ItemBodyKey) -> GetItem {
+    GetItem {
+        space: key.space.clone(),
+        item_id: key.item_id.clone(),
+    }
+}
+fn validate_document(snapshot: &ItemSnapshot, key: &ItemBodyKey) -> Result<(), UiError> {
+    if !snapshot.item.summary.alive {
+        return Err(UiError::new("NotFound", "Item 已删除"));
+    }
+    if snapshot.item.summary.kind != ItemKind::Document
+        || snapshot.item.body_ref.as_deref() != Some(key.item_id.as_str())
+    {
+        return Err(UiError::new(
+            "InvalidArgument",
+            "Item 不是具有正文引用的文档",
         ));
-        let (error, items) = match task.wait().await {
-            Ok(Some(value)) => value,
-            Ok(None) => return,
-            Err(error) => (task_error(error), 0),
-        };
-        // The initial Query and watch values do not establish a stable connection; avoid endless reconnects that immediately fail.
-        if items > 2 {
-            failures = 0;
-        }
-        failures += 1;
-        let exhausted = failures > 6;
-        tokio::select! { biased; _ = stop.cancelled() => return,
-            result = tx.send(Update { result: Err(error), exhausted }) => if result.is_err() { return; }
-        }
-        if exhausted {
-            return;
-        }
-        tokio::select! { biased; _ = stop.cancelled() => return,
-            _ = rt::sleep(Duration::from_millis(250 * (1_u64 << (failures - 1).min(4)))) => {}
-        }
     }
+    Ok(())
 }
-async fn observe_once(
-    client: Client,
-    key: DocumentKey,
-    tx: mpsc::Sender<Update>,
-    stop: CancellationToken,
-) -> Option<(UiError, u64)> {
-    let source: BoxStream<'static, Result<DocumentSnapshot, UiError>> =
-        Box::pin(async_stream::stream! {
-            match client.doc_query(key.clone()).await {
-                Ok(value) => yield Ok(value),
-                Err(error) => { yield Err(error.into()); return; }
-            }
-            let mut stream = client.doc_watch(key);
-            while let Some(item) = stream.next().await { yield item.map_err(Into::into); }
-        });
-    let mut source = source;
-    let mut items = 0_u64;
-    loop {
-        // The first Query uses the Client's call timeout; each subsequent item, including repeated-snapshot heartbeats, resets the timer.
-        // When simultaneously ready, prioritize cancellation/received data so a valid heartbeat at the deadline is not mistaken for a stalled stream.
-        let next = tokio::select! { biased;
-            _ = stop.cancelled() => return None,
-            value = source.next() => value,
-            _ = rt::sleep(WATCH_IDLE_TIMEOUT), if items > 0 => {
-                // Returning drops source; observe waits for this CallContext cleanup before publishing the error and resubscribing.
-                return Some((UiError::new("Unavailable", "文档状态订阅心跳超时"), items));
-            }
-        };
-        match next {
-            Some(Ok(value)) => {
-                items = items.saturating_add(1);
-                tokio::select! { biased; _ = stop.cancelled() => return None,
-                    result = tx.send(Update { result: Ok(value), exhausted: false }) => if result.is_err() { return None; }
-                }
-            }
-            Some(Err(error)) => return Some((error, items)),
-            None => return Some((UiError::new("Unavailable", "文档状态订阅结束"), items)),
-        }
-    }
-}
-fn task_error(error: rt::TaskError) -> UiError {
+fn task_error(error: uniffi_core::async_runtime::TaskError) -> UiError {
     UiError::new("Internal", error.to_string())
-}
-fn busy() -> UiError {
-    UiError::new("ResourceExhausted", "文档命令容量已满")
-}
-fn interrupted() -> UiError {
-    UiError::unknown("提交结果不确定；保留原 ID、版本与内容，不自动重发")
 }

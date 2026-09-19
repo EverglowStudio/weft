@@ -9,27 +9,27 @@ pub const LATENCY_BOUNDS_MS: [u64; 8] = [1, 5, 20, 100, 500, 2_000, 10_000, u64:
 
 #[derive(Clone, Copy)]
 pub(crate) enum Operation {
-    DocumentEdit,
-    DocumentImport,
-    DocumentSync,
+    ItemBodyEdit,
+    ItemBodyImport,
+    ItemBodySync,
     FileTransfer,
     JobAttempt,
 }
 
 impl Operation {
     const ALL: [Self; 5] = [
-        Self::DocumentEdit,
-        Self::DocumentImport,
-        Self::DocumentSync,
+        Self::ItemBodyEdit,
+        Self::ItemBodyImport,
+        Self::ItemBodySync,
         Self::FileTransfer,
         Self::JobAttempt,
     ];
 
     fn name(self) -> &'static str {
         match self {
-            Self::DocumentEdit => "document.edit",
-            Self::DocumentImport => "document.import",
-            Self::DocumentSync => "document.sync",
+            Self::ItemBodyEdit => "item.body.edit",
+            Self::ItemBodyImport => "item.body.import",
+            Self::ItemBodySync => "item.body.sync",
             Self::FileTransfer => "file.transfer",
             Self::JobAttempt => "job.attempt",
         }
@@ -213,11 +213,11 @@ mod tests {
     #[test]
     fn interrupted_and_completed_attempts_release_resources_once() {
         static METER: Meter = Meter::new();
-        let pending = Observation::start(Operation::DocumentEdit, &METER);
+        let pending = Observation::start(Operation::ItemBodyEdit, &METER);
         assert_eq!(METER.in_flight.load(Ordering::Relaxed), 1);
         drop(pending);
-        Observation::start(Operation::DocumentEdit, &METER).finish(Outcome::Succeeded);
-        Observation::start(Operation::DocumentEdit, &METER).finish(Outcome::Failed);
+        Observation::start(Operation::ItemBodyEdit, &METER).finish(Outcome::Succeeded);
+        Observation::start(Operation::ItemBodyEdit, &METER).finish(Outcome::Failed);
         assert_eq!(METER.started.load(Ordering::Relaxed), 3);
         assert_eq!(METER.in_flight.load(Ordering::Relaxed), 0);
         assert_eq!(METER.succeeded.load(Ordering::Relaxed), 1);

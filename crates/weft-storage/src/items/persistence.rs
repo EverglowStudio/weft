@@ -348,6 +348,26 @@ impl Store {
                 watch.take(&doc.get_graph("items"))?,
             )
             .await?;
+            // Creation is the only organization operation that initializes a body.
+            // All Item rows are projected before body locks: space -> Item -> body.
+            for mutation in mutations {
+                if let ItemMutation::Create {
+                    temp_id,
+                    kind: ItemKind::Document,
+                    ..
+                } = mutation
+                {
+                    let item_id = created.0.get(temp_id).ok_or(ItemError::Schema)?;
+                    super::body::initialize(
+                        &tx,
+                        &ItemBodyKey {
+                            space: key.clone(),
+                            item_id: item_id.clone(),
+                        },
+                    )
+                    .await?;
+                }
+            }
             finalize(&tx, key, &mut row, &doc, false).await?;
             let value = ItemMutationResult {
                 state: state(&row)?,

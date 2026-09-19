@@ -1,8 +1,8 @@
 use super::{cache::ItemCache, crdt::Watch, *};
-use loro::{LoroDoc, LoroText};
+use loro::LoroDoc;
 
 #[test]
-fn nested_body_and_property_events_mark_only_the_owning_item() {
+fn nested_property_events_mark_only_the_owning_item() {
     let doc = LoroDoc::new();
     let graph = doc.get_graph("items");
     let parent = graph.create_node().unwrap();
@@ -11,17 +11,10 @@ fn nested_body_and_property_events_mark_only_the_owning_item() {
     let edge = graph.create_edge(parent, child).unwrap();
     let other_edge = graph.create_edge(parent, unrelated).unwrap();
     let metadata = graph.node_meta(child).unwrap();
-    let body = metadata.insert_container("body", LoroText::new()).unwrap();
     let properties = metadata.ensure_mergeable_map("properties").unwrap();
     doc.commit();
 
     let watch = Watch::new(&doc);
-    body.insert(0, "incremental 🦀").unwrap();
-    doc.commit();
-    let dirty = watch.take(&graph).unwrap();
-    assert_eq!(dirty.nodes, [child].into_iter().collect());
-    assert!(dirty.edges.is_empty());
-
     properties.insert("source", "\"JSON string\"").unwrap();
     doc.commit();
     let dirty = watch.take(&graph).unwrap();

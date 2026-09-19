@@ -343,7 +343,6 @@ async fn create_file(owner: &Owner, file: ItemFile) -> String {
                 kind: ItemKind::File,
                 title: "file".into(),
                 properties: Default::default(),
-                body: None,
                 file: Some(file),
             }],
         })

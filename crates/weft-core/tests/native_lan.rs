@@ -13,30 +13,43 @@ use uniffi_core::async_runtime::CancellationToken;
 use weft_core::{
     ErrorCode,
     lan::{self, LanConfig},
-    proto::weft::documents::v1::{DocumentKey, DocumentServiceClient, EditRequest},
+    proto::weft::items::v1::{ApplyRequest, ItemServiceClient, ItemSpaceKey},
     service::Owner,
     transport::Transport,
 };
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const WRONG_TOKEN: &str = "1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-const QUERY: &str = "/weft.documents.v1.DocumentService/Query";
+const QUERY: &str = "/weft.items.v1.ItemService/State";
 
-fn document_key() -> DocumentKey {
-    DocumentKey {
+fn space_key() -> ItemSpaceKey {
+    ItemSpaceKey {
         app_id: "platform".into(),
         workspace_id: "lan".into(),
-        document_id: "fixture".into(),
         ..Default::default()
     }
 }
 
-fn edit(id: &str, text: &str) -> EditRequest {
-    EditRequest {
-        key: Some(document_key()).into(),
+fn edit(id: &str, text: &str) -> ApplyRequest {
+    use weft_core::items::*;
+    ApplyRequest {
+        space: Some(space_key()).into(),
         command_id: id.into(),
-        text: text.into(),
+        mutations_json: serde_json::to_string(&vec![ItemMutation::Create {
+            temp_id: "document".into(),
+            kind: ItemKind::Document,
+            title: text.into(),
+            properties: Default::default(),
+            file: None,
+        }])
+        .unwrap(),
         ..Default::default()
+    }
+}
+fn stored_space() -> weft_core::items::ItemSpaceKey {
+    weft_core::items::ItemSpaceKey {
+        app_id: "platform".into(),
+        workspace_id: "lan".into(),
     }
 }
 
@@ -81,9 +94,9 @@ impl Node {
         }
     }
 
-    fn client(&self, cert: &str, token: &str) -> DocumentServiceClient<Transport> {
+    fn client(&self, cert: &str, token: &str) -> ItemServiceClient<Transport> {
         let (http, config) = lan::client_config(&self.url, cert.as_bytes(), token).unwrap();
-        DocumentServiceClient::new(Transport::Http(http), config)
+        ItemServiceClient::new(Transport::Http(http), config)
     }
 
     async fn stop(self) {
@@ -114,7 +127,7 @@ async fn request(
     let request = request
         .body(
             Full::new(Bytes::from_static(
-                br#"{"appId":"platform","workspaceId":"lan","documentId":"fixture"}"#,
+                br#"{"appId":"platform","workspaceId":"lan"}"#,
             ))
             .map_err(|never| match never {})
             .boxed(),
@@ -136,14 +149,10 @@ async fn request(
 async fn trusted_tls_token_share_owner_and_stream_then_stop() {
     let node = Node::start(&["127.0.0.1", "localhost"]).await;
     let client = node.client(&node.cert, TOKEN);
-    let initial = client.query(document_key()).await.unwrap().into_owned();
+    let initial = client.state(space_key()).await.unwrap().into_owned();
     assert_eq!(
-        initial.replica_id,
-        node.owner
-            .doc_query(document_key())
-            .await
-            .unwrap()
-            .replica_id
+        initial.peer_id,
+        node.owner.item_state(stored_space()).await.unwrap().peer_id
     );
     let (http, config) = lan::client_config(
         &node.url.replace("127.0.0.1", "localhost"),
@@ -151,12 +160,12 @@ async fn trusted_tls_token_share_owner_and_stream_then_stop() {
         TOKEN,
     )
     .unwrap();
-    let by_name = DocumentServiceClient::new(Transport::Http(http), config);
+    let by_name = ItemServiceClient::new(Transport::Http(http), config);
     assert_eq!(
-        by_name.query(document_key()).await.unwrap().into_owned(),
+        by_name.state(space_key()).await.unwrap().into_owned(),
         initial
     );
-    let mut watch = client.watch(document_key()).await.unwrap();
+    let mut watch = client.watch(space_key()).await.unwrap();
     assert_eq!(
         watch
             .message()
@@ -164,18 +173,18 @@ async fn trusted_tls_token_share_owner_and_stream_then_stop() {
             .unwrap()
             .unwrap()
             .to_owned_message()
-            .text,
-        ""
+            .head,
+        0
     );
     let added = client
-        .edit(edit("lan-edit", "7"))
+        .apply(edit("lan-edit", "7"))
         .await
         .unwrap()
         .into_owned();
     let visible = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let visible = watch.message().await.unwrap().unwrap().to_owned_message();
-            // Document streams can repeat cached snapshots between commits.
+            // Item streams can repeat cached states between commits.
             if visible.head > initial.head {
                 break visible;
             }
@@ -183,10 +192,18 @@ async fn trusted_tls_token_share_owner_and_stream_then_stop() {
     })
     .await
     .unwrap();
-    assert_eq!(visible.text, "7");
-    assert_eq!(visible, *added.snapshot.as_option().unwrap());
+    assert_eq!(visible.item_count, 1);
+    assert_eq!(visible, *added.state.as_option().unwrap());
     assert_eq!(
-        node.owner.doc_query(document_key()).await.unwrap().text,
+        node.owner
+            .item_get(weft_core::items::GetItem {
+                space: stored_space(),
+                item_id: added.created_items[0].id.clone()
+            })
+            .await
+            .unwrap()
+            .summary
+            .title,
         "7"
     );
     // Server requests and database calls must be cleaned up even without explicitly closing long-lived streams.
@@ -195,7 +212,7 @@ async fn trusted_tls_token_share_owner_and_stream_then_stop() {
 }
 
 #[tokio::test]
-async fn file_routes_share_tls_auth_and_document_owner() {
+async fn file_routes_share_tls_auth_and_item_owner() {
     use weft_core::files::{CHUNK_SIZE, FileClient, FileRemote, FileStore};
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("source");
@@ -231,15 +248,10 @@ async fn file_routes_share_tls_auth_and_document_owner() {
         files.chunk(&manifest.hash, 1).await.unwrap(),
         contents[CHUNK_SIZE..]
     );
-    let documents = DocumentServiceClient::new(Transport::Http(http), config);
+    let items = ItemServiceClient::new(Transport::Http(http), config);
     assert_eq!(
-        documents
-            .query(document_key())
-            .await
-            .unwrap()
-            .into_owned()
-            .replica_id,
-        owner.doc_query(document_key()).await.unwrap().replica_id
+        items.state(space_key()).await.unwrap().into_owned().peer_id,
+        owner.item_state(stored_space()).await.unwrap().peer_id
     );
     let (http, config) = lan::client_config(&url, cert.as_bytes(), WRONG_TOKEN).unwrap();
     assert!(
@@ -263,24 +275,24 @@ async fn wrong_trust_wrong_ip_and_wrong_token_are_rejected() {
     let (wrong_cert, _) = identity(&["127.0.0.1"]);
     let wrong_trust = node.client(&wrong_cert, TOKEN);
     assert!(
-        tokio::time::timeout(Duration::from_secs(3), wrong_trust.query(document_key()))
+        tokio::time::timeout(Duration::from_secs(3), wrong_trust.state(space_key()))
             .await
             .unwrap()
             .is_err()
     );
     let wrong_token = node.client(&node.cert, WRONG_TOKEN);
     assert_eq!(
-        wrong_token.query(document_key()).await.unwrap_err().code,
+        wrong_token.state(space_key()).await.unwrap_err().code,
         ErrorCode::Unauthenticated
     );
-    assert_eq!(node.owner.doc_query(document_key()).await.unwrap().head, 0);
+    assert_eq!(node.owner.item_state(stored_space()).await.unwrap().head, 0);
     node.stop().await;
 
     // Reject the certificate even if explicitly trusted when its SAN does not include the IP in the actual URL.
     let node = Node::start(&["different-device.example"]).await;
     let wrong_name = node.client(&node.cert, TOKEN);
     assert!(
-        tokio::time::timeout(Duration::from_secs(3), wrong_name.query(document_key()))
+        tokio::time::timeout(Duration::from_secs(3), wrong_name.state(space_key()))
             .await
             .unwrap()
             .is_err()
@@ -420,16 +432,37 @@ async fn uds_and_lan_reuse_the_same_owner() {
         node.stop.clone(),
     ));
     let local = weft_core::client::Client::unix(path.to_str().unwrap()).unwrap();
-    let receipt = local.doc_edit(edit("uds-edit", "11")).await.unwrap();
+    let request = edit("uds-edit", "11");
+    let receipt = local
+        .item_apply(weft_core::items::ApplyItems {
+            space: stored_space(),
+            command_id: request.command_id,
+            expected_version: None,
+            mutations: serde_json::from_str(&request.mutations_json).unwrap(),
+        })
+        .await
+        .unwrap();
     let remote = node
         .client(&node.cert, TOKEN)
-        .query(document_key())
+        .state(space_key())
         .await
         .unwrap()
         .into_owned();
-    assert!(receipt.durable && receipt.applied);
-    assert_eq!(remote, *receipt.snapshot.as_option().unwrap());
-    assert_eq!(remote.text, "11");
+    assert!(receipt.receipt.durable && receipt.receipt.applied);
+    assert_eq!(remote.head, receipt.state.head);
+    assert_eq!(remote.item_count, receipt.state.item_count);
+    assert_eq!(
+        node.owner
+            .item_get(weft_core::items::GetItem {
+                space: stored_space(),
+                item_id: receipt.created_items["document"].clone()
+            })
+            .await
+            .unwrap()
+            .summary
+            .title,
+        "11"
+    );
     local.close().await;
     node.stop().await;
     uds.await.unwrap().unwrap();

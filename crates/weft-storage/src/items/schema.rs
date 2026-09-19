@@ -6,7 +6,7 @@ use sea_orm::{
     sea_query::{Alias, Index},
 };
 
-pub(super) const SCHEMA_VERSION: i32 = 2;
+pub(super) const SCHEMA_VERSION: i32 = 3;
 
 pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
     let schema = Schema::new(tx.get_database_backend());
@@ -16,6 +16,8 @@ pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
         schema.create_table_from_entity(item::Entity),
         schema.create_table_from_entity(edge::Entity),
         schema.create_table_from_entity(local_file::Entity),
+        schema.create_table_from_entity(body_state::Entity),
+        schema.create_table_from_entity(body_update::Entity),
     ] {
         db!(tx.execute(table.if_not_exists()))?;
     }
@@ -80,6 +82,36 @@ pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
             vec!["selected", "app_id", "workspace_id"],
             false,
         ),
+        (
+            "weft_item_body_batch",
+            "weft_item_body_update",
+            vec!["app_id", "workspace_id", "item_id", "batch_id"],
+            true,
+        ),
+        (
+            "weft_item_body_command",
+            "weft_item_body_update",
+            vec!["app_id", "workspace_id", "item_id", "command_id"],
+            true,
+        ),
+        (
+            "weft_item_body_tail",
+            "weft_item_body_update",
+            vec![
+                "app_id",
+                "workspace_id",
+                "item_id",
+                "checkpointed",
+                "sequence",
+            ],
+            false,
+        ),
+        (
+            "weft_item_body_selected",
+            "weft_item_body_state",
+            vec!["app_id", "workspace_id", "selected", "item_id"],
+            false,
+        ),
     ] {
         let mut index = Index::create();
         index.name(name).table(Alias::new(table)).if_not_exists();
@@ -100,8 +132,17 @@ pub async fn validate_schema(conn: &impl ConnectionTrait) -> ItemResult<()> {
     db!(item::Entity::find().limit(1).all(conn)).map_err(|_| ItemError::Schema)?;
     db!(edge::Entity::find().limit(1).all(conn)).map_err(|_| ItemError::Schema)?;
     db!(local_file::Entity::find().limit(1).all(conn)).map_err(|_| ItemError::Schema)?;
+    db!(body_state::Entity::find().limit(1).all(conn)).map_err(|_| ItemError::Schema)?;
+    db!(body_update::Entity::find().limit(1).all(conn)).map_err(|_| ItemError::Schema)?;
     if db!(space::Entity::find()
         .filter(space::Column::SchemaVersion.ne(SCHEMA_VERSION))
+        .one(conn))?
+    .is_some()
+    {
+        return Err(ItemError::Schema);
+    }
+    if db!(body_state::Entity::find()
+        .filter(body_state::Column::SchemaVersion.ne(super::ITEM_BODY_SCHEMA_VERSION as i32))
         .one(conn))?
     .is_some()
     {

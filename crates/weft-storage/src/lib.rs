@@ -5,7 +5,6 @@ pub extern crate sea_orm;
 #[cfg(target_arch = "wasm32")]
 mod browser;
 mod changes;
-pub mod documents;
 mod entities;
 pub mod items;
 pub mod jobs;

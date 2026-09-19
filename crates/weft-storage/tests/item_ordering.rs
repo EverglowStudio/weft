@@ -16,7 +16,7 @@ fn create(name: &str) -> ItemMutation {
         kind: ItemKind::Folder,
         title: name.into(),
         properties: BTreeMap::new(),
-        body: None,
+
         file: None,
     }
 }

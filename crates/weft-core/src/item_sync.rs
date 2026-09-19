@@ -1,4 +1,4 @@
-//! Paired Item journals converge independently of document catalogs and file downloads.
+//! Organization and selected-body loops share credentials and close as one Item pairing.
 use crate::{
     ConnectError,
     client::{Backend, Client},
@@ -6,10 +6,7 @@ use crate::{
         self, ImportItems, ItemAccess, ItemBatch, ItemImport, ItemImportResult, ItemRawPage,
         ItemSpaceKey, ItemSpaceState, PageItems,
     },
-    proto::weft::{
-        documents::v1::{PairRequest, PeerRequest, PeerStatus},
-        items::v1::ItemServiceClient,
-    },
+    proto::weft::items::v1::{ItemServiceClient, PairRequest, PeerRequest, PeerStatus},
     service::Owner,
 };
 use futures::{StreamExt, stream::BoxStream};
@@ -23,14 +20,14 @@ use uniffi_core::async_runtime::{CancellationToken, TaskHandle};
 use weft_storage::pairings::PairingRecord;
 
 pub(crate) struct ItemPeerSession {
-    state: watch::Receiver<PeerStatus>,
+    pub(crate) state: watch::Receiver<PeerStatus>,
     stop: CancellationToken,
     done: watch::Receiver<bool>,
     task: Mutex<Option<TaskHandle<()>>>,
 }
 impl ItemPeerSession {
     pub(crate) fn start(owner: Weak<Owner>, record: PairingRecord) -> Arc<Self> {
-        let (publish, state) = watch::channel(PeerStatus {
+        let initial = PeerStatus {
             pairing_id: record.id.clone(),
             peer: record.base_url.clone(),
             phase: if record.enabled {
@@ -40,7 +37,8 @@ impl ItemPeerSession {
             }
             .into(),
             ..Default::default()
-        });
+        };
+        let (publish, state) = watch::channel(initial.clone());
         let (complete, done) = watch::channel(!record.enabled);
         let stop = CancellationToken::new();
         let session = Arc::new(Self {
@@ -51,36 +49,39 @@ impl ItemPeerSession {
         });
         if record.enabled {
             let task = crate::spawn(async move {
-                loop {
-                    if stop.is_cancelled() {
-                        break;
-                    }
-                    let Some(strong) = owner.upgrade() else {
-                        break;
-                    };
+                if let Some(strong) = owner.upgrade() {
                     let access = strong.item_access();
                     drop(strong);
-                    if access.stop.is_cancelled() {
-                        break;
-                    }
-                    let result = cycle(access.clone(), &record, &publish, &stop).await;
-                    if stop.is_cancelled() || access.stop.is_cancelled() {
-                        break;
-                    }
-                    publish.send_modify(|s| {
-                        s.phase = "Reconnecting".into();
-                        s.error = result
-                            .err()
-                            .map(|e| format!("{:?}", e.code))
-                            .unwrap_or_else(|| "Unavailable".into());
-                    });
-                    tokio::select! { biased;
-                        _ = stop.cancelled() => break,
-                        _ = access.stop.cancelled() => break,
-                        _ = crate::sleep(Duration::from_millis(300)) => {},
-                    }
+                    let (organization, mut org_state) = watch::channel(initial.clone());
+                    let (bodies, mut body_state) = watch::channel(initial);
+                    let aggregate = async {
+                        loop {
+                            let org = org_state.borrow_and_update().clone();
+                            let body = body_state.borrow_and_update().clone();
+                            let current = combined(&org, &body);
+                            publish.send_if_modified(|old| {
+                                if *old == current {
+                                    false
+                                } else {
+                                    *old = current;
+                                    true
+                                }
+                            });
+                            tokio::select! { biased;
+                                _ = stop.cancelled() => break,
+                                _ = access.stop.cancelled() => break,
+                                result = org_state.changed() => { if result.is_err() { break; } },
+                                result = body_state.changed() => { if result.is_err() { break; } },
+                            }
+                        }
+                    };
+                    futures::join!(
+                        run_loop(access.clone(), &record, &organization, &stop, false),
+                        run_loop(access.clone(), &record, &bodies, &stop, true),
+                        aggregate,
+                    );
                 }
-                publish.send_modify(|s| s.phase = "Closed".into());
+                publish.send_modify(|state| state.phase = "Closed".into());
                 complete.send_replace(true);
             });
             *session.task.lock().unwrap() = Some(task);
@@ -106,44 +107,54 @@ impl Drop for ItemPeerSession {
         self.stop.cancel();
     }
 }
-
-impl Owner {
-    pub async fn item_pair(
-        self: &Arc<Self>,
-        request: PairRequest,
-    ) -> Result<PeerStatus, ConnectError> {
-        let scope = request
-            .scope
-            .as_option()
-            .ok_or_else(|| ConnectError::invalid_argument("pairing scope is required"))?;
-        let index =
-            crate::document_sync::map_key(&scope.app_id, &scope.workspace_id, &request.pairing_id)?;
-        self.doc_pair(request).await?;
-        let peers = self.document_peers.lock().await;
-        let session = peers
-            .get(&index)
-            .ok_or_else(|| ConnectError::not_found("pairing not found"))?;
-        Ok(session.items.state.borrow().clone())
+fn combined(organization: &PeerStatus, body: &PeerStatus) -> PeerStatus {
+    let mut result = organization.clone();
+    result.durable_batches = organization
+        .durable_batches
+        .saturating_add(body.durable_batches);
+    let rank = |phase: &str| match phase {
+        "Reconnecting" => 4,
+        "Connecting" => 3,
+        "PendingDependencies" => 2,
+        _ => 1,
+    };
+    if rank(&body.phase) > rank(&organization.phase) {
+        result.phase = body.phase.clone();
+        result.error = body.error.clone();
     }
-    pub fn item_watch_peer(
-        self: &Arc<Self>,
-        request: PeerRequest,
-    ) -> BoxStream<'static, Result<PeerStatus, ConnectError>> {
-        let owner = self.clone();
-        Box::pin(async_stream::try_stream! {
-            let scope = request.scope.as_option().ok_or_else(|| ConnectError::invalid_argument("pairing scope is required"))?;
-            let index = crate::document_sync::map_key(&scope.app_id, &scope.workspace_id, &request.pairing_id)?;
-            let session = owner.document_peers.lock().await.get(&index).cloned().ok_or_else(|| ConnectError::not_found("pairing not found"))?;
-            let mut state = session.items.state.clone();
-            loop {
-                let value = state.borrow_and_update().clone();
-                yield value;
-                tokio::select! { biased;
-                    _ = owner.stop.cancelled() => break,
-                    result = state.changed() => { if result.is_err() { break; } },
-                }
-            }
-        })
+    result
+}
+async fn run_loop(
+    access: ItemAccess,
+    record: &PairingRecord,
+    publish: &watch::Sender<PeerStatus>,
+    stop: &CancellationToken,
+    body: bool,
+) {
+    loop {
+        if stop.is_cancelled() || access.stop.is_cancelled() {
+            break;
+        }
+        let result = if body {
+            crate::item_body_sync::cycle(access.clone(), record, publish, stop).await
+        } else {
+            cycle(access.clone(), record, publish, stop).await
+        };
+        if stop.is_cancelled() || access.stop.is_cancelled() {
+            break;
+        }
+        publish.send_modify(|state| {
+            state.phase = "Reconnecting".into();
+            state.error = result
+                .err()
+                .map(|error| format!("{:?}", error.code))
+                .unwrap_or_else(|| "Unavailable".into());
+        });
+        tokio::select! { biased;
+            _ = stop.cancelled() => break,
+            _ = access.stop.cancelled() => break,
+            _ = crate::sleep(Duration::from_millis(300)) => {},
+        }
     }
 }
 impl Client {
@@ -223,7 +234,7 @@ async fn cycle(
         app_id: record.app_id.clone(),
         workspace_id: record.workspace_id.clone(),
     };
-    let remote = crate::document_sync::client(record)?;
+    let remote = crate::pairing::client(record)?;
     let mut incoming = remote.item_watch(key.clone());
     let mut outgoing = access.item_watch(key.clone());
     let source = SyncClient::Remote(remote.clone());
@@ -237,10 +248,7 @@ async fn cycle(
             if left.key != key || right.key != key {
                 return Err(ConnectError::data_loss("item space mismatch"));
             }
-            copy_updates(&source, &local, &right, true, &mut cursors, publish).await?;
-            left = local.state(key.clone()).await?;
-            copy_updates(&local, &source, &left, false, &mut cursors, publish).await?;
-            right = source.state(key.clone()).await?;
+            (left, right) = exchange(&local, &source, right, &mut cursors, publish).await?;
             publish.send_modify(|s| {
                 s.phase = if left.pending != 0 || right.pending != 0 {
                     "PendingDependencies"
@@ -279,6 +287,34 @@ async fn cycle(
     remote.close().await;
     result
 }
+
+async fn exchange(
+    local: &SyncClient,
+    remote: &SyncClient,
+    mut right: ItemSpaceState,
+    cursors: &mut HashMap<(bool, u64), u64>,
+    publish: &watch::Sender<PeerStatus>,
+) -> Result<(ItemSpaceState, ItemSpaceState), ConnectError> {
+    let key = right.key.clone();
+    loop {
+        copy_updates(remote, local, &right, true, cursors, publish).await?;
+        let left = local.state(key.clone()).await?;
+        copy_updates(local, remote, &left, false, cursors, publish).await?;
+        let current = remote.state(key.clone()).await?;
+        if current.key != key {
+            return Err(ConnectError::data_loss("item space mismatch"));
+        }
+        // A third owner can commit to the bridge during this exchange. Its new
+        // state has only been observed, not pulled. Consume it before using it
+        // as the watch baseline, or equal notifications/heartbeats hide the work.
+        if current != right {
+            right = current;
+            continue;
+        }
+        return Ok((left, right));
+    }
+}
+
 async fn copy_updates(
     source: &SyncClient,
     destination: &SyncClient,
@@ -366,6 +402,73 @@ fn verify_receipts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn exchange_pulls_bridge_commit_after_the_last_observed_state() {
+        let leaf = Owner::open("sqlite::memory:").await.unwrap();
+        let bridge = Owner::open("sqlite::memory:").await.unwrap();
+        let key = ItemSpaceKey {
+            app_id: "platform".into(),
+            workspace_id: "bridge-observation-race".into(),
+        };
+        let observed = bridge.item_state(key.clone()).await.unwrap();
+        assert_eq!(observed.head, 0);
+        // The stream has delivered the empty state. Another owner now commits
+        // to the bridge; the final State read in exchange will see this head.
+        let created = bridge
+            .item_apply(items::ApplyItems {
+                space: key.clone(),
+                command_id: "third-owner".into(),
+                expected_version: None,
+                mutations: vec![items::ItemMutation::Create {
+                    temp_id: "document".into(),
+                    kind: items::ItemKind::Document,
+                    title: "discovered through bridge".into(),
+                    properties: Default::default(),
+                    file: None,
+                }],
+            })
+            .await
+            .unwrap();
+        let local = SyncClient::Local(leaf.item_access());
+        let remote = SyncClient::Local(bridge.item_access());
+        let (publish, _) = watch::channel(PeerStatus::default());
+        let mut cursors = HashMap::new();
+        let (left, right) = crate::timeout(
+            Duration::from_secs(3),
+            exchange(&local, &remote, observed, &mut cursors, &publish),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(left.applied_version, created.state.applied_version);
+        assert_eq!(right.applied_version, created.state.applied_version);
+        assert_eq!((left.item_count, left.pending), (1, 0));
+        assert_eq!(cursors.get(&(true, right.peer_id)), Some(&right.head));
+        let item = leaf
+            .item_get(items::GetItem {
+                space: key.clone(),
+                item_id: created.created_items["document"].clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(item.summary.title, "discovered through bridge");
+        assert_eq!(item.body_ref.as_deref(), Some(item.summary.id.as_str()));
+        let header = leaf
+            .item_body_get(items::ItemBodyKey {
+                space: key,
+                item_id: item.summary.id,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            header.state.availability,
+            items::ItemBodyAvailability::NotLoaded
+        );
+        leaf.close().await.unwrap();
+        bridge.close().await.unwrap();
+    }
+
     #[test]
     fn incomplete_or_wrong_ack_never_advances_a_cursor() {
         let key = ItemSpaceKey {

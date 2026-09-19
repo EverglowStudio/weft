@@ -14,7 +14,7 @@ use weft_core::{
     items::*,
     lan::{self, AccessConfig},
     port::Endpoint,
-    proto::weft::documents::v1::{DocumentScope, PairRequest},
+    proto::weft::items::v1::{ItemSpaceKey as PairScope, PairRequest},
     service::Owner,
 };
 
@@ -55,7 +55,7 @@ impl Node {
     fn pair(&self, space: &ItemSpaceKey, enabled: bool) -> PairRequest {
         PairRequest {
             pairing_id: "item-order".into(),
-            scope: Some(DocumentScope {
+            scope: Some(PairScope {
                 app_id: space.app_id.clone(),
                 workspace_id: space.workspace_id.clone(),
                 ..Default::default()
@@ -112,7 +112,6 @@ fn create(id: &str) -> ItemMutation {
         kind: ItemKind::Folder,
         title: id.into(),
         properties: BTreeMap::new(),
-        body: None,
         file: None,
     }
 }

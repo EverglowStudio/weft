@@ -24,8 +24,9 @@ use weft_core::{
         CHUNK_SIZE, FileClient, FileError, FileRemote, FileResult, FileStore, Manifest,
         ManifestPage, Transfer, TransferPhase,
     },
+    items::*,
     lan::{self, AccessConfig},
-    proto::weft::{documents::v1 as doc, jobs::v1 as job},
+    proto::weft::{items::v1 as peer, jobs::v1 as job},
     service::Owner,
     transport::Transport,
 };
@@ -106,55 +107,147 @@ fn owner_resources(owners: &[&Owner], clients: &[&Client]) -> Result<Value> {
     )
 }
 
+fn item_key(key: &ItemBodyKey) -> GetItem {
+    GetItem {
+        space: key.space.clone(),
+        item_id: key.item_id.clone(),
+    }
+}
+
+async fn create_document(client: &Client, name: &str, title: &str) -> Result<ItemBodyKey> {
+    let space = ItemSpaceKey {
+        app_id: "aster".into(),
+        workspace_id: "quality".into(),
+    };
+    let created = client
+        .item_apply(ApplyItems {
+            space: space.clone(),
+            command_id: format!("create-{name}"),
+            expected_version: None,
+            mutations: vec![ItemMutation::Create {
+                temp_id: name.into(),
+                kind: ItemKind::Document,
+                title: title.into(),
+                properties: Default::default(),
+                file: None,
+            }],
+        })
+        .await?;
+    require(
+        created.receipt.durable
+            && created.receipt.applied
+            && !created.receipt.duplicate
+            && created.state.pending == 0,
+        "document Item creation was not durable",
+    )?;
+    let id = created
+        .created_items
+        .get(name)
+        .ok_or("missing document Item ID")?
+        .clone();
+    Ok(ItemBodyKey { space, item_id: id })
+}
+
+fn body_text(snapshot: &ItemBodySnapshot) -> Result<&str> {
+    require(
+        snapshot.state.availability == ItemBodyAvailability::Ready && snapshot.state.pending == 0,
+        "body is not ready",
+    )?;
+    snapshot
+        .text
+        .as_deref()
+        .ok_or_else(|| "ready body is missing text".into())
+}
+
+fn require_title(item: &Item, key: &ItemBodyKey, title: &str) -> Result<()> {
+    require(
+        item.summary.id == key.item_id
+            && item.summary.kind == ItemKind::Document
+            && item.summary.alive
+            && item.summary.title == title
+            && item.body_ref.as_deref() == Some(key.item_id.as_str()),
+        "document title or identity differs",
+    )
+}
+
 async fn document_sample() -> Result<Sample> {
     let directory = tempfile::tempdir()?;
     let database = format!("sqlite:{}", directory.path().join("document.db").display());
     let writer_owner = Owner::open(&database).await?;
     let reader_owner = Owner::open(&database).await?;
     let writer = Client::direct(writer_owner.clone());
-    // SQLite sessions share one Owner's invalidation stream. A separate
-    // read-only Owner below verifies committed visibility by explicit query;
-    // SQLite does not promise cross-Owner document watch notifications.
+    // Watches share the writer's invalidation stream; the second Owner checks SQL.
     let reader = Client::direct(writer_owner.clone());
-    let key = doc::DocumentKey {
-        app_id: "aster".into(),
-        workspace_id: "quality".into(),
-        document_id: "persistent".into(),
-        ..Default::default()
-    };
-    let mut states = reader.doc_watch(key.clone());
-    let initial = matching(&mut states, |s| s.head == 0).await?;
+    let key = create_document(&writer, "persistent", "Initial title").await?;
+    let metadata = writer.item_snapshot(item_key(&key)).await?;
+    let mut states = reader.item_body_watch(key.clone());
+    let initial = matching(&mut states, |s| s.state.head == 1).await?;
+    require(body_text(&initial)?.is_empty(), "new body was not empty")?;
     let mut timer = Timer::new();
-    let ack = writer
-        .doc_edit(doc::EditRequest {
-            key: Some(key.clone()).into(),
-            command_id: "edit".into(),
-            expected_version: initial.version,
-            title: "Persistent title".into(),
-            text: "SQLite document visible to another session 🦀\n".repeat(32),
-            ..Default::default()
+    let title = writer
+        .item_apply(ApplyItems {
+            space: key.space.clone(),
+            command_id: "edit-title".into(),
+            expected_version: Some(metadata.state.applied_version),
+            mutations: vec![ItemMutation::SetTitle {
+                item: ItemRef::Id(key.item_id.clone()),
+                title: "Persistent title".into(),
+            }],
         })
         .await?;
     require(
-        ack.durable && ack.applied && !ack.duplicate,
-        "edit was not durably acknowledged",
+        title.receipt.durable
+            && title.receipt.applied
+            && !title.receipt.duplicate
+            && title.state.pending == 0
+            && title.receipt.sequence == title.state.head,
+        "title edit was not durable",
+    )?;
+    let ack = writer
+        .item_body_edit(EditItemBody {
+            key: key.clone(),
+            command_id: "edit".into(),
+            expected_version: Some(initial.state.applied_version),
+            text: "SQLite document visible to another session 🦀\n".repeat(32),
+        })
+        .await?;
+    require(
+        ack.receipt.durable
+            && ack.receipt.applied
+            && !ack.receipt.duplicate
+            && ack.snapshot.state.head == 2
+            && ack.receipt.sequence == ack.snapshot.state.head
+            && ack.snapshot.state.key == key
+            && body_text(&ack.snapshot)?
+                == "SQLite document visible to another session 🦀\n".repeat(32),
+        "body edit was not durably acknowledged",
     )?;
     timer.mark("edit_durable")?;
-    let visible = matching(&mut states, |s| s.head == 1).await?;
+    let visible = matching(&mut states, |s| s.state.head == 2).await?;
     require(
-        ack.snapshot.as_option() == Some(&visible),
-        "another session did not observe the edit",
+        ack.snapshot == visible,
+        "another session did not observe body edit",
+    )?;
+    require_title(
+        &reader.item_get(item_key(&key)).await?,
+        &key,
+        "Persistent title",
     )?;
     timer.mark("watch_visible")?;
     require(
-        reader_owner.doc_query(key.clone()).await? == visible,
-        "independent SQLite session did not observe the committed edit",
+        reader_owner.item_body_get(key.clone()).await? == visible,
+        "independent SQLite body visibility failed",
+    )?;
+    require_title(
+        &reader_owner.item_get(item_key(&key)).await?,
+        &key,
+        "Persistent title",
     )?;
     timer.mark("independent_sqlite_query")?;
     reader.close().await;
     require(
         states.next().await.is_none(),
-        "document watch survived client close",
+        "body watch survived client close",
     )?;
     writer.close().await;
     idle(&reader_owner).await;
@@ -164,15 +257,25 @@ async fn document_sample() -> Result<Sample> {
     timer.mark("client_owner_close")?;
     let reopened = Owner::open(&database).await?;
     require(
-        reopened.doc_query(key).await? == visible,
-        "edit did not survive database reopen",
+        reopened.item_body_get(key.clone()).await? == visible,
+        "body edit did not survive reopen",
+    )?;
+    require_title(
+        &reopened.item_get(item_key(&key)).await?,
+        &key,
+        "Persistent title",
     )?;
     reopened.close().await?;
     timer.mark("reopen_verify_close")?;
-    let resources = owner_resources(
+    let mut resources = owner_resources(
         &[&writer_owner, &reader_owner, &reopened],
         &[&writer, &reader],
     )?;
+    resources["measurement_contract"] = json!({"id": "item-body-visible-v2",
+        "before_timing": "explicit Item creation and empty independent body initialization",
+        "edit_durable": "one organization title write plus one independent body write",
+        "body_initial_head": 1, "body_final_head": 2,
+        "historical_comparability": "different API, seed and two-write title/body boundary; do not directly compare old DocumentService percentages"});
     timer.finish(resources)
 }
 

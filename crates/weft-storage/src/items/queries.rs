@@ -172,31 +172,85 @@ impl Store {
         else {
             return Ok(None);
         };
-        let kind = crdt::parse_kind(&row.kind)?;
-        let file = file(row.file_hash, row.file_size, row.media_type)?;
-        if (kind == ItemKind::File) != file.is_some()
-            || (kind == ItemKind::Document) != row.body.is_some()
-        {
-            return Err(ItemError::Schema);
+        item_value(row).map(Some)
+    }
+
+    pub async fn item_snapshot(
+        &self,
+        key: &ItemSpaceKey,
+        item_id: &str,
+    ) -> ItemResult<ItemSnapshot> {
+        use sea_orm::FromQueryResult;
+        crdt::validate_key(key)?;
+        crdt::node_id(item_id)?;
+        let mut query = Query::select();
+        for column in [
+            "app_id",
+            "workspace_id",
+            "item_id",
+            "kind",
+            "title",
+            "properties",
+            "body_ref",
+            "file_hash",
+            "file_size",
+            "media_type",
+            "alive",
+            "projected_bytes",
+        ] {
+            query.column((Alias::new("weft_item"), Alias::new(column)));
         }
-        crdt::validate_text(&row.title, MAX_ITEM_TITLE_BYTES)?;
-        if let Some(body) = &row.body {
-            crdt::validate_text(body, MAX_ITEM_BODY_BYTES)?;
+        for column in [
+            "app_id",
+            "workspace_id",
+            "schema_version",
+            "peer_id",
+            "head",
+            "applied_version",
+            "pending",
+            "raw_bytes",
+            "operations",
+            "projection_bytes",
+            "item_records",
+            "edge_records",
+            "item_count",
+            "edge_count",
+            "checkpoint_hash",
+            "checkpoint_head",
+        ] {
+            query.expr_as(
+                col("weft_item_space", column),
+                Alias::new(format!("space_{column}")),
+            );
         }
-        let properties: ItemProperties =
-            serde_json::from_str(&row.properties).map_err(|_| ItemError::Schema)?;
-        crdt::properties_json(&properties)?;
-        Ok(Some(Item {
-            summary: ItemSummary {
-                id: row.item_id,
-                kind,
-                title: row.title,
-                file,
-                alive: row.alive,
-            },
-            properties,
-            body: row.body,
-        }))
+        query
+            .expr_as(
+                Expr::value(Vec::<u8>::new()),
+                Alias::new("space_checkpoint"),
+            )
+            .from(Alias::new("weft_item"))
+            .join(
+                JoinType::InnerJoin,
+                Alias::new("weft_item_space"),
+                Cond::all()
+                    .add(eq_col("weft_item", "app_id", "weft_item_space", "app_id"))
+                    .add(eq_col(
+                        "weft_item",
+                        "workspace_id",
+                        "weft_item_space",
+                        "workspace_id",
+                    )),
+            )
+            .and_where(col("weft_item", "app_id").eq(&key.app_id))
+            .and_where(col("weft_item", "workspace_id").eq(&key.workspace_id))
+            .and_where(col("weft_item", "item_id").eq(item_id));
+        let row = db!(self.connection.query_one(&query))?.ok_or(ItemError::NotFound)?;
+        Ok(ItemSnapshot {
+            item: item_value(item::Model::from_query_result(&row, "")?)?,
+            state: persistence::state(&super::entities::space::Model::from_query_result(
+                &row, "space_",
+            )?)?,
+        })
     }
 
     pub async fn item_children(
@@ -725,5 +779,33 @@ fn local_state(row: local_file::Model) -> ItemResult<LocalFileState> {
         selected: row.selected,
         status,
         verified_bytes: row.verified_bytes as u64,
+    })
+}
+
+fn item_value(row: item::Model) -> ItemResult<Item> {
+    let kind = crdt::parse_kind(&row.kind)?;
+    let file = file(row.file_hash, row.file_size, row.media_type)?;
+    if (kind == ItemKind::File) != file.is_some()
+        || (kind == ItemKind::Document) != row.body_ref.is_some()
+    {
+        return Err(ItemError::Schema);
+    }
+    crdt::validate_text(&row.title, MAX_ITEM_TITLE_BYTES)?;
+    if row.body_ref.as_ref().is_some_and(|id| id != &row.item_id) {
+        return Err(ItemError::Schema);
+    }
+    let properties: ItemProperties =
+        serde_json::from_str(&row.properties).map_err(|_| ItemError::Schema)?;
+    crdt::properties_json(&properties)?;
+    Ok(Item {
+        summary: ItemSummary {
+            id: row.item_id,
+            kind,
+            title: row.title,
+            file,
+            alive: row.alive,
+        },
+        properties,
+        body_ref: row.body_ref,
     })
 }

@@ -15,8 +15,7 @@ pub type StorageFuture<'a, T> = futures::future::LocalBoxFuture<'a, T>;
 
 type StorageOperation = Box<dyn for<'a> FnOnce(&'a Store) -> StorageFuture<'a, bool> + Send>;
 pub(crate) enum Operation {
-    Document(crate::documents::Command),
-    Pairing(crate::document_sync::Command),
+    Pairing(crate::pairing::Command),
     Storage(StorageOperation),
 }
 
@@ -33,8 +32,8 @@ pub struct Owner {
     pub(crate) change_version: watch::Receiver<u64>,
     changes: watch::Receiver<Result<(), ConnectError>>,
     identity: String,
-    pub(crate) document_peers: tokio::sync::Mutex<
-        std::collections::HashMap<String, Arc<crate::document_sync::PeerSession>>,
+    pub(crate) item_peers: tokio::sync::Mutex<
+        std::collections::HashMap<String, Arc<crate::item_sync::ItemPeerSession>>,
     >,
     done: watch::Receiver<Option<Result<(), ConnectError>>>,
     pub(crate) stop: CancellationToken,
@@ -85,11 +84,8 @@ impl Owner {
                     operation = rx.recv() => match operation { Some(v) => v, None => break },
                 };
                 let mutated = match operation {
-                    Operation::Document(command) => {
-                        crate::documents::execute(&store, command).await
-                    }
                     Operation::Pairing(command) => {
-                        crate::document_sync::execute(&store, command).await;
+                        crate::pairing::execute(&store, command).await;
                         false
                     }
                     Operation::Storage(operation) => operation(&store).await,
@@ -115,13 +111,13 @@ impl Owner {
             change_version,
             changes: notifications,
             identity,
-            document_peers: Default::default(),
+            item_peers: Default::default(),
             done,
             stop,
             task: Mutex::new(Some(task)),
             stats: Arc::new(Stats::default()),
         });
-        if let Err(error) = owner.restore_document_peers().await {
+        if let Err(error) = owner.restore_item_peers().await {
             let _ = owner.close().await;
             return Err(error);
         }
@@ -204,7 +200,7 @@ impl Owner {
             None => None,
         };
         self.stop.cancel();
-        self.close_document_peers().await;
+        self.close_item_peers().await;
         let mut done = self.done.clone();
         let result = loop {
             if let Some(result) = done.borrow().clone() {

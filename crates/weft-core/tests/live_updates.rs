@@ -1,11 +1,8 @@
 #![cfg(feature = "postgres")]
+mod support;
 use futures::StreamExt;
 use std::time::{Duration, Instant};
-use weft_core::{
-    client::Client,
-    proto::weft::documents::v1::{DocumentKey, EditRequest},
-    service::Owner,
-};
+use weft_core::{client::Client, items::*, service::Owner};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires an isolated WEFT_TEST_DATABASE_URL PostgreSQL fixture"]
@@ -16,25 +13,20 @@ async fn independent_owners_push_commits_without_periodic_reads() {
     let two = Owner::open(&url).await.unwrap();
     let writer = Client::direct(one.clone());
     let reader = Client::direct(two.clone());
-    let key = DocumentKey {
-        app_id: "platform".into(),
-        workspace_id: uuid::Uuid::new_v4().to_string(),
-        document_id: "live-updates".into(),
-        ..Default::default()
-    };
-    let mut updates = reader.doc_watch(key.clone());
+    let space = support::space(&uuid::Uuid::new_v4().to_string());
+    let key = support::create_document(&writer, &space, "live-updates").await;
+    let mut updates = reader.item_body_watch(key.clone());
     let initial = updates.next().await.unwrap().unwrap();
     let mut current = initial.clone();
     let mut times = Vec::new();
     for step in 1u64..=24 {
         let start = Instant::now();
         let added = writer
-            .doc_edit(EditRequest {
-                key: Some(key.clone()).into(),
+            .item_body_edit(EditItemBody {
+                key: key.clone(),
                 command_id: uuid::Uuid::new_v4().to_string(),
-                expected_version: current.version.clone(),
+                expected_version: Some(current.state.applied_version.clone()),
                 text: step.to_string(),
-                ..Default::default()
             })
             .await
             .unwrap();
@@ -42,7 +34,7 @@ async fn independent_owners_push_commits_without_periodic_reads() {
             loop {
                 let seen = updates.next().await.unwrap().unwrap();
                 // Ignore cached heartbeat snapshots; only a committed update can advance head.
-                if seen.head >= initial.head + step {
+                if seen.state.head >= initial.state.head + step {
                     break seen;
                 }
             }
@@ -50,15 +42,15 @@ async fn independent_owners_push_commits_without_periodic_reads() {
         .await
         .unwrap();
         times.push(start.elapsed().as_micros());
-        assert!(added.durable && added.applied);
-        assert_eq!(seen, *added.snapshot.as_option().unwrap());
-        assert_eq!(seen.head, initial.head + step);
-        assert_eq!(seen.text, step.to_string());
+        assert!(added.receipt.durable && added.receipt.applied);
+        assert_eq!(seen, added.snapshot);
+        assert_eq!(seen.state.head, initial.state.head + step);
+        assert_eq!(seen.text, Some(step.to_string()));
         current = seen;
     }
     times.sort_unstable();
     println!(
-        "Document command-start-to-other-owner-watch us: samples={} p50={} p95={} max={}",
+        "Item body command-start-to-other-owner-watch us: samples={} p50={} p95={} max={}",
         times.len(),
         times[11],
         times[22],

@@ -671,7 +671,7 @@ fn disconnected() -> ConnectError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{client::Client, proto::weft::documents::v1::DocumentKey, service::Owner};
+    use crate::{client::Client, items::ItemSpaceKey, service::Owner};
     use futures::StreamExt;
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -699,15 +699,13 @@ mod tests {
             }
         });
         let client = Client::port(caller.clone());
-        let key = |id: &str| DocumentKey {
+        let key = |id: &str| ItemSpaceKey {
             app_id: "port-tests".into(),
-            workspace_id: "port-metrics".into(),
-            document_id: id.into(),
-            ..Default::default()
+            workspace_id: id.into(),
         };
-        let mut first = client.doc_watch(key("first"));
-        let mut second = client.doc_watch(key("second"));
-        let mut third = client.doc_watch(key("third"));
+        let mut first = client.item_watch(key("first"));
+        let mut second = client.item_watch(key("second"));
+        let mut third = client.item_watch(key("third"));
         tokio::time::timeout(Duration::from_secs(3), async {
             first.next().await.unwrap().unwrap();
             second.next().await.unwrap().unwrap();
@@ -733,13 +731,12 @@ mod tests {
                         entered.send(()).unwrap();
                         resumed.await.unwrap();
                         store
-                            .doc_snapshot(&weft_storage::documents::DocumentKey {
+                            .item_state(&weft_storage::items::ItemSpaceKey {
                                 app_id: "port-tests".into(),
-                                workspace_id: "port-metrics".into(),
-                                document_id: "actor-barrier".into(),
+                                workspace_id: "actor-barrier".into(),
                             })
                             .await
-                            .map_err(crate::documents::error)
+                            .map_err(crate::items::error)
                     })
                 })
                 .await
@@ -750,7 +747,7 @@ mod tests {
             .unwrap();
         let query_client = client.clone();
         let query_key = key("queued-query");
-        let query = tokio::spawn(async move { query_client.doc_query(query_key).await });
+        let query = tokio::spawn(async move { query_client.item_state(query_key).await });
         tokio::time::timeout(Duration::from_secs(3), async {
             while caller.active_calls() != 4 || server.active_calls() != 4 {
                 tokio::task::yield_now().await;

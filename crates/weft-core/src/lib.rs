@@ -4,8 +4,6 @@ pub mod proto {
 }
 pub mod client;
 pub mod diagnostics;
-pub mod document_sync;
-pub mod documents;
 #[cfg(target_arch = "wasm32")]
 mod fetch;
 #[cfg(not(target_arch = "wasm32"))]
@@ -13,6 +11,7 @@ pub mod file_http;
 pub mod file_reads;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod files;
+mod item_body_sync;
 pub mod item_files;
 pub mod item_sync;
 pub mod items;
@@ -22,6 +21,7 @@ pub mod jobs;
 pub mod lan;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod managed_files;
+mod pairing;
 pub mod port;
 pub mod rpc;
 #[cfg(not(target_arch = "wasm32"))]

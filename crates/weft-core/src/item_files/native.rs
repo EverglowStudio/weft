@@ -70,7 +70,7 @@ async fn pairing(
     space: &ItemSpaceKey,
     id: &str,
 ) -> Result<PairingRecord, ConnectError> {
-    crate::document_sync::map_key(&space.app_id, &space.workspace_id, id)?;
+    crate::pairing::map_key(&space.app_id, &space.workspace_id, id)?;
     let record = store
         .pairing_get(&space.app_id, &space.workspace_id, id)
         .await

@@ -81,7 +81,7 @@ pub struct ItemSummary {
 pub struct Item {
     pub summary: ItemSummary,
     pub properties: ItemProperties,
-    pub body: Option<String>,
+    pub body_ref: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -132,14 +132,13 @@ pub enum ItemOrderTarget {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ItemMutation {
     Create {
         temp_id: String,
         kind: ItemKind,
         title: String,
         properties: ItemProperties,
-        body: Option<String>,
         file: Option<ItemFile>,
     },
     SetTitle {
@@ -151,10 +150,6 @@ pub enum ItemMutation {
         key: String,
         #[serde(with = "property_value")]
         value: Option<serde_json::Value>,
-    },
-    SetBody {
-        item: ItemRef,
-        body: String,
     },
     SetFile {
         item: ItemRef,
@@ -314,7 +309,9 @@ pub enum ItemError {
     NotFound,
     #[error("command or batch identity conflicts with existing content")]
     Conflict,
-    #[error("space version changed")]
+    #[error("item body is not initialized")]
+    BodyNotReady,
+    #[error("item version changed")]
     StaleVersion,
     #[error("item storage capacity reached")]
     Capacity,
@@ -333,3 +330,80 @@ impl From<sea_orm::DbErr> for ItemError {
         Self::Database
     }
 }
+
+/// One independently versioned body, owned by its canonical graph Item identity.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ItemBodyKey {
+    pub space: ItemSpaceKey,
+    pub item_id: String,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemBodyAvailability {
+    NotLoaded,
+    AwaitingInitialization,
+    Ready,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemBodyState {
+    pub key: ItemBodyKey,
+    pub peer_id: Option<u64>,
+    pub head: u64,
+    pub applied_version: ItemVersion,
+    pub pending: u32,
+    pub availability: ItemBodyAvailability,
+    pub selected: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemBodySnapshot {
+    pub state: ItemBodyState,
+    pub text: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemBodyMutationResult {
+    pub snapshot: ItemBodySnapshot,
+    pub receipt: ItemBatchReceipt,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemBodyImport {
+    pub key: ItemBodyKey,
+    pub schema_version: u32,
+    pub batch_id: String,
+    pub bytes: Vec<u8>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemBodyBatch {
+    pub key: ItemBodyKey,
+    pub schema_version: u32,
+    pub sequence: u64,
+    pub batch_id: String,
+    pub bytes: Vec<u8>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemBodyImportResult {
+    pub state: ItemBodyState,
+    pub receipts: Vec<ItemBatchReceipt>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemBodyRawPage {
+    pub state: ItemBodyState,
+    pub through: u64,
+    pub entries: Vec<ItemBodyBatch>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemBodyList {
+    pub entries: Vec<ItemBodyState>,
+    pub through: String,
+    pub has_more: bool,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ItemSnapshot {
+    pub item: Item,
+    pub state: ItemSpaceState,
+}
+
+pub const ITEM_BODY_SCHEMA_VERSION: u32 = 1;
+pub const MAX_ITEM_BODY_HISTORY_BYTES: usize = 1024 * 1024;
+pub const MAX_ITEM_BODY_BATCHES: usize = 4096;
+pub const MAX_ITEM_BODY_PEERS: usize = 256;
+pub const MAX_ITEM_BODY_OPERATIONS: u64 = 256 * 1024;

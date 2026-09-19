@@ -16,7 +16,7 @@ use weft_core::{
     items::*,
     lan::{self, AccessConfig},
     port::Endpoint,
-    proto::weft::documents::v1::{DocumentScope, PairRequest},
+    proto::weft::items::v1::{ItemSpaceKey as PairScope, PairRequest},
     service::Owner,
 };
 const TOKEN: &str = "item-fixture-token-0123456789abcdef";
@@ -53,7 +53,7 @@ impl Node {
     fn pair(&self, key: &ItemSpaceKey, enabled: bool) -> PairRequest {
         PairRequest {
             pairing_id: "items".into(),
-            scope: Some(DocumentScope {
+            scope: Some(PairScope {
                 app_id: key.app_id.clone(),
                 workspace_id: key.workspace_id.clone(),
                 ..Default::default()
@@ -89,7 +89,6 @@ fn create(temp: &str, kind: ItemKind, title: &str) -> ItemMutation {
         kind,
         title: title.into(),
         properties: BTreeMap::new(),
-        body: (kind == ItemKind::Document).then(|| "正文 📝".into()),
         file: (kind == ItemKind::File).then(|| ItemFile {
             hash: blake3::hash(b"content").to_hex().to_string(),
             size: 7,
@@ -202,20 +201,34 @@ async fn http_commands_queries_relations_versions_and_dormant_watch_cleanup() {
             })
             .await
             .unwrap()
-            .body
+            .body_ref
             .as_deref(),
-        Some("正文 📝")
+        Some(doc.as_str())
     );
     let mut changed = command(
         &key,
         "body",
-        vec![ItemMutation::SetBody {
+        vec![ItemMutation::SetTitle {
             item: ItemRef::Id(doc.clone()),
-            body: "updated body".into(),
+            title: "updated title".into(),
         }],
     );
     changed.expected_version = Some(ack.state.applied_version.clone());
     let updated = client.item_apply(changed).await.unwrap();
+    let body = ItemBodyKey {
+        space: key.clone(),
+        item_id: doc.clone(),
+    };
+    let body_result = client
+        .item_body_edit(EditItemBody {
+            key: body,
+            command_id: "body".into(),
+            expected_version: None,
+            text: "updated body".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(body_result.snapshot.text.as_deref(), Some("updated body"));
     let mut stale = command(
         &key,
         "stale",
@@ -353,8 +366,19 @@ async fn persistent_pairing_merges_offline_items_properties_and_edges_then_reope
         ))
         .await
         .unwrap();
+    let body = ItemBodyKey {
+        space: key.clone(),
+        item_id: seed.created_items["doc"].clone(),
+    };
+    ui.item_body_select(SelectItemBody {
+        key: body.clone(),
+        selected: true,
+    })
+    .await
+    .unwrap();
     ui.item_pair(remote.pair(&key, true)).await.unwrap();
     converge(&local, &remote.owner, &key).await;
+    body_text(&remote.owner, &body, "").await;
     ui.item_pair(remote.pair(&key, false)).await.unwrap();
     let document = seed.created_items["doc"].clone();
     let root = seed.created_items["root"].clone();
@@ -375,14 +399,19 @@ async fn persistent_pairing_merges_offline_items_properties_and_edges_then_reope
     .unwrap();
     let remote_client = remote.client();
     remote_client
+        .item_body_edit(EditItemBody {
+            key: body.clone(),
+            command_id: "offline-body".into(),
+            expected_version: None,
+            text: "remote edit".into(),
+        })
+        .await
+        .unwrap();
+    remote_client
         .item_apply(command(
             &key,
             "offline-remote",
             vec![
-                ItemMutation::SetBody {
-                    item: ItemRef::Id(document.clone()),
-                    body: "remote edit".into(),
-                },
                 ItemMutation::SetProperty {
                     item: ItemRef::Id(document.clone()),
                     key: "remote".into(),
@@ -401,7 +430,8 @@ async fn persistent_pairing_merges_offline_items_properties_and_edges_then_reope
         item_id: document.clone(),
     };
     let result = ui.item_get(request.clone()).await.unwrap();
-    assert_eq!(result.body.as_deref(), Some("remote edit"));
+    body_text(&local, &body, "remote edit").await;
+    assert_eq!(result.body_ref.as_deref(), Some(document.as_str()));
     assert_eq!(result.properties["local"], serde_json::json!(7));
     assert_eq!(
         result.properties["remote"],
@@ -519,7 +549,7 @@ async fn message_port_large_item_batch_keeps_stream_frames_bounded_and_closes() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires an explicitly isolated PostgreSQL database"]
 async fn postgres_item_pairing_notifies_a_second_owner_and_sqlite_converges() {
-    let database = std::env::var("WEFT_TEST_DOCUMENT_DATABASE_URL").expect("isolated database URL");
+    let database = std::env::var("WEFT_TEST_DATABASE_URL").expect("isolated database URL");
     Owner::migrate(&database).await.unwrap();
     let remote = Node::open(&database).await;
     let reader = Owner::open(&database).await.unwrap();
@@ -552,33 +582,45 @@ async fn postgres_item_pairing_notifies_a_second_owner_and_sqlite_converges() {
     .expect("PG committed notification did not reach the second Owner");
     converge(&local, &remote.owner, &key).await;
     let id = ack.created_items["doc"].clone();
-    reader
-        .item_apply(command(
-            &key,
-            "second-owner",
-            vec![ItemMutation::SetBody {
-                item: ItemRef::Id(id.clone()),
-                body: "from another PG pool".into(),
-            }],
-        ))
+    let body = ItemBodyKey {
+        space: key.clone(),
+        item_id: id,
+    };
+    client
+        .item_body_select(SelectItemBody {
+            key: body.clone(),
+            selected: true,
+        })
         .await
         .unwrap();
-    converge(&local, &remote.owner, &key).await;
-    assert_eq!(
-        client
-            .item_get(GetItem {
-                space: key,
-                item_id: id
-            })
-            .await
-            .unwrap()
-            .body
-            .as_deref(),
-        Some("from another PG pool")
-    );
+    body_text(&reader, &body, "").await;
+    reader
+        .item_body_edit(EditItemBody {
+            key: body.clone(),
+            command_id: "second-owner".into(),
+            expected_version: None,
+            text: "from another PG pool".into(),
+        })
+        .await
+        .unwrap();
+    body_text(&local, &body, "from another PG pool").await;
     drop(changes);
     client.close().await;
     local.close().await.unwrap();
     reader.close().await.unwrap();
     remote.close().await;
+}
+
+async fn body_text(owner: &Owner, key: &ItemBodyKey, expected: &str) {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let body = owner.item_body_get(key.clone()).await.unwrap();
+            if body.text.as_deref() == Some(expected) && body.state.pending == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("selected body did not converge");
 }

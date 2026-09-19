@@ -1,11 +1,11 @@
 syntax = "proto3";
 package weft.items.v1;
-import "weft/v1/documents.proto";
 
 // Metadata and Loro updates use the same generated Connect service on every host.
 service ItemService {
   rpc Apply(ApplyRequest) returns (MutationResult);
   rpc Get(ItemKey) returns (Item);
+  rpc Snapshot(ItemKey) returns (ItemSnapshot);
   rpc Children(ListRequest) returns (ItemList);
   rpc Parents(ListRequest) returns (ItemList);
   rpc State(ItemSpaceKey) returns (SpaceState);
@@ -13,8 +13,16 @@ service ItemService {
   rpc ImportMany(ImportRequest) returns (ImportResult);
   rpc Watch(ItemSpaceKey) returns (stream SpaceState);
   rpc Rebuild(ItemSpaceKey) returns (SpaceState);
-  rpc Pair(weft.documents.v1.PairRequest) returns (weft.documents.v1.PeerStatus);
-  rpc WatchPeer(weft.documents.v1.PeerRequest) returns (stream weft.documents.v1.PeerStatus);
+  rpc Pair(PairRequest) returns (PeerStatus);
+  rpc WatchPeer(PeerRequest) returns (stream PeerStatus);
+  rpc BodyGet(BodyKey) returns (BodySnapshot);
+  rpc BodyEdit(BodyEditRequest) returns (BodyMutationResult);
+  rpc BodySelect(BodySelectRequest) returns (BodyState);
+  rpc BodyImportMany(BodyImportRequest) returns (BodyImportResult);
+  rpc BodyPage(BodyPageRequest) returns (BodyRawPage);
+  rpc BodySelected(BodyListRequest) returns (BodyList);
+  rpc BodyRebuild(BodyKey) returns (BodySnapshot);
+  rpc BodyWatch(BodyKey) returns (stream BodySnapshot);
   rpc FileState(ItemKey) returns (LocalFileState);
   rpc SelectFile(SelectFileRequest) returns (LocalFileState);
   rpc WatchFile(ItemKey) returns (stream LocalFileState);
@@ -34,7 +42,7 @@ message SpaceState {
 }
 message ItemFile { string hash = 1; uint64 size = 2; string media_type = 3; }
 message ItemSummary { string id = 1; string kind = 2; string title = 3; ItemFile file = 4; bool alive = 5; }
-message Item { ItemSummary summary = 1; string properties_json = 2; optional string body = 3; }
+message Item { ItemSummary summary = 1; string properties_json = 2; optional string body_ref = 3; }
 message ItemEdge { string id = 1; string parent = 2; string child = 3; bool alive = 4; bool visible = 5; string properties_json = 6; string position = 7; }
 message ItemEntry { ItemSummary item = 1; ItemEdge edge = 2; }
 message ItemList { repeated ItemEntry entries = 1; string through = 2; bool has_more = 3; }
@@ -54,11 +62,11 @@ message BatchReceipt { bool durable = 1; bool applied = 2; bool duplicate = 3; s
 message CreatedId { string temp_id = 1; string id = 2; }
 message MutationResult { SpaceState state = 1; BatchReceipt receipt = 2; repeated CreatedId created_items = 3; repeated CreatedId created_edges = 4; }
 message ImportEntry { string batch_id = 1; bytes update = 2; }
-message ImportRequest { ItemSpaceKey space = 1; repeated ImportEntry entries = 2; }
+message ImportRequest { ItemSpaceKey space = 1; repeated ImportEntry entries = 2; uint32 schema_version = 3; }
 message ImportResult { SpaceState state = 1; repeated BatchReceipt receipts = 2; }
 message Batch { uint64 sequence = 1; string batch_id = 2; bytes update = 3; }
 message PageRequest { ItemSpaceKey space = 1; uint64 after = 2; uint32 limit = 3; }
-message RawPage { SpaceState state = 1; uint64 through = 2; repeated Batch entries = 3; }
+message RawPage { SpaceState state = 1; uint64 through = 2; repeated Batch entries = 3; uint32 schema_version = 4; }
 // Node-local selection and verified availability never enter the CRDT journal.
 message LocalFileState {
   string item_id = 1;
@@ -69,3 +77,46 @@ message LocalFileState {
   uint64 verified_bytes = 6;
 }
 message SelectFileRequest { ItemKey key = 1; optional string source_pairing_id = 2; bool selected = 3; }
+
+message ItemSnapshot { Item item = 1; SpaceState state = 2; }
+message BodyKey { ItemSpaceKey space = 1; string item_id = 2; }
+message BodyState {
+  BodyKey key = 1;
+  optional uint64 peer_id = 2;
+  uint64 head = 3;
+  repeated PeerVersion applied_version = 4;
+  uint32 pending = 5;
+  string availability = 6;
+  bool selected = 7;
+}
+message BodySnapshot { BodyState state = 1; optional string text = 2; }
+message BodyEditRequest {
+  BodyKey key = 1;
+  string command_id = 2;
+  bool has_expected_version = 3;
+  repeated PeerVersion expected_version = 4;
+  string text = 5;
+}
+message BodySelectRequest { BodyKey key = 1; bool selected = 2; }
+message BodyMutationResult { BodySnapshot snapshot = 1; BatchReceipt receipt = 2; }
+// Every entry carries its source context, including deltas with missing dependencies.
+message BodyImportEntry { BodyKey key = 1; uint32 schema_version = 2; string batch_id = 3; bytes update = 4; }
+message BodyImportRequest { BodyKey key = 1; repeated BodyImportEntry entries = 2; }
+message BodyImportResult { BodyState state = 1; repeated BatchReceipt receipts = 2; }
+message BodyBatch { BodyKey key = 1; uint32 schema_version = 2; string batch_id = 3; bytes update = 4; uint64 sequence = 5; }
+message BodyPageRequest { BodyKey key = 1; uint64 after = 2; uint32 limit = 3; }
+message BodyRawPage { BodyState state = 1; uint64 through = 2; repeated BodyBatch entries = 3; }
+message BodyListRequest { ItemSpaceKey space = 1; string after = 2; uint32 limit = 3; }
+message BodyList { repeated BodyState entries = 1; string through = 2; bool has_more = 3; }
+// Pairing credentials and local choices are local endpoint capabilities.
+message PairRequest {
+  string pairing_id = 1;
+  ItemSpaceKey scope = 2;
+  string base_url = 3;
+  string trusted_cert_pem = 4;
+  string bearer_token = 5;
+  bool ssh_loopback = 6;
+  bool enabled = 7;
+}
+message PeerRequest { string pairing_id = 1; ItemSpaceKey scope = 2; }
+message PeerStatus { string pairing_id = 1; string phase = 2; string peer = 3; uint64 durable_batches = 4; string error = 5; }

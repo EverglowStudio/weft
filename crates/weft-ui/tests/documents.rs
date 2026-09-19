@@ -1,116 +1,96 @@
 #![cfg(not(target_arch = "wasm32"))]
+mod support;
 
-use futures::StreamExt;
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
-use tokio::sync::Notify;
-use weft_core::{
-    client::Client,
-    port::Endpoint,
-    proto::weft::documents::v1::{DocumentKey, EditRequest, ImportRequest, PageRequest},
-    service::Owner,
-};
+use futures::{FutureExt, StreamExt};
+use std::{sync::atomic::Ordering, time::Duration};
+use support::*;
+use weft_core::{client::Client, items::*, service::Owner};
 use weft_ui::{
-    UiPhase,
-    documents::{DocumentUiOutcome, DocumentUiSession, DocumentUiState},
+    UiError, UiPhase,
+    documents::{ItemDocumentSession, ItemDocumentUiOutcome, ItemDocumentUiState},
 };
-
-fn key(app: &str) -> DocumentKey {
-    DocumentKey {
-        app_id: app.into(),
-        workspace_id: "shared-space".into(),
-        document_id: "共享文档.md".into(),
-        ..Default::default()
-    }
-}
-async fn until(
-    session: &DocumentUiSession,
-    predicate: impl Fn(&DocumentUiState) -> bool,
-) -> DocumentUiState {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let mut states = session.states();
-        loop {
-            let state = states.next().await.expect("状态流提前结束");
-            if predicate(&state) {
-                return state;
-            }
-        }
-    })
-    .await
-    .expect("等待文档状态超时")
-}
-async fn ready(session: &DocumentUiSession) -> DocumentUiState {
-    until(session, |state| state.phase == UiPhase::Ready).await
-}
-async fn current(session: &DocumentUiSession) -> DocumentUiState {
-    session.states().next().await.unwrap()
-}
 
 #[tokio::test]
-async fn same_client_two_sessions_observe_edits_and_close_independently() {
+async fn same_client_two_sessions_observe_independent_saves_and_close_independently() {
     let owner = Owner::open("sqlite::memory:").await.unwrap();
+    let key = create(&owner, "aster", "first").await;
+    let other = create(&owner, "trove", "other").await;
     let client = Client::direct(owner.clone());
-    let first = DocumentUiSession::create(client.clone(), key("aster"))
+    let first = ItemDocumentSession::open_selected(client.clone(), key.clone())
         .await
         .unwrap();
-    let second = DocumentUiSession::create(client.clone(), key("aster"))
+    let second = ItemDocumentSession::open_selected(client.clone(), key.clone())
+        .await
+        .unwrap();
+    let independent = ItemDocumentSession::open_selected(client.clone(), other.clone())
         .await
         .unwrap();
     ready(&first).await;
     ready(&second).await;
-    let independent = DocumentUiSession::create(client.clone(), key("trove"))
-        .await
-        .unwrap();
-    let untouched = ready(&independent).await.snapshot.unwrap();
+    let untouched = ready(&independent).await.body.unwrap();
     let mut dropped_reader = first.states();
     dropped_reader.next().await.unwrap();
     drop(dropped_reader);
-    first
-        .edit("first".into(), "标题".into(), "正文 🦀".into())
+    let title = first
+        .save_title("title".into(), "标题".into())
         .await
         .unwrap();
+    let body = first
+        .save_body("body".into(), "正文 🦀".into())
+        .await
+        .unwrap();
+    assert!(title.receipt.durable && title.receipt.applied);
+    assert!(body.receipt.durable && body.receipt.applied);
+    assert_eq!(body.snapshot.text.as_deref(), Some("正文 🦀"));
     let observed = until(&second, |s| {
-        s.snapshot.as_ref().is_some_and(|v| v.text == "正文 🦀")
+        s.body
+            .as_ref()
+            .is_some_and(|v| v.text.as_deref() == Some("正文 🦀"))
+            && s.metadata
+                .as_ref()
+                .is_some_and(|v| v.item.summary.title == "标题")
     })
     .await;
-    assert_eq!(observed.pending, 0);
-    assert_eq!(observed.outcome, DocumentUiOutcome::Idle);
-    assert!(
-        observed.last_ack.is_none(),
-        "其他会话观察到文本不代表自己收到 ACK"
-    );
+    for save in [&observed.title_save, &observed.body_save] {
+        assert_eq!(save.pending, 0);
+        assert_eq!(save.outcome, ItemDocumentUiOutcome::Idle);
+        assert!(
+            save.last_ack.is_none(),
+            "observing another session's edit is not an ACK"
+        );
+    }
     let own = current(&first).await;
-    assert_eq!(own.outcome, DocumentUiOutcome::Acknowledged);
-    assert!(own.last_ack.as_ref().unwrap().durable);
-    assert!(own.last_ack.as_ref().unwrap().applied);
+    assert_eq!(own.title_save.last_ack.as_ref(), Some(&title.receipt));
+    assert_eq!(own.body_save.last_ack.as_ref(), Some(&body.receipt));
     let (a, b) = tokio::join!(first.close(), first.close());
     a.unwrap();
     b.unwrap();
     assert_eq!(current(&first).await.phase, UiPhase::Closed);
     assert!(!client.stats.closed.load(Ordering::Relaxed));
     second
-        .edit("second".into(), "标题 2".into(), "继续编辑".into())
+        .save_body("second".into(), "继续编辑".into())
         .await
         .unwrap();
     assert_eq!(
-        client.doc_query(key("aster")).await.unwrap().text,
-        "继续编辑"
+        client
+            .item_body_get(key.clone())
+            .await
+            .unwrap()
+            .text
+            .as_deref(),
+        Some("继续编辑")
     );
-    let unchanged = client.doc_query(key("trove")).await.unwrap();
-    assert_eq!(unchanged.head, untouched.head);
-    assert_eq!(unchanged.version, untouched.version);
-    assert_eq!(unchanged.text, untouched.text);
+    assert_eq!(client.item_body_get(other).await.unwrap(), untouched);
     assert_eq!(current(&independent).await.phase, UiPhase::Ready);
     let mut final_reader = first.states();
     assert_eq!(final_reader.next().await.unwrap().phase, UiPhase::Closed);
     assert!(final_reader.next().await.is_none());
     second.close().await.unwrap();
     independent.close().await.unwrap();
+    assert!(
+        owner.item_body_get(key).await.unwrap().state.selected,
+        "closing preserves selection"
+    );
     assert_eq!(client.stats.watches.load(Ordering::Relaxed), 0);
     assert_eq!(owner.stats.watches.load(Ordering::Relaxed), 0);
     assert_eq!(client.stats.calls.load(Ordering::Relaxed), 0);
@@ -119,45 +99,164 @@ async fn same_client_two_sessions_observe_edits_and_close_independently() {
 }
 
 #[tokio::test]
-async fn explicit_draft_version_conflicts_even_after_new_snapshot_arrives() {
+async fn title_reorder_and_other_body_changes_do_not_invalidate_body_draft() {
     let owner = Owner::open("sqlite::memory:").await.unwrap();
+    let key = create(&owner, "aster", "first").await;
+    let other = create(&owner, "aster", "other").await;
+    let linked = apply(
+        &owner,
+        &key,
+        "link",
+        vec![
+            ItemMutation::Link {
+                temp_id: "edge".into(),
+                parent: ItemRef::Id(other.item_id.clone()),
+                child: ItemRef::Id(key.item_id.clone()),
+                properties: Default::default(),
+                order: ItemOrderTarget::End,
+            },
+            ItemMutation::Link {
+                temp_id: "parallel-edge".into(),
+                parent: ItemRef::Id(other.item_id.clone()),
+                child: ItemRef::Id(key.item_id.clone()),
+                properties: Default::default(),
+                order: ItemOrderTarget::End,
+            },
+        ],
+    )
+    .await;
     let client = Client::direct(owner.clone());
-    let first = DocumentUiSession::create(client.clone(), key("aster"))
+    let session = ItemDocumentSession::open_selected(client.clone(), key.clone())
         .await
         .unwrap();
-    let second = DocumentUiSession::create(client.clone(), key("aster"))
+    let before = ready(&session).await;
+    let version = before.body.unwrap().state.applied_version;
+    let renamed = session
+        .save_title("renamed".into(), "renamed".into())
         .await
         .unwrap();
-    let draft_version = ready(&first).await.snapshot.unwrap().version;
+    let organization = apply(
+        &owner,
+        &key,
+        "reordered",
+        vec![ItemMutation::ReorderEdge {
+            edge_id: linked.created_edges["edge"].clone(),
+            order: ItemOrderTarget::End,
+        }],
+    )
+    .await;
+    assert_ne!(
+        organization.state.applied_version,
+        renamed.state.applied_version
+    );
+    edit(&owner, &other, "other-body", "other body").await;
+    let observed = until(&session, |s| {
+        s.metadata
+            .as_ref()
+            .is_some_and(|v| v.state.applied_version == organization.state.applied_version)
+    })
+    .await;
+    assert_eq!(observed.body.unwrap().state.applied_version, version);
+    let saved = session
+        .save_body_expected(
+            "body-draft".into(),
+            version.clone(),
+            "preserved draft".into(),
+        )
+        .await
+        .unwrap();
+    assert!(saved.receipt.durable && saved.receipt.applied);
+    assert_eq!(
+        current(&session).await.body_save.last_expected_version,
+        Some(version)
+    );
+    assert_eq!(
+        owner
+            .item_snapshot(get(&key))
+            .await
+            .unwrap()
+            .item
+            .summary
+            .title,
+        "renamed"
+    );
+    session.close().await.unwrap();
+    client.close().await;
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn explicit_body_and_title_drafts_conflict_only_against_their_own_versions() {
+    let owner = Owner::open("sqlite::memory:").await.unwrap();
+    let key = create(&owner, "aster", "first").await;
+    let client = Client::direct(owner.clone());
+    let first = ItemDocumentSession::open_selected(client.clone(), key.clone())
+        .await
+        .unwrap();
+    let second = ItemDocumentSession::open_selected(client.clone(), key.clone())
+        .await
+        .unwrap();
+    let draft = ready(&first).await;
     ready(&second).await;
     second
-        .edit("winner".into(), "另一标题".into(), "另一编辑".into())
+        .save_body("winner".into(), "another body".into())
         .await
         .unwrap();
     until(&first, |s| {
-        s.snapshot.as_ref().is_some_and(|v| v.text == "另一编辑")
+        s.body
+            .as_ref()
+            .is_some_and(|v| v.text.as_deref() == Some("another body"))
     })
     .await;
-    let err = first
-        .edit_expected(
-            "stale-draft".into(),
-            draft_version,
-            "旧标题".into(),
-            "旧草稿".into(),
+    let error = first
+        .save_body_expected(
+            "stale-body".into(),
+            draft.body.unwrap().state.applied_version,
+            "stale".into(),
         )
         .await
         .unwrap_err();
-    assert_eq!(err.code, "Conflict");
+    assert_eq!(error.code, "Conflict");
     let state = current(&first).await;
-    assert_eq!(state.outcome, DocumentUiOutcome::Conflict);
-    assert_eq!(state.last_command_id, "stale-draft");
-    assert_eq!(state.snapshot.unwrap().text, "另一编辑");
+    assert_eq!(state.body_save.outcome, ItemDocumentUiOutcome::Conflict);
+    assert_eq!(state.body_save.last_command_id, "stale-body");
+    assert!(state.body_save.last_ack.is_none());
+    assert_eq!(state.body_save.pending, 0);
+    assert_eq!(state.body.unwrap().text.as_deref(), Some("another body"));
+    let title_version = draft.metadata.unwrap().state.applied_version;
+    first
+        .save_title_expected(
+            "independent-title".into(),
+            title_version.clone(),
+            "new title".into(),
+        )
+        .await
+        .unwrap();
+    until(&second, |s| {
+        s.metadata
+            .as_ref()
+            .is_some_and(|v| v.item.summary.title == "new title")
+    })
+    .await;
+    let error = second
+        .save_title_expected("stale-title".into(), title_version, "stale title".into())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "Conflict");
     assert_eq!(
-        client.doc_query(key("aster")).await.unwrap().text,
-        "另一编辑"
+        current(&second).await.title_save.outcome,
+        ItemDocumentUiOutcome::Conflict
     );
-    assert!(state.last_ack.is_none());
-    assert_eq!(state.pending, 0);
+    assert_eq!(
+        owner
+            .item_snapshot(get(&key))
+            .await
+            .unwrap()
+            .item
+            .summary
+            .title,
+        "new title"
+    );
     first.close().await.unwrap();
     second.close().await.unwrap();
     client.close().await;
@@ -167,64 +266,122 @@ async fn explicit_draft_version_conflicts_even_after_new_snapshot_arrives() {
 #[tokio::test]
 async fn duplicate_reuses_original_version_and_changed_payload_conflicts() {
     let owner = Owner::open("sqlite::memory:").await.unwrap();
+    let key = create(&owner, "aster", "first").await;
     let client = Client::direct(owner.clone());
-    let session = DocumentUiSession::create(client.clone(), key("aster"))
+    let session = ItemDocumentSession::open_selected(client.clone(), key.clone())
         .await
         .unwrap();
-    let base = ready(&session).await.snapshot.unwrap().version;
-    session
-        .edit("same-id".into(), "title".into(), "one".into())
+    let base = ready(&session).await;
+    let body = session
+        .save_body("same-id".into(), "one".into())
         .await
         .unwrap();
-    let head = current(&session).await.snapshot.unwrap().head;
-    session
-        .edit("same-id".into(), "title".into(), "one".into())
+    let repeated = session
+        .save_body("same-id".into(), "one".into())
         .await
         .unwrap();
-    let repeated = current(&session).await;
-    assert!(repeated.last_ack.unwrap().duplicate);
-    assert_eq!(repeated.snapshot.unwrap().head, head);
-    assert_eq!(repeated.last_expected_version.unwrap().len(), base.len());
+    assert!(repeated.receipt.duplicate);
+    assert_eq!(repeated.snapshot.state.head, body.snapshot.state.head);
+    assert_eq!(
+        current(&session).await.body_save.last_expected_version,
+        Some(base.body.unwrap().state.applied_version)
+    );
     assert_eq!(
         session
-            .edit("same-id".into(), "title".into(), "different".into())
+            .save_body("same-id".into(), "different".into())
             .await
             .unwrap_err()
             .code,
         "Conflict"
     );
-    assert_eq!(current(&session).await.outcome, DocumentUiOutcome::Conflict);
-    assert_eq!(client.doc_query(key("aster")).await.unwrap().text, "one");
+    assert_eq!(
+        current(&session).await.body_save.outcome,
+        ItemDocumentUiOutcome::Conflict
+    );
+    assert_eq!(
+        client
+            .item_body_get(key.clone())
+            .await
+            .unwrap()
+            .text
+            .as_deref(),
+        Some("one")
+    );
+    let title = session
+        .save_title("same-id".into(), "title".into())
+        .await
+        .unwrap();
+    until(&session, |s| {
+        s.metadata
+            .as_ref()
+            .is_some_and(|v| v.item.summary.title == "title")
+    })
+    .await;
+    let repeated_title = session
+        .save_title("same-id".into(), "title".into())
+        .await
+        .unwrap();
+    assert!(repeated_title.receipt.duplicate);
+    assert_eq!(repeated_title.state.head, title.state.head);
+    assert_eq!(
+        current(&session).await.title_save.last_expected_version,
+        Some(base.metadata.unwrap().state.applied_version)
+    );
+    assert_eq!(
+        session
+            .save_title("same-id".into(), "different".into())
+            .await
+            .unwrap_err()
+            .code,
+        "Conflict"
+    );
+    // Some(empty) must not silently become an unconditional write to an initialized body.
+    assert_eq!(
+        session
+            .save_body_expected("empty-vv".into(), Vec::new(), "bad".into())
+            .await
+            .unwrap_err()
+            .code,
+        "Conflict"
+    );
     session.close().await.unwrap();
     client.close().await;
     owner.close().await.unwrap();
 }
 
 #[tokio::test]
-async fn application_namespaces_isolate_same_document_and_command_ids() {
+async fn application_namespaces_isolate_document_sessions_and_command_ids() {
     let owner = Owner::open("sqlite::memory:").await.unwrap();
+    let a = create(&owner, "aster", "document").await;
+    let t = create(&owner, "trove", "document").await;
     let client = Client::direct(owner.clone());
-    let trove = DocumentUiSession::create(client.clone(), key("trove"))
+    let aster = ItemDocumentSession::open_selected(client.clone(), a.clone())
         .await
         .unwrap();
-    let aster = DocumentUiSession::create(client.clone(), key("aster"))
+    let trove = ItemDocumentSession::open_selected(client.clone(), t.clone())
         .await
         .unwrap();
-    ready(&trove).await;
     ready(&aster).await;
-    trove
-        .edit("same-id".into(), "文件".into(), "Trove".into())
-        .await
-        .unwrap();
+    ready(&trove).await;
     aster
-        .edit("same-id".into(), "文档".into(), "Aster".into())
+        .save_body("same-id".into(), "Aster".into())
         .await
         .unwrap();
-    assert_eq!(client.doc_query(key("trove")).await.unwrap().text, "Trove");
-    assert_eq!(client.doc_query(key("aster")).await.unwrap().text, "Aster");
+    trove
+        .save_body("same-id".into(), "Trove".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        owner.item_body_get(a).await.unwrap().text.as_deref(),
+        Some("Aster")
+    );
+    assert_eq!(
+        owner.item_body_get(t).await.unwrap().text.as_deref(),
+        Some("Trove")
+    );
     trove.close().await.unwrap();
     aster
-        .edit("next".into(), "文档".into(), "Aster 2".into())
+        .save_body("next".into(), "Aster 2".into())
         .await
         .unwrap();
     aster.close().await.unwrap();
@@ -233,185 +390,194 @@ async fn application_namespaces_isolate_same_document_and_command_ids() {
 }
 
 #[tokio::test]
-async fn durable_missing_cause_is_not_reported_as_applied_or_local_command_success() {
+async fn open_requires_existing_document_and_does_not_create_or_initialize() {
     let source = Owner::open("sqlite::memory:").await.unwrap();
     let target = Owner::open("sqlite::memory:").await.unwrap();
+    let key = create(&source, "aster", "document").await;
     let client = Client::direct(target.clone());
-    let session = DocumentUiSession::create(client.clone(), key("aster"))
-        .await
-        .unwrap();
-    ready(&session).await;
-    let mut version = source.doc_query(key("aster")).await.unwrap().version;
-    for (command_id, text) in [("cause", "a"), ("child", "ab")] {
-        let ack = source
-            .doc_edit(EditRequest {
-                key: Some(key("aster")).into(),
-                command_id: command_id.into(),
-                expected_version: version,
-                title: "title".into(),
-                text: text.into(),
-                ..Default::default()
-            })
+    assert_eq!(
+        ItemDocumentSession::open_selected(client.clone(), key.clone())
             .await
-            .unwrap();
-        version = ack.snapshot.as_option().unwrap().version.clone();
-    }
-    let page = source
-        .doc_page(PageRequest {
-            key: Some(key("aster")).into(),
-            after: 0,
-            limit: 64,
-            ..Default::default()
-        })
+            .err()
+            .unwrap()
+            .code,
+        "NotFound"
+    );
+    assert_eq!(
+        target
+            .item_body_get(key.clone())
+            .await
+            .unwrap()
+            .state
+            .availability,
+        ItemBodyAvailability::NotLoaded
+    );
+    assert_eq!(client.stats.watches.load(Ordering::Relaxed), 0);
+    copy_metadata(&source, &target, &key).await;
+    let session = ItemDocumentSession::open_selected(client.clone(), key.clone())
         .await
         .unwrap();
-    assert_eq!(page.updates.len(), 2);
-    let import = |index: usize| ImportRequest {
-        key: Some(key("aster")).into(),
-        batch_id: page.updates[index].batch_id.clone(),
-        update: page.updates[index].update.clone(),
-        schema_version: 1,
-        ..Default::default()
-    };
-    let pending = client.doc_import(import(1)).await.unwrap();
-    assert!(pending.durable);
-    assert!(!pending.applied);
-    let state = until(&session, |s| {
-        s.snapshot.as_ref().is_some_and(|v| v.pending > 0)
-    })
-    .await;
-    assert_eq!(state.pending, 0, "UI 命令 pending 与缺因果 pending 不同");
-    assert_eq!(state.outcome, DocumentUiOutcome::Idle);
-    assert!(state.last_ack.is_none());
-    let cause = client.doc_import(import(0)).await.unwrap();
-    assert!(cause.durable && cause.applied);
-    until(&session, |s| {
-        s.snapshot
+    let state = ready(&session).await;
+    let body = state.body.unwrap();
+    assert!(body.state.selected);
+    assert_eq!(
+        body.state.availability,
+        ItemBodyAvailability::AwaitingInitialization
+    );
+    assert!(body.text.is_none());
+    assert_eq!(body.state.head, 0);
+    assert_eq!(
+        session
+            .save_body("early".into(), String::new())
+            .await
+            .unwrap_err()
+            .code,
+        "FailedPrecondition"
+    );
+    assert_eq!(current(&session).await.phase, UiPhase::Ready);
+    session
+        .save_title("title-before-body".into(), "editable metadata".into())
+        .await
+        .unwrap();
+    import_body(&target, &key, body_entries(&source, &key).await).await;
+    let initialized = until(&session, |s| {
+        s.body
             .as_ref()
-            .is_some_and(|v| v.text == "ab" && v.pending == 0)
+            .is_some_and(|v| v.state.availability == ItemBodyAvailability::Ready)
     })
     .await;
+    assert_eq!(initialized.body.unwrap().text.as_deref(), Some(""));
+    session
+        .save_body("after-init".into(), "ready".into())
+        .await
+        .unwrap();
+    apply(
+        &target,
+        &key,
+        "delete",
+        vec![ItemMutation::Delete {
+            item: ItemRef::Id(key.item_id.clone()),
+        }],
+    )
+    .await;
+    until(&session, |s| {
+        s.metadata.as_ref().is_some_and(|v| !v.item.summary.alive)
+    })
+    .await;
+    assert_eq!(
+        session
+            .save_body("new-after-delete".into(), "rejected".into())
+            .await
+            .unwrap_err()
+            .code,
+        "NotFound"
+    );
+    assert!(
+        session
+            .save_body("after-init".into(), "ready".into())
+            .await
+            .unwrap()
+            .receipt
+            .duplicate
+    );
+    assert_eq!(
+        ItemDocumentSession::open_selected(client.clone(), key.clone())
+            .await
+            .err()
+            .unwrap()
+            .code,
+        "NotFound"
+    );
+    apply(
+        &target,
+        &key,
+        "restore",
+        vec![ItemMutation::Restore {
+            item: ItemRef::Id(key.item_id.clone()),
+        }],
+    )
+    .await;
+    until(&session, |s| {
+        s.metadata.as_ref().is_some_and(|v| v.item.summary.alive)
+    })
+    .await;
+    session
+        .save_body("after-restore".into(), "restored".into())
+        .await
+        .unwrap();
     session.close().await.unwrap();
     client.close().await;
     source.close().await.unwrap();
     target.close().await.unwrap();
 }
 
-/// A real Connect/Port byte bridge; pause only responses to create a committed write with an unknown receipt outcome.
-struct Bridge {
-    caller: Arc<Endpoint>,
-    server: Arc<Endpoint>,
-    paused: Arc<AtomicBool>,
-    resume: Arc<Notify>,
-    pumps: Vec<uniffi_core::async_runtime::TaskHandle<()>>,
-}
-impl Bridge {
-    fn new(owner: Arc<Owner>, generation: u32) -> Self {
-        let (caller, mut requests) = Endpoint::new(None, generation).unwrap();
-        let (server, mut responses) = Endpoint::new(Some(owner), generation).unwrap();
-        let weak_server = Arc::downgrade(&server);
-        let request_pump = weft_core::spawn(async move {
-            while let Some(bytes) = requests.recv().await {
-                let Some(server) = weak_server.upgrade() else {
-                    break;
-                };
-                if server.receive(bytes).is_err() {
-                    break;
-                }
-            }
-        });
-        let paused = Arc::new(AtomicBool::new(false));
-        let resume = Arc::new(Notify::new());
-        let pause = paused.clone();
-        let resumed = resume.clone();
-        let weak_caller = Arc::downgrade(&caller);
-        let response_pump = weft_core::spawn(async move {
-            while let Some(bytes) = responses.recv().await {
-                loop {
-                    let notified = resumed.notified();
-                    if !pause.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    notified.await;
-                }
-                let Some(caller) = weak_caller.upgrade() else {
-                    break;
-                };
-                if caller.receive(bytes).is_err() {
-                    break;
-                }
-            }
-        });
-        Self {
-            caller,
-            server,
-            paused,
-            resume,
-            pumps: vec![request_pump, response_pump],
-        }
-    }
-    fn unblock(&self) {
-        self.paused.store(false, Ordering::SeqCst);
-        self.resume.notify_waiters();
-    }
-    async fn close(self) {
-        self.unblock();
-        self.caller.peer_lost();
-        self.server.peer_lost();
-        for pump in self.pumps {
-            let _ = pump.cancel_and_wait().await;
-        }
-    }
-}
-async fn wait_committed(owner: &Owner, text: &str) {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while owner.doc_query(key("aster")).await.unwrap().text != text {
-            tokio::task::yield_now().await;
-        }
+#[tokio::test]
+async fn durable_pending_body_is_not_ready_or_a_local_save_ack() {
+    let source = Owner::open("sqlite::memory:").await.unwrap();
+    let target = Owner::open("sqlite::memory:").await.unwrap();
+    let key = create(&source, "aster", "document").await;
+    edit(&source, &key, "cause", "a").await;
+    edit(&source, &key, "child", "ab").await;
+    copy_metadata(&source, &target, &key).await;
+    let client = Client::direct(target.clone());
+    let session = ItemDocumentSession::open_selected(client.clone(), key.clone())
+        .await
+        .unwrap();
+    ready(&session).await;
+    let entries = body_entries(&source, &key).await;
+    assert_eq!(
+        entries.len(),
+        3,
+        "initialization is an independent body batch"
+    );
+    let pending = import_body(&target, &key, vec![entries[2].clone()]).await;
+    assert!(pending.receipts[0].durable);
+    assert!(!pending.receipts[0].applied);
+    let state = until(&session, |s| {
+        s.body.as_ref().is_some_and(|v| v.state.pending > 0)
     })
-    .await
-    .unwrap();
+    .await;
+    assert_eq!(state.body_save.pending, 0);
+    assert_eq!(state.body_save.outcome, ItemDocumentUiOutcome::Idle);
+    assert!(state.body_save.last_ack.is_none());
+    assert!(state.body.unwrap().text.is_none());
+    assert_eq!(
+        session
+            .save_body("pending-edit".into(), "no".into())
+            .await
+            .unwrap_err()
+            .code,
+        "FailedPrecondition"
+    );
+    let cause = import_body(&target, &key, entries[..2].to_vec()).await;
+    assert!(cause.receipts.iter().all(|v| v.durable && v.applied));
+    until(&session, |s| {
+        s.body
+            .as_ref()
+            .is_some_and(|v| v.text.as_deref() == Some("ab") && v.state.pending == 0)
+    })
+    .await;
+    assert!(current(&session).await.body_save.last_ack.is_none());
+    session.close().await.unwrap();
+    client.close().await;
+    source.close().await.unwrap();
+    target.close().await.unwrap();
 }
 
 #[tokio::test]
-async fn cancelled_ack_keeps_original_request_and_only_explicit_identical_retry_resolves() {
+async fn cancelled_body_ack_requires_identical_retry_even_after_delete_and_does_not_block_title() {
     let owner = Owner::open("sqlite::memory:").await.unwrap();
     let peer = Owner::open("sqlite::memory:").await.unwrap();
-    for (node, command_id) in [(&owner, "local-seed"), (&peer, "peer-seed")] {
-        node.doc_edit(EditRequest {
-            key: Some(key("aster")).into(),
-            command_id: command_id.into(),
-            title: "seed".into(),
-            text: command_id.into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    }
-    let page = peer
-        .doc_page(PageRequest {
-            key: Some(key("aster")).into(),
-            limit: 64,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    for update in page.updates {
-        owner
-            .doc_import(ImportRequest {
-                key: Some(key("aster")).into(),
-                batch_id: update.batch_id,
-                update: update.update,
-                schema_version: 1,
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-    }
+    let key = create(&owner, "aster", "document").await;
+    edit(&owner, &key, "local-seed", "local seed").await;
+    copy_metadata(&owner, &peer, &key).await;
+    import_body(&peer, &key, body_entries(&owner, &key).await).await;
+    edit(&peer, &key, "peer-seed", "peer seed").await;
+    import_body(&owner, &key, body_entries(&peer, &key).await).await;
     peer.close().await.unwrap();
     let bridge = Bridge::new(owner.clone(), 82);
     let client = Client::port(bridge.caller.clone());
-    let session = DocumentUiSession::create(client.clone(), key("aster"))
+    let session = ItemDocumentSession::open_selected(client.clone(), key.clone())
         .await
         .unwrap();
     ready(&session).await;
@@ -419,14 +585,14 @@ async fn cancelled_ack_keeps_original_request_and_only_explicit_identical_retry_
     let writer = session.clone();
     let pending = tokio::spawn(async move {
         writer
-            .edit("uncertain".into(), "title".into(), "committed".into())
+            .save_body("uncertain".into(), "committed".into())
             .await
     });
-    until(&session, |s| s.pending == 1).await;
-    wait_committed(&owner, "committed").await;
+    until(&session, |s| s.body_save.pending == 1).await;
+    wait_committed(&owner, &key, "committed").await;
     assert_eq!(
         session
-            .edit("busy".into(), "title".into(), "other".into())
+            .save_body("busy".into(), "other".into())
             .await
             .unwrap_err()
             .code,
@@ -434,62 +600,97 @@ async fn cancelled_ack_keeps_original_request_and_only_explicit_identical_retry_
     );
     pending.abort();
     assert!(pending.await.unwrap_err().is_cancelled());
-    // Wait for the outer Future to finish aborting so CancelOnDrop has cancelled the token;
-    // then resume responses so the actor's prioritized cancellation branch can finish protocol cleanup.
     bridge.unblock();
     let unknown = until(&session, |s| {
-        s.pending == 0 && s.outcome == DocumentUiOutcome::OutcomeUnknown
+        s.body_save.pending == 0 && s.body_save.outcome == ItemDocumentUiOutcome::OutcomeUnknown
     })
     .await;
-    assert_eq!(unknown.last_command_id, "uncertain");
-    assert!(unknown.last_ack.is_none());
-    let mut reversed = unknown.last_expected_version.clone().unwrap();
+    assert_eq!(unknown.body_save.last_command_id, "uncertain");
+    assert!(unknown.body_save.last_ack.is_none());
+    let original = unknown.body_save.last_expected_version.clone().unwrap();
+    let mut reversed = original.clone();
     assert_eq!(reversed.len(), 2);
     reversed.reverse();
     assert_eq!(
         session
-            .edit_expected(
-                "uncertain".into(),
-                reversed,
-                "title".into(),
-                "committed".into()
-            )
+            .save_body_expected("uncertain".into(), reversed, "committed".into())
             .await
             .unwrap_err()
             .code,
         "OutcomeUnknown"
     );
-    // After rejecting a reordered version, a normal edit must still retry the original version and receive a duplicate ACK.
     until(&session, |s| {
-        s.snapshot.as_ref().is_some_and(|v| v.text == "committed")
+        s.body
+            .as_ref()
+            .is_some_and(|v| v.text.as_deref() == Some("committed"))
     })
     .await;
     assert_eq!(
-        current(&session).await.outcome,
-        DocumentUiOutcome::OutcomeUnknown
+        current(&session).await.body_save.outcome,
+        ItemDocumentUiOutcome::OutcomeUnknown
     );
     for (id, text) in [("new-id", "committed"), ("uncertain", "changed")] {
         assert_eq!(
             session
-                .edit(id.into(), "title".into(), text.into())
+                .save_body(id.into(), text.into())
                 .await
                 .unwrap_err()
                 .code,
             "OutcomeUnknown"
         );
     }
-    let head = owner.doc_query(key("aster")).await.unwrap().head;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(owner.doc_query(key("aster")).await.unwrap().head, head);
-    assert_eq!(current(&session).await.last_command_id, "uncertain");
-    session
-        .edit("uncertain".into(), "title".into(), "committed".into())
+    let title = session
+        .save_title("independent-title".into(), "still editable".into())
         .await
         .unwrap();
+    assert!(title.receipt.durable && title.receipt.applied);
+    assert_eq!(
+        current(&session).await.body_save.last_expected_version,
+        Some(original)
+    );
+    apply(
+        &owner,
+        &key,
+        "delete",
+        vec![ItemMutation::Delete {
+            item: ItemRef::Id(key.item_id.clone()),
+        }],
+    )
+    .await;
+    until(&session, |s| {
+        s.metadata.as_ref().is_some_and(|v| !v.item.summary.alive)
+    })
+    .await;
+    let head = owner.item_body_get(key.clone()).await.unwrap().state.head;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        owner.item_body_get(key.clone()).await.unwrap().state.head,
+        head,
+        "unknown writes are never replayed automatically"
+    );
+    let receipt = session
+        .save_body("uncertain".into(), "committed".into())
+        .await
+        .unwrap();
+    assert!(receipt.receipt.duplicate);
     let resolved = current(&session).await;
-    assert_eq!(resolved.outcome, DocumentUiOutcome::Acknowledged);
-    assert!(resolved.last_ack.unwrap().duplicate);
-    assert_eq!(owner.doc_query(key("aster")).await.unwrap().head, head);
+    assert_eq!(
+        resolved.body_save.outcome,
+        ItemDocumentUiOutcome::Acknowledged
+    );
+    assert_eq!(resolved.title_save.last_ack.as_ref(), Some(&title.receipt));
+    assert_eq!(
+        owner.item_body_get(key.clone()).await.unwrap().state.head,
+        head
+    );
+    assert_eq!(
+        session
+            .save_body("new-after-delete".into(), "no".into())
+            .await
+            .unwrap_err()
+            .code,
+        "NotFound"
+    );
     session.close().await.unwrap();
     assert_eq!(bridge.caller.active_calls(), 0);
     assert_eq!(bridge.caller.active_watches(), 0);
@@ -499,23 +700,147 @@ async fn cancelled_ack_keeps_original_request_and_only_explicit_identical_retry_
 }
 
 #[tokio::test]
-async fn parent_client_close_drains_pending_edit_and_stops_automatic_recovery() {
+async fn cancelled_title_ack_does_not_block_body_or_rebase_its_explicit_retry() {
     let owner = Owner::open("sqlite::memory:").await.unwrap();
-    let bridge = Bridge::new(owner.clone(), 83);
+    let key = create(&owner, "aster", "document").await;
+    let bridge = Bridge::new(owner.clone(), 86);
     let client = Client::port(bridge.caller.clone());
-    let session = DocumentUiSession::create(client.clone(), key("aster"))
+    let session = ItemDocumentSession::open_selected(client.clone(), key.clone())
         .await
         .unwrap();
-    ready(&session).await;
+    let before = ready(&session).await;
     bridge.paused.store(true, Ordering::SeqCst);
     let writer = session.clone();
     let pending = tokio::spawn(async move {
         writer
-            .edit("parent-close".into(), "title".into(), "saved".into())
+            .save_title("uncertain-title".into(), "committed title".into())
             .await
     });
-    until(&session, |s| s.pending == 1).await;
-    wait_committed(&owner, "saved").await;
+    until(&session, |s| s.title_save.pending == 1).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while owner
+            .item_snapshot(get(&key))
+            .await
+            .unwrap()
+            .item
+            .summary
+            .title
+            != "committed title"
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        session
+            .save_title("busy-title".into(), "other".into())
+            .await
+            .unwrap_err()
+            .code,
+        "ResourceExhausted"
+    );
+    pending.abort();
+    assert!(pending.await.unwrap_err().is_cancelled());
+    bridge.unblock();
+    until(&session, |s| {
+        s.title_save.pending == 0
+            && s.title_save.outcome == ItemDocumentUiOutcome::OutcomeUnknown
+            && s.metadata
+                .as_ref()
+                .is_some_and(|v| v.item.summary.title == "committed title")
+    })
+    .await;
+    assert_eq!(
+        session
+            .save_title("new-title".into(), "no".into())
+            .await
+            .unwrap_err()
+            .code,
+        "OutcomeUnknown"
+    );
+    assert_eq!(
+        session
+            .save_title("uncertain-title".into(), "changed".into())
+            .await
+            .unwrap_err()
+            .code,
+        "OutcomeUnknown"
+    );
+    let body = session
+        .save_body("independent-body".into(), "body while title unknown".into())
+        .await
+        .unwrap();
+    assert!(body.receipt.durable && body.receipt.applied);
+    let state = current(&session).await;
+    assert_eq!(
+        state.title_save.outcome,
+        ItemDocumentUiOutcome::OutcomeUnknown
+    );
+    assert_eq!(
+        state.title_save.last_expected_version,
+        Some(before.metadata.unwrap().state.applied_version)
+    );
+    let title = session
+        .save_title("uncertain-title".into(), "committed title".into())
+        .await
+        .unwrap();
+    assert!(title.receipt.duplicate);
+    let state = current(&session).await;
+    assert_eq!(
+        state.title_save.outcome,
+        ItemDocumentUiOutcome::Acknowledged
+    );
+    assert_eq!(state.body_save.last_ack.as_ref(), Some(&body.receipt));
+    session.close().await.unwrap();
+    client.close().await;
+    bridge.close().await;
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn parent_client_close_drains_both_pending_saves_and_stops_recovery() {
+    let owner = Owner::open("sqlite::memory:").await.unwrap();
+    let key = create(&owner, "aster", "document").await;
+    let bridge = Bridge::new(owner.clone(), 83);
+    let client = Client::port(bridge.caller.clone());
+    let session = ItemDocumentSession::open_selected(client.clone(), key.clone())
+        .await
+        .unwrap();
+    ready(&session).await;
+    bridge.paused.store(true, Ordering::SeqCst);
+    let body_writer = session.clone();
+    let title_writer = session.clone();
+    let body = tokio::spawn(async move {
+        body_writer
+            .save_body("closing-body".into(), "saved".into())
+            .await
+    });
+    let title = tokio::spawn(async move {
+        title_writer
+            .save_title("closing-title".into(), "saved title".into())
+            .await
+    });
+    until(&session, |s| {
+        s.body_save.pending == 1 && s.title_save.pending == 1
+    })
+    .await;
+    wait_committed(&owner, &key, "saved").await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while owner
+            .item_snapshot(get(&key))
+            .await
+            .unwrap()
+            .item
+            .summary
+            .title
+            != "saved title"
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     let lifetime = client.lifetime();
     let closing_client = client.clone();
     let closing = tokio::spawn(async move { closing_client.close().await });
@@ -528,10 +853,14 @@ async fn parent_client_close_drains_pending_edit_and_stops_automatic_recovery() 
             .unwrap()
     );
     let closed = until(&session, |s| s.phase == UiPhase::Closed).await;
-    assert_eq!(pending.await.unwrap().unwrap_err().code, "OutcomeUnknown");
-    assert_eq!(closed.pending, 0);
-    assert_eq!(closed.last_command_id, "parent-close");
-    assert_eq!(closed.outcome, DocumentUiOutcome::OutcomeUnknown);
+    assert_eq!(body.await.unwrap().unwrap_err().code, "OutcomeUnknown");
+    assert_eq!(title.await.unwrap().unwrap_err().code, "OutcomeUnknown");
+    for save in [&closed.body_save, &closed.title_save] {
+        assert_eq!(save.pending, 0);
+        assert_eq!(save.outcome, ItemDocumentUiOutcome::OutcomeUnknown);
+    }
+    assert_eq!(closed.body_save.last_command_id, "closing-body");
+    assert_eq!(closed.title_save.last_command_id, "closing-title");
     assert_eq!(client.stats.calls.load(Ordering::Relaxed), 0);
     assert_eq!(client.stats.watches.load(Ordering::Relaxed), 0);
     assert_eq!(owner.stats.watches.load(Ordering::Relaxed), 0);
@@ -543,97 +872,264 @@ async fn parent_client_close_drains_pending_edit_and_stops_automatic_recovery() 
     assert_eq!(bridge.caller.stats.sent.load(Ordering::Relaxed), sent);
     assert_eq!(
         session
-            .edit("late".into(), "".into(), "".into())
+            .save_body("late".into(), String::new())
             .await
             .unwrap_err()
             .code,
         "Closed"
     );
-    assert_eq!(owner.doc_query(key("aster")).await.unwrap().text, "saved");
+    assert_eq!(
+        session
+            .save_title("late".into(), String::new())
+            .await
+            .unwrap_err()
+            .code,
+        "Closed"
+    );
+    assert_eq!(
+        owner.item_body_get(key).await.unwrap().text.as_deref(),
+        Some("saved")
+    );
     session.close().await.unwrap();
     bridge.close().await;
     owner.close().await.unwrap();
 }
 
 #[tokio::test]
-async fn nul_key_is_rejected_before_creating_watches() {
+async fn independent_queues_reject_the_ninth_request_and_close_skips_queued_writes() {
     let owner = Owner::open("sqlite::memory:").await.unwrap();
+    let key = create(&owner, "aster", "document").await;
     let client = Client::direct(owner.clone());
-    let mut invalid = key("aster");
-    invalid.document_id = "bad\0key".into();
+    let session = ItemDocumentSession::open_selected(client.clone(), key.clone())
+        .await
+        .unwrap();
+    let before = ready(&session).await;
+    let mut bodies = Vec::new();
+    let mut titles = Vec::new();
+    // Poll without yielding this current-thread executor: commands enter the real queues but the
+    // actor cannot consume them yet. Queue limits must not depend on unbounded waiting senders.
+    for i in 0..8 {
+        let mut body =
+            Box::pin(session.save_body(format!("queued-body-{i}"), "not written".into()));
+        assert!(body.as_mut().now_or_never().is_none());
+        bodies.push(body);
+        let mut title =
+            Box::pin(session.save_title(format!("queued-title-{i}"), "not written".into()));
+        assert!(title.as_mut().now_or_never().is_none());
+        titles.push(title);
+    }
+    assert_eq!(
+        session
+            .save_body("overflow-body".into(), String::new())
+            .now_or_never()
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "ResourceExhausted"
+    );
+    assert_eq!(
+        session
+            .save_title("overflow-title".into(), String::new())
+            .now_or_never()
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "ResourceExhausted"
+    );
+    drop(bodies);
+    drop(titles);
+    session.close().await.unwrap();
+    assert_eq!(
+        owner.item_body_get(key.clone()).await.unwrap(),
+        before.body.unwrap()
+    );
+    assert_eq!(
+        owner.item_snapshot(get(&key)).await.unwrap(),
+        before.metadata.unwrap()
+    );
+    assert_eq!(owner.stats.watches.load(Ordering::Relaxed), 0);
+    client.close().await;
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn owned_native_stream_does_not_keep_dropped_session_alive() {
+    fn assert_send_static<T: futures::Stream<Item = ItemDocumentUiState> + Send + 'static>(_: &T) {}
+    let owner = Owner::open("sqlite::memory:").await.unwrap();
+    let key = create(&owner, "aster", "document").await;
+    let client = Client::direct(owner.clone());
+    let session = ItemDocumentSession::open_selected(client.clone(), key.clone())
+        .await
+        .unwrap();
+    ready(&session).await;
+    let mut states = session.states();
+    assert_send_static(&states);
+    drop(session);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while states.next().await.expect("must publish Closed").phase != UiPhase::Closed {}
+        assert!(states.next().await.is_none());
+    })
+    .await
+    .unwrap();
+    assert!(!client.lifetime().is_cancelled());
+    assert_eq!(client.stats.watches.load(Ordering::Relaxed), 0);
+    assert_eq!(owner.stats.watches.load(Ordering::Relaxed), 0);
     assert!(
-        DocumentUiSession::create(client.clone(), invalid)
+        owner
+            .item_body_get(key.clone())
             .await
-            .is_err()
+            .unwrap()
+            .state
+            .selected
+    );
+    let sibling = ItemDocumentSession::open_selected(client.clone(), key)
+        .await
+        .unwrap();
+    ready(&sibling).await;
+    sibling
+        .save_body("after-drop".into(), "still editable".into())
+        .await
+        .unwrap();
+    sibling.close().await.unwrap();
+    client.close().await;
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn invalid_or_folder_keys_are_rejected_before_creating_watches() {
+    let owner = Owner::open("sqlite::memory:").await.unwrap();
+    let key = create(&owner, "aster", "document").await;
+    let client = Client::direct(owner.clone());
+    let mut invalid = key.clone();
+    invalid.item_id = "bad\0key".into();
+    assert_eq!(
+        ItemDocumentSession::open_selected(client.clone(), invalid)
+            .await
+            .err()
+            .unwrap()
+            .code,
+        "InvalidArgument"
+    );
+    let folder = apply(
+        &owner,
+        &key,
+        "folder",
+        vec![ItemMutation::Create {
+            temp_id: "folder".into(),
+            kind: ItemKind::Folder,
+            title: "folder".into(),
+            properties: Default::default(),
+            file: None,
+        }],
+    )
+    .await;
+    let folder = ItemBodyKey {
+        space: key.space,
+        item_id: folder.created_items["folder"].clone(),
+    };
+    assert_eq!(
+        ItemDocumentSession::open_selected(client.clone(), folder)
+            .await
+            .err()
+            .unwrap()
+            .code,
+        "InvalidArgument"
     );
     assert_eq!(client.stats.watches.load(Ordering::Relaxed), 0);
     client.close().await;
     owner.close().await.unwrap();
 }
 
+#[test]
+fn item_preconditions_and_access_errors_are_not_reported_as_closed_or_internal() {
+    assert_eq!(
+        UiError::from(weft_core::ConnectError::failed_precondition(
+            "body not ready"
+        ))
+        .code,
+        "FailedPrecondition"
+    );
+    assert_eq!(
+        UiError::from(weft_core::ConnectError::not_found("item not found")).code,
+        "NotFound"
+    );
+    assert_eq!(
+        UiError::from(weft_core::ConnectError::permission_denied(
+            "local endpoint required"
+        ))
+        .code,
+        "PermissionDenied"
+    );
+}
+
+async fn two_watches(bridge: &Bridge, owner: &Owner) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while bridge.server.active_watches() != 2
+            || owner.stats.watches.load(Ordering::Relaxed) != 2
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
-async fn silent_port_watch_times_out_cleans_up_and_recovers_without_replaying_edit() {
+async fn silent_port_watches_clean_up_and_recover_without_replaying_either_save() {
     let owner = Owner::open("sqlite::memory:").await.unwrap();
+    let key = create(&owner, "aster", "document").await;
     let bridge = Bridge::new(owner.clone(), 84);
     let client = Client::port(bridge.caller.clone());
-    let session = DocumentUiSession::create(client.clone(), key("aster"))
+    let session = ItemDocumentSession::open_selected(client.clone(), key.clone())
         .await
         .unwrap();
-    // sequence=3 means both the Query result and first Watch item have arrived, avoiding a test of only the initial Query.
-    until(&session, |state| {
-        state.phase == UiPhase::Ready && state.sequence >= 3
+    ready(&session).await;
+    session
+        .save_title("title-seed".into(), "seed title".into())
+        .await
+        .unwrap();
+    session
+        .save_body("body-seed".into(), "seed".into())
+        .await
+        .unwrap();
+    until(&session, |s| {
+        s.metadata
+            .as_ref()
+            .is_some_and(|v| v.item.summary.title == "seed title")
     })
     .await;
-    session
-        .edit("watch-seed".into(), "title".into(), "seed".into())
-        .await
-        .unwrap();
+    two_watches(&bridge, &owner).await;
     let before = current(&session).await;
-    assert_eq!(bridge.server.active_watches(), 1);
-    assert_eq!(before.outcome, DocumentUiOutcome::Acknowledged);
-
-    // Block only server responses, without sending EOF/RST/peer_lost. Requests still carry Cancel normally.
     bridge.paused.store(true, Ordering::SeqCst);
-    let version = owner.doc_query(key("aster")).await.unwrap().version;
-    let edited = owner
-        .doc_edit(EditRequest {
-            key: Some(key("aster")).into(),
-            command_id: "other-editor".into(),
-            expected_version: version,
-            title: "title".into(),
-            text: "changed-during-blackhole".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    let committed_head = edited.snapshot.as_option().unwrap().head;
-
+    let edited = edit(&owner, &key, "other-editor", "changed-during-blackhole").await;
+    let committed_head = edited.snapshot.state.head;
     let server = bridge.server.clone();
     let caller = bridge.caller.clone();
     let stats = client.stats.clone();
     let paused = bridge.paused.clone();
     let resume = bridge.resume.clone();
-    let restore_transport = tokio::spawn(async move {
-        // Resume responses only after the UI removes the old watch; the baseline without a deadline never does so.
+    let restore = tokio::spawn(async move {
         tokio::time::timeout(Duration::from_secs(10), async {
             while server.active_watches() != 0 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
-        .expect("静默 watch 应因空闲超时被取消");
+        .expect("silent watches must be cancelled after their idle deadlines");
         assert_eq!(stats.watches.load(Ordering::Relaxed), 0);
-        assert_eq!(caller.active_watches(), 1, "旧订阅仍在等待协议取消确认");
+        assert_eq!(
+            caller.active_watches(),
+            2,
+            "both subscriptions still await protocol cancellation ACKs"
+        );
         assert_eq!(
             server.active_calls(),
             0,
-            "旧订阅清理前不能开始新 Query/Watch"
+            "a retired subscription must clean up before restarting"
         );
-        // Resume responses, including Cancelled, so the old CallContext can confirm cleanup before resubscribing.
         paused.store(false, Ordering::SeqCst);
         resume.notify_waiters();
     });
-
     let reconnecting = tokio::time::timeout(Duration::from_secs(12), async {
         let mut states = session.states();
         while let Some(state) = states.next().await {
@@ -641,50 +1137,40 @@ async fn silent_port_watch_times_out_cleans_up_and_recovers_without_replaying_ed
                 return state;
             }
         }
-        panic!("恢复前状态流不能结束");
+        panic!("state stream ended before reconnecting");
     })
     .await
-    .expect("静默断流不能一直显示 Ready");
+    .expect("a silent stream must stop showing Ready");
     assert_eq!(reconnecting.error.as_ref().unwrap().code, "Unavailable");
-    assert_eq!(reconnecting.outcome, before.outcome);
-    assert_eq!(reconnecting.last_command_id, "watch-seed");
-    restore_transport.await.unwrap();
-
-    let recovered = until(&session, |state| {
-        state.phase == UiPhase::Ready
-            && state
-                .snapshot
+    assert_eq!(reconnecting.body_save.outcome, before.body_save.outcome);
+    assert_eq!(reconnecting.title_save.outcome, before.title_save.outcome);
+    restore.await.unwrap();
+    let recovered = until(&session, |s| {
+        s.phase == UiPhase::Ready
+            && s.body
                 .as_ref()
-                .is_some_and(|value| value.text == "changed-during-blackhole")
+                .is_some_and(|v| v.text.as_deref() == Some("changed-during-blackhole"))
     })
     .await;
     assert!(recovered.error.is_none());
-    assert_eq!(recovered.last_command_id, "watch-seed");
-    assert_eq!(recovered.outcome, DocumentUiOutcome::Acknowledged);
+    for (actual, expected) in [
+        (&recovered.body_save, &before.body_save),
+        (&recovered.title_save, &before.title_save),
+    ] {
+        assert_eq!(actual.last_command_id, expected.last_command_id);
+        assert_eq!(actual.outcome, ItemDocumentUiOutcome::Acknowledged);
+        assert_eq!(actual.last_ack, expected.last_ack);
+        assert!(
+            !actual.last_ack.as_ref().unwrap().duplicate,
+            "watch recovery must never replay a write"
+        );
+    }
     assert_eq!(
-        recovered.last_ack.as_ref().unwrap().batch_id,
-        before.last_ack.as_ref().unwrap().batch_id
-    );
-    assert!(
-        !recovered.last_ack.as_ref().unwrap().duplicate,
-        "恢复只补读，不重发已提交编辑"
-    );
-    assert_eq!(
-        owner.doc_query(key("aster")).await.unwrap().head,
+        owner.item_body_get(key).await.unwrap().state.head,
         committed_head
     );
-    // Query may publish the recovered snapshot first; wait for Watch to register again before checking resource ownership.
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while bridge.server.active_watches() != 1
-            || owner.stats.watches.load(Ordering::Relaxed) != 1
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(bridge.caller.active_watches(), 1);
-    assert_eq!(owner.stats.watches.load(Ordering::Relaxed), 1);
+    two_watches(&bridge, &owner).await;
+    assert_eq!(bridge.caller.active_watches(), 2);
     session.close().await.unwrap();
     assert_eq!(bridge.caller.active_calls(), 0);
     assert_eq!(bridge.server.active_calls(), 0);
@@ -695,41 +1181,39 @@ async fn silent_port_watch_times_out_cleans_up_and_recovers_without_replaying_ed
 }
 
 #[tokio::test]
-async fn unchanged_head_heartbeats_keep_port_session_ready_past_idle_deadline() {
+async fn unchanged_head_heartbeats_keep_both_watches_ready_past_idle_deadline() {
     let owner = Owner::open("sqlite::memory:").await.unwrap();
+    let key = create(&owner, "aster", "document").await;
     let bridge = Bridge::new(owner.clone(), 85);
     let client = Client::port(bridge.caller.clone());
-    let session = DocumentUiSession::create(client.clone(), key("aster"))
+    let session = ItemDocumentSession::open_selected(client.clone(), key)
         .await
         .unwrap();
-    until(&session, |state| {
-        state.phase == UiPhase::Ready && state.sequence >= 3
-    })
-    .await;
+    ready(&session).await;
+    two_watches(&bridge, &owner).await;
     let mut states = session.states();
     let initial = states.next().await.unwrap();
-    let snapshot = initial.snapshot.unwrap();
     let mut sequence = initial.sequence;
-    // With no application writes, four real two-second heartbeats span the six-second deadline; an unchanged head must still reset it.
-    for _ in 0..4 {
+    let started = std::time::Instant::now();
+    // Two observers can publish together. Measure real elapsed time rather than counting a
+    // fixed number of aggregate states that might span less than the six-second deadline.
+    while started.elapsed() < Duration::from_secs(8) {
         let state = tokio::time::timeout(Duration::from_secs(4), states.next())
             .await
-            .expect("服务端应持续发送心跳")
-            .expect("心跳期间状态流不能结束");
+            .expect("core must send unchanged heartbeats")
+            .unwrap();
         assert!(state.sequence > sequence);
         sequence = state.sequence;
         assert_eq!(state.phase, UiPhase::Ready);
         assert!(state.error.is_none());
-        let value = state.snapshot.unwrap();
-        assert_eq!(value.head, snapshot.head);
-        assert_eq!(value.replica_id, snapshot.replica_id);
-        assert_eq!(value.text, snapshot.text);
-        assert!(value.version.is_empty());
+        assert_eq!(state.body, initial.body);
+        assert_eq!(state.metadata, initial.metadata);
+        assert_eq!(state.body_save.outcome, ItemDocumentUiOutcome::Idle);
+        assert_eq!(state.title_save.outcome, ItemDocumentUiOutcome::Idle);
     }
-    // Closing must not wait for the next heartbeat or the full idle timeout.
     tokio::time::timeout(Duration::from_secs(2), session.close())
         .await
-        .expect("取消应优先于心跳等待")
+        .expect("close must not wait for a heartbeat")
         .unwrap();
     assert_eq!(states.next().await.unwrap().phase, UiPhase::Closed);
     assert!(states.next().await.is_none());
@@ -738,5 +1222,174 @@ async fn unchanged_head_heartbeats_keep_port_session_ready_past_idle_deadline() 
     assert_eq!(client.stats.watches.load(Ordering::Relaxed), 0);
     client.close().await;
     bridge.close().await;
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn observing_does_not_select_or_initialize_a_body_and_selected_open_is_explicit() {
+    let source = Owner::open("sqlite::memory:").await.unwrap();
+    let target = Owner::open("sqlite::memory:").await.unwrap();
+    let key = create(&source, "aster", "document").await;
+    let client = Client::direct(target.clone());
+    assert_eq!(
+        ItemDocumentSession::open(client.clone(), key.clone())
+            .await
+            .err()
+            .unwrap()
+            .code,
+        "NotFound"
+    );
+    copy_metadata(&source, &target, &key).await;
+    let before = target.item_body_get(key.clone()).await.unwrap();
+    assert_eq!(before.state.availability, ItemBodyAvailability::NotLoaded);
+    let observer = ItemDocumentSession::open(client.clone(), key.clone())
+        .await
+        .unwrap();
+    assert_eq!(ready(&observer).await.body.as_ref(), Some(&before));
+    assert_eq!(target.item_body_get(key.clone()).await.unwrap(), before);
+    assert_eq!(
+        observer
+            .save_body("unloaded".into(), "no".into())
+            .await
+            .unwrap_err()
+            .code,
+        "FailedPrecondition"
+    );
+    observer.close().await.unwrap();
+    assert_eq!(target.item_body_get(key.clone()).await.unwrap(), before);
+
+    let selected = ItemDocumentSession::open_selected(client.clone(), key.clone())
+        .await
+        .unwrap();
+    let loading = ready(&selected).await.body.unwrap();
+    assert!(loading.state.selected);
+    assert_eq!(
+        loading.state.availability,
+        ItemBodyAvailability::AwaitingInitialization
+    );
+    assert!(loading.text.is_none());
+    selected.close().await.unwrap();
+    assert!(
+        target
+            .item_body_get(key.clone())
+            .await
+            .unwrap()
+            .state
+            .selected
+    );
+    import_body(&target, &key, body_entries(&source, &key).await).await;
+    let reopened = ItemDocumentSession::open(client.clone(), key.clone())
+        .await
+        .unwrap();
+    let body = ready(&reopened).await.body.unwrap();
+    assert!(
+        body.state.selected,
+        "observation must preserve an existing selection too"
+    );
+    assert_eq!(body.text.as_deref(), Some(""));
+    reopened.close().await.unwrap();
+    client.close().await;
+    source.close().await.unwrap();
+    target.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn remote_http_and_port_proxy_open_without_selecting_and_reject_explicit_selection() {
+    use tokio::net::TcpListener;
+    use weft_core::{
+        CancellationToken,
+        lan::{self, AccessConfig},
+    };
+
+    const TOKEN: &str = "item-document-ui-remote-token-0123456789";
+    let owner = Owner::open("sqlite::memory:").await.unwrap();
+    let key = create(&owner, "aster", "document").await;
+    let before = owner.item_body_get(key.clone()).await.unwrap();
+    assert!(!before.state.selected);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let stop = CancellationToken::new();
+    // The authenticated HTTP endpoint has the same local-only operation boundary as HTTPS.
+    let serving = tokio::spawn(lan::serve_ssh_loopback(
+        listener,
+        owner.clone(),
+        stop.clone(),
+        AccessConfig::new(TOKEN).unwrap(),
+    ));
+    let remote = Client::authenticated_loopback(&url, TOKEN).unwrap();
+    let bridge = Bridge::proxy(remote.clone(), 87);
+    let routed = Client::port(bridge.caller.clone());
+    for client in [&remote, &routed] {
+        let error = ItemDocumentSession::open_selected(client.clone(), key.clone())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.code, "PermissionDenied",
+            "selection must not fall back to observation after access denial"
+        );
+    }
+    assert_eq!(owner.item_body_get(key.clone()).await.unwrap(), before);
+    assert_eq!(owner.stats.watches.load(Ordering::Relaxed), 0);
+    let direct_session = ItemDocumentSession::open(remote.clone(), key.clone())
+        .await
+        .unwrap();
+    let routed_session = ItemDocumentSession::open(routed.clone(), key.clone())
+        .await
+        .unwrap();
+    for session in [&direct_session, &routed_session] {
+        assert_eq!(ready(session).await.body.as_ref(), Some(&before));
+    }
+    assert_eq!(owner.item_body_get(key.clone()).await.unwrap(), before);
+    let title = direct_session
+        .save_title("remote-title".into(), "remote title".into())
+        .await
+        .unwrap();
+    let body = routed_session
+        .save_body("remote-body".into(), "remote body".into())
+        .await
+        .unwrap();
+    assert!(title.receipt.durable && title.receipt.applied);
+    assert!(body.receipt.durable && body.receipt.applied);
+    for session in [&direct_session, &routed_session] {
+        until(session, |s| {
+            s.metadata
+                .as_ref()
+                .is_some_and(|v| v.item.summary.title == "remote title")
+                && s.body
+                    .as_ref()
+                    .is_some_and(|v| v.text.as_deref() == Some("remote body"))
+        })
+        .await;
+    }
+    assert_eq!(
+        current(&direct_session).await.body_save.outcome,
+        ItemDocumentUiOutcome::Idle
+    );
+    assert_eq!(
+        current(&routed_session).await.title_save.outcome,
+        ItemDocumentUiOutcome::Idle
+    );
+    direct_session.close().await.unwrap();
+    routed_session.close().await.unwrap();
+    assert_eq!(bridge.caller.active_calls(), 0);
+    assert_eq!(bridge.caller.active_watches(), 0);
+    routed.close().await;
+    bridge.close().await;
+    remote.close().await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while owner.stats.watches.load(Ordering::Relaxed) != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("remote session cleanup must finish before server shutdown");
+    stop.cancel();
+    tokio::time::timeout(Duration::from_secs(5), serving)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(owner.stats.watches.load(Ordering::Relaxed), 0);
     owner.close().await.unwrap();
 }

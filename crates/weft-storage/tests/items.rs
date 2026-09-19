@@ -15,7 +15,6 @@ fn create(temp: &str, kind: ItemKind) -> ItemMutation {
         kind,
         title: temp.into(),
         properties: BTreeMap::new(),
-        body: (kind == ItemKind::Document).then(|| "中心🦀".into()),
         file: (kind == ItemKind::File).then(|| ItemFile {
             hash: "a".repeat(64),
             size: 7,
@@ -268,7 +267,7 @@ async fn batch_directory_identity_multigraph_and_keyset() {
 }
 
 #[tokio::test]
-async fn metadata_body_deletion_restore_and_properties_are_projected() {
+async fn metadata_deletion_restore_and_properties_are_projected() {
     let s = memory().await;
     let k = key();
     let first = s
@@ -292,9 +291,9 @@ async fn metadata_body_deletion_restore_and_properties_are_projected() {
             "edit",
             Some(&first.state.applied_version),
             &[
-                ItemMutation::SetBody {
+                ItemMutation::SetTitle {
                     item: id(d),
-                    body: "左/中心🦀/右".into(),
+                    title: "左/中心🦀/右".into(),
                 },
                 ItemMutation::SetProperty {
                     item: id(d),
@@ -311,7 +310,7 @@ async fn metadata_body_deletion_restore_and_properties_are_projected() {
         .await
         .unwrap();
     let projected = s.item_get(&k, d).await.unwrap().unwrap();
-    assert_eq!(projected.body.as_deref(), Some("左/中心🦀/右"));
+    assert_eq!(projected.summary.title.as_str(), "左/中心🦀/右");
     assert_eq!(
         projected.properties["source"],
         serde_json::json!("literal JSON string")
@@ -341,9 +340,9 @@ async fn metadata_body_deletion_restore_and_properties_are_projected() {
         &k,
         "hidden-edit",
         None,
-        &[ItemMutation::SetBody {
+        &[ItemMutation::SetTitle {
             item: id(d),
-            body: "hidden".into(),
+            title: "hidden".into(),
         }],
     )
     .await
@@ -366,15 +365,27 @@ async fn metadata_body_deletion_restore_and_properties_are_projected() {
         1
     );
     assert_eq!(
-        s.item_get(&k, d).await.unwrap().unwrap().body.as_deref(),
-        Some("hidden")
+        s.item_get(&k, d)
+            .await
+            .unwrap()
+            .unwrap()
+            .summary
+            .title
+            .as_str(),
+        "hidden"
     );
     assert!(updated.receipt.durable && updated.receipt.applied);
     let before = s.item_state(&k).await.unwrap();
     assert_eq!(s.item_rebuild(&k).await.unwrap(), before);
     assert_eq!(
-        s.item_get(&k, d).await.unwrap().unwrap().body.as_deref(),
-        Some("hidden")
+        s.item_get(&k, d)
+            .await
+            .unwrap()
+            .unwrap()
+            .summary
+            .title
+            .as_str(),
+        "hidden"
     );
     s.close().await.unwrap();
 }
@@ -393,9 +404,9 @@ async fn pending_survives_checkpoint_reopen_and_rebuild() {
             &k,
             "second",
             None,
-            &[ItemMutation::SetBody {
+            &[ItemMutation::SetTitle {
                 item: id(d),
-                body: "after pending".into(),
+                title: "after pending".into(),
             }],
         )
         .await
@@ -451,9 +462,10 @@ async fn pending_survives_checkpoint_reopen_and_rebuild() {
             .await
             .unwrap()
             .unwrap()
-            .body
-            .as_deref(),
-        Some("after pending")
+            .summary
+            .title
+            .as_str(),
+        "after pending"
     );
     let duplicate = target
         .item_import_many(
@@ -473,7 +485,7 @@ async fn pending_survives_checkpoint_reopen_and_rebuild() {
 }
 
 #[tokio::test]
-async fn concurrent_text_and_per_key_properties_converge() {
+async fn concurrent_per_key_properties_converge() {
     let a = memory().await;
     let b = memory().await;
     let k = key();
@@ -487,17 +499,11 @@ async fn concurrent_text_and_per_key_properties_converge() {
         &k,
         "a",
         None,
-        &[
-            ItemMutation::SetBody {
-                item: id(d),
-                body: "左/中心🦀".into(),
-            },
-            ItemMutation::SetProperty {
-                item: id(d),
-                key: "a".into(),
-                value: Some(serde_json::json!(1)),
-            },
-        ],
+        &[ItemMutation::SetProperty {
+            item: id(d),
+            key: "a".into(),
+            value: Some(serde_json::json!(1)),
+        }],
     )
     .await
     .unwrap();
@@ -505,17 +511,11 @@ async fn concurrent_text_and_per_key_properties_converge() {
         &k,
         "b",
         None,
-        &[
-            ItemMutation::SetBody {
-                item: id(d),
-                body: "中心🦀/右".into(),
-            },
-            ItemMutation::SetProperty {
-                item: id(d),
-                key: "b".into(),
-                value: Some(serde_json::json!(2)),
-            },
-        ],
+        &[ItemMutation::SetProperty {
+            item: id(d),
+            key: "b".into(),
+            value: Some(serde_json::json!(2)),
+        }],
     )
     .await
     .unwrap();
@@ -523,7 +523,6 @@ async fn concurrent_text_and_per_key_properties_converge() {
     forward(&b, &a, &k).await;
     let x = a.item_get(&k, d).await.unwrap().unwrap();
     assert_eq!(x, b.item_get(&k, d).await.unwrap().unwrap());
-    assert_eq!(x.body.as_deref(), Some("左/中心🦀/右"));
     assert_eq!(x.properties.len(), 2);
     a.close().await.unwrap();
     b.close().await.unwrap();
@@ -950,16 +949,17 @@ async fn postgres_shared_space_invalidates_other_owner_cache() {
         &k,
         "a",
         Some(&remote.state.applied_version),
-        &[ItemMutation::SetBody {
+        &[ItemMutation::SetProperty {
             item: id(d),
-            body: "from A".into(),
+            key: "writer".into(),
+            value: Some(serde_json::json!("from A")),
         }],
     )
     .await
     .unwrap();
     let got = b.item_get(&k, d).await.unwrap().unwrap();
     assert_eq!(got.summary.title, "from B");
-    assert_eq!(got.body.as_deref(), Some("from A"));
+    assert_eq!(got.properties["writer"], serde_json::json!("from A"));
     let property = [ItemMutation::SetProperty {
         item: id(d),
         key: "parallel".into(),

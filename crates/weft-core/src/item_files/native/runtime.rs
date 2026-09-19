@@ -530,7 +530,7 @@ impl Worker {
                 Box::pin(async move { pairing(store, &key, &id).await })
             })
             .await?;
-        let client = crate::document_sync::client(&record)?;
+        let client = crate::pairing::client(&record)?;
         let (transport, config) = client.connection().ok_or_else(|| {
             ConnectError::failed_precondition("source pairing has no file transport")
         })?;

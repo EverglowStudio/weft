@@ -57,7 +57,10 @@ impl From<ConnectError> for UiError {
             ErrorCode::ResourceExhausted => "ResourceExhausted",
             ErrorCode::DeadlineExceeded => "DeadlineExceeded",
             ErrorCode::Canceled => "Cancelled",
-            ErrorCode::FailedPrecondition => "Closed",
+            ErrorCode::FailedPrecondition => "FailedPrecondition",
+            ErrorCode::NotFound => "NotFound",
+            ErrorCode::PermissionDenied => "PermissionDenied",
+            ErrorCode::Unauthenticated => "Unauthenticated",
             ErrorCode::Unavailable => "Unavailable",
             _ => "Internal",
         };

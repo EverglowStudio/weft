@@ -39,7 +39,7 @@ pub(super) async fn project(
                 let file = value.summary.file.as_ref();
                 let size = value.summary.title.len()
                     + properties.len()
-                    + value.body.as_ref().map_or(0, String::len)
+                    + value.body_ref.as_ref().map_or(0, String::len)
                     + file.map_or(0, |f| f.hash.len() + f.media_type.len() + 8)
                     + 128;
                 row.projection_bytes += size as i64;
@@ -50,7 +50,7 @@ pub(super) async fn project(
                     kind: Set(crdt::kind_name(value.summary.kind).to_owned()),
                     title: Set(value.summary.title),
                     properties: Set(properties),
-                    body: Set(value.body),
+                    body_ref: Set(value.body_ref),
                     alive: Set(value.summary.alive),
                     file_hash: Set(file.map(|f| f.hash.clone())),
                     file_size: Set(file.map(|f| f.size as i64)),
@@ -68,7 +68,7 @@ pub(super) async fn project(
                             item::Column::Kind,
                             item::Column::Title,
                             item::Column::Properties,
-                            item::Column::Body,
+                            item::Column::BodyRef,
                             item::Column::Alive,
                             item::Column::FileHash,
                             item::Column::FileSize,

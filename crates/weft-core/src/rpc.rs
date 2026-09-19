@@ -70,22 +70,19 @@ pub type Service = connectrpc::ConnectRpcService<connectrpc::Router>;
 
 /// Method metadata belongs to registered services, not to the byte transport.
 pub const STREAMING_METHODS: &[&str] = &[
-    "/weft.documents.v1.DocumentService/Watch",
-    "/weft.documents.v1.DocumentService/WatchCatalog",
-    "/weft.documents.v1.DocumentService/WatchPeer",
     "/weft.jobs.v1.JobService/Watch",
     "/weft.items.v1.ItemService/Watch",
+    "/weft.items.v1.ItemService/BodyWatch",
     "/weft.items.v1.ItemService/WatchPeer",
     "/weft.items.v1.ItemService/WatchFile",
 ];
 
 pub fn router(handler: Handler) -> connectrpc::Router {
     let handler = Arc::new(handler);
-    let router = crate::proto::weft::documents::v1::DocumentServiceExt::register(
+    let router = crate::proto::weft::jobs::v1::JobServiceExt::register(
         handler.clone(),
         connectrpc::Router::new(),
     );
-    let router = crate::proto::weft::jobs::v1::JobServiceExt::register(handler.clone(), router);
     crate::proto::weft::items::v1::ItemServiceExt::register(handler, router)
 }
 pub fn service(handler: Handler) -> Service {
