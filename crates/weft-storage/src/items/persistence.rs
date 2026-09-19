@@ -353,7 +353,7 @@ impl Store {
             for mutation in mutations {
                 if let ItemMutation::Create {
                     temp_id,
-                    kind: ItemKind::Document,
+                    kind: ItemKind::Document | ItemKind::Message,
                     ..
                 } = mutation
                 {

@@ -230,6 +230,7 @@ pub(super) fn kind_name(kind: ItemKind) -> &'static str {
     match kind {
         ItemKind::Folder => "folder",
         ItemKind::Document => "document",
+        ItemKind::Message => "message",
         ItemKind::File => "file",
     }
 }
@@ -237,6 +238,7 @@ pub(super) fn parse_kind(kind: &str) -> ItemResult<ItemKind> {
     match kind {
         "folder" => Ok(ItemKind::Folder),
         "document" => Ok(ItemKind::Document),
+        "message" => Ok(ItemKind::Message),
         "file" => Ok(ItemKind::File),
         _ => Err(ItemError::Schema),
     }
@@ -308,8 +310,8 @@ pub(super) fn read_item(graph: &LoroGraph, id: GraphNodeId) -> ItemResult<Option
     validate_text(&title, MAX_ITEM_TITLE_BYTES)?;
     let properties = read_properties(&meta)?;
     let body_ref = scalar_string(&meta, "body_ref")?;
-    if (kind == ItemKind::Document && body_ref.as_deref() != Some(id.to_string().as_str()))
-        || (kind != ItemKind::Document && body_ref.is_some())
+    if (kind.has_body() && body_ref.as_deref() != Some(id.to_string().as_str()))
+        || (!kind.has_body() && body_ref.is_some())
     {
         return Err(ItemError::Schema);
     }
@@ -382,7 +384,7 @@ pub(super) fn mutate(doc: &LoroDoc, mutations: &[ItemMutation]) -> ItemResult<Cr
                 meta.insert("title", title.as_str())
                     .map_err(|_| ItemError::Crdt)?;
                 write_properties(&meta, properties)?;
-                if *kind == ItemKind::Document {
+                if kind.has_body() {
                     meta.insert("body_ref", id.to_string())
                         .map_err(|_| ItemError::Crdt)?;
                 }

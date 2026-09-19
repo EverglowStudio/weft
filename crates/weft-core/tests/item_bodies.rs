@@ -327,7 +327,7 @@ async fn http_body_context_pending_durable_receipts_and_restart() {
         .unwrap();
     assert!(duplicate.receipts[0].duplicate && !duplicate.receipts[0].applied);
     let mut wrong = support::imports(&key, &batches[..1]);
-    wrong.entries[0].schema_version = 2;
+    wrong.entries[0].schema_version = weft_storage::items::ITEM_BODY_SCHEMA_VERSION + 1;
     assert!(http.item_body_import_many(wrong).await.is_err());
     let other = support::create_document(&writer, &space, "other").await;
     let mut wrong = support::imports(&key, &batches[..1]);
@@ -1014,7 +1014,7 @@ async fn large_body_rpc_contract(client: &Client) {
                 &key,
                 "retry-boundary",
                 Some(current.state.applied_version.clone()),
-                &format!("{}x", current.text.as_deref().unwrap())
+                &"x".repeat(MAX_ITEM_BODY_BYTES + 1)
             ))
             .await
             .unwrap_err()
@@ -1025,7 +1025,7 @@ async fn large_body_rpc_contract(client: &Client) {
         &key,
         "retry-boundary",
         Some(current.state.applied_version.clone()),
-        &"x".repeat(MAX_ITEM_MESSAGE),
+        &"x".repeat(MAX_ITEM_BODY_PROTO_MESSAGE),
     );
     let wire = pb::BodyEditRequest {
         key: Some(pb::BodyKey {
@@ -1044,7 +1044,7 @@ async fn large_body_rpc_contract(client: &Client) {
         text: oversized.text.clone(),
         ..Default::default()
     };
-    assert!(wire.encode_to_vec().len() > MAX_ITEM_MESSAGE);
+    assert!(wire.encode_to_vec().len() > MAX_ITEM_BODY_PROTO_MESSAGE);
     let error = client.item_body_edit(oversized).await.unwrap_err();
     assert_eq!(error.code, ErrorCode::ResourceExhausted);
     assert!(

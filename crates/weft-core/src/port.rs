@@ -21,7 +21,7 @@ const CHUNK: usize = 16_384;
 const CREDITS: usize = 2;
 // Item import pages carry bounded raw CRDT batches. Requests remain admitted by
 // the existing eight-call limit; streamed responses retain 16 KiB data frames.
-const MAX_REQUEST: usize = crate::items::MAX_ITEM_MESSAGE;
+const MAX_REQUEST: usize = crate::items::MAX_ITEM_BODY_JSON_MESSAGE;
 const MAX_FRAME: usize = MAX_REQUEST + 24 * 1024;
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -207,6 +207,13 @@ impl Endpoint {
                 let request = request
                     .body(Full::new(Bytes::from(body)))
                     .map_err(|_| ConnectError::invalid_argument("invalid HTTP request envelope"))?;
+                if request.body().size_hint().upper().unwrap_or(u64::MAX)
+                    > crate::rpc::message_limit(request.uri(), request.headers()) as u64
+                {
+                    return Err(ConnectError::resource_exhausted(
+                        "request exceeds method bounds",
+                    ));
+                }
                 let stop = CancellationToken::new();
                 let credit = Arc::new(Semaphore::new(CREDITS));
                 {
@@ -432,7 +439,8 @@ impl Endpoint {
         request: http::Request<ClientBody>,
     ) -> Result<http::Response<Body>, ConnectError> {
         let (parts, body) = request.into_parts();
-        let body = http_body_util::Limited::new(body, MAX_REQUEST)
+        let limit = crate::rpc::message_limit(&parts.uri, &parts.headers);
+        let body = http_body_util::Limited::new(body, limit)
             .collect()
             .await
             .map_err(|_| ConnectError::resource_exhausted("request exceeds port body bound"))?

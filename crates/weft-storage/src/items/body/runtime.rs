@@ -136,7 +136,13 @@ pub(super) fn command_digest(
     )
 }
 
-pub(super) fn projection(doc: &LoroDoc, key: &ItemBodyKey) -> ItemResult<Option<String>> {
+#[derive(Default, PartialEq, Eq)]
+pub(super) struct Projection {
+    pub text: Option<String>,
+    pub structured: Option<String>,
+}
+
+pub(super) fn projection(doc: &LoroDoc, key: &ItemBodyKey) -> ItemResult<Projection> {
     let expected = root_name(key)?;
     // get_value() chooses one container per root name and can conceal a second
     // root of another type. Inspect complete state IDs on this bounded body doc.
@@ -159,7 +165,7 @@ pub(super) fn projection(doc: &LoroDoc, key: &ItemBodyKey) -> ItemResult<Option<
         }
     }
     let Some(root) = root else {
-        return Ok(None);
+        return Ok(Projection::default());
     };
     let Some(Container::Map(map)) = doc.get_container(root) else {
         return Err(ItemError::Schema);
@@ -167,16 +173,43 @@ pub(super) fn projection(doc: &LoroDoc, key: &ItemBodyKey) -> ItemResult<Option<
     if map.len() != 1 {
         return Err(ItemError::Schema);
     }
-    let Some(ValueOrContainer::Container(Container::Text(text))) = map.get("text") else {
-        return Err(ItemError::Schema);
-    };
-    let text = text.to_string();
-    crdt::validate_text(&text, MAX_ITEM_BODY_BYTES)?;
-    Ok(Some(text))
+    if let Some(ValueOrContainer::Container(Container::Text(text))) = map.get("text") {
+        if text.len_utf8() > MAX_ITEM_BODY_BYTES {
+            return Err(ItemError::Capacity);
+        }
+        let text = text.to_string();
+        crdt::validate_text(&text, MAX_ITEM_BODY_BYTES)?;
+        return Ok(Projection {
+            text: Some(text),
+            structured: None,
+        });
+    }
+    if let Some(ValueOrContainer::Container(Container::Map(data))) = map.get("data") {
+        return Ok(Projection {
+            text: None,
+            structured: Some(tree::project(data)?),
+        });
+    }
+    Err(ItemError::Schema)
 }
 
 pub(super) fn metadata(raw: &[u8]) -> ItemResult<(ItemVersion, u64)> {
-    let (end, operations) = crdt::metadata(raw)?;
+    if raw.len() > MAX_ITEM_BODY_BATCH_BYTES {
+        return Err(ItemError::Capacity);
+    }
+    let meta = LoroDoc::decode_import_blob_meta(raw, true).map_err(|_| ItemError::InvalidBatch)?;
+    if meta.mode != loro::EncodedBlobMode::Updates {
+        return Err(ItemError::InvalidBatch);
+    }
+    let mut operations = 0u64;
+    for (&peer, &end) in meta.partial_end_vv.iter() {
+        let start = meta.partial_start_vv.get(&peer).copied().unwrap_or(0);
+        if start < 0 || end < start {
+            return Err(ItemError::InvalidBatch);
+        }
+        operations += (end - start) as u64;
+    }
+    let end = crdt::version(&meta.partial_end_vv)?;
     if end.len() > MAX_ITEM_BODY_PEERS || operations > MAX_ITEM_BODY_OPERATIONS {
         return Err(ItemError::Capacity);
     }
@@ -194,7 +227,7 @@ pub(super) fn validate_batch(
         || batch.sequence < 1
         || batch.sequence > head
         || !crdt::valid_id(&batch.batch_id)
-        || batch.raw.len() > MAX_ITEM_BATCH_BYTES
+        || batch.raw.len() > MAX_ITEM_BODY_BATCH_BYTES
         || raw_hash(key, &batch.raw) != batch.raw_hash
         || batch.command_id.is_some() != batch.command_digest.is_some()
         || batch
@@ -369,7 +402,11 @@ impl Store {
                         )),
                 )
             })?;
-            if projection(&doc, &key)? != row.text
+            if projection(&doc, &key)?
+                != (Projection {
+                    text: row.text.clone(),
+                    structured: row.structured.clone(),
+                })
                 || crdt::encode_version(&crdt::version(&doc.state_vv())?)? != row.applied_version
                 || pending != row.pending
             {

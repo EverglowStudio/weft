@@ -8,7 +8,7 @@ pub const MAX_ITEM_BATCH_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_ITEM_PAGE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_ITEM_IMPORT_BATCHES: usize = 64;
 pub const MAX_ITEM_TITLE_BYTES: usize = 1024;
-pub const MAX_ITEM_BODY_BYTES: usize = 64 * 1024;
+pub const MAX_ITEM_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_ITEM_PROPERTIES_BYTES: usize = 16 * 1024;
 /// File sizes and durable progress must fit SQL's signed 64-bit integer columns.
 /// This is a representation bound, not a product quota or a tested filesystem capacity.
@@ -38,7 +38,14 @@ pub struct ItemSpaceKey {
 pub enum ItemKind {
     Folder,
     Document,
+    Message,
     File,
+}
+
+impl ItemKind {
+    pub fn has_body(self) -> bool {
+        matches!(self, Self::Document | Self::Message)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -357,7 +364,10 @@ pub struct ItemBodyState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemBodySnapshot {
     pub state: ItemBodyState,
+    /// Document text. Ready bodies have exactly one of text and structured.
     pub text: Option<String>,
+    /// Message content, rooted at a Map. SQL/JSON are projections of Loro containers.
+    pub structured: Option<ItemBodyValue>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemBodyMutationResult {
@@ -402,8 +412,78 @@ pub struct ItemSnapshot {
     pub state: ItemSpaceState,
 }
 
-pub const ITEM_BODY_SCHEMA_VERSION: u32 = 1;
-pub const MAX_ITEM_BODY_HISTORY_BYTES: usize = 1024 * 1024;
+pub const ITEM_BODY_SCHEMA_VERSION: u32 = 2;
+pub const MAX_ITEM_BODY_BATCH_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_ITEM_BODY_PAGE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_ITEM_BODY_HISTORY_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_ITEM_BODY_BATCHES: usize = 4096;
 pub const MAX_ITEM_BODY_PEERS: usize = 256;
-pub const MAX_ITEM_BODY_OPERATIONS: u64 = 256 * 1024;
+pub const MAX_ITEM_BODY_OPERATIONS: u64 = 32 * 1024 * 1024;
+pub const MAX_ITEM_BODY_PROJECTION_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_ITEM_BODY_DEPTH: usize = 16;
+pub const MAX_ITEM_BODY_NODES: usize = 65_536;
+pub const MAX_ITEM_BODY_MUTATIONS: usize = 256;
+
+/// A restricted CRDT tree. Text is a LoroText, never an atomic JSON string.
+/// MapSet replaces a field; mutate an existing path to preserve its container identity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum ItemBodyValue {
+    Null,
+    Bool(bool),
+    Integer(i64),
+    Text(String),
+    Map(BTreeMap<String, ItemBodyValue>),
+    List(Vec<ItemBodyValue>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemBodyPathSegment {
+    Key(String),
+    Index(u32),
+}
+pub type ItemBodyPath = Vec<ItemBodyPathSegment>;
+
+/// Paths resolve sequentially against the current candidate. Use an expected version
+/// when indexes originate from an earlier snapshot. Replication carries concrete CRDT
+/// operations, so indexes are never reinterpreted by another replica.
+/// Text positions and lengths count Unicode scalar values, not bytes or UTF-16 units.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ItemBodyMutation {
+    MapSet {
+        path: ItemBodyPath,
+        key: String,
+        value: ItemBodyValue,
+    },
+    MapDelete {
+        path: ItemBodyPath,
+        key: String,
+    },
+    ListInsert {
+        path: ItemBodyPath,
+        index: u32,
+        values: Vec<ItemBodyValue>,
+    },
+    ListDelete {
+        path: ItemBodyPath,
+        index: u32,
+        len: u32,
+    },
+    TextInsert {
+        path: ItemBodyPath,
+        index: u32,
+        text: String,
+    },
+    TextDelete {
+        path: ItemBodyPath,
+        index: u32,
+        len: u32,
+    },
+}

@@ -161,6 +161,8 @@ pub(super) mod body_state {
         pub selected: bool,
         #[sea_orm(column_type = "Text")]
         pub text: Option<String>,
+        #[sea_orm(column_type = "Text")]
+        pub structured: Option<String>,
         pub checkpoint: Vec<u8>,
         pub checkpoint_hash: Vec<u8>,
         pub checkpoint_head: i64,

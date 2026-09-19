@@ -425,7 +425,11 @@ async fn organization_and_all_new_bodies_rollback_when_body_sql_fails() {
     let mutations: Vec<_> = (0..2)
         .map(|n| ItemMutation::Create {
             temp_id: format!("d{n}"),
-            kind: ItemKind::Document,
+            kind: if n == 0 {
+                ItemKind::Document
+            } else {
+                ItemKind::Message
+            },
             title: String::new(),
             properties: Default::default(),
             file: None,
@@ -481,7 +485,7 @@ async fn organization_and_all_new_bodies_rollback_when_body_sql_fails() {
             .unwrap(),
         2
     );
-    for item_id in result.created_items.values() {
+    for (temp_id, item_id) in &result.created_items {
         let snapshot = store
             .item_body_get(&ItemBodyKey {
                 space: space.clone(),
@@ -489,7 +493,17 @@ async fn organization_and_all_new_bodies_rollback_when_body_sql_fails() {
             })
             .await
             .unwrap();
-        assert_eq!(snapshot.text.as_deref(), Some(""));
+        assert_eq!(snapshot.state.availability, ItemBodyAvailability::Ready);
+        if temp_id == "d0" {
+            assert_eq!(snapshot.text.as_deref(), Some(""));
+            assert_eq!(snapshot.structured, None);
+        } else {
+            assert_eq!(snapshot.text, None);
+            assert_eq!(
+                snapshot.structured,
+                Some(ItemBodyValue::Map(Default::default()))
+            );
+        }
         assert!(!snapshot.state.selected);
     }
     store.close().await.unwrap();
@@ -505,7 +519,10 @@ async fn duplicate_raw_operations_and_pending_peers_keep_capacity_across_checkpo
         .get_map(root_name(&key).unwrap())
         .insert_container("text", LoroText::new())
         .unwrap();
-    text.insert(0, &"a".repeat(16 * 1024)).unwrap();
+    // Keep approximately 32 durable copies so the test reaches the current
+    // operation ceiling without a quadratic thousands-of-receipts fixture.
+    text.insert(0, &"a".repeat((MAX_ITEM_BODY_OPERATIONS / 32) as usize))
+        .unwrap();
     source.commit();
     let raw = source.export(ExportMode::all_updates()).unwrap();
     let mut accepted = 0;
@@ -584,24 +601,31 @@ async fn duplicate_raw_operations_and_pending_peers_keep_capacity_across_checkpo
 
 #[tokio::test]
 async fn old_body_schema_and_missing_digest_columns_are_rejected() {
-    for physical in [false, true] {
+    for fault in 0..3 {
         let dir = tempfile::tempdir().unwrap();
         let url = format!("sqlite:{}", dir.path().join("old.db").display());
         let store = Store::open(&url).await.unwrap();
         let key = document(&store, "schema").await;
-        if physical {
+        if fault != 0 {
             store
                 .connection
                 .execute(
                     Table::alter()
-                        .table(Alias::new("weft_item_body_update"))
-                        .rename_column(Alias::new("raw_hash"), Alias::new("old_hash")),
+                        .table(Alias::new(if fault == 1 {
+                            "weft_item_body_update"
+                        } else {
+                            "weft_item_body_state"
+                        }))
+                        .rename_column(
+                            Alias::new(if fault == 1 { "raw_hash" } else { "structured" }),
+                            Alias::new("old_column"),
+                        ),
                 )
                 .await
                 .unwrap();
         } else {
             let mut row: body_state::ActiveModel = saved(&store, &key).await.into();
-            row.schema_version = Set(0);
+            row.schema_version = Set(1);
             row.update(&store.connection).await.unwrap();
         }
         store.close().await.unwrap();

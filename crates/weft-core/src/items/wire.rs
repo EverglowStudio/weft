@@ -277,6 +277,7 @@ fn summary(value: ItemSummary) -> pb::ItemSummary {
         kind: match value.kind {
             ItemKind::Folder => "folder",
             ItemKind::Document => "document",
+            ItemKind::Message => "message",
             ItemKind::File => "file",
         }
         .into(),
@@ -292,6 +293,7 @@ fn from_summary(value: pb::ItemSummary) -> Result<ItemSummary, ConnectError> {
         kind: match value.kind.as_str() {
             "folder" => ItemKind::Folder,
             "document" => ItemKind::Document,
+            "message" => ItemKind::Message,
             "file" => ItemKind::File,
             _ => return Err(malformed()),
         },

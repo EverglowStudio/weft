@@ -257,7 +257,7 @@ fn validate_page(
             || entry.batch_id.is_empty()
             || !batch_ids.insert(&entry.batch_id)
             || Some(entry.sequence) != through.checked_add(1)
-            || entry.bytes.len() > MAX_ITEM_BATCH_BYTES
+            || entry.bytes.len() > MAX_ITEM_BODY_BATCH_BYTES
         {
             return Err(ConnectError::data_loss(
                 "body batch context or sequence mismatch",
@@ -266,7 +266,7 @@ fn validate_page(
         through = entry.sequence;
     }
     if through != page.through
-        || page.entries.iter().map(|v| v.bytes.len()).sum::<usize>() > MAX_ITEM_PAGE_BYTES
+        || page.entries.iter().map(|v| v.bytes.len()).sum::<usize>() > MAX_ITEM_BODY_PAGE_BYTES
     {
         return Err(ConnectError::data_loss(
             "body journal cursor or size mismatch",
@@ -354,7 +354,7 @@ mod tests {
             |page| page.entries[0].sequence = 2,
             |page| page.entries[1].sequence = 3,
             |page| page.entries[1].batch_id = page.entries[0].batch_id.clone(),
-            |page| page.entries[0].bytes = vec![0; MAX_ITEM_BATCH_BYTES + 1],
+            |page| page.entries[0].bytes = vec![0; MAX_ITEM_BODY_BATCH_BYTES + 1],
         ];
         for change in invalid {
             let mut malformed = page.clone();

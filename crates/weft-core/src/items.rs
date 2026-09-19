@@ -1,7 +1,9 @@
 //! Typed Item commands and SQL queries share one actor and one Connect service.
 mod body;
 mod wire;
-pub use body::{EditItemBody, ImportItemBody, ListItemBodies, PageItemBody, SelectItemBody};
+pub use body::{
+    EditItemBody, ImportItemBody, ListItemBodies, MutateItemBody, PageItemBody, SelectItemBody,
+};
 
 use crate::{
     ConnectError,
@@ -19,6 +21,17 @@ use weft_storage::Store;
 pub use weft_storage::items::*;
 
 pub const MAX_ITEM_MESSAGE: usize = 6 * 1024 * 1024;
+/// Body snapshots carry at most 8 MiB of typed projection; raw pages at most 4 MiB.
+/// JSON needs room for control-character escaping and the nested typed JSON union.
+pub const MAX_ITEM_BODY_PROTO_MESSAGE: usize = 16 * 1024 * 1024;
+pub const MAX_ITEM_BODY_JSON_MESSAGE: usize = 48 * 1024 * 1024;
+
+pub fn item_body_message_limit(codec: connectrpc::CodecFormat) -> usize {
+    match codec {
+        connectrpc::CodecFormat::Json => MAX_ITEM_BODY_JSON_MESSAGE,
+        _ => MAX_ITEM_BODY_PROTO_MESSAGE,
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct ApplyItems {
@@ -542,6 +555,12 @@ impl pb::ItemService for Handler {
         )
             as ServiceStream<pb::LocalFileState>))
     }
+    handler_method!(
+        body_mutate,
+        pb::BodyMutateRequest,
+        pb::BodyMutationResult,
+        item_body_mutate
+    );
     handler_method!(body_get, pb::BodyKey, pb::BodySnapshot, item_body_get);
     handler_method!(
         body_edit,

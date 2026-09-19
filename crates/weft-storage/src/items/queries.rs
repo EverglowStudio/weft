@@ -785,9 +785,7 @@ fn local_state(row: local_file::Model) -> ItemResult<LocalFileState> {
 fn item_value(row: item::Model) -> ItemResult<Item> {
     let kind = crdt::parse_kind(&row.kind)?;
     let file = file(row.file_hash, row.file_size, row.media_type)?;
-    if (kind == ItemKind::File) != file.is_some()
-        || (kind == ItemKind::Document) != row.body_ref.is_some()
-    {
+    if (kind == ItemKind::File) != file.is_some() || kind.has_body() != row.body_ref.is_some() {
         return Err(ItemError::Schema);
     }
     crdt::validate_text(&row.title, MAX_ITEM_TITLE_BYTES)?;

@@ -6,7 +6,7 @@ use sea_orm::{
     sea_query::{Alias, Index},
 };
 
-pub(super) const SCHEMA_VERSION: i32 = 3;
+pub(super) const SCHEMA_VERSION: i32 = 4;
 
 pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
     let schema = Schema::new(tx.get_database_backend());

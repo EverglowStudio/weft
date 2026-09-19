@@ -55,7 +55,7 @@ impl Store {
                 {
                     return Err(ItemError::Schema);
                 }
-                if bytes + batch.raw.len() > MAX_ITEM_PAGE_BYTES {
+                if bytes + batch.raw.len() > MAX_ITEM_BODY_PAGE_BYTES {
                     break;
                 }
                 bytes += batch.raw.len();
@@ -111,7 +111,11 @@ impl Store {
         let mut rows = db!(body_state::Entity::find()
             .select_only()
             .columns([ItemId, PeerId, Head, AppliedVersion, Pending])
-            .expr(Expr::col(Text).is_not_null())
+            .expr(
+                Expr::col(Text)
+                    .is_not_null()
+                    .or(Expr::col(Structured).is_not_null())
+            )
             .filter(AppId.eq(&space.app_id))
             .filter(WorkspaceId.eq(&space.workspace_id))
             .filter(Selected.eq(true))

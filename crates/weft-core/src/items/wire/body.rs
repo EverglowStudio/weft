@@ -1,6 +1,40 @@
 //! Body context is carried by every raw batch, including pending deltas.
 use super::*;
 
+pub fn body_mutate(value: MutateItemBody) -> Result<pb::BodyMutateRequest, ConnectError> {
+    ItemBodyMutation::validate_batch(&value.mutations).map_err(error)?;
+    Ok(pb::BodyMutateRequest {
+        key: Some(body_key(value.key)?).into(),
+        command_id: value.command_id,
+        has_expected_version: value.expected_version.is_some(),
+        expected_version: versions(value.expected_version.unwrap_or_default()),
+        mutations_json: serde_json::to_string(&value.mutations).map_err(|_| missing())?,
+        ..Default::default()
+    })
+}
+impl TryFrom<pb::BodyMutateRequest> for MutateItemBody {
+    type Error = ConnectError;
+    fn try_from(value: pb::BodyMutateRequest) -> Result<Self, Self::Error> {
+        if !value.has_expected_version && !value.expected_version.is_empty() {
+            return Err(error(ItemError::InvalidVersion));
+        }
+        if value.mutations_json.len() > MAX_ITEM_BODY_PROJECTION_BYTES {
+            return Err(error(ItemError::Capacity));
+        }
+        let mutations = serde_json::from_str::<Vec<ItemBodyMutation>>(&value.mutations_json)
+            .map_err(|_| error(ItemError::InvalidMutation))?;
+        ItemBodyMutation::validate_batch(&mutations).map_err(error)?;
+        Ok(Self {
+            key: value.key.into_option().ok_or_else(missing)?.try_into()?,
+            command_id: value.command_id,
+            expected_version: value
+                .has_expected_version
+                .then(|| from_versions(value.expected_version)),
+            mutations,
+        })
+    }
+}
+
 pub fn body_key(value: ItemBodyKey) -> Result<pb::BodyKey, ConnectError> {
     Ok(pb::BodyKey {
         space: Some(space(value.space)?).into(),
@@ -118,7 +152,8 @@ impl TryFrom<pb::BodyImportRequest> for ImportItemBody {
     type Error = ConnectError;
     fn try_from(value: pb::BodyImportRequest) -> Result<Self, Self::Error> {
         if value.entries.len() > MAX_ITEM_IMPORT_BATCHES
-            || value.entries.iter().map(|v| v.update.len()).sum::<usize>() > MAX_ITEM_PAGE_BYTES
+            || value.entries.iter().map(|v| v.update.len()).sum::<usize>()
+                > MAX_ITEM_BODY_PAGE_BYTES
         {
             return Err(error(ItemError::Capacity));
         }
@@ -193,6 +228,10 @@ impl TryFrom<ItemBodySnapshot> for pb::BodySnapshot {
         Ok(Self {
             state: Some(value.state.try_into()?).into(),
             text: value.text,
+            structured_json: value
+                .structured
+                .map(|tree| serde_json::to_string(&tree).map_err(|_| malformed()))
+                .transpose()?,
             ..Default::default()
         })
     }
@@ -205,7 +244,23 @@ impl TryFrom<pb::BodySnapshot> for ItemBodySnapshot {
             .into_option()
             .ok_or_else(malformed)?
             .try_into()?;
-        if (state.availability == ItemBodyAvailability::Ready) != value.text.is_some()
+        let structured = value
+            .structured_json
+            .map(|json| {
+                if json.len() > MAX_ITEM_BODY_PROJECTION_BYTES {
+                    return Err(malformed());
+                }
+                let tree: ItemBodyValue = serde_json::from_str(&json).map_err(|_| malformed())?;
+                if !matches!(tree, ItemBodyValue::Map(_)) {
+                    return Err(malformed());
+                }
+                tree.validate().map_err(error)?;
+                Ok(tree)
+            })
+            .transpose()?;
+        if (state.availability == ItemBodyAvailability::Ready)
+            != (value.text.is_some() || structured.is_some())
+            || (value.text.is_some() && structured.is_some())
             || value
                 .text
                 .as_ref()
@@ -216,6 +271,7 @@ impl TryFrom<pb::BodySnapshot> for ItemBodySnapshot {
         Ok(Self {
             state,
             text: value.text,
+            structured,
         })
     }
 }
@@ -296,7 +352,8 @@ impl TryFrom<pb::BodyRawPage> for ItemBodyRawPage {
     type Error = ConnectError;
     fn try_from(value: pb::BodyRawPage) -> Result<Self, Self::Error> {
         if value.entries.len() > MAX_ITEM_IMPORT_BATCHES
-            || value.entries.iter().map(|v| v.update.len()).sum::<usize>() > MAX_ITEM_PAGE_BYTES
+            || value.entries.iter().map(|v| v.update.len()).sum::<usize>()
+                > MAX_ITEM_BODY_PAGE_BYTES
         {
             return Err(malformed());
         }
@@ -423,6 +480,7 @@ mod tests {
                 selected: false,
             },
             text: None,
+            structured: None,
         };
         let ready = ItemBodySnapshot {
             state: ItemBodyState {
@@ -432,6 +490,7 @@ mod tests {
                 ..missing.state.clone()
             },
             text: Some(String::new()),
+            structured: None,
         };
         for snapshot in [missing.clone(), ready.clone()] {
             assert_eq!(
@@ -450,6 +509,69 @@ mod tests {
         malformed.text = None;
         assert_eq!(
             ItemBodySnapshot::try_from(malformed).unwrap_err().code,
+            crate::ErrorCode::DataLoss
+        );
+    }
+
+    #[test]
+    fn structured_projection_and_mutations_roundtrip_both_codecs_and_reject_ambiguous_ready() {
+        use buffa::Message;
+        let mutations = vec![ItemBodyMutation::MapSet {
+            path: vec![],
+            key: "entries".into(),
+            value: ItemBodyValue::List(vec![
+                ItemBodyValue::Text("多字节🦀\n".into()),
+                ItemBodyValue::Null,
+            ]),
+        }];
+        for expected_version in [
+            None,
+            Some(vec![]),
+            Some(vec![ItemPeerVersion {
+                peer_id: 17,
+                counter: 4,
+            }]),
+        ] {
+            let wire = body_mutate(MutateItemBody {
+                key: key(),
+                command_id: "typed".into(),
+                expected_version: expected_version.clone(),
+                mutations: mutations.clone(),
+            })
+            .unwrap();
+            let proto = pb::BodyMutateRequest::decode_from_slice(&wire.encode_to_vec()).unwrap();
+            let json: pb::BodyMutateRequest =
+                serde_json::from_slice(&serde_json::to_vec(&wire).unwrap()).unwrap();
+            for message in [proto, json] {
+                let command = MutateItemBody::try_from(message).unwrap();
+                assert_eq!(command.expected_version, expected_version);
+                assert_eq!(command.mutations, mutations);
+            }
+        }
+        let snapshot = ItemBodySnapshot {
+            state: ItemBodyState {
+                key: key(),
+                peer_id: Some(7),
+                head: 1,
+                applied_version: vec![],
+                pending: 0,
+                availability: ItemBodyAvailability::Ready,
+                selected: false,
+            },
+            text: None,
+            structured: Some(ItemBodyValue::Map(Default::default())),
+        };
+        let wire = pb::BodySnapshot::try_from(snapshot.clone()).unwrap();
+        let proto = pb::BodySnapshot::decode_from_slice(&wire.encode_to_vec()).unwrap();
+        let json: pb::BodySnapshot =
+            serde_json::from_slice(&serde_json::to_vec(&wire).unwrap()).unwrap();
+        for message in [proto, json] {
+            assert_eq!(ItemBodySnapshot::try_from(message).unwrap(), snapshot);
+        }
+        let mut ambiguous = wire;
+        ambiguous.text = Some(String::new());
+        assert_eq!(
+            ItemBodySnapshot::try_from(ambiguous).unwrap_err().code,
             crate::ErrorCode::DataLoss
         );
     }

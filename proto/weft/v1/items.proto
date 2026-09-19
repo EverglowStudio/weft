@@ -17,6 +17,7 @@ service ItemService {
   rpc WatchPeer(PeerRequest) returns (stream PeerStatus);
   rpc BodyGet(BodyKey) returns (BodySnapshot);
   rpc BodyEdit(BodyEditRequest) returns (BodyMutationResult);
+  rpc BodyMutate(BodyMutateRequest) returns (BodyMutationResult);
   rpc BodySelect(BodySelectRequest) returns (BodyState);
   rpc BodyImportMany(BodyImportRequest) returns (BodyImportResult);
   rpc BodyPage(BodyPageRequest) returns (BodyRawPage);
@@ -89,13 +90,22 @@ message BodyState {
   string availability = 6;
   bool selected = 7;
 }
-message BodySnapshot { BodyState state = 1; optional string text = 2; }
+// Ready has exactly one projection: document text or a typed Message tree.
+message BodySnapshot { BodyState state = 1; optional string text = 2; optional string structured_json = 3; }
 message BodyEditRequest {
   BodyKey key = 1;
   string command_id = 2;
   bool has_expected_version = 3;
   repeated PeerVersion expected_version = 4;
   string text = 5;
+}
+// JSON encodes the typed operation union, never the authoritative CRDT state.
+message BodyMutateRequest {
+  BodyKey key = 1;
+  string command_id = 2;
+  bool has_expected_version = 3;
+  repeated PeerVersion expected_version = 4;
+  string mutations_json = 5;
 }
 message BodySelectRequest { BodyKey key = 1; bool selected = 2; }
 message BodyMutationResult { BodySnapshot snapshot = 1; BatchReceipt receipt = 2; }

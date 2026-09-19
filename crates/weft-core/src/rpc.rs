@@ -66,7 +66,60 @@ impl Handler {
         }
     }
 }
-pub type Service = connectrpc::ConnectRpcService<connectrpc::Router>;
+/// Select a codec-specific body budget before Connect reads or decompresses bytes.
+/// Other routes retain the organization/service budget, including composed routers.
+#[derive(Clone)]
+pub struct Service {
+    inner: connectrpc::ConnectRpcService<connectrpc::Router>,
+}
+
+pub(crate) fn message_limit(uri: &http::Uri, headers: &http::HeaderMap) -> usize {
+    if uri.path().starts_with("/weft.items.v1.ItemService/Body") {
+        let codec = headers
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(connectrpc::CodecFormat::from_content_type)
+            .unwrap_or(connectrpc::CodecFormat::Proto);
+        crate::items::item_body_message_limit(codec)
+    } else {
+        crate::items::MAX_ITEM_MESSAGE
+    }
+}
+
+impl<B> tower::Service<http::Request<B>> for Service
+where
+    B: http_body::Body<Data = bytes::Bytes> + Send + 'static,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    type Response = <connectrpc::ConnectRpcService<connectrpc::Router> as tower::Service<
+        http::Request<B>,
+    >>::Response;
+    type Error = std::convert::Infallible;
+    type Future = <connectrpc::ConnectRpcService<connectrpc::Router> as tower::Service<
+        http::Request<B>,
+    >>::Future;
+
+    fn poll_ready(
+        &mut self,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+    fn call(&mut self, request: http::Request<B>) -> Self::Future {
+        let limit = message_limit(request.uri(), request.headers());
+        let mut service = self.inner.clone().with_limits(
+            connectrpc::Limits::default()
+                .with_max_request_body_size(limit)
+                .with_max_message_size(limit)
+                .with_element_memory_limit(if limit == crate::items::MAX_ITEM_MESSAGE {
+                    limit * 2
+                } else {
+                    crate::items::MAX_ITEM_BODY_PROTO_MESSAGE * 2
+                }),
+        );
+        tower::Service::call(&mut service, request)
+    }
+}
 
 /// Method metadata belongs to registered services, not to the byte transport.
 pub const STREAMING_METHODS: &[&str] = &[
@@ -90,12 +143,14 @@ pub fn service(handler: Handler) -> Service {
 }
 /// Apply platform limits and stream deadlines to an application-composed router.
 pub fn configured_service(router: connectrpc::Router) -> Service {
-    connectrpc::ConnectRpcService::new(router)
-        .with_limits(
-            connectrpc::Limits::default()
-                .with_max_request_body_size(crate::items::MAX_ITEM_MESSAGE)
-                .with_max_message_size(crate::items::MAX_ITEM_MESSAGE)
-                .with_element_memory_limit(crate::items::MAX_ITEM_MESSAGE * 2),
-        )
-        .with_deadline_policy(connectrpc::DeadlinePolicy::new().with_enforce_on_streams(true))
+    Service {
+        inner: connectrpc::ConnectRpcService::new(router)
+            .with_limits(
+                connectrpc::Limits::default()
+                    .with_max_request_body_size(crate::items::MAX_ITEM_MESSAGE)
+                    .with_max_message_size(crate::items::MAX_ITEM_MESSAGE)
+                    .with_element_memory_limit(crate::items::MAX_ITEM_MESSAGE * 2),
+            )
+            .with_deadline_policy(connectrpc::DeadlinePolicy::new().with_enforce_on_streams(true)),
+    }
 }

@@ -1,5 +1,13 @@
-//! Independently versioned Item text, with node-local selection and bounded watches.
+//! Independently versioned Item bodies, with node-local selection and bounded watches.
 use super::*;
+
+#[derive(Clone, Debug)]
+pub struct MutateItemBody {
+    pub key: ItemBodyKey,
+    pub command_id: String,
+    pub expected_version: Option<ItemVersion>,
+    pub mutations: Vec<ItemBodyMutation>,
+}
 
 #[derive(Clone, Debug)]
 pub struct EditItemBody {
@@ -36,6 +44,27 @@ pub struct ListItemBodies {
 }
 
 impl ItemAccess {
+    pub(crate) async fn item_body_mutate(
+        &self,
+        request: MutateItemBody,
+    ) -> Result<ItemBodyMutationResult, ConnectError> {
+        self.submit(true, move |store| {
+            Box::pin(async move {
+                crate::diagnostics::observe(
+                    crate::diagnostics::Operation::ItemBodyEdit,
+                    store.item_body_mutate(
+                        &request.key,
+                        &request.command_id,
+                        request.expected_version.as_deref(),
+                        &request.mutations,
+                    ),
+                )
+                .await
+                .map_err(error)
+            })
+        })
+        .await
+    }
     pub(crate) async fn item_body_get(
         &self,
         key: ItemBodyKey,
@@ -192,8 +221,12 @@ macro_rules! method {
                                 rpc.transport.clone(),
                                 rpc.config()
                                     .clone()
-                                    .with_default_max_message_size(MAX_ITEM_MESSAGE)
-                                    .with_default_element_memory_limit(MAX_ITEM_MESSAGE * 2),
+                                    .with_default_max_message_size(item_body_message_limit(
+                                        rpc.config().codec_format(),
+                                    ))
+                                    .with_default_element_memory_limit(
+                                        MAX_ITEM_BODY_PROTO_MESSAGE * 2,
+                                    ),
                             );
                             service
                                 .$rpc(
@@ -212,6 +245,13 @@ macro_rules! method {
         }
     };
 }
+method!(
+    item_body_mutate,
+    MutateItemBody,
+    ItemBodyMutationResult,
+    body_mutate_with_options,
+    body_mutate
+);
 method!(
     item_body_get,
     ItemBodyKey,
@@ -284,8 +324,10 @@ impl Client {
                         rpc.transport.clone(),
                         rpc.config()
                             .clone()
-                            .with_default_max_message_size(MAX_ITEM_MESSAGE)
-                            .with_default_element_memory_limit(MAX_ITEM_MESSAGE * 2),
+                            .with_default_max_message_size(item_body_message_limit(
+                                rpc.config().codec_format(),
+                            ))
+                            .with_default_element_memory_limit(MAX_ITEM_BODY_PROTO_MESSAGE * 2),
                     );
                     let mut response = service.body_watch(wire::body_key(key)?).await?;
                     Ok(Box::pin(async_stream::try_stream! {

@@ -4,6 +4,7 @@ mod queries;
 mod runtime;
 #[cfg(test)]
 mod tests;
+mod tree;
 use super::{
     crdt,
     entities::{body_state, body_update, item},
@@ -18,6 +19,154 @@ use sea_orm::{
     NotSet, QueryFilter, QueryOrder, QuerySelect, Set,
     sea_query::{Expr, ExprTrait, OnConflict},
 };
+
+enum BodyCommand<'a> {
+    Text(&'a str),
+    Structured(&'a [ItemBodyMutation]),
+}
+impl BodyCommand<'_> {
+    fn validate(&self) -> ItemResult<()> {
+        match self {
+            Self::Text(text) => crdt::validate_text(text, MAX_ITEM_BODY_BYTES),
+            Self::Structured(mutations) => ItemBodyMutation::validate_batch(mutations),
+        }
+    }
+    fn digest(
+        &self,
+        key: &ItemBodyKey,
+        command: &str,
+        expected: Option<&[u8]>,
+    ) -> ItemResult<Vec<u8>> {
+        Ok(match self {
+            Self::Text(text) => command_digest(key, command, expected, text),
+            Self::Structured(mutations) => hash_fields(
+                key,
+                "weft.item.body.structured-command.v2",
+                &[
+                    command.as_bytes(),
+                    &[u8::from(expected.is_some())],
+                    expected.unwrap_or_default(),
+                    &serde_json::to_vec(mutations).map_err(|_| ItemError::InvalidMutation)?,
+                ],
+            ),
+        })
+    }
+    fn apply(&self, doc: &LoroDoc, key: &ItemBodyKey) -> ItemResult<()> {
+        use loro::{Container, ValueOrContainer};
+        let root = doc.get_map(root_name(key)?);
+        match self {
+            Self::Text(text) => {
+                let Some(ValueOrContainer::Container(Container::Text(body))) = root.get("text")
+                else {
+                    return Err(ItemError::InvalidMutation);
+                };
+                body.update(
+                    text,
+                    loro::UpdateOptions {
+                        timeout_ms: Some(200.0),
+                        ..Default::default()
+                    },
+                )
+                .map_err(|_| ItemError::Crdt)?;
+            }
+            Self::Structured(mutations) => {
+                let Some(ValueOrContainer::Container(Container::Map(body))) = root.get("data")
+                else {
+                    return Err(ItemError::InvalidMutation);
+                };
+                tree::apply(&body, mutations)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Split large local changes at Loro operation boundaries. Each persisted piece is
+/// an independently importable Updates blob; a command receipt belongs to its last
+/// piece. A separate replay validates every published frontier against the same
+/// projection limits as a remote import. All pieces, the final projection and that
+/// receipt commit in one SQL transaction, or the whole command rolls back.
+async fn append_command(
+    tx: &DatabaseTransaction,
+    row: &mut body_state::Model,
+    doc: &LoroDoc,
+    before: &loro::VersionVector,
+    journal: &Journal,
+    command_id: &str,
+    digest: &[u8],
+) -> ItemResult<body_update::Model> {
+    let raw = doc
+        .export(ExportMode::updates(before))
+        .map_err(|_| ItemError::Crdt)?;
+    if raw.len() <= MAX_ITEM_BODY_BATCH_BYTES {
+        return append(
+            tx,
+            row,
+            &uuid::Uuid::new_v4().to_string(),
+            &raw,
+            Some((command_id, digest)),
+        )
+        .await;
+    }
+    let peer = doc.peer_id();
+    let mut start = before.get(&peer).copied().unwrap_or(0);
+    let end = doc
+        .oplog_vv()
+        .get(&peer)
+        .copied()
+        .ok_or(ItemError::Schema)?;
+    if start >= end {
+        return Err(ItemError::Schema);
+    }
+    drop(raw);
+    // Only split commands need intermediate-state checks. Replaying the existing
+    // journal preserves its pending dependencies too, exactly as a receiving store
+    // would, without checking out or otherwise modifying the exclusive candidate.
+    let validator = LoroDoc::new();
+    let prior: Vec<_> = journal
+        .rows
+        .iter()
+        .map(|batch| batch.raw.as_slice())
+        .collect();
+    validator
+        .import_updates_batch(&prior)
+        .map_err(|_| ItemError::Crdt)?;
+    let key = key_of(row);
+    loop {
+        let mut through = end;
+        let piece = loop {
+            let bytes = doc
+                .export(ExportMode::updates_in_range(vec![loro::IdSpan::new(
+                    peer, start, through,
+                )]))
+                .map_err(|_| ItemError::Crdt)?;
+            if bytes.len() <= MAX_ITEM_BODY_BATCH_BYTES {
+                break bytes;
+            }
+            if through - start <= 1 {
+                return Err(ItemError::Capacity);
+            }
+            through = start + (through - start) / 2;
+        };
+        validator
+            .import_updates_batch(&[piece.as_slice()])
+            .map_err(|_| ItemError::Crdt)?;
+        projection(&validator, &key)?;
+        let last = through == end;
+        let batch = append(
+            tx,
+            row,
+            &uuid::Uuid::new_v4().to_string(),
+            &piece,
+            last.then_some((command_id, digest)),
+        )
+        .await?;
+        if last {
+            return Ok(batch);
+        }
+        start = through;
+    }
+}
 
 fn validate_key(key: &ItemBodyKey) -> ItemResult<()> {
     crdt::validate_key(&key.space)?;
@@ -77,6 +226,16 @@ fn header(key: &ItemBodyKey, include_text: bool) -> sea_orm::Select<body_state::
             },
             Text,
         )
+        .expr_as(
+            if include_text {
+                Expr::col(Structured)
+            } else {
+                Expr::case(Expr::col(Structured).is_null(), Expr::null())
+                    .finally("")
+                    .into()
+            },
+            Structured,
+        )
         .expr_as(Expr::value(Vec::<u8>::new()), Checkpoint)
 }
 fn validate_row(row: &body_state::Model) -> ItemResult<()> {
@@ -101,6 +260,14 @@ fn validate_row(row: &body_state::Model) -> ItemResult<()> {
     {
         return Err(ItemError::Schema);
     }
+    if row.text.is_some() && row.structured.is_some()
+        || row
+            .structured
+            .as_ref()
+            .is_some_and(|value| value.len() > MAX_ITEM_BODY_PROJECTION_BYTES)
+    {
+        return Err(ItemError::Schema);
+    }
     if let Some(text) = &row.text {
         crdt::validate_text(text, MAX_ITEM_BODY_BYTES).map_err(|_| ItemError::Schema)?;
     }
@@ -115,7 +282,7 @@ fn state(row: &body_state::Model) -> ItemResult<ItemBodyState> {
         applied_version: crdt::decode_version(&row.applied_version)?,
         pending: row.pending as u32,
         selected: row.selected,
-        availability: if row.text.is_some() {
+        availability: if row.text.is_some() || row.structured.is_some() {
             ItemBodyAvailability::Ready
         } else {
             ItemBodyAvailability::AwaitingInitialization
@@ -126,6 +293,7 @@ fn snapshot(row: &body_state::Model) -> ItemResult<ItemBodySnapshot> {
     Ok(ItemBodySnapshot {
         state: state(row)?,
         text: row.text.clone(),
+        structured: row.structured.as_deref().map(tree::decode).transpose()?,
     })
 }
 fn missing(key: &ItemBodyKey) -> ItemBodySnapshot {
@@ -140,6 +308,7 @@ fn missing(key: &ItemBodyKey) -> ItemBodySnapshot {
             selected: false,
         },
         text: None,
+        structured: None,
     }
 }
 async fn lock_item(tx: &DatabaseTransaction, key: &ItemBodyKey) -> ItemResult<Option<item::Model>> {
@@ -154,7 +323,7 @@ async fn lock_item(tx: &DatabaseTransaction, key: &ItemBodyKey) -> ItemResult<Op
 fn editable_item(item: Option<&item::Model>, key: &ItemBodyKey) -> ItemResult<()> {
     let item = item.ok_or(ItemError::NotFound)?;
     if !item.alive
-        || item.kind != "document"
+        || !matches!(item.kind.as_str(), "document" | "message")
         || item.body_ref.as_deref() != Some(key.item_id.as_str())
     {
         return Err(ItemError::InvalidMutation);
@@ -194,6 +363,7 @@ async fn lock_body(
         receipt_count: Set(0),
         selected: Set(false),
         text: Set(None),
+        structured: Set(None),
         checkpoint: Set(vec![]),
         checkpoint_hash: Set(vec![]),
         checkpoint_head: Set(0),
@@ -296,7 +466,9 @@ async fn finalize(
     force: bool,
 ) -> ItemResult<Journal> {
     let key = key_of(row);
-    row.text = projection(doc, &key)?;
+    let projected = projection(doc, &key)?;
+    row.text = projected.text;
+    row.structured = projected.structured;
     let vv = doc.state_vv();
     row.applied_version = crdt::encode_version(&crdt::version(&vv)?)?;
     let mut journal = Journal::load(tx, row).await?;
@@ -340,17 +512,26 @@ async fn finalize(
 /// deliberately drops the initial candidate so a many-document transaction does
 /// not retain an unbounded collection of Loro docs before commit.
 pub(super) async fn initialize(tx: &DatabaseTransaction, key: &ItemBodyKey) -> ItemResult<()> {
-    let _ = lock_item(tx, key).await?.ok_or(ItemError::Schema)?;
+    let item = lock_item(tx, key).await?.ok_or(ItemError::Schema)?;
     let mut row = lock_body(tx, key, true).await?.ok_or(ItemError::Schema)?;
-    if row.head != 0 || row.text.is_some() {
+    if row.head != 0 || row.text.is_some() || row.structured.is_some() {
         return Err(ItemError::Conflict);
     }
     let doc = LoroDoc::new();
     doc.set_peer_id(row.peer_id.parse().map_err(|_| ItemError::Schema)?)
         .map_err(|_| ItemError::Crdt)?;
-    doc.get_map(root_name(key)?)
-        .insert_container("text", LoroText::new())
-        .map_err(|_| ItemError::Crdt)?;
+    let root = doc.get_map(root_name(key)?);
+    match item.kind.as_str() {
+        "document" => {
+            root.insert_container("text", LoroText::new())
+                .map_err(|_| ItemError::Crdt)?;
+        }
+        "message" => {
+            root.insert_container("data", loro::LoroMap::new())
+                .map_err(|_| ItemError::Crdt)?;
+        }
+        _ => return Err(ItemError::Schema),
+    }
     doc.commit();
     let raw = doc
         .export(ExportMode::all_updates())
@@ -400,16 +581,41 @@ impl Store {
         expected_version: Option<&[ItemPeerVersion]>,
         text: &str,
     ) -> ItemResult<ItemBodyMutationResult> {
+        self.change_body(key, command_id, expected_version, BodyCommand::Text(text))
+            .await
+    }
+    pub async fn item_body_mutate(
+        &self,
+        key: &ItemBodyKey,
+        command_id: &str,
+        expected_version: Option<&[ItemPeerVersion]>,
+        mutations: &[ItemBodyMutation],
+    ) -> ItemResult<ItemBodyMutationResult> {
+        self.change_body(
+            key,
+            command_id,
+            expected_version,
+            BodyCommand::Structured(mutations),
+        )
+        .await
+    }
+    async fn change_body(
+        &self,
+        key: &ItemBodyKey,
+        command_id: &str,
+        expected_version: Option<&[ItemPeerVersion]>,
+        command: BodyCommand<'_>,
+    ) -> ItemResult<ItemBodyMutationResult> {
         validate_key(key)?;
         if !crdt::valid_id(command_id) {
             return Err(ItemError::InvalidMutation);
         }
-        crdt::validate_text(text, MAX_ITEM_BODY_BYTES)?;
+        command.validate()?;
         if expected_version.is_some_and(|v| v.len() > MAX_ITEM_BODY_PEERS) {
             return Err(ItemError::InvalidVersion);
         }
         let expected = expected_version.map(crdt::encode_version).transpose()?;
-        let digest = command_digest(key, command_id, expected.as_deref(), text);
+        let digest = command.digest(key, command_id, expected.as_deref())?;
         let tx = persistence::begin(self).await?;
         let result = async {
             let item = lock_item(&tx, key).await?;
@@ -434,7 +640,7 @@ impl Store {
             }
             editable_item(item.as_ref(), key)?;
             let mut row = row.ok_or(ItemError::BodyNotReady)?;
-            if row.text.is_none() {
+            if row.text.is_none() && row.structured.is_none() {
                 return Err(ItemError::BodyNotReady);
             }
             if expected.as_ref().is_some_and(|v| v != &row.applied_version) {
@@ -445,31 +651,10 @@ impl Store {
             doc.set_peer_id(row.peer_id.parse().map_err(|_| ItemError::Schema)?)
                 .map_err(|_| ItemError::Crdt)?;
             let before = doc.oplog_vv();
-            let Some(loro::ValueOrContainer::Container(loro::Container::Text(body))) =
-                doc.get_map(root_name(key)?).get("text")
-            else {
-                return Err(ItemError::Schema);
-            };
-            body.update(
-                text,
-                loro::UpdateOptions {
-                    timeout_ms: Some(200.0),
-                    ..Default::default()
-                },
-            )
-            .map_err(|_| ItemError::Crdt)?;
+            command.apply(&doc, key)?;
             doc.commit();
-            let raw = doc
-                .export(ExportMode::updates(&before))
-                .map_err(|_| ItemError::Crdt)?;
-            let batch = append(
-                &tx,
-                &mut row,
-                &uuid::Uuid::new_v4().to_string(),
-                &raw,
-                Some((command_id, &digest)),
-            )
-            .await?;
+            let batch =
+                append_command(&tx, &mut row, &doc, &before, &journal, command_id, &digest).await?;
             row.selected = true;
             let journal = finalize(&tx, &mut row, &doc, false).await?;
             let receipt = ItemBatchReceipt {
@@ -540,7 +725,7 @@ impl Store {
             total = total
                 .checked_add(entry.bytes.len())
                 .ok_or(ItemError::Capacity)?;
-            if entry.bytes.len() > MAX_ITEM_BATCH_BYTES || total > MAX_ITEM_PAGE_BYTES {
+            if entry.bytes.len() > MAX_ITEM_BODY_BATCH_BYTES || total > MAX_ITEM_BODY_PAGE_BYTES {
                 return Err(ItemError::Capacity);
             }
         }
