@@ -1,0 +1,28 @@
+[workspace]
+
+[package]
+name = "weft-plugin-fixture"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+publish = false
+
+[dependencies]
+weft-plugin-sdk = { path = "../../crates/weft-plugin-sdk" }
+connectrpc = { path = "../../connect-rust/connectrpc", default-features = false, features = ["client", "server", "json"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+async-stream = "0.3"
+hyper = { version = "1", features = ["http2", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
+
+[dev-dependencies]
+weft-plugin-host = { path = "../../crates/weft-plugin-host" }
+tempfile = "3"
+tokio = { version = "1", features = ["process"] }
+
+[profile.dev]
+debug = 0
+incremental = false
+[profile.test]
+debug = 0
+incremental = false

@@ -1,0 +1,88 @@
+syntax = "proto3";
+package weft.plugin.v1;
+
+// Local plugin transport only. No product database, Item or CRDT types.
+service PluginService {
+  rpc Handshake(Hello) returns (Manifest);
+  // Host-only admission. Request lease_id must be zero; response assigns a
+  // nonzero, process-local lease. SDK/host perform this before each operation.
+  rpc Open(Invocation) returns (Invocation);
+  rpc Discover(DiscoverRequest) returns (DiscoverResponse);
+  rpc Resolve(ResolveRequest) returns (ResolveResponse);
+  rpc Read(ReadRequest) returns (stream ReadFrame);
+  // Cumulative application credit: sequence is the last consumed frame.
+  rpc Acknowledge(AcknowledgeRequest) returns (Empty);
+  rpc Cancel(Invocation) returns (Empty);
+  rpc Shutdown(Empty) returns (Empty);
+}
+
+message Empty {}
+message Hello { uint32 protocol_version = 1; }
+message Manifest {
+  uint32 protocol_version = 1;
+  string plugin_id = 2;
+  // An immutable build/revision identifier, checked against registration.
+  string artifact = 3;
+  repeated string capabilities = 4; // discover, resolve, read
+  // Assigned by SDK Server, unique to this serving process instance.
+  string instance_id = 5;
+}
+message Invocation {
+  string request_id = 1;
+  uint64 attempt = 2;
+  // Echo Call.invocation verbatim. Retired leases can never execute again.
+  uint64 lease_id = 3;
+  string instance_id = 4;
+}
+message Target {
+  // Provider-local stable identity. Neither a path nor an Item ID is implied.
+  string id = 1;
+  string display_name = 2;
+  string version = 3;
+  optional uint64 size = 4;
+  bool directory = 5;
+  // Bounded provider-specific metadata; the host does not interpret it.
+  bytes metadata = 6;
+}
+message DiscoverRequest {
+  Invocation invocation = 1;
+  string target = 2;
+  bytes cursor = 3;
+  uint32 page_size = 4; // 1..128
+  // Per-call provider configuration, credentials and explicit route selection.
+  // Never a product read-model or database snapshot.
+  bytes context = 5;
+}
+message DiscoverResponse {
+  Invocation invocation = 1;
+  repeated Target targets = 2;
+  bytes next_cursor = 3; // Empty means exhaustion; otherwise opaque.
+}
+message ResolveRequest {
+  Invocation invocation = 1;
+  string target = 2;
+  bytes context = 3;
+}
+message ResolveResponse { Invocation invocation = 1; Target target = 2; }
+message ReadRequest {
+  Invocation invocation = 1;
+  Target target = 2;
+  uint64 offset = 3;
+  optional uint64 length = 4;
+  bytes context = 5;
+}
+message Progress {
+  uint64 completed = 1;
+  optional uint64 total = 2;
+  string phase = 3;
+}
+message ReadFrame {
+  Invocation invocation = 1;
+  uint64 sequence = 2; // Starts at one, includes progress and completion.
+  uint64 offset = 3; // Absolute byte offset, also on progress/completion.
+  // Exactly one of nonempty data, progress, or complete must be present.
+  bytes data = 4; // At most 256 KiB; never a complete media JSON payload.
+  Progress progress = 5;
+  bool complete = 6;
+}
+message AcknowledgeRequest { Invocation invocation = 1; uint64 sequence = 2; }

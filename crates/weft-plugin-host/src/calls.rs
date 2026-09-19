@@ -1,0 +1,509 @@
+use crate::{
+    Attempt, Error, PluginHandle,
+    process::{CONTROL_TIMEOUT, Runtime},
+    protocol,
+};
+use connectrpc::client::CallOptions;
+use std::{future::Future, sync::Arc, time::Duration};
+use tokio::{
+    sync::{OwnedSemaphorePermit, mpsc, oneshot},
+    time::Instant,
+};
+use weft_plugin_sdk::*;
+
+struct CancelOnDrop(CancellationToken);
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+impl Runtime {
+    fn launch<T, F, Fut>(
+        self: &Arc<Self>,
+        attempt: Attempt,
+        timeout: Duration,
+        cancelled: CancellationToken,
+        operation: F,
+    ) -> Result<oneshot::Receiver<Result<T, Error>>, Error>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<UnixClient>, Invocation, CallOptions) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T, Error>> + Send + 'static,
+    {
+        attempt.ensure_current()?;
+        if timeout.is_zero() {
+            return Err(Error::Invalid("call timeout must be nonzero"));
+        }
+        let gate = self.gate.lock().expect("plugin admission lock");
+        if *gate || self.stop.is_cancelled() {
+            return Err(self.stopped_error());
+        }
+        let queued = self
+            .scheduler
+            .queue
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error::Capacity)?;
+        let (send, receive) = oneshot::channel();
+        let runtime = self.clone();
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or(Error::Invalid("call timeout overflow"))?;
+        self.tracker.spawn(async move {
+            let result = runtime
+                .run(attempt, deadline, cancelled, queued, operation)
+                .await;
+            let _ = send.send(result);
+        });
+        drop(gate);
+        Ok(receive)
+    }
+
+    async fn run<T, F, Fut>(
+        &self,
+        attempt: Attempt,
+        deadline: Instant,
+        cancelled: CancellationToken,
+        queued: OwnedSemaphorePermit,
+        operation: F,
+    ) -> Result<T, Error>
+    where
+        F: FnOnce(Arc<UnixClient>, Invocation, CallOptions) -> Fut,
+        Fut: Future<Output = Result<T, Error>>,
+    {
+        // Acquire a plugin slot first so one saturated plugin cannot occupy all
+        // global slots while waiting. Waiting admissions retain a queue permit.
+        let permits = self
+            .select(&attempt, &cancelled, deadline, async {
+                let local = self
+                    .slots
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| Error::Closed)?;
+                let global = self
+                    .scheduler
+                    .slots
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| Error::Closed)?;
+                Ok((local, global))
+            })
+            .await?;
+        drop(queued);
+        let client = self.client()?;
+        let mut invocation = attempt.invocation();
+        invocation.instance_id = self
+            .manifest
+            .get()
+            .expect("registered manifest")
+            .instance_id
+            .clone();
+        let mut opened = false;
+        let result = self
+            .select(&attempt, &cancelled, deadline, async {
+                attempt.ensure_current()?;
+                opened = true;
+                let admitted = match client
+                    .open_with_options(invocation.clone(), options(deadline))
+                    .await
+                {
+                    Ok(response) => response.into_owned(),
+                    Err(error) => {
+                        // A definitive admission refusal created no lease. In
+                        // particular, do not revoke a different active call
+                        // after a duplicate request/attempt was rejected.
+                        if matches!(
+                            error.code,
+                            ErrorCode::Aborted
+                                | ErrorCode::AlreadyExists
+                                | ErrorCode::InvalidArgument
+                                | ErrorCode::FailedPrecondition
+                                | ErrorCode::ResourceExhausted
+                                | ErrorCode::Unimplemented
+                        ) {
+                            opened = false;
+                        }
+                        return Err(error.into());
+                    }
+                };
+                if admitted.lease_id == 0
+                    || admitted.request_id != invocation.request_id
+                    || admitted.attempt != invocation.attempt
+                    || admitted.instance_id != invocation.instance_id
+                {
+                    return Err(protocol(ConnectError::aborted(
+                        "invalid plugin invocation lease",
+                    )));
+                }
+                invocation = admitted;
+                attempt.ensure_current()?;
+                operation(client.clone(), invocation.clone(), options(deadline)).await
+            })
+            .await;
+        // A cancelled Open may already have executed remotely: lease zero
+        // cancels exactly this request/attempt in the current process instance.
+        let mut cleanup_failure = None;
+        if opened {
+            let cleanup = tokio::time::timeout(
+                CONTROL_TIMEOUT,
+                client.cancel_with_options(
+                    invocation,
+                    CallOptions::default().with_timeout(CONTROL_TIMEOUT),
+                ),
+            )
+            .await;
+            let error = match cleanup {
+                Ok(Ok(_)) => None,
+                Ok(Err(error)) => Some(Error::from(error)),
+                Err(_) => Some(Error::Timeout),
+            };
+            if let Some(error) = error {
+                let error = Error::Cleanup(Arc::new(error));
+                self.fail(error.clone());
+                cleanup_failure = Some(error);
+            }
+        }
+        drop(permits);
+        if let Err(error) = &result {
+            let broken = matches!(error, Error::Protocol(_))
+                || matches!(error, Error::Rpc(rpc) if matches!(rpc.code, ErrorCode::DataLoss | ErrorCode::ResourceExhausted));
+            if broken {
+                self.fail(error.clone());
+            }
+        }
+        if let Some(error) = cleanup_failure {
+            // The supervisor joins this tracked worker before reaping. Its
+            // completion must be awaited by the caller, never by this worker.
+            return Err(error);
+        }
+        match result {
+            Ok(value) => {
+                attempt.ensure_current()?;
+                if self.stop.is_cancelled() {
+                    Err(self.stopped_error())
+                } else {
+                    Ok(value)
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn finish_call<T>(&self, result: Result<T, Error>) -> Result<T, Error> {
+        if matches!(&result, Err(Error::Cleanup(_))) {
+            // Outside TaskTracker: wait for shutdown/kill, waitpid and socket
+            // cleanup, retaining the original cleanup failure for the caller.
+            let _ = self.wait().await;
+        }
+        result
+    }
+
+    fn validate_delivery(
+        &self,
+        attempt: &Attempt,
+        invocation: Option<&Invocation>,
+    ) -> Result<(), Error> {
+        attempt.ensure_current()?;
+        let closing = self.gate.lock().expect("plugin admission lock");
+        if *closing || self.stop.is_cancelled() {
+            return Err(self.stopped_error());
+        }
+        if invocation.is_none_or(|invocation| {
+            invocation.instance_id
+                != self
+                    .manifest
+                    .get()
+                    .expect("registered manifest")
+                    .instance_id
+        }) {
+            return Err(protocol(ConnectError::aborted(
+                "plugin process instance changed before delivery",
+            )));
+        }
+        Ok(())
+    }
+
+    async fn select<T>(
+        &self,
+        attempt: &Attempt,
+        cancelled: &CancellationToken,
+        deadline: Instant,
+        future: impl Future<Output = Result<T, Error>>,
+    ) -> Result<T, Error> {
+        tokio::select! {
+            biased;
+            _ = attempt.cancelled.cancelled() => Err(attempt.invalid_error()),
+            _ = cancelled.cancelled() => Err(Error::Cancelled),
+            _ = self.stop.cancelled() => Err(self.stopped_error()),
+            _ = tokio::time::sleep_until(deadline) => Err(Error::Timeout),
+            result = future => result,
+        }
+    }
+}
+fn options(deadline: Instant) -> CallOptions {
+    CallOptions::default().with_timeout(deadline.saturating_duration_since(Instant::now()))
+}
+
+impl PluginHandle {
+    pub async fn discover(
+        &self,
+        attempt: &Attempt,
+        mut request: DiscoverRequest,
+        timeout: Duration,
+    ) -> Result<DiscoverResponse, Error> {
+        request.invocation = Some(attempt.invocation()).into();
+        check_control(&request)?;
+        if request.page_size == 0 || request.page_size as usize > MAX_PAGE_RECORDS {
+            return Err(Error::Invalid("page size must be between one and 128"));
+        }
+        let guard = CancelOnDrop(CancellationToken::new());
+        let result = self
+            .runtime
+            .launch(
+                attempt.clone(),
+                timeout,
+                guard.0.clone(),
+                move |client, invocation, options| async move {
+                    request.invocation = Some(invocation.clone()).into();
+                    check_control(&request)?;
+                    let limit = request.page_size;
+                    let previous_cursor = request.cursor.clone();
+                    let response = client
+                        .discover_with_options(request, options)
+                        .await?
+                        .into_owned();
+                    check_echo(response.invocation.as_option(), &invocation).map_err(protocol)?;
+                    check_page(&response, limit).map_err(protocol)?;
+                    if !response.next_cursor.is_empty() && response.next_cursor == previous_cursor {
+                        return Err(protocol(ConnectError::data_loss(
+                            "plugin cursor did not advance",
+                        )));
+                    }
+                    Ok(response)
+                },
+            )?
+            .await
+            .map_err(|_| Error::WorkerStopped)?;
+        self.runtime
+            .finish_call(result.and_then(|response| {
+                self.runtime
+                    .validate_delivery(attempt, response.invocation.as_option())?;
+                Ok(response)
+            }))
+            .await
+    }
+
+    pub async fn resolve(
+        &self,
+        attempt: &Attempt,
+        mut request: ResolveRequest,
+        timeout: Duration,
+    ) -> Result<ResolveResponse, Error> {
+        request.invocation = Some(attempt.invocation()).into();
+        check_control(&request)?;
+        let guard = CancelOnDrop(CancellationToken::new());
+        let result = self
+            .runtime
+            .launch(
+                attempt.clone(),
+                timeout,
+                guard.0.clone(),
+                move |client, invocation, options| async move {
+                    request.invocation = Some(invocation.clone()).into();
+                    check_control(&request)?;
+                    let response = client
+                        .resolve_with_options(request, options)
+                        .await?
+                        .into_owned();
+                    check_control(&response).map_err(protocol)?;
+                    check_echo(response.invocation.as_option(), &invocation).map_err(protocol)?;
+                    check_target(response.target.as_option().ok_or_else(|| {
+                        protocol(ConnectError::data_loss("resolved target missing"))
+                    })?)
+                    .map_err(protocol)?;
+                    Ok(response)
+                },
+            )?
+            .await
+            .map_err(|_| Error::WorkerStopped)?;
+        self.runtime
+            .finish_call(result.and_then(|response| {
+                self.runtime
+                    .validate_delivery(attempt, response.invocation.as_option())?;
+                Ok(response)
+            }))
+            .await
+    }
+
+    /// Enqueue a bounded stream. The timeout starts now, including queue delay,
+    /// provider execution and consumer backpressure. Poll until clean EOF;
+    /// neither a data frame nor `complete` alone is a successful RPC result.
+    pub fn read(
+        &self,
+        attempt: &Attempt,
+        mut request: ReadRequest,
+        timeout: Duration,
+    ) -> Result<ReadStream, Error> {
+        request.invocation = Some(attempt.invocation()).into();
+        ReadValidator::new(&request)?;
+        let cancelled = CancellationToken::new();
+        let (send, receive) = mpsc::channel(1);
+        let (lease_tx, lease) = tokio::sync::watch::channel(None);
+        let completion = self.runtime.launch(
+            attempt.clone(),
+            timeout,
+            cancelled.clone(),
+            move |client, invocation, options| async move {
+                request.invocation = Some(invocation.clone()).into();
+                let mut validator = ReadValidator::new(&request)?;
+                lease_tx.send_replace(Some(invocation));
+                let mut stream = client.read_with_options(request, options).await?;
+                loop {
+                    // Reserve before reading: at most one frame is queued locally.
+                    // The SDK's explicit credit separately caps wire production at 8.
+                    let permit = send.reserve().await.map_err(|_| Error::Cancelled)?;
+                    match stream.message().await? {
+                        Some(frame) => {
+                            let frame = frame.to_owned_message();
+                            validator.accept(&frame).map_err(protocol)?;
+                            permit.send(frame);
+                        }
+                        None => {
+                            validator.finish().map_err(protocol)?;
+                            return Ok(());
+                        }
+                    }
+                }
+            },
+        )?;
+        Ok(ReadStream {
+            runtime: self.runtime.clone(),
+            attempt: attempt.clone(),
+            cancelled,
+            receive,
+            completion: Some(completion),
+            job_result: None,
+            terminal: None,
+            previous: None,
+            lease,
+            deadline: Instant::now()
+                .checked_add(timeout)
+                .ok_or(Error::Invalid("call timeout overflow"))?,
+        })
+    }
+}
+
+/// Dropping a stream cancels its worker. `cancel_and_wait` also waits for its
+/// remote lease cleanup and, if it fails, process reaping. Host/PluginHandle
+/// close always waits for all workers.
+pub struct ReadStream {
+    runtime: Arc<Runtime>,
+    attempt: Attempt,
+    cancelled: CancellationToken,
+    receive: mpsc::Receiver<ReadFrame>,
+    completion: Option<oneshot::Receiver<Result<(), Error>>>,
+    job_result: Option<Result<(), Error>>,
+    terminal: Option<Result<(), Error>>,
+    previous: Option<u64>,
+    lease: tokio::sync::watch::Receiver<Option<Invocation>>,
+    deadline: Instant,
+}
+impl Drop for ReadStream {
+    fn drop(&mut self) {
+        self.cancelled.cancel();
+    }
+}
+impl ReadStream {
+    async fn wait_job(&mut self) -> Result<(), Error> {
+        if self.job_result.is_none() {
+            let result = match self.completion.as_mut() {
+                Some(completion) => completion.await.unwrap_or(Err(Error::WorkerStopped)),
+                None => Err(Error::WorkerStopped),
+            };
+            self.completion.take();
+            // Store before waiting for reaping so a cancelled caller can await
+            // cleanup again without losing or bypassing this worker result.
+            self.job_result = Some(result);
+        }
+        self.runtime
+            .finish_call(
+                self.job_result
+                    .as_ref()
+                    .expect("completed plugin worker")
+                    .clone(),
+            )
+            .await
+    }
+    pub async fn message(&mut self) -> Result<Option<ReadFrame>, Error> {
+        if let Some(terminal) = &self.terminal {
+            return terminal.clone().map(|_| None);
+        }
+        let result = self.next().await;
+        match &result {
+            Ok(None) => self.terminal = Some(Ok(())),
+            Err(error) => {
+                self.cancelled.cancel();
+                self.terminal = Some(Err(error.clone()));
+            }
+            Ok(Some(_)) => {}
+        }
+        result
+    }
+    async fn next(&mut self) -> Result<Option<ReadFrame>, Error> {
+        self.attempt.ensure_current()?;
+        if let Some(sequence) = self.previous {
+            let invocation = self.lease.borrow().clone().ok_or(Error::WorkerStopped)?;
+            let client = self.runtime.client()?;
+            self.runtime
+                .select(&self.attempt, &self.cancelled, self.deadline, async {
+                    client
+                        .acknowledge_with_options(
+                            AcknowledgeRequest {
+                                invocation: Some(invocation).into(),
+                                sequence,
+                                ..Default::default()
+                            },
+                            options(self.deadline),
+                        )
+                        .await?;
+                    Ok(())
+                })
+                .await?;
+            // Keep this until the RPC completes: cancellation and retry only
+            // repeat a cumulative ACK and cannot accidentally skip credit.
+            self.previous = None;
+        }
+        let runtime = self.runtime.clone();
+        let frame = runtime
+            .select(&self.attempt, &self.cancelled, self.deadline, async {
+                Ok(self.receive.recv().await)
+            })
+            .await?;
+        self.attempt.ensure_current()?;
+        match frame {
+            Some(frame) => {
+                self.previous = Some(frame.sequence);
+                Ok(Some(frame))
+            }
+            None => {
+                self.wait_job().await?;
+                Ok(None)
+            }
+        }
+    }
+    pub async fn cancel_and_wait(&mut self) -> Result<(), Error> {
+        self.cancelled.cancel();
+        self.receive.close();
+        let result = self.wait_job().await;
+        if self.terminal.is_none() || matches!(&result, Err(Error::Cleanup(_))) {
+            self.terminal = Some(Err(result.clone().err().unwrap_or(Error::Cancelled)));
+        }
+        match result {
+            Err(Error::Cancelled) => Ok(()),
+            other => other,
+        }
+    }
+}

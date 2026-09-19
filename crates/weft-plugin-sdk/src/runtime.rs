@@ -1,0 +1,542 @@
+use crate::*;
+use connectrpc::{RequestContext, Response, ServiceRequest, ServiceResult};
+use futures::StreamExt;
+use hyper_util::{
+    rt::{TokioExecutor, TokioIo},
+    service::TowerToHyperService,
+};
+use std::{
+    collections::HashMap,
+    future::Future,
+    io,
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{net::UnixListener, sync::Notify, task::JoinSet};
+
+pub type PluginStream = connectrpc::ServiceStream<ReadFrame>;
+pub type UnixClient = PluginServiceClient<connectrpc::client::SharedHttp2Connection>;
+
+/// Connect eagerly so startup failures are observed before registration.
+pub async fn connect(path: impl AsRef<Path>) -> Result<UnixClient, ConnectError> {
+    let uri = "http://weft.plugin"
+        .parse()
+        .expect("constant plugin authority");
+    let connection =
+        connectrpc::client::Http2Connection::connect_unix(path.as_ref().to_path_buf(), uri).await?;
+    Ok(PluginServiceClient::new(
+        connection.shared(16),
+        connectrpc::client::ClientConfig::new(
+            "http://weft.plugin"
+                .parse()
+                .expect("constant plugin authority"),
+        )
+        .with_default_max_message_size(MAX_CONTROL_BYTES)
+        .with_default_element_memory_limit(MAX_CONTROL_BYTES * 2),
+    ))
+}
+
+#[derive(Clone)]
+pub struct Call {
+    pub invocation: Invocation,
+    pub cancelled: CancellationToken,
+}
+
+/// Providers own their external I/O. Return lazy streams and stop any owned
+/// background work when `Call::cancelled` fires or the returned future is dropped.
+/// The SDK owns wire validation, credit and transport shutdown, never ingest.
+pub trait Plugin: Send + Sync + 'static {
+    fn manifest(&self) -> Manifest;
+    fn discover(
+        &self,
+        call: Call,
+        request: DiscoverRequest,
+    ) -> impl Future<Output = Result<DiscoverResponse, ConnectError>> + Send;
+    fn resolve(
+        &self,
+        call: Call,
+        request: ResolveRequest,
+    ) -> impl Future<Output = Result<ResolveResponse, ConnectError>> + Send;
+    fn read(
+        &self,
+        call: Call,
+        request: ReadRequest,
+    ) -> impl Future<Output = Result<PluginStream, ConnectError>> + Send;
+}
+
+#[derive(Default)]
+struct Credit {
+    sent: u64,
+    consumed: u64,
+}
+struct Active {
+    cancelled: CancellationToken,
+    finished: CancellationToken,
+    credit: Mutex<Credit>,
+    changed: Notify,
+    started: AtomicBool,
+}
+type Key = (String, u64, u64);
+struct State {
+    stop: CancellationToken,
+    instance_id: String,
+    active: Mutex<HashMap<Key, Arc<Active>>>,
+    next_lease: AtomicU64,
+}
+struct CallGuard {
+    state: Arc<State>,
+    key: Key,
+    active: Arc<Active>,
+}
+impl Drop for CallGuard {
+    fn drop(&mut self) {
+        self.active.cancelled.cancel();
+        self.state
+            .active
+            .lock()
+            .expect("plugin active lock")
+            .remove(&self.key);
+        self.active.finished.cancel();
+    }
+}
+impl CallGuard {
+    fn call(&self) -> Call {
+        Call {
+            invocation: Invocation {
+                request_id: self.key.0.clone(),
+                attempt: self.key.1,
+                lease_id: self.key.2,
+                instance_id: self.state.instance_id.clone(),
+                ..Default::default()
+            },
+            cancelled: self.active.cancelled.clone(),
+        }
+    }
+    async fn credit(&self) -> Result<(), ConnectError> {
+        loop {
+            let changed = self.active.changed.notified();
+            {
+                let credit = self.active.credit.lock().expect("plugin credit lock");
+                if credit.sent - credit.consumed < MAX_IN_FLIGHT as u64 {
+                    return Ok(());
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = self.active.cancelled.cancelled() => return Err(ConnectError::canceled("plugin call cancelled")),
+                _ = changed => {}
+            }
+        }
+    }
+}
+
+struct ReadLease {
+    // Fields drop in declaration order: release provider resources before the
+    // call guard retires the lease and notifies Cancel/Open waiters.
+    provider: PluginStream,
+    call: CallGuard,
+}
+impl Drop for ReadLease {
+    fn drop(&mut self) {
+        // HTTP/2 may drop the response before a Cancel RPC arrives. Notify the
+        // provider before its stream destructor runs on that path as well.
+        self.call.active.cancelled.cancel();
+    }
+}
+
+pub struct Server<P> {
+    plugin: P,
+    manifest: Manifest,
+    state: Arc<State>,
+}
+impl<P: Plugin> Server<P> {
+    pub fn new(plugin: P) -> Result<Self, ConnectError> {
+        let mut manifest = plugin.manifest();
+        manifest.instance_id = uuid::Uuid::new_v4().to_string();
+        check_manifest(&manifest)?;
+        let instance_id = manifest.instance_id.clone();
+        Ok(Self {
+            plugin,
+            manifest,
+            state: Arc::new(State {
+                stop: CancellationToken::new(),
+                instance_id,
+                active: Mutex::new(HashMap::new()),
+                next_lease: AtomicU64::new(1),
+            }),
+        })
+    }
+    fn begin(
+        &self,
+        invocation: Option<&Invocation>,
+        capability: &str,
+    ) -> Result<CallGuard, ConnectError> {
+        if self.state.stop.is_cancelled() {
+            return Err(ConnectError::unavailable("plugin is closing"));
+        }
+        if !self
+            .manifest
+            .capabilities
+            .iter()
+            .any(|value| value == capability)
+        {
+            return Err(ConnectError::unimplemented("plugin capability unavailable"));
+        }
+        let invocation =
+            invocation.ok_or_else(|| ConnectError::invalid_argument("invocation required"))?;
+        check_invocation(invocation)?;
+        if invocation.instance_id != self.state.instance_id {
+            return Err(ConnectError::aborted("plugin process instance changed"));
+        }
+        let key = (
+            invocation.request_id.clone(),
+            invocation.attempt,
+            invocation.lease_id,
+        );
+        let active = self.state.active.lock().expect("plugin active lock");
+        let entry = active
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| ConnectError::aborted("plugin invocation lease is not active"))?;
+        if entry.cancelled.is_cancelled() {
+            return Err(ConnectError::aborted("plugin invocation was cancelled"));
+        }
+        if entry.started.swap(true, Ordering::AcqRel) {
+            return Err(ConnectError::already_exists(
+                "plugin invocation is already active",
+            ));
+        }
+        Ok(CallGuard {
+            state: self.state.clone(),
+            key,
+            active: entry,
+        })
+    }
+
+    /// The caller owns the socket directory and removes it after serve returns.
+    /// Close stops requests and joins every connection, aborting stuck transport
+    /// tasks after two seconds. Providers must not block a Tokio worker thread.
+    pub async fn serve(self, listener: UnixListener, stop: CancellationToken) -> io::Result<()> {
+        let state = self.state.clone();
+        let service =
+            connectrpc::ConnectRpcService::new(Arc::new(self).register(connectrpc::Router::new()))
+                .with_limits(
+                    connectrpc::Limits::default()
+                        .with_max_request_body_size(MAX_CONTROL_BYTES)
+                        .with_max_message_size(MAX_CONTROL_BYTES)
+                        .with_element_memory_limit(MAX_CONTROL_BYTES * 2),
+                )
+                .with_deadline_policy(
+                    connectrpc::DeadlinePolicy::new().with_enforce_on_streams(true),
+                );
+        let mut connections = JoinSet::new();
+        let result = loop {
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => break Ok(()),
+                _ = state.stop.cancelled() => break Ok(()),
+                Some(_) = connections.join_next() => {},
+                accepted = listener.accept(), if connections.len() < HOST_SLOTS => {
+                    let (stream, _) = match accepted { Ok(value) => value, Err(error) => break Err(error) };
+                    let service = service.clone();
+                    let cancelled = state.stop.clone();
+                    connections.spawn(async move {
+                        let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+                        builder.max_concurrent_streams(16);
+                        let connection = builder.serve_connection(TokioIo::new(stream), TowerToHyperService::new(service));
+                        tokio::pin!(connection);
+                        tokio::select! {
+                            _ = &mut connection => {},
+                            _ = cancelled.cancelled() => {
+                                connection.as_mut().graceful_shutdown();
+                                let _ = connection.await;
+                            }
+                        }
+                    });
+                }
+            }
+        };
+        drop(listener);
+        state.stop.cancel();
+        if tokio::time::timeout(Duration::from_secs(2), async {
+            while connections.join_next().await.is_some() {}
+        })
+        .await
+        .is_err()
+        {
+            connections.abort_all();
+            while connections.join_next().await.is_some() {}
+        }
+        result
+    }
+}
+
+#[allow(refining_impl_trait)]
+impl<P: Plugin> PluginService for Server<P> {
+    async fn handshake(
+        &self,
+        _: RequestContext,
+        request: ServiceRequest<'_, Hello>,
+    ) -> ServiceResult<Manifest> {
+        if request.protocol_version != PROTOCOL_VERSION {
+            return Err(ConnectError::failed_precondition(
+                "unsupported plugin protocol version",
+            ));
+        }
+        Ok(Response::new(self.manifest.clone()))
+    }
+    async fn open(
+        &self,
+        _: RequestContext,
+        request: ServiceRequest<'_, Invocation>,
+    ) -> ServiceResult<Invocation> {
+        let mut invocation = request.to_owned_message();
+        check_invocation(&invocation)?;
+        if invocation.instance_id != self.state.instance_id {
+            return Err(ConnectError::aborted("plugin process instance changed"));
+        }
+        if invocation.lease_id != 0 || self.state.stop.is_cancelled() {
+            return Err(ConnectError::failed_precondition(
+                "cannot open plugin invocation",
+            ));
+        }
+        loop {
+            let pending = {
+                let mut active = self.state.active.lock().expect("plugin active lock");
+                if active
+                    .keys()
+                    .any(|key| key.0 == invocation.request_id && key.1 >= invocation.attempt)
+                {
+                    return Err(ConnectError::aborted("duplicate or stale plugin attempt"));
+                }
+                let pending = retire(&mut active, |key| key.0 == invocation.request_id);
+                if pending.is_empty() {
+                    if self.state.stop.is_cancelled() {
+                        return Err(ConnectError::unavailable("plugin is closing"));
+                    }
+                    if active.len() >= PLUGIN_SLOTS {
+                        return Err(ConnectError::resource_exhausted(
+                            "plugin execution slots exhausted",
+                        ));
+                    }
+                    invocation.lease_id = self
+                        .state
+                        .next_lease
+                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                            value.checked_add(1)
+                        })
+                        .map_err(|_| {
+                            ConnectError::resource_exhausted("plugin lease sequence exhausted")
+                        })?;
+                    active.insert(
+                        (
+                            invocation.request_id.clone(),
+                            invocation.attempt,
+                            invocation.lease_id,
+                        ),
+                        Arc::new(Active {
+                            cancelled: self.state.stop.child_token(),
+                            finished: CancellationToken::new(),
+                            credit: Mutex::new(Credit::default()),
+                            changed: Notify::new(),
+                            started: AtomicBool::new(false),
+                        }),
+                    );
+                    return Ok(Response::new(invocation));
+                }
+                pending
+            };
+            // Reusing a slot waits for the prior provider future/stream to drop.
+            // The service deadline and host process grace bound a stuck peer.
+            for previous in pending {
+                previous.finished.cancelled().await;
+            }
+        }
+    }
+    async fn discover(
+        &self,
+        _: RequestContext,
+        request: ServiceRequest<'_, DiscoverRequest>,
+    ) -> ServiceResult<DiscoverResponse> {
+        let request = request.to_owned_message();
+        check_control(&request)?;
+        if request.page_size == 0 || request.page_size as usize > MAX_PAGE_RECORDS {
+            return Err(ConnectError::invalid_argument(
+                "page size must be between one and 128",
+            ));
+        }
+        let guard = self.begin(request.invocation.as_option(), "discover")?;
+        let call = guard.call();
+        let expected = call.invocation.clone();
+        let limit = request.page_size;
+        let response = tokio::select! {
+            biased;
+            _ = call.cancelled.cancelled() => return Err(ConnectError::canceled("plugin call cancelled")),
+            result = self.plugin.discover(call.clone(), request) => result?
+        };
+        check_page(&response, limit)?;
+        check_echo(response.invocation.as_option(), &expected)?;
+        Ok(Response::new(response))
+    }
+    async fn resolve(
+        &self,
+        _: RequestContext,
+        request: ServiceRequest<'_, ResolveRequest>,
+    ) -> ServiceResult<ResolveResponse> {
+        let request = request.to_owned_message();
+        check_control(&request)?;
+        let guard = self.begin(request.invocation.as_option(), "resolve")?;
+        let call = guard.call();
+        let expected = call.invocation.clone();
+        let response = tokio::select! {
+            biased;
+            _ = call.cancelled.cancelled() => return Err(ConnectError::canceled("plugin call cancelled")),
+            result = self.plugin.resolve(call.clone(), request) => result?
+        };
+        check_control(&response)?;
+        check_echo(response.invocation.as_option(), &expected)?;
+        check_target(
+            response
+                .target
+                .as_option()
+                .ok_or_else(|| ConnectError::data_loss("resolved target missing"))?,
+        )?;
+        Ok(Response::new(response))
+    }
+    async fn read(
+        &self,
+        _: RequestContext,
+        request: ServiceRequest<'_, ReadRequest>,
+    ) -> ServiceResult<PluginStream> {
+        let request = request.to_owned_message();
+        let mut validator = ReadValidator::new(&request)?;
+        let guard = self.begin(request.invocation.as_option(), "read")?;
+        let call = guard.call();
+        let stream = tokio::select! {
+            biased;
+            _ = call.cancelled.cancelled() => return Err(ConnectError::canceled("plugin call cancelled")),
+            result = self.plugin.read(call.clone(), request) => result?
+        };
+        // Own both values before constructing the lazy output, so dropping an
+        // output that has never been polled follows the same cleanup order.
+        let lease = ReadLease {
+            provider: stream,
+            call: guard,
+        };
+        let output: PluginStream = Box::pin(async_stream::try_stream! {
+            let mut lease = lease;
+            let mut complete = false;
+            loop {
+                if !complete { lease.call.credit().await?; }
+                let frame = tokio::select! {
+                    biased;
+                    _ = lease.call.active.cancelled.cancelled() => Err(ConnectError::canceled("plugin call cancelled")),
+                    frame = lease.provider.next() => Ok(frame)
+                }?;
+                let Some(frame) = frame else { validator.finish()?; break; };
+                let frame = frame?;
+                validator.accept(&frame)?;
+                complete = frame.complete;
+                lease.call.active.credit.lock().expect("plugin credit lock").sent = frame.sequence;
+                yield frame;
+            }
+        });
+        Ok(Response::new(output))
+    }
+    async fn acknowledge(
+        &self,
+        _: RequestContext,
+        request: ServiceRequest<'_, AcknowledgeRequest>,
+    ) -> ServiceResult<Empty> {
+        let request = request.to_owned_message();
+        check_control(&request)?;
+        let invocation = request
+            .invocation
+            .as_option()
+            .ok_or_else(|| ConnectError::invalid_argument("invocation required"))?;
+        check_invocation(invocation)?;
+        if invocation.instance_id != self.state.instance_id {
+            return Err(ConnectError::aborted("plugin process instance changed"));
+        }
+        let active = self
+            .state
+            .active
+            .lock()
+            .expect("plugin active lock")
+            .get(&(
+                invocation.request_id.clone(),
+                invocation.attempt,
+                invocation.lease_id,
+            ))
+            .cloned();
+        // The final frame may have been followed by EOF and guard cleanup.
+        if let Some(active) = active {
+            let mut credit = active.credit.lock().expect("plugin credit lock");
+            if request.sequence > credit.sent || request.sequence < credit.consumed {
+                return Err(ConnectError::out_of_range(
+                    "invalid cumulative plugin credit",
+                ));
+            }
+            credit.consumed = request.sequence;
+            drop(credit);
+            active.changed.notify_one();
+        }
+        Ok(Response::new(Empty::default()))
+    }
+    async fn cancel(
+        &self,
+        _: RequestContext,
+        request: ServiceRequest<'_, Invocation>,
+    ) -> ServiceResult<Empty> {
+        let invocation = request.to_owned_message();
+        check_invocation(&invocation)?;
+        if invocation.instance_id != self.state.instance_id {
+            return Err(ConnectError::aborted("plugin process instance changed"));
+        }
+        let pending = {
+            let mut active = self.state.active.lock().expect("plugin active lock");
+            retire(&mut active, |key| {
+                key.0 == invocation.request_id
+                    && key.1 == invocation.attempt
+                    && (invocation.lease_id == 0 || key.2 == invocation.lease_id)
+            })
+        };
+        for previous in pending {
+            previous.finished.cancelled().await;
+        }
+        Ok(Response::new(Empty::default()))
+    }
+    async fn shutdown(
+        &self,
+        _: RequestContext,
+        _: ServiceRequest<'_, Empty>,
+    ) -> ServiceResult<Empty> {
+        self.state.stop.cancel();
+        Ok(Response::new(Empty::default()))
+    }
+}
+
+fn retire(
+    active: &mut HashMap<Key, Arc<Active>>,
+    matches: impl Fn(&Key) -> bool,
+) -> Vec<Arc<Active>> {
+    let mut pending = Vec::new();
+    active.retain(|key, entry| {
+        if !matches(key) {
+            return true;
+        }
+        entry.cancelled.cancel();
+        if entry.started.load(Ordering::Acquire) {
+            pending.push(entry.clone());
+            true
+        } else {
+            entry.finished.cancel();
+            false
+        }
+    });
+    pending
+}

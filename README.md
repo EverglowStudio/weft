@@ -11,6 +11,9 @@ This repository contains the shared runtime extracted from the running `weft-dem
 | `crates/weft-storage` | SeaORM persistence for native SQLite/PostgreSQL and browser OPFS SQLite, platform identity, graph Items and independent Loro bodies, SQL projections, receipts, jobs, pairings, and opaque relay delivery. |
 | `crates/weft-core` | Typed clients, database ownership, direct calls, Connect dispatch and byte/HTTP transports, subscriptions, cancellation, peer synchronization, and bounded file transfer. |
 | `crates/weft-ui` | Item document editing sessions and typed state streams, plus common connection phases and UI errors. |
+| `crates/weft-plugin-sdk` | Independent plugin protocol, provider trait, bounded Connect/UDS transport and instance-bound call leases; no product storage. |
+| `crates/weft-plugin-host` | Native plugin process supervision, bounded scheduling, attempt fencing and streamed delivery. |
+| `plugins/protocol-fixture` | Separately built executable plugin workspace and real process/UDS contract tests; no business ingest. |
 | `tools/weft-bindgen` | Native binding-generator CLI in an independent Cargo workspace, using the pinned UniFFI submodule. |
 | `proto/weft/v1` | Item organization/body, file, job, and relay protocols used by Connect code generation. |
 | `vendor/sqlite-wasm-vfs` | Existing OPFS VFS and its upstream provenance; excluded from workspace membership. |
@@ -33,7 +36,7 @@ cargo check --workspace --target wasm32-unknown-unknown --locked
 
 The toolchain file pins Rust 1.98.0 and includes the WASM target. Cargo defaults to two build jobs with incremental compilation disabled. Set `CARGO_TARGET_DIR` externally to reuse a build cache; no machine-specific target path is configured here. PostgreSQL integration tests additionally require an isolated database; compiling the PostgreSQL feature is not a live database test. WASM compilation is not browser or OPFS runtime validation.
 
-Weft owns three gitlink-pinned fork submodules, excluded from its three-crate Cargo workspace:
+Weft owns three gitlink-pinned fork submodules, excluded from its platform Cargo workspace:
 
 | Submodule | Responsibility |
 | --- | --- |

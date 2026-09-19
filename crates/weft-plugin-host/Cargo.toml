@@ -1,0 +1,15 @@
+[package]
+name = "weft-plugin-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+weft-plugin-sdk = { path = "../weft-plugin-sdk" }
+connectrpc = { workspace = true, features = ["client"] }
+tokio = { workspace = true, features = ["process", "time", "net"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tempfile = "3"
+thiserror.workspace = true

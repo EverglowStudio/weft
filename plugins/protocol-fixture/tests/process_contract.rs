@@ -1,0 +1,1031 @@
+#![cfg(unix)]
+use std::{
+    collections::HashSet,
+    future::Future,
+    path::{Path, PathBuf},
+    pin::Pin,
+    process::{Command, Stdio},
+    sync::Arc,
+    task::{Context, Poll, Wake, Waker},
+    time::Duration,
+};
+use weft_plugin_host::{Attempt, Endpoint, Error, Host, PluginHandle, Registration};
+use weft_plugin_sdk::*;
+
+const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+fn registration(mode: &str, marker: &Path, id: &str) -> Registration {
+    let mut value =
+        Registration::executable(id, "fixture-v1", env!("CARGO_BIN_EXE_weft-plugin-fixture"));
+    let Endpoint::Executable(executable) = &mut value.endpoint else {
+        unreachable!()
+    };
+    executable
+        .env
+        .insert("WEFT_FIXTURE_MODE".into(), mode.into());
+    executable
+        .env
+        .insert("WEFT_FIXTURE_MARKER".into(), marker.as_os_str().to_owned());
+    executable.env.insert("WEFT_FIXTURE_ID".into(), id.into());
+    value.shutdown_timeout = Duration::from_millis(100);
+    value
+}
+fn events(marker: &Path) -> Vec<String> {
+    std::fs::read_to_string(marker)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+fn pid(marker: &Path) -> u32 {
+    events(marker)
+        .into_iter()
+        .find_map(|line| {
+            line.strip_prefix("pid:")
+                .and_then(|value| value.parse().ok())
+        })
+        .expect("child PID marker")
+}
+fn socket(marker: &Path) -> PathBuf {
+    events(marker)
+        .into_iter()
+        .find_map(|line| line.strip_prefix("socket:").map(PathBuf::from))
+        .expect("socket marker")
+}
+fn assert_reaped(marker: &Path) {
+    let alive = Command::new("/bin/kill")
+        .args(["-0", &pid(marker).to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("probe child PID")
+        .success();
+    assert!(!alive, "owned child must have been reaped");
+    let path = socket(marker);
+    assert!(!path.exists(), "owned socket must be removed");
+    assert!(
+        !path.parent().expect("owned socket directory").exists(),
+        "owned socket directory must be removed"
+    );
+}
+async fn wait_for(marker: &Path, condition: impl Fn(&[String]) -> bool) {
+    tokio::time::timeout(CALL_TIMEOUT, async {
+        loop {
+            if condition(&events(marker)) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|error| {
+        panic!(
+            "fixture condition deadline: {error}; events: {:?}",
+            events(marker)
+        );
+    });
+}
+async fn start(host: &Host, dir: &Path, mode: &str, id: &str) -> (PluginHandle, PathBuf) {
+    let marker = dir.join(format!("{id}.events"));
+    let plugin = host
+        .register(registration(mode, &marker, id))
+        .await
+        .expect("register child");
+    (plugin, marker)
+}
+fn discover(cursor: Vec<u8>) -> DiscoverRequest {
+    DiscoverRequest {
+        target: "root".into(),
+        page_size: 128,
+        cursor,
+        ..Default::default()
+    }
+}
+fn read_request() -> ReadRequest {
+    ReadRequest {
+        target: Some(Target {
+            id: "file-0".into(),
+            version: "synthetic-v1".into(),
+            size: Some(20 * MAX_CHUNK_BYTES as u64 + 37),
+            ..Default::default()
+        })
+        .into(),
+        ..Default::default()
+    }
+}
+
+struct SuspendedCaller(tokio::sync::Notify);
+impl Wake for SuspendedCaller {
+    fn wake(self: Arc<Self>) {
+        self.0.notify_one();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.notify_one();
+    }
+}
+async fn buffer_without_delivery<F: Future>(mut call: Pin<&mut F>) {
+    let ready = Arc::new(SuspendedCaller(tokio::sync::Notify::new()));
+    let waker = Waker::from(ready.clone());
+    {
+        let mut context = Context::from_waker(&waker);
+        assert!(matches!(call.as_mut().poll(&mut context), Poll::Pending));
+    }
+    // The call is now suspended at its worker's oneshot. Wait for the send to
+    // wake it, without polling the call again or consuming its buffered result.
+    tokio::time::timeout(CALL_TIMEOUT, ready.0.notified())
+        .await
+        .expect("worker must buffer a result before replacement");
+}
+
+#[tokio::test]
+async fn replacement_rejects_buffered_discover_and_resolve_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::new();
+    let (plugin, marker) = start(&host, dir.path(), "", "fixture").await;
+    let discover_attempt = Attempt::new("buffered-discover", 1).unwrap();
+    let resolve_attempt = Attempt::new("buffered-resolve", 1).unwrap();
+    let mut old_discover =
+        Box::pin(plugin.discover(&discover_attempt, discover(Vec::new()), CALL_TIMEOUT));
+    let mut old_resolve = Box::pin(plugin.resolve(
+        &resolve_attempt,
+        ResolveRequest {
+            target: "file-0".into(),
+            ..Default::default()
+        },
+        CALL_TIMEOUT,
+    ));
+    buffer_without_delivery(old_discover.as_mut()).await;
+    buffer_without_delivery(old_resolve.as_mut()).await;
+
+    host.remove("fixture").await.unwrap();
+    assert_reaped(&marker);
+    let replacement_marker = dir.path().join("replacement.events");
+    let replacement = host
+        .register(registration("", &replacement_marker, "fixture"))
+        .await
+        .unwrap();
+    assert_ne!(
+        plugin.manifest().instance_id,
+        replacement.manifest().instance_id
+    );
+    discover_attempt.ensure_current().unwrap();
+    resolve_attempt.ensure_current().unwrap();
+    assert!(matches!(old_discover.await, Err(Error::Closed)));
+    assert!(matches!(old_resolve.await, Err(Error::Closed)));
+    replacement
+        .discover(&discover_attempt, discover(Vec::new()), CALL_TIMEOUT)
+        .await
+        .unwrap();
+    host.close().await.unwrap();
+    assert_reaped(&replacement_marker);
+}
+
+#[tokio::test]
+async fn cancel_rpc_failures_are_reported_after_process_reaping() {
+    for mode in [
+        "wire-cancel-error",
+        "wire-cancel-canceled",
+        "wire-cancel-timeout",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Host::new();
+        let (plugin, marker) = start(&host, dir.path(), mode, "fixture").await;
+        let mut stream = plugin
+            .read(
+                &Attempt::new("failed-cancel", 1).unwrap(),
+                read_request(),
+                CALL_TIMEOUT,
+            )
+            .unwrap();
+        assert!(stream.message().await.unwrap().is_some());
+        let error = tokio::time::timeout(CALL_TIMEOUT, stream.cancel_and_wait())
+            .await
+            .expect("cleanup must not wait on its own tracked worker")
+            .unwrap_err();
+        let Error::Cleanup(source) = error else {
+            panic!("{mode} must retain the Cancel RPC failure: {error:?}");
+        };
+        match mode {
+            "wire-cancel-error" => {
+                assert!(
+                    matches!(source.as_ref(), Error::Rpc(rpc) if rpc.code == ErrorCode::Unavailable)
+                );
+            }
+            "wire-cancel-canceled" => assert!(matches!(source.as_ref(), Error::Cancelled)),
+            _ => assert!(matches!(source.as_ref(), Error::Timeout)),
+        }
+        // No close/wait_exit call may be needed to make this assertion pass.
+        assert_reaped(&marker);
+        let lines = events(&marker);
+        assert!(lines.iter().any(|line| line == "cancel"));
+        assert!(lines.iter().any(|line| line == "shutdown"));
+        assert!(!lines.iter().any(|line| line == "closed"));
+        assert!(matches!(
+            stream.cancel_and_wait().await,
+            Err(Error::Cleanup(_))
+        ));
+        assert!(matches!(stream.message().await, Err(Error::Cleanup(_))));
+        assert!(matches!(host.close().await, Err(Error::Cleanup(_))));
+    }
+}
+
+#[tokio::test]
+async fn unary_cleanup_failure_is_reported_after_process_reaping() {
+    for method in ["discover", "resolve"] {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Host::new();
+        let (plugin, marker) = start(&host, dir.path(), "wire-cancel-error", "fixture").await;
+        let attempt = Attempt::new("unary-cleanup", 1).unwrap();
+        let result = tokio::time::timeout(CALL_TIMEOUT, async {
+            if method == "discover" {
+                plugin
+                    .discover(&attempt, discover(Vec::new()), CALL_TIMEOUT)
+                    .await
+                    .map(|_| ())
+            } else {
+                plugin
+                    .resolve(
+                        &attempt,
+                        ResolveRequest {
+                            target: "file-0".into(),
+                            ..Default::default()
+                        },
+                        CALL_TIMEOUT,
+                    )
+                    .await
+                    .map(|_| ())
+            }
+        })
+        .await
+        .expect("unary cleanup must not wait on its own tracked worker");
+        assert!(matches!(result, Err(Error::Cleanup(_))), "{method}");
+        assert_reaped(&marker);
+        assert!(matches!(host.close().await, Err(Error::Cleanup(_))));
+    }
+}
+
+#[tokio::test]
+async fn interrupted_cancel_wait_still_joins_process_reaping() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::new();
+    let marker = dir.path().join("fixture.events");
+    let mut spec = registration("wire-cancel-error", &marker, "fixture");
+    spec.shutdown_timeout = Duration::from_secs(1);
+    let plugin = host.register(spec).await.unwrap();
+    let mut stream = plugin
+        .read(
+            &Attempt::new("interrupted-cleanup", 1).unwrap(),
+            read_request(),
+            CALL_TIMEOUT,
+        )
+        .unwrap();
+    assert!(stream.message().await.unwrap().is_some());
+    let mut cleanup = Box::pin(stream.cancel_and_wait());
+    tokio::select! {
+        biased;
+        result = &mut cleanup => panic!("cleanup returned before process grace elapsed: {result:?}"),
+        _ = wait_for(&marker, |lines| lines.iter().any(|line| line == "shutdown")) => {},
+    }
+    drop(cleanup);
+    let result = tokio::time::timeout(CALL_TIMEOUT, stream.cancel_and_wait())
+        .await
+        .expect("retry must finish waiting for process reaping");
+    assert!(matches!(result, Err(Error::Cleanup(_))));
+    assert_reaped(&marker);
+    assert!(matches!(host.close().await, Err(Error::Cleanup(_))));
+}
+
+#[tokio::test]
+async fn independent_process_pages_resolves_and_streams_a_pinned_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::new();
+    let (plugin, marker) = start(&host, dir.path(), "", "fixture").await;
+    assert_ne!(pid(&marker), std::process::id());
+    let attempt = Attempt::new("paged-discovery", 1).unwrap();
+    let mut cursor = Vec::new();
+    let mut ids = HashSet::new();
+    let mut pages = Vec::new();
+    loop {
+        let page = plugin
+            .discover(&attempt, discover(cursor), CALL_TIMEOUT)
+            .await
+            .unwrap();
+        pages.push(page.targets.len());
+        for target in page.targets {
+            assert!(ids.insert(target.id));
+        }
+        cursor = page.next_cursor;
+        if cursor.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(pages, [128, 128, 1]);
+    assert_eq!(ids.len(), 257);
+    let resolved = plugin
+        .resolve(
+            &attempt,
+            ResolveRequest {
+                target: "file-7".into(),
+                ..Default::default()
+            },
+            CALL_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    let offset = 233;
+    let length = 2 * MAX_CHUNK_BYTES as u64 + 47;
+    let request = ReadRequest {
+        target: resolved.target,
+        offset,
+        length: Some(length),
+        ..Default::default()
+    };
+    let mut stream = plugin.read(&attempt, request, CALL_TIMEOUT).unwrap();
+    let mut received = 0;
+    let mut progress = false;
+    let mut complete = false;
+    while let Some(frame) = stream.message().await.unwrap() {
+        assert_eq!(frame.invocation.request_id, "paged-discovery");
+        assert_eq!(frame.invocation.instance_id, plugin.manifest().instance_id);
+        assert_ne!(frame.invocation.lease_id, 0);
+        assert_eq!(frame.offset, offset + received);
+        assert!(
+            frame
+                .data
+                .iter()
+                .enumerate()
+                .all(|(index, byte)| *byte == ((frame.offset + index as u64) % 251) as u8)
+        );
+        received += frame.data.len() as u64;
+        progress |= frame.progress.is_set();
+        complete |= frame.complete;
+    }
+    assert_eq!(received, length);
+    assert!(progress && complete);
+    assert!(stream.message().await.unwrap().is_none());
+    let report = plugin.close().await.unwrap();
+    assert!(!report.forced && report.status.unwrap().success());
+    host.close().await.unwrap();
+    assert!(events(&marker).iter().any(|line| line == "closed"));
+    assert_reaped(&marker);
+}
+
+async fn raw_lease(client: &UnixClient, request_id: &str, attempt: u64) -> Invocation {
+    let manifest = client
+        .handshake(Hello {
+            protocol_version: PROTOCOL_VERSION,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    client
+        .open(Invocation {
+            request_id: request_id.into(),
+            attempt,
+            instance_id: manifest.instance_id,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned()
+}
+
+#[tokio::test]
+async fn sdk_rejects_versions_retired_leases_and_old_in_flight_attempts() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::new();
+    let (_, marker) = start(&host, dir.path(), "", "fixture").await;
+    let client = connect(socket(&marker)).await.unwrap();
+    let error = client
+        .handshake(Hello {
+            protocol_version: 2,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::FailedPrecondition);
+    let old = raw_lease(&client, "same-request", 1).await;
+    let new = raw_lease(&client, "same-request", 2).await;
+    let error = client
+        .discover(DiscoverRequest {
+            invocation: Some(old).into(),
+            ..discover(Vec::new())
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Aborted);
+    let page = client
+        .discover(DiscoverRequest {
+            invocation: Some(new.clone()).into(),
+            ..discover(Vec::new())
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.into_owned().targets.len(), 128);
+    let error = client
+        .resolve(ResolveRequest {
+            invocation: Some(new).into(),
+            target: "file-0".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Aborted);
+    host.close().await.unwrap();
+    assert_reaped(&marker);
+}
+
+#[tokio::test]
+async fn eight_frame_credit_stops_production_until_cumulative_ack() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::new();
+    let (_, marker) = start(&host, dir.path(), "", "fixture").await;
+    let client = connect(socket(&marker)).await.unwrap();
+    let invocation = raw_lease(&client, "credit", 1).await;
+    let mut stream = client
+        .read(ReadRequest {
+            invocation: Some(invocation.clone()).into(),
+            ..read_request()
+        })
+        .await
+        .unwrap();
+    for expected in 1..=8 {
+        assert_eq!(
+            stream
+                .message()
+                .await
+                .unwrap()
+                .unwrap()
+                .to_owned_message()
+                .sequence,
+            expected
+        );
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), stream.message())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        events(&marker)
+            .iter()
+            .filter(|line| line.starts_with("frame:"))
+            .count(),
+        8
+    );
+    let invalid = client
+        .acknowledge(AcknowledgeRequest {
+            invocation: Some(invocation.clone()).into(),
+            sequence: 9,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(invalid.code, ErrorCode::OutOfRange);
+    client
+        .acknowledge(AcknowledgeRequest {
+            invocation: Some(invocation.clone()).into(),
+            sequence: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        stream
+            .message()
+            .await
+            .unwrap()
+            .unwrap()
+            .to_owned_message()
+            .sequence,
+        9
+    );
+    client.cancel(invocation.clone()).await.unwrap();
+    assert_eq!(
+        stream.message().await.unwrap_err().code,
+        ErrorCode::Canceled
+    );
+    let error = match client
+        .read(ReadRequest {
+            invocation: Some(invocation).into(),
+            ..read_request()
+        })
+        .await
+    {
+        Err(error) => error,
+        Ok(mut stream) => stream.message().await.unwrap_err(),
+    };
+    assert_eq!(error.code, ErrorCode::Aborted);
+    host.close().await.unwrap();
+    assert_reaped(&marker);
+}
+
+#[tokio::test]
+async fn superseding_an_attempt_rejects_buffered_output_and_cancels_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::new();
+    let (plugin, marker) = start(&host, dir.path(), "stream-stall", "fixture").await;
+    let old = Attempt::new("retry", 1).unwrap();
+    let mut stream = plugin.read(&old, read_request(), CALL_TIMEOUT).unwrap();
+    assert!(stream.message().await.unwrap().is_some());
+    let new = old.supersede(2).unwrap();
+    assert!(matches!(stream.message().await, Err(Error::StaleAttempt)));
+    assert!(matches!(
+        stream.cancel_and_wait().await,
+        Err(Error::StaleAttempt)
+    ));
+    assert!(
+        events(&marker).iter().any(|line| line == "read-dropped"),
+        "superseded provider resources must be dropped before cleanup returns"
+    );
+    assert!(matches!(
+        plugin
+            .resolve(&old, ResolveRequest::default(), CALL_TIMEOUT)
+            .await,
+        Err(Error::StaleAttempt)
+    ));
+    plugin
+        .resolve(
+            &new,
+            ResolveRequest {
+                target: "file-0".into(),
+                ..Default::default()
+            },
+            CALL_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    wait_for(&marker, |lines| {
+        lines.iter().any(|line| line == "read-cancelled")
+    })
+    .await;
+    host.close().await.unwrap();
+    assert_reaped(&marker);
+}
+
+#[tokio::test]
+async fn deadlines_and_dropped_call_futures_release_real_remote_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::new();
+    let (plugin, marker) = start(&host, dir.path(), "stall", "fixture").await;
+    let attempt = Attempt::new("deadline", 1).unwrap();
+    assert!(matches!(
+        plugin
+            .discover(&attempt, discover(Vec::new()), Duration::from_millis(100))
+            .await,
+        Err(Error::Timeout)
+    ));
+    let task_plugin = plugin.clone();
+    let task = tokio::spawn(async move {
+        task_plugin
+            .discover(
+                &Attempt::new("dropped", 1).unwrap(),
+                discover(Vec::new()),
+                CALL_TIMEOUT,
+            )
+            .await
+    });
+    wait_for(&marker, |lines| {
+        lines
+            .iter()
+            .filter(|line| line.as_str() == "discover")
+            .count()
+            == 2
+    })
+    .await;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    // The independent request exercises the unaffected slot after cancellation.
+    plugin
+        .resolve(
+            &Attempt::new("after-cancel", 1).unwrap(),
+            ResolveRequest {
+                target: "file-0".into(),
+                ..Default::default()
+            },
+            CALL_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    host.close().await.unwrap();
+    assert_reaped(&marker);
+}
+
+#[tokio::test]
+async fn host_enforces_global_plugin_and_queue_bounds_and_drains_held_streams() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::new();
+    let mut plugins = Vec::new();
+    let mut markers = Vec::new();
+    for index in 0..5 {
+        let (plugin, marker) = start(
+            &host,
+            dir.path(),
+            "stream-stall",
+            &format!("fixture-{index}"),
+        )
+        .await;
+        plugins.push(plugin);
+        markers.push(marker);
+    }
+    let mut streams = Vec::new();
+    // No await in this loop: all admissions initially hold a queue permit.
+    for index in 0..MAX_QUEUED {
+        streams.push(
+            plugins[index % 4]
+                .read(
+                    &Attempt::new(format!("queued-{index}"), 1).unwrap(),
+                    read_request(),
+                    CALL_TIMEOUT,
+                )
+                .unwrap(),
+        );
+    }
+    assert!(matches!(
+        plugins[4].read(
+            &Attempt::new("overflow", 1).unwrap(),
+            read_request(),
+            CALL_TIMEOUT
+        ),
+        Err(Error::Capacity)
+    ));
+    for marker in &markers[..4] {
+        wait_for(marker, |lines| {
+            lines.iter().filter(|line| line.as_str() == "read").count() == 2
+        })
+        .await;
+    }
+    for index in 0..HOST_SLOTS {
+        streams.push(
+            plugins[4]
+                .read(
+                    &Attempt::new(format!("extra-{index}"), 1).unwrap(),
+                    read_request(),
+                    CALL_TIMEOUT,
+                )
+                .unwrap(),
+        );
+    }
+    assert!(matches!(
+        plugins[4].read(
+            &Attempt::new("overflow-again", 1).unwrap(),
+            read_request(),
+            CALL_TIMEOUT
+        ),
+        Err(Error::Capacity)
+    ));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        markers
+            .iter()
+            .map(|marker| events(marker)
+                .iter()
+                .filter(|line| line.as_str() == "read")
+                .count())
+            .sum::<usize>(),
+        HOST_SLOTS
+    );
+    assert!(!events(&markers[4]).iter().any(|line| line == "read"));
+    host.close().await.unwrap();
+    assert!(matches!(streams[0].message().await, Err(Error::Closed)));
+    for marker in &markers {
+        assert_reaped(marker);
+    }
+}
+
+#[tokio::test]
+async fn crash_isolated_from_other_plugins_and_restart_fences_old_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::new();
+    let (failed, failed_marker) = start(&host, dir.path(), "crash", "crashing").await;
+    let (healthy, healthy_marker) = start(&host, dir.path(), "", "healthy").await;
+    let raw = connect(socket(&failed_marker)).await.unwrap();
+    let old_lease = raw_lease(&raw, "before-restart", 1).await;
+    raw.cancel(old_lease.clone()).await.unwrap();
+    let mut stream = failed
+        .read(
+            &Attempt::new("crash", 1).unwrap(),
+            read_request(),
+            CALL_TIMEOUT,
+        )
+        .unwrap();
+    loop {
+        match stream.message().await {
+            Ok(Some(_)) => {}
+            Err(_) => break,
+            Ok(None) => panic!("crash is not a clean EOF"),
+        }
+    }
+    assert!(
+        matches!(failed.wait_exit().await, Err(Error::Crashed(status)) if status.code() == Some(23))
+    );
+    healthy
+        .resolve(
+            &Attempt::new("healthy", 1).unwrap(),
+            ResolveRequest {
+                target: "file-0".into(),
+                ..Default::default()
+            },
+            CALL_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    assert!(host.remove("crashing").await.is_err());
+    assert_reaped(&failed_marker);
+    let new_marker = dir.path().join("replacement.events");
+    let replacement = host
+        .register(registration("", &new_marker, "crashing"))
+        .await
+        .unwrap();
+    assert_ne!(
+        failed.manifest().instance_id,
+        replacement.manifest().instance_id
+    );
+    let new_client = connect(socket(&new_marker)).await.unwrap();
+    let error = new_client
+        .discover(DiscoverRequest {
+            invocation: Some(old_lease).into(),
+            ..discover(Vec::new())
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Aborted);
+    assert!(
+        failed
+            .resolve(
+                &Attempt::new("cannot-revive-old-handle", 1).unwrap(),
+                ResolveRequest::default(),
+                CALL_TIMEOUT
+            )
+            .await
+            .is_err()
+    );
+    host.close().await.unwrap();
+    assert_reaped(&new_marker);
+    assert_reaped(&healthy_marker);
+}
+
+#[tokio::test]
+async fn host_rejects_untrusted_wire_frames_and_pages_before_delivery() {
+    for mode in [
+        "wire-stale",
+        "wire-sequence",
+        "wire-oversize",
+        "wire-huge",
+        "wire-page",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Host::new();
+        let (plugin, marker) = start(&host, dir.path(), mode, "fixture").await;
+        let attempt = Attempt::new("invalid-output", 1).unwrap();
+        if mode == "wire-page" {
+            assert!(matches!(
+                plugin
+                    .discover(&attempt, discover(Vec::new()), CALL_TIMEOUT)
+                    .await,
+                Err(Error::Protocol(_))
+            ));
+        } else {
+            let mut stream = plugin.read(&attempt, read_request(), CALL_TIMEOUT).unwrap();
+            assert!(
+                stream.message().await.is_err(),
+                "{mode} must not deliver bytes"
+            );
+        }
+        assert!(
+            host.close().await.is_err(),
+            "protocol failure must remain visible at close"
+        );
+        assert_reaped(&marker);
+    }
+}
+
+#[tokio::test]
+async fn startup_version_identity_and_timeout_failures_reap_children() {
+    for mode in ["wire-version", "startup-stall", "wrong-identity"] {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Host::new();
+        let marker = dir.path().join("startup.events");
+        let mut spec = registration(mode, &marker, "fixture");
+        if mode == "wrong-identity" {
+            spec.artifact = "different-artifact".into();
+        }
+        if mode == "startup-stall" {
+            spec.startup_timeout = Duration::from_millis(100);
+        }
+        let error = match host.register(spec).await {
+            Err(error) => error,
+            Ok(_) => panic!("invalid startup succeeded"),
+        };
+        match mode {
+            "wire-version" => assert!(matches!(error, Error::Protocol(_))),
+            "startup-stall" => assert!(matches!(error, Error::Timeout)),
+            _ => assert!(matches!(error, Error::Identity)),
+        }
+        host.close().await.unwrap();
+        assert_reaped(&marker);
+    }
+}
+
+#[tokio::test]
+async fn cancelled_close_can_be_awaited_again_and_forces_a_stuck_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::new();
+    let (plugin, marker) = start(&host, dir.path(), "wire-stubborn", "fixture").await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), plugin.close())
+            .await
+            .is_err()
+    );
+    let report = plugin.close().await.unwrap();
+    assert!(report.forced);
+    assert!(!report.status.unwrap().success());
+    assert!(plugin.close().await.unwrap().forced);
+    host.close().await.unwrap();
+    assert_reaped(&marker);
+}
+
+#[tokio::test]
+async fn abandoned_registration_is_joined_by_host_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::new();
+    let marker = dir.path().join("abandoned.events");
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            host.register(registration("startup-stall", &marker, "fixture"))
+        )
+        .await
+        .is_err()
+    );
+    assert!(matches!(host.close().await, Err(Error::Closed)));
+    assert_reaped(&marker);
+}
+
+#[tokio::test]
+async fn development_socket_close_leaves_the_external_process_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("dev.sock");
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_weft-plugin-fixture"))
+        .env_clear()
+        .env("WEFT_PLUGIN_SOCKET", &socket)
+        .env("WEFT_PLUGIN_PROTOCOL_VERSION", PROTOCOL_VERSION.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let host = Host::new();
+    let mut spec = Registration::executable("fixture", "fixture-v1", "unused");
+    spec.endpoint = Endpoint::DevelopmentSocket(socket.clone());
+    let plugin = host.register(spec).await.unwrap();
+    plugin
+        .resolve(
+            &Attempt::new("external", 1).unwrap(),
+            ResolveRequest {
+                target: "file-0".into(),
+                ..Default::default()
+            },
+            CALL_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    assert!(plugin.close().await.unwrap().status.is_none());
+    host.close().await.unwrap();
+    assert!(child.try_wait().unwrap().is_none());
+    let client = connect(&socket).await.unwrap();
+    client
+        .handshake(Hello {
+            protocol_version: PROTOCOL_VERSION,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let _ = client.shutdown(Empty::default()).await;
+    assert!(
+        tokio::time::timeout(CALL_TIMEOUT, child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+}
+
+#[tokio::test]
+async fn read_cancel_wait_and_consumer_pause_deadline_release_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::new();
+    let (plugin, marker) = start(&host, dir.path(), "", "fixture").await;
+    let attempt = Attempt::new("cancel-read", 1).unwrap();
+    let mut stream = plugin.read(&attempt, read_request(), CALL_TIMEOUT).unwrap();
+    stream.message().await.unwrap().unwrap();
+    stream.cancel_and_wait().await.unwrap();
+    assert!(
+        events(&marker).iter().any(|line| line == "read-dropped"),
+        "provider resources must be dropped before cancellation returns"
+    );
+    wait_for(&marker, |lines| {
+        lines.iter().any(|line| line == "read-cancelled")
+    })
+    .await;
+    let mut paused = plugin
+        .read(
+            &Attempt::new("paused-read", 1).unwrap(),
+            read_request(),
+            Duration::from_millis(150),
+        )
+        .unwrap();
+    paused.message().await.unwrap().unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(matches!(paused.message().await, Err(Error::Timeout)));
+    assert!(matches!(
+        paused.cancel_and_wait().await,
+        Err(Error::Timeout)
+    ));
+    let mut empty = plugin
+        .read(
+            &attempt,
+            ReadRequest {
+                length: Some(0),
+                ..read_request()
+            },
+            CALL_TIMEOUT,
+        )
+        .unwrap();
+    let mut completed = false;
+    while let Some(frame) = empty.message().await.unwrap() {
+        assert!(frame.data.is_empty());
+        completed |= frame.complete;
+    }
+    assert!(completed);
+    host.close().await.unwrap();
+    assert_reaped(&marker);
+}
+
+#[tokio::test]
+async fn clean_connect_eof_without_a_complete_frame_is_not_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::new();
+    let (plugin, marker) = start(&host, dir.path(), "wire-truncated", "fixture").await;
+    let mut stream = plugin
+        .read(
+            &Attempt::new("truncated", 1).unwrap(),
+            read_request(),
+            CALL_TIMEOUT,
+        )
+        .unwrap();
+    assert!(!stream.message().await.unwrap().unwrap().data.is_empty());
+    assert!(stream.message().await.is_err());
+    assert!(host.close().await.is_err());
+    assert_reaped(&marker);
+}
+
+#[tokio::test]
+async fn a_queued_deadline_expires_without_invoking_the_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::new();
+    let (plugin, marker) = start(&host, dir.path(), "stream-stall", "fixture").await;
+    let mut first = plugin
+        .read(
+            &Attempt::new("occupied-one", 1).unwrap(),
+            read_request(),
+            CALL_TIMEOUT,
+        )
+        .unwrap();
+    let mut second = plugin
+        .read(
+            &Attempt::new("occupied-two", 1).unwrap(),
+            read_request(),
+            CALL_TIMEOUT,
+        )
+        .unwrap();
+    first.message().await.unwrap().unwrap();
+    second.message().await.unwrap().unwrap();
+    assert!(matches!(
+        plugin
+            .discover(
+                &Attempt::new("queue-timeout", 1).unwrap(),
+                discover(Vec::new()),
+                Duration::from_millis(50)
+            )
+            .await,
+        Err(Error::Timeout)
+    ));
+    assert!(!events(&marker).iter().any(|line| line == "discover"));
+    first.cancel_and_wait().await.unwrap();
+    second.cancel_and_wait().await.unwrap();
+    plugin
+        .resolve(
+            &Attempt::new("slots-released", 1).unwrap(),
+            ResolveRequest {
+                target: "file-0".into(),
+                ..Default::default()
+            },
+            CALL_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    host.close().await.unwrap();
+    assert_reaped(&marker);
+}
