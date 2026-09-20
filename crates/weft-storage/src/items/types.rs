@@ -406,6 +406,26 @@ pub struct ItemBodyList {
     pub through: String,
     pub has_more: bool,
 }
+/// Header discovery never includes a projection, checkpoint or raw update.
+pub const MAX_ITEM_BODY_HEADS: u32 = 128;
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemBodyStates {
+    /// Same order and cardinality as the requested IDs, including NotLoaded entries.
+    pub entries: Vec<ItemBodyState>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemBodyChangeCursor {
+    pub epoch: String,
+    pub position: u64,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemBodyChanges {
+    pub entries: Vec<ItemBodyState>,
+    pub through: ItemBodyChangeCursor,
+    pub has_more: bool,
+    /// A replaced/rewound source requires reconciliation from its current index.
+    pub reset: bool,
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ItemSnapshot {
     pub item: Item,

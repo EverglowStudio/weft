@@ -1,5 +1,8 @@
 //! Independently versioned Item bodies, with node-local selection and bounded watches.
 use super::*;
+mod activity;
+pub(crate) use activity::BodyActivities;
+pub use activity::ItemBodyActivity;
 
 #[derive(Clone, Debug)]
 pub struct MutateItemBody {
@@ -43,7 +46,57 @@ pub struct ListItemBodies {
     pub limit: u32,
 }
 
+#[derive(Clone, Debug)]
+pub struct ReadItemBodyStates {
+    pub space: ItemSpaceKey,
+    pub item_ids: Vec<String>,
+}
+#[derive(Clone, Debug)]
+pub struct PageItemBodyChanges {
+    pub space: ItemSpaceKey,
+    pub after: Option<ItemBodyChangeCursor>,
+    pub limit: u32,
+}
+
 impl ItemAccess {
+    pub(crate) async fn item_body_states(
+        &self,
+        request: ReadItemBodyStates,
+    ) -> Result<ItemBodyStates, ConnectError> {
+        self.submit(false, move |store| {
+            Box::pin(async move {
+                store
+                    .item_body_states(&request.space, &request.item_ids)
+                    .await
+                    .map_err(error)
+            })
+        })
+        .await
+    }
+    pub(crate) async fn item_body_changes(
+        &self,
+        request: PageItemBodyChanges,
+    ) -> Result<ItemBodyChanges, ConnectError> {
+        self.submit(false, move |store| {
+            Box::pin(async move {
+                store
+                    .item_body_changes(&request.space, request.after.as_ref(), request.limit)
+                    .await
+                    .map_err(error)
+            })
+        })
+        .await
+    }
+    pub(crate) async fn item_body_sync_pending(
+        &self,
+        space: ItemSpaceKey,
+    ) -> Result<bool, ConnectError> {
+        self.submit(false, move |store| {
+            Box::pin(async move { store.item_body_sync_pending(&space).await.map_err(error) })
+        })
+        .await
+    }
+
     pub(crate) async fn item_body_mutate(
         &self,
         request: MutateItemBody,
@@ -180,6 +233,7 @@ impl ItemAccess {
         let guard = self.stats.watch();
         Box::pin(async_stream::try_stream! {
             let _guard = guard;
+            let _activity = access.activities.acquire(vec![key.clone()])?;
             let mut last = access.item_body_get(key.clone()).await?;
             let mut emitted = web_time::Instant::now();
             yield last.clone();
@@ -245,6 +299,27 @@ macro_rules! method {
         }
     };
 }
+method!(
+    item_body_state,
+    ItemBodyKey,
+    ItemBodyState,
+    body_state_with_options,
+    body_key
+);
+method!(
+    item_body_states,
+    ReadItemBodyStates,
+    ItemBodyStates,
+    body_states_with_options,
+    body_states
+);
+method!(
+    item_body_changes,
+    PageItemBodyChanges,
+    ItemBodyChanges,
+    body_changes_with_options,
+    body_changes
+);
 method!(
     item_body_mutate,
     MutateItemBody,

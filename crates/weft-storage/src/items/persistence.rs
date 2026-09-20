@@ -350,6 +350,7 @@ impl Store {
             .await?;
             // Creation is the only organization operation that initializes a body.
             // All Item rows are projected before body locks: space -> Item -> body.
+            let mut initialized = Vec::new();
             for mutation in mutations {
                 if let ItemMutation::Create {
                     temp_id,
@@ -358,6 +359,7 @@ impl Store {
                 } = mutation
                 {
                     let item_id = created.0.get(temp_id).ok_or(ItemError::Schema)?;
+                    initialized.push(item_id.as_str());
                     super::body::initialize(
                         &tx,
                         &ItemBodyKey {
@@ -369,8 +371,12 @@ impl Store {
                 }
             }
             finalize(&tx, key, &mut row, &doc, false).await?;
+            let result_state = state(&row)?;
+            // Acquire the publication clock only after every body and graph has
+            // finished Loro recovery/projection/checkpoint encoding.
+            super::body::discovery::publish(&tx, key, &initialized).await?;
             let value = ItemMutationResult {
-                state: state(&row)?,
+                state: result_state,
                 receipt: ItemBatchReceipt {
                     applied: true,
                     ..receipt(&batch, &batch_id, false)

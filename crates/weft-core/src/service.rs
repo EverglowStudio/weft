@@ -20,6 +20,7 @@ pub(crate) enum Operation {
 }
 
 pub struct Owner {
+    pub(crate) body_activities: Arc<crate::items::BodyActivities>,
     #[cfg(not(target_arch = "wasm32"))]
     managed_files: Mutex<Option<Arc<crate::managed_files::ManagedFiles>>>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -99,6 +100,7 @@ impl Owner {
             completed.send_replace(Some(store.close().await.map_err(storage_error)));
         });
         let owner = Arc::new(Self {
+            body_activities: Arc::new(Default::default()),
             #[cfg(not(target_arch = "wasm32"))]
             managed_files: Mutex::new(None),
             #[cfg(not(target_arch = "wasm32"))]

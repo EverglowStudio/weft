@@ -1,12 +1,87 @@
 use super::*;
 
+/// Only small prefix columns needed by body discovery. In particular, deriving
+/// this DTO never asks SQLite to locate a value after a large TEXT/BLOB field.
+#[derive(sea_orm::FromQueryResult)]
+pub(super) struct BodyHeader {
+    pub app_id: String,
+    pub workspace_id: String,
+    pub item_id: String,
+    pub schema_version: i32,
+    pub peer_id: String,
+    pub head: i64,
+    pub applied_version: Vec<u8>,
+    pub pending: i32,
+    pub selected: bool,
+    pub initialized: bool,
+    pub change_position: i64,
+}
+impl BodyHeader {
+    pub(super) fn state(&self) -> ItemResult<ItemBodyState> {
+        let key = ItemBodyKey {
+            space: ItemSpaceKey {
+                app_id: self.app_id.clone(),
+                workspace_id: self.workspace_id.clone(),
+            },
+            item_id: self.item_id.clone(),
+        };
+        validate_key(&key).map_err(|_| ItemError::Schema)?;
+        let applied_version = crdt::decode_version(&self.applied_version)?;
+        if self.schema_version != ITEM_BODY_SCHEMA_VERSION as i32
+            || self.head < 0
+            || self.head as usize > MAX_ITEM_BODY_BATCHES
+            || self.pending < 0
+            || i64::from(self.pending) > self.head
+            || self.change_position < 0
+            || applied_version.len() > MAX_ITEM_BODY_PEERS
+        {
+            return Err(ItemError::Schema);
+        }
+        Ok(ItemBodyState {
+            key,
+            peer_id: Some(self.peer_id.parse().map_err(|_| ItemError::Schema)?),
+            head: self.head as u64,
+            applied_version,
+            pending: self.pending as u32,
+            selected: self.selected,
+            availability: if self.initialized {
+                ItemBodyAvailability::Ready
+            } else {
+                ItemBodyAvailability::AwaitingInitialization
+            },
+        })
+    }
+}
+pub(super) fn body_headers() -> sea_orm::Select<body_state::Entity> {
+    use body_state::Column::*;
+    body_state::Entity::find().select_only().columns([
+        AppId,
+        WorkspaceId,
+        ItemId,
+        SchemaVersion,
+        PeerId,
+        Head,
+        AppliedVersion,
+        Pending,
+        Selected,
+        Initialized,
+        ChangePosition,
+    ])
+}
+
 impl Store {
     /// Reads the watch header and initialization bit without fetching text or a
     /// checkpoint. Missing bodies remain absent from persistent storage.
     pub async fn item_body_state(&self, key: &ItemBodyKey) -> ItemResult<ItemBodyState> {
         validate_key(key)?;
-        match db!(header(key, false).one(&self.connection))? {
-            Some(row) => state(&row),
+        match db!(body_headers()
+            .filter(body_state::Column::AppId.eq(&key.space.app_id))
+            .filter(body_state::Column::WorkspaceId.eq(&key.space.workspace_id))
+            .filter(body_state::Column::ItemId.eq(&key.item_id))
+            .into_model::<BodyHeader>()
+            .one(&self.connection))?
+        {
+            Some(row) => row.state(),
             None => Ok(missing(key).state),
         }
     }
@@ -108,53 +183,23 @@ impl Store {
             id
         };
         use body_state::Column::*;
-        let mut rows = db!(body_state::Entity::find()
-            .select_only()
-            .columns([ItemId, PeerId, Head, AppliedVersion, Pending])
-            .expr(
-                Expr::col(Text)
-                    .is_not_null()
-                    .or(Expr::col(Structured).is_not_null())
-            )
+        let mut rows = db!(body_headers()
             .filter(AppId.eq(&space.app_id))
             .filter(WorkspaceId.eq(&space.workspace_id))
             .filter(Selected.eq(true))
             .filter(ItemId.gt(after_id))
             .order_by_asc(ItemId)
             .limit(u64::from(limit) + 1)
-            .into_tuple::<(String, String, i64, Vec<u8>, i32, bool)>()
+            .into_model::<BodyHeader>()
             .all(&self.connection))?;
         let has_more = rows.len() > limit as usize;
         rows.truncate(limit as usize);
         let mut through = after.to_owned();
         let mut entries = Vec::with_capacity(rows.len());
-        for (item_id, peer, head, applied, pending, ready) in rows {
-            crdt::node_id(&item_id).map_err(|_| ItemError::Schema)?;
-            if head < 0
-                || head as usize > MAX_ITEM_BODY_BATCHES
-                || pending < 0
-                || i64::from(pending) > head
-            {
-                return Err(ItemError::Schema);
-            }
-            through = serde_json::to_string(&(space, "body_selected", &item_id))
+        for row in rows {
+            through = serde_json::to_string(&(space, "body_selected", &row.item_id))
                 .map_err(|_| ItemError::Schema)?;
-            entries.push(ItemBodyState {
-                key: ItemBodyKey {
-                    space: space.clone(),
-                    item_id,
-                },
-                peer_id: Some(peer.parse().map_err(|_| ItemError::Schema)?),
-                head: head as u64,
-                applied_version: crdt::decode_version(&applied)?,
-                pending: pending as u32,
-                selected: true,
-                availability: if ready {
-                    ItemBodyAvailability::Ready
-                } else {
-                    ItemBodyAvailability::AwaitingInitialization
-                },
-            });
+            entries.push(row.state()?);
         }
         Ok(ItemBodyList {
             entries,

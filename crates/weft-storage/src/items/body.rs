@@ -1,5 +1,8 @@
 //! Independent Item bodies. SQL is authoritative for durability and selection;
 //! exclusively owned Loro candidates never escape a failed transaction.
+pub(super) mod discovery;
+#[cfg(test)]
+mod discovery_tests;
 mod queries;
 mod runtime;
 #[cfg(test)]
@@ -168,6 +171,11 @@ async fn append_command(
     }
 }
 
+impl ItemBodyKey {
+    pub fn validate(&self) -> ItemResult<()> {
+        validate_key(self)
+    }
+}
 fn validate_key(key: &ItemBodyKey) -> ItemResult<()> {
     crdt::validate_key(&key.space)?;
     crdt::node_id(&key.item_id)?;
@@ -195,8 +203,10 @@ fn updates(key: &ItemBodyKey) -> sea_orm::Select<body_update::Entity> {
         .filter(body_update::Column::WorkspaceId.eq(&key.space.workspace_id))
         .filter(body_update::Column::ItemId.eq(&key.item_id))
 }
-fn header(key: &ItemBodyKey, include_text: bool) -> sea_orm::Select<body_state::Entity> {
+fn body_row(key: &ItemBodyKey) -> sea_orm::Select<body_state::Entity> {
     use body_state::Column::*;
+    // Mutations and snapshot reads need the projection and integrity accounting.
+    // Discovery uses BodyHeader instead and never references these payload fields.
     body_state::Entity::find_by_id(pk(key))
         .select_only()
         .columns([
@@ -208,39 +218,24 @@ fn header(key: &ItemBodyKey, include_text: bool) -> sea_orm::Select<body_state::
             Head,
             AppliedVersion,
             Pending,
+            Selected,
+            Initialized,
+            ChangePosition,
             RawBytes,
             Operations,
             Peers,
             ReceiptCount,
-            Selected,
             CheckpointHash,
             CheckpointHead,
-        ])
-        .expr_as(
-            if include_text {
-                Expr::col(Text)
-            } else {
-                Expr::case(Expr::col(Text).is_null(), Expr::null())
-                    .finally("")
-                    .into()
-            },
             Text,
-        )
-        .expr_as(
-            if include_text {
-                Expr::col(Structured)
-            } else {
-                Expr::case(Expr::col(Structured).is_null(), Expr::null())
-                    .finally("")
-                    .into()
-            },
             Structured,
-        )
+        ])
         .expr_as(Expr::value(Vec::<u8>::new()), Checkpoint)
 }
 fn validate_row(row: &body_state::Model) -> ItemResult<()> {
     if row.schema_version != ITEM_BODY_SCHEMA_VERSION as i32
         || row.peer_id.parse::<u64>().is_err()
+        || row.change_position < 0
         || row.head < 0
         || row.head as usize > MAX_ITEM_BODY_BATCHES
         || row.pending < 0
@@ -260,7 +255,8 @@ fn validate_row(row: &body_state::Model) -> ItemResult<()> {
     {
         return Err(ItemError::Schema);
     }
-    if row.text.is_some() && row.structured.is_some()
+    if row.initialized != (row.text.is_some() || row.structured.is_some())
+        || row.text.is_some() && row.structured.is_some()
         || row
             .structured
             .as_ref()
@@ -282,7 +278,7 @@ fn state(row: &body_state::Model) -> ItemResult<ItemBodyState> {
         applied_version: crdt::decode_version(&row.applied_version)?,
         pending: row.pending as u32,
         selected: row.selected,
-        availability: if row.text.is_some() || row.structured.is_some() {
+        availability: if row.initialized {
             ItemBodyAvailability::Ready
         } else {
             ItemBodyAvailability::AwaitingInitialization
@@ -335,7 +331,7 @@ async fn lock_body(
     key: &ItemBodyKey,
     create: bool,
 ) -> ItemResult<Option<body_state::Model>> {
-    let query = header(key, true);
+    let query = body_row(key);
     let query = if tx.get_database_backend() == DbBackend::Postgres {
         query.lock_exclusive()
     } else {
@@ -362,6 +358,8 @@ async fn lock_body(
         peers: Set(crdt::encode_version(&[])?),
         receipt_count: Set(0),
         selected: Set(false),
+        initialized: Set(false),
+        change_position: Set(0),
         text: Set(None),
         structured: Set(None),
         checkpoint: Set(vec![]),
@@ -378,7 +376,7 @@ async fn lock_body(
         .to_owned()
     )
     .exec_without_returning(tx))?;
-    let query = header(key, true);
+    let query = body_row(key);
     let query = if tx.get_database_backend() == DbBackend::Postgres {
         query.lock_exclusive()
     } else {
@@ -469,6 +467,7 @@ async fn finalize(
     let projected = projection(doc, &key)?;
     row.text = projected.text;
     row.structured = projected.structured;
+    row.initialized = row.text.is_some() || row.structured.is_some();
     let vv = doc.state_vv();
     row.applied_version = crdt::encode_version(&crdt::version(&vv)?)?;
     let mut journal = Journal::load(tx, row).await?;
@@ -551,6 +550,14 @@ impl Store {
     ) -> ItemResult<T> {
         match result {
             Ok((value, retained)) => {
+                // All Loro work and response encoding precede the publication lock.
+                if retained.is_some() {
+                    if let Err(error) = discovery::publish(&tx, &key.space, &[&key.item_id]).await {
+                        self.body_cache_guard().invalidate(key);
+                        db!(tx.rollback())?;
+                        return Err(error);
+                    }
+                }
                 if db!(tx.commit()).is_err() {
                     self.body_cache_guard().invalidate(key);
                     return Err(ItemError::Database);
@@ -569,7 +576,7 @@ impl Store {
     }
     pub async fn item_body_get(&self, key: &ItemBodyKey) -> ItemResult<ItemBodySnapshot> {
         validate_key(key)?;
-        match db!(header(key, true).one(&self.connection))? {
+        match db!(body_row(key).one(&self.connection))? {
             Some(row) => snapshot(&row),
             None => Ok(missing(key)),
         }
@@ -690,6 +697,7 @@ impl Store {
             let Some(mut row) = lock_body(&tx, key, selected).await? else {
                 return Ok((missing(key).state, None));
             };
+            let was_selected = row.selected;
             if row.selected != selected {
                 row.selected = selected;
                 save(&tx, &row).await?;
@@ -697,7 +705,11 @@ impl Store {
                     .await
                     .map_err(|_| ItemError::Database)?;
             }
-            Ok((state(&row)?, None))
+            let value = state(&row)?;
+            if row.selected != was_selected {
+                discovery::publish(&tx, &key.space, &[&key.item_id]).await?;
+            }
+            Ok((value, None))
         }
         .await;
         self.finish_body(key, tx, result).await

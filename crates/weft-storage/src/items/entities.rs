@@ -1,4 +1,4 @@
-//! Seven tables; local availability never changes replicated metadata.
+//! Item tables; local availability never changes replicated metadata.
 pub(super) mod space {
     use sea_orm::entity::prelude::*;
     #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
@@ -154,18 +154,21 @@ pub(super) mod body_state {
         pub head: i64,
         pub applied_version: Vec<u8>,
         pub pending: i32,
+        pub selected: bool,
+        pub initialized: bool,
+        pub change_position: i64,
         pub raw_bytes: i64,
         pub operations: i64,
         pub peers: Vec<u8>,
         pub receipt_count: i64,
-        pub selected: bool,
+        pub checkpoint_hash: Vec<u8>,
+        pub checkpoint_head: i64,
+        // Keep all head fields before potentially overflowing SQLite payloads.
         #[sea_orm(column_type = "Text")]
         pub text: Option<String>,
         #[sea_orm(column_type = "Text")]
         pub structured: Option<String>,
         pub checkpoint: Vec<u8>,
-        pub checkpoint_hash: Vec<u8>,
-        pub checkpoint_head: i64,
     }
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
     pub enum Relation {}
@@ -194,6 +197,24 @@ pub(super) mod body_update {
         pub checkpointed: bool,
         pub command_id: Option<String>,
         pub command_digest: Option<Vec<u8>>,
+    }
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+/// A transactional publication clock, independent of organization locks and Loro.
+pub(super) mod body_clock {
+    use sea_orm::entity::prelude::*;
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "weft_item_body_clock")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub app_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub workspace_id: String,
+        pub epoch: String,
+        pub position: i64,
     }
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
     pub enum Relation {}

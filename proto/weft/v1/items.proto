@@ -15,10 +15,13 @@ service ItemService {
   rpc Rebuild(ItemSpaceKey) returns (SpaceState);
   rpc Pair(PairRequest) returns (PeerStatus);
   rpc WatchPeer(PeerRequest) returns (stream PeerStatus);
+  rpc BodyState(BodyKey) returns (.weft.items.v1.BodyState);
+  rpc BodyStates(BodyStatesRequest) returns (.weft.items.v1.BodyStates);
+  rpc BodyChanges(BodyChangesRequest) returns (.weft.items.v1.BodyChanges);
   rpc BodyGet(BodyKey) returns (BodySnapshot);
   rpc BodyEdit(BodyEditRequest) returns (BodyMutationResult);
   rpc BodyMutate(BodyMutateRequest) returns (BodyMutationResult);
-  rpc BodySelect(BodySelectRequest) returns (BodyState);
+  rpc BodySelect(BodySelectRequest) returns (.weft.items.v1.BodyState);
   rpc BodyImportMany(BodyImportRequest) returns (BodyImportResult);
   rpc BodyPage(BodyPageRequest) returns (BodyRawPage);
   rpc BodySelected(BodyListRequest) returns (BodyList);
@@ -130,3 +133,14 @@ message PairRequest {
 }
 message PeerRequest { string pairing_id = 1; ItemSpaceKey scope = 2; }
 message PeerStatus { string pairing_id = 1; string phase = 2; string peer = 3; uint64 durable_batches = 4; string error = 5; }
+
+message BodyStatesRequest { ItemSpaceKey space = 1; repeated string item_ids = 2; }
+message BodyStates { repeated BodyState entries = 1; }
+message BodyChangeCursor { string epoch = 1; uint64 position = 2; }
+message BodyChangesRequest { ItemSpaceKey space = 1; BodyChangeCursor after = 2; uint32 limit = 3; }
+message BodyChanges {
+  repeated BodyState entries = 1;
+  BodyChangeCursor through = 2;
+  bool has_more = 3;
+  bool reset = 4;
+}

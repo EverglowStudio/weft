@@ -6,7 +6,7 @@ use sea_orm::{
     sea_query::{Alias, Index},
 };
 
-pub(super) const SCHEMA_VERSION: i32 = 4;
+pub(super) const SCHEMA_VERSION: i32 = 5;
 
 pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
     let schema = Schema::new(tx.get_database_backend());
@@ -18,6 +18,7 @@ pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
         schema.create_table_from_entity(local_file::Entity),
         schema.create_table_from_entity(body_state::Entity),
         schema.create_table_from_entity(body_update::Entity),
+        schema.create_table_from_entity(body_clock::Entity),
     ] {
         db!(tx.execute(table.if_not_exists()))?;
     }
@@ -112,6 +113,12 @@ pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
             vec!["app_id", "workspace_id", "selected", "item_id"],
             false,
         ),
+        (
+            "weft_item_body_changes",
+            "weft_item_body_state",
+            vec!["app_id", "workspace_id", "change_position"],
+            false,
+        ),
     ] {
         let mut index = Index::create();
         index.name(name).table(Alias::new(table)).if_not_exists();
@@ -134,6 +141,7 @@ pub async fn validate_schema(conn: &impl ConnectionTrait) -> ItemResult<()> {
     db!(local_file::Entity::find().limit(1).all(conn)).map_err(|_| ItemError::Schema)?;
     db!(body_state::Entity::find().limit(1).all(conn)).map_err(|_| ItemError::Schema)?;
     db!(body_update::Entity::find().limit(1).all(conn)).map_err(|_| ItemError::Schema)?;
+    db!(body_clock::Entity::find().limit(1).all(conn)).map_err(|_| ItemError::Schema)?;
     if db!(space::Entity::find()
         .filter(space::Column::SchemaVersion.ne(SCHEMA_VERSION))
         .one(conn))?

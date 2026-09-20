@@ -1,7 +1,9 @@
 //! Protobuf conversion stays in Rust; hosts only transport bytes.
 use super::*;
 mod body;
+mod discovery;
 pub use body::*;
+pub use discovery::*;
 use serde::{Serialize, de::DeserializeOwned};
 
 impl TryFrom<LocalFileState> for pb::LocalFileState {

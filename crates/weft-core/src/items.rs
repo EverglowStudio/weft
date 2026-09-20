@@ -1,8 +1,10 @@
 //! Typed Item commands and SQL queries share one actor and one Connect service.
 mod body;
 mod wire;
+pub(crate) use body::BodyActivities;
 pub use body::{
-    EditItemBody, ImportItemBody, ListItemBodies, MutateItemBody, PageItemBody, SelectItemBody,
+    EditItemBody, ImportItemBody, ItemBodyActivity, ListItemBodies, MutateItemBody, PageItemBody,
+    PageItemBodyChanges, ReadItemBodyStates, SelectItemBody,
 };
 
 use crate::{
@@ -92,6 +94,7 @@ pub(crate) struct ItemAccess {
     pub(crate) changed: watch::Receiver<u64>,
     pub(crate) stop: CancellationToken,
     stats: Arc<crate::stats::Stats>,
+    pub(crate) activities: Arc<BodyActivities>,
 }
 impl Owner {
     pub(crate) fn item_access(&self) -> ItemAccess {
@@ -100,6 +103,7 @@ impl Owner {
             changed: self.change_version.clone(),
             stop: self.stop.clone(),
             stats: self.stats.clone(),
+            activities: self.body_activities.clone(),
         }
     }
 }
@@ -560,6 +564,19 @@ impl pb::ItemService for Handler {
         pb::BodyMutateRequest,
         pb::BodyMutationResult,
         item_body_mutate
+    );
+    handler_method!(body_state, pb::BodyKey, pb::BodyState, item_body_state);
+    handler_method!(
+        body_states,
+        pb::BodyStatesRequest,
+        pb::BodyStates,
+        item_body_states
+    );
+    handler_method!(
+        body_changes,
+        pb::BodyChangesRequest,
+        pb::BodyChanges,
+        item_body_changes
     );
     handler_method!(body_get, pb::BodyKey, pb::BodySnapshot, item_body_get);
     handler_method!(
