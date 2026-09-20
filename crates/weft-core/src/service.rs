@@ -25,10 +25,6 @@ pub struct Owner {
     managed_files: Mutex<Option<Arc<crate::managed_files::ManagedFiles>>>,
     #[cfg(not(target_arch = "wasm32"))]
     item_file_runtime: Mutex<Option<Arc<crate::item_files::ItemFileRuntime>>>,
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) job_store: crate::jobs::JobStore<'static>,
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) job_runtime: tokio::sync::Mutex<Option<crate::jobs::JobRuntime>>,
     pub(crate) tx: mpsc::Sender<Operation>,
     pub(crate) change_version: watch::Receiver<u64>,
     changes: watch::Receiver<Result<(), ConnectError>>,
@@ -65,8 +61,6 @@ impl Owner {
         route_pairings: Vec<String>,
     ) -> Result<Arc<Self>, ConnectError> {
         let store = Store::open(database_url).await.map_err(storage_error)?;
-        #[cfg(not(target_arch = "wasm32"))]
-        let job_store = store.jobs();
         let changes = store.changes().await.map_err(storage_error)?;
         let identity = store.identity().await.map_err(storage_error)?;
         let (tx, mut rx) = mpsc::channel(16);
@@ -113,10 +107,6 @@ impl Owner {
             managed_files: Mutex::new(None),
             #[cfg(not(target_arch = "wasm32"))]
             item_file_runtime: Mutex::new(None),
-            #[cfg(not(target_arch = "wasm32"))]
-            job_store,
-            #[cfg(not(target_arch = "wasm32"))]
-            job_runtime: Default::default(),
             tx,
             change_version,
             changes: notifications,
@@ -200,8 +190,6 @@ impl Owner {
             files
         };
         #[cfg(not(target_arch = "wasm32"))]
-        let worker_error = self.close_job_workers().await.err();
-        #[cfg(not(target_arch = "wasm32"))]
         let selection_error = match selections {
             Some(runtime) => runtime.close().await.err(),
             None => None,
@@ -223,10 +211,6 @@ impl Owner {
         let task = self.task.lock().unwrap().take();
         if let Some(task) = task {
             let _ = task.wait().await;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(error) = worker_error {
-            return Err(error);
         }
         #[cfg(not(target_arch = "wasm32"))]
         if file_error.is_some() {

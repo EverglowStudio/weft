@@ -1,0 +1,144 @@
+use std::sync::Arc;
+use weft_core::{files::FileError, managed_files::ManagedFileError};
+use weft_storage::{
+    items::ItemError,
+    jobs::{FailureKind, JobError, JobFailure},
+};
+
+#[derive(Clone, Debug, thiserror::Error)]
+pub enum Error {
+    #[error("ingest runtime is closing")]
+    Closed,
+    #[error("ingest attempt was interrupted")]
+    Cancelled,
+    #[error("ingest scheduling or staging budget exhausted")]
+    Capacity,
+    #[error("invalid ingest configuration: {0}")]
+    Invalid(&'static str),
+    #[error("ingest source or verified content changed")]
+    SourceChanged,
+    #[error(transparent)]
+    Job(#[from] JobError),
+    #[error(transparent)]
+    Item(#[from] ItemError),
+    #[error("provider operation failed")]
+    Provider(#[from] weft_plugin_host::Error),
+    #[error("ingest filesystem operation failed")]
+    Io(#[source] Arc<std::io::Error>),
+    #[error("ingest CAS operation failed")]
+    Cas(#[source] Arc<ManagedFileError>),
+    #[error("ingest worker stopped unexpectedly")]
+    Worker(#[source] Arc<tokio::task::JoinError>),
+    #[error("ingest storage operation failed")]
+    Storage(#[from] weft_storage::StoreError),
+    #[error("ingest failed and cleanup also failed")]
+    Cleanup {
+        cause: Arc<Error>,
+        cleanup: Arc<Error>,
+    },
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+impl From<std::io::Error> for Error {
+    fn from(value: std::io::Error) -> Self {
+        Self::Io(Arc::new(value))
+    }
+}
+impl From<ManagedFileError> for Error {
+    fn from(value: ManagedFileError) -> Self {
+        Self::Cas(Arc::new(value))
+    }
+}
+impl From<tokio::task::JoinError> for Error {
+    fn from(value: tokio::task::JoinError) -> Self {
+        Self::Worker(Arc::new(value))
+    }
+}
+
+impl Error {
+    pub(crate) fn interrupted(&self) -> bool {
+        matches!(
+            self,
+            Self::Cancelled
+                | Self::Closed
+                | Self::Job(JobError::LeaseLost)
+                | Self::Provider(
+                    weft_plugin_host::Error::Cancelled | weft_plugin_host::Error::StaleAttempt
+                )
+        ) || matches!(self, Self::Cas(error) if matches!(error.as_ref(), ManagedFileError::File(FileError::Cancelled)))
+    }
+
+    pub(crate) fn combine(cause: Self, cleanup: Self) -> Self {
+        Self::Cleanup {
+            cause: Arc::new(cause),
+            cleanup: Arc::new(cleanup),
+        }
+    }
+
+    /// Keep categories and bounded local root causes queryable. Provider text
+    /// is untrusted and may echo a credential; only its wire code is persisted.
+    pub(crate) fn failure(&self) -> JobFailure {
+        use weft_plugin_host::Error as HostError;
+        let (kind, detail) = match self {
+            Self::Provider(HostError::Rpc(error)) => {
+                let kind = match error.code {
+                    weft_plugin_sdk::ErrorCode::Unauthenticated
+                    | weft_plugin_sdk::ErrorCode::PermissionDenied => FailureKind::Authentication,
+                    weft_plugin_sdk::ErrorCode::Unavailable => FailureKind::Route,
+                    _ => FailureKind::Provider,
+                };
+                (kind, format!("provider Connect code: {:?}", error.code))
+            }
+            Self::Provider(HostError::Protocol(_)) => (
+                FailureKind::Protocol,
+                "provider protocol validation failed".into(),
+            ),
+            Self::Provider(HostError::Cleanup(error)) => {
+                let root = Self::Provider(error.as_ref().clone()).failure();
+                (
+                    root.kind,
+                    format!("provider cleanup failed: {}", root.detail),
+                )
+            }
+            Self::Provider(error) => (FailureKind::Provider, format!("{error}")),
+            Self::SourceChanged | Self::Job(JobError::SourceChanged) => {
+                (FailureKind::SourceChanged, self.to_string())
+            }
+            Self::Io(error) => (
+                FailureKind::Disk,
+                format!(
+                    "filesystem kind {:?}, OS code {:?}",
+                    error.kind(),
+                    error.raw_os_error()
+                ),
+            ),
+            Self::Cas(error) => (FailureKind::Disk, error.to_string()),
+            Self::Item(_) => (FailureKind::Item, self.to_string()),
+            Self::Job(JobError::Database(_)) | Self::Storage(_) => {
+                (FailureKind::Database, self.to_string())
+            }
+            Self::Capacity | Self::Job(JobError::Capacity) => {
+                (FailureKind::Capacity, self.to_string())
+            }
+            Self::Cleanup { cause, cleanup } => {
+                let cause = cause.failure();
+                let cleanup = cleanup.failure();
+                (
+                    cause.kind,
+                    format!("{}; cleanup: {}", cause.detail, cleanup.detail),
+                )
+            }
+            _ => (FailureKind::Worker, self.to_string()),
+        };
+        let mut detail = detail;
+        while detail.len() > 4096 {
+            detail.pop();
+        }
+        JobFailure {
+            kind,
+            operation: "ingest".into(),
+            detail,
+        }
+    }
+}

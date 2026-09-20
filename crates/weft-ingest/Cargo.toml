@@ -1,0 +1,26 @@
+[package]
+name = "weft-ingest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+postgres = ["weft-storage/postgres", "weft-core/postgres"]
+
+[target.'cfg(unix)'.dependencies]
+weft-storage = { path = "../weft-storage" }
+weft-core = { path = "../weft-core" }
+weft-plugin-host = { path = "../weft-plugin-host" }
+weft-plugin-sdk = { path = "../weft-plugin-sdk" }
+tokio = { workspace = true, features = ["rt-multi-thread", "time", "sync"] }
+futures.workspace = true
+thiserror.workspace = true
+blake3 = "1"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+tempfile = "3"
+async-stream = "0.3"
+tokio = { workspace = true, features = ["process", "net"] }

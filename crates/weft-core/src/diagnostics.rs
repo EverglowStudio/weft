@@ -8,7 +8,7 @@ use tracing::Instrument;
 pub const LATENCY_BOUNDS_MS: [u64; 8] = [1, 5, 20, 100, 500, 2_000, 10_000, u64::MAX];
 
 #[derive(Clone, Copy)]
-pub(crate) enum Operation {
+pub enum Operation {
     ItemBodyEdit,
     ItemBodyImport,
     ItemBodySync,
@@ -36,7 +36,7 @@ impl Operation {
     }
 }
 
-pub(crate) enum Outcome {
+pub enum Outcome {
     Succeeded,
     Failed,
     Interrupted,
@@ -121,7 +121,7 @@ pub fn emit_snapshot() {
     }
 }
 
-pub(crate) struct Observation {
+pub struct Observation {
     meter: &'static Meter,
     operation: Operation,
     id: u64,
@@ -130,7 +130,7 @@ pub(crate) struct Observation {
 }
 
 impl Observation {
-    pub(crate) fn begin(operation: Operation) -> Self {
+    pub fn begin(operation: Operation) -> Self {
         Self::start(operation, &METERS[operation as usize])
     }
 
@@ -154,7 +154,7 @@ impl Observation {
         )
     }
 
-    pub(crate) fn finish(mut self, outcome: Outcome) {
+    pub fn finish(mut self, outcome: Outcome) {
         self.record(outcome);
     }
 

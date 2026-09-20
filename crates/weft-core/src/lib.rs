@@ -15,8 +15,6 @@ mod item_body_sync;
 pub mod item_files;
 pub mod item_sync;
 pub mod items;
-pub mod job_rpc;
-pub mod jobs;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod lan;
 #[cfg(not(target_arch = "wasm32"))]

@@ -123,7 +123,6 @@ where
 
 /// Method metadata belongs to registered services, not to the byte transport.
 pub const STREAMING_METHODS: &[&str] = &[
-    "/weft.jobs.v1.JobService/Watch",
     "/weft.items.v1.ItemService/Watch",
     "/weft.items.v1.ItemService/BodyWatch",
     "/weft.items.v1.ItemService/WatchPeer",
@@ -132,11 +131,10 @@ pub const STREAMING_METHODS: &[&str] = &[
 
 pub fn router(handler: Handler) -> connectrpc::Router {
     let handler = Arc::new(handler);
-    let router = crate::proto::weft::jobs::v1::JobServiceExt::register(
+    let router = crate::proto::weft::items::v1::ItemServiceExt::register(
         handler.clone(),
         connectrpc::Router::new(),
     );
-    let router = crate::proto::weft::items::v1::ItemServiceExt::register(handler.clone(), router);
     let mut router = crate::proto::weft::relay::v1::RelayServiceExt::register(handler, router);
     for method in ["Submit", "Query", "Pull", "Acknowledge", "Withdraw"] {
         router = router.with_route_limits(

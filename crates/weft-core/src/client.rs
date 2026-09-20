@@ -22,12 +22,6 @@ impl RpcBackend {
     fn new(transport: Transport, config: ClientConfig) -> Self {
         Self { config, transport }
     }
-    pub(crate) fn jobs(&self) -> crate::proto::weft::jobs::v1::JobServiceClient<Transport> {
-        crate::proto::weft::jobs::v1::JobServiceClient::new(
-            self.transport.clone(),
-            self.config().clone(),
-        )
-    }
 }
 impl RpcBackend {
     pub(crate) fn config(&self) -> &ClientConfig {

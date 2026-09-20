@@ -4,14 +4,13 @@ Run the already-built `quality_baseline` binary separately for each scenario:
 
 ```sh
 quality_baseline --scenario sqlite_edit_persist_visible --samples 3 --warmup 1
-quality_baseline --scenario job_cancel_close --samples 3 --warmup 1
 quality_baseline --scenario file_8mib_transfer_cancel_resume --samples 3 --warmup 1
 quality_baseline --scenario document_scale --samples 3 --warmup 1
 quality_baseline --scenario sync_catchup --samples 3 --warmup 1
 quality_baseline --scenario lifecycle --samples 3 --warmup 1
 ```
 
-Omitting `--scenario` runs the first three scenarios only. `--samples` accepts
+Omitting `--scenario` runs the first two scenarios only. `--samples` accepts
 1–100 (default 3); `--warmup` accepts 0–10 (default 1). Unknown, repeated, missing,
 and out-of-range arguments fail. `--help` writes help to stderr. The obsolete
 positional sample count is not supported. The workspace coordinator builds this
@@ -46,13 +45,14 @@ directly comparable. Workload metadata records the new contract.
 | Scenario | Ordered phases |
 | --- | --- |
 | `sqlite_edit_persist_visible` | `edit_durable`, `watch_visible`, `independent_sqlite_query`, `client_owner_close`, `reopen_verify_close` |
-| `job_cancel_close` | `cancel_ack`, `cancelled_observed`, `client_watch_close`, `owner_server_close` |
 | `file_8mib_transfer_cancel_resume` | `full_download_ready`, `full_content_verify`, `partial_durable_prefix`, `cancel_join_verify`, `resume_suffix_verify`, `completed_reopen_verify`, `owner_server_close` |
 
 The SQLite scenario uses two Owners of the same file. The body watch shares the
 writer's Owner; the second Owner queries committed metadata and body visibility.
-The job fixture has one worker and a 60-step job with 1,000 ms steps; timing starts
-once the job is running. Cancellation must occur before all steps finish.
+The unchanged `job_cancel_close` fixture and its assertions now belong to
+weft-demo-core's `demo_job_baseline` example. The workspace runner retains that
+scenario and schema 2 report under its demo owner. The production Node readiness
+probe uses Item State over the same authenticated Connect connection.
 
 Every file manifest, manifest page, and chunk crosses real authenticated loopback
 HTTP Connect. The fixed 8 MiB fixture is independent of the product size limit.

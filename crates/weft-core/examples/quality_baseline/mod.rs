@@ -26,7 +26,7 @@ use weft_core::{
     },
     items::*,
     lan::{self, AccessConfig},
-    proto::weft::{items::v1 as peer, jobs::v1 as job},
+    proto::weft::items::v1 as peer,
     service::Owner,
     transport::Transport,
 };
@@ -310,7 +310,12 @@ impl Node {
             stop,
             task: Some(task),
         };
-        node.client.job_node(job::NodeRequest::default()).await?;
+        node.client
+            .item_state(ItemSpaceKey {
+                app_id: "quality".into(),
+                workspace_id: "readiness".into(),
+            })
+            .await?;
         Ok(node)
     }
     async fn close(mut self) -> Result<Value> {
@@ -334,55 +339,6 @@ impl Drop for Node {
             task.abort();
         }
     }
-}
-
-async fn cancel_sample() -> Result<Sample> {
-    let directory = tempfile::tempdir()?;
-    let node = Node::open(
-        &format!("sqlite:{}", directory.path().join("jobs.db").display()),
-        None,
-    )
-    .await?;
-    node.owner.start_job_workers(1).await?;
-    let target = node
-        .client
-        .job_node(job::NodeRequest::default())
-        .await?
-        .node_id;
-    let key = job::JobKey {
-        namespace: "quality".into(),
-        command_id: "cancel".into(),
-        ..Default::default()
-    };
-    node.client
-        .job_submit(job::SubmitJobRequest {
-            key: Some(key.clone()).into(),
-            target_node: target,
-            steps: 60,
-            step_ms: 1000,
-            ..Default::default()
-        })
-        .await?;
-    let mut states = node.client.job_watch(key.clone());
-    matching(&mut states, |s| s.state == "running").await?;
-    let mut timer = Timer::new();
-    node.client.job_cancel(key).await?;
-    timer.mark("cancel_ack")?;
-    let cancelled = matching(&mut states, |s| s.state == "cancelled").await?;
-    require(
-        cancelled.completed_steps < cancelled.steps && cancelled.result.is_empty(),
-        "job completed instead of cancelling",
-    )?;
-    timer.mark("cancelled_observed")?;
-    node.client.close().await;
-    require(
-        states.next().await.is_none(),
-        "job watch survived client close",
-    )?;
-    timer.mark("client_watch_close")?;
-    let resources = node.close().await?;
-    timer.mark("owner_server_close")?;
-    timer.finish(resources)
 }
 
 // Every manifest/chunk uses real Connect HTTP. The gate holds an already

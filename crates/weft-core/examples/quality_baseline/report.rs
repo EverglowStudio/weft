@@ -1,13 +1,12 @@
 use super::*;
 use std::collections::BTreeMap;
 
-const DEFAULT_SCENARIOS: [&str; 3] = [
+const DEFAULT_SCENARIOS: [&str; 2] = [
     "sqlite_edit_persist_visible",
-    "job_cancel_close",
     "file_8mib_transfer_cancel_resume",
 ];
 const EXTRA_SCENARIOS: [&str; 3] = ["document_scale", "sync_catchup", "lifecycle"];
-const USAGE: &str = "用法：quality_baseline [--scenario NAME] [--samples 1..100] [--warmup 0..10]\n默认 samples=3、warmup=1，运行三个既有场景。\n场景：sqlite_edit_persist_visible、job_cancel_close、file_8mib_transfer_cancel_resume、document_scale、sync_catchup、lifecycle";
+const USAGE: &str = "用法：quality_baseline [--scenario NAME] [--samples 1..100] [--warmup 0..10]\n默认 samples=3、warmup=1，运行两个既有场景。\n场景：sqlite_edit_persist_visible、file_8mib_transfer_cancel_resume、document_scale、sync_catchup、lifecycle";
 
 pub(super) struct Sample {
     elapsed_ms: f64,
@@ -109,11 +108,6 @@ fn workload(name: &str) -> Value {
             "owners": 2, "clients": 2, "reopens": 1,
             "timing_start": "after open and initial watch; before edit"
         }),
-        "job_cancel_close" => json!({
-            "storage": "temporary SQLite file", "transport": "authenticated loopback HTTP Connect",
-            "workers": 1, "jobs": 1, "steps": 60, "step_ms": 1000,
-            "timing_start": "after running state; before cancel request"
-        }),
         "file_8mib_transfer_cancel_resume" => json!({
             "storage": "temporary filesystem CAS and SQLite file",
             "transport": "authenticated loopback HTTP Connect", "file_bytes": FILE_FIXTURE_BYTES,
@@ -129,7 +123,6 @@ fn workload(name: &str) -> Value {
 async fn sample(name: &str) -> Result<Sample> {
     match name {
         "sqlite_edit_persist_visible" => document_sample().await,
-        "job_cancel_close" => cancel_sample().await,
         "file_8mib_transfer_cancel_resume" => file_sample().await,
         "document_scale" => extended::document_scale().await,
         "sync_catchup" => extended::sync_catchup().await,

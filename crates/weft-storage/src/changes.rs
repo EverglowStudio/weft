@@ -21,6 +21,22 @@ struct PostgresChanges {
 }
 
 impl Changes {
+    /// Share the platform pool without creating another storage owner. Local
+    /// callers pair this invalidation source with their own committed wakeups.
+    pub async fn from_connection(
+        connection: &sea_orm::DatabaseConnection,
+    ) -> Result<Self, StoreError> {
+        #[cfg(all(feature = "postgres", not(target_arch = "wasm32")))]
+        {
+            use sea_orm::ConnectionTrait;
+            if connection.get_database_backend() == sea_orm::DbBackend::Postgres {
+                return Self::postgres(connection.get_postgres_connection_pool()).await;
+            }
+        }
+        let _ = connection;
+        Ok(Self::local())
+    }
+
     pub(crate) fn local() -> Self {
         Self {
             #[cfg(all(feature = "postgres", not(target_arch = "wasm32")))]

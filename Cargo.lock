@@ -3725,6 +3725,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "weft-ingest"
+version = "0.1.0"
+dependencies = [
+ "async-stream",
+ "blake3",
+ "futures",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "uuid",
+ "weft-core",
+ "weft-plugin-host",
+ "weft-plugin-sdk",
+ "weft-storage",
+]
+
+[[package]]
 name = "weft-media"
 version = "0.1.0"
 dependencies = [

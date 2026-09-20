@@ -1,0 +1,901 @@
+#![cfg(unix)]
+mod support;
+
+use std::{sync::atomic::AtomicUsize, time::Duration};
+use support::*;
+use weft_ingest::{Config, IngestRuntime, JobState};
+use weft_plugin_sdk::{CancellationToken, Server};
+use weft_storage::{items::LocalFileStatus, jobs::FailureKind};
+
+/// The very same test artifact is a real SDK/UDS provider subprocess. It never
+/// sees Store, CAS or Item publication; only the parent performs ingestion.
+#[test]
+#[ignore = "launched only by the process contract harness"]
+fn plugin_child() {
+    if let Some(path) = std::env::var_os("INGEST_FIXTURE_PID") {
+        std::fs::write(path, std::process::id().to_string()).unwrap();
+    }
+    let fixture = Fixture {
+        mode: std::env::var("INGEST_FIXTURE_MODE").unwrap(),
+        marker: std::env::var_os("INGEST_FIXTURE_MARKER").unwrap().into(),
+        resolutions: AtomicUsize::new(0),
+    };
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let listener =
+                tokio::net::UnixListener::bind(std::env::var_os("WEFT_PLUGIN_SOCKET").unwrap())
+                    .unwrap();
+            Server::new(fixture)
+                .unwrap()
+                .serve(listener, CancellationToken::new())
+                .await
+                .unwrap();
+        });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn process_bytes_reach_cas_item_and_ready_in_non_trove_namespace() {
+    let h = Harness::open("normal", WAIT, SIZE * 4).await;
+    let request = h.request("a").await;
+    let submitted = h.runtime.submit(request.clone()).await.unwrap();
+    assert_eq!(h.runtime.submit(request.clone()).await.unwrap(), submitted);
+    let completed = tokio::time::timeout(
+        WAIT,
+        h.runtime
+            .start(&request.key, h.plugin.clone(), b"private-context".to_vec())
+            .await
+            .unwrap()
+            .wait(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(completed.state, JobState::Completed);
+    assert_eq!(
+        (completed.published_files, completed.published_bytes),
+        (1, SIZE)
+    );
+    let target = h
+        .runtime
+        .jobs()
+        .targets(&request.key, "", 128)
+        .await
+        .unwrap()
+        .remove(0);
+    let id = target.item_id.as_ref().unwrap();
+    assert_eq!(uuid::Uuid::parse_str(id).unwrap().to_string(), *id);
+    let file = target.intent.unwrap().file.unwrap();
+    let path = h.files.ready_path(&file.hash).await.unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), bytes(0, SIZE as usize));
+    let fact = h
+        .store
+        .item_local_file(&request.space, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fact.status, LocalFileStatus::Ready);
+    assert_eq!(fact.verified_bytes, SIZE);
+    assert!(!fact.selected && fact.source_pairing_id.is_none());
+    assert_eq!(
+        h.runtime
+            .start(&request.key, h.plugin.clone(), Vec::new())
+            .await
+            .unwrap()
+            .wait()
+            .await
+            .unwrap(),
+        completed
+    );
+    assert_eq!(
+        std::fs::read_to_string(&h.marker)
+            .unwrap()
+            .lines()
+            .filter(|line| *line == "read")
+            .count(),
+        1
+    );
+    h.close(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn process_pages_deduplicate_targets_and_preserve_multiple_parents() {
+    let h = Harness::open("normal", WAIT, SIZE * 4).await;
+    let request = h.request("root").await;
+    h.runtime.submit(request.clone()).await.unwrap();
+    let completed = tokio::time::timeout(
+        WAIT,
+        h.runtime
+            .start(&request.key, h.plugin.clone(), Vec::new())
+            .await
+            .unwrap()
+            .wait(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(completed.state, JobState::Completed);
+    assert_eq!(
+        (
+            completed.targets,
+            completed.published_files,
+            completed.published_bytes
+        ),
+        (4, 2, SIZE * 2)
+    );
+    let targets = h
+        .runtime
+        .jobs()
+        .targets(&request.key, "", 128)
+        .await
+        .unwrap();
+    assert!(
+        targets
+            .iter()
+            .filter(|target| target.source.directory)
+            .all(|target| target.enumerated && target.cursor.is_empty())
+    );
+    let file = targets
+        .iter()
+        .find(|target| target.source.id == "a")
+        .unwrap();
+    let parents = h
+        .store
+        .item_parents(&request.space, file.item_id.as_deref().unwrap(), "", 128)
+        .await
+        .unwrap();
+    assert_eq!(parents.entries.len(), 2);
+    assert!(
+        parents
+            .entries
+            .iter()
+            .all(|entry| entry.edge.as_ref().unwrap().name == "a")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&h.marker)
+            .unwrap()
+            .lines()
+            .filter(|line| *line == "page")
+            .count(),
+        3
+    );
+    h.close(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_wait_joins_provider_and_writer_after_observer_is_dropped() {
+    let h = Harness::open("stall", WAIT, SIZE * 4).await;
+    let request = h.request("a").await;
+    h.runtime.submit(request.clone()).await.unwrap();
+    drop(
+        h.runtime
+            .start(&request.key, h.plugin.clone(), Vec::new())
+            .await
+            .unwrap(),
+    );
+    until_event(&h.marker, "stalled").await;
+    let state = tokio::time::timeout(WAIT, h.runtime.cancel_and_wait(&request.key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.state, JobState::Cancelled);
+    assert_eq!(state.published_files, 0);
+    assert!(
+        std::fs::read_to_string(&h.marker)
+            .unwrap()
+            .lines()
+            .any(|line| line == "read-closed")
+    );
+    assert!(
+        h.runtime
+            .start(&request.key, h.plugin.clone(), Vec::new())
+            .await
+            .is_err()
+    );
+    assert!(
+        h.store
+            .item_children(&request.space, None, "", 128)
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    h.close(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abandoned_cancel_and_close_observers_retain_sql_and_cleanup_joins() {
+    let h = Harness::open("stall", WAIT, SIZE * 4).await;
+    let request = h.request("a").await;
+    h.runtime.submit(request.clone()).await.unwrap();
+    drop(
+        h.runtime
+            .start(&request.key, h.plugin.clone(), Vec::new())
+            .await
+            .unwrap(),
+    );
+    until_event(&h.marker, "stalled").await;
+    // Hold the actual SQLite writer connection so neither withdrawal nor the
+    // worker's final pause can finish before their observers are dropped.
+    let held = h.runtime.jobs().begin().await.unwrap();
+    let mut cancel = Box::pin(h.runtime.cancel_and_wait(&request.key));
+    assert!(futures::poll!(cancel.as_mut()).is_pending());
+    drop(cancel);
+    let mut close = Box::pin(h.runtime.close());
+    assert!(futures::poll!(close.as_mut()).is_pending());
+    drop(close);
+    held.rollback().await.unwrap();
+    tokio::time::timeout(WAIT, h.runtime.close())
+        .await
+        .unwrap()
+        .unwrap();
+    let state = h.runtime.jobs().query(&request.key).await.unwrap();
+    assert_eq!(
+        (state.state, state.published_files),
+        (JobState::Cancelled, 0)
+    );
+    assert!(
+        std::fs::read_to_string(&h.marker)
+            .unwrap()
+            .lines()
+            .any(|line| line == "read-closed")
+    );
+    assert!(
+        std::fs::read_dir(h.root.path().join("staging"))
+            .unwrap()
+            .all(|entry| entry.unwrap().file_name() == "writer.lock")
+    );
+    h.close(false).await;
+}
+
+async fn failed_download_withdrawal_reclaims_budget(reject_first_cleanup: bool) {
+    let h = Harness::open("late-error", WAIT, SIZE).await;
+    let request = h.request("a").await;
+    h.runtime.submit(request.clone()).await.unwrap();
+    let failed = tokio::time::timeout(
+        WAIT,
+        h.runtime
+            .start(&request.key, h.plugin.clone(), Vec::new())
+            .await
+            .unwrap()
+            .wait(),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    let before = h.runtime.jobs().query(&request.key).await.unwrap();
+    assert_eq!(
+        (before.state, before.published_files),
+        (JobState::Failed, 0)
+    );
+    assert!(before.failure.is_some());
+    let target = h
+        .runtime
+        .jobs()
+        .targets(&request.key, "", 128)
+        .await
+        .unwrap()
+        .remove(0);
+    let stage = h
+        .root
+        .path()
+        .join("staging")
+        .join(target.stage_name.as_ref().unwrap());
+    assert!(stage.metadata().unwrap().len() > 0);
+    assert!(target.intent.is_none() && target.item_id.is_none());
+    until_event(&h.marker, "read-closed").await;
+
+    if reject_first_cleanup {
+        // The failed writer is joined. Replace only its test-owned scratch with
+        // a directory to make real filesystem cleanup fail deterministically.
+        std::fs::remove_file(&stage).unwrap();
+        std::fs::create_dir(&stage).unwrap();
+    }
+    let cancelled = tokio::time::timeout(WAIT, h.runtime.cancel_and_wait(&request.key))
+        .await
+        .unwrap()
+        .unwrap_err();
+    if reject_first_cleanup {
+        let weft_ingest::Error::Cleanup { cause, cleanup } = &cancelled else {
+            panic!("withdrawal must retain the business and cleanup errors");
+        };
+        assert_eq!(format!("{cause:?}"), format!("{failed:?}"));
+        assert!(matches!(
+            cleanup.as_ref(),
+            weft_ingest::Error::Invalid("staging entry is not a regular file")
+        ));
+        assert!(stage.is_dir());
+        std::fs::remove_dir(&stage).unwrap();
+    } else {
+        assert_eq!(format!("{cancelled:?}"), format!("{failed:?}"));
+        assert!(!stage.exists());
+    }
+
+    // A finished failed cancellation is not an immutable cached answer: a new
+    // call retries cleanup, while its already-observed errors remain errors.
+    let retried = tokio::time::timeout(WAIT, h.runtime.cancel_and_wait(&request.key))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(format!("{retried:?}"), format!("{cancelled:?}"));
+    let withdrawn = h.runtime.jobs().query(&request.key).await.unwrap();
+    assert_eq!(
+        (withdrawn.state, withdrawn.published_files),
+        (JobState::Cancelled, 0)
+    );
+    assert_eq!(withdrawn.failure, before.failure);
+    assert!(
+        h.store
+            .item_children(&request.space, None, "", 128)
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    assert!(
+        std::fs::read_dir(h.root.path().join("staging"))
+            .unwrap()
+            .all(|entry| entry.unwrap().file_name() == "writer.lock")
+    );
+
+    // One file exhausts the configured reservation budget. Another real read
+    // can complete only if withdrawal released that reservation in this runtime.
+    let _ = tokio::time::timeout(WAIT, h.host.remove("ingest-fixture"))
+        .await
+        .unwrap();
+    let plugin = register(&h.host, "normal", &h.marker).await;
+    let next = h.request("a").await;
+    h.runtime.submit(next.clone()).await.unwrap();
+    let completed = tokio::time::timeout(
+        WAIT,
+        h.runtime
+            .start(&next.key, plugin, Vec::new())
+            .await
+            .unwrap()
+            .wait(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        (
+            completed.state,
+            completed.published_files,
+            completed.published_bytes
+        ),
+        (JobState::Completed, 1, SIZE)
+    );
+    let target = h
+        .runtime
+        .jobs()
+        .targets(&next.key, "", 128)
+        .await
+        .unwrap()
+        .remove(0);
+    let fact = h
+        .store
+        .item_local_file(&next.space, target.item_id.as_ref().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (fact.status, fact.verified_bytes),
+        (LocalFileStatus::Ready, SIZE)
+    );
+    let closed = tokio::time::timeout(WAIT, h.runtime.close())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(format!("{closed:?}"), format!("{failed:?}"));
+    h.close(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_provider_withdrawal_reclaims_staging_and_preserves_failure() {
+    failed_download_withdrawal_reclaims_budget(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_withdrawal_cleanup_can_retry_without_discarding_errors() {
+    failed_download_withdrawal_reclaims_budget(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropped_submit_observer_keeps_close_waiting_for_occupied_connection() {
+    let h = Harness::open("normal", WAIT, SIZE).await;
+    let request = h.request("a").await;
+    // Store has one SQLite connection. Keep it checked out in an actual writer
+    // transaction until submit and close have both been observed as pending.
+    let held = h.runtime.jobs().begin().await.unwrap();
+    let mut submit = Box::pin(h.runtime.submit(request.clone()));
+    assert!(futures::poll!(submit.as_mut()).is_pending());
+    drop(submit);
+    let mut close = Box::pin(h.runtime.close());
+    assert!(futures::poll!(close.as_mut()).is_pending());
+    drop(close);
+    assert!(matches!(
+        h.runtime.submit(request.clone()).await,
+        Err(weft_ingest::Error::Closed)
+    ));
+    held.rollback().await.unwrap();
+    tokio::time::timeout(WAIT, h.runtime.close())
+        .await
+        .unwrap()
+        .unwrap();
+    let stored = h.runtime.jobs().query(&request.key).await.unwrap();
+    assert_eq!(stored.request, request);
+    assert_eq!(
+        (stored.state, stored.attempt, stored.published_files),
+        (JobState::Pending, 0, 0)
+    );
+    assert!(
+        !h.marker.exists(),
+        "submission must not schedule provider work"
+    );
+    h.close(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropped_submit_failure_survives_external_writer_lock_and_repeated_close() {
+    use weft_storage::sea_orm::{
+        ConnectionTrait,
+        sea_query::{Alias, Table},
+    };
+
+    let h = Harness::open("normal", WAIT, SIZE).await;
+    let request = h.request("a").await;
+    let original = h.runtime.submit(request.clone()).await.unwrap();
+    let pending = h.request("a").await;
+    let blocker = weft_storage::Store::open(&format!(
+        "sqlite:{}",
+        h.root.path().join("jobs.db").display()
+    ))
+    .await
+    .unwrap();
+    let blocker_jobs = weft_storage::jobs::JobStore::new(&blocker);
+    let held = blocker_jobs.begin().await.unwrap();
+    // Remove only this temporary database's quota table behind an independent
+    // writer lock. The admitted submit cannot discover the real SQL error
+    // until that lock commits; previously committed jobs remain queryable.
+    held.execute(Table::drop().table(Alias::new("weft_ingest_quota")))
+        .await
+        .unwrap();
+    let mut submit = Box::pin(h.runtime.submit(pending.clone()));
+    assert!(futures::poll!(submit.as_mut()).is_pending());
+    drop(submit);
+    let mut close = Box::pin(h.runtime.close());
+    assert!(futures::poll!(close.as_mut()).is_pending());
+    drop(close);
+    held.commit().await.unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            tokio::time::timeout(WAIT, h.runtime.close()).await.unwrap(),
+            Err(weft_ingest::Error::Job(
+                weft_storage::jobs::JobError::Database(_)
+            ))
+        ));
+    }
+    assert_eq!(
+        h.runtime.jobs().query(&request.key).await.unwrap(),
+        original
+    );
+    assert!(matches!(
+        h.runtime.jobs().query(&pending.key).await,
+        Err(weft_storage::jobs::JobError::NotFound)
+    ));
+    assert!(
+        !h.marker.exists(),
+        "failed submit must not schedule provider work"
+    );
+    drop(blocker_jobs);
+    blocker.close().await.unwrap();
+    h.close(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn close_pauses_then_reopen_requires_explicit_context_and_attempt() {
+    let h = Harness::open("stall", WAIT, SIZE * 4).await;
+    let request = h.request("a").await;
+    h.runtime.submit(request.clone()).await.unwrap();
+    drop(
+        h.runtime
+            .start(&request.key, h.plugin.clone(), b"first-route".to_vec())
+            .await
+            .unwrap(),
+    );
+    until_event(&h.marker, "stalled").await;
+    tokio::time::timeout(WAIT, h.runtime.close())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        h.runtime.jobs().query(&request.key).await.unwrap().state,
+        JobState::Paused
+    );
+    h.host.remove("ingest-fixture").await.unwrap();
+    let plugin = register(&h.host, "normal", &h.marker).await;
+    let resumed = IngestRuntime::open(
+        h.store.clone(),
+        h.files.clone(),
+        h.root.path().join("staging"),
+        Config {
+            lease_ms: 3_000,
+            call_timeout: WAIT,
+            max_staging_bytes: SIZE * 4,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(resumed.jobs().query(&request.key).await.unwrap().attempt, 1);
+    let completed = tokio::time::timeout(
+        WAIT,
+        resumed
+            .start(&request.key, plugin, b"explicit-new-route".to_vec())
+            .await
+            .unwrap()
+            .wait(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(completed.attempt, 2);
+    assert_eq!(
+        (completed.state, completed.published_files),
+        (JobState::Completed, 1)
+    );
+    resumed.close().await.unwrap();
+    drop(resumed);
+    h.close(false).await;
+}
+
+async fn fails_without_publication(
+    mode: &str,
+    timeout: Duration,
+    budget: u64,
+    expected: FailureKind,
+) {
+    let h = Harness::open(mode, timeout, budget).await;
+    let request = h.request("a").await;
+    h.runtime.submit(request.clone()).await.unwrap();
+    let result = tokio::time::timeout(
+        WAIT,
+        h.runtime
+            .start(
+                &request.key,
+                h.plugin.clone(),
+                b"secret-context-must-not-persist".to_vec(),
+            )
+            .await
+            .unwrap()
+            .wait(),
+    )
+    .await
+    .unwrap();
+    assert!(result.is_err());
+    let failed = h.runtime.jobs().query(&request.key).await.unwrap();
+    assert_eq!(
+        (failed.state, failed.published_files),
+        (JobState::Failed, 0)
+    );
+    let failure = failed.failure.unwrap();
+    if mode == "crash" {
+        // A broken transport or its Cancel cleanup can reach the caller before
+        // the supervisor reports the exit. Verify the actual reaped status as
+        // well as the durable failure, independently of that ordering.
+        assert!(matches!(
+            failure.kind,
+            FailureKind::Provider | FailureKind::Route
+        ));
+        assert!(matches!(
+            tokio::time::timeout(WAIT, h.plugin.wait_exit()).await.unwrap(),
+            Err(weft_plugin_host::Error::Crashed(status)) if status.code() == Some(73)
+        ));
+    } else {
+        assert_eq!(failure.kind, expected);
+    }
+    assert!(!failure.detail.contains("secret-context"));
+    assert!(
+        h.store
+            .item_children(&request.space, None, "", 128)
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    h.close(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changed_version_never_mixes_bytes_or_publishes() {
+    fails_without_publication("changed", WAIT, SIZE * 4, FailureKind::SourceChanged).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn truncated_stream_requires_completion_and_clean_connect_eos() {
+    // SDK data-loss errors are delivered as RPC errors; no quarantine claim is
+    // made for this P05 P2 branch. Ingest still cannot prepare or publish them.
+    fails_without_publication("truncated", WAIT, SIZE * 4, FailureKind::Provider).await;
+    fails_without_publication("late-error", WAIT, SIZE * 4, FailureKind::Provider).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timeout_and_process_crash_fail_queryably_without_ready() {
+    fails_without_publication(
+        "stall",
+        Duration::from_millis(150),
+        SIZE * 4,
+        FailureKind::Provider,
+    )
+    .await;
+    fails_without_publication("crash", WAIT, SIZE * 4, FailureKind::Provider).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn authentication_and_staging_capacity_are_queryable_without_context() {
+    fails_without_publication("auth", WAIT, SIZE * 4, FailureKind::Authentication).await;
+    fails_without_publication("normal", WAIT, SIZE - 1, FailureKind::Capacity).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_bounds_active_and_waiting_jobs_and_close_drains_abandoned_handles() {
+    let h = Harness::open("stall", WAIT, SIZE * 10).await;
+    let mut running = Vec::new();
+    for _ in 0..weft_plugin_sdk::HOST_SLOTS {
+        let request = h.request("a").await;
+        h.runtime.submit(request.clone()).await.unwrap();
+        drop(
+            h.runtime
+                .start(&request.key, h.plugin.clone(), Vec::new())
+                .await
+                .unwrap(),
+        );
+        running.push(request.key);
+    }
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let mut all_running = true;
+            for key in &running {
+                all_running &=
+                    h.runtime.jobs().query(key).await.unwrap().state == JobState::Running;
+            }
+            if all_running {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut queued = Vec::new();
+    for _ in 0..weft_plugin_sdk::MAX_QUEUED {
+        let request = h.request("a").await;
+        h.runtime.submit(request.clone()).await.unwrap();
+        drop(
+            h.runtime
+                .start(&request.key, h.plugin.clone(), Vec::new())
+                .await
+                .unwrap(),
+        );
+        queued.push(request.key);
+    }
+    let extra = h.request("a").await;
+    h.runtime.submit(extra.clone()).await.unwrap();
+    assert!(matches!(
+        h.runtime
+            .start(&extra.key, h.plugin.clone(), Vec::new())
+            .await,
+        Err(weft_ingest::Error::Capacity)
+    ));
+    tokio::time::timeout(WAIT, h.runtime.close())
+        .await
+        .unwrap()
+        .unwrap();
+    for key in running {
+        let state = h.runtime.jobs().query(&key).await.unwrap();
+        assert_eq!((state.state, state.published_files), (JobState::Paused, 0));
+    }
+    for key in queued {
+        let state = h.runtime.jobs().query(&key).await.unwrap();
+        assert_eq!((state.state, state.attempt), (JobState::Pending, 0));
+    }
+    h.close(false).await;
+}
+
+#[test]
+#[ignore = "abrupt-stop subprocess, launched only by its recovery contract"]
+fn ingest_worker_child() {
+    let root = std::path::PathBuf::from(std::env::var_os("INGEST_WORKER_ROOT").unwrap());
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let store = std::sync::Arc::new(
+                weft_storage::Store::open(&format!("sqlite:{}", root.join("state.db").display()))
+                    .await
+                    .unwrap(),
+            );
+            let files = std::sync::Arc::new(weft_core::managed_files::ManagedFiles::new(
+                weft_core::files::FileStore::open(root.join("cas")).unwrap(),
+            ));
+            let host = weft_plugin_host::Host::new();
+            let plugin = register(&host, "stall", &root.join("events")).await;
+            let runtime = IngestRuntime::open(
+                store.clone(),
+                files,
+                root.join("staging"),
+                Config {
+                    lease_ms: 1_000,
+                    call_timeout: WAIT,
+                    max_staging_bytes: SIZE * 4,
+                },
+            )
+            .await
+            .unwrap();
+            let request = weft_ingest::SubmitJob {
+                key: weft_ingest::JobKey {
+                    namespace: "abrupt-stop".into(),
+                    command_id: "one".into(),
+                },
+                target_node: store.identity().await.unwrap(),
+                plugin_id: "ingest-fixture".into(),
+                artifact: "v1".into(),
+                space: weft_storage::items::ItemSpaceKey {
+                    app_id: "aster".into(),
+                    workspace_id: "abrupt-stop".into(),
+                },
+                parent_item_id: None,
+                source: "root".into(),
+                name: "root".into(),
+                max_file_bytes: SIZE * 2,
+            };
+            runtime.submit(request.clone()).await.unwrap();
+            runtime
+                .start(&request.key, plugin, Vec::new())
+                .await
+                .unwrap()
+                .wait()
+                .await
+                .unwrap();
+            panic!("parent must terminate the stalled worker process");
+        });
+}
+
+struct OrphanProvider(std::path::PathBuf);
+impl Drop for OrphanProvider {
+    fn drop(&mut self) {
+        // The abruptly killed worker cannot supervise its child. This fixture
+        // owns the exact PID recorded by that child, not a name/process search.
+        if let Ok(pid) = std::fs::read_to_string(&self.0)
+            && let Ok(pid) = pid.parse::<u32>()
+        {
+            let _ = std::process::Command::new("/bin/kill")
+                .arg("-KILL")
+                .arg(pid.to_string())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn killed_ingest_process_reopens_durable_frontier_and_resumes_explicitly() {
+    let root = tempfile::tempdir().unwrap();
+    let orphan = OrphanProvider(root.path().join("events.pid"));
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "ingest_worker_child", "--ignored", "--nocapture"])
+        .env("INGEST_WORKER_ROOT", root.path())
+        .stdout(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    until_event(&root.path().join("events"), "stalled").await;
+    child.kill().await.unwrap();
+    assert!(!child.wait().await.unwrap().success());
+    // The parent fixture reaps the supervised worker; the OS reaps its orphan
+    // provider after this exact recorded PID is terminated.
+    drop(orphan);
+    let store = std::sync::Arc::new(
+        weft_storage::Store::open(&format!(
+            "sqlite:{}",
+            root.path().join("state.db").display()
+        ))
+        .await
+        .unwrap(),
+    );
+    let jobs = weft_ingest::JobStore::new(&store);
+    let key = weft_ingest::JobKey {
+        namespace: "abrupt-stop".into(),
+        command_id: "one".into(),
+    };
+    let old = jobs.query(&key).await.unwrap();
+    assert_eq!(
+        (old.state, old.attempt, old.published_files),
+        (JobState::Running, 1, 0)
+    );
+    assert!(old.root_target.is_some());
+    let frontier = jobs.targets(&key, "", 128).await.unwrap();
+    let root_target = frontier
+        .iter()
+        .find(|target| target.source.id == "root")
+        .unwrap();
+    assert_eq!(root_target.cursor, vec![1]);
+    assert!(!root_target.enumerated && root_target.item_id.is_some());
+    assert_eq!(frontier.len(), 3);
+    let files = std::sync::Arc::new(weft_core::managed_files::ManagedFiles::new(
+        weft_core::files::FileStore::open(root.path().join("cas")).unwrap(),
+    ));
+    let host = weft_plugin_host::Host::new();
+    let plugin = register(&host, "normal", &root.path().join("resumed-events")).await;
+    let runtime = IngestRuntime::open(
+        store.clone(),
+        files.clone(),
+        root.path().join("staging"),
+        Config {
+            lease_ms: 3_000,
+            call_timeout: WAIT,
+            max_staging_bytes: SIZE * 4,
+        },
+    )
+    .await
+    .unwrap();
+    // Runtime open is passive. This driver explicitly retries admission until
+    // the dead process's database-clock lease has naturally expired.
+    assert_eq!(jobs.query(&key).await.unwrap().attempt, 1);
+    let complete = tokio::time::timeout(WAIT, async {
+        loop {
+            let result = runtime
+                .start(&key, plugin.clone(), b"fresh-explicit-route".to_vec())
+                .await
+                .unwrap()
+                .wait()
+                .await;
+            match result {
+                Ok(result) => break result,
+                Err(weft_ingest::Error::Job(weft_storage::jobs::JobError::LeaseLost)) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await
+                }
+                Err(error) => panic!("unexpected recovery error: {error}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        (complete.state, complete.attempt, complete.published_files),
+        (JobState::Completed, 2, 2)
+    );
+    let target = jobs
+        .targets(&key, "", 128)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|target| target.source.id == "a")
+        .unwrap();
+    let fact = store
+        .item_local_file(&complete.request.space, target.item_id.as_deref().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (fact.status, fact.verified_bytes),
+        (LocalFileStatus::Ready, SIZE)
+    );
+    runtime.close().await.unwrap();
+    host.close().await.unwrap();
+    files.close().await.unwrap();
+    drop(runtime);
+    drop(files);
+    drop(jobs);
+    std::sync::Arc::try_unwrap(store)
+        .ok()
+        .expect("recovery users drained")
+        .close()
+        .await
+        .unwrap();
+}
