@@ -177,34 +177,55 @@ async fn create(owner: &Owner, space: &ItemSpaceKey, count: usize) -> Vec<ItemBo
 }
 async fn organization(source: &Owner, destination: &Owner, space: &ItemSpaceKey) {
     let mut after = 0;
+    let mut epoch = None;
     loop {
         let page = source
             .item_page(PageItems {
                 space: space.clone(),
+                epoch: epoch.clone(),
                 after,
-                limit: MAX_ITEM_IMPORT_BATCHES as u32,
+                limit: MAX_ITEM_PAGE,
             })
             .await
             .unwrap();
-        if page.entries.is_empty() {
-            break;
+        epoch = Some(page.state.epoch.clone());
+        for entry in page.entries {
+            let result = destination
+                .item_receive_manifest(ReceiveItemManifest {
+                    space: space.clone(),
+                    manifest: entry.manifest.clone(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(result.receipts.len(), 1);
+            let mut receipt = result.receipts[0].clone();
+            for part in &entry.manifest.parts {
+                for offset in (0..part.bytes).step_by(MAX_ITEM_FRAGMENT_CHUNK_BYTES) {
+                    let chunk = source
+                        .item_fragment(GetItemFragment {
+                            space: space.clone(),
+                            batch_id: entry.batch_id.clone(),
+                            doc_id: part.doc_id.clone(),
+                            offset,
+                        })
+                        .await
+                        .unwrap()
+                        .expect("source organization fragment");
+                    let ack = destination
+                        .item_receive_fragment(ReceiveItemFragment {
+                            space: space.clone(),
+                            chunk,
+                        })
+                        .await
+                        .unwrap();
+                    assert!(ack.durable);
+                    receipt = ack.operation.expect("persisted manifest");
+                }
+            }
+            assert!(receipt.durable && receipt.applied);
         }
-        destination
-            .item_import(ImportItems {
-                space: space.clone(),
-                entries: page
-                    .entries
-                    .into_iter()
-                    .map(|e| ItemImport {
-                        batch_id: e.batch_id,
-                        bytes: e.bytes,
-                    })
-                    .collect(),
-            })
-            .await
-            .unwrap();
         after = page.through;
-        if after == page.state.head {
+        if !page.has_more {
             break;
         }
     }
@@ -664,7 +685,7 @@ async fn http_hot_body_yields_each_page_to_history_and_watch_leases_are_bounded(
     let priority_keys: Vec<_> = (0..MAX_ITEM_BODY_HEADS)
         .map(|i| ItemBodyKey {
             space: space.clone(),
-            item_id: format!("{i}@999"),
+            item_id: uuid::Uuid::from_u128(i as u128 + 1).to_string(),
         })
         .collect();
     let full = local.item_body_activity(priority_keys.clone()).unwrap();
@@ -672,7 +693,7 @@ async fn http_hot_body_yields_each_page_to_history_and_watch_leases_are_bounded(
         local
             .item_body_activity(vec![ItemBodyKey {
                 space: space.clone(),
-                item_id: "9999@999".into()
+                item_id: uuid::Uuid::from_u128(9999).to_string()
             }])
             .is_err()
     );

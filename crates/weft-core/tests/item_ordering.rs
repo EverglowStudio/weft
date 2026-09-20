@@ -118,6 +118,7 @@ fn create(id: &str) -> ItemMutation {
 
 fn link(id: &str, parent: ItemRef, child: ItemRef, order: ItemOrderTarget) -> ItemMutation {
     ItemMutation::Link {
+        name: id.into(),
         temp_id: id.into(),
         parent,
         child,
@@ -230,13 +231,18 @@ async fn raw_page(client: &Client, space: &ItemSpaceKey, after: u64) -> ItemRawP
     let page = client
         .item_page(PageItems {
             space: space.clone(),
+            epoch: Some(client.item_state(space.clone()).await.unwrap().epoch),
             after,
             limit: MAX_ITEM_IMPORT_BATCHES as u32,
         })
         .await
         .unwrap();
     assert_eq!(page.through, page.state.head);
-    assert!(page.entries.iter().all(|batch| !batch.bytes.is_empty()));
+    assert!(
+        page.entries
+            .iter()
+            .all(|batch| !batch.manifest.parts.is_empty())
+    );
     page
 }
 
@@ -660,7 +666,7 @@ async fn paired_offline_reorders_preserve_raw_positions_and_converge_in_sql() {
     let batches = |page: ItemRawPage| {
         page.entries
             .into_iter()
-            .map(|batch| (batch.batch_id, batch.bytes))
+            .map(|batch| (batch.batch_id, batch.manifest))
             .collect::<BTreeMap<_, _>>()
     };
     let left_batches = batches(raw_page(&client, &space, 0).await);
@@ -668,7 +674,7 @@ async fn paired_offline_reorders_preserve_raw_positions_and_converge_in_sql() {
     assert_eq!(left_batches.len(), 3);
     assert_eq!(left_batches, right_batches);
     for batch in left_raw.entries.into_iter().chain(right_raw.entries) {
-        assert_eq!(left_batches[&batch.batch_id], batch.bytes);
+        assert_eq!(left_batches[&batch.batch_id], batch.manifest);
     }
     assert!(close_client(&client).await);
     close_owner(&local).await;

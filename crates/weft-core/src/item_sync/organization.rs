@@ -1,0 +1,712 @@
+//! Durable manifest replay and a separate bounded sweep of the persistent inbox.
+use crate::{ConnectError, client::Client, items::*, proto::weft::items::v1::PeerStatus};
+use futures::{StreamExt, stream::BoxStream};
+use std::time::Duration;
+use tokio::sync::watch;
+use uniffi_core::async_runtime::CancellationToken;
+use weft_storage::pairings::PairingRecord;
+
+const ROUND_MANIFESTS: u32 = 16;
+const ROUND_PENDING: u32 = 16;
+const ROUND_CHUNKS: usize = 64;
+const ROUND_DEPENDENCIES: usize = 16;
+
+enum SyncClient {
+    Local(ItemAccess),
+    Remote(Client),
+}
+macro_rules! dispatch {
+    ($name:ident, $request:ty, $response:ty) => {
+        async fn $name(&self, request: $request) -> Result<$response, ConnectError> {
+            match self {
+                Self::Local(v) => v.$name(request).await,
+                Self::Remote(v) => v.$name(request).await,
+            }
+        }
+    };
+}
+impl SyncClient {
+    dispatch!(item_state, ItemSpaceKey, ItemSpaceState);
+    dispatch!(item_page, PageItems, ItemRawPage);
+    dispatch!(item_manifest, GetItemManifest, Option<ItemManifest>);
+    dispatch!(item_fragment, GetItemFragment, Option<ItemFragmentChunk>);
+    dispatch!(item_receive_manifest, ReceiveItemManifest, ItemImportResult);
+    dispatch!(
+        item_receive_fragment,
+        ReceiveItemFragment,
+        ItemFragmentReceipt
+    );
+    dispatch!(item_pending, PendingItems, ItemPendingPage);
+    dispatch!(item_recover, RecoverItems, ItemSpaceState);
+}
+
+#[derive(Default)]
+struct Cursor {
+    binding: Option<(String, u64, String, u64)>,
+    through: u64,
+    pending_after: String,
+}
+impl Cursor {
+    fn bind(
+        &mut self,
+        source: &ItemSpaceState,
+        destination: &ItemSpaceState,
+    ) -> Result<(), ConnectError> {
+        let binding = (
+            source.epoch.clone(),
+            source.peer_id,
+            destination.epoch.clone(),
+            destination.peer_id,
+        );
+        if let Some(old) = &self.binding {
+            if old.0 == binding.0 && old.2 == binding.2 && *old != binding {
+                return Err(invalid(
+                    "organization replica changed inside a database epoch",
+                ));
+            }
+        }
+        if self.binding.as_ref() != Some(&binding) {
+            self.through = 0;
+            self.pending_after.clear();
+            self.binding = Some(binding);
+        }
+        if self.through > source.head {
+            return Err(invalid("organization journal moved backwards"));
+        }
+        Ok(())
+    }
+}
+
+fn invalid(message: &'static str) -> ConnectError {
+    ConnectError::data_loss(message)
+}
+
+fn validate_state(key: &ItemSpaceKey, value: &ItemSpaceState) -> Result<(), ConnectError> {
+    if &value.key != key
+        || uuid::Uuid::parse_str(&value.epoch).is_err()
+        || value.change_head > value.head
+        || value.applied_version.len() > MAX_SPACE_PEERS
+        || value
+            .applied_version
+            .iter()
+            .any(|v| v.counter == 0 || v.counter > i32::MAX as u32)
+        || value
+            .applied_version
+            .windows(2)
+            .any(|v| v[0].peer_id >= v[1].peer_id)
+    {
+        return Err(invalid("organization state context mismatch"));
+    }
+    Ok(())
+}
+
+fn same_database(expected: &ItemSpaceState, actual: &ItemSpaceState) -> Result<(), ConnectError> {
+    validate_state(&expected.key, actual)?;
+    if actual.epoch != expected.epoch
+        || actual.peer_id != expected.peer_id
+        || actual.head < expected.head
+        || actual.change_head < expected.change_head
+    {
+        return Err(invalid("organization database changed during transfer"));
+    }
+    Ok(())
+}
+
+fn manifest_context(
+    key: &ItemSpaceKey,
+    batch: &str,
+    manifest: &ItemManifest,
+) -> Result<(), ConnectError> {
+    if &manifest.space != key
+        || manifest.batch_id != batch
+        || manifest.schema_version != ITEM_ORGANIZATION_SCHEMA_VERSION
+    {
+        return Err(invalid("organization manifest context mismatch"));
+    }
+    Ok(())
+}
+
+// This checks a published manifest's receipt, not an arbitrary command receipt.
+// Local no-op commands have sequence zero and never enter journal transport.
+fn verify_manifest_receipt(
+    state: &ItemSpaceState,
+    batch: &str,
+    receipt: &ItemBatchReceipt,
+) -> Result<(), ConnectError> {
+    if receipt.batch_id != batch
+        || receipt.sequence == 0
+        || receipt.sequence > state.head
+        || (receipt.applied && !receipt.durable)
+    {
+        return Err(invalid(
+            "organization receipt does not match the persisted manifest",
+        ));
+    }
+    Ok(())
+}
+
+fn manifest_ack(
+    destination: &ItemSpaceState,
+    batch: &str,
+    response: &ItemImportResult,
+) -> Result<(), ConnectError> {
+    same_database(destination, &response.state)?;
+    if response.receipts.len() != 1 {
+        return Err(invalid(
+            "organization manifest acknowledgment is incomplete",
+        ));
+    }
+    // A successful ReceiveManifest transaction persists the manifest even when
+    // receipt.durable is false because some blocks have not arrived yet.
+    verify_manifest_receipt(&response.state, batch, &response.receipts[0])
+}
+
+fn fragment_ack(
+    destination: &ItemSpaceState,
+    chunk: &ItemFragmentChunk,
+    response: &ItemFragmentReceipt,
+) -> Result<(), ConnectError> {
+    same_database(destination, &response.state)?;
+    if !response.durable
+        || response.batch_id != chunk.batch_id
+        || response.doc_id != chunk.doc_id
+        || response.offset != chunk.offset
+    {
+        return Err(invalid("organization block acknowledgment is incomplete"));
+    }
+    let operation = response
+        .operation
+        .as_ref()
+        .ok_or_else(|| invalid("organization manifest receipt is missing"))?;
+    verify_manifest_receipt(&response.state, &chunk.batch_id, operation)
+}
+
+fn record_receipt(receipt: &ItemBatchReceipt, publish: &watch::Sender<PeerStatus>) {
+    if receipt.durable && !receipt.duplicate {
+        publish.send_modify(|v| v.durable_batches = v.durable_batches.saturating_add(1));
+    }
+}
+
+fn validate_page(
+    source: &ItemSpaceState,
+    after: u64,
+    page: &ItemRawPage,
+) -> Result<(), ConnectError> {
+    same_database(source, &page.state)?;
+    if page.entries.is_empty()
+        || page.entries.len() > ROUND_MANIFESTS as usize
+        || page.through > page.state.head
+        || page.has_more != (page.through < page.state.head)
+    {
+        return Err(invalid("organization manifest page did not advance"));
+    }
+    let mut previous = after;
+    for entry in &page.entries {
+        if previous.checked_add(1) != Some(entry.sequence) {
+            return Err(invalid("organization journal sequence is discontinuous"));
+        }
+        manifest_context(&source.key, &entry.batch_id, &entry.manifest)?;
+        previous = entry.sequence;
+    }
+    if previous != page.through {
+        return Err(invalid("organization page cursor skips entries"));
+    }
+    Ok(())
+}
+
+async fn copy_manifests(
+    source: &SyncClient,
+    destination: &SyncClient,
+    state: &ItemSpaceState,
+    target: &ItemSpaceState,
+    cursor: &mut Cursor,
+    publish: &watch::Sender<PeerStatus>,
+) -> Result<bool, ConnectError> {
+    if cursor.through == state.head {
+        return Ok(false);
+    }
+    let page = source
+        .item_page(PageItems {
+            space: state.key.clone(),
+            epoch: Some(state.epoch.clone()),
+            after: cursor.through,
+            limit: ROUND_MANIFESTS,
+        })
+        .await?;
+    validate_page(state, cursor.through, &page)?;
+    for entry in page.entries {
+        let ack = destination
+            .item_receive_manifest(ReceiveItemManifest {
+                space: state.key.clone(),
+                manifest: entry.manifest,
+            })
+            .await?;
+        manifest_ack(target, &entry.batch_id, &ack)?;
+        record_receipt(&ack.receipts[0], publish);
+        // Only a verified successful SQL acceptance moves this optimization cursor.
+        // An absent ACK replays the manifest; block progress lives in the inbox.
+        cursor.through = entry.sequence;
+    }
+    Ok(true)
+}
+
+fn validate_pending(after: &str, page: &ItemPendingPage) -> Result<(), ConnectError> {
+    if page.entries.len() > ROUND_PENDING as usize || (page.has_more && page.entries.is_empty()) {
+        return Err(invalid("organization pending page is invalid"));
+    }
+    let mut previous = after;
+    for entry in &page.entries {
+        if entry.batch_id.as_str() <= previous || uuid::Uuid::parse_str(&entry.batch_id).is_err() {
+            return Err(invalid("organization pending page did not advance"));
+        }
+        previous = &entry.batch_id;
+    }
+    if previous != page.through {
+        return Err(invalid("organization pending cursor skips entries"));
+    }
+    Ok(())
+}
+
+async fn request_manifest(
+    source: &SyncClient,
+    destination: &SyncClient,
+    target: &ItemSpaceState,
+    batch_id: &str,
+    publish: &watch::Sender<PeerStatus>,
+) -> Result<bool, ConnectError> {
+    let Some(manifest) = source
+        .item_manifest(GetItemManifest {
+            space: target.key.clone(),
+            batch_id: batch_id.into(),
+        })
+        .await?
+    else {
+        return Ok(false);
+    };
+    manifest_context(&target.key, batch_id, &manifest)?;
+    let ack = destination
+        .item_receive_manifest(ReceiveItemManifest {
+            space: target.key.clone(),
+            manifest,
+        })
+        .await?;
+    manifest_ack(target, batch_id, &ack)?;
+    record_receipt(&ack.receipts[0], publish);
+    Ok(!ack.receipts[0].duplicate)
+}
+
+fn verify_chunk(
+    manifest: &ItemManifest,
+    part: &ItemFragmentMeta,
+    offset: u32,
+    chunk: &ItemFragmentChunk,
+) -> Result<(), ConnectError> {
+    let remaining =
+        part.bytes
+            .checked_sub(offset)
+            .ok_or_else(|| invalid("organization block offset exceeds its part"))? as usize;
+    if chunk.batch_id != manifest.batch_id
+        || chunk.doc_id != part.doc_id
+        || chunk.offset != offset
+        || chunk.total_bytes != part.bytes
+        || chunk.hash != part.hash
+        || remaining == 0
+        || !(offset as usize).is_multiple_of(MAX_ITEM_FRAGMENT_CHUNK_BYTES)
+        || chunk.bytes.len() != MAX_ITEM_FRAGMENT_CHUNK_BYTES.min(remaining)
+    {
+        return Err(invalid("organization fragment does not match its manifest"));
+    }
+    // Storage verifies the full BLAKE3 digest and native update format before
+    // accepting a complete part; the core never assembles an 8 MiB fragment.
+    Ok(())
+}
+
+async fn repair_pending(
+    source: &SyncClient,
+    destination: &SyncClient,
+    target: &ItemSpaceState,
+    cursor: &mut Cursor,
+    publish: &watch::Sender<PeerStatus>,
+) -> Result<bool, ConnectError> {
+    let page = destination
+        .item_pending(PendingItems {
+            space: target.key.clone(),
+            after: cursor.pending_after.clone(),
+            limit: ROUND_PENDING,
+        })
+        .await?;
+    validate_pending(&cursor.pending_after, &page)?;
+    let mut chunks = ROUND_CHUNKS;
+    let mut dependencies = ROUND_DEPENDENCIES;
+    let mut progress = false;
+    let count = page.entries.len();
+    let mut visited = 0;
+    for pending in page.entries {
+        // A partial or unavailable operation still yields its place to the next
+        // key. Restarting the sweep eventually revisits every missing block.
+        cursor.pending_after = pending.batch_id.clone();
+        visited += 1;
+        if pending.missing_manifest {
+            progress |=
+                request_manifest(source, destination, target, &pending.batch_id, publish).await?;
+            continue;
+        }
+        for id in pending.missing_dependencies.iter().take(dependencies) {
+            progress |= request_manifest(source, destination, target, id, publish).await?;
+        }
+        dependencies = dependencies.saturating_sub(pending.missing_dependencies.len());
+        if pending.missing_fragments.is_empty() {
+            continue;
+        }
+        let manifest = destination
+            .item_manifest(GetItemManifest {
+                space: target.key.clone(),
+                batch_id: pending.batch_id.clone(),
+            })
+            .await?
+            .ok_or_else(|| invalid("persisted organization manifest disappeared"))?;
+        manifest_context(&target.key, &pending.batch_id, &manifest)?;
+        for missing in pending.missing_fragments {
+            let part = manifest
+                .parts
+                .iter()
+                .find(|v| v.doc_id == missing.doc_id)
+                .ok_or_else(|| invalid("missing block is not in the organization manifest"))?;
+            for offset in missing.offsets {
+                if chunks == 0 {
+                    break;
+                }
+                chunks -= 1;
+                let Some(chunk) = source
+                    .item_fragment(GetItemFragment {
+                        space: target.key.clone(),
+                        batch_id: pending.batch_id.clone(),
+                        doc_id: missing.doc_id.clone(),
+                        offset,
+                    })
+                    .await?
+                else {
+                    continue;
+                };
+                verify_chunk(&manifest, part, offset, &chunk)?;
+                let ack = destination
+                    .item_receive_fragment(ReceiveItemFragment {
+                        space: target.key.clone(),
+                        chunk: chunk.clone(),
+                    })
+                    .await?;
+                fragment_ack(target, &chunk, &ack)?;
+                if let Some(operation) = &ack.operation {
+                    record_receipt(operation, publish);
+                }
+                progress |= !ack.duplicate;
+            }
+        }
+        if chunks == 0 {
+            break;
+        }
+    }
+    if visited == count && !page.has_more {
+        cursor.pending_after.clear();
+    }
+    Ok(progress)
+}
+
+async fn direction(
+    source: &SyncClient,
+    destination: &SyncClient,
+    state: &ItemSpaceState,
+    target: &ItemSpaceState,
+    cursor: &mut Cursor,
+    publish: &watch::Sender<PeerStatus>,
+) -> Result<bool, ConnectError> {
+    cursor.bind(state, target)?;
+    let mut progress = copy_manifests(source, destination, state, target, cursor, publish).await?;
+    progress |= repair_pending(source, destination, target, cursor, publish).await?;
+    let current = destination
+        .item_recover(RecoverItems {
+            space: target.key.clone(),
+            limit: MAX_ITEM_RECOVERY_OPERATIONS,
+        })
+        .await?;
+    same_database(target, &current)?;
+    Ok(progress || current.change_head != target.change_head)
+}
+
+async fn next(
+    stream: &mut BoxStream<'static, Result<ItemSpaceState, ConnectError>>,
+) -> Result<ItemSpaceState, ConnectError> {
+    stream
+        .next()
+        .await
+        .ok_or_else(|| ConnectError::unavailable("item stream ended"))?
+}
+
+pub(super) async fn cycle(
+    access: ItemAccess,
+    record: &PairingRecord,
+    publish: &watch::Sender<PeerStatus>,
+    stop: &CancellationToken,
+) -> Result<(), ConnectError> {
+    let key = ItemSpaceKey {
+        app_id: record.app_id.clone(),
+        workspace_id: record.workspace_id.clone(),
+    };
+    let remote = crate::pairing::client(record)?;
+    let result = cycle_client(access, &remote, &key, publish, stop).await;
+    remote.close().await;
+    result
+}
+
+/// Borrow a caller-verified connection without creating a separate lifetime.
+pub(crate) async fn cycle_client(
+    access: ItemAccess,
+    remote: &Client,
+    key: &ItemSpaceKey,
+    publish: &watch::Sender<PeerStatus>,
+    stop: &CancellationToken,
+) -> Result<(), ConnectError> {
+    let mut incoming = remote.item_watch(key.clone());
+    let mut outgoing = access.item_watch(key.clone());
+    let source = SyncClient::Remote(remote.clone());
+    let local = SyncClient::Local(access.clone());
+    let work = async {
+        validate_state(
+            key,
+            &crate::timeout(Duration::from_secs(6), next(&mut incoming)).await??,
+        )?;
+        validate_state(
+            key,
+            &crate::timeout(Duration::from_secs(6), next(&mut outgoing)).await??,
+        )?;
+        let mut pull = Cursor::default();
+        let mut push = Cursor::default();
+        loop {
+            let left = local.item_state(key.clone()).await?;
+            let right = source.item_state(key.clone()).await?;
+            validate_state(key, &left)?;
+            validate_state(key, &right)?;
+            let mut progress =
+                direction(&source, &local, &right, &left, &mut pull, publish).await?;
+            let left = local.item_state(key.clone()).await?;
+            validate_state(key, &left)?;
+            progress |= direction(&local, &source, &left, &right, &mut push, publish).await?;
+            let right = source.item_state(key.clone()).await?;
+            let left = local.item_state(key.clone()).await?;
+            validate_state(key, &left)?;
+            validate_state(key, &right)?;
+            // A third writer may commit after the last page. Newly observed
+            // heads remain work, even when subsequent watch heartbeats equal them.
+            let behind = pull.through < right.head
+                || push.through < left.head
+                || pull
+                    .binding
+                    .as_ref()
+                    .is_none_or(|v| v.0 != right.epoch || v.2 != left.epoch)
+                || push
+                    .binding
+                    .as_ref()
+                    .is_none_or(|v| v.0 != left.epoch || v.2 != right.epoch);
+            publish.send_modify(|v| {
+                v.phase = if behind {
+                    "Connecting"
+                } else if left.pending != 0 || right.pending != 0 {
+                    "PendingDependencies"
+                } else {
+                    "Ready"
+                }
+                .into();
+                v.error.clear();
+            });
+            let delay = if behind || progress {
+                Duration::from_millis(10)
+            } else {
+                Duration::from_secs(2)
+            };
+            let started = web_time::Instant::now();
+            loop {
+                tokio::select! { biased;
+                    _ = stop.cancelled() => return Ok(()),
+                    _ = access.stop.cancelled() => return Ok(()),
+                    _ = crate::sleep(delay.saturating_sub(started.elapsed())) => break,
+                    result = next(&mut incoming) => {
+                        let state = result?;
+                        validate_state(key, &state)?;
+                        if state != right { break; }
+                    },
+                    result = next(&mut outgoing) => {
+                        let state = result?;
+                        validate_state(key, &state)?;
+                        if state != left { break; }
+                    },
+                }
+            }
+        }
+    };
+    let result = tokio::select! { biased;
+        _ = stop.cancelled() => Ok(()),
+        _ = access.stop.cancelled() => Ok(()),
+        _ = remote.stop.cancelled() => Ok(()),
+        result = work => result,
+    };
+    drop(incoming);
+    drop(outgoing);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> ItemSpaceState {
+        ItemSpaceState {
+            key: ItemSpaceKey {
+                app_id: "platform".into(),
+                workspace_id: "organization".into(),
+            },
+            epoch: uuid::Uuid::new_v4().to_string(),
+            peer_id: 7,
+            head: 1,
+            change_head: 0,
+            applied_version: vec![],
+            pending: 1,
+            item_count: 0,
+            edge_count: 0,
+        }
+    }
+
+    #[test]
+    fn acknowledgments_distinguish_manifest_block_durability_and_application() {
+        let target = state();
+        let batch_id = uuid::Uuid::new_v4().to_string();
+        let receipt = ItemBatchReceipt {
+            durable: false,
+            applied: false,
+            duplicate: false,
+            batch_id: batch_id.clone(),
+            sequence: 1,
+        };
+        let ack = ItemImportResult {
+            state: target.clone(),
+            receipts: vec![receipt.clone()],
+        };
+        assert!(manifest_ack(&target, &batch_id, &ack).is_ok());
+        let mut wrong = ack.clone();
+        wrong.receipts.clear();
+        assert!(manifest_ack(&target, &batch_id, &wrong).is_err());
+        let mut wrong = ack.clone();
+        wrong.receipts[0].applied = true;
+        assert!(manifest_ack(&target, &batch_id, &wrong).is_err());
+        let mut wrong = ack.clone();
+        wrong.receipts[0].sequence = 0;
+        assert!(manifest_ack(&target, &batch_id, &wrong).is_err());
+        let mut wrong = ack;
+        wrong.state.epoch = uuid::Uuid::new_v4().to_string();
+        assert!(manifest_ack(&target, &batch_id, &wrong).is_err());
+        let chunk = ItemFragmentChunk {
+            batch_id: batch_id.clone(),
+            doc_id: uuid::Uuid::new_v4().to_string(),
+            offset: 0,
+            total_bytes: 1,
+            hash: "a".repeat(64),
+            bytes: vec![1],
+        };
+        let mut ack = ItemFragmentReceipt {
+            state: target.clone(),
+            batch_id,
+            doc_id: chunk.doc_id.clone(),
+            offset: 0,
+            durable: true,
+            duplicate: false,
+            operation: Some(receipt),
+        };
+        assert!(fragment_ack(&target, &chunk, &ack).is_ok());
+        ack.durable = false;
+        assert!(fragment_ack(&target, &chunk, &ack).is_err());
+        ack.durable = true;
+        ack.offset = 256 * 1024;
+        assert!(fragment_ack(&target, &chunk, &ack).is_err());
+    }
+
+    #[test]
+    fn source_or_destination_replacement_replays_instead_of_skipping_history() {
+        let source = state();
+        let mut target = state();
+        let mut cursor = Cursor::default();
+        cursor.bind(&source, &target).unwrap();
+        cursor.through = source.head;
+        cursor.pending_after = uuid::Uuid::new_v4().to_string();
+        target.epoch = uuid::Uuid::new_v4().to_string();
+        target.head = 0;
+        cursor.bind(&source, &target).unwrap();
+        assert_eq!(cursor.through, 0);
+        assert!(cursor.pending_after.is_empty());
+        cursor.through = 1;
+        let mut new_source = source.clone();
+        new_source.epoch = uuid::Uuid::new_v4().to_string();
+        new_source.head = 0;
+        cursor.bind(&new_source, &target).unwrap();
+        assert_eq!(cursor.through, 0);
+        new_source.peer_id += 1;
+        assert!(cursor.bind(&new_source, &target).is_err());
+    }
+
+    #[test]
+    fn page_identity_continuity_and_chunk_metadata_are_checked() {
+        let source = state();
+        let batch_id = uuid::Uuid::new_v4().to_string();
+        let part = ItemFragmentMeta {
+            doc_id: uuid::Uuid::new_v4().to_string(),
+            kind: ItemShardKind::Items,
+            allocation_owner: source.peer_id,
+            bytes: 1,
+            hash: "a".repeat(64),
+        };
+        let manifest = ItemManifest {
+            schema_version: ITEM_ORGANIZATION_SCHEMA_VERSION,
+            space: source.key.clone(),
+            batch_id: batch_id.clone(),
+            writer: ItemPeerVersion {
+                peer_id: source.peer_id,
+                counter: 1,
+            },
+            base_version: vec![],
+            dependencies: vec![],
+            parts: vec![part.clone()],
+            command_id: "one".into(),
+            command_digest: vec![0; 32],
+            created_items: Default::default(),
+            created_edges: Default::default(),
+        };
+        let mut page = ItemRawPage {
+            state: source.clone(),
+            through: 1,
+            has_more: false,
+            entries: vec![ItemBatch {
+                sequence: 1,
+                batch_id: batch_id.clone(),
+                manifest: manifest.clone(),
+            }],
+        };
+        validate_page(&source, 0, &page).unwrap();
+        page.entries[0].sequence = 2;
+        assert!(validate_page(&source, 0, &page).is_err());
+        page.entries[0].sequence = 1;
+        page.state.peer_id += 1;
+        assert!(validate_page(&source, 0, &page).is_err());
+        let mut chunk = ItemFragmentChunk {
+            batch_id,
+            doc_id: part.doc_id.clone(),
+            offset: 0,
+            total_bytes: 1,
+            hash: part.hash.clone(),
+            bytes: vec![1],
+        };
+        verify_chunk(&manifest, &part, 0, &chunk).unwrap();
+        chunk.hash = "b".repeat(64);
+        assert!(verify_chunk(&manifest, &part, 0, &chunk).is_err());
+        chunk.hash = part.hash;
+        chunk.total_bytes = 2;
+        assert!(verify_chunk(&manifest, &manifest.parts[0], 0, &chunk).is_err());
+    }
+}

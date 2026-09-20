@@ -86,28 +86,59 @@ pub async fn edit(
         .unwrap()
 }
 pub async fn copy_metadata(source: &Owner, target: &Owner, key: &ItemBodyKey) {
-    let page = source
-        .item_page(PageItems {
-            space: key.space.clone(),
-            after: 0,
-            limit: 64,
-        })
-        .await
-        .unwrap();
-    target
-        .item_import(ImportItems {
-            space: key.space.clone(),
-            entries: page
-                .entries
-                .into_iter()
-                .map(|v| ItemImport {
-                    batch_id: v.batch_id,
-                    bytes: v.bytes,
+    let mut after = 0;
+    let mut epoch = None;
+    loop {
+        let page = source
+            .item_page(PageItems {
+                space: key.space.clone(),
+                epoch: epoch.clone(),
+                after,
+                limit: 64,
+            })
+            .await
+            .unwrap();
+        epoch = Some(page.state.epoch.clone());
+        for entry in page.entries {
+            let response = target
+                .item_receive_manifest(ReceiveItemManifest {
+                    space: key.space.clone(),
+                    manifest: entry.manifest.clone(),
                 })
-                .collect(),
-        })
-        .await
-        .unwrap();
+                .await
+                .unwrap();
+            assert_eq!(response.receipts.len(), 1);
+            let mut receipt = response.receipts[0].clone();
+            for part in &entry.manifest.parts {
+                for offset in (0..part.bytes).step_by(MAX_ITEM_FRAGMENT_CHUNK_BYTES) {
+                    let chunk = source
+                        .item_fragment(GetItemFragment {
+                            space: key.space.clone(),
+                            batch_id: entry.batch_id.clone(),
+                            doc_id: part.doc_id.clone(),
+                            offset,
+                        })
+                        .await
+                        .unwrap()
+                        .expect("source fragment is complete");
+                    let ack = target
+                        .item_receive_fragment(ReceiveItemFragment {
+                            space: key.space.clone(),
+                            chunk,
+                        })
+                        .await
+                        .unwrap();
+                    assert!(ack.durable);
+                    receipt = ack.operation.expect("manifest is already durable");
+                }
+            }
+            assert!(receipt.durable && receipt.applied);
+        }
+        after = page.through;
+        if !page.has_more {
+            break;
+        }
+    }
 }
 pub async fn body_entries(source: &Owner, key: &ItemBodyKey) -> Vec<ItemBodyImport> {
     source

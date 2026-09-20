@@ -229,12 +229,8 @@ pub async fn directory(client: &Client, fixture: &Fixture, reorders: usize) -> R
                     && edge.properties.is_empty(),
                 "directory edge differs",
             )?;
-            let (counter, peer) = edge.id.split_once('@').ok_or("invalid edge ID")?;
-            let order = (
-                edge.position.clone(),
-                peer.parse::<u64>()?,
-                counter.parse::<u32>()?,
-            );
+            uuid::Uuid::parse_str(&edge.id)?;
+            let order = (edge.position.clone(), edge.id.clone());
             require(
                 previous.as_ref().is_none_or(|previous| previous < &order),
                 "directory order is not strict",

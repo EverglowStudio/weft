@@ -179,6 +179,7 @@ pub(super) async fn catch_up(
         let page = source
             .item_page(PageItems {
                 space: state.key.clone(),
+                epoch: Some(state.epoch.clone()),
                 after: through,
                 limit: RAW_PAGE_BATCHES,
             })
@@ -189,40 +190,18 @@ pub(super) async fn catch_up(
                 && page.entries.len() <= RAW_PAGE_BATCHES as usize,
             "raw page is inconsistent with the stable source",
         )?;
-        let mut entries = Vec::with_capacity(page.entries.len());
-        let mut ids = Vec::with_capacity(page.entries.len());
+        let count = page.entries.len();
         for (index, batch) in page.entries.into_iter().enumerate() {
             require(
                 batch.sequence == through + index as u64 + 1 && seen.insert(batch.batch_id.clone()),
                 "raw page repeated or omitted a batch",
             )?;
-            raw_bytes += batch.bytes.len();
-            ids.push(batch.batch_id.clone());
-            entries.push(ItemImport {
-                batch_id: batch.batch_id,
-                bytes: batch.bytes,
-            });
+            raw_bytes += transfer_manifest(source, target, batch.manifest).await?;
         }
         require(
-            page.through == through + entries.len() as u64 && page.through <= state.head,
+            page.through == through + count as u64 && page.through <= state.head,
             "invalid raw cursor",
         )?;
-        let imported = target
-            .item_import(ImportItems {
-                space: state.key.clone(),
-                entries,
-            })
-            .await?;
-        require(
-            imported.receipts.len() == ids.len() && imported.state.pending == 0,
-            "import lost receipts or remained pending",
-        )?;
-        for (receipt, id) in imported.receipts.iter().zip(ids) {
-            require(
-                receipt.batch_id == id && receipt.durable && receipt.applied && !receipt.duplicate,
-                "import did not durably apply the expected batch",
-            )?;
-        }
         // Only the source page owns this cursor. Destination sequence numbers
         // and version-vector counters never substitute for it.
         through = page.through;
@@ -233,4 +212,62 @@ pub(super) async fn catch_up(
         "catchup omitted source history",
     )?;
     Ok(json!({ "pages": pages, "batches": seen.len(), "raw_bytes": raw_bytes, "through": through }))
+}
+
+async fn transfer_manifest(
+    source: &Client,
+    target: &Client,
+    manifest: ItemManifest,
+) -> Result<usize> {
+    let accepted = target
+        .item_receive_manifest(ReceiveItemManifest {
+            space: manifest.space.clone(),
+            manifest: manifest.clone(),
+        })
+        .await?;
+    require(
+        accepted.receipts.len() == 1 && accepted.receipts[0].batch_id == manifest.batch_id,
+        "manifest acceptance did not match the operation",
+    )?;
+    let mut receipt = accepted.receipts[0].clone();
+    let mut bytes = 0;
+    for part in &manifest.parts {
+        for offset in (0..part.bytes).step_by(MAX_ITEM_FRAGMENT_CHUNK_BYTES) {
+            let chunk = source
+                .item_fragment(GetItemFragment {
+                    space: manifest.space.clone(),
+                    batch_id: manifest.batch_id.clone(),
+                    doc_id: part.doc_id.clone(),
+                    offset,
+                })
+                .await?
+                .ok_or("source fragment is missing")?;
+            require(
+                chunk.hash == part.hash
+                    && chunk.total_bytes == part.bytes
+                    && chunk.offset == offset,
+                "source fragment differs from its manifest",
+            )?;
+            bytes += chunk.bytes.len();
+            let ack = target
+                .item_receive_fragment(ReceiveItemFragment {
+                    space: manifest.space.clone(),
+                    chunk,
+                })
+                .await?;
+            require(
+                ack.durable
+                    && ack.batch_id == manifest.batch_id
+                    && ack.doc_id == part.doc_id
+                    && ack.offset == offset,
+                "fragment was not durably acknowledged",
+            )?;
+            receipt = ack.operation.ok_or("manifest receipt is missing")?;
+        }
+    }
+    require(
+        receipt.durable && receipt.applied,
+        "organization operation remained pending",
+    )?;
+    Ok(bytes)
 }

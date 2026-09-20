@@ -1,11 +1,13 @@
 //! Typed Item commands and SQL queries share one actor and one Connect service.
 mod body;
+mod organization;
 mod wire;
 pub(crate) use body::BodyActivities;
 pub use body::{
     EditItemBody, ImportItemBody, ItemBodyActivity, ListItemBodies, MutateItemBody, PageItemBody,
     PageItemBodyChanges, ReadItemBodyStates, SelectItemBody,
 };
+pub use organization::*;
 
 use crate::{
     ConnectError,
@@ -58,13 +60,10 @@ pub struct ListItems {
 #[derive(Clone, Debug)]
 pub struct PageItems {
     pub space: ItemSpaceKey,
+    /// Bind every nonzero cursor to the source database, including after reopening.
+    pub epoch: Option<String>,
     pub after: u64,
     pub limit: u32,
-}
-#[derive(Clone, Debug)]
-pub struct ImportItems {
-    pub space: ItemSpaceKey,
-    pub entries: Vec<ItemImport>,
 }
 #[derive(Clone, Debug)]
 pub struct SelectItemFile {
@@ -226,21 +225,12 @@ impl ItemAccess {
         self.submit(false, move |store| {
             Box::pin(async move {
                 store
-                    .item_page(&request.space, request.after, request.limit)
-                    .await
-                    .map_err(error)
-            })
-        })
-        .await
-    }
-    pub(crate) async fn item_import(
-        &self,
-        request: ImportItems,
-    ) -> Result<ItemImportResult, ConnectError> {
-        self.submit(true, move |store| {
-            Box::pin(async move {
-                store
-                    .item_import_many(&request.space, &request.entries)
+                    .item_page(
+                        &request.space,
+                        request.epoch.as_deref(),
+                        request.after,
+                        request.limit,
+                    )
                     .await
                     .map_err(error)
             })
@@ -302,7 +292,6 @@ impl Owner {
     owner_method!(item_parents, ListItems, ItemList);
     owner_method!(item_state, ItemSpaceKey, ItemSpaceState);
     owner_method!(item_page, PageItems, ItemRawPage);
-    owner_method!(item_import, ImportItems, ItemImportResult);
     owner_method!(item_rebuild, ItemSpaceKey, ItemSpaceState);
     pub fn item_watch(
         &self,
@@ -444,13 +433,6 @@ impl Client {
         space
     );
     client_method!(item_page, PageItems, ItemRawPage, page_with_options, page);
-    client_method!(
-        item_import,
-        ImportItems,
-        ItemImportResult,
-        import_many_with_options,
-        import
-    );
     client_method!(
         item_rebuild,
         ItemSpaceKey,
@@ -652,11 +634,32 @@ impl pb::ItemService for Handler {
     handler_method!(state, pb::ItemSpaceKey, pb::SpaceState, item_state);
     handler_method!(page, pb::PageRequest, pb::RawPage, item_page);
     handler_method!(
-        import_many,
-        pb::ImportRequest,
+        receive_manifest,
+        pb::ReceiveManifestRequest,
         pb::ImportResult,
-        item_import
+        item_receive_manifest
     );
+    handler_method!(
+        manifest,
+        pb::ManifestRequest,
+        pb::ManifestResult,
+        item_manifest
+    );
+    handler_method!(
+        fragment,
+        pb::FragmentRequest,
+        pb::FragmentResult,
+        item_fragment
+    );
+    handler_method!(
+        receive_fragment,
+        pb::ReceiveFragmentRequest,
+        pb::FragmentReceipt,
+        item_receive_fragment
+    );
+    handler_method!(pending, pb::PendingRequest, pb::PendingPage, item_pending);
+    handler_method!(recover, pb::RecoverRequest, pb::SpaceState, item_recover);
+    handler_method!(changes, pb::PageRequest, pb::ChangePage, item_changes);
     handler_method!(rebuild, pb::ItemSpaceKey, pb::SpaceState, item_rebuild);
 
     async fn watch(

@@ -68,37 +68,76 @@ pub async fn bodies(client: &Client, key: &ItemBodyKey) -> ItemBodyRawPage {
         .await
         .unwrap()
 }
+pub async fn copy_manifest(
+    source: &Client,
+    destination: &Client,
+    manifest: &ItemManifest,
+) -> ItemBatchReceipt {
+    let response = destination
+        .item_receive_manifest(ReceiveItemManifest {
+            space: manifest.space.clone(),
+            manifest: manifest.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(response.receipts.len(), 1);
+    assert_eq!(response.receipts[0].batch_id, manifest.batch_id);
+    let mut receipt = response.receipts[0].clone();
+    for part in &manifest.parts {
+        for offset in (0..part.bytes).step_by(MAX_ITEM_FRAGMENT_CHUNK_BYTES) {
+            let chunk = source
+                .item_fragment(GetItemFragment {
+                    space: manifest.space.clone(),
+                    batch_id: manifest.batch_id.clone(),
+                    doc_id: part.doc_id.clone(),
+                    offset,
+                })
+                .await
+                .unwrap()
+                .expect("fixture source fragment is complete");
+            assert_eq!(chunk.hash, part.hash);
+            assert_eq!(chunk.total_bytes, part.bytes);
+            let ack = destination
+                .item_receive_fragment(ReceiveItemFragment {
+                    space: manifest.space.clone(),
+                    chunk,
+                })
+                .await
+                .unwrap();
+            assert!(ack.durable);
+            assert_eq!(ack.offset, offset);
+            receipt = ack.operation.expect("manifest is already durable");
+        }
+    }
+    assert!(receipt.durable);
+    receipt
+}
+
 pub async fn copy_organization(source: &Client, destination: &Client, space: &ItemSpaceKey) {
     let mut after = 0;
+    let mut epoch = None;
     loop {
         let page = source
             .item_page(PageItems {
                 space: space.clone(),
+                epoch: epoch.clone(),
                 after,
-                limit: MAX_ITEM_IMPORT_BATCHES as u32,
+                limit: MAX_ITEM_PAGE,
             })
             .await
             .unwrap();
-        if page.entries.is_empty() {
-            break;
+        epoch = Some(page.state.epoch.clone());
+        for entry in page.entries {
+            assert_eq!(entry.sequence, after + 1);
+            assert!(
+                copy_manifest(source, destination, &entry.manifest)
+                    .await
+                    .applied
+            );
+            after = entry.sequence;
         }
-        let response = destination
-            .item_import(ImportItems {
-                space: space.clone(),
-                entries: page
-                    .entries
-                    .into_iter()
-                    .map(|entry| ItemImport {
-                        batch_id: entry.batch_id,
-                        bytes: entry.bytes,
-                    })
-                    .collect(),
-            })
-            .await
-            .unwrap();
-        assert!(response.receipts.iter().all(|receipt| receipt.durable));
-        after = page.through;
-        if after == page.state.head {
+        assert_eq!(after, page.through);
+        if !page.has_more {
             break;
         }
     }

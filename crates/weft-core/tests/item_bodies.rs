@@ -467,7 +467,7 @@ async fn http_body_import_many_is_atomic_bounded_and_recovers_pending_after_rest
         ErrorCode::ResourceExhausted
     );
     let mut oversized = request(&[0]);
-    oversized.entries[0].bytes = vec![0; MAX_ITEM_BATCH_BYTES + 1];
+    oversized.entries[0].bytes = vec![0; MAX_ITEM_BODY_BATCH_BYTES + 1];
     assert_eq!(
         http.item_body_import_many(oversized)
             .await

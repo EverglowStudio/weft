@@ -2,6 +2,8 @@
 //! Item/CAS contracts over real SQLite, the managed writer and localhost Connect HTTP.
 //! Range protocol assertions remain in file_http.rs; this fixture controls transfer boundaries.
 
+mod support;
+
 use connectrpc::{RequestContext, Response, ServiceRequest, ServiceResult};
 use futures::StreamExt;
 use std::{
@@ -21,8 +23,8 @@ use weft_core::{
     file_http::FileHttp,
     files::{CHECKPOINT_BYTES, CHUNK_SIZE, FileStore, Manifest},
     items::{
-        ApplyItems, GetItem, ImportItems, ItemFile, ItemImport, ItemKind, ItemMutation, ItemRef,
-        ItemSpaceKey, LocalFileState, LocalFileStatus, PageItems,
+        ApplyItems, GetItem, ItemFile, ItemKind, ItemMutation, ItemRef, ItemSpaceKey,
+        LocalFileState, LocalFileStatus,
     },
     proto::weft::files::v1 as wire,
     rpc::{self, Handler},
@@ -391,39 +393,11 @@ async fn pair(owner: &Owner, source: &Source, enabled: bool) {
         .unwrap();
 }
 
-async fn synchronize(source: &Source, target: &Owner) {
+async fn synchronize(source: &Source, target: &Arc<Owner>) {
     let client = source.client();
-    let mut after = 0;
-    loop {
-        let page = client
-            .item_page(PageItems {
-                space: space(),
-                after,
-                limit: 64,
-            })
-            .await
-            .unwrap();
-        if !page.entries.is_empty() {
-            target
-                .item_import(ImportItems {
-                    space: space(),
-                    entries: page
-                        .entries
-                        .into_iter()
-                        .map(|batch| ItemImport {
-                            batch_id: batch.batch_id,
-                            bytes: batch.bytes,
-                        })
-                        .collect(),
-                })
-                .await
-                .unwrap();
-        }
-        after = page.through;
-        if after == page.state.head {
-            break;
-        }
-    }
+    let direct = Client::direct(target.clone());
+    support::copy_organization(&client, &direct, &space()).await;
+    direct.close().await;
     client.close().await;
 }
 

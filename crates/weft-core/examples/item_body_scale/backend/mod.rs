@@ -52,7 +52,7 @@ pub fn capabilities() -> Value {
         "adapter": ADAPTER_ID, "reference_revision": protocol::BASELINE,
         "organization_contains_all_bodies": false, "independent_body_sync": true,
         "body_get": "item_body_get SQL projection", "body_edit": "EditItemBody(expected_version=None)",
-        "organization_cache_key": "ItemSpaceKey", "organization_cache_entry_limit": MAX_ITEM_CACHE_SPACES,
+        "organization_cache_key": "(ItemSpaceKey, shard UUID)", "organization_cache_entry_limit": MAX_ITEM_CACHE_DOCS,
         "organization_cache_budget_bytes": MAX_ITEM_CACHE_BYTES,
         "cache_key": "ItemBodyKey", "cache_entry_limit": 8,
         "cache_budget_bytes": 4 * MAX_ITEM_BODY_HISTORY_BYTES,
@@ -102,6 +102,7 @@ pub async fn create(
         });
         if let Some(parent) = parent {
             mutations.push(ItemMutation::Link {
+                name: node.name.clone(),
                 temp_id: node.name.clone(),
                 parent: ItemRef::Id(parent.into()),
                 child: ItemRef::Temp(node.name.clone()),

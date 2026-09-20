@@ -30,6 +30,7 @@ fn create(name: &str, kind: ItemKind, file: Option<ItemFile>) -> ItemMutation {
 
 fn link(name: &str, parent: ItemRef, child: ItemRef) -> ItemMutation {
     ItemMutation::Link {
+        name: name.into(),
         order: ItemOrderTarget::End,
         temp_id: name.into(),
         parent,
@@ -105,7 +106,7 @@ pub(super) async fn catch_up_body(
         for (index, batch) in page.entries.into_iter().enumerate() {
             require(
                 batch.key == *key
-                    && batch.schema_version == 1
+                    && batch.schema_version == ITEM_BODY_SCHEMA_VERSION
                     && batch.sequence == through + index as u64 + 1
                     && seen.insert(batch.batch_id.clone()),
                 "body page context or sequence differs",
@@ -438,15 +439,11 @@ impl Seed {
                     .get(&edge.id)
                     .ok_or_else(|| std::io::Error::other("unexpected edge"))?;
                 if !parents {
-                    let (counter, peer) = edge.id.split_once('@').ok_or("invalid edge ID")?;
-                    let order = (
-                        edge.position.as_str(),
-                        peer.parse::<u64>()?,
-                        counter.parse::<u32>()?,
-                    );
+                    uuid::Uuid::parse_str(&edge.id)?;
+                    let order = (edge.position.as_str(), edge.id.as_str());
                     require(
                         previous_order.is_none_or(|previous| previous < order),
-                        "children are not in fractional position / numeric EdgeId order",
+                        "children are not in fractional position / entry UUID order",
                     )?;
                     previous_order = Some(order);
                 }
