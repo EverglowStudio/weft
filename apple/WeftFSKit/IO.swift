@@ -65,8 +65,16 @@ extension WeftVolume {
         do {
             let lease = try callbacks.admit()
             defer { lease.finish() }
+            let nativeID = try id(item)
+            let snapshot = try await bridge.getItem(nativeId: nativeID)
+            if snapshot.entry.kind == .directory {
+                // Directory descriptors retain the native FSItem; they do not
+                // open a file-content handle in the shared read/write pipeline.
+                guard !modes.contains(.write) else { throw fsError(EISDIR) }
+                return FSOpenItemResult(grantedCoherency: .noCache)
+            }
             let mode: OpenMode = modes.contains(.write) ? .write : .read
-            _ = try await bridge.openItem(nativeId: id(item), mode: mode)
+            _ = try await bridge.openItem(nativeId: nativeID, mode: mode)
             return FSOpenItemResult(grantedCoherency: .noCache)
         } catch { throw nativeError(error) }
     }

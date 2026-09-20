@@ -271,18 +271,33 @@ entering SQL again. Identical IDs/payloads replay the same DTO, while rebinding
 any ticket/actual field fails. Observer drop, socket disconnect or a timeout
 does not release a pending slot or count as drain.
 
-Normal unmount stops ordinary native admission and drains its current handlers.
-Call `Detach(session)` while Connect still serves Begin, Reclaim and Complete.
-It stops new publication, joins actual SQL/syscall/native replies, closes all
-session handles/readers and leases, and drains writeback/cache. Only successful
-detach allows the bridge to treat late SDK reclaim as local object cleanup.
-The caller then drains native work again, closes transport and joins its server,
-and finally closes FileHost/Owner. Repeated detach/close returns the retained
-result. Direct FileHost close also waits for native detach or proven process exit.
+Before requesting the OS unmount, the owning daemon awaits
+`MountHost::prepare_unmount() -> Result<()>`. This stops and joins the scheduler,
+then joins P16's accepted syscalls and actual native replies before releasing its
+root directory descriptor. Preparation is an owned, shared completion: dropping
+its observer does not cancel the drain, and repeated calls return its retained
+result. It serializes with an already accepted Attach and rejects later Attach.
+It does not set global closing, seal the callback registry, mark the native
+session detached, or close readers/writeback/Owner. Native synchronize, flush,
+close, Reclaim, Begin and Complete remain available through normal preparation.
+An earlier fatal failure and its admission stop are preserved, never cleared.
 
-If the OS mounted successfully but attach fails, preserve that error and actually
-unmount while Connect remains available. Native detach also drains a bootstrapped
-session that never attached. An unsuccessful mount command alone cannot release
+Keep Connect serving while the daemon performs the exact owned normal OS unmount
+and verifies the mount table. The native unmount callback stops ordinary native
+admission, drains its current handlers and calls `Detach(session)`. Detach joins
+the shared publication preparation, actual replies, all session handles/readers
+and leases, then writeback/cache. Only successful detach allows the bridge to
+treat late SDK reclaim as local object cleanup. Await `MountHost::close`, drain
+native work again, close transport and join its server, then close FileHost/Owner.
+Preparation is only a publication barrier; an OS unmount failure still requires
+real detach or proven process exit before full close can finish. Preserve a
+preparation error while attempting the required OS cleanup. Full close combines
+the retained preparation error with its existing typed primary/cleanup failures;
+repeated detach/close returns the same result.
+
+If the OS mounted successfully but attach fails, preserve that error, prepare
+publication, and actually unmount while Connect remains available. Native detach
+also drains a bootstrapped session that never attached. An unsuccessful mount command alone cannot release
 the session: without native detach or verified process exit, close remains pending.
 `MountHost::close` drains mount resources while Owner remains available; join the
 mount listener next, then call the product/FileHost close to finish Owner cleanup.
@@ -305,6 +320,15 @@ observer loss, exact payload replay, independent Complete, native reply failure,
 slot bounds and token-generation races; they do not emulate a mounted FSKit
 callback. Real mounted publisher syscall/block ordering, kernel caches and
 Finder/TextEdit/IINA acceptance remain central validation requirements.
+
+Preparation contracts additionally hold an owned scheduler-tracker barrier,
+drop a preparation observer, repeat the join, and use real SQLite/CAS native
+control operations before and after preparation. A macOS descriptor-only
+contract opens the local OS root through the actual P16 publisher with its
+scheduler stopped, then observes that exact root descriptor disappear without
+polling the dropped preparation observer. It runs no projection against that
+directory and does not represent an FSKit mount or an observed EBUSY result.
+A real failed publisher open checks retained preparation and full-close errors.
 
 Integrate the P16 published source, D's schema-4 catalog/touch-file bundle and
 A's token-enabled bridge before verifying this crate. The parent resolves the

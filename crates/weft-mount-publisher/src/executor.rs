@@ -385,14 +385,26 @@ impl Executor {
                     Ok(())
                 };
             }
-            let observed = observed.ok_or(Error::ReconciliationRequired)?;
-            identity(Some(observed.clone()), &entry)?;
+            let Some(observed) = observed else {
+                eprintln!(r#"{{"event":"p18_inspect_rejected","reason":"missing"}}"#);
+                return Err(Error::ReconciliationRequired);
+            };
+            if let Err(error) = identity(Some(observed.clone()), &entry) {
+                eprintln!(r#"{{"event":"p18_inspect_rejected","reason":"identity_or_kind"}}"#);
+                return Err(error);
+            }
             if entry
                 .file
                 .as_ref()
                 .is_some_and(|file| file.size != observed.size)
                 || entry.link_target != observed.link_target
             {
+                eprintln!(
+                    r#"{{"event":"p18_inspect_rejected","reason":"content_attributes","expected_bytes":{},"observed_bytes":{},"link_target_matches":{}}}"#,
+                    entry.file.as_ref().map_or(0, |file| file.size),
+                    observed.size,
+                    entry.link_target == observed.link_target
+                );
                 return Err(Error::ReconciliationRequired);
             }
             Ok(())

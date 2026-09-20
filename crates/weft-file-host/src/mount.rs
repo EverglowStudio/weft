@@ -98,6 +98,7 @@ struct Inner {
     supervisor: TaskTracker,
     failure: watch::Sender<Option<Error>>,
     host_failure: watch::Sender<Option<Error>>,
+    preparing_unmount: Mutex<Option<Completion>>,
     closing: Mutex<Option<Completion>>,
 }
 
@@ -257,6 +258,7 @@ impl MountHost {
             supervisor: TaskTracker::new(),
             failure: watch::channel(None).0,
             host_failure: services.mount_failure.clone(),
+            preparing_unmount: Mutex::new(None),
             closing: Mutex::new(None),
         });
         let scheduler = inner.clone();
@@ -268,7 +270,15 @@ impl MountHost {
         drop(self.inner.begin_close());
     }
 
-    /// The caller keeps Connect alive and requests native unmount/detach first.
+    /// Stop and join publication before requesting the actual OS unmount. Native
+    /// control requests remain admitted; no detach or process exit is implied.
+    /// Dropping this observer does not cancel the shared owned drain.
+    pub async fn prepare_unmount(&self) -> Result<()> {
+        self.inner.begin_prepare_unmount().await
+    }
+
+    /// The caller prepares publication, keeps Connect alive, then requests native
+    /// unmount/detach before awaiting this complete resource drain.
     /// A disconnected process without exit evidence deliberately keeps this pending.
     pub async fn close(&self) -> Result<()> {
         self.inner.begin_close().await
@@ -444,27 +454,47 @@ impl Inner {
         }
     }
 
+    fn begin_prepare_unmount(self: &Arc<Self>) -> Completion {
+        let mut preparing = self.preparing_unmount.lock().expect("prepare unmount");
+        if let Some(done) = preparing.as_ref() {
+            return done.clone();
+        }
+        self.scheduler_stop.cancel();
+        self.background.close();
+        let inner = self.clone();
+        let task = tokio::spawn(async move {
+            // Join any Attach which passed admission before preparation began.
+            // Later Attach calls reject under this same lifecycle ordering.
+            // Never hold that gate while publisher callbacks/replies drain.
+            drop(inner.lifecycle.lock().await);
+            inner.background.wait().await;
+            // P16 joins accepted syscalls, then actual native replies, and only
+            // then drops its root descriptor. Keep every bridge path alive here.
+            inner.publisher.close().await.map_err(Error::from)
+        });
+        let done = async move { task.await? }.boxed().shared();
+        *preparing = Some(done.clone());
+        done
+    }
+
     fn begin_close(self: &Arc<Self>) -> Completion {
         let mut closing = self.closing.lock().expect("mount close");
         if let Some(done) = closing.as_ref() {
             return done.clone();
         }
         self.admission.lock().expect("mount admission").closing = true;
-        self.scheduler_stop.cancel();
         self.requests.close();
-        self.background.close();
-        self.publisher.begin_close();
+        let prepared = self.begin_prepare_unmount();
         let inner = self.clone();
-        let task = tokio::spawn(async move { inner.drain().await });
+        let task = tokio::spawn(async move { inner.drain(prepared).await });
         let done = async move { task.await? }.boxed().shared();
         *closing = Some(done.clone());
         done
     }
 
-    async fn drain(self: Arc<Self>) -> Result<()> {
+    async fn drain(self: Arc<Self>, prepared: Completion) -> Result<()> {
         self.requests.wait().await;
-        let mut result = self.publisher.close().await.map_err(Error::from);
-        self.background.wait().await;
+        let mut result = prepared.await;
         {
             let _admission = self.admission.lock().expect("mount admission");
             self.callbacks.seal();

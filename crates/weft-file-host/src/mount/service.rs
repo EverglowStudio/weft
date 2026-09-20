@@ -181,6 +181,14 @@ impl Inner {
             return Err(Error::Conflict);
         }
         let _lifecycle = self.lifecycle.lock().await;
+        if self
+            .preparing_unmount
+            .lock()
+            .expect("prepare unmount")
+            .is_some()
+        {
+            return Err(Error::Closed);
+        }
         let path = PathBuf::from(request.path);
         let (session, attached) = {
             let gate = self.admission.lock().expect("mount admission");
