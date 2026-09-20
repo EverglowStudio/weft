@@ -1,0 +1,17 @@
+[package]
+name = "weft-p04-fskit-gate"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+publish = false
+
+# A deliberately independent platform experiment, not a production dependency.
+[workspace]
+
+[dependencies]
+blake3 = "=1.8.7"
+libc = "=0.2.189"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.151"
+socket2 = "=0.6.5"
+unicode-normalization = "=0.1.25"
