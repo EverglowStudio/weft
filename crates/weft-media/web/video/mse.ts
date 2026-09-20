@@ -86,12 +86,21 @@ export class MseVideo {
     this.filling = true;
     const work = (async () => {
       await this.evictBefore(Math.max(0, position - 0.5));
-      const covering = this.residents.find(part => position >= part.start - 0.001 && position < part.end - 0.001);
+      // EOS can adjust native duration to the actual packet end. A retained
+      // final GOP also covers that terminal clock position; do not append it again.
+      const covering = this.residents.find(part => position >= part.start - 0.001
+        && (position < part.end - 0.001 || part.end >= this.metadata.duration - 0.001));
       let end = covering?.end ?? position;
       for (const part of this.residents) {
         if (part.start <= end + 0.001 && part.end > end) end = part.end;
       }
-      if (covering && (end - position > 1 || end >= this.metadata.duration - 0.001)) return;
+      if (covering && end >= this.metadata.duration - 0.001) {
+        // Removing old ranges reopens an ended MediaSource. Restore EOS only
+        // after real removal has drained, with the terminal bytes still retained.
+        this.endStream(generation);
+        return;
+      }
+      if (covering && end - position > 1) return;
       await this.append(generation, end);
     })();
     // The public promise propagates failures; the drain promise cannot create an
@@ -124,13 +133,21 @@ export class MseVideo {
       retainedLease.finish();
       this.appended++;
       this.selection(fragment.audioId, fragment.start, fragment.end);
-      if (fragment.end >= this.metadata.duration - 0.001 && this.media.readyState === "open") this.media.endOfStream();
+      if (fragment.end >= this.metadata.duration - 0.001) this.endStream(generation);
     } finally {
       // Real updateend (including append abort) or media detachment is required
       // before releasing these copies; cancelling a JS wait is insufficient.
       fragment.release();
       resident?.dispose();
     }
+  }
+
+  private endStream(generation: bigint): void {
+    this.io.current(generation);
+    if (this.closed || generation !== this.generation) this.io.fail("Stale");
+    if (this.media.readyState !== "open") return;
+    if (!this.buffer || this.bufferOperation || this.buffer.updating) this.io.fail("Backend");
+    this.media.endOfStream();
   }
 
   private async remove(start: number, end: number): Promise<void> {

@@ -76,8 +76,14 @@ All reservations share Rust's 32 MiB compressed cap and eight in-flight slots.
 If combined input/scratch/resident copies cannot be admitted, the operation fails
 with Busy. The constants are upper bounds, not a promise every input at each
 individual maximum can coexist. Old GOPs are removed after the clock advances
-half a second beyond their end. End-of-stream is reported only after the final
-fragment is appended. Track/seek replacement removes all old buffered ranges.
+half a second beyond their end. End-of-stream is signalled only after the final
+fragment has completed its native append. Removing an old range reopens an ended
+MediaSource; once removal really drains, a retained contiguous terminal range
+restores EOS without another append. The same terminal range covers the native
+clock at EOF, including the duration adjustment to the actual packet end, so the
+last GOP is not repeatedly remuxed. Each EOS call rechecks the Rust generation,
+close state and native buffer availability. EOS does not release any resident
+lease. Track/seek replacement still removes all old buffered ranges.
 
 The exact heap overhead of parser indexes, browser encoded/decoded queues,
 decoder scratch, GPU allocations, native File reads and network internals is
@@ -111,6 +117,56 @@ Longer-term media navigation, product track/channel pickers, service authorizati
 NAS/provider integration, proxy generation, codec fallbacks, B-frame/high-bit-depth
 stress and reliable process/GPU memory measurement belong to their later stages.
 
+## EOF repair and central evidence
+
+The central production CUA run against Weft `35adb540` and binding receipt
+`85ed82bf7a07cb696bd88a471165f22d0ca57e00c05c6094cc33aa79566aa88f`
+reached the real `tracks.mkv` final frame 95 / PTS 3.958 on Chrome and Safari
+27.0 (22625.1.29.11.27), then remained Buffering for over a minute. Safari's
+subsequent Close reached Closed / All clear. These are actual observations of
+the previous candidate, not successful EOF evidence for this repair.
+
+The cause is the missing EOS restoration after eviction. The earlier real
+`workspace .artifacts/trove-m07/browser-remove-06/evict-seek.json` records
+`remove-enter` at 3602.685 ms with
+MediaSource `ended`, then `remove-return` at 3602.875 ms with `open`, while Rust
+remained Playing in generation 1. That contract subsequently replaced the seek;
+it proves the native reopen transition, not an uninterrupted MKV EOF result.
+W3C's `SourceBuffer.remove()` algorithm explicitly performs this transition.
+The old fill path then returned on a cached final range without restoring EOS.
+Trove already forwards the native media element's `ended` event to Rust; this
+repair does not manufacture that event or a Rust Ended report.
+
+The new, independent Trove `apps/web/e2e/video-eof.spec.ts` covers the real File
+MKV and fixed HTTP MP4. It records a bounded native timeline, verifies eviction
+reopen followed by real removal completion, EOS and trusted `sourceended`/`ended`,
+checks the final compositor PTS and Rust Ended, then seeks back and plays to EOF
+again on the same session/element/URL. Exactly two GOP appends per pass exclude
+terminal re-appending for these two fixed M02 inputs. The observer's frame
+callback is cancelled before the existing full resource-close checks. A JSON
+attachment is saved in `finally`, including on failure. Original M05 and M07
+contracts, timeouts and budgets are unchanged. The new contracts have not been
+run in the worker; actual Chrome and Safari production rechecks remain central.
+
+After publishing these Weft sources and updating Trove's formal fixed pin and
+actual Cargo graph, run from the integrated Trove root using the existing central
+target directory and installed Bun 1.4.0. Archive each browser run before the next:
+
+```sh
+python3 tools/web-bindings.py build --target-dir $WORKSPACE/weft-demo/target
+python3 tools/web-bindings.py --offline check
+bun run web:typecheck
+bun run --cwd apps/web build:contract
+TROVE_MEDIA_CORPUS=$WORKSPACE/.artifacts/media-fixtures/m02-synthetic-v1 bun run --cwd apps/web test:browser e2e/video-eof.spec.ts --max-failures=1
+TROVE_MEDIA_CORPUS=$WORKSPACE/.artifacts/media-fixtures/m02-synthetic-v1 bun run --cwd apps/web test:browser e2e/video-review.spec.ts --grep 'M07 R1-03:' --max-failures=1
+bun run --cwd apps/web build
+```
+
+Use that production build for the coordinator's actual Chrome/Safari CUA replay.
+The TypeScript implementation must come from the new receipt's Cargo checkout;
+an old receipt, a copied implementation or a development-tree alias is not the
+new candidate. This repair changes no Rust/FFI interface or dependency version.
+
 ## Selected references
 
 - [Mediabunny reading](https://mediabunny.dev/guide/reading-media-files): public
@@ -121,6 +177,10 @@ stress and reliable process/GPU memory measurement belong to their later stages.
   writing and MSE use. No encoder is invoked by this adapter.
 - [MSE range removal](https://w3c.github.io/media-source/#sourcebuffer-range-removal):
   actual removal completion; abort cannot interrupt range removal.
+- [MSE remove](https://www.w3.org/TR/media-source-2/#dom-sourcebuffer-remove):
+  step 6 reopens an ended MediaSource before range removal.
+- [MSE end of stream](https://www.w3.org/TR/media-source-2/#end-of-stream-algorithm):
+  native EOS state, duration adjustment and notification of complete media data.
 - libmedia reference revision `152f629d3021fd8013efa464fcb7b55f9fbe7753`
   was inspected for its broader player/subtitle path, but its separate decode,
   worker and build pipeline is not included merely for a prospective format.
