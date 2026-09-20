@@ -223,6 +223,21 @@ actual P15 publication. Repeated close keeps its error. A valid current-session
 Close of an absent UUID succeeds, allowing cleanup after an uncertain failed
 Open; an old session is Stale. Size updates on directories/links are ignored.
 
+For an ordinary file Inspect with no active publication, the scheduler uses
+P16's `reconcile_with_inspector` hook. It samples this same catalog and actual
+P15 writer before and after native stat. A dirty size requires the same Item
+space, canonical object and initial file; the sample includes the writer's
+session UUID and durable revision. Writes, truncates, size attributes, opens,
+last-writer seal and explicit recovery share the existing snapshot gate. A
+sample therefore joins an in-flight mutation rather than treating its old SQL
+revision as stable. This gate is released before native stat or any callback.
+After close, sampling rereads the current catalog, including a seal which has
+already reached Published. Changed samples restart bounded P16 discovery
+without advancing the old cursor. Stable size, identity, kind and link-target
+mismatches remain errors, and publication/staging checks remain strict.
+Inspection errors keep their real typed source and the existing first-error
+close behavior. No extra dirty state, reader or global wait-for-clean is added.
+
 There are at most 32 admitted ordinary operations, 128 active handles and 128
 completed handle receipts. Closed handle receipts can be evicted; client UUIDs
 must never be reused for another Open. Blocks are at most 256 KiB, directory
@@ -330,15 +345,25 @@ polling the dropped preparation observer. It runs no projection against that
 directory and does not represent an FSKit mount or an observed EBUSY result.
 A real failed publisher open checks retained preparation and full-close errors.
 
+Inspection contracts use real SQLite/CAS/P15 writes and sealing, including a
+held Immediate transaction which proves the second sample waits for an
+uncommitted write. They check same-size revision changes, fresh catalog reads
+after last-writer close, unrelated clean inspection, fixed old P14 reads and
+typed SQL failures. P16's separate low-level contracts compare against actual
+local filesystem stat results and check bounded cursor-preserving retries;
+they do not emulate or establish an FSKit mount.
+
 Integrate the P16 published source, D's schema-4 catalog/touch-file bundle and
-A's token-enabled bridge before verifying this crate. The parent resolves the
-workspace membership/lock once; this worker changed neither. Use its single
+A's token-enabled bridge, plus the P16 inspection hook delta, before verifying
+this crate. The parent resolves workspace membership/lock once; this worker
+changed neither. Use its single
 shared target, with no concurrent worktree builds:
 
 ```sh
-CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked -p weft-file-host --lib mount::
-CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked -p weft-file-host --test mount_contract
-CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo clippy --locked -p weft-file-host --all-targets -- -D warnings
+CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked --offline -p weft-mount-publisher --lib -- --test-threads=1
+CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked --offline -p weft-file-host --lib mount:: -- --test-threads=1
+CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked --offline -p weft-file-host --test mount_contract -- --test-threads=1
+CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo clippy --locked --offline -p weft-file-host -p weft-mount-publisher --all-targets -- -D warnings
 ```
 
 The existing local-import test additionally needs the exact central P09 fixture

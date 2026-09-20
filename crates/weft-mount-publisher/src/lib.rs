@@ -17,7 +17,10 @@ mod worker;
 pub use error::{Error, Result};
 pub use runtime::Publisher;
 pub use task::Task;
-pub use types::{CallbackTicket, Direction, MountedSession, Progress};
+pub use types::{
+    CallbackTicket, Direction, InspectSnapshot, InspectWriteRevision, Inspector, MountedSession,
+    Progress,
+};
 
 /// Each owned queue admits at most this many waiting operations, plus one active.
 pub const QUEUE_CAPACITY: usize = 16;

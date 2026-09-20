@@ -18,6 +18,8 @@ pub enum Error {
     ReplyLost,
     #[error("mount publisher filesystem operation failed")]
     Io(#[source] Arc<std::io::Error>),
+    #[error("mount publisher authoritative inspection failed")]
+    Inspection(#[source] Arc<dyn std::error::Error + Send + Sync>),
     #[error("mount publisher worker stopped")]
     Worker(#[source] Arc<tokio::task::JoinError>),
     #[error("platform owner operation failed")]

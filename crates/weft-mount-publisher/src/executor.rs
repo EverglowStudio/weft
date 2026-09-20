@@ -1,5 +1,5 @@
 use crate::{
-    Error, Result,
+    Error, Inspector, Result,
     gate::Gate,
     native::{self, Directory, Native, Observed},
     repository::Repository,
@@ -372,6 +372,39 @@ impl Executor {
         Ok(stage)
     }
 
+    /// Only the no-publication planner Inspect calls this. Neither sample owns
+    /// a host gate during native observation, which may reenter GetAttributes.
+    /// False requests bounded rediscovery; a stable mismatch remains an error.
+    pub(crate) async fn inspect_file(&self, entry: Entry, inspector: &Inspector) -> Result<bool> {
+        let before = inspector(entry.occurrence_id).await?;
+        if before.entry.occurrence_id != entry.occurrence_id {
+            return Err(Error::ReconciliationRequired);
+        }
+        if before.entry != entry {
+            return Ok(false);
+        }
+        let file = entry.file.as_ref().ok_or(Error::ReconciliationRequired)?;
+        if before.write_revision.is_none() && before.size != file.size {
+            return Err(Error::ReconciliationRequired);
+        }
+        let directory = self.directory(entry.parent).await?;
+        let name = entry.name.clone();
+        let observed = native::blocking(move || directory.observe(&name)).await?;
+        let after = inspector(entry.occurrence_id).await?;
+        if after.entry.occurrence_id != entry.occurrence_id {
+            return Err(Error::ReconciliationRequired);
+        }
+        if before != after {
+            return Ok(false);
+        }
+        let observed = observed.ok_or(Error::ReconciliationRequired)?;
+        identity(Some(observed.clone()), &entry)?;
+        if before.size != observed.size || entry.link_target != observed.link_target {
+            return Err(Error::ReconciliationRequired);
+        }
+        Ok(true)
+    }
+
     pub(crate) async fn verify_entry(&self, entry: Entry) -> Result<()> {
         let directory = self.directory(entry.parent).await?;
         native::blocking(move || {
@@ -385,26 +418,14 @@ impl Executor {
                     Ok(())
                 };
             }
-            let Some(observed) = observed else {
-                eprintln!(r#"{{"event":"p18_inspect_rejected","reason":"missing"}}"#);
-                return Err(Error::ReconciliationRequired);
-            };
-            if let Err(error) = identity(Some(observed.clone()), &entry) {
-                eprintln!(r#"{{"event":"p18_inspect_rejected","reason":"identity_or_kind"}}"#);
-                return Err(error);
-            }
+            let observed = observed.ok_or(Error::ReconciliationRequired)?;
+            identity(Some(observed.clone()), &entry)?;
             if entry
                 .file
                 .as_ref()
                 .is_some_and(|file| file.size != observed.size)
                 || entry.link_target != observed.link_target
             {
-                eprintln!(
-                    r#"{{"event":"p18_inspect_rejected","reason":"content_attributes","expected_bytes":{},"observed_bytes":{},"link_target_matches":{}}}"#,
-                    entry.file.as_ref().map_or(0, |file| file.size),
-                    observed.size,
-                    entry.link_target == observed.link_target
-                );
                 return Err(Error::ReconciliationRequired);
             }
             Ok(())

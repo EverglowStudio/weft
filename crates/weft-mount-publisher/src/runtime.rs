@@ -1,5 +1,5 @@
 use crate::{
-    CallbackTicket, Direction, Error, MountedSession, Progress, Result, Task,
+    CallbackTicket, Direction, Error, Inspector, MountedSession, Progress, Result, Task,
     executor::Executor,
     gate::Gate,
     native::{self, Native},
@@ -21,9 +21,9 @@ use std::{
 use uuid::Uuid;
 use weft_core::service::Owner;
 use weft_mount_catalog::{
-    CatalogCursor, CatalogError, MAX_PAGE, MountConfig, OccurrenceId, PendingPublication,
-    PublicationCallback, PublicationCallbackResult, PublicationIntent, PublicationStagePhase,
-    StagedPublication,
+    CatalogCursor, CatalogError, EntryKind, MAX_PAGE, MountConfig, OccurrenceId,
+    PendingPublication, PublicationCallback, PublicationCallbackResult, PublicationIntent,
+    PublicationStagePhase, StagedPublication,
 };
 
 const MAX_WORK_PER_ROUND: u32 = 64;
@@ -171,6 +171,16 @@ impl Publisher {
         self.submit(move |state, repository, gate| round(state, repository, gate).boxed())
     }
 
+    /// Inspect ordinary files against the host's current catalog/writeback
+    /// snapshots. Active publication and staging retain their strict checks.
+    /// A changed sample restarts bounded discovery without advancing its cursor.
+    pub fn reconcile_with_inspector(&self, inspector: Inspector) -> Result<Task<Progress>> {
+        self.submit(move |state, repository, gate| {
+            async move { round_with_inspector(state, repository, gate, Some(&inspector)).await }
+                .boxed()
+        })
+    }
+
     /// Capture at native callback entry using the operation parsed from its
     /// reserved name, never by finding an active operation with the same inode.
     pub fn callback_ticket(&self, session: &str, operation: &str) -> Result<CallbackTicket> {
@@ -277,7 +287,16 @@ impl Publisher {
 }
 
 async fn round(state: &mut State, repository: &Repository, gate: &Gate) -> Result<Progress> {
-    let result = round_inner(state, repository, gate).await;
+    round_with_inspector(state, repository, gate, None).await
+}
+
+async fn round_with_inspector(
+    state: &mut State,
+    repository: &Repository,
+    gate: &Gate,
+    inspector: Option<&Inspector>,
+) -> Result<Progress> {
+    let result = round_inner(state, repository, gate, inspector).await;
     if result.is_err() && state.publication.is_none() {
         // Discovery consumes page rows before later SQL/Inspect can fail. With
         // no active publication there is no issued step left to resume: replay
@@ -287,7 +306,12 @@ async fn round(state: &mut State, repository: &Repository, gate: &Gate) -> Resul
     result
 }
 
-async fn round_inner(state: &mut State, repository: &Repository, gate: &Gate) -> Result<Progress> {
+async fn round_inner(
+    state: &mut State,
+    repository: &Repository,
+    gate: &Gate,
+    inspector: Option<&Inspector>,
+) -> Result<Progress> {
     let cursor = repository.cursor().await?;
     let graph = repository.state().await?;
     let target = CatalogCursor {
@@ -349,7 +373,22 @@ async fn round_inner(state: &mut State, repository: &Repository, gate: &Gate) ->
         progress.target = planner.target.clone();
         match planner.tick(repository).await? {
             Tick::Continue => {}
-            Tick::Inspect(entry) => executor.verify_entry(entry).await?,
+            Tick::Inspect(entry) => {
+                if entry.kind == EntryKind::File
+                    && entry.present
+                    && let Some(inspector) = inspector
+                {
+                    if !executor.inspect_file(entry, inspector).await? {
+                        // No publication has been issued. The host writer or
+                        // catalog changed across stat; rediscover from current
+                        // SQL instead of accepting an obsolete expected size.
+                        state.restart();
+                        return Ok(progress);
+                    }
+                } else {
+                    executor.verify_entry(entry).await?;
+                }
+            }
             Tick::Publish(intent) => match repository.prepare(intent).await {
                 Ok(stage) => state.publication = Some(Publication::new(stage)),
                 Err(Error::Catalog(CatalogError::Conflict)) => {
@@ -428,3 +467,7 @@ fn classify(ticket: &CallbackTicket, actual: PublicationCallback) -> Result<Publ
 #[cfg(test)]
 #[path = "runtime_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "inspection_tests.rs"]
+mod inspection_tests;

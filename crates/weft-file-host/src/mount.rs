@@ -3,6 +3,7 @@
 
 mod callbacks;
 mod handles;
+mod inspection;
 mod process;
 mod service;
 mod snapshot;
@@ -293,6 +294,7 @@ impl MountHost {
         self.inner
             .owned(None, |inner| {
                 async move {
+                    let _order = inner.snapshots.lock().await;
                     let result = inner.writeback.recover()?.wait().await.map_err(Error::from);
                     Error::combine(result, refresh(&inner.owner).await)
                 }
@@ -422,6 +424,7 @@ impl Inner {
 
     async fn run(self: Arc<Self>) {
         let mut changes = self.owner.changes();
+        let inspector = self.inspector();
         loop {
             tokio::select! {
                 biased;
@@ -436,7 +439,7 @@ impl Inner {
                 if self.scheduler_stop.is_cancelled() {
                     return;
                 }
-                let result = match self.publisher.reconcile() {
+                let result = match self.publisher.reconcile_with_inspector(inspector.clone()) {
                     Ok(task) => task.wait().await,
                     Err(error) => Err(error),
                 };

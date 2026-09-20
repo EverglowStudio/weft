@@ -6,6 +6,10 @@ use std::time::Duration;
 use weft_storage::items::{ItemKind, ItemMutation, ItemSpaceKey};
 
 #[cfg(target_os = "macos")]
+#[path = "inspection_tests.rs"]
+mod inspection_tests;
+
+#[cfg(target_os = "macos")]
 #[path = "unmount_tests.rs"]
 mod unmount_tests;
 
