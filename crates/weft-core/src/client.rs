@@ -10,7 +10,7 @@ use uniffi_core::async_runtime::CancellationToken;
 #[derive(Clone)]
 pub(crate) enum Backend {
     Direct(Arc<Owner>),
-    Rpc(RpcBackend),
+    Rpc(Arc<RpcBackend>),
 }
 /// Generated services share the same transport/config, keeping IPC and authenticated routing consistent.
 #[derive(Clone)]
@@ -73,20 +73,22 @@ impl Client {
         }
     }
     pub fn port(endpoint: Arc<crate::port::Endpoint>) -> Self {
-        let mut client = Self::new(Backend::Rpc(RpcBackend::new(
+        let mut client = Self::new(Backend::Rpc(Arc::new(RpcBackend::new(
             Transport::Port(endpoint.clone()),
             config("http://weft.local").unwrap(),
-        )));
+        ))));
         client.endpoint = Some(endpoint);
         client
     }
     pub fn http(url: &str) -> Result<Self, ConnectError> {
         let config = config(url)?;
         #[cfg(not(target_arch = "wasm32"))]
-        let transport = Transport::Http(connectrpc::client::HttpClient::plaintext());
+        let transport = Transport::Http(Arc::new(connectrpc::client::HttpClient::plaintext()));
         #[cfg(target_arch = "wasm32")]
         let transport = Transport::Fetch;
-        Ok(Self::new(Backend::Rpc(RpcBackend::new(transport, config))))
+        Ok(Self::new(Backend::Rpc(Arc::new(RpcBackend::new(
+            transport, config,
+        )))))
     }
     /// A manually paired LAN TLS peer; browser connections must validate certificates using the browser's trust store.
     pub fn peer(url: &str, trusted_cert_pem: &str, token: &str) -> Result<Self, ConnectError> {
@@ -96,7 +98,7 @@ impl Client {
         #[cfg(not(target_arch = "wasm32"))]
         let (transport, cfg) = {
             let (client, cfg) = crate::lan::client_config(url, trusted_cert_pem.as_bytes(), token)?;
-            (Transport::Http(client), cfg)
+            (Transport::Http(Arc::new(client)), cfg)
         };
         #[cfg(target_arch = "wasm32")]
         let (transport, cfg) = {
@@ -123,7 +125,9 @@ impl Client {
                     .with_default_header(http::HeaderName::from_static("authorization"), value),
             )
         };
-        Ok(Self::new(Backend::Rpc(RpcBackend::new(transport, cfg))))
+        Ok(Self::new(Backend::Rpc(Arc::new(RpcBackend::new(
+            transport, cfg,
+        )))))
     }
     /// Only for numeric loopback endpoints explicitly protected by SSH; HTTP is not an automatic fallback from HTTPS.
     pub fn authenticated_loopback(url: &str, token: &str) -> Result<Self, ConnectError> {
@@ -161,10 +165,12 @@ impl Client {
         let cfg =
             config(url)?.with_default_header(http::HeaderName::from_static("authorization"), value);
         #[cfg(not(target_arch = "wasm32"))]
-        let transport = Transport::Http(connectrpc::client::HttpClient::plaintext());
+        let transport = Transport::Http(Arc::new(connectrpc::client::HttpClient::plaintext()));
         #[cfg(target_arch = "wasm32")]
         let transport = Transport::Fetch;
-        Ok(Self::new(Backend::Rpc(RpcBackend::new(transport, cfg))))
+        Ok(Self::new(Backend::Rpc(Arc::new(RpcBackend::new(
+            transport, cfg,
+        )))))
     }
     #[cfg(all(unix, not(target_arch = "wasm32")))]
     pub fn unix(path: &str) -> Result<Self, ConnectError> {
@@ -182,10 +188,10 @@ impl Client {
         })
         .now_or_never()
         .expect("connection driver submission is synchronous");
-        Ok(Self::new(Backend::Rpc(RpcBackend::new(
+        Ok(Self::new(Backend::Rpc(Arc::new(RpcBackend::new(
             Transport::Unix(transport),
             config("http://weft.local")?,
-        ))))
+        )))))
     }
     /// The local Owner resolves pairing credentials from persistent storage; Window/Renderer passes only the pairing identifier.
     pub async fn via_pair(
@@ -210,7 +216,7 @@ impl Client {
                 let value = http::HeaderValue::from_str(&format!("{app}/{workspace}/{id}"))
                     .map_err(|_| ConnectError::invalid_argument("invalid pairing identity"))?;
                 let mut routed = client.clone();
-                *routed.config_mut() = client
+                *Arc::make_mut(&mut routed).config_mut() = client
                     .config()
                     .clone()
                     .with_default_header(http::HeaderName::from_static("x-weft-pair"), value);
@@ -228,7 +234,7 @@ impl Client {
                 let mut routed = client.clone();
                 let value = http::HeaderValue::from_str(url)
                     .map_err(|_| ConnectError::invalid_argument("invalid remote URL"))?;
-                *routed.config_mut() = client
+                *Arc::make_mut(&mut routed).config_mut() = client
                     .config()
                     .clone()
                     .with_default_header(http::HeaderName::from_static("x-weft-remote"), value);

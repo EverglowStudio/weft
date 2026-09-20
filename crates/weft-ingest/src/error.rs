@@ -31,6 +31,8 @@ pub enum Error {
     Worker(#[source] Arc<tokio::task::JoinError>),
     #[error("ingest storage operation failed")]
     Storage(#[from] weft_storage::StoreError),
+    #[error("ingest completion notification failed")]
+    Completion(#[source] Arc<weft_core::ConnectError>),
     #[error("ingest failed and cleanup also failed")]
     Cleanup {
         cause: Arc<Error>,

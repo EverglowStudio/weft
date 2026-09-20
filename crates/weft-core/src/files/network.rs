@@ -227,7 +227,7 @@ impl wire::FileService for FileHandler {
             chunk_hashes: page
                 .chunk_hashes
                 .into_iter()
-                .map(|hash| hash.to_vec().into())
+                .map(|hash| hash.to_vec())
                 .collect(),
             ..Default::default()
         }))
@@ -250,7 +250,7 @@ impl wire::FileService for FileHandler {
         .map_err(|error| rpc_error(error.into()))?
         .map_err(rpc_error)?;
         Ok(Response::new(wire::DownloadChunkResponse {
-            data: data.into(),
+            data,
             ..Default::default()
         }))
     }
@@ -269,7 +269,7 @@ impl wire::FileService for FileHandler {
         // FileHttp independently retains its own bounded reader permit in the blocking worker.
         let ticket = http
             .issue_read(
-                &request.hash,
+                request.hash,
                 Duration::from_secs(u64::from(request.ttl_seconds)),
             )
             .await

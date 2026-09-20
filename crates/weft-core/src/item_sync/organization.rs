@@ -58,12 +58,14 @@ impl Cursor {
             destination.epoch.clone(),
             destination.peer_id,
         );
-        if let Some(old) = &self.binding {
-            if old.0 == binding.0 && old.2 == binding.2 && *old != binding {
-                return Err(invalid(
-                    "organization replica changed inside a database epoch",
-                ));
-            }
+        if let Some(old) = &self.binding
+            && old.0 == binding.0
+            && old.2 == binding.2
+            && *old != binding
+        {
+            return Err(invalid(
+                "organization replica changed inside a database epoch",
+            ));
         }
         if self.binding.as_ref() != Some(&binding) {
             self.through = 0;

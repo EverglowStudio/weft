@@ -103,20 +103,18 @@ pub(super) async fn project(
                         .to_owned()
                     )
                     .exec_without_returning(tx))?;
-                if let Some(file) = file {
-                    if let Some(local) = db!(local_file::Entity::find_by_id(pk).one(tx))? {
-                        if local.hash != file.hash
-                            || old
-                                .as_ref()
-                                .is_some_and(|v| v.file_size != Some(file.size as i64))
-                        {
-                            let mut active: local_file::ActiveModel = local.into();
-                            active.hash = sea_orm::Set(file.hash.clone());
-                            active.status = sea_orm::Set("missing".into());
-                            active.verified_bytes = sea_orm::Set(0);
-                            db!(active.update(tx))?;
-                        }
-                    }
+                if let Some(file) = file
+                    && let Some(local) = db!(local_file::Entity::find_by_id(pk).one(tx))?
+                    && (local.hash != file.hash
+                        || old
+                            .as_ref()
+                            .is_some_and(|v| v.file_size != Some(file.size as i64)))
+                {
+                    let mut active: local_file::ActiveModel = local.into();
+                    active.hash = sea_orm::Set(file.hash.clone());
+                    active.status = sea_orm::Set("missing".into());
+                    active.verified_bytes = sea_orm::Set(0);
+                    db!(active.update(tx))?;
                 }
                 candidate.projected_items += 1;
             }

@@ -208,15 +208,14 @@ async fn forward(
         }
         _ => {}
     }
-    if path.ends_with("/Fragment") {
-        if faults
+    if path.ends_with("/Fragment")
+        && faults
             .remaining_fragments
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
             .is_err()
-        {
-            faults.blocked.fetch_add(1, Ordering::SeqCst);
-            return Err(io::Error::other("fixture interrupts fragment HTTP"));
-        }
+    {
+        faults.blocked.fetch_add(1, Ordering::SeqCst);
+        return Err(io::Error::other("fixture interrupts fragment HTTP"));
     }
     let (mut parts, body) = request.into_parts();
     let bytes = Limited::new(body, MAX_ITEM_MESSAGE)

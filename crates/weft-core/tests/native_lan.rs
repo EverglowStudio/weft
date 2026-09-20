@@ -96,7 +96,7 @@ impl Node {
 
     fn client(&self, cert: &str, token: &str) -> ItemServiceClient<Transport> {
         let (http, config) = lan::client_config(&self.url, cert.as_bytes(), token).unwrap();
-        ItemServiceClient::new(Transport::Http(http), config)
+        ItemServiceClient::new(Transport::Http(Arc::new(http)), config)
     }
 
     async fn stop(self) {
@@ -160,7 +160,7 @@ async fn trusted_tls_token_share_owner_and_stream_then_stop() {
         TOKEN,
     )
     .unwrap();
-    let by_name = ItemServiceClient::new(Transport::Http(http), config);
+    let by_name = ItemServiceClient::new(Transport::Http(Arc::new(http)), config);
     assert_eq!(
         by_name.state(space_key()).await.unwrap().into_owned(),
         initial
@@ -235,6 +235,7 @@ async fn file_routes_share_tls_auth_and_item_owner() {
         config,
     ));
     let (http, config) = lan::client_config(&url, cert.as_bytes(), TOKEN).unwrap();
+    let http = Arc::new(http);
     let files = FileClient::new(Transport::Http(http.clone()), config.clone());
     assert_eq!(files.manifest(&manifest.hash).await.unwrap(), manifest);
     let page = files.manifest_page(&manifest.hash, 0).await.unwrap();
@@ -255,7 +256,7 @@ async fn file_routes_share_tls_auth_and_item_owner() {
     );
     let (http, config) = lan::client_config(&url, cert.as_bytes(), WRONG_TOKEN).unwrap();
     assert!(
-        FileClient::new(Transport::Http(http), config)
+        FileClient::new(Transport::Http(Arc::new(http)), config)
             .manifest(&manifest.hash)
             .await
             .is_err()

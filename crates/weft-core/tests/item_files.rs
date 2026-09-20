@@ -178,7 +178,7 @@ impl wire::FileService for ControlledFiles {
             chunk_hashes: page
                 .chunk_hashes
                 .into_iter()
-                .map(|hash| hash.to_vec().into())
+                .map(|hash| hash.to_vec())
                 .collect(),
             ..Default::default()
         }))
@@ -210,7 +210,7 @@ impl wire::FileService for ControlledFiles {
             data[0] ^= 1;
         }
         Ok(Response::new(wire::DownloadChunkResponse {
-            data: data.into(),
+            data,
             ..Default::default()
         }))
     }
@@ -224,7 +224,7 @@ impl wire::FileService for ControlledFiles {
         let ticket = self
             .http
             .issue_read(
-                &request.hash,
+                request.hash,
                 Duration::from_secs(u64::from(request.ttl_seconds)),
             )
             .await

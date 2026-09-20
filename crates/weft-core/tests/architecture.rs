@@ -71,7 +71,7 @@ async fn assert_fixture(client: &Client, local: bool) -> ItemBodyKey {
                 &key,
                 "too-large",
                 Some(snapshot.state.applied_version.clone()),
-                &"x".repeat(65_537)
+                &"x".repeat(MAX_ITEM_BODY_BYTES + 1)
             ))
             .await
             .unwrap_err()
@@ -339,6 +339,9 @@ async fn port_owner_routes_remote_generated_http_client() {
     let context = CallContext::new(CancellationToken::new());
     context.run(assert_fixture(&routed, false)).await.unwrap();
     context.wait_closed().await.unwrap();
+    // Routing a clone must leave the original client directed at its local Owner.
+    assert_eq!(pair.client.item_state(key()).await.unwrap().head, 0);
+    assert_eq!(routed.item_state(key()).await.unwrap().head, 1);
     assert_eq!(local.item_state(key()).await.unwrap().head, 0);
     assert_eq!(remote.item_state(key()).await.unwrap().head, 1);
     assert_ne!(

@@ -811,14 +811,11 @@ impl Actor {
     }
 
     async fn schedule(&mut self) -> Result<(), RouteError> {
-        loop {
-            let Some(index) = self
-                .pending
-                .iter()
-                .position(|pending| self.has_slot(pending))
-            else {
-                break;
-            };
+        while let Some(index) = self
+            .pending
+            .iter()
+            .position(|pending| self.has_slot(pending))
+        {
             let Some(pending) = self.pending.remove(index) else {
                 break;
             };
@@ -959,11 +956,11 @@ impl Actor {
                 caller: pending.cancellation.clone(),
             },
         );
-        if let Some(engine) = self.engines.get(&lease.lease_id) {
-            if let Err(error) = engine.controller.select(&lease.node_id, true).await {
-                self.reap_lease(&lease.lease_id, false).await?;
-                return Err(error);
-            }
+        if let Some(engine) = self.engines.get(&lease.lease_id)
+            && let Err(error) = engine.controller.select(&lease.node_id, true).await
+        {
+            self.reap_lease(&lease.lease_id, false).await?;
+            return Err(error);
         }
         if cancellation.is_cancelled()
             || pending.cancellation.is_cancelled()

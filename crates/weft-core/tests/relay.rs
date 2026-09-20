@@ -350,19 +350,19 @@ async fn http_validates_untrusted_wire_digest_bounds_and_forbids_public_url_prox
     let (transport, config) = node.client.connection().unwrap();
     let remote = pb::RelayServiceClient::new(transport, config);
     let mut wire: pb::RelayEnvelope = value.clone().into();
-    wire.payload = b"altered".to_vec().into();
+    wire.payload = b"altered".to_vec();
     assert_eq!(
         remote.submit(wire).await.unwrap_err().code,
         ErrorCode::InvalidArgument
     );
     let mut wire: pb::RelayEnvelope = value.clone().into();
-    wire.payload = vec![0; MAX_RELAY_PAYLOAD_BYTES + 1].into();
+    wire.payload = vec![0; MAX_RELAY_PAYLOAD_BYTES + 1];
     assert_eq!(
         remote.submit(wire).await.unwrap_err().code,
         ErrorCode::ResourceExhausted
     );
     let mut wire: pb::RelayEnvelope = value.clone().into();
-    wire.payload = vec![0; MAX_RELAY_MESSAGE_BYTES + 1].into();
+    wire.payload = vec![0; MAX_RELAY_MESSAGE_BYTES + 1];
     assert_eq!(
         remote.submit(wire).await.unwrap_err().code,
         ErrorCode::ResourceExhausted

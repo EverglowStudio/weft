@@ -4446,6 +4446,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "weft-file-host"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "futures",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "uuid",
+ "weft-core",
+ "weft-host-logging",
+ "weft-ingest",
+ "weft-local-import",
+ "weft-plugin-host",
+ "weft-plugin-sdk",
+ "weft-storage",
+]
+
+[[package]]
 name = "weft-host-logging"
 version = "0.1.0"
 dependencies = [
@@ -4477,6 +4500,20 @@ dependencies = [
  "weft-plugin-host",
  "weft-plugin-sdk",
  "weft-storage",
+]
+
+[[package]]
+name = "weft-local-import"
+version = "0.1.0"
+dependencies = [
+ "async-stream",
+ "blake3",
+ "futures",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tokio",
+ "weft-plugin-sdk",
 ]
 
 [[package]]

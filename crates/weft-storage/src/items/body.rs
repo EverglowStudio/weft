@@ -547,12 +547,12 @@ impl Store {
         match result {
             Ok((value, retained)) => {
                 // All Loro work and response encoding precede the publication lock.
-                if retained.is_some() {
-                    if let Err(error) = discovery::publish(&tx, &key.space, &[&key.item_id]).await {
-                        self.body_cache_guard().invalidate(key);
-                        db!(tx.rollback())?;
-                        return Err(error);
-                    }
+                if retained.is_some()
+                    && let Err(error) = discovery::publish(&tx, &key.space, &[&key.item_id]).await
+                {
+                    self.body_cache_guard().invalidate(key);
+                    db!(tx.rollback())?;
+                    return Err(error);
                 }
                 if db!(tx.commit()).is_err() {
                     self.body_cache_guard().invalidate(key);
@@ -623,23 +623,22 @@ impl Store {
         let result = async {
             let item = lock_item(&tx, key).await?;
             let row = lock_body(&tx, key, false).await?;
-            if let Some(row) = &row {
-                if let Some(old) = db!(updates(key)
+            if let Some(row) = &row
+                && let Some(old) = db!(updates(key)
                     .filter(body_update::Column::CommandId.eq(command_id))
                     .one(&tx))?
-                {
-                    validate_batch(key, &old, row.head)?;
-                    if old.command_digest.as_ref() != Some(&digest) {
-                        return Err(ItemError::Conflict);
-                    }
-                    return Ok((
-                        ItemBodyMutationResult {
-                            snapshot: snapshot(row)?,
-                            receipt: receipt(&old, true),
-                        },
-                        None,
-                    ));
+            {
+                validate_batch(key, &old, row.head)?;
+                if old.command_digest.as_ref() != Some(&digest) {
+                    return Err(ItemError::Conflict);
                 }
+                return Ok((
+                    ItemBodyMutationResult {
+                        snapshot: snapshot(row)?,
+                        receipt: receipt(&old, true),
+                    },
+                    None,
+                ));
             }
             editable_item(item.as_ref(), key)?;
             let mut row = row.ok_or(ItemError::BodyNotReady)?;

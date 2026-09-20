@@ -1,0 +1,28 @@
+[package]
+name = "weft-file-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+weft-core = { path = "../weft-core" }
+weft-storage = { path = "../weft-storage" }
+weft-ingest = { path = "../weft-ingest" }
+weft-plugin-host = { path = "../weft-plugin-host" }
+weft-plugin-sdk = { path = "../weft-plugin-sdk" }
+weft-host-logging = { path = "../weft-host-logging" }
+tokio = { workspace = true, features = ["rt-multi-thread", "fs", "net", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+futures.workspace = true
+thiserror.workspace = true
+serde_json = "1"
+tracing.workspace = true
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+tempfile = "3"
+blake3 = "1"
+weft-local-import = { path = "../../plugins/local-import" }

@@ -120,7 +120,7 @@ fn offline_objects_require_explicit_tables_and_share_the_online_read_contract() 
     );
     assert_eq!(
         store.ready_path(&expected.hash).unwrap(),
-        path(&fs::canonicalize(&root).unwrap(), "objects", &expected.hash)
+        path(&fs::canonicalize(root).unwrap(), "objects", &expected.hash)
     );
     assert_eq!(fs::read(&unrelated).unwrap(), b"keep old object");
 }

@@ -34,7 +34,7 @@ impl From<RelayCommand> for pb::RelayCommand {
         Self {
             target: Some(value.target.into()).into(),
             command_id: value.command_id,
-            digest: value.digest.into(),
+            digest: value.digest,
             ..Default::default()
         }
     }
@@ -55,8 +55,8 @@ impl From<RelayEnvelope> for pb::RelayEnvelope {
     fn from(value: RelayEnvelope) -> Self {
         Self {
             command: Some(value.command.into()).into(),
-            context: value.context.into(),
-            payload: value.payload.into(),
+            context: value.context,
+            payload: value.payload,
             ..Default::default()
         }
     }
@@ -162,8 +162,8 @@ impl From<RelayPage> for pb::RelayPage {
                 .map(|entry| {
                     let body = match (entry.context, entry.payload) {
                         (Some(context), Some(payload)) => Some(pb::RelayBody {
-                            context: context.into(),
-                            payload: payload.into(),
+                            context,
+                            payload,
                             ..Default::default()
                         }),
                         _ => None,

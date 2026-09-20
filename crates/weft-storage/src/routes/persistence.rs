@@ -169,10 +169,10 @@ impl Store {
                 .find(|node| node.id == node_id)
                 .ok_or(RouteStoreError::NotFound)?;
             node.enabled = enabled;
-            if let Some(candidate) = &mut state.candidate {
-                if let Some(node) = candidate.nodes.iter_mut().find(|node| node.id == node_id) {
-                    node.enabled = enabled;
-                }
+            if let Some(candidate) = &mut state.candidate
+                && let Some(node) = candidate.nodes.iter_mut().find(|node| node.id == node_id)
+            {
+                node.enabled = enabled;
             }
         }
         let mut row = row.into_active_model();

@@ -55,8 +55,10 @@ pub struct Store {
 }
 
 impl Store {
-    async fn connect(url: &str) -> Result<Self, StoreError> {
+    async fn connect(url: &str, create_sqlite: bool) -> Result<Self, StoreError> {
         let sqlite = url.starts_with("sqlite:");
+        #[cfg(target_arch = "wasm32")]
+        let _ = create_sqlite;
         if !sqlite
             && !(cfg!(feature = "postgres")
                 && (url.starts_with("postgres:") || url.starts_with("postgresql:")))
@@ -80,6 +82,11 @@ impl Store {
             .min_connections(1)
             .connect_timeout(Duration::from_secs(5))
             .acquire_timeout(Duration::from_secs(5));
+        #[cfg(not(target_arch = "wasm32"))]
+        if sqlite && !create_sqlite {
+            // Apply after SQLx parses the URL, overriding even an explicit mode=rwc.
+            options.map_sqlx_sqlite_opts(|options| options.create_if_missing(false));
+        }
         let connection = db!(Database::connect(options))?;
         Ok(Self {
             connection,
@@ -91,29 +98,46 @@ impl Store {
     }
 
     pub async fn open(url: &str) -> Result<Self, StoreError> {
-        let store = Self::connect(url).await?;
+        let store = Self::connect(url, true).await?;
         if store.connection.get_database_backend() == DbBackend::Sqlite {
             store.bootstrap().await?;
         }
-        // PG service processes only validate; a separate migration process executes DDL.
-        let row = db!(metadata::Entity::find_by_id(METADATA_ID).one(&store.connection))
+        store.validate().await?;
+        Ok(store)
+    }
+
+    /// Native service open: validate only, without DDL or creating a missing SQLite file.
+    /// OPFS acquisition has a separate lifecycle and is deliberately not covered by this API.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn open_existing(url: &str) -> Result<Self, StoreError> {
+        let store = Self::connect(url, false).await?;
+        if let Err(error) = store.validate().await {
+            store.connection.close_by_ref().await?;
+            return Err(error);
+        }
+        Ok(store)
+    }
+
+    async fn validate(&self) -> Result<(), StoreError> {
+        // PG service processes only validate; a separate provisioning process executes DDL.
+        let row = db!(metadata::Entity::find_by_id(METADATA_ID).one(&self.connection))
             .map_err(|_| StoreError::Schema)?
             .ok_or(StoreError::Schema)?;
         if row.schema_version != SCHEMA_VERSION {
             return Err(StoreError::Schema);
         }
-        crate::jobs::validate_schema(&store.connection).await?;
-        crate::items::validate_schema(&store.connection)
+        crate::jobs::validate_schema(&self.connection).await?;
+        crate::items::validate_schema(&self.connection)
             .await
             .map_err(|_| StoreError::Schema)?;
-        crate::pairings::check_schema(&store.connection).await?;
-        crate::routes::validate_schema(&store.connection).await?;
-        crate::relay::validate_schema(&store.connection).await?;
-        Ok(store)
+        crate::pairings::check_schema(&self.connection).await?;
+        crate::routes::validate_schema(&self.connection).await?;
+        crate::relay::validate_schema(&self.connection).await?;
+        Ok(())
     }
 
     pub async fn migrate(url: &str) -> Result<(), StoreError> {
-        let store = Self::connect(url).await?;
+        let store = Self::connect(url, true).await?;
         store.bootstrap().await?;
         store.close().await
     }

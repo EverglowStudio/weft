@@ -119,6 +119,9 @@ impl Plugin for Fixture {
 
     async fn read(&self, call: Call, request: ReadRequest) -> Result<PluginStream, ConnectError> {
         self.mark("read");
+        if self.mode == "partial-failure" && request.target.id == "b" {
+            return Err(ConnectError::data_loss("second file failed"));
+        }
         if self.mode == "crash" {
             std::process::exit(73);
         }

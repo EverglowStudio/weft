@@ -28,7 +28,6 @@ impl Changes {
     ) -> Result<Self, StoreError> {
         #[cfg(all(feature = "postgres", not(target_arch = "wasm32")))]
         {
-            use sea_orm::ConnectionTrait;
             if connection.get_database_backend() == sea_orm::DbBackend::Postgres {
                 return Self::postgres(connection.get_postgres_connection_pool()).await;
             }

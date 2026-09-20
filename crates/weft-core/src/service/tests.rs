@@ -5,6 +5,53 @@ use std::{sync::atomic::AtomicBool, time::Duration};
 const WAIT: Duration = Duration::from_secs(3);
 const QUIET: Duration = Duration::from_millis(100);
 
+#[tokio::test]
+async fn existing_owner_preserves_identity_and_refreshes_an_external_sqlite_commit() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("existing.db");
+    let url = format!("sqlite:{}?mode=rwc", path.display());
+    assert!(Owner::open_existing(&url).await.is_err());
+    assert!(!path.exists());
+    let owner = Owner::open(&url).await.unwrap();
+    let key = seed(&owner, "existing").await;
+    let identity = owner.identity().to_owned();
+    owner.close().await.unwrap();
+    let owner = Owner::open_existing(&url).await.unwrap();
+    assert_eq!(owner.identity(), identity);
+    let mut changes = owner.changes();
+    changes.borrow_and_update().as_ref().unwrap();
+    let external = Store::open_existing(&url).await.unwrap();
+    external
+        .item_mutate(
+            &key.space,
+            "external",
+            None,
+            &[ItemMutation::SetTitle {
+                item: ItemRef::Id(key.item_id.clone()),
+                title: "Committed elsewhere".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    quiet(&mut changes).await;
+    owner
+        .storage_write(|_| Box::pin(async { Ok(()) }))
+        .await
+        .unwrap();
+    changed(&mut changes).await;
+    let item = owner
+        .item_get(GetItem {
+            space: key.space,
+            item_id: key.item_id,
+        })
+        .await
+        .unwrap();
+    assert_eq!(item.summary.title, "Committed elsewhere");
+    external.close().await.unwrap();
+    owner.close().await.unwrap();
+    owner.close().await.unwrap();
+}
+
 async fn seed(owner: &Owner, id: &str) -> ItemBodyKey {
     let space = ItemSpaceKey {
         app_id: "actor-tests".into(),

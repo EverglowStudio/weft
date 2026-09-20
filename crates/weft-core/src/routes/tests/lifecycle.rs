@@ -45,10 +45,9 @@ async fn validation_pid(directory: &Path) -> i32 {
             for entry in std::fs::read_dir(directory).unwrap() {
                 if let Ok(pid) =
                     std::fs::read_to_string(entry.unwrap().path().join("validation-pid"))
+                    && let Ok(pid) = pid.parse()
                 {
-                    if let Ok(pid) = pid.parse() {
-                        return pid;
-                    }
+                    return pid;
                 }
             }
             tokio::time::sleep(Duration::from_millis(10)).await;

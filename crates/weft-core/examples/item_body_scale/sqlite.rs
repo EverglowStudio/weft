@@ -213,13 +213,13 @@ pub async fn measure(
     report
         .time("hot_edits", async {
             for ordinal in 0..protocol::HOT_EDITS {
-                for body in 0..protocol::ACTIVE {
+                for (body, edit) in edits[..protocol::ACTIVE].iter_mut().enumerate() {
                     backend::edit(
                         &client,
-                        workload::request(fixture, body, edits[body] + 1, "hot", ordinal)?,
+                        workload::request(fixture, body, *edit + 1, "hot", ordinal)?,
                     )
                     .await?;
-                    edits[body] += 1;
+                    *edit += 1;
                 }
             }
             Ok(())
@@ -228,13 +228,13 @@ pub async fn measure(
     one_edit(report, &client, fixture, &mut edits, 0, "hot_revisit").await?;
     report
         .time("visit_9_bodies", async {
-            for body in 0..protocol::REVISIT {
+            for (body, edit) in edits[..protocol::REVISIT].iter_mut().enumerate() {
                 backend::edit(
                     &client,
-                    workload::request(fixture, body, edits[body] + 1, "visit", 0)?,
+                    workload::request(fixture, body, *edit + 1, "visit", 0)?,
                 )
                 .await?;
-                edits[body] += 1;
+                *edit += 1;
             }
             Ok(())
         })
@@ -383,12 +383,12 @@ pub async fn measure(
     let before_offline = edits.clone();
     report
         .time("offline_edits", async {
-            for body in 0..protocol::ACTIVE {
-                edits[body] = workload::series(
+            for (body, edit) in edits[..protocol::ACTIVE].iter_mut().enumerate() {
+                *edit = workload::series(
                     &direct,
                     fixture,
                     body,
-                    edits[body],
+                    *edit,
                     protocol::OFFLINE_EDITS,
                     "offline",
                 )

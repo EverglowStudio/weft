@@ -58,11 +58,22 @@ impl Owner {
     pub async fn open(database_url: &str) -> Result<Arc<Self>, ConnectError> {
         Self::open_with_route_pairings(database_url, Vec::new()).await
     }
+    /// Native service open never initializes or repairs an existing database.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn open_existing(database_url: &str) -> Result<Arc<Self>, ConnectError> {
+        let store = Store::open_existing(database_url)
+            .await
+            .map_err(storage_error)?;
+        Self::start(store, Vec::new()).await
+    }
     pub(crate) async fn open_with_route_pairings(
         database_url: &str,
         route_pairings: Vec<String>,
     ) -> Result<Arc<Self>, ConnectError> {
         let store = Store::open(database_url).await.map_err(storage_error)?;
+        Self::start(store, route_pairings).await
+    }
+    async fn start(store: Store, route_pairings: Vec<String>) -> Result<Arc<Self>, ConnectError> {
         let changes = store.changes().await.map_err(storage_error)?;
         let identity = store.identity().await.map_err(storage_error)?;
         let (tx, mut rx) = mpsc::channel(16);

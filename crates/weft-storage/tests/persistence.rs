@@ -240,3 +240,139 @@ async fn old_platform_version_is_rejected_before_ddl_and_preserves_existing_tabl
         conn.close().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn native_open_existing_never_creates_or_repairs_sqlite() {
+    use weft_storage::sea_orm::{Database, sea_query::Table};
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("existing.db");
+    for suffix in ["", "?mode=rwc", "?cache=shared&mode=rwc"] {
+        let url = format!("sqlite:{}{suffix}", file.display());
+        assert!(Store::open_existing(&url).await.is_err());
+        assert!(!file.exists(), "validate-only open created a file");
+    }
+    let url = format!("sqlite:{}", file.display());
+    std::fs::File::create(&file).unwrap();
+    assert!(matches!(
+        Store::open_existing(&url).await,
+        Err(StoreError::Schema)
+    ));
+    let empty = Database::connect(&url).await.unwrap();
+    assert!(
+        empty
+            .query_all(
+                Query::select()
+                    .column(Alias::new("name"))
+                    .from(Alias::new("sqlite_schema"))
+                    .and_where(Expr::col(Alias::new("type")).eq("table"))
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    empty.close().await.unwrap();
+
+    let store = Store::open(&url).await.unwrap();
+    let identity = store.identity().await.unwrap();
+    store.close().await.unwrap();
+    let store = Store::open_existing(&url).await.unwrap();
+    assert_eq!(store.identity().await.unwrap(), identity);
+    assert_platform_tables_only(&store).await;
+    store
+        .connection()
+        .execute(Table::drop().table(Alias::new("weft_item_body_state")))
+        .await
+        .unwrap();
+    store.close().await.unwrap();
+    assert!(matches!(
+        Store::open_existing(&url).await,
+        Err(StoreError::Schema)
+    ));
+    let connection = Database::connect(&url).await.unwrap();
+    let row = connection
+        .query_one(
+            Query::select()
+                .column(Alias::new("name"))
+                .from(Alias::new("sqlite_schema"))
+                .and_where(Expr::col(Alias::new("name")).eq("weft_item_body_state")),
+        )
+        .await
+        .unwrap();
+    assert!(
+        row.is_none(),
+        "reopen repaired an incomplete current layout"
+    );
+    connection
+        .execute(
+            Query::update()
+                .table(Alias::new("weft_metadata"))
+                .value(Alias::new("schema_version"), 4),
+        )
+        .await
+        .unwrap();
+    connection.close().await.unwrap();
+    assert!(matches!(
+        Store::open_existing(&url).await,
+        Err(StoreError::Schema)
+    ));
+    let connection = Database::connect(&url).await.unwrap();
+    let version: i32 = connection
+        .query_one(
+            Query::select()
+                .column(Alias::new("schema_version"))
+                .from(Alias::new("weft_metadata")),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "schema_version")
+        .unwrap();
+    assert_eq!(version, 4);
+    connection.close().await.unwrap();
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "requires a fresh, empty, isolated WEFT_TEST_DATABASE_URL PostgreSQL database"]
+async fn postgres_open_existing_only_validates_the_provisioned_schema() {
+    use weft_storage::sea_orm::Database;
+    let url = std::env::var("WEFT_TEST_DATABASE_URL").expect("isolated empty PostgreSQL fixture");
+    assert!(matches!(
+        Store::open_existing(&url).await,
+        Err(StoreError::Schema)
+    ));
+    assert!(matches!(Store::open(&url).await, Err(StoreError::Schema)));
+    Store::migrate(&url).await.unwrap();
+    let store = Store::open_existing(&url).await.unwrap();
+    let identity = store.identity().await.unwrap();
+    store.close().await.unwrap();
+    let reopened = Store::open_existing(&url).await.unwrap();
+    assert_eq!(reopened.identity().await.unwrap(), identity);
+    reopened.close().await.unwrap();
+    let connection = Database::connect(&url).await.unwrap();
+    connection
+        .execute(
+            Query::update()
+                .table(Alias::new("weft_metadata"))
+                .value(Alias::new("schema_version"), 4),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        Store::open_existing(&url).await,
+        Err(StoreError::Schema)
+    ));
+    let version: i32 = connection
+        .query_one(
+            Query::select()
+                .column(Alias::new("schema_version"))
+                .from(Alias::new("weft_metadata")),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "schema_version")
+        .unwrap();
+    assert_eq!(version, 4, "service open must not migrate PostgreSQL");
+    connection.close().await.unwrap();
+}

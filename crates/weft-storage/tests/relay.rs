@@ -350,7 +350,7 @@ async fn relay_subprocess_worker() {
             Ok(receipt) => assert_eq!(receipt.command, conflict.command),
             Err(error) => assert_eq!(error, RelayError::Conflict),
         }
-        if index % 2 == 0 {
+        if index.is_multiple_of(2) {
             store.relay_submit(&race).await.unwrap();
         } else {
             assert!(store.relay_withdraw(&race.command).await.unwrap().withdrawn);

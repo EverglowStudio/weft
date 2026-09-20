@@ -10,6 +10,7 @@ This repository contains the shared runtime extracted from the running `weft-dem
 | --- | --- |
 | `crates/weft-storage` | SeaORM persistence for native SQLite/PostgreSQL and browser OPFS SQLite, platform identity, graph Items and independent Loro bodies, SQL projections, receipts, jobs, pairings, and opaque relay delivery. |
 | `crates/weft-ingest` | Native durable provider ingestion: fenced jobs, bounded disk staging, verified CAS and transactional Item/Ready publication. See its [API and recovery contract](crates/weft-ingest/README.md). |
+| `crates/weft-file-host` | Native local-library owner combining strict open-existing validation, CAS, plugins, ingest completion notifications, bounded pinned reads and owned shutdown. See its [lifetime contract](crates/weft-file-host/README.md). |
 | `crates/weft-core` | Typed clients, database ownership, direct calls, Connect dispatch and byte/HTTP transports, subscriptions, cancellation, peer synchronization, and bounded file transfer. |
 | `crates/weft-ui` | Item document editing sessions and typed state streams, plus common connection phases and UI errors. |
 | `crates/weft-media` | Pinned media byte sources, typed desired/observed state, generation invalidation, bounded work/resources, and explicit close; platform decoders and presentation remain host responsibilities. |
@@ -69,6 +70,8 @@ The generator is a separate workspace so CLI features do not enter runtime build
 `weft_core::service::StorageFuture<'a, T>` is the public return type for storage closures: native targets use `futures::future::BoxFuture` (`Send`), while WASM uses `LocalBoxFuture` so browser SQLite work stays inside its owning database actor and realm. The submitted closure and its result still require `Send + 'static`; the future borrows the actor's `Store` for `'a`. A local WASM future does not permit moving the database connection between Workers.
 
 The database identity lives in `weft_metadata`, independently of application tables. SQLite initialization rejects existing `weft_` tables without `weft_metadata`; ordinary PostgreSQL open validates the platform schema and requires explicit initialization. Old layouts are not migrated or supported. Application services can compose `rpc::router` with their own generated services and use `rpc::configured_service` and `port::Endpoint::with_service` for the shared transport.
+
+Native `Store::open_existing` and `Owner::open_existing` validate an existing database without creating or repairing its schema. SQLite connections also disable file creation, including when the supplied URL requests `mode=rwc`. `weft-file-host` uses this path for reopen; initialization is explicit. Its ingest completion observer runs inside owned work and awaits the existing `Owner::storage_write` wakeup, so dropping a result observer cannot lose the notification or release the Owner before cleanup finishes.
 
 ## Persistent HTTP relay
 

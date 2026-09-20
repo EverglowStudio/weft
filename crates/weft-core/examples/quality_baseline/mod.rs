@@ -447,7 +447,7 @@ async fn file_sample() -> Result<Sample> {
             http::HeaderValue::from_str(&format!("Bearer {TOKEN}"))?,
         );
     let remote = FileClient::new(
-        Transport::Http(connectrpc::client::HttpClient::plaintext()),
+        Transport::Http(Arc::new(connectrpc::client::HttpClient::plaintext())),
         config,
     );
     let full = ObservedRemote::new(remote.clone(), false);

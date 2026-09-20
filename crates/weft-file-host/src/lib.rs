@@ -1,0 +1,379 @@
+//! Native ownership of the existing file, ingest, plugin, logging and Item services.
+//! Product identities and account/route policy remain in the caller.
+#![cfg(unix)]
+#![forbid(unsafe_code)]
+
+mod error;
+mod layout;
+mod reads;
+
+pub use error::{Error, Result};
+use futures::{
+    FutureExt,
+    future::{BoxFuture, Shared},
+};
+pub use reads::{MAX_READ_BYTES, ReadChunk};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use tracing::instrument::WithSubscriber;
+use weft_core::{managed_files::ManagedFiles, service::Owner};
+use weft_host_logging::Logging;
+use weft_ingest::IngestRuntime;
+use weft_plugin_host::{Attempt, Host, PluginHandle, Registration};
+use weft_storage::Store;
+
+pub const LOCAL_IMPORT_PLUGIN: &str = "weft.local-import";
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub data_root: PathBuf,
+    pub ingest: weft_ingest::Config,
+    pub log_filter: String,
+}
+
+type Completion = Shared<BoxFuture<'static, Result<()>>>;
+
+pub struct FileHost {
+    services: Arc<Services>,
+    closing: AtomicBool,
+    done: Mutex<Option<Completion>>,
+}
+
+struct Services {
+    read_tasks: tokio_util::task::TaskTracker,
+    read_slots: Arc<tokio::sync::Semaphore>,
+    read_failure: tokio::sync::watch::Sender<Option<Error>>,
+    layout: Option<layout::Layout>,
+    logging: Option<Arc<Logging>>,
+    platform: Option<Arc<Store>>,
+    owner: Option<Arc<Owner>>,
+    files: Option<Arc<ManagedFiles>>,
+    plugins: Option<Arc<Host>>,
+    ingest: Option<Arc<IngestRuntime>>,
+}
+impl Default for Services {
+    fn default() -> Self {
+        Self {
+            read_tasks: tokio_util::task::TaskTracker::new(),
+            read_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            read_failure: tokio::sync::watch::channel(None).0,
+            layout: None,
+            logging: None,
+            platform: None,
+            owner: None,
+            files: None,
+            plugins: None,
+            ingest: None,
+        }
+    }
+}
+
+impl FileHost {
+    /// Create a new private root. An existing path is rejected, even if it is empty.
+    pub async fn initialize(config: Config) -> Result<Arc<Self>> {
+        Self::launch(config, true).await
+    }
+    /// Reopen current native SQLite state; never create a database or repair its schema.
+    pub async fn open(config: Config) -> Result<Arc<Self>> {
+        Self::launch(config, false).await
+    }
+
+    async fn launch(config: Config, initialize: bool) -> Result<Arc<Self>> {
+        // Dropping the opening observer leaves ownership with this task. Its
+        // returned host is dropped (and drains) if nobody receives it.
+        tokio::spawn(async move {
+            let mut services = Services::default();
+            let result = services.open(config, initialize).await;
+            match result {
+                Ok(()) => Ok(Arc::new(Self {
+                    services: Arc::new(services),
+                    closing: AtomicBool::new(false),
+                    done: Mutex::new(None),
+                })),
+                Err(error) => Error::combine(Err(error), services.close().await),
+            }
+        })
+        .await?
+    }
+    pub fn root(&self) -> &Path {
+        &self.services.layout.as_ref().expect("opened layout").root
+    }
+    pub fn owner(&self) -> Arc<Owner> {
+        self.services.owner.as_ref().expect("opened Owner").clone()
+    }
+    pub fn platform(&self) -> Arc<Store> {
+        self.services
+            .platform
+            .as_ref()
+            .expect("opened Store")
+            .clone()
+    }
+    pub fn files(&self) -> Arc<ManagedFiles> {
+        self.services.files.as_ref().expect("attached CAS").clone()
+    }
+    pub fn ingest(&self) -> Arc<IngestRuntime> {
+        self.services
+            .ingest
+            .as_ref()
+            .expect("opened ingest")
+            .clone()
+    }
+    pub fn plugins(&self) -> Arc<Host> {
+        self.services
+            .plugins
+            .as_ref()
+            .expect("opened plugins")
+            .clone()
+    }
+    pub fn logging(&self) -> Arc<Logging> {
+        self.services
+            .logging
+            .as_ref()
+            .expect("opened logging")
+            .clone()
+    }
+    pub fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::Acquire)
+    }
+    pub(crate) fn ensure_open(&self) -> Result<()> {
+        if self.is_closing() {
+            Err(Error::Closed)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The private root is the local authorization boundary; listeners do not accept remote credentials.
+    pub fn bind_local(&self, name: &str) -> Result<tokio::net::UnixListener> {
+        let _gate = self.done.lock().expect("host close");
+        self.ensure_open()?;
+        self.services
+            .layout
+            .as_ref()
+            .expect("opened layout")
+            .bind(name)
+    }
+
+    /// Select alongside transport and shutdown signals. Normal explicit close
+    /// is represented as Closed; worker failures keep their original typed cause.
+    pub async fn wait_failure(&self) -> Error {
+        let owner = self.owner();
+        let stop = owner.lifetime();
+        let logs = self.logging().observer();
+        tokio::select! {
+            error = owner.item_file_worker_failure() => error.into(),
+            error = owner.route_worker_failure() => error.into(),
+            error = self.read_failure() => error,
+            result = logs.wait_stopped() => result.err().map(Error::from).unwrap_or(Error::Closed),
+            _ = stop.cancelled() => Error::Closed,
+        }
+    }
+    pub async fn register_local_import(&self, registration: Registration) -> Result<PluginHandle> {
+        self.ensure_open()?;
+        if registration.plugin_id != LOCAL_IMPORT_PLUGIN {
+            return Err(Error::Invalid("local-import registration required"));
+        }
+        Ok(self
+            .plugins()
+            .register(registration)
+            .with_subscriber(self.logging().dispatch())
+            .await?)
+    }
+
+    /// Return real P09 target/sidecar observations without interpreting them as Item properties.
+    /// Reuse the exact context for an explicitly submitted/resumed P12 attempt.
+    pub async fn resolve_local_source(
+        &self,
+        plugin: &PluginHandle,
+        root: &Path,
+    ) -> Result<(weft_plugin_sdk::Target, Vec<u8>)> {
+        self.ensure_open()?;
+        if plugin.manifest().plugin_id != LOCAL_IMPORT_PLUGIN || !root.is_absolute() {
+            return Err(Error::Invalid(
+                "local provider and absolute source required",
+            ));
+        }
+        let root = root
+            .to_str()
+            .ok_or(Error::Invalid("UTF-8 source path required"))?;
+        let context = serde_json::to_vec(&serde_json::json!({"root":root}))
+            .map_err(|_| Error::Invalid("local context"))?;
+        if context.len() > 8192 {
+            return Err(Error::Invalid("local context exceeds 8 KiB"));
+        }
+        let attempt = Attempt::new(uuid::Uuid::new_v4().to_string(), 1)?;
+        let response = plugin
+            .resolve(
+                &attempt,
+                weft_plugin_sdk::ResolveRequest {
+                    target: String::new(),
+                    context: context.clone(),
+                    ..Default::default()
+                },
+                std::time::Duration::from_secs(30),
+            )
+            .with_subscriber(self.logging().dispatch())
+            .await?;
+        let target = response
+            .target
+            .into_option()
+            .ok_or(Error::Invalid("provider target missing"))?;
+        Ok((target, context))
+    }
+
+    fn start_close(&self) -> Completion {
+        let mut done = self.done.lock().expect("host close");
+        if let Some(done) = done.as_ref() {
+            return done.clone();
+        }
+        self.closing.store(true, Ordering::Release);
+        self.ingest().begin_close();
+        self.services.read_tasks.close();
+        let services = self.services.clone();
+        let task = tokio::spawn(async move { services.close().await });
+        let completion = async move { task.await? }.boxed().shared();
+        *done = Some(completion.clone());
+        completion
+    }
+    /// Stop product transport/management first. This joins ingest before its Owner,
+    /// closes every remaining service despite errors, then releases the root lock.
+    pub async fn close(&self) -> Result<()> {
+        self.start_close().await
+    }
+}
+impl Drop for FileHost {
+    fn drop(&mut self) {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            drop(self.start_close());
+        } else if let Some(ingest) = &self.services.ingest {
+            ingest.begin_close();
+        }
+    }
+}
+
+impl Services {
+    async fn open(&mut self, config: Config, initialize: bool) -> Result<()> {
+        self.layout = Some(
+            tokio::task::spawn_blocking(move || {
+                layout::Layout::open(&config.data_root, initialize)
+            })
+            .await??,
+        );
+        let layout = self.layout.as_ref().expect("opened layout");
+        let logs = layout.root.join("logs");
+        let filter = config.log_filter;
+        self.logging = Some(Arc::new(
+            tokio::task::spawn_blocking(move || Logging::open(logs, &filter))
+                .await?
+                .map_err(|error| Error::LoggingInit(Arc::new(error)))?,
+        ));
+        let url = layout.database_url()?;
+        self.platform = Some(Arc::new(if initialize {
+            Store::open(&url).await?
+        } else {
+            Store::open_existing(&url).await?
+        }));
+        self.owner = Some(Owner::open_existing(&url).await?);
+        let owner = self.owner.as_ref().expect("opened Owner");
+        if owner.identity()
+            != self
+                .platform
+                .as_ref()
+                .expect("opened Store")
+                .identity()
+                .await?
+        {
+            return Err(Error::Invalid(
+                "Owner and ingest database identities differ",
+            ));
+        }
+        let cas = layout.root.join("cas");
+        let files =
+            tokio::task::spawn_blocking(move || weft_core::files::FileStore::open(cas)).await??;
+        owner.attach_files(files)?;
+        self.files = Some(owner.files()?);
+        self.plugins = Some(Arc::new(Host::new()));
+        let refresh = Arc::downgrade(owner);
+        let completion: weft_ingest::CompletionObserver = Arc::new(move || {
+            let owner = refresh.clone();
+            Box::pin(async move {
+                owner
+                    .upgrade()
+                    .ok_or_else(|| {
+                        weft_core::ConnectError::failed_precondition("host Owner closed")
+                    })?
+                    .storage_write(|_| Box::pin(async { Ok(()) }))
+                    .await
+            })
+        });
+        self.ingest = Some(Arc::new(
+            IngestRuntime::open_with_completion(
+                self.platform.as_ref().expect("opened Store").clone(),
+                self.files.as_ref().expect("attached CAS").clone(),
+                layout.root.join("staging"),
+                config.ingest,
+                completion,
+            )
+            .with_subscriber(self.logging.as_ref().expect("opened logging").dispatch())
+            .await?,
+        ));
+        Ok(())
+    }
+    async fn close(&self) -> Result<()> {
+        let mut result = Ok(());
+        self.read_tasks.close();
+        self.read_tasks.wait().await;
+        if let Some(error) = self.read_failure.borrow().clone() {
+            result = Err(error);
+        }
+        if let Some(ingest) = &self.ingest {
+            result = Error::combine(result, ingest.close().await.map_err(Error::from));
+        }
+        if let Some(plugins) = &self.plugins {
+            result = Error::combine(result, plugins.close().await.map_err(Error::from));
+        }
+        if let Some(owner) = &self.owner {
+            result = Error::combine(result, owner.close().await.map_err(Error::from));
+        }
+        if let Some(files) = &self.files {
+            result = Error::combine(result, files.close().await.map_err(Error::from));
+        }
+        if let Some(platform) = &self.platform {
+            result = Error::combine(
+                result,
+                platform
+                    .connection()
+                    .close_by_ref()
+                    .await
+                    .map_err(|error| Error::Database(Arc::new(error))),
+            );
+        }
+        if let Some(logging) = &self.logging {
+            if let Err(error) = &result {
+                tracing::dispatcher::with_default(&logging.dispatch(), || {
+                    if let Error::Cleanup { cause, cleanup } = error {
+                        tracing::error!(target: "weft::file_host", operation = "close",
+                            error = %cause, cleanup_error = %cleanup,
+                            "file host cleanup failed");
+                    } else {
+                        tracing::error!(target: "weft::file_host", operation = "close",
+                            error = %error, "file host cleanup failed");
+                    }
+                });
+            }
+            result = Error::combine(
+                result,
+                logging.close().await.map(|_| ()).map_err(Error::from),
+            );
+        }
+        if let Some(layout) = &self.layout {
+            layout.release();
+        }
+        result
+    }
+}

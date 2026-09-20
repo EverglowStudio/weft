@@ -386,13 +386,12 @@ fn validate_origin(value: &str, route: PairingRoute) -> Result<(), PairingError>
             None => (authority, None),
         }
     };
-    if let Some(port) = port {
-        if port.is_empty()
+    if let Some(port) = port
+        && (port.is_empty()
             || !port.bytes().all(|b| b.is_ascii_digit())
-            || port.parse::<u16>().ok().filter(|p| *p > 0).is_none()
-        {
-            return Err(PairingError::InvalidUrl);
-        }
+            || port.parse::<u16>().ok().filter(|p| *p > 0).is_none())
+    {
+        return Err(PairingError::InvalidUrl);
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
         if route == PairingRoute::SshLoopback && !ip.is_loopback() {
@@ -439,7 +438,7 @@ fn validate_pem(value: &str) -> Result<(), PairingError> {
             .collect();
         let padding = encoded.iter().rev().take_while(|b| **b == b'=').count();
         if encoded.is_empty()
-            || encoded.len() % 4 != 0
+            || !encoded.len().is_multiple_of(4)
             || padding > 2
             || !encoded[..encoded.len() - padding]
                 .iter()

@@ -298,7 +298,7 @@ fn edge(value: ItemEdge) -> Result<pb::ItemEdge, ConnectError> {
 }
 fn from_edge(value: pb::ItemEdge) -> Result<ItemEdge, ConnectError> {
     if value.position.len() > MAX_ITEM_POSITION_BYTES * 2
-        || value.position.len() % 2 != 0
+        || !value.position.len().is_multiple_of(2)
         || !value.position.ends_with("80")
         || !value
             .position

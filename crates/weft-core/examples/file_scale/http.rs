@@ -88,7 +88,7 @@ impl Resources {
         Ok(Endpoint {
             client,
             files,
-            http,
+            http: (*http).clone(),
             url,
         })
     }

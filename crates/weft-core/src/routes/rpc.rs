@@ -2,7 +2,9 @@ use super::{
     AcquireRoute, CancellationToken, RouteEndpoint, RouteError, RouteSelection, connect_error,
 };
 use crate::{ConnectError, proto::weft::routes::v1::*, rpc::Handler, service::Owner};
-use connectrpc::{RequestContext, Response, ServiceRequest, ServiceResult, ServiceStream};
+use connectrpc::{
+    Encodable, RequestContext, Response, ServiceRequest, ServiceResult, ServiceStream,
+};
 use std::sync::Arc;
 
 fn local(handler: &Handler, context: &RequestContext) -> Result<Arc<Owner>, ConnectError> {
@@ -39,7 +41,7 @@ impl RouteService for Handler {
         &self,
         context: RequestContext,
         request: ServiceRequest<'_, AcquireRouteRequest>,
-    ) -> ServiceResult<ServiceStream<RouteLeaseEvent>> {
+    ) -> ServiceResult<ServiceStream<impl Encodable<RouteLeaseEvent> + Send + use<>>> {
         let owner = local(self, &context)?;
         let request = request.to_owned_message();
         let selection = match request.selection.as_str() {
@@ -69,14 +71,15 @@ impl RouteService for Handler {
             yield RouteLeaseEvent { lease: Some(wire(permit.lease())).into(), revoked: true, ..Default::default() };
             drop(permit);
         };
-        Ok(Response::new(Box::pin(stream)))
+        let stream: ServiceStream<RouteLeaseEvent> = Box::pin(stream);
+        Ok(Response::new(stream))
     }
 
-    async fn release(
-        &self,
+    async fn release<'a>(
+        &'a self,
         context: RequestContext,
         request: ServiceRequest<'_, RouteLeaseKey>,
-    ) -> ServiceResult<RouteResult> {
+    ) -> ServiceResult<impl Encodable<RouteResult> + Send + use<'a>> {
         let owner = local(self, &context)?;
         owner
             .routes()
@@ -87,11 +90,11 @@ impl RouteService for Handler {
         Ok(Response::new(RouteResult::default()))
     }
 
-    async fn list(
-        &self,
+    async fn list<'a>(
+        &'a self,
         context: RequestContext,
         _: ServiceRequest<'_, RouteListRequest>,
-    ) -> ServiceResult<RouteList> {
+    ) -> ServiceResult<impl Encodable<RouteList> + Send + use<'a>> {
         let state = local(self, &context)?.route_catalog().await?;
         Ok(Response::new(RouteList {
             nodes: state
@@ -125,11 +128,11 @@ impl RouteService for Handler {
         }))
     }
 
-    async fn refresh(
-        &self,
+    async fn refresh<'a>(
+        &'a self,
         context: RequestContext,
         request: ServiceRequest<'_, RefreshRouteRequest>,
-    ) -> ServiceResult<RouteResult> {
+    ) -> ServiceResult<impl Encodable<RouteResult> + Send + use<'a>> {
         let owner = local(self, &context)?;
         let request = request.to_owned_message();
         let port = u16::try_from(request.first_mixed_port)
@@ -146,11 +149,11 @@ impl RouteService for Handler {
         Ok(Response::new(RouteResult::default()))
     }
 
-    async fn set_enabled(
-        &self,
+    async fn set_enabled<'a>(
+        &'a self,
         context: RequestContext,
         request: ServiceRequest<'_, SetRouteEnabledRequest>,
-    ) -> ServiceResult<RouteResult> {
+    ) -> ServiceResult<impl Encodable<RouteResult> + Send + use<'a>> {
         let owner = local(self, &context)?;
         let request = request.to_owned_message();
         owner
@@ -162,11 +165,11 @@ impl RouteService for Handler {
         Ok(Response::new(RouteResult::default()))
     }
 
-    async fn put_pool(
-        &self,
+    async fn put_pool<'a>(
+        &'a self,
         context: RequestContext,
         request: ServiceRequest<'_, RoutePool>,
-    ) -> ServiceResult<RouteResult> {
+    ) -> ServiceResult<impl Encodable<RouteResult> + Send + use<'a>> {
         let owner = local(self, &context)?;
         let request = request.to_owned_message();
         owner

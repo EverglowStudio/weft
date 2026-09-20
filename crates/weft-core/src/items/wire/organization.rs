@@ -169,7 +169,7 @@ impl TryFrom<ItemManifest> for pb::OrganizationManifest {
                 })
                 .collect(),
             command_id: value.command_id,
-            command_digest: value.command_digest.into(),
+            command_digest: value.command_digest,
             created_items: created(value.created_items),
             created_edges: created(value.created_edges),
             ..Default::default()
@@ -228,7 +228,7 @@ impl TryFrom<ItemFragmentChunk> for pb::FragmentChunk {
             offset: value.offset,
             total_bytes: value.total_bytes,
             hash: value.hash,
-            data: value.bytes.into(),
+            data: value.bytes,
             ..Default::default()
         })
     }
@@ -705,7 +705,7 @@ mod tests {
     #[test]
     fn json_base64_budget_is_checked_separately_from_protobuf() {
         let value = pb::FragmentChunk {
-            data: vec![255; MAX_ITEM_MESSAGE * 3 / 4].into(),
+            data: vec![255; MAX_ITEM_MESSAGE * 3 / 4],
             ..Default::default()
         };
         assert!((value.encoded_len() as usize) < MAX_ITEM_MESSAGE);

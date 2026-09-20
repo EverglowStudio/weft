@@ -13,7 +13,7 @@ pub type Body = UnsyncBoxBody<Bytes, ConnectError>;
 pub enum Transport {
     Port(Arc<crate::port::Endpoint>),
     #[cfg(not(target_arch = "wasm32"))]
-    Http(connectrpc::client::HttpClient),
+    Http(Arc<connectrpc::client::HttpClient>),
     #[cfg(target_arch = "wasm32")]
     Fetch,
     #[cfg(all(unix, not(target_arch = "wasm32")))]

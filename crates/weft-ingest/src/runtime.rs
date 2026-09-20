@@ -25,6 +25,13 @@ use weft_storage::{
 
 type Completion = Shared<BoxFuture<'static, Result<JobSnapshot>>>;
 
+/// A host wakeup after an owned attempt/control task has drained. This is not a
+/// publication acknowledgment. The callback is fixed at construction and is
+/// awaited even when every RunHandle/wait observer has been dropped.
+pub type CompletionObserver = Arc<
+    dyn Fn() -> BoxFuture<'static, std::result::Result<(), weft_core::ConnectError>> + Send + Sync,
+>;
+
 #[derive(Clone, Debug)]
 pub struct Config {
     /// Database-clock claim duration; heartbeat runs every third of this value.
@@ -65,6 +72,7 @@ pub(crate) struct Inner {
     pub files: Arc<ManagedFiles>,
     pub staging: Arc<Staging>,
     pub config: Config,
+    completion: Option<CompletionObserver>,
     node: String,
     worker: String,
     stop: CancellationToken,
@@ -105,9 +113,29 @@ impl IngestRuntime {
         staging_root: impl Into<PathBuf>,
         config: Config,
     ) -> Result<Self> {
+        Self::open_inner(store, files, staging_root.into(), config, None).await
+    }
+
+    pub async fn open_with_completion(
+        store: Arc<Store>,
+        files: Arc<ManagedFiles>,
+        staging_root: impl Into<PathBuf>,
+        config: Config,
+        completion: CompletionObserver,
+    ) -> Result<Self> {
+        Self::open_inner(store, files, staging_root.into(), config, Some(completion)).await
+    }
+
+    async fn open_inner(
+        store: Arc<Store>,
+        files: Arc<ManagedFiles>,
+        staging_root: PathBuf,
+        config: Config,
+        completion: Option<CompletionObserver>,
+    ) -> Result<Self> {
         config.validate()?;
         let jobs = JobStore::new(&store);
-        let staging = Staging::open(staging_root.into(), config.max_staging_bytes).await?;
+        let staging = Staging::open(staging_root, config.max_staging_bytes).await?;
         for name in staging.names() {
             if !jobs.stage_recoverable(&name).await? {
                 staging.remove(&name).await?;
@@ -122,6 +150,7 @@ impl IngestRuntime {
                 files,
                 staging,
                 config,
+                completion,
                 node,
                 worker: uuid::Uuid::new_v4().to_string(),
                 stop: CancellationToken::new(),
@@ -205,11 +234,6 @@ impl IngestRuntime {
         if active.contains_key(key) {
             return Err(JobError::Conflict.into());
         }
-        if snapshot.state == JobState::Completed {
-            return Ok(RunHandle {
-                done: futures::future::ready(Ok(snapshot)).boxed().shared(),
-            });
-        }
         if snapshot.state == JobState::Cancelled {
             return Err(JobError::LeaseLost.into());
         }
@@ -227,9 +251,16 @@ impl IngestRuntime {
         let task_key = key.clone();
         let task_stop = stop.clone();
         let task = tokio::spawn(async move {
-            inner
-                .execute(task_key, plugin, context, task_stop, queued)
-                .await
+            let result = if snapshot.state == JobState::Completed {
+                drop(queued);
+                Ok(snapshot)
+            } else {
+                inner
+                    .clone()
+                    .execute(task_key, plugin, context, task_stop, queued)
+                    .await
+            };
+            inner.completed(result).await
         });
         let done = async move { task.await? }.boxed().shared();
         active.insert(
@@ -271,7 +302,10 @@ impl IngestRuntime {
                 };
                 let inner = self.inner.clone();
                 let task_key = key.clone();
-                let task = tokio::spawn(async move { inner.withdraw(task_key, worker).await });
+                let task = tokio::spawn(async move {
+                    let result = inner.clone().withdraw(task_key, worker).await;
+                    inner.completed(result).await
+                });
                 let done = async move { task.await? }.boxed().shared();
                 active.insert(
                     key.clone(),
@@ -308,17 +342,17 @@ impl IngestRuntime {
                 .chain(admission.submissions.iter().cloned())
                 .collect()
         };
-        let mut failure = self.inner.failure.lock().expect("ingest failure").clone();
         for done in done {
             if let Err(error) = done.await
                 && !error.interrupted()
-                && failure.is_none()
             {
-                failure = Some(error);
+                self.inner.retain_failure(error);
             }
         }
         self.inner.staging.close();
-        if let Some(error) = failure {
+        // Owned tasks retain their final business/notification error before
+        // completing. Do not replace the first one with HashMap join order.
+        if let Some(error) = self.inner.failure.lock().expect("ingest failure").clone() {
             return Err(error);
         }
         Ok(())
@@ -332,6 +366,27 @@ impl Drop for IngestRuntime {
 }
 
 impl Inner {
+    async fn completed(&self, result: Result<JobSnapshot>) -> Result<JobSnapshot> {
+        // No admission, SQL, or failure lock is held across this external callback.
+        let notification = match &self.completion {
+            Some(completion) => completion()
+                .await
+                .map_err(|error| Error::Completion(Arc::new(error))),
+            None => Ok(()),
+        };
+        let result = match (result, notification) {
+            (Ok(snapshot), Ok(())) => Ok(snapshot),
+            (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+            (Err(error), Err(notification)) => Err(Error::combine(error, notification)),
+        };
+        if let Err(error) = &result
+            && !error.interrupted()
+        {
+            self.retain_failure(error.clone());
+        }
+        result
+    }
+
     fn retain_failure(&self, error: Error) {
         let mut failure = self.failure.lock().expect("ingest failure");
         if failure.is_none() {
@@ -387,18 +442,11 @@ impl Inner {
             (Err(error), Err(join)) if join.interrupted() => Err(error),
             (Err(error), Err(join)) => Err(Error::combine(error, join)),
         };
-        let result = match (result, cleanup) {
+        match (result, cleanup) {
             (Ok(snapshot), Ok(())) => Ok(snapshot),
             (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
             (Err(error), Err(cleanup)) => Err(Error::combine(error, cleanup)),
-        };
-        if let Err(error) = &result {
-            let mut failure = self.failure.lock().expect("ingest failure");
-            if failure.is_none() {
-                *failure = Some(error.clone());
-            }
         }
-        result
     }
 
     async fn remove_withdrawn_stages(&self, key: &JobKey) -> Result<()> {
@@ -445,14 +493,6 @@ impl Inner {
             Err(error) if error.interrupted() => Outcome::Interrupted,
             Err(_) => Outcome::Failed,
         });
-        if let Err(error) = &result
-            && !error.interrupted()
-        {
-            let mut failure = self.failure.lock().expect("ingest failure");
-            if failure.is_none() {
-                *failure = Some(error.clone());
-            }
-        }
         result
     }
 

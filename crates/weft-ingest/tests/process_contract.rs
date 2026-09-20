@@ -7,6 +7,263 @@ use weft_ingest::{Config, IngestRuntime, JobState};
 use weft_plugin_sdk::{CancellationToken, Server};
 use weft_storage::{items::LocalFileStatus, jobs::FailureKind};
 
+async fn install_completion(h: &mut Harness, callback: weft_ingest::CompletionObserver) {
+    h.runtime.close().await.unwrap();
+    h.runtime = IngestRuntime::open_with_completion(
+        h.store.clone(),
+        h.files.clone(),
+        h.root.path().join("staging"),
+        Config {
+            lease_ms: 3_000,
+            call_timeout: WAIT,
+            max_staging_bytes: SIZE * 4,
+        },
+        callback,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_completion_notification_does_not_undo_or_retry_completed_job() {
+    use std::sync::{Arc, atomic::Ordering};
+    let mut h = Harness::open("normal", WAIT, SIZE * 4).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    install_completion(
+        &mut h,
+        Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(weft_core::ConnectError::unavailable("notification fixture")) })
+        }),
+    )
+    .await;
+    let request = h.request("a").await;
+    h.runtime.submit(request.clone()).await.unwrap();
+    let failure = tokio::time::timeout(
+        WAIT,
+        h.runtime
+            .start(&request.key, h.plugin.clone(), Vec::new())
+            .await
+            .unwrap()
+            .wait(),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(matches!(failure, weft_ingest::Error::Completion(_)));
+    assert_eq!(
+        h.runtime.jobs().query(&request.key).await.unwrap().state,
+        JobState::Completed
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            format!("{:?}", h.runtime.close().await.unwrap_err()),
+            format!("{failure:?}")
+        );
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        std::fs::read_to_string(&h.marker)
+            .unwrap()
+            .lines()
+            .filter(|line| *line == "read")
+            .count(),
+        1
+    );
+    h.close(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropped_completion_observers_still_join_notification_after_commit() {
+    use std::sync::{Arc, atomic::Ordering};
+    let mut h = Harness::open("normal", WAIT, SIZE * 4).await;
+    let request = h.request("a").await;
+    let entered = Arc::new(tokio::sync::Semaphore::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let store = h.store.clone();
+    let key = request.key.clone();
+    let callback: weft_ingest::CompletionObserver = {
+        let (entered, release, calls) = (entered.clone(), release.clone(), calls.clone());
+        Arc::new(move || {
+            let (entered, release, calls, store, key) = (
+                entered.clone(),
+                release.clone(),
+                calls.clone(),
+                store.clone(),
+                key.clone(),
+            );
+            Box::pin(async move {
+                assert_eq!(
+                    weft_storage::jobs::JobStore::new(&store)
+                        .query(&key)
+                        .await
+                        .unwrap()
+                        .state,
+                    JobState::Completed
+                );
+                calls.fetch_add(1, Ordering::SeqCst);
+                entered.add_permits(1);
+                release.acquire().await.unwrap().forget();
+                Ok(())
+            })
+        })
+    };
+    install_completion(&mut h, callback).await;
+    h.runtime.submit(request.clone()).await.unwrap();
+    drop(
+        h.runtime
+            .start(&request.key, h.plugin.clone(), Vec::new())
+            .await
+            .unwrap(),
+    );
+    tokio::time::timeout(WAIT, entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    let mut close = Box::pin(h.runtime.close());
+    assert!(futures::poll!(close.as_mut()).is_pending());
+    drop(close);
+    release.add_permits(1);
+    tokio::time::timeout(WAIT, h.runtime.close())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    h.close(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_publication_and_notification_errors_survive_repeated_close() {
+    use std::sync::{Arc, atomic::Ordering};
+    let mut h = Harness::open("partial-failure", WAIT, SIZE * 4).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    install_completion(
+        &mut h,
+        Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(weft_core::ConnectError::unavailable("notification fixture")) })
+        }),
+    )
+    .await;
+    let request = h.request("root").await;
+    h.runtime.submit(request.clone()).await.unwrap();
+    let failure = tokio::time::timeout(
+        WAIT,
+        h.runtime
+            .start(&request.key, h.plugin.clone(), Vec::new())
+            .await
+            .unwrap()
+            .wait(),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        matches!(&failure, weft_ingest::Error::Cleanup { cleanup, .. }
+        if matches!(cleanup.as_ref(), weft_ingest::Error::Completion(_)))
+    );
+    let snapshot = h.runtime.jobs().query(&request.key).await.unwrap();
+    assert_eq!(snapshot.state, JobState::Failed);
+    assert!(
+        snapshot.published_files > 0,
+        "a committed file survives the later provider error"
+    );
+    let targets = h
+        .runtime
+        .jobs()
+        .targets(&request.key, "", 128)
+        .await
+        .unwrap();
+    let a = targets
+        .iter()
+        .find(|target| target.source.id == "a" && target.item_id.is_some())
+        .unwrap();
+    assert_eq!(
+        h.store
+            .item_local_file(&request.space, a.item_id.as_ref().unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        LocalFileStatus::Ready
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            format!("{:?}", h.runtime.close().await.unwrap_err()),
+            format!("{failure:?}")
+        );
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "a failed notification never retries business work"
+    );
+    h.close(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owned_withdraw_notifies_after_provider_and_staging_cleanup() {
+    use std::sync::{Arc, Mutex};
+    let mut h = Harness::open("stall", WAIT, SIZE * 4).await;
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let callback = {
+        let observed = observed.clone();
+        let marker = h.marker.clone();
+        let staging = h.root.path().join("staging");
+        Arc::new(move || {
+            let (observed, marker, staging) = (observed.clone(), marker.clone(), staging.clone());
+            Box::pin(async move {
+                let joined = std::fs::read_to_string(marker)
+                    .unwrap()
+                    .lines()
+                    .any(|line| line == "read-closed");
+                let scratch = std::fs::read_dir(staging)
+                    .unwrap()
+                    .filter_map(|entry| {
+                        let entry = entry.unwrap();
+                        entry
+                            .path()
+                            .extension()
+                            .is_some_and(|extension| extension == "part")
+                            .then_some(entry)
+                    })
+                    .count();
+                observed.lock().unwrap().push((joined, scratch));
+                Ok(())
+            }) as futures::future::BoxFuture<'static, _>
+        })
+    };
+    install_completion(&mut h, callback).await;
+    let request = h.request("a").await;
+    h.runtime.submit(request.clone()).await.unwrap();
+    drop(
+        h.runtime
+            .start(&request.key, h.plugin.clone(), Vec::new())
+            .await
+            .unwrap(),
+    );
+    until_event(&h.marker, "stalled").await;
+    let mut cancel = Box::pin(h.runtime.cancel_and_wait(&request.key));
+    assert!(futures::poll!(cancel.as_mut()).is_pending());
+    drop(cancel);
+    let cancelled = tokio::time::timeout(WAIT, h.runtime.cancel_and_wait(&request.key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cancelled.state, JobState::Cancelled);
+    assert_eq!(
+        observed.lock().unwrap().len(),
+        2,
+        "start and withdrawal each notify once"
+    );
+    assert_eq!(observed.lock().unwrap().last(), Some(&(true, 0)));
+    h.close(false).await;
+}
+
 /// The very same test artifact is a real SDK/UDS provider subprocess. It never
 /// sees Store, CAS or Item publication; only the parent performs ingestion.
 #[test]

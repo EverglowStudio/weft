@@ -9,7 +9,7 @@ mod publish;
 mod runtime;
 
 pub use error::{Error, Result};
-pub use runtime::{Config, IngestRuntime, RunHandle};
+pub use runtime::{CompletionObserver, Config, IngestRuntime, RunHandle};
 pub use weft_storage::jobs::{
     FailureKind, JobFailure, JobKey, JobSnapshot, JobState, JobStore, SubmitJob,
 };

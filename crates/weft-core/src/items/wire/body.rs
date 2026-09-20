@@ -140,7 +140,7 @@ pub fn body_import(value: ImportItemBody) -> Result<pb::BodyImportRequest, Conne
                     key: Some(body_key(entry.key)?).into(),
                     schema_version: entry.schema_version,
                     batch_id: entry.batch_id,
-                    update: entry.bytes.into(),
+                    update: entry.bytes,
                     ..Default::default()
                 })
             })
@@ -338,7 +338,7 @@ impl TryFrom<ItemBodyRawPage> for pb::BodyRawPage {
                         key: Some(body_key(entry.key)?).into(),
                         schema_version: entry.schema_version,
                         batch_id: entry.batch_id,
-                        update: entry.bytes.into(),
+                        update: entry.bytes,
                         sequence: entry.sequence,
                         ..Default::default()
                     })
