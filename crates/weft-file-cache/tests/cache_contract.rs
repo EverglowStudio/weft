@@ -1,0 +1,1050 @@
+#![cfg(not(target_arch = "wasm32"))]
+
+mod support;
+
+use futures::poll;
+use std::{
+    fs::{self, OpenOptions},
+    io::{Seek, SeekFrom, Write},
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
+use support::{DEADLINE, Fault, Fixture, Server, pattern};
+use weft_core::files::CHUNK_SIZE;
+use weft_file_cache::{
+    CacheError, CacheLimits, CacheReader, CacheResult, CancellationToken, FileCache, Manifest,
+    Priority, READ_RESERVATION, ReadBuffer,
+};
+
+fn cache(fixture: &Fixture) -> FileCache {
+    FileCache::open(fixture.cache_root(), CacheLimits::default()).unwrap()
+}
+
+fn remote(cache: &FileCache, fixture: &Fixture, server: &Server) -> CacheReader {
+    cache
+        .open_remote(fixture.manifest.clone(), server.client.clone(), 60)
+        .unwrap()
+}
+
+async fn read(
+    reader: &CacheReader,
+    start: usize,
+    end: usize,
+    priority: Priority,
+) -> CacheResult<ReadBuffer> {
+    tokio::time::timeout(
+        DEADLINE,
+        reader
+            .read_at(start as u64, end as u64, priority, CancellationToken::new())?
+            .wait(),
+    )
+    .await
+    .expect("read must terminate")
+}
+
+async fn close(cache: &FileCache, reader: &CacheReader) {
+    tokio::time::timeout(DEADLINE, reader.close())
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(DEADLINE, cache.close())
+        .await
+        .unwrap()
+        .unwrap();
+    let state = cache.snapshot();
+    assert!(state.closing);
+    assert_eq!(
+        (
+            state.requests,
+            state.in_flight,
+            state.resident_bytes,
+            state.pins
+        ),
+        (0, 0, 0, 0)
+    );
+}
+
+#[tokio::test]
+async fn nonsequential_ranges_verify_full_chunks_and_track_sparse_coverage() {
+    let fixture = Fixture::new(4 * CHUNK_SIZE + 19);
+    let server = Server::start(fixture.store.clone()).await;
+    let cache = cache(&fixture);
+    let reader = remote(&cache, &fixture, &server);
+    assert_eq!(reader.manifest(), &fixture.manifest);
+    assert_eq!(server.probe.count(), 0);
+    assert_eq!(
+        server.probe.controls.load(Ordering::Acquire),
+        0,
+        "open does not fetch or scan"
+    );
+
+    let start = 4 * CHUNK_SIZE + 4;
+    let end = fixture.manifest.size as usize;
+    let buffer = read(&reader, start, end, Priority::Foreground)
+        .await
+        .unwrap();
+    assert_eq!(buffer.as_slice(), pattern(start, end));
+    drop(buffer);
+    let coverage = cache.coverage(&fixture.manifest).unwrap();
+    assert_eq!(
+        (
+            coverage.cached_bytes,
+            coverage.contiguous_bytes,
+            coverage.cached_blocks
+        ),
+        (19, 0, 1)
+    );
+    assert!(!coverage.all_blocks_cached);
+
+    let buffer = read(
+        &reader,
+        CHUNK_SIZE - 5,
+        CHUNK_SIZE + 7,
+        Priority::Foreground,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        buffer.len(),
+        5,
+        "return only the first verified block slice"
+    );
+    assert_eq!(buffer.as_slice(), pattern(CHUNK_SIZE - 5, CHUNK_SIZE));
+    drop(buffer);
+    drop(
+        read(&reader, CHUNK_SIZE, CHUNK_SIZE + 7, Priority::Foreground)
+            .await
+            .unwrap(),
+    );
+    let coverage = cache.coverage(&fixture.manifest).unwrap();
+    assert_eq!(coverage.contiguous_bytes, 2 * CHUNK_SIZE as u64);
+    assert_eq!(coverage.cached_bytes, 2 * CHUNK_SIZE as u64 + 19);
+    assert_eq!(coverage.cached_blocks, 3);
+    assert_eq!(server.probe.count(), 3);
+    assert_eq!(
+        server.probe.chunk_rpcs.load(Ordering::Acquire),
+        0,
+        "body bytes use actual HTTP Range"
+    );
+    let ranges = server.probe.ranges.lock().unwrap().clone();
+    assert_eq!(
+        ranges[0],
+        (
+            fixture.manifest.hash.clone(),
+            4 * CHUNK_SIZE as u64,
+            fixture.manifest.size - 1
+        )
+    );
+    assert_eq!(ranges[1].2 - ranges[1].1 + 1, CHUNK_SIZE as u64);
+
+    drop(
+        read(&reader, start, end, Priority::Foreground)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(server.probe.count(), 3, "verified disk hit performs no GET");
+    assert!(
+        read(&reader, end, end, Priority::Foreground)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        reader.read_at(2, 1, Priority::Foreground, CancellationToken::new()),
+        Err(CacheError::Invalid(_))
+    ));
+    assert!(matches!(
+        reader.read_at(
+            0,
+            fixture.manifest.size + 1,
+            Priority::Foreground,
+            CancellationToken::new()
+        ),
+        Err(CacheError::Invalid(_))
+    ));
+    close(&cache, &reader).await;
+    server.close().await;
+}
+
+#[tokio::test]
+async fn reopen_retains_only_complete_random_records() {
+    let fixture = Fixture::new(3 * CHUNK_SIZE + 7);
+    let server = Server::start(fixture.store.clone()).await;
+    let cache = cache(&fixture);
+    let reader = remote(&cache, &fixture, &server);
+    drop(
+        read(
+            &reader,
+            2 * CHUNK_SIZE + 3,
+            2 * CHUNK_SIZE + 17,
+            Priority::Foreground,
+        )
+        .await
+        .unwrap(),
+    );
+    close(&cache, &reader).await;
+    // Simulate a crash before publication, using this format's private canonical staging name.
+    let pending = fixture
+        .cache_root()
+        .join("blocks")
+        .join(format!("{}-{:016x}.pending", fixture.manifest.hash, 1));
+    fs::write(&pending, b"unverified partial block").unwrap();
+    let reopened = FileCache::open(fixture.cache_root(), CacheLimits::default()).unwrap();
+    assert!(!pending.exists());
+    let coverage = reopened.coverage(&fixture.manifest).unwrap();
+    assert_eq!(
+        (
+            coverage.cached_blocks,
+            coverage.cached_bytes,
+            coverage.contiguous_bytes
+        ),
+        (1, CHUNK_SIZE as u64, 0)
+    );
+    assert!(!coverage.all_blocks_cached);
+    let reader = remote(&reopened, &fixture, &server);
+    let buffer = read(
+        &reader,
+        2 * CHUNK_SIZE + 3,
+        2 * CHUNK_SIZE + 17,
+        Priority::Foreground,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        buffer.as_slice(),
+        pattern(2 * CHUNK_SIZE + 3, 2 * CHUNK_SIZE + 17)
+    );
+    drop(buffer);
+    assert_eq!(server.probe.count(), 1);
+    drop(
+        read(
+            &reader,
+            CHUNK_SIZE + 1,
+            CHUNK_SIZE + 2,
+            Priority::Foreground,
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(
+        server.probe.count(),
+        2,
+        "partial staging must be fetched, never treated as ready"
+    );
+    close(&reopened, &reader).await;
+    server.close().await;
+}
+
+#[tokio::test]
+async fn same_chunk_deduplicates_without_one_observer_cancelling_another() {
+    let fixture = Fixture::new(CHUNK_SIZE * 2);
+    let server = Server::start(fixture.store.clone()).await;
+    let gate = server.probe.gate(1);
+    let cache = cache(&fixture);
+    let first = remote(&cache, &fixture, &server);
+    let second = remote(&cache, &fixture, &server);
+    let cancel = CancellationToken::new();
+    let task_a = first
+        .read_at(
+            CHUNK_SIZE as u64 + 2,
+            CHUNK_SIZE as u64 + 9,
+            Priority::Background,
+            cancel.clone(),
+        )
+        .unwrap();
+    gate.entered().await;
+    let task_b = second
+        .read_at(
+            CHUNK_SIZE as u64 + 5,
+            CHUNK_SIZE as u64 + 13,
+            Priority::Foreground,
+            CancellationToken::new(),
+        )
+        .unwrap();
+    cancel.cancel();
+    first.begin_close();
+    let close_a = first.close();
+    tokio::pin!(close_a);
+    assert!(
+        poll!(&mut close_a).is_pending(),
+        "cancel must still wait for the shared body owner"
+    );
+    assert_eq!(cache.snapshot().resident_bytes, READ_RESERVATION);
+    assert_eq!(cache.coverage(&fixture.manifest).unwrap().cached_blocks, 0);
+    assert!(
+        !gate.dropped.is_cancelled(),
+        "second observer still owns the actual body"
+    );
+    gate.release.cancel();
+    assert!(matches!(
+        tokio::time::timeout(DEADLINE, task_a.wait()).await.unwrap(),
+        Err(CacheError::Cancelled)
+    ));
+    let buffer = tokio::time::timeout(DEADLINE, task_b.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(buffer.as_slice(), pattern(CHUNK_SIZE + 5, CHUNK_SIZE + 13));
+    assert_eq!(server.probe.count(), 1);
+    tokio::time::timeout(DEADLINE, &mut close_a)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cache.snapshot().resident_bytes,
+        READ_RESERVATION,
+        "another reader's buffer retains shared bytes"
+    );
+    drop(buffer);
+    close(&cache, &second).await;
+    server.close().await;
+}
+
+#[tokio::test]
+async fn foreground_progresses_while_background_slots_are_blocked() {
+    let fixture = Fixture::new(CHUNK_SIZE * 5);
+    let server = Server::start(fixture.store.clone()).await;
+    let zero = server.probe.gate(0);
+    let one = server.probe.gate(1);
+    let two = server.probe.gate(2);
+    let cache = cache(&fixture);
+    let reader = remote(&cache, &fixture, &server);
+    let a = reader
+        .read_at(0, 1, Priority::Background, CancellationToken::new())
+        .unwrap();
+    let b = reader
+        .read_at(
+            CHUNK_SIZE as u64,
+            CHUNK_SIZE as u64 + 1,
+            Priority::Background,
+            CancellationToken::new(),
+        )
+        .unwrap();
+    zero.entered().await;
+    one.entered().await;
+    let c = reader
+        .read_at(
+            2 * CHUNK_SIZE as u64,
+            2 * CHUNK_SIZE as u64 + 1,
+            Priority::Background,
+            CancellationToken::new(),
+        )
+        .unwrap();
+    let foreground = read(
+        &reader,
+        3 * CHUNK_SIZE + 8,
+        3 * CHUNK_SIZE + 19,
+        Priority::Foreground,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        foreground.as_slice(),
+        pattern(3 * CHUNK_SIZE + 8, 3 * CHUNK_SIZE + 19)
+    );
+    assert!(
+        !two.entered.is_cancelled(),
+        "a third background job cannot consume a reserved foreground slot"
+    );
+    assert_eq!(server.probe.count(), 3);
+    assert_eq!(server.probe.peak.load(Ordering::Acquire), 3);
+    drop(foreground);
+    zero.release.cancel();
+    drop(
+        tokio::time::timeout(DEADLINE, a.wait())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    two.entered().await;
+    one.release.cancel();
+    two.release.cancel();
+    drop(
+        tokio::time::timeout(DEADLINE, b.wait())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    drop(
+        tokio::time::timeout(DEADLINE, c.wait())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    close(&cache, &reader).await;
+    server.close().await;
+}
+
+#[tokio::test]
+async fn seek_cancels_old_prefetch_and_a_new_read_keeps_its_own_scope() {
+    let fixture = Fixture::new(CHUNK_SIZE * 3);
+    let server = Server::start(fixture.store.clone()).await;
+    let gate = server.probe.gate(0);
+    let cache = cache(&fixture);
+    let reader = remote(&cache, &fixture, &server);
+    let old = reader
+        .read_at(0, 17, Priority::Prefetch, CancellationToken::new())
+        .unwrap();
+    gate.entered().await;
+    reader.cancel_prefetch();
+    assert!(matches!(
+        tokio::time::timeout(DEADLINE, old.wait()).await.unwrap(),
+        Err(CacheError::Cancelled)
+    ));
+    assert_eq!(cache.coverage(&fixture.manifest).unwrap().cached_blocks, 0);
+    server.probe.clear_gate(0);
+    let buffer = read(&reader, 0, 17, Priority::Foreground).await.unwrap();
+    assert_eq!(buffer.as_slice(), pattern(0, 17));
+    drop(buffer);
+    // A new prefetch token remains live after replacement.
+    drop(
+        read(&reader, CHUNK_SIZE + 1, CHUNK_SIZE + 7, Priority::Prefetch)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(server.probe.count(), 3);
+    close(&cache, &reader).await;
+    server.close().await;
+    gate.dropped().await;
+}
+
+#[tokio::test]
+async fn admission_is_bounded_even_for_coalesced_observers() {
+    let fixture = Fixture::new(CHUNK_SIZE);
+    let server = Server::start(fixture.store.clone()).await;
+    let gate = server.probe.gate(0);
+    let cache = cache(&fixture);
+    let reader = remote(&cache, &fixture, &server);
+    let mut tasks = Vec::new();
+    for (priority, limit) in [
+        (Priority::Foreground, 32),
+        (Priority::Prefetch, 16),
+        (Priority::Background, 16),
+    ] {
+        for _ in 0..limit {
+            tasks.push(
+                reader
+                    .read_at(0, 1, priority, CancellationToken::new())
+                    .unwrap(),
+            );
+        }
+        assert!(matches!(
+            reader.read_at(0, 1, priority, CancellationToken::new()),
+            Err(CacheError::Busy)
+        ));
+    }
+    gate.entered().await;
+    assert_eq!(cache.snapshot().requests, 64);
+    assert_eq!(cache.snapshot().in_flight, 1);
+    assert_eq!(cache.snapshot().resident_bytes, READ_RESERVATION);
+    assert_eq!(server.probe.count(), 1);
+    reader.begin_close();
+    for task in tasks {
+        assert!(matches!(
+            tokio::time::timeout(DEADLINE, task.wait()).await.unwrap(),
+            Err(CacheError::Cancelled)
+        ));
+    }
+    assert!(matches!(
+        reader.read_at(0, 1, Priority::Foreground, CancellationToken::new()),
+        Err(CacheError::Closed)
+    ));
+    close(&cache, &reader).await;
+    assert_eq!(fixture.record_count(), 0);
+    server.close().await;
+    gate.dropped().await;
+}
+
+#[tokio::test]
+async fn returned_buffers_hold_budget_and_close_until_released() {
+    let fixture = Fixture::new(CHUNK_SIZE * 6);
+    let server = Server::start(fixture.store.clone()).await;
+    let cache = FileCache::open(
+        fixture.cache_root(),
+        CacheLimits {
+            resident_bytes: 4 * READ_RESERVATION,
+            ..CacheLimits::default()
+        },
+    )
+    .unwrap();
+    let reader = remote(&cache, &fixture, &server);
+    let mut buffers = Vec::new();
+    for index in 0..4 {
+        buffers.push(
+            read(
+                &reader,
+                index * CHUNK_SIZE,
+                index * CHUNK_SIZE + 1,
+                Priority::Foreground,
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    assert_eq!(cache.snapshot().resident_bytes, 4 * READ_RESERVATION);
+    assert!(matches!(
+        read(
+            &reader,
+            4 * CHUNK_SIZE,
+            4 * CHUNK_SIZE + 1,
+            Priority::Foreground
+        )
+        .await,
+        Err(CacheError::Busy)
+    ));
+    assert_eq!(server.probe.count(), 4);
+    drop(buffers.pop());
+    buffers.push(
+        read(
+            &reader,
+            4 * CHUNK_SIZE,
+            4 * CHUNK_SIZE + 1,
+            Priority::Foreground,
+        )
+        .await
+        .unwrap(),
+    );
+    let close = reader.close();
+    tokio::pin!(close);
+    assert!(poll!(&mut close).is_pending());
+    assert_eq!(cache.snapshot().pins, 1);
+    assert_eq!(cache.snapshot().requests, 4);
+    drop(buffers);
+    tokio::time::timeout(DEADLINE, &mut close)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(DEADLINE, cache.close())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cache.snapshot().resident_bytes, 0);
+    assert_eq!(cache.snapshot().pins, 0);
+    server.close().await;
+}
+
+#[tokio::test]
+async fn close_waiter_and_read_observer_drop_do_not_abandon_owned_work() {
+    let fixture = Fixture::new(CHUNK_SIZE);
+    let server = Server::start(fixture.store.clone()).await;
+    let gate = server.probe.gate(0);
+    let cache = cache(&fixture);
+    let reader = remote(&cache, &fixture, &server);
+    let task = reader
+        .read_at(0, 5, Priority::Foreground, CancellationToken::new())
+        .unwrap();
+    gate.entered().await;
+    let pin = cache.pin(&fixture.manifest).unwrap();
+    let mut abandoned_close = Box::pin(cache.close());
+    assert!(poll!(abandoned_close.as_mut()).is_pending());
+    drop(abandoned_close);
+    drop(task);
+    tokio::time::timeout(DEADLINE, reader.close())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cache.snapshot().resident_bytes, 0);
+    assert_eq!(
+        cache.snapshot().pins,
+        1,
+        "external base retention survives observer cancellation"
+    );
+    assert!(matches!(
+        FileCache::open(fixture.cache_root(), CacheLimits::default()),
+        Err(CacheError::Busy)
+    ));
+    drop(pin);
+    tokio::time::timeout(DEADLINE, cache.close())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fixture.record_count(), 0);
+    let reopened = FileCache::open(fixture.cache_root(), CacheLimits::default()).unwrap();
+    reopened.close().await.unwrap();
+    server.close().await;
+    gate.dropped().await;
+}
+
+#[tokio::test]
+async fn expired_tickets_renew_only_the_opened_manifest() {
+    let fixture = Fixture::new(CHUNK_SIZE * 3);
+    let server = Server::start(fixture.store.clone()).await;
+    let cache = cache(&fixture);
+    let reader = cache
+        .open_remote(fixture.manifest.clone(), server.client.clone(), 1)
+        .unwrap();
+    drop(read(&reader, 0, 7, Priority::Foreground).await.unwrap());
+    assert_eq!(server.probe.tickets.load(Ordering::Acquire), 1);
+    // Real FileHttp expiry; this is not an injected OpenRead/403 success path.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let replacement = fixture.directory.path().join("replacement");
+    fs::write(&replacement, vec![0x55; CHUNK_SIZE * 3]).unwrap();
+    let newer = fixture.store.import_file(replacement).unwrap();
+    assert_ne!(newer.hash, fixture.manifest.hash);
+    let buffer = read(
+        &reader,
+        CHUNK_SIZE + 2,
+        CHUNK_SIZE + 29,
+        Priority::Foreground,
+    )
+    .await
+    .unwrap();
+    assert_eq!(buffer.as_slice(), pattern(CHUNK_SIZE + 2, CHUNK_SIZE + 29));
+    drop(buffer);
+    assert_eq!(reader.manifest(), &fixture.manifest);
+    assert_eq!(server.probe.tickets.load(Ordering::Acquire), 2);
+    assert_eq!(
+        server.probe.statuses.lock().unwrap().as_slice(),
+        &[206, 403, 206]
+    );
+    assert!(
+        server
+            .probe
+            .ranges
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(hash, _, _)| hash == &fixture.manifest.hash)
+    );
+    let reader_new = cache.open_remote(newer, server.client.clone(), 60).unwrap();
+    let buffer = read(&reader_new, 0, 9, Priority::Foreground).await.unwrap();
+    assert_eq!(buffer.as_slice(), &[0x55; 9]);
+    drop(buffer);
+    reader_new.close().await.unwrap();
+    close(&cache, &reader).await;
+    server.close().await;
+}
+
+async fn rejected_body(fault: Fault) {
+    let fixture = Fixture::new(CHUNK_SIZE * 2);
+    let server = Server::start(fixture.store.clone()).await;
+    server.probe.fault(1, fault);
+    let cache = cache(&fixture);
+    let reader = remote(&cache, &fixture, &server);
+    let result = read(
+        &reader,
+        CHUNK_SIZE + 1,
+        CHUNK_SIZE + 8,
+        Priority::Foreground,
+    )
+    .await;
+    let error = match result {
+        Err(error) => error,
+        Ok(_) => panic!("faulty chunk was returned"),
+    };
+    if matches!(fault, Fault::Short | Fault::Disconnect) {
+        assert!(matches!(
+            &error,
+            CacheError::Source(_) | CacheError::Integrity(_)
+        ));
+    } else {
+        assert!(matches!(&error, CacheError::Integrity(_)));
+    }
+    assert_eq!(cache.coverage(&fixture.manifest).unwrap().cached_bytes, 0);
+    assert_eq!(fixture.record_count(), 0);
+    assert_eq!(cache.snapshot().resident_bytes, 0);
+    let message = error.to_string();
+    assert_eq!(reader.close().await.unwrap_err().to_string(), message);
+    assert_eq!(reader.close().await.unwrap_err().to_string(), message);
+    assert_eq!(cache.close().await.unwrap_err().to_string(), message);
+    assert_eq!(cache.close().await.unwrap_err().to_string(), message);
+    assert_eq!(cache.snapshot().pins, 0);
+    server.close().await;
+}
+
+#[tokio::test]
+async fn corruption_never_publishes_or_returns_a_slice() {
+    rejected_body(Fault::Corrupt).await;
+}
+#[tokio::test]
+async fn short_body_never_becomes_cached_coverage() {
+    rejected_body(Fault::Short).await;
+}
+#[tokio::test]
+async fn disconnected_body_keeps_close_error() {
+    rejected_body(Fault::Disconnect).await;
+}
+#[tokio::test]
+async fn mismatched_range_identity_is_rejected() {
+    for fault in [Fault::Etag, Fault::Range, Fault::Length] {
+        rejected_body(fault).await;
+    }
+}
+
+#[tokio::test]
+async fn remote_size_mismatch_is_rejected_before_content_request() {
+    let fixture = Fixture::new(CHUNK_SIZE);
+    let server = Server::start(fixture.store.clone()).await;
+    let cache = cache(&fixture);
+    let expected = Manifest {
+        size: fixture.manifest.size - 1,
+        ..fixture.manifest.clone()
+    };
+    let reader = cache
+        .open_remote(expected, server.client.clone(), 60)
+        .unwrap();
+    assert!(matches!(
+        read(&reader, 0, 1, Priority::Foreground).await,
+        Err(CacheError::Integrity(_))
+    ));
+    assert_eq!(server.probe.count(), 0);
+    assert_eq!(server.probe.tickets.load(Ordering::Acquire), 0);
+    assert!(matches!(
+        reader.close().await,
+        Err(CacheError::Integrity(_))
+    ));
+    assert!(matches!(cache.close().await, Err(CacheError::Integrity(_))));
+    server.close().await;
+}
+
+#[tokio::test]
+async fn pins_prevent_eviction_and_dirty_and_cas_paths_are_untouched() {
+    let fixture = Fixture::new(CHUNK_SIZE * 2);
+    let dirty = fixture.directory.path().join("dirty");
+    fs::create_dir(&dirty).unwrap();
+    fs::write(dirty.join("pending-publish"), b"durable owner data").unwrap();
+    let server = Server::start(fixture.store.clone()).await;
+    let cache = FileCache::open(
+        fixture.cache_root(),
+        CacheLimits {
+            blocks: 1,
+            ..CacheLimits::default()
+        },
+    )
+    .unwrap();
+    let reader = remote(&cache, &fixture, &server);
+    let pin = cache.pin(&fixture.manifest).unwrap();
+    let extra_pin = pin.clone();
+    assert_eq!(pin.manifest(), &fixture.manifest);
+    let buffer = read(&reader, 0, 1, Priority::Foreground).await.unwrap();
+    assert_eq!(cache.evict_unpinned(u64::MAX).unwrap(), 0);
+    assert!(matches!(
+        read(&reader, CHUNK_SIZE, CHUNK_SIZE + 1, Priority::Foreground).await,
+        Err(CacheError::Busy)
+    ));
+    assert_eq!(cache.coverage(&fixture.manifest).unwrap().cached_blocks, 1);
+    assert_eq!(fixture.record_count(), 1);
+    drop(buffer);
+    reader.close().await.unwrap();
+    drop(pin);
+    assert_eq!(cache.evict_unpinned(u64::MAX).unwrap(), 0);
+    drop(extra_pin);
+    assert_eq!(
+        cache.evict_unpinned(u64::MAX).unwrap(),
+        CHUNK_SIZE as u64 + 120
+    );
+    assert_eq!(cache.snapshot().disk_bytes, 0);
+    assert_eq!(cache.coverage(&fixture.manifest).unwrap().cached_blocks, 0);
+    assert_eq!(
+        fs::read(dirty.join("pending-publish")).unwrap(),
+        b"durable owner data"
+    );
+    assert_eq!(
+        fs::read(fixture.object()).unwrap(),
+        pattern(0, CHUNK_SIZE * 2)
+    );
+    cache.close().await.unwrap();
+    assert!(matches!(
+        FileCache::open(&dirty, CacheLimits::default()),
+        Err(CacheError::Invalid(_))
+    ));
+    server.close().await;
+}
+
+#[tokio::test]
+async fn local_reader_preserves_real_cas_pin_and_verifies_only_demanded_chunks() {
+    let fixture = Fixture::new(CHUNK_SIZE * 2);
+    // Corrupt an unrelated block after import. Open and another block remain metadata/bounded I/O.
+    let mut object = OpenOptions::new()
+        .write(true)
+        .open(fixture.object())
+        .unwrap();
+    object
+        .seek(SeekFrom::Start(CHUNK_SIZE as u64 + 11))
+        .unwrap();
+    object.write_all(&[0xff]).unwrap();
+    object.sync_all().unwrap();
+    drop(object);
+    let cache = cache(&fixture);
+    let reader = cache
+        .open_local(fixture.store.open_reader(&fixture.manifest.hash).unwrap())
+        .unwrap();
+    assert_eq!(fixture.store.pin_count(&fixture.manifest.hash).unwrap(), 1);
+    let buffer = read(&reader, 3, 13, Priority::Foreground).await.unwrap();
+    assert_eq!(buffer.as_slice(), pattern(3, 13));
+    assert_eq!(
+        cache.coverage(&fixture.manifest).unwrap().cached_blocks,
+        0,
+        "do not duplicate local CAS"
+    );
+    assert!(matches!(
+        read(
+            &reader,
+            CHUNK_SIZE + 3,
+            CHUNK_SIZE + 13,
+            Priority::Foreground
+        )
+        .await,
+        Err(CacheError::Integrity(_))
+    ));
+    let closing = reader.close();
+    tokio::pin!(closing);
+    assert!(poll!(&mut closing).is_pending());
+    assert_eq!(fixture.store.pin_count(&fixture.manifest.hash).unwrap(), 1);
+    drop(buffer);
+    assert!(matches!(
+        tokio::time::timeout(DEADLINE, &mut closing).await.unwrap(),
+        Err(CacheError::Integrity(_))
+    ));
+    assert_eq!(fixture.store.pin_count(&fixture.manifest.hash).unwrap(), 0);
+    assert!(matches!(cache.close().await, Err(CacheError::Integrity(_))));
+}
+
+#[test]
+fn queued_local_io_keeps_its_pin_and_budget_until_the_blocking_worker_drains() {
+    let fixture = Fixture::new(CHUNK_SIZE);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let cache = cache(&fixture);
+        let reader = cache
+            .open_local(fixture.store.open_reader(&fixture.manifest.hash).unwrap())
+            .unwrap();
+        // Occupy the one real blocking worker. P14's next local read queues behind this gate.
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let occupant = tokio::task::spawn_blocking(move || {
+            entered.send(()).unwrap();
+            gate.recv_timeout(DEADLINE).unwrap();
+        });
+        ready.await.unwrap();
+        let task = reader
+            .read_at(0, 13, Priority::Foreground, CancellationToken::new())
+            .unwrap();
+        tokio::time::timeout(DEADLINE, async {
+            while cache.snapshot().in_flight == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        // On this current-thread runtime the scheduler has yielded at its blocking JoinHandle.
+        task.cancel();
+        let closing = reader.close();
+        tokio::pin!(closing);
+        assert!(poll!(&mut closing).is_pending());
+        assert_eq!(fixture.store.pin_count(&fixture.manifest.hash).unwrap(), 1);
+        assert_eq!(cache.snapshot().resident_bytes, READ_RESERVATION);
+        release.send(()).unwrap();
+        occupant.await.unwrap();
+        assert!(matches!(
+            tokio::time::timeout(DEADLINE, task.wait()).await.unwrap(),
+            Err(CacheError::Cancelled)
+        ));
+        tokio::time::timeout(DEADLINE, &mut closing)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fixture.store.pin_count(&fixture.manifest.hash).unwrap(), 0);
+        assert_eq!(cache.snapshot().resident_bytes, 0);
+        tokio::time::timeout(DEADLINE, cache.close())
+            .await
+            .unwrap()
+            .unwrap();
+    });
+}
+
+#[tokio::test]
+async fn disk_hit_rehashes_payload_and_keeps_corruption_error() {
+    let fixture = Fixture::new(CHUNK_SIZE);
+    let server = Server::start(fixture.store.clone()).await;
+    let cache = cache(&fixture);
+    let reader = remote(&cache, &fixture, &server);
+    drop(read(&reader, 0, 1, Priority::Foreground).await.unwrap());
+    close(&cache, &reader).await;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .open(fixture.block(0))
+        .unwrap();
+    file.seek(SeekFrom::Start(120 + 7)).unwrap();
+    file.write_all(&[0xff]).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    let reopened = FileCache::open(fixture.cache_root(), CacheLimits::default()).unwrap();
+    let reader = remote(&reopened, &fixture, &server);
+    assert!(matches!(
+        read(&reader, 0, 1, Priority::Foreground).await,
+        Err(CacheError::Integrity(_))
+    ));
+    assert_eq!(
+        server.probe.count(),
+        1,
+        "corruption is explicit, not silently repaired from remote"
+    );
+    assert!(matches!(
+        reader.close().await,
+        Err(CacheError::Integrity(_))
+    ));
+    assert!(matches!(
+        reopened.close().await,
+        Err(CacheError::Integrity(_))
+    ));
+    server.close().await;
+}
+
+#[tokio::test]
+async fn actual_disk_failure_survives_cancellation_and_close_releases_lock() {
+    let fixture = Fixture::new(CHUNK_SIZE);
+    let server = Server::start(fixture.store.clone()).await;
+    let gate = server.probe.gate(0);
+    let cache = cache(&fixture);
+    let reader = remote(&cache, &fixture, &server);
+    let task = reader
+        .read_at(0, 1, Priority::Foreground, CancellationToken::new())
+        .unwrap();
+    gate.entered().await;
+    // Fault injection on the private test filesystem, after the cache miss and before its write.
+    fs::rename(
+        fixture.cache_root().join("blocks"),
+        fixture.directory.path().join("unavailable-blocks"),
+    )
+    .unwrap();
+    gate.release.cancel();
+    let error = match tokio::time::timeout(DEADLINE, task.wait()).await.unwrap() {
+        Err(error @ CacheError::Io(_)) => error,
+        _ => panic!("missing cache directory must produce a real I/O failure"),
+    };
+    reader.begin_close();
+    assert_eq!(
+        reader.close().await.unwrap_err().to_string(),
+        error.to_string()
+    );
+    assert_eq!(
+        cache.close().await.unwrap_err().to_string(),
+        error.to_string()
+    );
+    assert_eq!(cache.snapshot().resident_bytes, 0);
+    assert_eq!(cache.snapshot().pins, 0);
+    // A failed directory sync still releases the lifetime root lock after actual drain.
+    let reopened = FileCache::open(fixture.cache_root(), CacheLimits::default()).unwrap();
+    reopened.close().await.unwrap();
+    server.close().await;
+}
+
+#[tokio::test]
+async fn old_or_foreign_cache_formats_are_rejected_without_migration() {
+    let fixture = Fixture::new(0);
+    let cache = cache(&fixture);
+    assert!(matches!(
+        FileCache::open(fixture.cache_root(), CacheLimits::default()),
+        Err(CacheError::Busy)
+    ));
+    cache.close().await.unwrap();
+    fs::write(fixture.cache_root().join("format"), b"WEFTRC00").unwrap();
+    assert!(matches!(
+        FileCache::open(fixture.cache_root(), CacheLimits::default()),
+        Err(CacheError::Invalid(_))
+    ));
+    assert_eq!(
+        fs::read(fixture.cache_root().join("format")).unwrap(),
+        b"WEFTRC00"
+    );
+    fs::write(fixture.cache_root().join("format"), b"WEFTRC01").unwrap();
+    let name = format!("{}é-{}.block", "a".repeat(63), "0".repeat(15));
+    let foreign = fixture.cache_root().join("blocks").join(name);
+    fs::write(&foreign, b"foreign data").unwrap();
+    assert!(matches!(
+        FileCache::open(fixture.cache_root(), CacheLimits::default()),
+        Err(CacheError::Invalid(_))
+    ));
+    assert_eq!(fs::read(foreign).unwrap(), b"foreign data");
+}
+
+#[tokio::test]
+async fn empty_manifest_is_eof_without_a_remote_request() {
+    let fixture = Fixture::new(0);
+    let server = Server::start(fixture.store.clone()).await;
+    let cache = cache(&fixture);
+    let reader = remote(&cache, &fixture, &server);
+    let buffer = read(&reader, 0, 0, Priority::Foreground).await.unwrap();
+    assert!(buffer.is_empty());
+    drop(buffer);
+    let coverage = cache.coverage(&fixture.manifest).unwrap();
+    assert_eq!(coverage.cached_bytes, 0);
+    assert!(coverage.all_blocks_cached);
+    assert_eq!(server.probe.controls.load(Ordering::Acquire), 0);
+    assert_eq!(server.probe.count(), 0);
+    close(&cache, &reader).await;
+    server.close().await;
+}
+
+/// Fixed input/order, raw timings only. Run serially in the central build/measurement queue.
+#[tokio::test]
+#[ignore = "central serial measurement; not a correctness-suite timing assertion"]
+async fn random_read_measurements() {
+    const SIZE: usize = 32 * 1024 * 1024;
+    let fixture = Fixture::new(SIZE);
+    let server = Server::start(fixture.store.clone()).await;
+    // 64 distinct even chunks of a 128-chunk file, permuted by a coprime multiplier.
+    let order: Vec<usize> = (0..64).map(|i| ((i * 37 + 11) % 64) * 2).collect();
+    let mut phases = Vec::new();
+    let start = Instant::now();
+    let cache = cache(&fixture);
+    let reader = remote(&cache, &fixture, &server);
+    phases.push(("open", start.elapsed().as_nanos()));
+    for phase in ["cold_random", "warm_random"] {
+        let start = Instant::now();
+        for &index in &order {
+            let begin = index * CHUNK_SIZE + 31;
+            let buffer = read(&reader, begin, begin + 4096, Priority::Foreground)
+                .await
+                .unwrap();
+            assert_eq!(buffer.as_slice(), pattern(begin, begin + 4096));
+        }
+        phases.push((phase, start.elapsed().as_nanos()));
+    }
+    assert_eq!(server.probe.count(), 64);
+    let coverage = cache.coverage(&fixture.manifest).unwrap();
+    assert_eq!(coverage.cached_blocks, 64);
+    assert_eq!(coverage.contiguous_bytes, CHUNK_SIZE as u64);
+    assert!(!coverage.all_blocks_cached);
+    let start = Instant::now();
+    close(&cache, &reader).await;
+    phases.push(("close", start.elapsed().as_nanos()));
+    let start = Instant::now();
+    let reopened = FileCache::open(fixture.cache_root(), CacheLimits::default()).unwrap();
+    let reader = remote(&reopened, &fixture, &server);
+    phases.push(("sparse_reopen", start.elapsed().as_nanos()));
+    let start = Instant::now();
+    for &index in &order {
+        drop(
+            read(
+                &reader,
+                index * CHUNK_SIZE + 31,
+                index * CHUNK_SIZE + 4127,
+                Priority::Foreground,
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    phases.push(("reopened_hits", start.elapsed().as_nanos()));
+    assert_eq!(server.probe.count(), 64);
+    close(&reopened, &reader).await;
+    println!(
+        "{}",
+        serde_json::json!({
+            "fixture_bytes": SIZE, "manifest": {"hash": fixture.manifest.hash, "size": fixture.manifest.size},
+            "order": order, "phases_nanoseconds": phases,
+            "http_gets": server.probe.count(), "body_bytes_yielded": server.probe.bytes.load(Ordering::Acquire),
+            "control_calls": server.probe.controls.load(Ordering::Acquire), "tickets": server.probe.tickets.load(Ordering::Acquire),
+            "record_bytes": reopened.snapshot().disk_bytes, "cached_blocks": coverage.cached_blocks,
+            "resident_charge_after_close": reopened.snapshot().resident_bytes,
+            "scope": "localhost TCP and temp disk; OS caches retained; not RSS or NAS throughput"
+        })
+    );
+    server.close().await;
+}

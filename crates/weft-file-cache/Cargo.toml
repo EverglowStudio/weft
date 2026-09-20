@@ -1,0 +1,27 @@
+[package]
+name = "weft-file-cache"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+weft-core = { path = "../weft-core" }
+bytes.workspace = true
+connectrpc.workspace = true
+futures.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "time", "sync"] }
+thiserror.workspace = true
+blake3 = "1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+http-body.workspace = true
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "net", "time", "rt-multi-thread"] }
+tower = { version = "0.5", features = ["util"] }
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
+serde_json = "1"

@@ -1,0 +1,373 @@
+use crate::{
+    CacheCoverage, CacheError, CacheLimits, CachePin, CacheResult, CacheSnapshot,
+    CancellationToken, MAX_READERS, MAX_REQUESTS, Manifest, Priority,
+    disk::Disk,
+    lifetime::{Gate, Memory, Operation, ReaderCore, ReaderLife, Shared, lock},
+    remote::Remote,
+    scheduler::{self, Request},
+};
+use futures::{
+    FutureExt,
+    future::{BoxFuture, Shared as SharedFuture},
+};
+use std::{
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+};
+use tokio::sync::{Notify, mpsc, oneshot};
+use weft_core::{
+    client::Client,
+    files::{CHUNK_SIZE, FileReader},
+};
+
+pub(crate) enum Source {
+    Remote(Arc<Remote>),
+    Local(Mutex<FileReader>),
+}
+
+/// One owner per private cache root. open/pin/open_reader/coverage/eviction belong on a
+/// blocking worker; read_at admission, snapshot, cancellation and close are nonblocking.
+pub struct FileCache {
+    pub(crate) shared: Arc<Shared>,
+    tx: mpsc::Sender<Request>,
+    done: SharedFuture<BoxFuture<'static, CacheResult<()>>>,
+}
+
+impl FileCache {
+    pub fn open(root: impl AsRef<Path>, limits: CacheLimits) -> CacheResult<Self> {
+        let disk = Disk::open(root.as_ref(), limits)?;
+        let disk_bytes = disk.bytes;
+        let blocks = disk.blocks();
+        let shared = Arc::new(Shared {
+            gate: Mutex::new(Gate {
+                closing: false,
+                requests: [0; 3],
+                readers: Vec::new(),
+                next_id: 0,
+                error: None,
+            }),
+            disk: Arc::new(Mutex::new(disk)),
+            limits,
+            stop: CancellationToken::new(),
+            wake: Notify::new(),
+            resident: AtomicU64::new(0),
+            low_resident: AtomicU64::new(0),
+            pins: AtomicUsize::new(0),
+            in_flight: AtomicUsize::new(0),
+            maintenance: AtomicUsize::new(0),
+            disk_bytes: AtomicU64::new(disk_bytes),
+            blocks: AtomicUsize::new(blocks),
+        });
+        let (tx, rx) = mpsc::channel(MAX_REQUESTS);
+        let state = shared.clone();
+        let worker = weft_core::spawn(scheduler::run(state, rx));
+        let done = async move { worker.wait().await.map_err(|_| CacheError::Worker)? }
+            .boxed()
+            .shared();
+        Ok(Self { shared, tx, done })
+    }
+
+    /// Uses the caller's immutable published snapshot. No object bytes, manifest table, or
+    /// ticket are fetched on open; a cache miss validates the remote summary/page before GET.
+    pub fn open_remote(
+        &self,
+        expected: Manifest,
+        client: Client,
+        ttl_seconds: u32,
+    ) -> CacheResult<CacheReader> {
+        let source = Source::Remote(Remote::new(expected.clone(), client, ttl_seconds)?);
+        self.open_reader(expected, source)
+    }
+
+    /// Reuse the existing independently pinned FileReader; do not copy local CAS into cache.
+    pub fn open_local(&self, reader: FileReader) -> CacheResult<CacheReader> {
+        self.open_reader(reader.manifest().clone(), Source::Local(Mutex::new(reader)))
+    }
+
+    fn open_reader(&self, manifest: Manifest, source: Source) -> CacheResult<CacheReader> {
+        let pin = self.pin(&manifest)?;
+        let mut gate = lock(&self.shared.gate);
+        if gate.closing {
+            return Err(CacheError::Closed);
+        }
+        gate.readers.retain(|reader| {
+            reader.upgrade().is_some_and(|reader| {
+                let core = lock(&reader.core);
+                !core.closing || core.active != 0
+            })
+        });
+        if gate.readers.len() >= MAX_READERS {
+            return Err(CacheError::Busy);
+        }
+        let life = Arc::new(ReaderLife {
+            manifest,
+            core: Mutex::new(ReaderCore {
+                source: Some(Arc::new(source)),
+                pin: Some(pin),
+                closing: false,
+                active: 0,
+                prefetch: CancellationToken::new(),
+                error: None,
+            }),
+            stop: CancellationToken::new(),
+            wake: Notify::new(),
+        });
+        gate.readers.push(Arc::downgrade(&life));
+        Ok(CacheReader {
+            shared: self.shared.clone(),
+            life,
+            tx: self.tx.clone(),
+        })
+    }
+
+    pub fn pin(&self, manifest: &Manifest) -> CacheResult<CachePin> {
+        self.shared.pin(manifest)
+    }
+    pub fn snapshot(&self) -> CacheSnapshot {
+        self.shared.snapshot()
+    }
+
+    /// Bounded metadata only; an all-blocks-cached result is not a root verification or CAS Ready.
+    pub fn coverage(&self, manifest: &Manifest) -> CacheResult<CacheCoverage> {
+        let _operation = self.maintenance()?;
+        lock(&self.shared.disk).coverage(manifest)
+    }
+
+    /// Remove up to a whole-record rounding of target_bytes from the least recently read,
+    /// unpinned cache records. Never inspects CAS, catalog, dirty or publication roots.
+    pub fn evict_unpinned(&self, target_bytes: u64) -> CacheResult<u64> {
+        let _operation = self.maintenance()?;
+        let result = {
+            let mut disk = lock(&self.shared.disk);
+            let result = disk.evict(target_bytes);
+            self.shared.disk_stats(&disk);
+            result
+        };
+        if let Err(error) = &result {
+            self.shared.record_error(error);
+        }
+        result
+    }
+
+    fn maintenance(&self) -> CacheResult<Maintenance> {
+        let gate = lock(&self.shared.gate);
+        if gate.closing {
+            return Err(CacheError::Closed);
+        }
+        // Only bounded synchronous maintenance is admitted, never an unbounded waiter pool.
+        if self.shared.maintenance.load(Ordering::Acquire) >= 4 {
+            return Err(CacheError::Busy);
+        }
+        self.shared.maintenance.fetch_add(1, Ordering::AcqRel);
+        Ok(Maintenance(self.shared.clone()))
+    }
+
+    pub fn begin_close(&self) {
+        self.shared.begin_close();
+    }
+
+    /// Cancellation-safe, repeated close observes the same result. Drop buffers and independent
+    /// CachePins before awaiting this barrier. Disk errors are retained even during cancellation.
+    pub async fn close(&self) -> CacheResult<()> {
+        self.begin_close();
+        self.done.clone().await
+    }
+}
+
+impl Drop for FileCache {
+    fn drop(&mut self) {
+        self.begin_close();
+    }
+}
+struct Maintenance(Arc<Shared>);
+impl Drop for Maintenance {
+    fn drop(&mut self) {
+        self.0.maintenance.fetch_sub(1, Ordering::AcqRel);
+        self.0.wake.notify_one();
+    }
+}
+
+pub struct CacheReader {
+    shared: Arc<Shared>,
+    life: Arc<ReaderLife>,
+    tx: mpsc::Sender<Request>,
+}
+
+impl CacheReader {
+    pub fn manifest(&self) -> &Manifest {
+        &self.life.manifest
+    }
+
+    /// First complete verified block's slice within [start,end), like P08 FileReader. A positive
+    /// range never returns zero bytes. Empty ranges (including EOF) return an empty buffer.
+    /// Admission is immediate/Busy. A dropped observer requests cancellation; owned I/O drains.
+    pub fn read_at(
+        &self,
+        start: u64,
+        end: u64,
+        priority: Priority,
+        cancel: CancellationToken,
+    ) -> CacheResult<ReadTask> {
+        if start > end || end > self.manifest().size {
+            return Err(CacheError::Invalid("read bounds"));
+        }
+        if cancel.is_cancelled() {
+            return Err(CacheError::Cancelled);
+        }
+        let local = CancellationToken::new();
+        let finished = CancellationToken::new();
+        let (reply, receive) = oneshot::channel();
+        let (id, source, operation, prefetch) = {
+            let mut gate = lock(&self.shared.gate);
+            let mut core = lock(&self.life.core);
+            if gate.closing || core.closing {
+                return Err(CacheError::Closed);
+            }
+            if gate.requests.iter().sum::<usize>() >= MAX_REQUESTS
+                || gate.requests[priority.index()] >= priority.capacity()
+            {
+                return Err(CacheError::Busy);
+            }
+            let source = core.source.clone().ok_or(CacheError::Closed)?;
+            let id = gate.next_id.checked_add(1).ok_or(CacheError::Busy)?;
+            gate.next_id = id;
+            gate.requests[priority.index()] += 1;
+            core.active += 1;
+            let prefetch = (priority == Priority::Prefetch).then(|| core.prefetch.clone());
+            (
+                id,
+                source,
+                Operation {
+                    shared: self.shared.clone(),
+                    reader: self.life.clone(),
+                    priority,
+                },
+                prefetch,
+            )
+        };
+        let task = ReadTask {
+            receive: Some(receive),
+            cancel: local.clone(),
+        };
+        let from = (start % CHUNK_SIZE as u64) as usize;
+        let len = (end - start).min((CHUNK_SIZE - from) as u64) as usize;
+        if start == end {
+            let buffer = ReadBuffer {
+                chunk: Arc::new(Chunk {
+                    bytes: Vec::new(),
+                    _memory: None,
+                }),
+                from: 0,
+                len: 0,
+                _operation: operation,
+            };
+            drop(source);
+            let _ = reply.send(Ok(buffer));
+            return Ok(task);
+        }
+        let request = Request {
+            id,
+            source,
+            manifest: self.manifest().clone(),
+            index: start / CHUNK_SIZE as u64,
+            from,
+            len,
+            priority,
+            cancel: local,
+            external: cancel,
+            prefetch,
+            finished,
+            reply,
+            operation,
+        };
+        self.tx.try_send(request).map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => CacheError::Busy,
+            mpsc::error::TrySendError::Closed(_) => CacheError::Closed,
+        })?;
+        Ok(task)
+    }
+
+    /// Seek/replacement invalidates only this reader's previous prefetch window. Explicit reads
+    /// and another reader sharing a chunk remain live; the next prefetch uses a new token.
+    pub fn cancel_prefetch(&self) {
+        let mut core = lock(&self.life.core);
+        core.prefetch.cancel();
+        core.prefetch = CancellationToken::new();
+    }
+    pub fn begin_close(&self) {
+        self.life.begin_close();
+    }
+    pub async fn close(&self) -> CacheResult<()> {
+        self.life.close().await
+    }
+}
+
+impl Drop for CacheReader {
+    fn drop(&mut self) {
+        self.begin_close();
+    }
+}
+
+pub struct ReadTask {
+    receive: Option<oneshot::Receiver<CacheResult<ReadBuffer>>>,
+    cancel: CancellationToken,
+}
+
+impl ReadTask {
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
+    pub fn cancellation_token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+    pub async fn wait(mut self) -> CacheResult<ReadBuffer> {
+        let result = self
+            .receive
+            .take()
+            .ok_or(CacheError::Closed)?
+            .await
+            .map_err(|_| CacheError::Worker)?;
+        match result {
+            Ok(_) if self.cancel.is_cancelled() => Err(CacheError::Cancelled),
+            result => result,
+        }
+    }
+}
+impl Drop for ReadTask {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+pub(crate) struct Chunk {
+    pub bytes: Vec<u8>,
+    pub _memory: Option<Arc<Memory>>,
+}
+
+/// The returned slice owns its resident reservation and reader pin. Copy/write it into the
+/// caller's separately budgeted destination, then drop it before awaiting reader.close().
+pub struct ReadBuffer {
+    pub(crate) chunk: Arc<Chunk>,
+    pub(crate) from: usize,
+    pub(crate) len: usize,
+    pub(crate) _operation: Operation,
+}
+impl ReadBuffer {
+    pub fn as_slice(&self) -> &[u8] {
+        &self.chunk.bytes[self.from..self.from + self.len]
+    }
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+impl AsRef<[u8]> for ReadBuffer {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
