@@ -1,0 +1,746 @@
+//! Real host/SQLite/CAS/Connect contracts. No filesystem mount is emulated.
+#![cfg(unix)]
+
+use std::{path::Path, sync::Arc, time::Duration};
+use weft_file_host::{
+    Config, FileHost,
+    mount::{MountHost, MountOptions},
+};
+use weft_mount_bridge::{self as wire, MountService};
+use weft_mount_catalog::{CatalogStore, MountConfig};
+use weft_storage::items::{ItemKind, ItemMutation, ItemSpaceKey};
+
+fn id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+fn config(root: &Path) -> Config {
+    Config {
+        data_root: root.to_owned(),
+        log_filter: "off".into(),
+        ingest: weft_ingest::Config {
+            lease_ms: 3000,
+            call_timeout: Duration::from_secs(30),
+            max_staging_bytes: 8 * 1024 * 1024,
+        },
+    }
+}
+
+struct Fixture {
+    temporary: tempfile::TempDir,
+    host: Arc<FileHost>,
+    mount: Arc<MountHost>,
+    options: MountOptions,
+}
+impl Fixture {
+    async fn new() -> Self {
+        let temporary = tempfile::tempdir().unwrap();
+        let host = FileHost::initialize(config(&temporary.path().join("library")))
+            .await
+            .unwrap();
+        let space = ItemSpaceKey {
+            app_id: "mount-host-contract".into(),
+            workspace_id: id(),
+        };
+        let root = host
+            .platform()
+            .item_mutate(
+                &space,
+                &id(),
+                None,
+                &[ItemMutation::Create {
+                    temp_id: "root".into(),
+                    kind: ItemKind::Folder,
+                    title: "Root".into(),
+                    properties: Default::default(),
+                    file: None,
+                }],
+            )
+            .await
+            .unwrap();
+        let options = MountOptions {
+            catalog: MountConfig {
+                mount_id: id(),
+                space,
+                root_item_id: root.created_items["root"].clone(),
+                max_realized_entries: 10_000,
+            },
+            cache: Default::default(),
+            writeback: weft_writeback::Limits {
+                max_dirty_bytes: 32 * 1024 * 1024,
+                max_sessions: 128,
+                max_operations_per_session: 1024,
+            },
+            uid: 501,
+            gid: 20,
+            volume_name: "Weft contract".into(),
+            remote: None,
+        };
+        let mount = host.initialize_mount(options.clone()).await.unwrap();
+        Self {
+            temporary,
+            host,
+            mount,
+            options,
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_unmounted_catalog_and_strict_storage_reopen() {
+    let f = Fixture::new().await;
+    let catalog = CatalogStore::open(&f.host.platform()).await.unwrap();
+    let root = catalog
+        .attributes(
+            &f.options.catalog.mount_id,
+            weft_mount_catalog::OccurrenceId::ROOT,
+        )
+        .await
+        .unwrap();
+    assert_eq!(root.entry.file_id.0, 2);
+    assert_eq!(root.entry.canonical_item_id, f.options.catalog.root_item_id);
+    f.mount.recover_writeback().await.unwrap();
+    let before = CatalogStore::open(&f.host.platform())
+        .await
+        .unwrap()
+        .cursor(&f.options.catalog.mount_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        before.through, 0,
+        "no actual attach means no fabricated applied cursor"
+    );
+    f.host.close().await.unwrap();
+    f.host.close().await.unwrap();
+    let opened = FileHost::open(config(f.host.root())).await.unwrap();
+    opened.open_mount(f.options.clone()).await.unwrap();
+    assert_eq!(
+        CatalogStore::open(&opened.platform())
+            .await
+            .unwrap()
+            .attributes(
+                &f.options.catalog.mount_id,
+                weft_mount_catalog::OccurrenceId::ROOT
+            )
+            .await
+            .unwrap()
+            .entry,
+        root.entry
+    );
+    opened.close().await.unwrap();
+    std::fs::remove_file(f.host.root().join("mount-cache/format")).unwrap();
+    let strict = FileHost::open(config(f.host.root())).await.unwrap();
+    assert!(strict.open_mount(f.options).await.is_err());
+    assert!(!f.host.root().join("mount-cache/format").exists());
+    assert!(strict.close().await.is_err());
+    assert!(f.temporary.path().exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_authenticated_connect_queries_the_composed_host() {
+    let f = Fixture::new().await;
+    let token = "mount-contract-auth-token-0000000000000001";
+    let expected = format!("Bearer {token}");
+    let authorize: wire::rpc::Authorizer = Arc::new(move |context| {
+        if context
+            .header("authorization")
+            .and_then(|value| value.to_str().ok())
+            == Some(expected.as_str())
+        {
+            Ok(())
+        } else {
+            Err(weft_core::ConnectError::unauthenticated(
+                "mount authentication required",
+            ))
+        }
+    });
+    let router = wire::rpc::register(f.mount.clone(), authorize, connectrpc::Router::new());
+    let service = weft_core::rpc::configured_service(router);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let stop = weft_core::CancellationToken::new();
+    let server = tokio::spawn(weft_core::server::serve_tcp_service(
+        listener,
+        service,
+        stop.clone(),
+    ));
+    let client = wire::MountClient::authenticated_loopback(&url, token).unwrap();
+    #[cfg(target_os = "macos")]
+    let info = client
+        .bootstrap(wire::BootstrapRequest {
+            mount_id: f.options.catalog.mount_id.clone(),
+            process: weft_file_host::mount::extension_process_identity(std::process::id(), id())
+                .unwrap(),
+        })
+        .await
+        .unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        let root = client
+            .get_root(f.options.catalog.mount_id.clone())
+            .await
+            .unwrap();
+        assert_eq!(root.entry.file_id, 2);
+        client
+            .reclaim(wire::ReclaimRequest {
+                target: wire::ItemRequest {
+                    session: info.session.clone(),
+                    item: root.entry.identity(),
+                },
+                retain_id: root.retain_id.unwrap(),
+            })
+            .await
+            .unwrap();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let root = client
+            .get_root(f.options.catalog.mount_id.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                root,
+                wire::MountError::Failure {
+                    code: wire::FailureCode::Stale,
+                    ..
+                }
+            ),
+            "native root delivery requires a real process bootstrap first"
+        );
+    }
+    let wrong =
+        wire::MountClient::authenticated_loopback(&url, "wrong-auth-token-00000000000000000000")
+            .unwrap();
+    assert!(
+        wrong
+            .get_root(f.options.catalog.mount_id.clone())
+            .await
+            .is_err()
+    );
+    wrong.close_transport().await;
+    // Root/bootstrap cannot manufacture a P16 attached publication ticket.
+    assert!(
+        client
+            .callback_ticket(wire::CallbackTicketRequest {
+                session: wire::MountSession {
+                    mount_id: f.options.catalog.mount_id.clone(),
+                    session_id: id()
+                },
+                operation_id: id(),
+            })
+            .await
+            .is_err()
+    );
+    #[cfg(target_os = "macos")]
+    client.detach(info.session).await.unwrap();
+    f.host.close().await.unwrap();
+    client.close_transport().await;
+    stop.cancel();
+    server.await.unwrap().unwrap();
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::*;
+    use weft_file_host::mount::extension_process_identity;
+
+    struct Process(std::process::Child);
+    impl Process {
+        fn new() -> Self {
+            Self(
+                std::process::Command::new("/bin/sleep")
+                    .arg("60")
+                    .spawn()
+                    .unwrap(),
+            )
+        }
+        fn identity(&self) -> wire::ExtensionProcess {
+            extension_process_identity(self.0.id(), id()).unwrap()
+        }
+    }
+    impl Drop for Process {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    async fn bootstrap(
+        f: &Fixture,
+        process: &Process,
+    ) -> (wire::MountInfo, wire::ExtensionProcess) {
+        let identity = process.identity();
+        let request = wire::BootstrapRequest {
+            mount_id: f.options.catalog.mount_id.clone(),
+            process: identity.clone(),
+        };
+        let first = f.mount.bootstrap(request.clone()).await.unwrap();
+        let second = f.mount.bootstrap(request).await.unwrap();
+        assert!(first.root.retain_id.is_none() && second.root.retain_id.is_none());
+        assert_eq!(
+            first.session, second.session,
+            "probe and load share an exact process session"
+        );
+        f.mount.native_ready(first.session.clone()).await.unwrap();
+        (first, identity)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn owner_attach_requires_ready_bootstrap_and_real_mount_before_detach() {
+        let f = Fixture::new().await;
+        let path = std::fs::canonicalize(f.host.root()).unwrap();
+        assert!(matches!(
+            f.mount.attach_mounted(path.clone()).await,
+            Err(weft_file_host::Error::Conflict)
+        ));
+        let process = Process::new();
+        let request = wire::BootstrapRequest {
+            mount_id: f.options.catalog.mount_id.clone(),
+            process: process.identity(),
+        };
+        let info = f.mount.bootstrap(request.clone()).await.unwrap();
+        assert!(matches!(
+            f.mount.attach_mounted(path.clone()).await,
+            Err(weft_file_host::Error::Conflict)
+        ));
+        f.mount.native_ready(info.session.clone()).await.unwrap();
+        let catalog = CatalogStore::open(&f.host.platform()).await.unwrap();
+        let before = catalog.cursor(&info.session.mount_id).await.unwrap();
+        assert!(matches!(
+            f.mount.attach_mounted(path.clone()).await,
+            Err(weft_file_host::Error::Invalid(
+                "path is not an OS mount point"
+            ))
+        ));
+        assert_eq!(
+            f.mount.bootstrap(request).await.unwrap().session,
+            info.session,
+            "owner attach preserves the exact registered process and public session"
+        );
+        assert_eq!(
+            catalog
+                .cursor(&info.session.mount_id)
+                .await
+                .unwrap()
+                .through,
+            before.through,
+            "a rejected OS mount point cannot advance publication"
+        );
+        // This timeout observes retained native ownership; it is not exit evidence.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), f.mount.close())
+                .await
+                .is_err(),
+            "bootstrap without attach still requires native detach or actual exit"
+        );
+        assert!(matches!(
+            f.mount.attach_mounted(path).await,
+            Err(weft_file_host::Error::Closed)
+        ));
+        f.mount.detach(info.session.clone()).await.unwrap();
+        f.mount.detach(info.session).await.unwrap();
+        f.mount.close().await.unwrap();
+        let owner = f.host.owner();
+        owner
+            .storage_write(|_| Box::pin(async { Ok(()) }))
+            .await
+            .unwrap();
+        assert!(!owner.lifetime().is_cancelled());
+        f.host.close().await.unwrap();
+        assert!(owner.lifetime().is_cancelled());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ordinary_create_write_close_uses_same_cas_and_old_reader_stays_fixed() {
+        let f = Fixture::new().await;
+        let process = Process::new();
+        let (info, identity) = bootstrap(&f, &process).await;
+        assert!(
+            f.mount
+                .attach(wire::AttachRequest {
+                    mount_id: info.session.mount_id.clone(),
+                    path: f.host.root().to_string_lossy().into(),
+                    process: identity,
+                })
+                .await
+                .is_err(),
+            "an ordinary directory is not a real FSKit mount"
+        );
+        let created = f
+            .mount
+            .create(wire::CreateRequest {
+                session: info.session.clone(),
+                operation_id: id(),
+                parent: 2,
+                name: "actual.bin".into(),
+                kind: wire::EntryKind::File,
+                attributes: Default::default(),
+            })
+            .await
+            .unwrap();
+        let target = wire::ItemRequest {
+            session: info.session.clone(),
+            item: created.item.entry.identity(),
+        };
+        let empty = created.item.entry.file.as_ref().unwrap();
+        assert_eq!(empty.hash, blake3::hash(b"").to_hex().to_string());
+        assert_eq!(
+            f.host
+                .files()
+                .open_reader(&empty.hash)
+                .await
+                .unwrap()
+                .manifest()
+                .size,
+            0
+        );
+        let old = f
+            .mount
+            .open(wire::OpenRequest {
+                target: target.clone(),
+                handle_id: id(),
+                mode: wire::OpenMode::Read,
+            })
+            .await
+            .unwrap();
+        let write_request = wire::OpenRequest {
+            target: target.clone(),
+            handle_id: id(),
+            mode: wire::OpenMode::Write,
+        };
+        let write = f.mount.open(write_request.clone()).await.unwrap();
+        assert_eq!(f.mount.open(write_request).await.unwrap(), write);
+        let handle = wire::HandleRequest {
+            session: info.session.clone(),
+            handle_id: write.handle_id.clone(),
+        };
+        let request = wire::WriteRequest {
+            handle: handle.clone(),
+            operation_id: id(),
+            offset: 0,
+            data: b"real dirty bytes".to_vec(),
+        };
+        let changed = f.mount.write(request.clone()).await.unwrap();
+        let retry = f.mount.write(request.clone()).await.unwrap();
+        assert_eq!(
+            retry.snapshot.attributes.modify_time_ns,
+            changed.snapshot.attributes.modify_time_ns
+        );
+        f.mount
+            .set_attributes(wire::SetAttributesRequest {
+                target: target.clone(),
+                operation_id: id(),
+                update: wire::AttributeUpdate {
+                    modify_time_ns: Some(1234),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+        let late_retry = f.mount.write(request).await.unwrap();
+        assert_eq!(
+            late_retry.snapshot.attributes.modify_time_ns, 1234,
+            "write replay must neither touch again nor assign new sequence to its old attrs"
+        );
+        assert!(late_retry.snapshot.sequence > retry.snapshot.sequence);
+        assert_eq!(changed.snapshot.attributes.size, 16);
+        let old_read = f
+            .mount
+            .read(wire::ReadRequest {
+                handle: wire::HandleRequest {
+                    session: info.session.clone(),
+                    handle_id: old.handle_id.clone(),
+                },
+                offset: 0,
+                length: 256,
+            })
+            .await
+            .unwrap();
+        assert!(old_read.data.is_empty());
+        assert_eq!(old_read.snapshot.attributes.size, 0);
+        assert_eq!(old_read.snapshot.sequence, old.snapshot.sequence);
+        assert!(old_read.snapshot.sequence < changed.snapshot.sequence);
+        f.mount.flush(handle.clone()).await.unwrap();
+        MountService::close(f.mount.as_ref(), handle.clone())
+            .await
+            .unwrap();
+        MountService::close(f.mount.as_ref(), handle).await.unwrap();
+        let current = f
+            .host
+            .read_item(
+                f.options.catalog.space.clone(),
+                created.item.entry.canonical_item_id.clone(),
+                0,
+                16,
+            )
+            .await
+            .unwrap();
+        assert_eq!(current.bytes, b"real dirty bytes");
+        assert_ne!(current.hash, empty.hash);
+        let ordinary = f
+            .mount
+            .capture_callback(wire::CaptureCallbackRequest {
+                session: info.session.clone(),
+                actual: wire::ActualCallback::Remove {
+                    file_id: created.item.entry.file_id,
+                    parent: 2,
+                    name: "actual.bin".into(),
+                },
+            })
+            .await
+            .unwrap();
+        assert!(
+            ordinary.is_none(),
+            "same FileId never classifies a user mutation as publication"
+        );
+        f.mount.detach(info.session.clone()).await.unwrap();
+        f.mount.detach(info.session).await.unwrap();
+        f.host.close().await.unwrap();
+        let reopened = FileHost::open(config(f.host.root())).await.unwrap();
+        let mounted = reopened.open_mount(f.options).await.unwrap();
+        mounted.recover_writeback().await.unwrap();
+        reopened.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_open_unknown_close_is_current_session_only() {
+        let f = Fixture::new().await;
+        let process = Process::new();
+        let (info, _) = bootstrap(&f, &process).await;
+        let handle = wire::HandleRequest {
+            session: info.session.clone(),
+            handle_id: id(),
+        };
+        assert!(
+            f.mount
+                .open(wire::OpenRequest {
+                    target: wire::ItemRequest {
+                        session: info.session.clone(),
+                        item: info.root.entry.identity()
+                    },
+                    handle_id: handle.handle_id.clone(),
+                    mode: wire::OpenMode::Read,
+                })
+                .await
+                .is_err(),
+            "directories cannot create file handles"
+        );
+        MountService::close(f.mount.as_ref(), handle.clone())
+            .await
+            .unwrap();
+        MountService::close(f.mount.as_ref(), handle.clone())
+            .await
+            .unwrap();
+        let mut stale = handle.clone();
+        stale.session.session_id = id();
+        assert!(matches!(
+            MountService::close(f.mount.as_ref(), stale)
+                .await
+                .unwrap_err(),
+            wire::MountError::Failure {
+                code: wire::FailureCode::Stale,
+                ..
+            }
+        ));
+        f.mount.detach(info.session).await.unwrap();
+        assert!(matches!(
+            MountService::close(f.mount.as_ref(), handle)
+                .await
+                .unwrap_err(),
+            wire::MountError::Failure {
+                code: wire::FailureCode::Stale,
+                ..
+            }
+        ));
+        f.host.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disconnected_observer_does_not_turn_a_live_process_into_drained_success() {
+        let f = Fixture::new().await;
+        let mut process = Process::new();
+        let (info, _) = bootstrap(&f, &process).await;
+        assert!(f.mount.disconnect(info.session.clone()).await.is_err());
+        assert!(matches!(
+            f.mount.wait_failure().await,
+            weft_file_host::Error::Disconnected
+        ));
+        let host = f.host.clone();
+        let observer = tokio::spawn(async move { host.close().await });
+        tokio::task::yield_now().await;
+        observer.abort();
+        // This timeout only observes noncompletion; it is never exit evidence.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), f.host.close())
+                .await
+                .is_err()
+        );
+        process.0.kill().unwrap();
+        process.0.wait().unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), f.host.close())
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            f.host.close().await.is_err(),
+            "the first disconnect failure remains retained"
+        );
+        let reopened = FileHost::open(config(f.host.root())).await.unwrap();
+        reopened.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropped_write_observer_and_dropped_close_still_join_owner_refresh() {
+        let f = Fixture::new().await;
+        let process = Process::new();
+        let (info, _) = bootstrap(&f, &process).await;
+        let created = f
+            .mount
+            .create(wire::CreateRequest {
+                session: info.session.clone(),
+                operation_id: id(),
+                parent: 2,
+                name: "owned".into(),
+                kind: wire::EntryKind::File,
+                attributes: Default::default(),
+            })
+            .await
+            .unwrap();
+        let opened = f
+            .mount
+            .open(wire::OpenRequest {
+                target: wire::ItemRequest {
+                    session: info.session.clone(),
+                    item: created.item.entry.identity(),
+                },
+                handle_id: id(),
+                mode: wire::OpenMode::Write,
+            })
+            .await
+            .unwrap();
+        let (entered, entry) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        let owner = f.host.owner();
+        let barrier = tokio::spawn(async move {
+            owner
+                .storage(move |_| {
+                    Box::pin(async move {
+                        entered.send(()).unwrap();
+                        released.await.unwrap();
+                        Ok(())
+                    })
+                })
+                .await
+        });
+        entry.await.unwrap();
+        let mut write = Box::pin(f.mount.write(wire::WriteRequest {
+            handle: wire::HandleRequest {
+                session: info.session.clone(),
+                handle_id: opened.handle_id,
+            },
+            operation_id: id(),
+            offset: 0,
+            data: b"owned after observer drop".to_vec(),
+        }));
+        assert!(futures::poll!(write.as_mut()).is_pending());
+        drop(write);
+        let mut closing = Box::pin(f.mount.detach(info.session.clone()));
+        assert!(futures::poll!(closing.as_mut()).is_pending());
+        drop(closing);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), f.host.close())
+                .await
+                .is_err()
+        );
+        release.send(()).unwrap();
+        barrier.await.unwrap().unwrap();
+        f.mount.detach(info.session).await.unwrap();
+        f.host.close().await.unwrap();
+        let opened = FileHost::open(config(f.host.root())).await.unwrap();
+        let bytes = opened
+            .read_item(
+                f.options.catalog.space,
+                created.item.entry.canonical_item_id,
+                0,
+                25,
+            )
+            .await
+            .unwrap();
+        assert_eq!(bytes.bytes, b"owned after observer drop");
+        opened.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn attributes_replay_reads_current_sql_and_xattrs_keep_empty_values() {
+        let f = Fixture::new().await;
+        let process = Process::new();
+        let (info, _) = bootstrap(&f, &process).await;
+        let target = wire::ItemRequest {
+            session: info.session.clone(),
+            item: info.root.entry.identity(),
+        };
+        let first = wire::SetAttributesRequest {
+            target: target.clone(),
+            operation_id: id(),
+            update: wire::AttributeUpdate {
+                mode: Some(0o700),
+                size: Some(10),
+                ..Default::default()
+            },
+        };
+        let one = f.mount.set_attributes(first.clone()).await.unwrap();
+        assert_eq!(one.attributes.size, 0, "directory size changes are ignored");
+        let two = f
+            .mount
+            .set_attributes(wire::SetAttributesRequest {
+                target: target.clone(),
+                operation_id: id(),
+                update: wire::AttributeUpdate {
+                    mode: Some(0o755),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+        let replay = f.mount.set_attributes(first).await.unwrap();
+        assert_eq!(replay.attributes.mode, 0o755);
+        assert!(one.sequence < two.sequence && two.sequence < replay.sequence);
+        f.mount
+            .set_xattr(wire::SetXattrRequest {
+                target: target.clone(),
+                operation_id: id(),
+                name: "user.empty".into(),
+                value: vec![],
+                policy: wire::XattrPolicy::Create,
+            })
+            .await
+            .unwrap();
+        assert!(
+            f.mount
+                .get_xattr(wire::XattrRequest {
+                    target: target.clone(),
+                    name: "user.empty".into()
+                })
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            f.mount.list_xattrs(target.clone()).await.unwrap(),
+            vec!["user.empty"]
+        );
+        assert!(
+            f.mount
+                .get_xattr(wire::XattrRequest {
+                    target,
+                    name: "user.missing".into()
+                })
+                .await
+                .is_err()
+        );
+        f.mount.detach(info.session).await.unwrap();
+        f.host.close().await.unwrap();
+    }
+}

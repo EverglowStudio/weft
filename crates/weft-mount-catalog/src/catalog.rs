@@ -655,7 +655,11 @@ async fn store_entry(
     } else {
         row.insert(tx).await?
     };
-    sql::snapshot(&row)
+    let value = sql::snapshot(&row)?;
+    if existing.is_none() && row.file_id == row.occurrence_id {
+        crate::native::allocated(tx, mount, &value).await?;
+    }
+    Ok(value)
 }
 
 async fn file_object(

@@ -1,8 +1,9 @@
 # Native file host
 
 `weft-file-host` owns the existing Store, Owner, native CAS/ManagedFiles,
-plugin Host, durable ingest runtime and one P07 Logging owner. It adds no
-schema, job scheduler, provider protocol, account policy or filesystem mount.
+plugin Host, durable ingest runtime and one P07 Logging owner. Its optional
+mount service composes the existing catalog, file cache, writeback and native
+publisher. It does not provision an OS filesystem mount or account policy.
 This composition supports native Unix (macOS/Linux) and a private local SQLite
 library. Network nodes can continue to use the existing PostgreSQL Store API;
 this directory host does not provision PostgreSQL.
@@ -21,8 +22,9 @@ The root is mode 0700 and exclusively locked until close has drained all
 services. The database is `library.sqlite`, initially mode 0600. Database/CAS,
 credentials, staging and logs are runtime state and must not be committed.
 `bind_local(name)` returns a listener inside the private root; the caller owns
-its server, authentication policy and join, and must drain it before closing
-this host. The same filename cannot be rebound during one host lifetime.
+its server, authentication policy and join. With a mount attached, keep the
+callback transport alive through mount detach, then drain the server before
+closing the remaining host services. The same filename cannot be rebound during one host lifetime.
 Stale socket files from an earlier lifetime can be replaced under the root lock.
 
 Accessors return the **same** services used by ingest: `owner`, `platform`,
@@ -32,7 +34,8 @@ termination to a daemon's shutdown select. Logging dispatch is host-owned;
 the executable may install this single owner globally, or a library caller
 can use its dispatch. The crate does not install a second global subscriber.
 
-`close()` stops admission, drains accepted reads and ingest, closes provider
+`close()` first drains any composed mount (including real native replies), then
+drains accepted reads and ingest, closes provider
 processes, closes Owner (including routes/file workers and its CAS), closes
 the ingest SQL pool, then drains logging and releases the root lock. Every
 step is attempted after a failure. Errors retain typed primary/cleanup
@@ -136,4 +139,186 @@ host-close observer is drained; Owner must remain open until notification
 finishes. P12's actual SDK process fixture additionally covers active read
 cancellation, partial publication, callback failure and retained close errors.
 These contracts are not FSKit/Finder/TextEdit/IINA acceptance or a scale/p95
-measurement. Native mounts remain P13–P16 work.
+measurement. Production mount composition and acceptance are P18 work.
+
+## P18 mount composition
+
+The daemon creates its root Item using the existing P10 API, then calls
+`FileHost::initialize_mount(MountOptions)` once for a fresh domain, or
+`open_mount(options)` for an existing domain. Both return `Arc<MountHost>`
+implementing `weft_mount_bridge::MountService`. Options contain the existing
+`MountConfig`, explicit P14/P15 budgets, local uid/gid, volume name and an
+optional existing authenticated core Client for remote fixed versions.
+There is no mount CLI in this crate.
+
+Initialization installs the catalog's schema 4 and P15's schema explicitly.
+Existing opens require both schemas and the private `mount-cache/format` and
+`mount-dirty/owner.json` markers. Older schemas, missing directories and missing
+markers fail without repair. P15 opens against the same Store pool used by
+ingest. FileHost retains a clone of the actual FileStore before `attach_files`;
+P15 and Owner therefore share CAS pins and disk ownership. There is no second
+reader, dirty journal, publication planner or graph transaction implementation.
+
+The containing daemon supplies an authorizer and listener. Register the same
+mount instance with the existing Connect composition:
+
+```rust,ignore
+let mount = host.open_mount(options).await?;
+let router = weft_mount_bridge::rpc::register(
+    mount.clone(),
+    authorizer, // Mandatory weft_mount_bridge::rpc::Authorizer.
+    connectrpc::Router::new(),
+);
+let service = weft_core::rpc::configured_service(router);
+// Own and join core::server::serve_tcp_service(listener, service, stop).
+```
+
+Production startup is ordered as follows:
+
+1. Serve this registered service over an authenticated loopback connection.
+   A's native bridge uses independent ordinary and completion connections.
+2. The extension bootstraps with mount UUID and `ExtensionProcess { pid,
+   start_identity, launch_nonce }`. The identity is Darwin libproc's exact
+   `seconds:microseconds` start time and a process-static UUID. Repeated
+   probe/load bootstrap for the same complete identity returns the same public
+   session. Bootstrap does not attach or reconcile.
+3. `MountInfo.root` is a query snapshot with no native token. The host keeps one
+   separate session-root lease. Activation calls existing `GetRoot(mount_id)`
+   through `root_item()`, obtains a fresh native token and delivers that FSItem.
+   GetRoot requires successful bootstrap. `NativeReady(session)` signals only
+   installed FSKit callbacks.
+4. The external mount command must actually succeed and verify the OS mount
+   table. The owning daemon then calls
+   `MountHost::attach_mounted(path: PathBuf) -> Result<weft_mount_bridge::MountInfo>`.
+   This uses the complete process identity already registered by Bootstrap and
+   NativeReady, through the existing strict `AttachRequest` path. The host checks
+   a canonical nonsymlink `weftfs` OS mount point and P16 verifies its root inode;
+   only successful `Publisher::attach` installs the P16 session and wakes
+   reconciliation. Attach returns the same public bootstrap session. The P16
+   session in a callback ticket is a separate UUID and is preserved exactly.
+5. Keep the service available while P16 executes bounded reconcile rounds,
+   yielding between rounds while `more && mounted`. Owner changes and directory
+   enumeration wake the existing publisher. An unmounted host retains backlog.
+
+Ordinary create prepares and durably imports a real empty CAS object outside
+SQL, then calls catalog `create(&Store, &CreateEntry)` for its P10 Create/Link,
+Ready fact and metadata transaction. Rename/unlink and native attributes/xattrs
+use the catalog APIs. Successful P15 write/truncate/seal calls catalog
+`touch_file` with a stable operation UUID; the close operation reserves the P15
+session UUID. Touch receipts contain no retry clock. The host rereads current
+attributes before assigning a new snapshot sequence, so an older idempotent
+metadata receipt cannot relabel old values as new. Metadata and P15 bytes have
+their documented separate transaction boundaries; metadata failure is returned
+even if bytes already committed. P15 completion/recovery always awaits a real
+`Owner::storage_write` no-op notification, including failure cleanup.
+
+Open takes a client UUID and fixed `ItemIdentity`. Each open owns an independent
+P13 OpenFile lease. Clean reads use P14 `open_local` or the explicitly configured
+`open_remote` on a fixed manifest; they never call `FileHost::read_item` again.
+Old clean handles keep their original size and sequence after a replacement.
+Dirty handles share the existing P15 writer for their FileId. Every P15 write
+is durable before acknowledgment; flush joins ordered inspection without
+prematurely sealing a still-open writer. Last-writer close seals and joins the
+actual P15 publication. Repeated close keeps its error. A valid current-session
+Close of an absent UUID succeeds, allowing cleanup after an uncertain failed
+Open; an old session is Stale. Size updates on directories/links are ignored.
+
+There are at most 32 admitted ordinary operations, 128 active handles and 128
+completed handle receipts. Closed handle receipts can be evicted; client UUIDs
+must never be reused for another Open. Blocks are at most 256 KiB, directory
+pages at most 128 entries, and catalog/P14/P15 maintain their own storage limits.
+Admission uses owned tasks: dropping a request or close observer never cancels
+the accepted SQL/disk work or its refresh, and failures reach `wait_failure`.
+
+## Native leases and callback drain
+
+GetRoot, Lookup and every `MutationResult.item` allocate a fresh `retain_id`.
+There are at most 4096 native tokens, plus the independent root pin and open
+handle leases. Parents, over-item, page and attribute snapshots have no token.
+An Applied callback's optional entry shares the mutation-item token when they
+name the same identity. P16 reproject retirement can return the new installed
+entry while the actual callback removes the old temporary inode; that separate
+publication entry has no native token. Mutation uses exact actual operands and
+staging to retrieve the actual fixed object/tombstone. The entire Begin DTO,
+including its token, is replayed without allocating again.
+
+Reclaim carries `{ target: ItemRequest, retain_id }` and removes only that exact
+session/occurrence/FileId lease. A delayed old reclaim cannot delete a later
+lookup's lease. Duplicate absent tokens in the current live session are harmless;
+cross-session or mismatched live-token targets fail. Reclaim runs directly in
+the resource registry, remains available while ordinary admission is closed,
+and uses the independent completion connection. It never waits for SQL or the
+ordinary snapshot gate. A stores the original token on each native object and
+owns a bounded queue for surplus tokens when Swift reuses an FSItem. C invokes
+owned release draining outside its lock after ordinary native blocks, and A
+joins it after publisher delivery before Complete. Delivery errors follow the
+same cleanup path; no native block is replied twice.
+
+Begin reserves a reply ID, full public session, P16 ticket and exact actual
+callback before invoking P16. Its reply closure publishes Applied or Failed
+(including real SQL errors) to a watch slot, then waits for the independent
+Complete oneshot. An owned tracker joins `Task::wait`; Begin does not. Complete
+validates the full original request and directly signals the registry, then
+joins that owned result. The P16 Gate lease therefore lasts through actual
+native completion, not merely SQL commit. Ordinary writes/attributes are never
+classified by matching an active FileId.
+
+The registry bounds active replies at 64 and completed replay slots at 128,
+with 64 Begin observers and an independent 64 Complete observers. Incomplete
+slots are never evicted. A completed slot is evictable only after its P16 ticket
+retires; a monotonic retired-step floor rejects an unknown old reply instead of
+entering SQL again. Identical IDs/payloads replay the same DTO, while rebinding
+any ticket/actual field fails. Observer drop, socket disconnect or a timeout
+does not release a pending slot or count as drain.
+
+Normal unmount stops ordinary native admission and drains its current handlers.
+Call `Detach(session)` while Connect still serves Begin, Reclaim and Complete.
+It stops new publication, joins actual SQL/syscall/native replies, closes all
+session handles/readers and leases, and drains writeback/cache. Only successful
+detach allows the bridge to treat late SDK reclaim as local object cleanup.
+The caller then drains native work again, closes transport and joins its server,
+and finally closes FileHost/Owner. Repeated detach/close returns the retained
+result. Direct FileHost close also waits for native detach or proven process exit.
+
+If the OS mounted successfully but attach fails, preserve that error and actually
+unmount while Connect remains available. Native detach also drains a bootstrapped
+session that never attached. An unsuccessful mount command alone cannot release
+the session: without native detach or verified process exit, close remains pending.
+`MountHost::close` drains mount resources while Owner remains available; join the
+mount listener next, then call the product/FileHost close to finish Owner cleanup.
+
+Disconnect is a typed failure: it stops admission/publication and retains
+resources. On macOS a registered `kqueue` EVFILT_PROC/NOTE_EXIT watcher binds the
+PID to a verified start identity both before and after registration. Only its
+actual exit event resolves missing replies with ReplyLost and permits joining
+cleanup; it never synthesizes successful replies. Registration races or inability
+to prove exit fail explicitly. Without proof, close deliberately remains pending.
+Timeouts are used only by tests to observe noncompletion. Non-macOS builds can
+exercise unmounted composition, but cannot bootstrap or attach FSKit.
+
+## P18 source-only verification handoff
+
+This worktree did not build, run tests, generate bindings, install, sign or mount.
+The new contracts use actual SQLite/CAS, authenticated loopback Connect and macOS
+process observations. Registry component contracts cover SQL error delivery,
+observer loss, exact payload replay, independent Complete, native reply failure,
+slot bounds and token-generation races; they do not emulate a mounted FSKit
+callback. Real mounted publisher syscall/block ordering, kernel caches and
+Finder/TextEdit/IINA acceptance remain central validation requirements.
+
+Integrate the P16 published source, D's schema-4 catalog/touch-file bundle and
+A's token-enabled bridge before verifying this crate. The parent resolves the
+workspace membership/lock once; this worker changed neither. Use its single
+shared target, with no concurrent worktree builds:
+
+```sh
+CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked -p weft-file-host --lib mount::
+CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked -p weft-file-host --test mount_contract
+CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo clippy --locked -p weft-file-host --all-targets -- -D warnings
+```
+
+The existing local-import test additionally needs the exact central P09 fixture
+described above. The production OS command and CUA procedure live in
+`tools/fskit/README.md` in the integrated workspace. That workflow must call the
+typed attach API after actual OS mount verification; this library provides no
+standalone command that pretends those steps happened.

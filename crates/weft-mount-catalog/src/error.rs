@@ -14,6 +14,18 @@ pub enum CatalogError {
     NotFile,
     #[error("directory is not empty")]
     NotEmpty,
+    #[error("entry or attribute already exists")]
+    AlreadyExists,
+    #[error("extended attribute not found")]
+    NoAttribute,
+    #[error("extended attribute value exceeds its limit")]
+    AttributeTooLarge,
+    #[error("extended attribute name exceeds its limit")]
+    NameTooLong,
+    #[error("mount ownership cannot be changed")]
+    PermissionDenied,
+    #[error("native operation or attribute is unsupported")]
+    Unsupported,
     #[error("catalog or graph precondition changed")]
     Conflict,
     #[error("mount catalog capacity reached")]

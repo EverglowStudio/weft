@@ -9,6 +9,7 @@ use weft_core::files::FileStore;
 use weft_storage::{Store, items::*};
 
 mod directory;
+mod native;
 mod publication;
 mod revision;
 mod staging;

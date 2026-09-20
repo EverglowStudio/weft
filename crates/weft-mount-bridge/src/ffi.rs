@@ -1,0 +1,568 @@
+//! The generated foreign interface retains the actual native reply object.
+//! Rust owns the task from Begin through native completion and Complete.
+use crate::{
+    client::{Validate, bound},
+    *,
+};
+use futures::{
+    FutureExt,
+    future::{BoxFuture, Shared},
+};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    future::Future,
+    panic::AssertUnwindSafe,
+    sync::{Arc, Mutex, MutexGuard},
+};
+use tokio::sync::{Mutex as AsyncMutex, Notify};
+
+mod directory;
+mod items;
+
+type Completion = Shared<BoxFuture<'static, Result<()>>>;
+
+#[uniffi::export(foreign)]
+pub trait NativeReply: Send + Sync {
+    /// Return only after invoking the real FSKit reply exactly once, leaving the
+    /// attribute/reclaim lock and releasing this handler's cleanup captures.
+    fn deliver(&self, delivery: CallbackDelivery) -> BoxFuture<'_, Result<()>>;
+}
+
+impl From<uniffi::UnexpectedUniFFICallbackError> for MountError {
+    fn from(_: uniffi::UnexpectedUniFFICallbackError) -> Self {
+        Self::new(FailureCode::ReplyLost, "native reply callback failed")
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct ReplyTask {
+    completion: Completion,
+}
+#[uniffi::export]
+impl ReplyTask {
+    /// Observation only. Dropping it cannot cancel native delivery or Complete.
+    pub async fn wait(&self) -> Result<()> {
+        self.completion.clone().await
+    }
+}
+
+#[derive(Clone)]
+struct AttributesVersion {
+    sequence: u64,
+    attributes: Attributes,
+}
+
+struct NativeItem {
+    identity: ItemIdentity,
+    retain_id: String,
+    kind: EntryKind,
+    io: AsyncMutex<ItemIo>,
+}
+
+// Only native lease ownership, never catalog or publication state. A slot is
+// reserved before a token-producing RPC so synchronous rejection can always
+// queue the incoming token without allocating beyond the native lease budget.
+struct NativeRetain {
+    item: ItemIdentity,
+    native_id: Option<u64>,
+    release: bool,
+}
+#[derive(Default)]
+struct ItemIo {
+    read: Option<String>,
+    write: Option<String>,
+    reclaimed: bool,
+}
+
+struct Enumeration {
+    native_id: u64,
+    verifier: u64,
+    start: u64,
+    rows: Vec<Snapshot>,
+    through: String,
+    has_more: bool,
+}
+
+#[derive(Default)]
+struct State {
+    next_native: u64,
+    items: BTreeMap<u64, Arc<NativeItem>>,
+    retains: BTreeMap<String, NativeRetain>,
+    retain_reservations: usize,
+    released_retains: VecDeque<String>,
+    retain_release: Option<Completion>,
+    // File-scoped attributes only. A newer alias never redirects an old item.
+    high: BTreeMap<u64, AttributesVersion>,
+    high_order: VecDeque<u64>,
+    retired_snapshot_floor: u64,
+    enumeration_sequence: u64,
+    enumerations: VecDeque<Enumeration>,
+    pending: usize,
+    cleanup_pending: usize,
+    stopping: bool,
+    detached: bool,
+    reply_failure: Option<MountError>,
+    close: Option<Completion>,
+}
+
+struct Inner {
+    client: MountClient,
+    info: Mutex<MountInfo>,
+    state: Mutex<State>,
+    changed: Notify,
+}
+
+fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
+    value.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+fn stale() -> MountError {
+    MountError::new(
+        FailureCode::Stale,
+        "native item or directory cookie is retired",
+    )
+}
+fn capacity() -> MountError {
+    MountError::new(
+        FailureCode::Capacity,
+        "native bridge resource limit reached",
+    )
+}
+fn closed() -> MountError {
+    MountError::new(FailureCode::Closed, "native mount admission is closed")
+}
+fn task_error() -> MountError {
+    MountError::new(
+        FailureCode::ReplyLost,
+        "owned mount task stopped before reporting its result",
+    )
+}
+fn uuid() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+struct Work {
+    inner: Arc<Inner>,
+    cleanup: bool,
+}
+impl Drop for Work {
+    fn drop(&mut self) {
+        let mut state = lock(&self.inner.state);
+        if self.cleanup {
+            state.cleanup_pending -= 1;
+        } else {
+            state.pending -= 1;
+        }
+        drop(state);
+        self.inner.changed.notify_waiters();
+    }
+}
+
+impl Inner {
+    fn session(&self) -> MountSession {
+        lock(&self.info).session.clone()
+    }
+    fn item(&self, native_id: u64) -> Result<Arc<NativeItem>> {
+        lock(&self.state)
+            .items
+            .get(&native_id)
+            .cloned()
+            .ok_or_else(stale)
+    }
+    fn target(&self, native_id: u64) -> Result<ItemRequest> {
+        Ok(ItemRequest {
+            session: self.session(),
+            item: self.item(native_id)?.identity.clone(),
+        })
+    }
+    fn handle(&self, handle_id: String) -> HandleRequest {
+        HandleRequest {
+            session: self.session(),
+            handle_id,
+        }
+    }
+    fn admit(self: &Arc<Self>, callback: bool) -> Result<Work> {
+        let mut state = lock(&self.state);
+        // Already captured native publisher callbacks may finish during drain.
+        if state.stopping && !callback {
+            return Err(closed());
+        }
+        if state.pending >= MAX_PENDING_OPERATIONS {
+            return Err(capacity());
+        }
+        state.pending += 1;
+        Ok(Work {
+            inner: self.clone(),
+            cleanup: false,
+        })
+    }
+    async fn drained(&self) {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let drained = {
+                let state = lock(&self.state);
+                state.pending == 0 && state.cleanup_pending == 0
+            };
+            if drained {
+                return;
+            }
+            changed.await;
+        }
+    }
+    fn owned_cleanup<F>(self: &Arc<Self>, work: F) -> Result<Completion>
+    where
+        F: Future<Output = Result<()>> + Send + 'static,
+    {
+        let guard = {
+            let mut state = lock(&self.state);
+            if state.cleanup_pending >= MAX_PENDING_OPERATIONS {
+                let error = capacity();
+                state.reply_failure.get_or_insert(error.clone());
+                return Err(error);
+            }
+            state.cleanup_pending += 1;
+            Work {
+                inner: self.clone(),
+                cleanup: true,
+            }
+        };
+        let inner = self.clone();
+        let task = weft_core::spawn(async move {
+            let _guard = guard;
+            let result = AssertUnwindSafe(work)
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| Err(task_error()));
+            if let Err(error) = &result {
+                lock(&inner.state)
+                    .reply_failure
+                    .get_or_insert(error.clone());
+            }
+            result
+        });
+        Ok(async move { task.wait().await.map_err(|_| task_error())? }
+            .boxed()
+            .shared())
+    }
+    fn owned<T, F>(
+        self: &Arc<Self>,
+        callback: bool,
+        work: F,
+    ) -> Result<BoxFuture<'static, Result<T>>>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T>> + Send + 'static,
+    {
+        let guard = self.admit(callback)?;
+        let owner = self.clone();
+        let task = weft_core::spawn(async move {
+            let _guard = guard;
+            match AssertUnwindSafe(work).catch_unwind().await {
+                Ok(result) => result,
+                Err(_) => {
+                    let error = task_error();
+                    lock(&owner.state)
+                        .reply_failure
+                        .get_or_insert(error.clone());
+                    Err(error)
+                }
+            }
+        });
+        Ok(async move { task.wait().await.map_err(|_| task_error())? }.boxed())
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct MountBridge {
+    inner: Arc<Inner>,
+}
+
+impl MountBridge {
+    pub(crate) fn new(client: MountClient, info: MountInfo) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::new(Inner {
+                client,
+                info: Mutex::new(info),
+                state: Mutex::new(State::default()),
+                changed: Notify::new(),
+            }),
+        })
+    }
+    async fn owned<T, F>(&self, work: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T>> + Send + 'static,
+    {
+        self.inner.owned(false, work)?.await
+    }
+}
+
+/// Resource URLs carry only a numeric loopback origin plus explicit credentials
+/// and mount identity. Credentials never become Debug output or a request path.
+fn resource(value: &str) -> Result<(String, String, String)> {
+    let parsed =
+        url::Url::parse(value).map_err(|_| MountError::invalid("invalid mount resource URL"))?;
+    bound(
+        parsed.scheme() == "weftfs"
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.fragment().is_none()
+            && matches!(parsed.path(), "" | "/"),
+    )?;
+    let address: std::net::IpAddr = parsed
+        .host_str()
+        .ok_or_else(|| MountError::invalid("missing loopback host"))?
+        .trim_matches(['[', ']'])
+        .parse()
+        .map_err(|_| MountError::invalid("numeric loopback host required"))?;
+    bound(address.is_loopback())?;
+    let port = parsed
+        .port()
+        .filter(|v| *v != 0)
+        .ok_or_else(|| MountError::invalid("explicit port required"))?;
+    let mut token = None;
+    let mut mount = None;
+    for (key, value) in parsed.query_pairs() {
+        let slot = match key.as_ref() {
+            "token" => &mut token,
+            "mount" => &mut mount,
+            _ => return Err(MountError::invalid("unknown resource parameter")),
+        };
+        if slot.replace(value.into_owned()).is_some() {
+            return Err(MountError::invalid("duplicate resource parameter"));
+        }
+    }
+    let token = token.ok_or_else(|| MountError::invalid("missing resource credential"))?;
+    let mount = mount.ok_or_else(|| MountError::invalid("missing mount identity"))?;
+    bound(!mount.is_empty() && mount.len() <= 128)?;
+    let authority = match address {
+        std::net::IpAddr::V4(v) => format!("{v}:{port}"),
+        std::net::IpAddr::V6(v) => format!("[{v}]:{port}"),
+    };
+    Ok((format!("http://{authority}/"), token, mount))
+}
+
+#[uniffi::export]
+impl MountBridge {
+    #[uniffi::constructor]
+    pub async fn connect(resource_url: String, process: ExtensionProcess) -> Result<Arc<Self>> {
+        let (origin, token, mount_id) = resource(&resource_url)?;
+        let client = MountClient::authenticated_loopback(&origin, &token)?;
+        // Construction also belongs to Rust once accepted; an observer cannot
+        // interrupt bootstrap halfway through registration of the real process.
+        weft_core::spawn(async move {
+            let info = client
+                .bootstrap(BootstrapRequest {
+                    mount_id: mount_id.clone(),
+                    process,
+                })
+                .await?;
+            if info.session.mount_id != mount_id {
+                return Err(stale());
+            }
+            Ok(Self::new(client, info))
+        })
+        .wait()
+        .await
+        .map_err(|_| task_error())?
+    }
+
+    pub fn info(&self) -> MountInfo {
+        lock(&self.inner.info).clone()
+    }
+    pub async fn bootstrap(&self) -> Result<MountInfo> {
+        Ok(self.info())
+    }
+    pub fn cached_statistics(&self) -> VolumeStatistics {
+        lock(&self.inner.info).statistics.clone()
+    }
+    pub async fn native_ready(&self) -> Result<()> {
+        let inner = self.inner.clone();
+        self.owned(async move { inner.client.native_ready(inner.session()).await })
+            .await
+    }
+    /// Only the external supervisor calls this after proving OS mount success.
+    pub async fn attach(&self, request: AttachRequest) -> Result<MountInfo> {
+        let inner = self.inner.clone();
+        self.owned(async move {
+            let value = inner.client.attach(request).await?;
+            if value.session != inner.session() {
+                return Err(stale());
+            }
+            *lock(&inner.info) = value.clone();
+            Ok(value)
+        })
+        .await
+    }
+    pub async fn statistics(&self) -> Result<VolumeStatistics> {
+        let inner = self.inner.clone();
+        self.owned(async move {
+            let value = inner.client.statistics(inner.session()).await?;
+            lock(&inner.info).statistics = value.clone();
+            Ok(value)
+        })
+        .await
+    }
+    pub async fn synchronize(&self) -> Result<()> {
+        let inner = self.inner.clone();
+        self.owned(async move { inner.client.synchronize(inner.session()).await })
+            .await
+    }
+
+    /// Native admission is already stopped. Retained replies continue until
+    /// their actual completion; transport is closed only after host detach.
+    pub async fn detach(&self) -> Result<()> {
+        let completion = {
+            let mut state = lock(&self.inner.state);
+            if let Some(done) = &state.close {
+                done.clone()
+            } else {
+                state.stopping = true;
+                let inner = self.inner.clone();
+                let task = weft_core::spawn(async move {
+                    inner.drained().await;
+                    // Escaped native handlers have finished. Unclaimed query
+                    // DTOs (including dropped observers) no longer need a pin.
+                    inner.release_unclaimed_retains();
+                    let _ = inner.drain_retains().await;
+                    let detached = inner.client.detach(inner.session()).await;
+                    // Host failure must stay observable; do not close the only
+                    // completion transport before successful host drain.
+                    if detached.is_ok() {
+                        let items: Vec<_> = lock(&inner.state).items.values().cloned().collect();
+                        for item in items {
+                            let mut io = item.io.lock().await;
+                            io.read = None;
+                            io.write = None;
+                        }
+                        {
+                            let mut state = lock(&inner.state);
+                            state.detached = true;
+                            state.retains.clear();
+                        }
+                        inner.client.close_transport().await;
+                    }
+                    let native = lock(&inner.state).reply_failure.clone();
+                    match (native, detached) {
+                        (Some(error), _) => Err(error),
+                        (None, result) => result,
+                    }
+                });
+                let done = async move { task.wait().await.map_err(|_| task_error())? }
+                    .boxed()
+                    .shared();
+                state.close = Some(done.clone());
+                done
+            }
+        };
+        completion.await
+    }
+
+    /// Explicit abnormal-disconnect notification, never a success substitute for
+    /// reply completion. The host retains its error and pending registry slots.
+    pub async fn disconnect(&self) -> Result<()> {
+        let inner = self.inner.clone();
+        lock(&inner.state).stopping = true;
+        weft_core::spawn(async move { inner.client.disconnect(inner.session()).await })
+            .wait()
+            .await
+            .map_err(|_| task_error())?
+    }
+
+    pub async fn capture_callback(&self, actual: ActualCallback) -> Result<Option<CallbackTicket>> {
+        let inner = self.inner.clone();
+        self.inner
+            .owned(true, async move {
+                inner
+                    .client
+                    .capture_callback(CaptureCallbackRequest {
+                        session: inner.session(),
+                        actual,
+                    })
+                    .await
+            })?
+            .await
+    }
+
+    #[uniffi::method(callback(path = "argument[2]", retention = retained, threading = may_cross_thread, reentrancy = allowed))]
+    pub fn callback(
+        &self,
+        ticket: CallbackTicket,
+        actual: ActualCallback,
+        reply: Arc<dyn NativeReply>,
+    ) -> Result<Arc<ReplyTask>> {
+        let inner = self.inner.clone();
+        let begin = BeginCallbackRequest {
+            session: inner.session(),
+            reply_id: uuid(),
+            ticket,
+            actual,
+        };
+        begin.validate()?;
+        let work = self.inner.owned(true, async move {
+            let fetched = match inner.reserve_retain() {
+                Err(error) => Err(error),
+                Ok(reservation) => match inner.client.begin_callback(begin.clone()).await {
+                    Ok(delivery) => {
+                        let retained = match &delivery {
+                            CallbackDelivery::Applied { mutation, .. } => {
+                                reservation.receive(&mutation.item)
+                            }
+                            CallbackDelivery::Failed { .. } => Ok(()),
+                        };
+                        retained.map(|()| delivery)
+                    }
+                    Err(error) => Err(error),
+                },
+            };
+            let delivery = match &fetched {
+                Ok(delivery) => delivery.clone(),
+                Err(error) => CallbackDelivery::Failed {
+                    error: error.clone(),
+                },
+            };
+            // Await the foreign future itself. Creating it is not native drain.
+            let native = AssertUnwindSafe(async { reply.deliver(delivery).await })
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| Err(task_error()));
+            drop(reply);
+            if let Ok(CallbackDelivery::Applied { mutation, .. }) = &fetched {
+                // A foreign throw before retain/select must still release the
+                // incoming token. Adopted native owners keep their original pin.
+                inner.release_snapshot(&mutation.item);
+            }
+            let released = inner.drain_retains().await;
+            let outcome = match (&fetched, &native, &released) {
+                (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
+                    NativeReplyOutcome::Failed {
+                        error: error.clone(),
+                    }
+                }
+                _ => NativeReplyOutcome::Replied,
+            };
+            let completed = inner
+                .client
+                .complete_callback(CompleteCallbackRequest { begin, outcome })
+                .await;
+            let result = match (fetched, native, released, completed) {
+                (_, _, _, Err(error))
+                | (_, _, Err(error), _)
+                | (_, Err(error), _, _)
+                | (Err(error), _, _, _) => Err(error),
+                (Ok(CallbackDelivery::Failed { error }), _, _, _) => Err(error),
+                _ => Ok(()),
+            };
+            if let Err(error) = &result {
+                lock(&inner.state)
+                    .reply_failure
+                    .get_or_insert(error.clone());
+            }
+            result
+        })?;
+        Ok(Arc::new(ReplyTask {
+            completion: work.shared(),
+        }))
+    }
+}

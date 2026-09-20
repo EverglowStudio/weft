@@ -1,0 +1,532 @@
+//! Native composition of the catalog, pinned cache, writeback and publisher.
+//! The bridge is kept alive until actual native replies and publisher calls drain.
+
+mod callbacks;
+mod handles;
+mod process;
+mod service;
+mod snapshot;
+pub use process::identity as extension_process_identity;
+
+use crate::{Error, FileHost, Result, Services};
+use futures::{
+    FutureExt,
+    future::{BoxFuture, Shared},
+};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+use tokio::sync::{Notify, Semaphore, watch};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use weft_core::{client::Client, files::FileStore, service::Owner};
+use weft_file_cache::{CacheLimits, FileCache};
+use weft_mount_bridge::{ExtensionProcess, MountSession};
+use weft_mount_catalog::{ActiveEntries, CatalogStore, EntryLease, MountConfig};
+use weft_mount_publisher::{MountedSession, Publisher};
+use weft_storage::Store;
+use weft_writeback::{Limits, Writeback};
+
+pub(crate) type Opening = Shared<BoxFuture<'static, Result<Arc<MountHost>>>>;
+type Completion = Shared<BoxFuture<'static, Result<()>>>;
+pub const MAX_HANDLES: usize = 128;
+pub const MAX_OPERATIONS: usize = 32;
+pub const MAX_REPLIES: usize = 128;
+pub const MAX_ITEMS: usize = 4096;
+
+/// Explicit node-local configuration. The catalog root Item must already exist.
+#[derive(Clone)]
+pub struct MountOptions {
+    pub catalog: MountConfig,
+    pub cache: CacheLimits,
+    pub writeback: Limits,
+    pub uid: u32,
+    pub gid: u32,
+    pub volume_name: String,
+    /// The existing authenticated connection, used only for non-local fixed versions.
+    pub remote: Option<Client>,
+}
+
+struct NativeSession {
+    session: MountSession,
+    process: ExtensionProcess,
+    ready: bool,
+    attached: Option<MountedSession>,
+    path: Option<PathBuf>,
+    drained: bool,
+    detaching: bool,
+}
+
+struct Admission {
+    closing: bool,
+    session: Option<NativeSession>,
+}
+
+struct NativeRetain {
+    session: MountSession,
+    lease: EntryLease,
+}
+
+struct Inner {
+    options: MountOptions,
+    root: PathBuf,
+    owner: Arc<Owner>,
+    store: Arc<Store>,
+    files: FileStore,
+    catalog: CatalogStore,
+    cache: Arc<FileCache>,
+    writeback: Writeback,
+    publisher: Publisher,
+    active: ActiveEntries,
+    admission: Mutex<Admission>,
+    requests: TaskTracker,
+    slots: Arc<Semaphore>,
+    callbacks: callbacks::Registry,
+    handles: Mutex<BTreeMap<String, Arc<handles::Handle>>>,
+    items: Mutex<BTreeMap<String, NativeRetain>>,
+    root_pin: Mutex<Option<EntryLease>>,
+    /// Ordinary snapshots and dirty mutations share one ordering point. No
+    /// publisher syscall or native completion wait ever acquires this gate.
+    snapshots: tokio::sync::Mutex<snapshot::Ordering>,
+    lifecycle: tokio::sync::Mutex<()>,
+    wake: Notify,
+    native_changed: Notify,
+    scheduler_stop: CancellationToken,
+    process_stop: CancellationToken,
+    background: TaskTracker,
+    supervisor: TaskTracker,
+    failure: watch::Sender<Option<Error>>,
+    host_failure: watch::Sender<Option<Error>>,
+    closing: Mutex<Option<Completion>>,
+}
+
+pub struct MountHost {
+    inner: Arc<Inner>,
+}
+
+impl FileHost {
+    /// Explicitly create a new catalog/writeback domain. This is never a migration.
+    pub async fn initialize_mount(&self, options: MountOptions) -> Result<Arc<MountHost>> {
+        self.mount(options, true).await
+    }
+
+    /// Validate the existing domain and recover P15 before accepting callbacks.
+    pub async fn open_mount(&self, options: MountOptions) -> Result<Arc<MountHost>> {
+        self.mount(options, false).await
+    }
+
+    async fn mount(&self, options: MountOptions, initialize: bool) -> Result<Arc<MountHost>> {
+        let opening = {
+            let _close = self.done.lock().expect("host close");
+            self.ensure_open()?;
+            let mut slot = self.services.mount.lock().expect("mount initialization");
+            if slot.is_some() {
+                return Err(Error::Conflict);
+            }
+            let services = self.services.clone();
+            let task = tokio::spawn(async move {
+                let result = MountHost::open(services.clone(), options, initialize).await;
+                if let Err(error) = &result {
+                    services.mount_failure.send_replace(Some(error.clone()));
+                }
+                result
+            });
+            let opening = async move { task.await? }.boxed().shared();
+            *slot = Some(opening.clone());
+            opening
+        };
+        opening.await
+    }
+}
+
+impl MountHost {
+    async fn open(
+        services: Arc<Services>,
+        options: MountOptions,
+        initialize: bool,
+    ) -> Result<Arc<Self>> {
+        if options.volume_name.is_empty() || options.volume_name.len() > 255 {
+            return Err(Error::Invalid("volume name"));
+        }
+        let store = services.platform.as_ref().expect("opened Store").clone();
+        let owner = services.owner.as_ref().expect("opened Owner").clone();
+        let files = services.file_store.as_ref().expect("same CAS").clone();
+        let catalog = if initialize {
+            let catalog = CatalogStore::initialize(&store).await?;
+            let tx = catalog.begin().await?;
+            match weft_writeback::create_schema(&tx).await {
+                Ok(()) => tx
+                    .commit()
+                    .await
+                    .map_err(|e| Error::Database(Arc::new(e)))?,
+                Err(error) => {
+                    let result = Err(Error::from(error));
+                    return Error::combine(
+                        result,
+                        tx.rollback()
+                            .await
+                            .map_err(|e| Error::Database(Arc::new(e))),
+                    );
+                }
+            }
+            catalog
+        } else {
+            let catalog = CatalogStore::open(&store).await?;
+            weft_writeback::validate_schema(store.connection()).await?;
+            catalog
+        };
+        let paths = services.clone();
+        let (cache_path, dirty_path) = tokio::task::spawn_blocking(move || {
+            paths
+                .layout
+                .as_ref()
+                .expect("layout")
+                .mount_paths(initialize)
+        })
+        .await??;
+        let limits = options.cache;
+        let cache = Arc::new(
+            tokio::task::spawn_blocking(move || FileCache::open(cache_path, limits)).await??,
+        );
+        let writeback = match Writeback::open(
+            store.clone(),
+            files.clone(),
+            dirty_path,
+            options.writeback.clone(),
+        )
+        .await
+        {
+            Ok(value) => value,
+            Err(error) => {
+                return Error::combine(Err(error.into()), cache.close().await.map_err(Into::into));
+            }
+        };
+        // P15's synchronous startup recovery has really completed on the second pool.
+        let setup = async {
+            refresh(&owner).await?;
+            let publisher = Publisher::open(owner.clone(), options.catalog.clone()).await?;
+            if let Err(error) = catalog
+                .configure_attributes(&options.catalog.mount_id, options.uid, options.gid)
+                .await
+            {
+                return Error::combine(
+                    Err(error.into()),
+                    publisher.close().await.map_err(Into::into),
+                );
+            }
+            Ok(publisher)
+        }
+        .await;
+        let publisher = match setup {
+            Ok(value) => value,
+            Err(error) => {
+                let result =
+                    Error::combine(Err(error), writeback.close().await.map_err(Into::into));
+                return Error::combine(result, cache.close().await.map_err(Into::into));
+            }
+        };
+        let inner = Arc::new(Inner {
+            options,
+            root: services.layout.as_ref().expect("layout").root.clone(),
+            owner,
+            store,
+            files,
+            catalog,
+            cache,
+            writeback,
+            publisher,
+            active: ActiveEntries::new(MAX_ITEMS + MAX_HANDLES + 1)?,
+            admission: Mutex::new(Admission {
+                closing: false,
+                session: None,
+            }),
+            requests: TaskTracker::new(),
+            slots: Arc::new(Semaphore::new(MAX_OPERATIONS)),
+            callbacks: callbacks::Registry::new(),
+            handles: Mutex::new(BTreeMap::new()),
+            items: Mutex::new(BTreeMap::new()),
+            root_pin: Mutex::new(None),
+            snapshots: tokio::sync::Mutex::new(snapshot::Ordering::default()),
+            lifecycle: tokio::sync::Mutex::new(()),
+            wake: Notify::new(),
+            native_changed: Notify::new(),
+            scheduler_stop: CancellationToken::new(),
+            process_stop: CancellationToken::new(),
+            background: TaskTracker::new(),
+            supervisor: TaskTracker::new(),
+            failure: watch::channel(None).0,
+            host_failure: services.mount_failure.clone(),
+            closing: Mutex::new(None),
+        });
+        let scheduler = inner.clone();
+        inner.background.spawn(async move { scheduler.run().await });
+        Ok(Arc::new(Self { inner }))
+    }
+
+    pub fn begin_close(&self) {
+        drop(self.inner.begin_close());
+    }
+
+    /// The caller keeps Connect alive and requests native unmount/detach first.
+    /// A disconnected process without exit evidence deliberately keeps this pending.
+    pub async fn close(&self) -> Result<()> {
+        self.inner.begin_close().await
+    }
+
+    pub async fn wait_failure(&self) -> Error {
+        failure(self.inner.failure.subscribe()).await
+    }
+
+    /// Recover accepted P15 operations with the existing runtime, then wake Owner.
+    pub async fn recover_writeback(&self) -> Result<()> {
+        self.inner
+            .owned(None, |inner| {
+                async move {
+                    let result = inner.writeback.recover()?.wait().await.map_err(Error::from);
+                    Error::combine(result, refresh(&inner.owner).await)
+                }
+                .boxed()
+            })
+            .await
+    }
+}
+
+impl Drop for MountHost {
+    fn drop(&mut self) {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            drop(self.inner.begin_close());
+        }
+    }
+}
+
+impl Inner {
+    fn check_session(&self, session: &MountSession, ordinary: bool) -> Result<()> {
+        let gate = self.admission.lock().expect("mount admission");
+        let native = gate.session.as_ref().ok_or(Error::Stale)?;
+        if native.session != *session || native.drained {
+            return Err(Error::Stale);
+        }
+        if ordinary && gate.closing {
+            return Err(Error::Closed);
+        }
+        Ok(())
+    }
+
+    async fn owned<T, F>(self: &Arc<Self>, session: Option<MountSession>, work: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<Self>) -> BoxFuture<'static, Result<T>> + Send + 'static,
+    {
+        let task = {
+            let gate = self.admission.lock().expect("mount admission");
+            if let Some(session) = session {
+                let native = gate.session.as_ref().ok_or(Error::Stale)?;
+                if native.session != session || native.drained {
+                    return Err(Error::Stale);
+                }
+            }
+            if gate.closing {
+                return Err(Error::Closed);
+            }
+            let permit = self
+                .slots
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| Error::Capacity)?;
+            let inner = self.clone();
+            let operation = self.clone();
+            let worker = tokio::spawn(async move { work(operation).await });
+            self.requests.spawn(async move {
+                let _permit = permit;
+                let result = worker.await.map_err(Error::from).and_then(|result| result);
+                if let Err(error) = &result {
+                    inner.retain_if_fatal(error);
+                }
+                result
+            })
+        };
+        task.await?
+    }
+
+    fn fail(&self, error: Error) {
+        self.admission.lock().expect("mount admission").closing = true;
+        for channel in [&self.failure, &self.host_failure] {
+            channel.send_if_modified(|first| {
+                if first.is_some() {
+                    false
+                } else {
+                    *first = Some(error.clone());
+                    true
+                }
+            });
+        }
+        self.scheduler_stop.cancel();
+        self.publisher.begin_close();
+    }
+
+    fn retain_if_fatal(&self, error: &Error) {
+        if !matches!(
+            error,
+            Error::Closed
+                | Error::Capacity
+                | Error::Conflict
+                | Error::Stale
+                | Error::Invalid(_)
+                | Error::Catalog(
+                    weft_mount_catalog::CatalogError::NotFound
+                        | weft_mount_catalog::CatalogError::Conflict
+                        | weft_mount_catalog::CatalogError::Invalid
+                        | weft_mount_catalog::CatalogError::Capacity
+                        | weft_mount_catalog::CatalogError::NotDirectory
+                        | weft_mount_catalog::CatalogError::NotFile
+                        | weft_mount_catalog::CatalogError::NotEmpty
+                        | weft_mount_catalog::CatalogError::AlreadyExists
+                        | weft_mount_catalog::CatalogError::NoAttribute
+                        | weft_mount_catalog::CatalogError::AttributeTooLarge
+                        | weft_mount_catalog::CatalogError::NameTooLong
+                        | weft_mount_catalog::CatalogError::PermissionDenied
+                        | weft_mount_catalog::CatalogError::Unsupported
+                )
+                | Error::Cache(
+                    weft_file_cache::CacheError::Busy | weft_file_cache::CacheError::Cancelled
+                )
+                | Error::Writeback(
+                    weft_writeback::Error::Capacity
+                        | weft_writeback::Error::Conflict
+                        | weft_writeback::Error::Busy
+                        | weft_writeback::Error::Cancelled
+                        | weft_writeback::Error::Invalid(_)
+                )
+                | Error::Publisher(
+                    weft_mount_publisher::Error::CallbackMismatch
+                        | weft_mount_publisher::Error::Capacity
+                        | weft_mount_publisher::Error::Invalid(_)
+                        | weft_mount_publisher::Error::Closed
+                        | weft_mount_publisher::Error::Unmounted
+                )
+        ) {
+            self.fail(error.clone());
+        }
+    }
+
+    async fn run(self: Arc<Self>) {
+        let mut changes = self.owner.changes();
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.scheduler_stop.cancelled() => break,
+                _ = self.wake.notified() => {},
+                changed = changes.changed() => {
+                    if changed.is_err() { self.fail(Error::Closed); break; }
+                    if let Err(error) = changes.borrow_and_update().clone() { self.fail(error.into()); break; }
+                }
+            }
+            loop {
+                if self.scheduler_stop.is_cancelled() {
+                    return;
+                }
+                let result = match self.publisher.reconcile() {
+                    Ok(task) => task.wait().await,
+                    Err(error) => Err(error),
+                };
+                match result {
+                    Ok(progress) if progress.more && progress.mounted => {
+                        tokio::task::yield_now().await
+                    }
+                    Ok(_) => break,
+                    Err(error) => {
+                        self.fail(error.into());
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn begin_close(self: &Arc<Self>) -> Completion {
+        let mut closing = self.closing.lock().expect("mount close");
+        if let Some(done) = closing.as_ref() {
+            return done.clone();
+        }
+        self.admission.lock().expect("mount admission").closing = true;
+        self.scheduler_stop.cancel();
+        self.requests.close();
+        self.background.close();
+        self.publisher.begin_close();
+        let inner = self.clone();
+        let task = tokio::spawn(async move { inner.drain().await });
+        let done = async move { task.await? }.boxed().shared();
+        *closing = Some(done.clone());
+        done
+    }
+
+    async fn drain(self: Arc<Self>) -> Result<()> {
+        self.requests.wait().await;
+        let mut result = self.publisher.close().await.map_err(Error::from);
+        self.background.wait().await;
+        {
+            let _admission = self.admission.lock().expect("mount admission");
+            self.callbacks.seal();
+        }
+        // Neither transport loss nor a clock can discharge the native ownership.
+        loop {
+            let changed = self.native_changed.notified();
+            let drained = {
+                let admission = self.admission.lock().expect("mount admission");
+                if let Some(native) = admission.session.as_ref() {
+                    native.drained || native.detaching
+                } else {
+                    true
+                }
+            };
+            if drained {
+                break;
+            }
+            changed.await;
+        }
+        self.callbacks.drain().await;
+        self.process_stop.cancel();
+        self.supervisor.close();
+        self.supervisor.wait().await;
+        result = Error::combine(result, self.close_handles().await);
+        self.items.lock().expect("native items").clear();
+        self.root_pin.lock().expect("session root").take();
+        result = Error::combine(result, self.active.close().await.map_err(Into::into));
+        result = Error::combine(result, self.writeback.close().await.map_err(Into::into));
+        result = Error::combine(result, self.cache.close().await.map_err(Into::into));
+        if let Some(native) = self
+            .admission
+            .lock()
+            .expect("mount admission")
+            .session
+            .as_mut()
+        {
+            native.drained = true;
+        }
+        if let Some(error) = self.failure.borrow().clone() {
+            result = Error::combine(Err(error), result);
+        }
+        result
+    }
+}
+
+async fn refresh(owner: &Owner) -> Result<()> {
+    owner.storage_write(|_| Box::pin(async { Ok(()) })).await?;
+    Ok(())
+}
+
+async fn failure(mut receiver: watch::Receiver<Option<Error>>) -> Error {
+    loop {
+        if let Some(error) = receiver.borrow_and_update().clone() {
+            return error;
+        }
+        if receiver.changed().await.is_err() {
+            return Error::Closed;
+        }
+    }
+}
+
+pub(crate) async fn wait_failure(services: &Services) -> Error {
+    failure(services.mount_failure.subscribe()).await
+}

@@ -1,0 +1,4 @@
+[bindings.swift]
+module_name = "WeftMountBridge"
+ffi_module_name = "WeftMountBridgeFFI"
+generate_module_map = true

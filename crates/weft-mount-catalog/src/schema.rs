@@ -4,7 +4,7 @@ use sea_orm::{
     sea_query::{Alias, Expr, ExprTrait, Index, IndexCreateStatement, Query, SqliteQueryBuilder},
 };
 
-pub(crate) const VERSION: i32 = 3;
+pub(crate) const VERSION: i32 = 4;
 
 pub(crate) async fn validate(db: &impl ConnectionTrait) -> CatalogResult<()> {
     let row = metadata::Entity::find_by_id(1)
@@ -50,6 +50,21 @@ pub(crate) async fn validate(db: &impl ConnectionTrait) -> CatalogResult<()> {
         .all(db)
         .await
         .map_err(|_| CatalogError::Schema)?;
+    native_mount::Entity::find()
+        .limit(1)
+        .all(db)
+        .await
+        .map_err(|_| CatalogError::Schema)?;
+    attributes::Entity::find()
+        .limit(1)
+        .all(db)
+        .await
+        .map_err(|_| CatalogError::Schema)?;
+    xattr::Entity::find()
+        .limit(1)
+        .all(db)
+        .await
+        .map_err(|_| CatalogError::Schema)?;
     for (name, index) in indexes() {
         let query = Query::select()
             .column(Alias::new("sql"))
@@ -91,6 +106,9 @@ pub(crate) async fn initialize(tx: &DatabaseTransaction) -> CatalogResult<()> {
         schema.create_table_from_entity(receipt::Entity),
         schema.create_table_from_entity(name_binding::Entity),
         schema.create_table_from_entity(stage::Entity),
+        schema.create_table_from_entity(native_mount::Entity),
+        schema.create_table_from_entity(attributes::Entity),
+        schema.create_table_from_entity(xattr::Entity),
     ] {
         tx.execute(&table).await?;
     }
@@ -109,6 +127,24 @@ pub(crate) async fn initialize(tx: &DatabaseTransaction) -> CatalogResult<()> {
 
 fn indexes() -> Vec<(&'static str, IndexCreateStatement)> {
     [
+        (
+            "weft_mount_attributes_file",
+            "weft_mount_attributes",
+            vec!["mount_id", "file_id"],
+            true,
+        ),
+        (
+            "weft_mount_xattr_name",
+            "weft_mount_xattr",
+            vec!["mount_id", "file_id", "name"],
+            true,
+        ),
+        (
+            "weft_mount_inode_links",
+            "weft_mount_entry",
+            vec!["mount_id", "file_id", "reserved", "live_name"],
+            false,
+        ),
         (
             "weft_mount_observed",
             "weft_mount_entry",

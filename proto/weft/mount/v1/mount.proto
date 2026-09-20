@@ -1,0 +1,156 @@
+syntax = "proto3";
+package weft.mount.v1;
+
+// A native transport boundary. All durable work remains owned by the host.
+service MountService {
+  rpc GetRoot(MountKey) returns (SnapshotReply);
+  rpc Bootstrap(BootstrapRequest) returns (MountInfoReply);
+  rpc NativeReady(MountSession) returns (UnitReply);
+  rpc Attach(AttachRequest) returns (MountInfoReply);
+  rpc Detach(MountSession) returns (UnitReply);
+  rpc Disconnect(MountSession) returns (UnitReply);
+  rpc Synchronize(MountSession) returns (UnitReply);
+  rpc Statistics(MountSession) returns (StatisticsReply);
+  rpc Lookup(LookupRequest) returns (SnapshotReply);
+  rpc Get(ItemRequest) returns (SnapshotReply);
+  rpc Page(PageRequest) returns (PageReply);
+  rpc Readlink(ItemRequest) returns (StringReply);
+  rpc SetAttributes(SetAttributesRequest) returns (SnapshotReply);
+  rpc GetXattr(XattrRequest) returns (BytesReply);
+  rpc ListXattrs(ItemRequest) returns (NamesReply);
+  rpc SetXattr(SetXattrRequest) returns (SnapshotReply);
+  rpc Open(OpenRequest) returns (OpenReply);
+  rpc Read(ReadRequest) returns (ReadReply);
+  rpc Write(WriteRequest) returns (WriteReply);
+  rpc Truncate(TruncateRequest) returns (SnapshotReply);
+  rpc Flush(HandleRequest) returns (SnapshotReply);
+  rpc Close(HandleRequest) returns (UnitReply);
+  rpc Reclaim(ReclaimRequest) returns (UnitReply);
+  rpc Create(CreateRequest) returns (MutationReply);
+  rpc Rename(RenameRequest) returns (MutationReply);
+  rpc Remove(RemoveRequest) returns (MutationReply);
+  rpc CaptureCallback(CaptureCallbackRequest) returns (OptionalTicketReply);
+  rpc CallbackTicket(CallbackTicketRequest) returns (TicketReply);
+  // Returns only the immutable SQL delivery, including its typed SQL error.
+  // Identical ID/payload retries return that delivery without executing SQL.
+  rpc BeginCallback(BeginCallbackRequest) returns (DeliveryReply);
+  // Independent of the blocked callback queue. Complete only after the actual
+  // native reply block, attribute/reclaim lock release and cleanup have ended.
+  rpc CompleteCallback(CompleteCallbackRequest) returns (UnitReply);
+}
+
+enum FailureCode {
+  FAILURE_CODE_UNSPECIFIED = 0;
+  FAILURE_CODE_INVALID_ARGUMENT = 1; FAILURE_CODE_NOT_FOUND = 2;
+  FAILURE_CODE_ALREADY_EXISTS = 3; FAILURE_CODE_NOT_DIRECTORY = 4;
+  FAILURE_CODE_IS_DIRECTORY = 5; FAILURE_CODE_NOT_EMPTY = 6;
+  FAILURE_CODE_PERMISSION_DENIED = 7; FAILURE_CODE_NO_ATTRIBUTE = 8;
+  FAILURE_CODE_TOO_LARGE = 9; FAILURE_CODE_NO_SPACE = 10;
+  FAILURE_CODE_CAPACITY = 11; FAILURE_CODE_CONFLICT = 12;
+  FAILURE_CODE_STALE = 13; FAILURE_CODE_CLOSED = 14;
+  FAILURE_CODE_UNAVAILABLE = 15; FAILURE_CODE_DEADLINE_EXCEEDED = 16;
+  FAILURE_CODE_REPLY_LOST = 17; FAILURE_CODE_IO = 18; FAILURE_CODE_INTERNAL = 19;
+  FAILURE_CODE_UNSUPPORTED = 20;
+  FAILURE_CODE_NAME_TOO_LONG = 21; FAILURE_CODE_INVALID_DIRECTORY_COOKIE = 22;
+}
+message Failure { FailureCode code = 1; string message = 2; }
+message UnitReply { Failure error = 1; }
+message MountKey { string mount_id = 1; }
+message MountSession { string mount_id = 1; string session_id = 2; }
+message ExtensionProcess { uint32 pid = 1; string start_identity = 2; string launch_nonce = 3; }
+message BootstrapRequest { string mount_id = 1; ExtensionProcess process = 2; }
+message AttachRequest { string mount_id = 1; string path = 2; ExtensionProcess process = 3; }
+message VolumeStatistics {
+  uint32 block_size = 1; uint64 total_bytes = 2; uint64 free_bytes = 3;
+  uint64 available_bytes = 4; uint64 total_files = 5; uint64 free_files = 6;
+}
+enum EntryKind { ENTRY_KIND_UNSPECIFIED = 0; ENTRY_KIND_FILE = 1; ENTRY_KIND_DIRECTORY = 2; ENTRY_KIND_CYCLE_LINK = 3; }
+message ItemFile { string hash = 1; uint64 size = 2; string media_type = 3; }
+message ItemIdentity { uint64 occurrence_id = 1; uint64 file_id = 2; }
+message Entry {
+  uint64 occurrence_id = 1; uint64 file_id = 2; uint64 parent = 3;
+  optional string entry_id = 4; string canonical_item_id = 5; string name = 6;
+  EntryKind kind = 7; ItemFile file = 8; optional string link_target = 9;
+  uint64 revision = 10; optional uint64 content_revision = 11; bool present = 12;
+}
+message Attributes {
+  uint32 mode = 1; uint32 uid = 2; uint32 gid = 3; uint64 size = 4;
+  uint64 allocated_size = 5; uint64 link_count = 6; int64 access_time_ns = 7;
+  int64 modify_time_ns = 8; int64 change_time_ns = 9; int64 birth_time_ns = 10;
+  uint32 flags = 11; int64 added_time_ns = 12; int64 backup_time_ns = 13;
+}
+message Snapshot { Entry entry = 1; Attributes attributes = 2; uint64 parent_file_id = 3; uint64 sequence = 4; optional string retain_id = 5; }
+message AttributeUpdate {
+  optional uint32 mode = 1; optional uint32 uid = 2; optional uint32 gid = 3;
+  optional uint64 size = 4; optional int64 access_time_ns = 5;
+  optional int64 modify_time_ns = 6; optional int64 birth_time_ns = 7;
+  optional uint32 flags = 8; optional int64 added_time_ns = 9; optional int64 backup_time_ns = 10;
+}
+message MountInfo {
+  MountSession session = 1; Snapshot root = 2; string volume_uuid = 3;
+  string volume_name = 4; VolumeStatistics statistics = 5;
+}
+message ItemRequest { MountSession session = 1; ItemIdentity item = 2; }
+message ReclaimRequest { ItemRequest target = 1; string retain_id = 2; }
+message LookupRequest { MountSession session = 1; uint64 parent = 2; string name = 3; }
+message PageRequest { MountSession session = 1; uint64 parent = 2; string through = 3; uint32 limit = 4; }
+message DirectoryPage { repeated Snapshot entries = 1; string through = 2; bool has_more = 3; }
+message SetAttributesRequest { ItemRequest target = 1; AttributeUpdate update = 2; string operation_id = 3; }
+message XattrRequest { ItemRequest target = 1; string name = 2; }
+enum XattrPolicy { XATTR_POLICY_UNSPECIFIED = 0; XATTR_POLICY_UPSERT = 1; XATTR_POLICY_CREATE = 2; XATTR_POLICY_REPLACE = 3; XATTR_POLICY_DELETE = 4; }
+message SetXattrRequest { ItemRequest target = 1; string name = 2; bytes value = 3; XattrPolicy policy = 4; string operation_id = 5; }
+enum OpenMode { OPEN_MODE_UNSPECIFIED = 0; OPEN_MODE_READ = 1; OPEN_MODE_WRITE = 2; }
+message OpenRequest { ItemRequest target = 1; string handle_id = 2; OpenMode mode = 3; }
+message HandleRequest { MountSession session = 1; string handle_id = 2; }
+message OpenedHandle { string handle_id = 1; Snapshot snapshot = 2; }
+message ReadRequest { HandleRequest handle = 1; uint64 offset = 2; uint32 length = 3; }
+message ReadResult { bytes data = 1; Snapshot snapshot = 2; }
+message WriteRequest { HandleRequest handle = 1; uint64 offset = 2; bytes data = 3; string operation_id = 4; }
+message WriteResult { uint32 written = 1; Snapshot snapshot = 2; }
+message TruncateRequest { HandleRequest handle = 1; uint64 size = 2; string operation_id = 3; }
+message CreateRequest {
+  MountSession session = 1; string operation_id = 2; uint64 parent = 3;
+  string name = 4; EntryKind kind = 5; AttributeUpdate attributes = 6;
+}
+message EntryStamp { uint64 occurrence_id = 1; uint64 revision = 2; }
+message RenameRequest {
+  MountSession session = 1; string operation_id = 2; EntryStamp source = 3;
+  uint64 destination_parent = 4; string name = 5; EntryStamp replace = 6;
+}
+message RemoveRequest { MountSession session = 1; string operation_id = 2; EntryStamp expected = 3; }
+enum CallbackDirection { CALLBACK_DIRECTION_UNSPECIFIED = 0; CALLBACK_DIRECTION_FORWARD = 1; CALLBACK_DIRECTION_REVERT = 2; }
+message CallbackTicket { string session_id = 1; string operation_id = 2; uint64 step = 3; CallbackDirection direction = 4; }
+message CallbackCreate { uint64 parent = 1; string name = 2; EntryKind kind = 3; optional string link_target = 4; }
+message CallbackRename {
+  uint64 file_id = 1; uint64 source_parent = 2; string source_name = 3;
+  uint64 destination_parent = 4; string destination_name = 5; optional uint64 over_file_id = 6;
+}
+message CallbackRemove { uint64 file_id = 1; uint64 parent = 2; string name = 3; }
+message ActualCallback {
+  oneof actual { CallbackCreate create = 1; CallbackRename rename = 2; CallbackRemove remove = 3; }
+}
+message CaptureCallbackRequest { MountSession session = 1; ActualCallback actual = 2; }
+message CallbackTicketRequest { MountSession session = 1; string operation_id = 2; }
+message BeginCallbackRequest { MountSession session = 1; string reply_id = 2; CallbackTicket ticket = 3; ActualCallback actual = 4; }
+message PublicationReceipt { string operation_id = 1; uint64 occurrence_id = 2; uint64 file_id = 3; uint64 catalog_revision = 4; }
+message MutationResult { Snapshot item = 1; Snapshot source_directory = 2; Snapshot destination_directory = 3; Snapshot over_item = 4; }
+message AppliedDelivery { MutationResult mutation = 1; PublicationReceipt receipt = 2; Snapshot entry = 3; }
+message CallbackDelivery { oneof outcome { AppliedDelivery applied = 1; Failure failed = 2; } }
+message NativeReplyOutcome { oneof outcome { bool replied = 1; Failure failed = 2; } }
+message CompleteCallbackRequest { BeginCallbackRequest begin = 1; NativeReplyOutcome outcome = 2; }
+
+// Business failures travel as typed results, not strings parsed from HTTP errors.
+message SnapshotReply { Snapshot value = 1; Failure error = 2; }
+message MountInfoReply { MountInfo value = 1; Failure error = 2; }
+message StatisticsReply { VolumeStatistics value = 1; Failure error = 2; }
+message PageReply { DirectoryPage value = 1; Failure error = 2; }
+message OpenReply { OpenedHandle value = 1; Failure error = 2; }
+message ReadReply { ReadResult value = 1; Failure error = 2; }
+message WriteReply { WriteResult value = 1; Failure error = 2; }
+message MutationReply { MutationResult value = 1; Failure error = 2; }
+message DeliveryReply { CallbackDelivery value = 1; Failure error = 2; }
+message TicketReply { CallbackTicket value = 1; Failure error = 2; }
+message OptionalTicketReply { CallbackTicket value = 1; Failure error = 2; }
+message StringReply { string value = 1; Failure error = 2; }
+message BytesReply { bytes value = 1; Failure error = 2; }
+message NamesReply { repeated string value = 1; Failure error = 2; }

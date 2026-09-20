@@ -602,7 +602,10 @@ async fn schema_three_rejects_two_and_its_required_overlay_indexes_without_repai
             2
         );
         entities::metadata::Entity::update_many()
-            .col_expr(entities::metadata::Column::SchemaVersion, Expr::val(3))
+            .col_expr(
+                entities::metadata::Column::SchemaVersion,
+                Expr::val(crate::schema::VERSION),
+            )
             .filter(entities::metadata::Column::Id.eq(1))
             .exec(f.store.connection())
             .await

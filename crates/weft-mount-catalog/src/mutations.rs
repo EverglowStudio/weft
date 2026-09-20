@@ -245,6 +245,24 @@ impl CatalogStore {
                 entry,
                 graph_receipt: result.receipt,
             };
+            if !same_file && !unchanged {
+                crate::native::namespace_changed(
+                    &tx,
+                    &request.mount_id,
+                    &receipt.entry,
+                    &[OccurrenceId(old.parent as u64), request.destination_parent],
+                )
+                .await?;
+                if let Some(other) = &overwritten {
+                    crate::native::namespace_changed(
+                        &tx,
+                        &request.mount_id,
+                        &sql::snapshot(other)?,
+                        &[],
+                    )
+                    .await?;
+                }
+            }
             sql::save(&tx, &scope, &request.operation_id, payload, &receipt).await?;
             Ok(receipt)
         }
@@ -297,6 +315,13 @@ impl CatalogStore {
                 )?,
                 graph_receipt: result.receipt,
             };
+            crate::native::namespace_changed(
+                &tx,
+                &request.mount_id,
+                &receipt.entry,
+                &[OccurrenceId(old.parent as u64)],
+            )
+            .await?;
             sql::save(&tx, &scope, &request.operation_id, payload, &receipt).await?;
             Ok(receipt)
         }

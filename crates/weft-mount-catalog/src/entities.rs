@@ -183,3 +183,62 @@ pub(crate) mod stage {
     pub enum Relation {}
     impl ActiveModelBehavior for ActiveModel {}
 }
+
+pub(crate) mod native_mount {
+    use sea_orm::entity::prelude::*;
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "weft_mount_native")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub mount_id: String,
+        pub uid: i64,
+        pub gid: i64,
+        pub initialized_ns: i64,
+    }
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub(crate) mod attributes {
+    use sea_orm::entity::prelude::*;
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "weft_mount_attributes")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub mount_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub file_id: i64,
+        pub mode: i32,
+        pub flags: i64,
+        pub access_time_ns: i64,
+        pub modify_time_ns: i64,
+        pub change_time_ns: i64,
+        pub birth_time_ns: i64,
+        pub added_time_ns: i64,
+        pub backup_time_ns: i64,
+        pub xattr_count: i32,
+        pub xattr_bytes: i64,
+    }
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub(crate) mod xattr {
+    use sea_orm::entity::prelude::*;
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "weft_mount_xattr")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub mount_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub file_id: i64,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub name: String,
+        pub value: Vec<u8>,
+    }
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}

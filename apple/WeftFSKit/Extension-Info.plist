@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>CFBundleIdentifier</key><string>studio.everglow.weft.fskit.fs</string>
+    <key>CFBundleExecutable</key><string>WeftFSKit</string>
+    <key>CFBundleName</key><string>Weft Files</string>
+    <key>CFBundleDisplayName</key><string>Weft Files</string>
+    <key>CFBundlePackageType</key><string>XPC!</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleShortVersionString</key><string>0.1</string>
+    <key>LSMinimumSystemVersion</key><string>27.0</string>
+    <key>EXAppExtensionAttributes</key><dict>
+        <key>EXExtensionPointIdentifier</key><string>com.apple.fskit.fsmodule</string>
+        <key>FSFileSystemType</key><string>weftfs</string>
+        <key>FSShortName</key><string>weftfs</string>
+        <key>FSSupportedSchemes</key><array><string>weftfs</string></array>
+        <key>FSSupportsGenericURLResources</key><true/>
+        <key>FSSupportsBlockResources</key><false/>
+        <key>FSSupportsPathURLs</key><false/>
+        <key>FSSupportsServerURLs</key><false/>
+        <key>FSRequiresSecurityScopedPathURLResources</key><false/>
+        <key>FSMediaTypes</key><dict/>
+        <key>FSActivateOptionSyntax</key><dict><key>shortOptions</key><string>g:m:o:u:</string></dict>
+        <key>FSPersonalities</key><dict><key>WeftFiles</key><dict>
+            <key>FSName</key><string>weftfs</string>
+            <key>FSfileObjectsAreCaseSensitive</key><true/>
+        </dict></dict>
+    </dict>
+</dict></plist>

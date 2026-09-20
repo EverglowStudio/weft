@@ -1,0 +1,848 @@
+use super::*;
+
+const MAX_RELEASED_RETAINS: usize = 128;
+
+pub(super) struct RetainReservation {
+    inner: Arc<Inner>,
+    held: bool,
+}
+impl Drop for RetainReservation {
+    fn drop(&mut self) {
+        if self.held {
+            lock(&self.inner.state).retain_reservations -= 1;
+        }
+    }
+}
+impl RetainReservation {
+    pub(super) fn receive(mut self, snapshot: &Snapshot) -> Result<()> {
+        let mut state = lock(&self.inner.state);
+        state.retain_reservations -= 1;
+        self.held = false;
+        let token = snapshot.retain_id.as_ref().ok_or_else(stale)?;
+        track_retain(&mut state, token, snapshot.entry.identity())
+    }
+}
+
+fn track_retain(state: &mut State, token: &str, item: ItemIdentity) -> Result<()> {
+    if let Some(retained) = state.retains.get(token) {
+        return if retained.item == item {
+            Ok(())
+        } else {
+            Err(stale())
+        };
+    }
+    if state.released_retains.iter().any(|old| old == token) {
+        return Err(stale());
+    }
+    // Production responses reserve this slot before their RPC. Keep the same
+    // bound for direct Rust callers of synchronous retain/select.
+    if state.retains.len() + state.retain_reservations >= MAX_NATIVE_ITEMS {
+        let error = capacity();
+        state.reply_failure.get_or_insert(error.clone());
+        return Err(error);
+    }
+    state.retains.insert(
+        token.to_owned(),
+        NativeRetain {
+            item,
+            native_id: None,
+            release: false,
+        },
+    );
+    Ok(())
+}
+
+fn release_snapshot(state: &mut State, snapshot: &Snapshot) -> Result<()> {
+    if let Some(token) = &snapshot.retain_id {
+        if state.released_retains.contains(token) {
+            return Ok(());
+        }
+        track_retain(state, token, snapshot.entry.identity())?;
+        if let Some(retained) = state.retains.get_mut(token)
+            && retained.native_id.is_none()
+        {
+            retained.release = true;
+        }
+    }
+    Ok(())
+}
+
+impl Inner {
+    pub(super) fn reserve_retain(self: &Arc<Self>) -> Result<RetainReservation> {
+        let mut state = lock(&self.state);
+        if state.detached {
+            return Err(closed());
+        }
+        if state.retains.len() + state.retain_reservations >= MAX_NATIVE_ITEMS {
+            return Err(capacity());
+        }
+        state.retain_reservations += 1;
+        Ok(RetainReservation {
+            inner: self.clone(),
+            held: true,
+        })
+    }
+
+    pub(super) fn release_snapshot(&self, snapshot: &Snapshot) {
+        let mut state = lock(&self.state);
+        if let Err(error) = release_snapshot(&mut state, snapshot) {
+            state.reply_failure.get_or_insert(error);
+        }
+    }
+
+    pub(super) fn release_unclaimed_retains(&self) {
+        for retained in lock(&self.state).retains.values_mut() {
+            if retained.native_id.is_none() {
+                retained.release = true;
+            }
+        }
+    }
+
+    /// Joins only retained-token cleanup, never the callback/ordinary tracker
+    /// containing the caller. The stored owned completion survives cancellation.
+    pub(super) async fn drain_retains(self: &Arc<Self>) -> Result<()> {
+        loop {
+            let done = {
+                let mut state = lock(&self.state);
+                if state.detached {
+                    return Ok(());
+                }
+                if let Some(done) = &state.retain_release {
+                    done.clone()
+                } else if !state.retains.values().any(|v| v.release) {
+                    return Ok(());
+                } else {
+                    let inner = self.clone();
+                    let task = weft_core::spawn(async move {
+                        let result = AssertUnwindSafe(inner.release_retains())
+                            .catch_unwind()
+                            .await
+                            .unwrap_or_else(|_| Err(task_error()));
+                        let mut state = lock(&inner.state);
+                        if let Err(error) = &result {
+                            state.reply_failure.get_or_insert(error.clone());
+                        }
+                        result
+                    });
+                    let done = async move { task.wait().await.map_err(|_| task_error())? }
+                        .boxed()
+                        .shared();
+                    state.retain_release = Some(done.clone());
+                    done
+                }
+            };
+            if let Err(error) = done.await {
+                lock(&self.state).reply_failure.get_or_insert(error.clone());
+                return Err(error);
+            }
+            let mut state = lock(&self.state);
+            // Only a joined completion may leave the active slot. Another
+            // drainer may already have started the next batch; keep it owned.
+            if state
+                .retain_release
+                .as_ref()
+                .is_some_and(|value| value.peek().is_some_and(Result::is_ok))
+            {
+                state.retain_release = None;
+            }
+        }
+    }
+
+    async fn release_retains(&self) -> Result<()> {
+        loop {
+            let pending = {
+                let state = lock(&self.state);
+                state
+                    .retains
+                    .iter()
+                    .find(|(_, value)| value.release)
+                    .map(|(token, value)| (token.clone(), value.item.clone()))
+            };
+            let Some((retain_id, item)) = pending else {
+                return Ok(());
+            };
+            self.client
+                .reclaim(ReclaimRequest {
+                    target: ItemRequest {
+                        session: self.session(),
+                        item,
+                    },
+                    retain_id: retain_id.clone(),
+                })
+                .await?;
+            let mut state = lock(&self.state);
+            state.retains.remove(&retain_id);
+            if state.released_retains.len() == MAX_RELEASED_RETAINS {
+                state.released_retains.pop_front();
+            }
+            state.released_retains.push_back(retain_id);
+        }
+    }
+
+    async fn open_handle(
+        &self,
+        item: &NativeItem,
+        io: &mut ItemIo,
+        mode: OpenMode,
+    ) -> Result<OpenedHandle> {
+        if io.reclaimed {
+            return Err(stale());
+        }
+        let slot = if mode == OpenMode::Write {
+            &mut io.write
+        } else {
+            &mut io.read
+        };
+        // Allocate before the RPC. A lost reply retries the identical host handle.
+        let handle_id = slot.get_or_insert_with(uuid).clone();
+        let opened = self
+            .client
+            .open(OpenRequest {
+                target: ItemRequest {
+                    session: self.session(),
+                    item: item.identity.clone(),
+                },
+                handle_id: handle_id.clone(),
+                mode,
+            })
+            .await?;
+        if opened.handle_id != handle_id || opened.snapshot.entry.file_id != item.identity.file_id {
+            return Err(stale());
+        }
+        Ok(opened)
+    }
+    async fn close_handles(&self, io: &mut ItemIo) -> Result<()> {
+        let mut failure = None;
+        for slot in [&mut io.read, &mut io.write] {
+            if let Some(id) = slot.as_ref() {
+                match self.client.close(self.handle(id.clone())).await {
+                    Ok(()) => *slot = None,
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                    }
+                }
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+}
+
+impl MountBridge {
+    fn select(state: &mut State, native_id: u64, mut snapshot: Snapshot) -> Result<Snapshot> {
+        snapshot.validate()?;
+        if native_id != 0 {
+            let item = state.items.get(&native_id).ok_or_else(stale)?;
+            if item.identity.file_id != snapshot.entry.file_id
+                || item.kind != snapshot.entry.kind
+                || (item.kind != EntryKind::File
+                    && item.identity.occurrence_id != snapshot.entry.occurrence_id)
+            {
+                return Err(stale());
+            }
+        }
+        let file_id = snapshot.entry.file_id;
+        if let Some(high) = state.high.get_mut(&file_id) {
+            if high.sequence > snapshot.sequence {
+                snapshot.sequence = high.sequence;
+                snapshot.attributes = high.attributes.clone();
+            } else if high.sequence == snapshot.sequence {
+                if high.attributes != snapshot.attributes {
+                    return Err(stale());
+                }
+            } else {
+                *high = AttributesVersion {
+                    sequence: snapshot.sequence,
+                    attributes: snapshot.attributes.clone(),
+                };
+            }
+        } else {
+            if snapshot.sequence <= state.retired_snapshot_floor {
+                return Err(stale());
+            }
+            // Unretained enumeration rows use this same bounded high-water map.
+            // Evict only rows with no native owner. Re-delivery then requires a
+            // current host snapshot; native owners' high-water marks never evict.
+            if state.high.len() == MAX_NATIVE_ITEMS {
+                let evict = state
+                    .high_order
+                    .iter()
+                    .position(|file| {
+                        !state
+                            .items
+                            .values()
+                            .any(|item| item.identity.file_id == *file)
+                    })
+                    .ok_or_else(capacity)?;
+                if let Some(old) = state.high_order.remove(evict)
+                    && let Some(old) = state.high.remove(&old)
+                {
+                    state.retired_snapshot_floor = state.retired_snapshot_floor.max(old.sequence);
+                }
+            }
+            state.high.insert(
+                file_id,
+                AttributesVersion {
+                    sequence: snapshot.sequence,
+                    attributes: snapshot.attributes.clone(),
+                },
+            );
+            state.high_order.push_back(file_id);
+        }
+        Ok(snapshot)
+    }
+}
+
+#[uniffi::export]
+impl MountBridge {
+    /// Call under the native Items lock, together with FSItem creation/delivery.
+    pub fn retain_item(&self, snapshot: Snapshot) -> Result<u64> {
+        let mut state = lock(&self.inner.state);
+        // A captured publisher Create may still need to deliver its FSItem
+        // during detach. This synchronous step performs no ordinary host work.
+        if state.detached {
+            return Err(closed());
+        }
+        // Queue before every fallible selection/admission step. Successful
+        // adoption below removes only this token from the release set.
+        let token = snapshot.retain_id.as_ref().ok_or_else(stale)?.clone();
+        if state.released_retains.contains(&token)
+            || state.retains.get(&token).is_some_and(|v| v.release)
+        {
+            return Err(stale());
+        }
+        release_snapshot(&mut state, &snapshot)?;
+        if let Some(native_id) = state.retains.get(&token).and_then(|v| v.native_id) {
+            Self::select(&mut state, native_id, snapshot)?;
+            return Ok(native_id);
+        }
+        if state.items.len() >= MAX_NATIVE_ITEMS {
+            return Err(capacity());
+        }
+        let snapshot = Self::select(&mut state, 0, snapshot)?;
+        let native_id = state.next_native.checked_add(1).ok_or_else(capacity)?;
+        state.next_native = native_id;
+        let retained = state.retains.get_mut(&token).ok_or_else(stale)?;
+        retained.native_id = Some(native_id);
+        retained.release = false;
+        state.items.insert(
+            native_id,
+            Arc::new(NativeItem {
+                identity: snapshot.entry.identity(),
+                retain_id: token,
+                kind: snapshot.entry.kind,
+                io: AsyncMutex::new(ItemIo::default()),
+            }),
+        );
+        Ok(native_id)
+    }
+
+    /// Synchronous and I/O-free. Construct FSItem.Attributes only after this
+    /// function while holding the same native delivery/reclaim lock.
+    pub fn select_snapshot(&self, native_id: u64, snapshot: Snapshot) -> Result<Snapshot> {
+        let mut state = lock(&self.inner.state);
+        if !state.detached {
+            release_snapshot(&mut state, &snapshot)?;
+        }
+        Self::select(&mut state, native_id, snapshot)
+    }
+
+    /// The bootstrap root has a separate host session pin. Native activation
+    /// obtains a fresh token only when the root is actually delivered to FSKit.
+    pub async fn root_item(&self) -> Result<Snapshot> {
+        let inner = self.inner.clone();
+        self.owned(async move {
+            let reservation = inner.reserve_retain()?;
+            let snapshot = inner.client.get_root(inner.session().mount_id).await?;
+            reservation.receive(&snapshot)?;
+            Ok(snapshot)
+        })
+        .await
+    }
+
+    /// Call outside the native Items lock after real reply/rollback cleanup.
+    /// Duplicate observers share the same owned release, including its failure.
+    pub async fn drain_native_retains(&self) -> Result<()> {
+        self.inner.drain_retains().await
+    }
+
+    pub async fn lookup_item(&self, parent_native_id: u64, name: String) -> Result<Snapshot> {
+        let inner = self.inner.clone();
+        let parent = inner.item(parent_native_id)?.identity.occurrence_id;
+        self.owned(async move {
+            let reservation = inner.reserve_retain()?;
+            let snapshot = inner
+                .client
+                .lookup(LookupRequest {
+                    session: inner.session(),
+                    parent,
+                    name,
+                })
+                .await?;
+            reservation.receive(&snapshot)?;
+            Ok(snapshot)
+        })
+        .await
+    }
+    pub async fn get_item(&self, native_id: u64) -> Result<Snapshot> {
+        let inner = self.inner.clone();
+        let target = inner.target(native_id)?;
+        self.owned(async move { inner.client.get(target).await })
+            .await
+    }
+    pub async fn readlink_item(&self, native_id: u64) -> Result<String> {
+        let inner = self.inner.clone();
+        let target = inner.target(native_id)?;
+        self.owned(async move { inner.client.readlink(target).await })
+            .await
+    }
+    pub async fn set_attributes(
+        &self,
+        native_id: u64,
+        update: AttributeUpdate,
+    ) -> Result<Snapshot> {
+        let inner = self.inner.clone();
+        let target = inner.target(native_id)?;
+        self.owned(async move {
+            inner
+                .client
+                .set_attributes(SetAttributesRequest {
+                    target,
+                    operation_id: uuid(),
+                    update,
+                })
+                .await
+        })
+        .await
+    }
+    pub async fn get_xattr(&self, native_id: u64, name: String) -> Result<Vec<u8>> {
+        let inner = self.inner.clone();
+        let target = inner.target(native_id)?;
+        self.owned(async move { inner.client.get_xattr(XattrRequest { target, name }).await })
+            .await
+    }
+    pub async fn list_xattrs(&self, native_id: u64) -> Result<Vec<String>> {
+        let inner = self.inner.clone();
+        let target = inner.target(native_id)?;
+        self.owned(async move { inner.client.list_xattrs(target).await })
+            .await
+    }
+    pub async fn set_xattr(
+        &self,
+        native_id: u64,
+        name: String,
+        value: Vec<u8>,
+        policy: XattrPolicy,
+    ) -> Result<Snapshot> {
+        let inner = self.inner.clone();
+        let target = inner.target(native_id)?;
+        self.owned(async move {
+            inner
+                .client
+                .set_xattr(SetXattrRequest {
+                    target,
+                    operation_id: uuid(),
+                    name,
+                    value,
+                    policy,
+                })
+                .await
+        })
+        .await
+    }
+    pub async fn open_item(&self, native_id: u64, mode: OpenMode) -> Result<Snapshot> {
+        let inner = self.inner.clone();
+        let item = inner.item(native_id)?;
+        self.owned(async move {
+            let mut io = item.io.lock().await;
+            Ok(inner.open_handle(&item, &mut io, mode).await?.snapshot)
+        })
+        .await
+    }
+    pub async fn read_item(&self, native_id: u64, offset: u64, length: u32) -> Result<ReadResult> {
+        bound(length as usize <= MAX_BLOCK_BYTES)?;
+        let inner = self.inner.clone();
+        let item = inner.item(native_id)?;
+        self.owned(async move {
+            let mut io = item.io.lock().await;
+            if io.reclaimed {
+                return Err(stale());
+            }
+            let handle_id = if let Some(write) = &io.write {
+                write.clone()
+            } else {
+                inner
+                    .open_handle(&item, &mut io, OpenMode::Read)
+                    .await?
+                    .handle_id
+            };
+            let result = inner
+                .client
+                .read(ReadRequest {
+                    handle: inner.handle(handle_id),
+                    offset,
+                    length,
+                })
+                .await?;
+            bound(result.data.len() <= length as usize)?;
+            if result.snapshot.entry.file_id != item.identity.file_id {
+                return Err(stale());
+            }
+            Ok(result)
+        })
+        .await
+    }
+    pub async fn write_item(
+        &self,
+        native_id: u64,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> Result<WriteResult> {
+        bound(data.len() <= MAX_BLOCK_BYTES)?;
+        let inner = self.inner.clone();
+        let item = inner.item(native_id)?;
+        self.owned(async move {
+            let mut io = item.io.lock().await;
+            let handle = inner.open_handle(&item, &mut io, OpenMode::Write).await?;
+            let length = data.len();
+            let result = inner
+                .client
+                .write(WriteRequest {
+                    handle: inner.handle(handle.handle_id),
+                    operation_id: uuid(),
+                    offset,
+                    data,
+                })
+                .await?;
+            bound(result.written as usize <= length)?;
+            Ok(result)
+        })
+        .await
+    }
+    pub async fn truncate_item(&self, native_id: u64, size: u64) -> Result<Snapshot> {
+        let inner = self.inner.clone();
+        let item = inner.item(native_id)?;
+        self.owned(async move {
+            let mut io = item.io.lock().await;
+            let handle = inner.open_handle(&item, &mut io, OpenMode::Write).await?;
+            inner
+                .client
+                .truncate(TruncateRequest {
+                    handle: inner.handle(handle.handle_id),
+                    operation_id: uuid(),
+                    size,
+                })
+                .await
+        })
+        .await
+    }
+    pub async fn flush_item(&self, native_id: u64) -> Result<Snapshot> {
+        let inner = self.inner.clone();
+        let item = inner.item(native_id)?;
+        self.owned(async move {
+            let io = item.io.lock().await;
+            if io.reclaimed {
+                return Err(stale());
+            }
+            if let Some(id) = io.write.as_ref().or(io.read.as_ref()) {
+                inner.client.flush(inner.handle(id.clone())).await
+            } else {
+                inner
+                    .client
+                    .get(ItemRequest {
+                        session: inner.session(),
+                        item: item.identity.clone(),
+                    })
+                    .await
+            }
+        })
+        .await
+    }
+    /// FSKit closes all kernel references to the item in one callback, without
+    /// an FD or mode. Close every Rust-owned mode, retaining any failed handle.
+    pub async fn close_item(&self, native_id: u64) -> Result<()> {
+        if self.after_detach().await? {
+            let item = self.inner.item(native_id)?;
+            let io = item.io.lock().await;
+            return bound(io.read.is_none() && io.write.is_none());
+        }
+        let inner = self.inner.clone();
+        let item = inner.item(native_id)?;
+        self.owned(async move { inner.close_handles(&mut *item.io.lock().await).await })
+            .await
+    }
+    pub async fn reclaim_item(&self, native_id: u64) -> Result<()> {
+        // Rollback of an escaped publisher reply can happen while detach is
+        // waiting for that very reply. Never wait for detach from this path.
+        if lock(&self.inner.state).detached {
+            let mut state = lock(&self.inner.state);
+            state.items.remove(&native_id);
+            state.enumerations.retain(|e| e.native_id != native_id);
+            return Ok(());
+        }
+        let inner = self.inner.clone();
+        let item = match inner.item(native_id) {
+            Ok(item) => item,
+            // Native IDs never recycle; an already completed reclaim is safe.
+            Err(_) => return Ok(()),
+        };
+        self.inner
+            .owned_cleanup(async move {
+                let mut io = item.io.lock().await;
+                if io.reclaimed {
+                    return Ok(());
+                }
+                inner.close_handles(&mut io).await?;
+                {
+                    let mut state = lock(&inner.state);
+                    if !state.detached {
+                        let retained = state.retains.get_mut(&item.retain_id).ok_or_else(stale)?;
+                        retained.release = true;
+                    }
+                }
+                inner.drain_retains().await?;
+                io.reclaimed = true;
+                let mut state = lock(&inner.state);
+                state.items.remove(&native_id);
+                state.enumerations.retain(|e| e.native_id != native_id);
+                // Keep the bounded attribute watermark for aliases/new native owners.
+                Ok(())
+            })?
+            .await
+    }
+
+    pub fn create_actual(
+        &self,
+        parent_native_id: u64,
+        name: String,
+        kind: EntryKind,
+        link_target: Option<String>,
+    ) -> Result<ActualCallback> {
+        let actual = ActualCallback::Create {
+            parent: self.inner.item(parent_native_id)?.identity.occurrence_id,
+            name,
+            kind,
+            link_target,
+        };
+        actual.validate()?;
+        Ok(actual)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn rename_actual(
+        &self,
+        native_id: u64,
+        source_parent_native_id: u64,
+        source_name: String,
+        destination_parent_native_id: u64,
+        destination_name: String,
+        over_native_id: Option<u64>,
+    ) -> Result<ActualCallback> {
+        let actual = ActualCallback::Rename {
+            file_id: self.inner.item(native_id)?.identity.file_id,
+            source_parent: self
+                .inner
+                .item(source_parent_native_id)?
+                .identity
+                .occurrence_id,
+            source_name,
+            destination_parent: self
+                .inner
+                .item(destination_parent_native_id)?
+                .identity
+                .occurrence_id,
+            destination_name,
+            over_file_id: over_native_id
+                .map(|id| self.inner.item(id).map(|item| item.identity.file_id))
+                .transpose()?,
+        };
+        actual.validate()?;
+        Ok(actual)
+    }
+    pub fn remove_actual(
+        &self,
+        native_id: u64,
+        parent_native_id: u64,
+        name: String,
+    ) -> Result<ActualCallback> {
+        let actual = ActualCallback::Remove {
+            file_id: self.inner.item(native_id)?.identity.file_id,
+            parent: self.inner.item(parent_native_id)?.identity.occurrence_id,
+            name,
+        };
+        actual.validate()?;
+        Ok(actual)
+    }
+
+    pub async fn create_item(
+        &self,
+        parent_native_id: u64,
+        name: String,
+        kind: EntryKind,
+        attributes: AttributeUpdate,
+    ) -> Result<MutationResult> {
+        let inner = self.inner.clone();
+        let parent = inner.item(parent_native_id)?.identity.occurrence_id;
+        if kind == EntryKind::CycleLink {
+            return Err(MountError::new(
+                FailureCode::Unsupported,
+                "ordinary symlink creation is unsupported",
+            ));
+        }
+        self.owned(async move {
+            let reservation = inner.reserve_retain()?;
+            let mutation = inner
+                .client
+                .create(CreateRequest {
+                    session: inner.session(),
+                    operation_id: uuid(),
+                    parent,
+                    name,
+                    kind,
+                    attributes,
+                })
+                .await?;
+            reservation.receive(&mutation.item)?;
+            Ok(mutation)
+        })
+        .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn rename_item(
+        &self,
+        native_id: u64,
+        source_parent_native_id: u64,
+        source_name: String,
+        destination_parent_native_id: u64,
+        destination_name: String,
+        over_native_id: Option<u64>,
+    ) -> Result<MutationResult> {
+        let actual = self.rename_actual(
+            native_id,
+            source_parent_native_id,
+            source_name,
+            destination_parent_native_id,
+            destination_name,
+            over_native_id,
+        )?;
+        let inner = self.inner.clone();
+        self.owned(async move {
+            let ActualCallback::Rename {
+                file_id,
+                source_parent,
+                source_name,
+                destination_parent,
+                destination_name,
+                over_file_id,
+            } = actual
+            else {
+                unreachable!()
+            };
+            // Resolve only this explicit namespace mutation. Open/read/reclaim
+            // never re-resolve a path or switch the immutable native identity.
+            let source_retain = inner.reserve_retain()?;
+            let source = inner
+                .client
+                .lookup(LookupRequest {
+                    session: inner.session(),
+                    parent: source_parent,
+                    name: source_name,
+                })
+                .await?;
+            source_retain.receive(&source)?;
+            inner.release_snapshot(&source);
+            inner.drain_retains().await?;
+            if source.entry.file_id != file_id {
+                return Err(stale());
+            }
+            let replace = if let Some(over) = over_file_id {
+                let over_retain = inner.reserve_retain()?;
+                let entry = inner
+                    .client
+                    .lookup(LookupRequest {
+                        session: inner.session(),
+                        parent: destination_parent,
+                        name: destination_name.clone(),
+                    })
+                    .await?;
+                over_retain.receive(&entry)?;
+                inner.release_snapshot(&entry);
+                inner.drain_retains().await?;
+                if entry.entry.file_id != over {
+                    return Err(stale());
+                }
+                Some(EntryStamp {
+                    occurrence_id: entry.entry.occurrence_id,
+                    revision: entry.entry.revision,
+                })
+            } else {
+                None
+            };
+            let reservation = inner.reserve_retain()?;
+            let mutation = inner
+                .client
+                .rename(RenameRequest {
+                    session: inner.session(),
+                    operation_id: uuid(),
+                    source: EntryStamp {
+                        occurrence_id: source.entry.occurrence_id,
+                        revision: source.entry.revision,
+                    },
+                    destination_parent,
+                    name: destination_name,
+                    replace,
+                })
+                .await?;
+            reservation.receive(&mutation.item)?;
+            Ok(mutation)
+        })
+        .await
+    }
+    pub async fn remove_item(
+        &self,
+        native_id: u64,
+        parent_native_id: u64,
+        name: String,
+    ) -> Result<MutationResult> {
+        let actual = self.remove_actual(native_id, parent_native_id, name)?;
+        let inner = self.inner.clone();
+        self.owned(async move {
+            let ActualCallback::Remove {
+                file_id,
+                parent,
+                name,
+            } = actual
+            else {
+                unreachable!()
+            };
+            let lookup_retain = inner.reserve_retain()?;
+            let entry = inner
+                .client
+                .lookup(LookupRequest {
+                    session: inner.session(),
+                    parent,
+                    name,
+                })
+                .await?;
+            lookup_retain.receive(&entry)?;
+            inner.release_snapshot(&entry);
+            inner.drain_retains().await?;
+            if entry.entry.file_id != file_id {
+                return Err(stale());
+            }
+            let reservation = inner.reserve_retain()?;
+            let mutation = inner
+                .client
+                .remove(RemoveRequest {
+                    session: inner.session(),
+                    operation_id: uuid(),
+                    expected: EntryStamp {
+                        occurrence_id: entry.entry.occurrence_id,
+                        revision: entry.entry.revision,
+                    },
+                })
+                .await?;
+            reservation.receive(&mutation.item)?;
+            Ok(mutation)
+        })
+        .await
+    }
+}

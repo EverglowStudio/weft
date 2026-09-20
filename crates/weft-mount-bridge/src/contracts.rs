@@ -1,0 +1,952 @@
+//! Real loopback Connect and retained-native-reply contracts. The service here
+//! is a transport fixture, not a catalog/P16/FSKit substitute. Host integration
+//! contracts must additionally use the real SQL owner and publisher Task.
+use crate::*;
+use futures::{FutureExt, future::BoxFuture};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::{Notify, oneshot};
+
+const TOKEN: &str = "mount-contract-token-0123456789abcdef";
+fn id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+fn snapshot(file_id: u64, occurrence_id: u64, sequence: u64) -> Snapshot {
+    Snapshot {
+        entry: Entry {
+            occurrence_id,
+            file_id,
+            parent: 2,
+            entry_id: None,
+            canonical_item_id: id(),
+            name: "entry".into(),
+            kind: EntryKind::File,
+            file: None,
+            link_target: None,
+            revision: 1,
+            content_revision: None,
+            present: true,
+        },
+        attributes: Attributes {
+            mode: 0o644,
+            uid: 501,
+            gid: 20,
+            flags: 0,
+            size: 10,
+            allocated_size: 4096,
+            link_count: 1,
+            access_time_ns: 0,
+            modify_time_ns: 0,
+            change_time_ns: 0,
+            birth_time_ns: 0,
+            added_time_ns: 0,
+            backup_time_ns: 0,
+        },
+        parent_file_id: 2,
+        sequence,
+        retain_id: None,
+    }
+}
+fn info() -> MountInfo {
+    let mut root = snapshot(2, 2, 1);
+    root.entry.kind = EntryKind::Directory;
+    root.entry.name = String::new();
+    MountInfo {
+        session: MountSession {
+            mount_id: id(),
+            session_id: id(),
+        },
+        root,
+        volume_uuid: id(),
+        volume_name: "contract".into(),
+        statistics: VolumeStatistics {
+            block_size: 4096,
+            total_bytes: 4096 * 16,
+            free_bytes: 4096 * 8,
+            available_bytes: 4096 * 8,
+            total_files: 16,
+            free_files: 8,
+        },
+    }
+}
+fn delivery() -> CallbackDelivery {
+    let mut item = snapshot(10, 11, 2);
+    item.retain_id = Some(id());
+    let mut directory = snapshot(2, 2, 2);
+    directory.entry.kind = EntryKind::Directory;
+    CallbackDelivery::Applied {
+        entry: Some(Box::new(item.clone())),
+        receipt: None,
+        mutation: Box::new(MutationResult {
+            item,
+            source_directory: directory,
+            destination_directory: None,
+            over_item: None,
+        }),
+    }
+}
+
+struct Slot {
+    payload: BeginCallbackRequest,
+    sender: Option<oneshot::Sender<NativeReplyOutcome>>,
+    outcome: Option<NativeReplyOutcome>,
+}
+struct Fixture {
+    info: MountInfo,
+    delivery: CallbackDelivery,
+    slots: Mutex<BTreeMap<String, Slot>>,
+    begins: AtomicUsize,
+    completes: AtomicUsize,
+    pages: AtomicUsize,
+    drained: Arc<AtomicUsize>,
+    changed: Arc<Notify>,
+    complete_unavailable: AtomicBool,
+    native_pins: Mutex<BTreeMap<String, ItemIdentity>>,
+    reclaimed: Mutex<Vec<ReclaimRequest>>,
+    reclaim_gate: Mutex<Option<ReclaimGate>>,
+}
+struct ReclaimGate {
+    seen: oneshot::Sender<ReclaimRequest>,
+    release: oneshot::Receiver<Result<()>>,
+}
+impl Fixture {
+    fn new(delivery: CallbackDelivery) -> Arc<Self> {
+        let mut native_pins = BTreeMap::new();
+        if let CallbackDelivery::Applied { mutation, .. } = &delivery {
+            native_pins.insert(
+                mutation.item.retain_id.clone().unwrap(),
+                mutation.item.entry.identity(),
+            );
+        }
+        Arc::new(Self {
+            info: info(),
+            delivery,
+            slots: Mutex::new(BTreeMap::new()),
+            begins: AtomicUsize::new(0),
+            completes: AtomicUsize::new(0),
+            pages: AtomicUsize::new(0),
+            drained: Arc::new(AtomicUsize::new(0)),
+            changed: Arc::new(Notify::new()),
+            complete_unavailable: AtomicBool::new(false),
+            native_pins: Mutex::new(native_pins),
+            reclaimed: Mutex::new(Vec::new()),
+            reclaim_gate: Mutex::new(None),
+        })
+    }
+    fn pin(&self, mut snapshot: Snapshot) -> Snapshot {
+        let token = id();
+        self.native_pins
+            .lock()
+            .unwrap()
+            .insert(token.clone(), snapshot.entry.identity());
+        snapshot.retain_id = Some(token);
+        snapshot
+    }
+    fn hold_reclaim(
+        &self,
+    ) -> (
+        oneshot::Receiver<ReclaimRequest>,
+        oneshot::Sender<Result<()>>,
+    ) {
+        let (seen, received) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        *self.reclaim_gate.lock().unwrap() = Some(ReclaimGate {
+            seen,
+            release: released,
+        });
+        (received, release)
+    }
+    async fn await_drained(&self, count: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let notified = self.changed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.drained.load(Ordering::SeqCst) >= count {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+macro_rules! unsupported {
+    ($name:ident,$request:ty,$response:ty) => {
+        fn $name(&self, _: $request) -> MountFuture<'_, $response> {
+            async {
+                Err(MountError::new(
+                    FailureCode::Unsupported,
+                    "outside transport fixture",
+                ))
+            }
+            .boxed()
+        }
+    };
+}
+impl MountService for Fixture {
+    fn bootstrap(&self, request: BootstrapRequest) -> MountFuture<'_, MountInfo> {
+        async move {
+            assert_eq!(request.mount_id, self.info.session.mount_id);
+            Ok(self.info.clone())
+        }
+        .boxed()
+    }
+    fn detach(&self, _: MountSession) -> MountFuture<'_, ()> {
+        async move {
+            assert_eq!(
+                self.begins.load(Ordering::SeqCst),
+                self.drained.load(Ordering::SeqCst)
+            );
+            self.native_pins.lock().unwrap().clear();
+            Ok(())
+        }
+        .boxed()
+    }
+    fn begin_callback(&self, request: BeginCallbackRequest) -> MountFuture<'_, CallbackDelivery> {
+        async move {
+            let mut slots = self.slots.lock().unwrap();
+            if let Some(slot) = slots.get(&request.reply_id) {
+                if slot.payload != request {
+                    return Err(MountError::new(
+                        FailureCode::Conflict,
+                        "reply ID cannot rebind",
+                    ));
+                }
+                return Ok(self.delivery.clone());
+            }
+            let (sender, receiver) = oneshot::channel();
+            slots.insert(
+                request.reply_id.clone(),
+                Slot {
+                    payload: request,
+                    sender: Some(sender),
+                    outcome: None,
+                },
+            );
+            self.begins.fetch_add(1, Ordering::SeqCst);
+            let drained = self.drained.clone();
+            let changed = self.changed.clone();
+            // The fixture owner remains pending until Complete, while Begin
+            // returns its typed delivery immediately over actual Connect.
+            tokio::spawn(async move {
+                receiver.await.unwrap();
+                drained.fetch_add(1, Ordering::SeqCst);
+                changed.notify_waiters();
+            });
+            Ok(self.delivery.clone())
+        }
+        .boxed()
+    }
+    fn complete_callback(&self, request: CompleteCallbackRequest) -> MountFuture<'_, ()> {
+        async move {
+            if self.complete_unavailable.load(Ordering::SeqCst) {
+                return Err(MountError::new(
+                    FailureCode::Unavailable,
+                    "injected lost completion response",
+                ));
+            }
+            let mut slots = self.slots.lock().unwrap();
+            let slot = slots
+                .get_mut(&request.begin.reply_id)
+                .ok_or_else(|| MountError::new(FailureCode::Stale, "unknown reply"))?;
+            if slot.payload != request.begin {
+                return Err(MountError::new(
+                    FailureCode::Conflict,
+                    "wrong Complete payload",
+                ));
+            }
+            if let Some(previous) = &slot.outcome {
+                return if previous == &request.outcome {
+                    Ok(())
+                } else {
+                    Err(MountError::new(
+                        FailureCode::Conflict,
+                        "outcome cannot change",
+                    ))
+                };
+            }
+            self.completes.fetch_add(1, Ordering::SeqCst);
+            slot.outcome = Some(request.outcome.clone());
+            slot.sender.take().unwrap().send(request.outcome).unwrap();
+            Ok(())
+        }
+        .boxed()
+    }
+    fn get_root(&self, mount: String) -> MountFuture<'_, Snapshot> {
+        async move {
+            assert_eq!(mount, self.info.session.mount_id);
+            Ok(self.pin(self.info.root.clone()))
+        }
+        .boxed()
+    }
+    unsupported!(native_ready, MountSession, ());
+    unsupported!(attach, AttachRequest, MountInfo);
+    unsupported!(disconnect, MountSession, ());
+    unsupported!(synchronize, MountSession, ());
+    unsupported!(statistics, MountSession, VolumeStatistics);
+    fn lookup(&self, request: LookupRequest) -> MountFuture<'_, Snapshot> {
+        async move {
+            assert_eq!(request.session, self.info.session);
+            Ok(self.pin(snapshot(10, 11, 2)))
+        }
+        .boxed()
+    }
+    fn get(&self, request: ItemRequest) -> MountFuture<'_, Snapshot> {
+        async move {
+            if request.item == self.info.root.entry.identity() {
+                Ok(self.info.root.clone())
+            } else {
+                Err(MountError::new(
+                    FailureCode::NotFound,
+                    "fixture item missing",
+                ))
+            }
+        }
+        .boxed()
+    }
+    fn page(&self, request: PageRequest) -> MountFuture<'_, DirectoryPage> {
+        async move {
+            self.pages.fetch_add(1, Ordering::SeqCst);
+            let after = if request.through.is_empty() {
+                0
+            } else {
+                request
+                    .through
+                    .parse::<u64>()
+                    .map_err(|_| MountError::invalid("fixture cursor"))?
+            };
+            let end = (after + u64::from(request.limit)).min(130);
+            Ok(DirectoryPage {
+                entries: (after..end)
+                    .map(|i| snapshot(10 + i, 20 + i, 10 + i))
+                    .collect(),
+                through: end.to_string(),
+                has_more: end < 130,
+            })
+        }
+        .boxed()
+    }
+    unsupported!(readlink, ItemRequest, String);
+    unsupported!(set_attributes, SetAttributesRequest, Snapshot);
+    unsupported!(get_xattr, XattrRequest, Vec<u8>);
+    unsupported!(list_xattrs, ItemRequest, Vec<String>);
+    unsupported!(set_xattr, SetXattrRequest, Snapshot);
+    unsupported!(open, OpenRequest, OpenedHandle);
+    unsupported!(read, ReadRequest, ReadResult);
+    unsupported!(write, WriteRequest, WriteResult);
+    unsupported!(truncate, TruncateRequest, Snapshot);
+    unsupported!(flush, HandleRequest, Snapshot);
+    unsupported!(close, HandleRequest, ());
+    fn reclaim(&self, request: ReclaimRequest) -> MountFuture<'_, ()> {
+        async move {
+            if request.target.session != self.info.session {
+                return Err(MountError::new(FailureCode::Stale, "wrong native session"));
+            }
+            let gate = self.reclaim_gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.seen.send(request.clone()).unwrap();
+                gate.release.await.unwrap()?;
+            }
+            let mut pins = self.native_pins.lock().unwrap();
+            if let Some(identity) = pins.get(&request.retain_id)
+                && identity != &request.target.item
+            {
+                return Err(MountError::new(
+                    FailureCode::Conflict,
+                    "wrong native target",
+                ));
+            }
+            pins.remove(&request.retain_id);
+            self.reclaimed.lock().unwrap().push(request);
+            Ok(())
+        }
+        .boxed()
+    }
+    unsupported!(create, CreateRequest, MutationResult);
+    unsupported!(rename, RenameRequest, MutationResult);
+    unsupported!(remove, RemoveRequest, MutationResult);
+    unsupported!(
+        capture_callback,
+        CaptureCallbackRequest,
+        Option<CallbackTicket>
+    );
+    unsupported!(callback_ticket, CallbackTicketRequest, CallbackTicket);
+}
+
+struct Server {
+    url: String,
+    stop: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+impl Server {
+    async fn start(fixture: Arc<Fixture>) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let expected = format!("Bearer {TOKEN}");
+        let router = rpc::register(
+            fixture,
+            Arc::new(move |context| {
+                if context
+                    .header("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    == Some(expected.as_str())
+                {
+                    Ok(())
+                } else {
+                    Err(connectrpc::ConnectError::unauthenticated(
+                        "missing mount credential",
+                    ))
+                }
+            }),
+            connectrpc::Router::new(),
+        );
+        let service = weft_core::rpc::configured_service(router);
+        let (stop, mut stopped) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    _=&mut stopped => break,
+                    accepted=listener.accept() => {
+                        let (stream,_)=accepted.unwrap();let service=service.clone();
+                        connections.spawn(async move {
+                            let builder=hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
+                            let _=builder.serve_connection(hyper_util::rt::TokioIo::new(stream),hyper_util::service::TowerToHyperService::new(service)).await;
+                        });
+                    }
+                }
+            }
+            connections.abort_all();
+            while connections.join_next().await.is_some() {}
+        });
+        Self { url, stop, task }
+    }
+    async fn close(self) {
+        let _ = self.stop.send(());
+        self.task.await.unwrap();
+    }
+    fn client(&self) -> MountClient {
+        MountClient::authenticated_loopback(&self.url, TOKEN).unwrap()
+    }
+}
+
+struct NativeGate {
+    seen: Mutex<Option<oneshot::Sender<CallbackDelivery>>>,
+    release: tokio::sync::Mutex<Option<oneshot::Receiver<Result<()>>>>,
+    calls: AtomicUsize,
+    completed: AtomicBool,
+}
+impl NativeGate {
+    fn new() -> (
+        Arc<Self>,
+        oneshot::Receiver<CallbackDelivery>,
+        oneshot::Sender<Result<()>>,
+    ) {
+        let (seen, observed) = oneshot::channel();
+        let (release, receive) = oneshot::channel();
+        (
+            Arc::new(Self {
+                seen: Mutex::new(Some(seen)),
+                release: tokio::sync::Mutex::new(Some(receive)),
+                calls: AtomicUsize::new(0),
+                completed: AtomicBool::new(false),
+            }),
+            observed,
+            release,
+        )
+    }
+}
+impl NativeReply for NativeGate {
+    fn deliver(&self, delivery: CallbackDelivery) -> BoxFuture<'_, Result<()>> {
+        async move {
+            assert_eq!(self.calls.fetch_add(1, Ordering::SeqCst), 0);
+            self.seen
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .send(delivery)
+                .unwrap();
+            let result = self.release.lock().await.take().unwrap().await.unwrap();
+            // Represents the completed native block and the later lock/cleanup
+            // exit. Merely observing `seen` does not satisfy this barrier.
+            self.completed.store(true, Ordering::SeqCst);
+            result
+        }
+        .boxed()
+    }
+}
+fn request(session: MountSession) -> BeginCallbackRequest {
+    BeginCallbackRequest {
+        session,
+        reply_id: id(),
+        ticket: CallbackTicket {
+            session_id: id(),
+            operation_id: id(),
+            step: 1,
+            direction: CallbackDirection::Forward,
+        },
+        actual: ActualCallback::Create {
+            parent: 2,
+            name: "staged".into(),
+            kind: EntryKind::File,
+            link_target: None,
+        },
+    }
+}
+
+#[tokio::test]
+async fn connect_begin_replays_exact_delivery_without_waiting_for_owned_final_task() {
+    let fixture = Fixture::new(delivery());
+    let server = Server::start(fixture.clone()).await;
+    let client = server.client();
+    let begin = request(fixture.info.session.clone());
+    let first = client.begin_callback(begin.clone()).await.unwrap();
+    assert_eq!(first, fixture.delivery);
+    assert_eq!(fixture.drained.load(Ordering::SeqCst), 0);
+    assert_eq!(client.begin_callback(begin.clone()).await.unwrap(), first);
+    assert_eq!(fixture.begins.load(Ordering::SeqCst), 1);
+    let mut rebound = begin.clone();
+    rebound.ticket.step += 1;
+    assert!(matches!(
+        client.begin_callback(rebound).await,
+        Err(MountError::Failure {
+            code: FailureCode::Conflict,
+            ..
+        })
+    ));
+    let completion = CompleteCallbackRequest {
+        begin,
+        outcome: NativeReplyOutcome::Replied,
+    };
+    client.complete_callback(completion.clone()).await.unwrap();
+    client.complete_callback(completion).await.unwrap();
+    fixture.await_drained(1).await;
+    assert_eq!(fixture.completes.load(Ordering::SeqCst), 1);
+    client.close_transport().await;
+    server.close().await;
+}
+
+#[tokio::test]
+async fn dropping_observer_keeps_native_reply_and_complete_owned_until_actual_gate_exit() {
+    let fixture = Fixture::new(delivery());
+    let server = Server::start(fixture.clone()).await;
+    let bridge = MountBridge::new(server.client(), fixture.info.clone());
+    let begin = request(fixture.info.session.clone());
+    let (native, seen, release) = NativeGate::new();
+    let task = bridge
+        .callback(begin.ticket, begin.actual, native.clone())
+        .unwrap();
+    drop(task);
+    assert_eq!(seen.await.unwrap(), fixture.delivery);
+    assert_eq!(fixture.completes.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.drained.load(Ordering::SeqCst), 0);
+    assert!(!native.completed.load(Ordering::SeqCst));
+    release.send(Ok(())).unwrap();
+    fixture.await_drained(1).await;
+    assert!(native.completed.load(Ordering::SeqCst));
+    assert_eq!(native.calls.load(Ordering::SeqCst), 1);
+    bridge.detach().await.unwrap();
+    server.close().await;
+}
+
+#[tokio::test]
+async fn typed_sql_failure_still_reaches_native_reply_and_independent_complete() {
+    let error = MountError::new(FailureCode::Io, "injected SQL failure");
+    let fixture = Fixture::new(CallbackDelivery::Failed {
+        error: error.clone(),
+    });
+    let server = Server::start(fixture.clone()).await;
+    let bridge = MountBridge::new(server.client(), fixture.info.clone());
+    let begin = request(fixture.info.session.clone());
+    let (native, seen, release) = NativeGate::new();
+    let task = bridge.callback(begin.ticket, begin.actual, native).unwrap();
+    assert_eq!(seen.await.unwrap(), fixture.delivery);
+    assert_eq!(fixture.completes.load(Ordering::SeqCst), 0);
+    release.send(Err(error.clone())).unwrap();
+    assert_eq!(task.wait().await, Err(error.clone()));
+    fixture.await_drained(1).await;
+    assert!(matches!(
+        fixture
+            .slots
+            .lock()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .outcome,
+        Some(NativeReplyOutcome::Failed { .. })
+    ));
+    assert_eq!(bridge.detach().await, Err(error));
+    server.close().await;
+}
+
+#[tokio::test]
+async fn completion_failure_is_retained_in_observation_and_never_claims_drain() {
+    let fixture = Fixture::new(delivery());
+    fixture.complete_unavailable.store(true, Ordering::SeqCst);
+    let server = Server::start(fixture.clone()).await;
+    let client = server.client();
+    let bridge = MountBridge::new(client.clone(), fixture.info.clone());
+    let begin = request(fixture.info.session.clone());
+    let (native, seen, release) = NativeGate::new();
+    let task = bridge.callback(begin.ticket, begin.actual, native).unwrap();
+    seen.await.unwrap();
+    release.send(Ok(())).unwrap();
+    assert!(matches!(
+        task.wait().await,
+        Err(MountError::Failure {
+            code: FailureCode::Unavailable,
+            ..
+        })
+    ));
+    assert_eq!(fixture.drained.load(Ordering::SeqCst), 0);
+    // Recover using the exact retained fixture identity; this is not a new SQL
+    // admission. The failed observer remains failed after explicit recovery.
+    fixture.complete_unavailable.store(false, Ordering::SeqCst);
+    let begin = fixture
+        .slots
+        .lock()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .payload
+        .clone();
+    client
+        .complete_callback(CompleteCallbackRequest {
+            begin,
+            outcome: NativeReplyOutcome::Replied,
+        })
+        .await
+        .unwrap();
+    fixture.await_drained(1).await;
+    assert!(task.wait().await.is_err());
+    assert!(bridge.detach().await.is_err());
+    server.close().await;
+}
+
+#[tokio::test]
+async fn actual_connect_rejects_missing_auth_and_oversized_blocks_before_service_work() {
+    let fixture = Fixture::new(delivery());
+    let server = Server::start(fixture.clone()).await;
+    let unauthorized =
+        MountClient::authenticated_loopback(&server.url, "wrong-mount-token-0123456789abcdef")
+            .unwrap();
+    assert!(matches!(
+        unauthorized
+            .begin_callback(request(fixture.info.session.clone()))
+            .await,
+        Err(MountError::Failure {
+            code: FailureCode::PermissionDenied,
+            ..
+        })
+    ));
+    let client = server.client();
+    let invalid = WriteRequest {
+        handle: HandleRequest {
+            session: fixture.info.session.clone(),
+            handle_id: id(),
+        },
+        operation_id: id(),
+        offset: 0,
+        data: vec![0; MAX_BLOCK_BYTES + 1],
+    };
+    assert!(matches!(
+        client.write(invalid).await,
+        Err(MountError::Failure {
+            code: FailureCode::InvalidArgument,
+            ..
+        })
+    ));
+    assert_eq!(fixture.begins.load(Ordering::SeqCst), 0);
+    unauthorized.close_transport().await;
+    client.close_transport().await;
+    server.close().await;
+}
+
+#[tokio::test]
+async fn native_identity_never_rebinds_and_alias_attributes_share_highwater() {
+    let fixture = Fixture::new(delivery());
+    let server = Server::start(fixture.clone()).await;
+    let bridge = MountBridge::new(server.client(), fixture.info.clone());
+    let original = fixture.pin(snapshot(10, 11, 10));
+    let native = bridge.retain_item(original.clone()).unwrap();
+    let mut alias = original.clone();
+    alias.retain_id = None;
+    alias.entry.occurrence_id = 12;
+    alias.sequence = 12;
+    alias.attributes.size = 100;
+    assert_eq!(
+        bridge
+            .select_snapshot(native, alias)
+            .unwrap()
+            .attributes
+            .size,
+        100
+    );
+    assert_eq!(
+        bridge
+            .select_snapshot(native, original.clone())
+            .unwrap()
+            .attributes
+            .size,
+        100
+    );
+    let mut replacement = original;
+    replacement.retain_id = None;
+    replacement.entry.file_id = 20;
+    replacement.sequence = 13;
+    assert!(bridge.select_snapshot(native, replacement.clone()).is_err());
+    let replacement_native = bridge.retain_item(fixture.pin(replacement)).unwrap();
+    assert_ne!(native, replacement_native);
+    bridge.detach().await.unwrap();
+    bridge.reclaim_item(native).await.unwrap();
+    assert!(
+        bridge
+            .select_snapshot(replacement_native, snapshot(20, 11, 14))
+            .is_ok()
+    );
+    server.close().await;
+}
+
+#[tokio::test]
+async fn directory_partial_packer_replays_same_page_and_rejects_retired_cookies() {
+    let fixture = Fixture::new(delivery());
+    let server = Server::start(fixture.clone()).await;
+    let bridge = MountBridge::new(server.client(), fixture.info.clone());
+    let root = bridge
+        .retain_item(bridge.root_item().await.unwrap())
+        .unwrap();
+    let first = bridge.enumerate_item(root, 0, 0, false).await.unwrap();
+    assert_eq!(first.entries.len(), 128);
+    assert!(first.has_more);
+    let partial = bridge
+        .enumerate_item(root, 3, first.verifier, false)
+        .await
+        .unwrap();
+    assert_eq!(partial.entries.as_slice(), &first.entries[3..]);
+    assert_eq!(fixture.pages.load(Ordering::SeqCst), 1);
+    let next = bridge
+        .enumerate_item(root, 128, first.verifier, false)
+        .await
+        .unwrap();
+    assert_eq!(next.entries.len(), 2);
+    assert!(!next.has_more);
+    assert!(matches!(
+        bridge.enumerate_item(root, 3, first.verifier, false).await,
+        Err(MountError::Failure {
+            code: FailureCode::InvalidDirectoryCookie,
+            ..
+        })
+    ));
+    let with_dots = bridge.enumerate_item(root, 0, 0, true).await.unwrap();
+    assert_eq!(with_dots.entries.len(), 128);
+    assert_eq!(with_dots.entries[0].snapshot.entry.name, ".");
+    assert_eq!(with_dots.entries[1].snapshot.entry.name, "..");
+    assert_ne!(with_dots.verifier, first.verifier);
+    let remaining = bridge
+        .enumerate_item(root, 128, with_dots.verifier, true)
+        .await
+        .unwrap();
+    assert_eq!(remaining.entries.len(), 4);
+    assert!(!remaining.has_more);
+    bridge.detach().await.unwrap();
+    server.close().await;
+}
+
+#[tokio::test]
+async fn exact_old_native_reclaim_keeps_new_generation_and_surplus_releases_once() {
+    let fixture = Fixture::new(delivery());
+    let server = Server::start(fixture.clone()).await;
+    let bridge = MountBridge::new(server.client(), fixture.info.clone());
+    assert!(bridge.info().root.retain_id.is_none());
+    assert!(bridge.retain_item(bridge.info().root).is_err());
+    let old = bridge.root_item().await.unwrap();
+    let old_id = bridge.retain_item(old.clone()).unwrap();
+    // The old native object has passed tryReclaim, but its asynchronous exact
+    // reclaim has not started. A new FSItem may now hold the same occurrence.
+    let new = bridge.root_item().await.unwrap();
+    let new_id = bridge.retain_item(new.clone()).unwrap();
+    assert_ne!(old_id, new_id);
+    assert_ne!(old.retain_id, new.retain_id);
+    bridge.reclaim_item(old_id).await.unwrap();
+    assert!(
+        !fixture
+            .native_pins
+            .lock()
+            .unwrap()
+            .contains_key(old.retain_id.as_ref().unwrap())
+    );
+    assert!(
+        fixture
+            .native_pins
+            .lock()
+            .unwrap()
+            .contains_key(new.retain_id.as_ref().unwrap())
+    );
+    // Selecting a native object's original token does not surrender its pin.
+    bridge.select_snapshot(new_id, new.clone()).unwrap();
+    bridge.drain_native_retains().await.unwrap();
+    assert!(
+        fixture
+            .native_pins
+            .lock()
+            .unwrap()
+            .contains_key(new.retain_id.as_ref().unwrap())
+    );
+    let surplus = bridge.root_item().await.unwrap();
+    bridge.select_snapshot(new_id, surplus.clone()).unwrap();
+    bridge.select_snapshot(new_id, surplus.clone()).unwrap();
+    bridge.drain_native_retains().await.unwrap();
+    bridge.select_snapshot(new_id, surplus.clone()).unwrap();
+    bridge.drain_native_retains().await.unwrap();
+    assert_eq!(
+        fixture
+            .reclaimed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| Some(&r.retain_id) == surplus.retain_id.as_ref())
+            .count(),
+        1
+    );
+    bridge.reclaim_item(old_id).await.unwrap();
+    assert!(
+        fixture
+            .native_pins
+            .lock()
+            .unwrap()
+            .contains_key(new.retain_id.as_ref().unwrap())
+    );
+    bridge.detach().await.unwrap();
+    server.close().await;
+}
+
+#[tokio::test]
+async fn native_completion_waits_for_owned_retain_release_on_success_and_failure() {
+    for failed in [false, true] {
+        let fixture = Fixture::new(delivery());
+        let server = Server::start(fixture.clone()).await;
+        let bridge = MountBridge::new(server.client(), fixture.info.clone());
+        let begin = request(fixture.info.session.clone());
+        let (native, seen, native_exit) = NativeGate::new();
+        let (reclaim_seen, reclaim_exit) = fixture.hold_reclaim();
+        let observer = bridge.callback(begin.ticket, begin.actual, native).unwrap();
+        seen.await.unwrap();
+        let native_result = if failed {
+            Err(MountError::new(FailureCode::Io, "native reply failure"))
+        } else {
+            Ok(())
+        };
+        native_exit.send(native_result.clone()).unwrap();
+        let reclaimed = reclaim_seen.await.unwrap();
+        let CallbackDelivery::Applied { mutation, .. } = &fixture.delivery else {
+            unreachable!()
+        };
+        assert_eq!(Some(reclaimed.retain_id), mutation.item.retain_id);
+        assert_eq!(fixture.completes.load(Ordering::SeqCst), 0);
+        // A second drain must join the executing release after its queue item
+        // has been picked, and dropping that observer cannot cancel cleanup.
+        let mut drain = Box::pin(bridge.drain_native_retains());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut drain)
+                .await
+                .is_err()
+        );
+        drop(drain);
+        drop(observer);
+        reclaim_exit.send(Ok(())).unwrap();
+        fixture.await_drained(1).await;
+        let expected = match native_result {
+            Ok(()) => NativeReplyOutcome::Replied,
+            Err(error) => NativeReplyOutcome::Failed { error },
+        };
+        assert_eq!(
+            fixture
+                .slots
+                .lock()
+                .unwrap()
+                .values()
+                .next()
+                .unwrap()
+                .outcome,
+            Some(expected)
+        );
+        assert_eq!(bridge.detach().await.is_err(), failed);
+        server.close().await;
+    }
+}
+
+#[tokio::test]
+async fn rejected_native_snapshot_releases_token_and_cleanup_failure_stays_on_detach() {
+    let fixture = Fixture::new(delivery());
+    let server = Server::start(fixture.clone()).await;
+    let bridge = MountBridge::new(server.client(), fixture.info.clone());
+    let root = bridge.root_item().await.unwrap();
+    let native = bridge.retain_item(root).unwrap();
+    let incoming = bridge.lookup_item(native, "entry".into()).await.unwrap();
+    // Wrong native identity is rejected after ownership of the incoming token
+    // has transferred to Rust's bounded release set.
+    assert!(bridge.select_snapshot(native, incoming.clone()).is_err());
+    let (seen, exit) = fixture.hold_reclaim();
+    let drainer = {
+        let bridge = bridge.clone();
+        tokio::spawn(async move { bridge.drain_native_retains().await })
+    };
+    let request = seen.await.unwrap();
+    assert_eq!(Some(request.retain_id), incoming.retain_id);
+    drainer.abort();
+    let error = MountError::new(FailureCode::Unavailable, "injected native cleanup failure");
+    exit.send(Err(error.clone())).unwrap();
+    assert_eq!(bridge.drain_native_retains().await, Err(error.clone()));
+    // Host detach can still release its own pins; the client never changes the
+    // earlier real cleanup failure into an OS-success/close-success claim.
+    assert_eq!(bridge.detach().await, Err(error));
+    server.close().await;
+}
+
+#[tokio::test]
+async fn publication_sql_entry_cannot_rebind_the_actual_native_mutation_token() {
+    let mut delivered = delivery();
+    let CallbackDelivery::Applied { entry, .. } = &mut delivered else {
+        unreachable!()
+    };
+    // Retire/discard can return the installed/restored SQL entry while the
+    // actual native operation unlinks a different temporary item.
+    *entry = Some(Box::new(snapshot(20, 21, 3)));
+    let fixture = Fixture::new(delivered);
+    let server = Server::start(fixture.clone()).await;
+    let bridge = MountBridge::new(server.client(), fixture.info.clone());
+    let mut begin = request(fixture.info.session.clone());
+    begin.actual = ActualCallback::Remove {
+        file_id: 10,
+        parent: 2,
+        name: "temporary".into(),
+    };
+    let (native, seen, exit) = NativeGate::new();
+    let task = bridge.callback(begin.ticket, begin.actual, native).unwrap();
+    assert_eq!(seen.await.unwrap(), fixture.delivery);
+    exit.send(Ok(())).unwrap();
+    task.wait().await.unwrap();
+    fixture.await_drained(1).await;
+    let reclaimed = fixture.reclaimed.lock().unwrap().clone();
+    assert_eq!(reclaimed.len(), 1);
+    assert_eq!(
+        reclaimed[0].target.item,
+        ItemIdentity {
+            file_id: 10,
+            occurrence_id: 11
+        }
+    );
+    bridge.detach().await.unwrap();
+    server.close().await;
+}

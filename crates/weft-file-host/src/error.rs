@@ -6,6 +6,26 @@ pub enum Error {
     Closed,
     #[error("invalid file host request: {0}")]
     Invalid(&'static str),
+    #[error("mount resource capacity exhausted")]
+    Capacity,
+    #[error("mount request conflicts with an owned resource")]
+    Conflict,
+    #[error("mount session is no longer current")]
+    Stale,
+    #[error("native process identity or exit evidence could not be verified")]
+    ProcessIdentity,
+    #[error("native transport disconnected; callback resources remain owned")]
+    Disconnected,
+    #[error(transparent)]
+    Native(#[from] weft_mount_bridge::MountError),
+    #[error(transparent)]
+    Catalog(#[from] weft_mount_catalog::CatalogError),
+    #[error(transparent)]
+    Cache(#[from] weft_file_cache::CacheError),
+    #[error(transparent)]
+    Writeback(#[from] weft_writeback::Error),
+    #[error(transparent)]
+    Publisher(#[from] weft_mount_publisher::Error),
     #[error("file host filesystem operation failed")]
     Io(#[source] Arc<std::io::Error>),
     #[error("file host worker failed")]

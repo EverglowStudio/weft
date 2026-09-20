@@ -16,6 +16,8 @@ mod graph;
 mod mutations;
 mod name_bindings;
 mod names;
+mod native;
+mod native_types;
 mod publication;
 mod schema;
 mod sql;
@@ -26,6 +28,7 @@ pub use active::{ActiveEntries, EntryLease, OpenFile};
 pub use catalog::CatalogStore;
 pub use error::{CatalogError, CatalogResult};
 pub use names::{normalize_name, temporary_name, temporary_operation};
+pub use native_types::*;
 pub use types::*;
 
 #[cfg(test)]

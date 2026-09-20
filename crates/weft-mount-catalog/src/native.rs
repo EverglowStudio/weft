@@ -1,0 +1,379 @@
+use crate::{
+    AttributeSnapshot, AttributeUpdate, Attributes, CatalogError, CatalogResult, CatalogStore,
+    Entry, EntryKind, MAX_XATTR_NAMES, MAX_XATTR_TOTAL_BYTES, OccurrenceId,
+    SUPPORTED_ATTRIBUTE_FLAGS,
+    entities::{attributes, entry, metadata, native_mount},
+    sql,
+};
+use sea_orm::{
+    ColumnTrait, DatabaseTransaction, EntityTrait, IntoActiveModel, PaginatorTrait, QueryFilter,
+    Set, sea_query::OnConflict,
+};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+mod create;
+mod xattrs;
+
+fn now_ns() -> CatalogResult<i64> {
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(value) => i64::try_from(value.as_nanos()).map_err(|_| CatalogError::Capacity),
+        Err(error) => i64::try_from(error.duration().as_nanos())
+            .ok()
+            .and_then(i64::checked_neg)
+            .ok_or(CatalogError::Capacity),
+    }
+}
+
+async fn config(tx: &DatabaseTransaction, mount: &str) -> CatalogResult<native_mount::Model> {
+    let value = native_mount::Entity::find_by_id(mount.to_owned())
+        .one(tx)
+        .await?
+        .ok_or(CatalogError::Invalid)?;
+    if !(0..i64::from(u32::MAX)).contains(&value.uid)
+        || !(0..i64::from(u32::MAX)).contains(&value.gid)
+    {
+        return Err(CatalogError::Schema);
+    }
+    Ok(value)
+}
+
+async fn fixed_entry(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    id: OccurrenceId,
+) -> CatalogResult<Entry> {
+    sql::uuid(mount)?;
+    let row = sql::entry(tx, mount, id).await?;
+    if row.reserved {
+        return Err(CatalogError::NotFound);
+    }
+    sql::snapshot(&row)
+}
+
+fn initial(owner: &native_mount::Model, value: &Entry, at: i64) -> attributes::Model {
+    attributes::Model {
+        mount_id: owner.mount_id.clone(),
+        file_id: value.file_id.0 as i64,
+        mode: match value.kind {
+            EntryKind::Directory => 0o755,
+            EntryKind::File => 0o644,
+            EntryKind::CycleLink => 0o777,
+        },
+        flags: 0,
+        access_time_ns: at,
+        modify_time_ns: at,
+        change_time_ns: at,
+        birth_time_ns: at,
+        added_time_ns: at,
+        backup_time_ns: 0,
+        xattr_count: 0,
+        xattr_bytes: 0,
+    }
+}
+
+async fn load(
+    tx: &DatabaseTransaction,
+    owner: &native_mount::Model,
+    value: &Entry,
+) -> CatalogResult<attributes::Model> {
+    let row =
+        attributes::Entity::find_by_id((owner.mount_id.clone(), sql::number(value.file_id.0)?))
+            .one(tx)
+            .await?
+            // Existing graph projections have stable mount defaults until their
+            // first explicit metadata mutation. Reads never create or repair rows.
+            .unwrap_or_else(|| initial(owner, value, owner.initialized_ns));
+    if !(0..=0o7777).contains(&row.mode)
+        || row.flags < 0
+        || row.flags > i64::from(u32::MAX)
+        || row.flags as u32 & !SUPPORTED_ATTRIBUTE_FLAGS != 0
+        || !(0..=MAX_XATTR_NAMES as i32).contains(&row.xattr_count)
+        || !(0..=MAX_XATTR_TOTAL_BYTES as i64).contains(&row.xattr_bytes)
+    {
+        return Err(CatalogError::Schema);
+    }
+    Ok(row)
+}
+
+fn validate_update(owner: &native_mount::Model, update: &AttributeUpdate) -> CatalogResult<()> {
+    if update.uid.is_some_and(|v| i64::from(v) != owner.uid)
+        || update.gid.is_some_and(|v| i64::from(v) != owner.gid)
+    {
+        return Err(CatalogError::PermissionDenied);
+    }
+    if update.mode.is_some_and(|v| v & !0o7777 != 0) {
+        return Err(CatalogError::Invalid);
+    }
+    if update
+        .flags
+        .is_some_and(|v| v & !SUPPORTED_ATTRIBUTE_FLAGS != 0)
+    {
+        return Err(CatalogError::Unsupported);
+    }
+    Ok(())
+}
+
+fn apply_update(row: &mut attributes::Model, update: &AttributeUpdate, at: i64) {
+    if let Some(value) = update.mode {
+        row.mode = value as i32;
+    }
+    if let Some(value) = update.flags {
+        row.flags = i64::from(value);
+    }
+    if let Some(value) = update.access_time_ns {
+        row.access_time_ns = value;
+    }
+    if let Some(value) = update.modify_time_ns {
+        row.modify_time_ns = value;
+    }
+    if let Some(value) = update.birth_time_ns {
+        row.birth_time_ns = value;
+    }
+    if let Some(value) = update.added_time_ns {
+        row.added_time_ns = value;
+    }
+    if let Some(value) = update.backup_time_ns {
+        row.backup_time_ns = value;
+    }
+    row.change_time_ns = at;
+}
+
+async fn save(tx: &DatabaseTransaction, row: attributes::Model) -> CatalogResult<()> {
+    attributes::Entity::insert(row.into_active_model())
+        .on_conflict(
+            OnConflict::columns([attributes::Column::MountId, attributes::Column::FileId])
+                .update_columns([
+                    attributes::Column::Mode,
+                    attributes::Column::Flags,
+                    attributes::Column::AccessTimeNs,
+                    attributes::Column::ModifyTimeNs,
+                    attributes::Column::ChangeTimeNs,
+                    attributes::Column::BirthTimeNs,
+                    attributes::Column::AddedTimeNs,
+                    attributes::Column::BackupTimeNs,
+                    attributes::Column::XattrCount,
+                    attributes::Column::XattrBytes,
+                ])
+                .to_owned(),
+        )
+        .exec(tx)
+        .await?;
+    Ok(())
+}
+
+async fn snapshot(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    id: OccurrenceId,
+) -> CatalogResult<AttributeSnapshot> {
+    let value = fixed_entry(tx, mount, id).await?;
+    let parent = sql::snapshot(&sql::entry(tx, mount, value.parent).await?)?;
+    let owner = config(tx, mount).await?;
+    let row = load(tx, &owner, &value).await?;
+    let link_count = entry::Entity::find()
+        .filter(entry::Column::MountId.eq(mount))
+        .filter(entry::Column::FileId.eq(sql::number(value.file_id.0)?))
+        .filter(entry::Column::Reserved.eq(false))
+        .filter(entry::Column::LiveName.is_not_null())
+        .count(tx)
+        .await?;
+    let revision = metadata::Entity::find_by_id(1)
+        .one(tx)
+        .await?
+        .ok_or(CatalogError::Schema)?;
+    if revision.schema_version != crate::schema::VERSION || revision.revision < 0 {
+        return Err(CatalogError::Schema);
+    }
+    Ok(AttributeSnapshot {
+        entry: value,
+        parent_file_id: parent.file_id,
+        attributes: Attributes {
+            mode: row.mode as u32,
+            uid: owner.uid as u32,
+            gid: owner.gid as u32,
+            flags: row.flags as u32,
+            link_count,
+            access_time_ns: row.access_time_ns,
+            modify_time_ns: row.modify_time_ns,
+            change_time_ns: row.change_time_ns,
+            birth_time_ns: row.birth_time_ns,
+            added_time_ns: row.added_time_ns,
+            backup_time_ns: row.backup_time_ns,
+        },
+        revision: revision.revision as u64,
+    })
+}
+
+/// Called only for a newly allocated inode, never to reset an alias's metadata.
+pub(crate) async fn allocated(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    value: &Entry,
+) -> CatalogResult<()> {
+    let Some(owner) = native_mount::Entity::find_by_id(mount.to_owned())
+        .one(tx)
+        .await?
+    else {
+        return Ok(());
+    };
+    if attributes::Entity::find_by_id((mount.to_owned(), sql::number(value.file_id.0)?))
+        .one(tx)
+        .await?
+        .is_none()
+    {
+        save(tx, initial(&owner, value, now_ns()?)).await?;
+    }
+    Ok(())
+}
+
+/// Ordinary namespace mutation; old metadata is retained after unlink.
+pub(crate) async fn namespace_changed(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    value: &Entry,
+    parents: &[OccurrenceId],
+) -> CatalogResult<()> {
+    if native_mount::Entity::find_by_id(mount.to_owned())
+        .one(tx)
+        .await?
+        .is_none()
+    {
+        return Ok(());
+    }
+    let owner = config(tx, mount).await?;
+    let at = now_ns()?;
+    let mut row = load(tx, &owner, value).await?;
+    row.change_time_ns = at;
+    save(tx, row).await?;
+    let mut parents = parents.to_vec();
+    parents.sort_unstable();
+    parents.dedup();
+    for id in parents {
+        let parent = fixed_entry(tx, mount, id).await?;
+        let mut row = load(tx, &owner, &parent).await?;
+        row.modify_time_ns = at;
+        row.change_time_ns = at;
+        save(tx, row).await?;
+    }
+    sql::revision(tx).await?;
+    Ok(())
+}
+
+impl CatalogStore {
+    /// Explicit, persistent mount ownership. Reopen with the same owner is
+    /// idempotent; an ordinary attributes read never initializes this fact.
+    pub async fn configure_attributes(&self, mount: &str, uid: u32, gid: u32) -> CatalogResult<()> {
+        if uid == u32::MAX || gid == u32::MAX {
+            return Err(CatalogError::Invalid);
+        }
+        let tx = self.begin().await?;
+        let result = async {
+            sql::mount(&tx, mount).await?;
+            if let Some(old) = native_mount::Entity::find_by_id(mount.to_owned())
+                .one(&tx)
+                .await?
+            {
+                return if old.uid == i64::from(uid) && old.gid == i64::from(gid) {
+                    Ok(())
+                } else {
+                    Err(CatalogError::Conflict)
+                };
+            }
+            native_mount::Entity::insert(native_mount::ActiveModel {
+                mount_id: Set(mount.to_owned()),
+                uid: Set(i64::from(uid)),
+                gid: Set(i64::from(gid)),
+                initialized_ns: Set(now_ns()?),
+            })
+            .exec(&tx)
+            .await?;
+            sql::revision(&tx).await?;
+            Ok(())
+        }
+        .await;
+        sql::finish(tx, result).await
+    }
+
+    /// Includes retained tombstones and their original parent identity. No
+    /// lookup, lazy realization, repair, or inode redirection occurs here.
+    pub async fn attributes(
+        &self,
+        mount: &str,
+        occurrence: OccurrenceId,
+    ) -> CatalogResult<AttributeSnapshot> {
+        let tx = self.begin().await?;
+        let result = snapshot(&tx, mount, occurrence).await;
+        sql::finish(tx, result).await
+    }
+
+    pub async fn set_attributes(
+        &self,
+        request: &crate::SetAttributes,
+    ) -> CatalogResult<AttributeSnapshot> {
+        sql::uuid(&request.operation_id)?;
+        sql::uuid(&request.mount_id)?;
+        let scope = sql::encode(&("mount", &request.mount_id))?;
+        let payload = sql::encode(&("attributes", request))?;
+        let tx = self.begin().await?;
+        let result = async {
+            if let Some(saved) = sql::saved(&tx, &scope, &request.operation_id, &payload).await? {
+                return Ok(saved);
+            }
+            let value = fixed_entry(&tx, &request.mount_id, request.occurrence_id).await?;
+            let owner = config(&tx, &request.mount_id).await?;
+            validate_update(&owner, &request.update)?;
+            let mut row = load(&tx, &owner, &value).await?;
+            apply_update(&mut row, &request.update, now_ns()?);
+            save(&tx, row).await?;
+            sql::revision(&tx).await?;
+            let result = snapshot(&tx, &request.mount_id, request.occurrence_id).await?;
+            sql::save(&tx, &scope, &request.operation_id, payload, &result).await?;
+            Ok(result)
+        }
+        .await;
+        sql::finish(tx, result).await
+    }
+
+    /// Persist the mtime of a successful host byte mutation. The operation's
+    /// stable identity, not a caller-generated timestamp, owns replay. This
+    /// separate receipt scope can reuse the P15 byte operation's UUID.
+    pub async fn touch_file(
+        &self,
+        mount: &str,
+        occurrence: OccurrenceId,
+        operation_id: &str,
+    ) -> CatalogResult<AttributeSnapshot> {
+        sql::uuid(mount)?;
+        sql::uuid(operation_id)?;
+        let scope = sql::encode(&("touch-file", mount))?;
+        let payload = sql::encode(&(mount, occurrence))?;
+        let tx = self.begin().await?;
+        let result = async {
+            if let Some(saved) = sql::saved(&tx, &scope, operation_id, &payload).await? {
+                return Ok(saved);
+            }
+            let value = fixed_entry(&tx, mount, occurrence).await?;
+            if value.kind != EntryKind::File {
+                return Err(CatalogError::NotFile);
+            }
+            let owner = config(&tx, mount).await?;
+            let mut row = load(&tx, &owner, &value).await?;
+            let at = now_ns()?;
+            apply_update(
+                &mut row,
+                &AttributeUpdate {
+                    modify_time_ns: Some(at),
+                    ..Default::default()
+                },
+                at,
+            );
+            save(&tx, row).await?;
+            sql::revision(&tx).await?;
+            let result = snapshot(&tx, mount, occurrence).await?;
+            sql::save(&tx, &scope, operation_id, payload, &result).await?;
+            Ok(result)
+        }
+        .await;
+        sql::finish(tx, result).await
+    }
+}

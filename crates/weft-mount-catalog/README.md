@@ -1,11 +1,12 @@
-# Native graph mount catalog (P13 / P16 candidate)
+# Native graph mount catalog (P18 candidate)
 
 The released P13 baseline is `4f64a2c766934834712da1966f4a6692e6b2c165`.
-Its 17 native contracts and strict Clippy passed centrally. This source-only P16
-candidate adds callback-driven staging, projection replacement and reconciled
-abandonment. It has not been built, tested or mounted by this worker; P13 results
-are historical evidence, not validation of these new paths. All P16 changes share
-the publisher's single review and central verification queue.
+Its 17 native contracts and strict Clippy passed centrally. The seeded P16
+schema-3 candidate, including selected R1-02, passed 35 native contracts and
+strict Clippy centrally. This source-only P18 candidate adds ordinary creation
+and persistent native attributes/xattrs. It has not been built, tested or mounted
+by this worker; the earlier results do not validate schema 4 or these new paths.
+The original P13/P16 manifests and reports remain unchanged.
 
 The crate projects existing P10 Folder/File Items and Entry edges into lazily
 realized paths. It stores a node-local applied catalog, durable publication
@@ -21,15 +22,16 @@ Both reject non-SQLite backends. NAS/cloud PostgreSQL nodes receive published
 business versions through P10/P11 and the file pipeline; they do not initialize
 this local mount domain. The crate exports no API on `wasm32`.
 
-Schema version 3 owns eight tables: `weft_mount_metadata`, `weft_mount`,
+Schema version 4 owns eleven tables: `weft_mount_metadata`, `weft_mount`,
 `weft_mount_entry`, `weft_mount_object`, `weft_mount_intent`,
-`weft_mount_receipt`, `weft_mount_name_binding` and `weft_mount_stage`. Initialization uses SeaORM
+`weft_mount_receipt`, `weft_mount_name_binding`, `weft_mount_stage`,
+`weft_mount_native`, `weft_mount_attributes` and `weft_mount_xattr`. Initialization uses SeaORM
 schema generation and SeaQuery indexes. Existing tables are validated, never
 repaired or migrated. Strict open
-checks the version, required columns and exact definitions of all eighteen required
+checks the version, required columns and exact definitions of all twenty-one required
 indexes. A missing, partial, old or differently indexed layout returns `Schema`.
 Ordinary reads never create tables or indexes.
-Versions 1 and 2 are explicitly rejected by this candidate. There
+Versions 1, 2 and 3 are explicitly rejected by this candidate. There
 is no upgrade path that rewrites an existing catalog during open.
 
 The two additional indexes on the existing P10 edge projection are explicitly
@@ -58,6 +60,99 @@ does not replace this requirement. Borrowed transaction hooks cannot inspect how
 the caller began the transaction: the caller must use Immediate, the same Store
 database, and roll back the entire transaction after any error. No PostgreSQL
 guard or platform public locking API is added.
+
+## Ordinary native creation and metadata
+
+The actual DTOs are in `src/native_types.rs`; implementation is in `src/native.rs`
+and `src/native/`. The host submits these operations through its existing Owner.
+
+```rust,ignore
+catalog.configure_attributes(mount, uid, gid).await -> CatalogResult<()>
+catalog.create(&store, &CreateEntry).await -> CatalogResult<MutationReceipt>
+catalog.attributes(mount, occurrence).await -> CatalogResult<AttributeSnapshot>
+catalog.set_attributes(&SetAttributes).await -> CatalogResult<AttributeSnapshot>
+catalog.touch_file(mount, occurrence, operation_id).await -> CatalogResult<AttributeSnapshot>
+catalog.get_xattr(mount, occurrence, name).await -> CatalogResult<Vec<u8>>
+catalog.list_xattrs(mount, occurrence).await -> CatalogResult<Vec<String>>
+catalog.set_xattr(&SetXattr).await -> CatalogResult<AttributeSnapshot>
+```
+
+`configure_attributes` explicitly persists the mount owner after `create_mount`.
+The same UID/GID on reopen is idempotent; a different owner conflicts. Attribute
+reads do not initialize ownership or create metadata rows. Existing projections
+without an explicit metadata row use stable mount-initialization timestamps and
+permission defaults (directory 0755, file 0644, cycle link 0777). Newly allocated
+identities get creation timestamps. These are local mount facts, not remote
+birth-time claims.
+
+Ordinary create supports File and Directory. For File, the host first imports a
+real empty file into the same instance's durable P08 CAS, outside SQL, then passes
+its actual `ItemFile` with size zero. Directory requires `file: None`; CycleLink
+creation is unsupported. Catalog cannot verify disk from a hash-only request:
+the caller owns that durability precondition. Inside one Immediate transaction,
+create checks the applied/staged and unseen graph destination, performs real P10
+Create/Link, records the current hash's `LocalFileFact::Ready`, allocates stable
+IDs and initial metadata, updates parent times and stores its operation receipt.
+Any later SQL failure rolls everything back. After commit, the host wakes its
+Owner using the established storage-write path. A lost reply is retried with the
+exact original UUID and payload; an altered payload conflicts.
+
+Names use the existing NFC/255-byte/reserved-prefix checks and exact selected-path
+binding. This also preserves a user-created literal tilde without introducing a
+second encoder. The `.weft-publish-` prefix remains unavailable to ordinary
+create, and a displayed graph occupant cannot be hidden by an unvisited create.
+The original realized-entry capacity and all staging/subtree barriers apply.
+
+`AttributeSnapshot` contains the fixed Entry, its parent FileId, attributes and
+the global SQL revision from one transaction. It includes retained tombstones;
+it never changes an old occurrence to the object now occupying its path. A
+native snapshot gate combines this SQL revision with P15's dirty size/revision
+and assigns the host sequence. Idempotent retries return the original snapshot
+and its original revision, not old values with a newer sequence source.
+
+Metadata is keyed by `(mount, FileId)`. Ordinary file aliases share mode, flags,
+times and xattrs; directory/cycle occurrences have distinct FileIds. Unlink and
+replacement retain old metadata and bytes for old handles. Link count describes
+current realized, visible non-reserved links in this mount, not a full graph
+enumeration. Metadata-only changes leave Entry/content identity untouched.
+
+Set attributes accepts permission mode bits through 07777, flags, and signed
+i64 Unix nanoseconds for access/modify/birth/added/backup times. Change time is
+maintained by the transaction. UID/GID can only match the configured owner;
+attempted ownership changes return `PermissionDenied`. Supported flags are
+`UF_NODUMP | UF_HIDDEN` (`0x8001`); immutable, append-only and other unenforced
+flags return `Unsupported`. The host exposes restricted ownership changes and
+marks only actually consumed FSKit fields. Size/truncate and dirty-file ordering
+remain in P15; size, allocated size, change time and link count are not settable
+catalog fields. Ordinary create/rename/unlink maintain inode change time and
+parent modify/change time. The P15 hook is unchanged; after a successful byte
+mutation the host calls `touch_file` with that operation's stable UUID before
+reporting success. It uses a separate receipt scope with a fixed mount/occurrence
+payload: only its first transaction samples real wall-clock time for both mtime
+and ctime. Retrying after a lost reply or reopen returns the original snapshot,
+without generating a different timestamp payload or overwriting later metadata.
+The touch is a separate metadata transaction, not a claim of atomic byte I/O
+inside SQL; the host retains a failed touch and retries before claiming success.
+
+Xattr names are exact, nonempty, NUL-free UTF-8 keys of at most 255 bytes, without
+NFC normalization. All names, including FinderInfo, ResourceFork and metadata
+names, store actual binary bytes. Empty values are present values. Upsert,
+Create, Replace and Delete have distinct policies; Delete requires an empty
+request value. Missing reads/replaces/deletes return `NoAttribute`; Create of an
+existing key returns `AlreadyExists`. Per FileId, there are at most 128 names,
+each value is at most 64 KiB, and names plus NULs plus values total at most
+256 KiB. An oversized value returns `AttributeTooLarge`, an oversized name
+`NameTooLong`, and exhausted count/aggregate budget `Capacity`. A complete sorted
+name list fits 32 KiB including NULs. Replacement and deletion reclaim their
+exact accounted bytes; aliases share the same budget. The existing 16 KiB
+receipt encoding stays bounded: a BLAKE3 digest identifies request value bytes
+while the actual value is stored once as a SQLite BLOB. No metadata is held in a
+Swift business-state cache or synchronized as new P10 metadata fields.
+
+These per-inode quotas do not promise a fixed total database size: durable
+operation receipts retain the existing append-only idempotency history. No APFS
+feature parity, immutable/append flag enforcement, ownership transfer, automatic
+atime tracking or schema migration is claimed.
 
 ## Identity and directory operations
 
@@ -122,7 +217,7 @@ is retained. If the surviving source edge would generate a different suffix,
 the same transaction binds its selected display name in this mount's private
 catalog. The binding includes the raw graph name and canonical parent; unrelated
 graph renames/moves do not carry it into a different namespace. It is created
-only for an already-realized source and selected target, with at most one row per
+for a selected replacement or ordinary create, with at most one row per
 realized edge. Indexed lookup/desired queries honor it after reopen. No full-graph
 rename or path expansion is performed. Absence still checks unvisited raw-name
 occupants, and every successful local rename must keep the requested display path.
@@ -361,7 +456,7 @@ that limit returns `Capacity`. Graph size does not force every path to be realiz
 The 17 historical P13 contracts remain. Their sole direct assertion shape change
 is wrapping an actual supersession receipt in `PublicationSettlement::Applied`;
 the old payload/receipt identity, versions, conflicts and timeout are retained.
-Sixteen new contract sources under `tests::staging` cover:
+Sixteen original P16 contract sources under `tests::staging` cover:
 
 - Exact Create/Rename/Remove/reverse callbacks, hidden reservation, persistent
   phases, terminal replay, late callback rejection and cursor blocking.
@@ -384,22 +479,55 @@ Sixteen new contract sources under `tests::staging` cover:
   abandonment, strict duplicate identity, terminal callback rejection and tagged
   settlement of a never-visible predecessor chain.
 
+Two selected P16 R1-02 contracts additionally cover unexpanded Materialized
+directory reversal and retained realized children after reopen. These 35 seed
+contracts remain in the P18 candidate. The schema-index rejection contract now
+restores `schema::VERSION` after testing version 2, so its subsequent missing-index
+assertions actually reach schema 4 validation; its timeout and assertions are
+unchanged. A new contract separately verifies strict rejection of version 3.
+
+Fourteen P18 contracts under `tests::native` add:
+
+- Real durable empty CAS, ordinary mkdir/Create+Link+Ready, lost-ACK replay and
+  strict changed-payload conflict after closing and reopening the Store.
+- A late receipt CHECK failure and realized-capacity failure: no leaked graph,
+  Ready row, inode reservation, metadata, parent time or operation receipt.
+- Unseen occupants, NFC and literal tilde binding, reserved-prefix collision,
+  two independent SQLite connections creating the same command/path, and blocked
+  ordinary create inside a Materialized publication directory after reopen.
+- Explicit immutable mount ownership, supported fields/flags and typed errors,
+  aliases sharing metadata, replacement retaining a tombstone/old CAS FD and
+  fixed parent identity, last unlink retaining xattrs, and drained entry leases.
+- Attribute SQL rollback, concurrent disjoint patches on two connections and
+  original-revision replay ordering; a successful real P15 file commit followed
+  by first-time touch, lost-ACK/reopen replay, later metadata preservation,
+  independent operation scopes and touching a retained unlinked file.
+- Exact binary/empty/Unicode xattrs, all four policies, 64 KiB value/255-byte
+  name/128-key limits, exact aggregate accounting, alias budgets and reclamation;
+  late-write rollback and large-value replay after reopen.
+- Schema 4 rejecting version 3 and each missing native table/index without repair.
+
 These are real SQLite/P10 and local disk catalog contracts. They directly call
 catalog callbacks after local disk operations; they do **not** prove a mounted
 FSKit handler, native ticket admission, dropped-observer drain, cross-process
-kernel cache behavior or complete P16 application acceptance. Those require the
-publisher's central native/mounted suite. No worker build, test or mount has run.
+kernel cache behavior or Finder/TextEdit acceptance. Those require P18's central
+native/mounted suite. No worker build, test or mount has run.
 The original large-directory bound remains 120 seconds, other contracts retain
 the 15-second bound. No timeout/assertion weakening is used.
 
 Original P13 `FREEZE.json` and `R1-DELTA.json` are preserved in the workspace
 `.artifacts/p13-central/archive-01/candidate.tar.gz`; their bytes are untouched
-and they are not copied into this new worktree. The P16 candidate has its own per-file `P16-FREEZE.json` delta manifest. Root
-workspace membership, dependencies, lockfile and builds remain central-owned.
-No dependencies or P15 FileCommit/FileReceipt/rename/unlink parameters changed.
+and they are not copied into this new worktree. The old P16 `P16-FREEZE.json` and
+`P16-R1-02-DELTA.json` are unchanged. This worktree's
+`.artifacts/p18-catalog/seed.json` is the 30-file comparison baseline; P18 has its
+own `P18-FREEZE.json`, with previous/new hashes relative to that seed rather than
+claiming seeded P16 files as P18 work. Root workspace membership, lockfile and
+builds remain central-owned. Only this crate adds the already-used `blake3`
+dependency for bounded xattr receipts. P15 FileCommit/FileReceipt/rename/unlink
+parameters and the file-commit hook's source bytes are unchanged.
 
-Run the complete 33-contract scope once, then strict Clippy, in the central Weft
-checkout after hash-guarded assembly:
+Run the complete 49-contract scope once (35 seed + 14 new), then strict Clippy,
+in the central Weft checkout after hash-guarded assembly and central lock update:
 
 ```sh
 env -u CARGO_BUILD_TARGET CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=$WORKSPACE/weft-demo/target cargo test --locked -p weft-mount-catalog --lib -- --test-threads=1

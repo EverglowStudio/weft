@@ -1,0 +1,567 @@
+//! Registry contracts against real catalog SQL. These do not emulate FSKit or
+//! claim an attached P16 syscall: mounted callbacks require the native harness.
+use super::*;
+use crate::{Config, FileHost, mount::MountOptions};
+use std::time::Duration;
+use weft_storage::items::{ItemKind, ItemMutation, ItemSpaceKey};
+
+fn id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+async fn host() -> (
+    tempfile::TempDir,
+    Arc<FileHost>,
+    Arc<super::super::MountHost>,
+) {
+    let temporary = tempfile::tempdir().unwrap();
+    let host = FileHost::initialize(Config {
+        data_root: temporary.path().join("library"),
+        log_filter: "off".into(),
+        ingest: weft_ingest::Config {
+            lease_ms: 3000,
+            call_timeout: Duration::from_secs(30),
+            max_staging_bytes: 1024 * 1024,
+        },
+    })
+    .await
+    .unwrap();
+    let space = ItemSpaceKey {
+        app_id: "reply-registry-contract".into(),
+        workspace_id: id(),
+    };
+    let root = host
+        .platform()
+        .item_mutate(
+            &space,
+            &id(),
+            None,
+            &[ItemMutation::Create {
+                temp_id: "root".into(),
+                kind: ItemKind::Folder,
+                title: "Root".into(),
+                properties: Default::default(),
+                file: None,
+            }],
+        )
+        .await
+        .unwrap();
+    let mount = host
+        .initialize_mount(MountOptions {
+            catalog: catalog::MountConfig {
+                mount_id: id(),
+                space,
+                root_item_id: root.created_items["root"].clone(),
+                max_realized_entries: 1000,
+            },
+            cache: Default::default(),
+            writeback: weft_writeback::Limits {
+                max_dirty_bytes: 4 * 1024 * 1024,
+                max_sessions: 16,
+                max_operations_per_session: 128,
+            },
+            uid: 501,
+            gid: 20,
+            volume_name: "Registry contract".into(),
+            remote: None,
+        })
+        .await
+        .unwrap();
+    (temporary, host, mount)
+}
+
+fn request(mount: &str, step: u64) -> wire::BeginCallbackRequest {
+    wire::BeginCallbackRequest {
+        session: wire::MountSession {
+            mount_id: mount.into(),
+            session_id: id(),
+        },
+        reply_id: id(),
+        ticket: wire::CallbackTicket {
+            session_id: id(),
+            operation_id: id(),
+            step,
+            direction: wire::CallbackDirection::Forward,
+        },
+        actual: wire::ActualCallback::Remove {
+            file_id: 11,
+            parent: 2,
+            name: "actual".into(),
+        },
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sql_failure_is_replayable_until_independent_native_completion() {
+    let (_temporary, host, mount) = host().await;
+    let inner = &mount.inner;
+    let registry = &inner.callbacks;
+    let begin = request(&inner.options.catalog.mount_id, 1);
+    let (slot, receive) = registry.register(begin.clone(), &inner.publisher).unwrap();
+    let complete = wire::CompleteCallbackRequest {
+        begin: begin.clone(),
+        outcome: wire::NativeReplyOutcome::Replied,
+    };
+    assert!(
+        registry.signal(complete.clone()).is_err(),
+        "no completion before delivery"
+    );
+    let observer = slot.delivery.subscribe();
+    drop(observer);
+    let error = inner
+        .catalog
+        .attributes(
+            &inner.options.catalog.mount_id,
+            catalog::OccurrenceId(u64::MAX / 4),
+        )
+        .await
+        .unwrap_err();
+    let dto = wire::CallbackDelivery::Failed {
+        error: snapshot::error(error.into()),
+    };
+    slot.delivery.send_replace(Some(dto.clone()));
+    let (again, duplicate_receive) = registry.register(begin.clone(), &inner.publisher).unwrap();
+    assert!(Arc::ptr_eq(&slot, &again));
+    assert!(
+        duplicate_receive.is_none(),
+        "replay cannot enter the SQL lane again"
+    );
+    assert_eq!(*again.delivery.borrow(), Some(dto));
+    let mut changed = begin.clone();
+    changed.actual = wire::ActualCallback::Remove {
+        file_id: 12,
+        parent: 2,
+        name: "actual".into(),
+    };
+    assert!(registry.register(changed, &inner.publisher).is_err());
+
+    let receive = receive.unwrap();
+    let finished = slot.clone();
+    registry.tasks.spawn(async move {
+        let result = receive.await.unwrap().map_err(Error::from);
+        finished.done.send_replace(Some(result));
+        finished.drained.store(true, Ordering::Release);
+    });
+    assert!(
+        registry.pending(),
+        "dropping Begin's observer is not a reply"
+    );
+    // The ordinary snapshot lane is deliberately held. Complete only signals
+    // the registry and joins its already-owned waiter, including SQL Err replies.
+    let ordinary = inner.snapshots.lock().await;
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        inner.complete_callback(complete.clone()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    inner.complete_callback(complete).await.unwrap();
+    drop(ordinary);
+    assert!(!registry.pending());
+    registry.drain().await;
+    host.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_failure_and_exact_process_exit_retain_the_reply_slots() {
+    let (_temporary, host, mount) = host().await;
+    let inner = &mount.inner;
+    let begin = request(&inner.options.catalog.mount_id, 1);
+    let (slot, receive) = inner
+        .callbacks
+        .register(begin.clone(), &inner.publisher)
+        .unwrap();
+    slot.delivery
+        .send_replace(Some(wire::CallbackDelivery::Failed {
+            error: wire::MountError::new(wire::FailureCode::NotFound, "SQL item missing"),
+        }));
+    let completion = wire::CompleteCallbackRequest {
+        begin: begin.clone(),
+        outcome: wire::NativeReplyOutcome::Failed {
+            error: wire::MountError::new(wire::FailureCode::Io, "native reply failed"),
+        },
+    };
+    let receive = receive.unwrap();
+    let finished = slot.clone();
+    inner.callbacks.tasks.spawn(async move {
+        let result = receive.await.unwrap().map_err(Error::from);
+        finished.done.send_replace(Some(result));
+        finished.drained.store(true, Ordering::Release);
+    });
+    assert!(inner.complete_callback(completion.clone()).await.is_err());
+    assert!(inner.complete_callback(completion).await.is_err());
+    assert!(matches!(mount.wait_failure().await, Error::Native(_)));
+    assert!(
+        inner
+            .callbacks
+            .register(begin, &inner.publisher)
+            .unwrap()
+            .1
+            .is_none()
+    );
+    assert!(host.close().await.is_err());
+    assert!(host.close().await.is_err());
+
+    // ProcessWatch supplies the evidence in production; this component checks
+    // that a different public session can never settle somebody else's sender.
+    let registry = Registry::new();
+    let request = request(&inner.options.catalog.mount_id, 2);
+    let (slot, receive) = registry
+        .register(request.clone(), &inner.publisher)
+        .unwrap();
+    let mut receive = receive.unwrap();
+    registry.process_exited(&wire::MountSession {
+        session_id: id(),
+        ..request.session.clone()
+    });
+    assert!(matches!(
+        receive.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    registry.process_exited(&request.session);
+    assert!(matches!(
+        receive.await.unwrap(),
+        Err(publisher::Error::ReplyLost)
+    ));
+    assert!(matches!(
+        slot.reply.lock().unwrap().outcome,
+        Some(wire::NativeReplyOutcome::Failed { .. })
+    ));
+    assert!(
+        !slot.drained.load(Ordering::Acquire),
+        "exit does not pretend Task.wait has returned"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outstanding_replies_keep_the_bounded_slot_even_without_observers() {
+    let (_temporary, host, mount) = host().await;
+    let registry = Registry::new();
+    let mut receivers = Vec::new();
+    for step in 1..=MAX_ACTIVE {
+        let (_, receive) = registry
+            .register(
+                request(&mount.inner.options.catalog.mount_id, step as u64),
+                &mount.inner.publisher,
+            )
+            .unwrap();
+        receivers.push(receive.unwrap());
+    }
+    assert!(matches!(
+        registry.register(
+            request(&mount.inner.options.catalog.mount_id, 100),
+            &mount.inner.publisher
+        ),
+        Err(Error::Capacity)
+    ));
+    assert_eq!(registry.state.lock().unwrap().slots.len(), MAX_ACTIVE);
+    drop(receivers);
+    assert!(
+        registry.pending(),
+        "receiver loss cannot discharge native ownership"
+    );
+    assert!(matches!(
+        registry.register(
+            request(&mount.inner.options.catalog.mount_id, 101),
+            &mount.inner.publisher
+        ),
+        Err(Error::Capacity)
+    ));
+    host.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admission_error_still_waits_for_the_native_error_block() {
+    let (_temporary, host, mount) = host().await;
+    let inner = &mount.inner;
+    let begin = request(&inner.options.catalog.mount_id, 1);
+    let (slot, receive) = inner
+        .callbacks
+        .register(begin.clone(), &inner.publisher)
+        .unwrap();
+    // This is the real unmounted publisher's typed admission rejection, not a
+    // fake mounted callback or manually successful catalog transaction.
+    inner.start_callback(slot.clone(), receive.unwrap());
+    let mut done = slot.done.subscribe();
+    while done.borrow_and_update().is_none() {
+        done.changed().await.unwrap();
+    }
+    assert!(matches!(
+        *slot.delivery.borrow(),
+        Some(wire::CallbackDelivery::Failed { .. })
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), inner.callbacks.drain())
+            .await
+            .is_err(),
+        "Task.wait error is not evidence that the native error block returned"
+    );
+    assert!(
+        inner
+            .complete_callback(wire::CompleteCallbackRequest {
+                begin,
+                outcome: wire::NativeReplyOutcome::Replied,
+            })
+            .await
+            .is_err()
+    );
+    inner.callbacks.drain().await;
+    host.close().await.unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exact_native_token_survives_old_reclaim_and_closing_ordinary_lane() {
+    use wire::MountService;
+    let (_temporary, host, mount) = host().await;
+    let mount_id = mount.inner.options.catalog.mount_id.clone();
+    let info = mount
+        .bootstrap(wire::BootstrapRequest {
+            mount_id: mount_id.clone(),
+            process: super::super::extension_process_identity(std::process::id(), id()).unwrap(),
+        })
+        .await
+        .unwrap();
+    assert!(info.root.retain_id.is_none());
+    assert_eq!(mount.inner.active.stats().leases, 1, "one session root pin");
+    let old = mount.get_root(mount_id.clone()).await.unwrap();
+    let new = mount.get_root(mount_id).await.unwrap();
+    let old_token = old.retain_id.unwrap();
+    let new_token = new.retain_id.unwrap();
+    assert_ne!(old_token, new_token);
+    assert_eq!(mount.inner.active.stats().leases, 3);
+    let request = wire::ReclaimRequest {
+        target: wire::ItemRequest {
+            session: info.session.clone(),
+            item: old.entry.identity(),
+        },
+        retain_id: old_token,
+    };
+    let ordinary = mount.inner.snapshots.lock().await;
+    let closing = mount.inner.begin_close();
+    tokio::time::timeout(Duration::from_secs(2), mount.reclaim(request.clone()))
+        .await
+        .unwrap()
+        .unwrap();
+    mount.reclaim(request).await.unwrap();
+    assert!(mount.inner.items.lock().unwrap().contains_key(&new_token));
+    assert_eq!(mount.inner.active.stats().leases, 2);
+    let mut wrong = wire::ReclaimRequest {
+        target: wire::ItemRequest {
+            session: info.session.clone(),
+            item: new.entry.identity(),
+        },
+        retain_id: new_token.clone(),
+    };
+    wrong.target.item.file_id += 1;
+    assert!(mount.reclaim(wrong).await.is_err());
+    assert!(mount.inner.items.lock().unwrap().contains_key(&new_token));
+    drop(ordinary);
+    mount.detach(info.session).await.unwrap();
+    closing.await.unwrap();
+    assert_eq!(mount.inner.active.stats().leases, 0);
+    host.close().await.unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reproject_retirement_delivers_the_actual_tombstone_not_the_receipt_inode() {
+    use weft_storage::items::{ItemOrderTarget, ItemRef};
+    use wire::MountService;
+    let (temporary, host, mount) = host().await;
+    let inner = &mount.inner;
+    let mount_id = &inner.options.catalog.mount_id;
+    let info = mount
+        .bootstrap(wire::BootstrapRequest {
+            mount_id: mount_id.clone(),
+            process: super::super::extension_process_identity(std::process::id(), id()).unwrap(),
+        })
+        .await
+        .unwrap();
+    let a = inner
+        .catalog
+        .create(
+            &inner.store,
+            &catalog::CreateEntry {
+                operation_id: id(),
+                mount_id: mount_id.clone(),
+                parent: catalog::OccurrenceId::ROOT,
+                name: "A".into(),
+                kind: catalog::EntryKind::Directory,
+                file: None,
+                attributes: Default::default(),
+            },
+        )
+        .await
+        .unwrap()
+        .entry;
+    let b = inner
+        .catalog
+        .create(
+            &inner.store,
+            &catalog::CreateEntry {
+                operation_id: id(),
+                mount_id: mount_id.clone(),
+                parent: a.occurrence_id,
+                name: "B".into(),
+                kind: catalog::EntryKind::Directory,
+                file: None,
+                attributes: Default::default(),
+            },
+        )
+        .await
+        .unwrap()
+        .entry;
+    inner
+        .store
+        .item_mutate(
+            &inner.options.catalog.space,
+            &id(),
+            None,
+            &[ItemMutation::Link {
+                temp_id: "back".into(),
+                parent: ItemRef::Id(b.canonical_item_id.clone()),
+                child: ItemRef::Id(a.canonical_item_id.clone()),
+                name: "back".into(),
+                properties: Default::default(),
+                order: ItemOrderTarget::End,
+            }],
+        )
+        .await
+        .unwrap();
+    let back = inner
+        .catalog
+        .lookup(mount_id, b.occurrence_id, "back")
+        .await
+        .unwrap();
+    assert_eq!(back.kind, catalog::EntryKind::CycleLink);
+    let disk = temporary.path().join("projection");
+    std::fs::create_dir_all(disk.join("A/B")).unwrap();
+    std::os::unix::fs::symlink(back.link_target.as_ref().unwrap(), disk.join("A/B/back")).unwrap();
+    inner
+        .catalog
+        .rename(
+            &inner.store,
+            &catalog::RenameEntry {
+                operation_id: id(),
+                mount_id: mount_id.clone(),
+                source: b.stamp(),
+                destination_parent: catalog::OccurrenceId::ROOT,
+                name: "B".into(),
+                replace: None,
+            },
+        )
+        .await
+        .unwrap();
+    std::fs::rename(disk.join("A/B"), disk.join("B")).unwrap();
+    let desired = inner
+        .catalog
+        .desired(mount_id, b.occurrence_id, back.entry_id.as_ref().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(desired.kind, catalog::EntryKind::Directory);
+    let state = inner
+        .store
+        .item_state(&inner.options.catalog.space)
+        .await
+        .unwrap();
+    let plan = catalog::PublicationIntent {
+        mount_id: mount_id.clone(),
+        operation_id: id(),
+        cursor: catalog::CatalogCursor {
+            epoch: state.epoch,
+            through: state.change_head,
+        },
+        change: catalog::PublicationChange::Reproject {
+            expected: back.stamp(),
+            desired,
+            replace: None,
+        },
+    };
+    let stage = inner.catalog.prepare_staged(&plan).await.unwrap();
+    let new = &stage.temporary;
+    let old = stage.old_temporary.as_ref().unwrap();
+    // Actual local namespace operations plus catalog transactions exercise the
+    // DTO composition. No FSKit handler, P16 Gate or OS attach is synthesized.
+    std::fs::create_dir(disk.join("B").join(&new.name)).unwrap();
+    inner
+        .catalog
+        .publication_callback(
+            mount_id,
+            &plan.operation_id,
+            &catalog::PublicationCallback::Create {
+                parent: new.parent,
+                name: new.name.clone(),
+                kind: new.kind,
+                link_target: new.link_target.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    std::fs::rename(disk.join("B/back"), disk.join("B").join(&old.name)).unwrap();
+    inner
+        .catalog
+        .publication_callback(
+            mount_id,
+            &plan.operation_id,
+            &catalog::PublicationCallback::Rename {
+                file_id: back.file_id,
+                source_parent: back.parent,
+                source_name: back.name.clone(),
+                destination_parent: old.parent,
+                destination_name: old.name.clone(),
+                over_file_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    std::fs::rename(disk.join("B").join(&new.name), disk.join("B/back")).unwrap();
+    inner
+        .catalog
+        .publication_callback(
+            mount_id,
+            &plan.operation_id,
+            &catalog::PublicationCallback::Rename {
+                file_id: new.file_id,
+                source_parent: new.parent,
+                source_name: new.name.clone(),
+                destination_parent: back.parent,
+                destination_name: back.name.clone(),
+                over_file_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    std::fs::remove_file(disk.join("B").join(&old.name)).unwrap();
+    let actual = wire::ActualCallback::Remove {
+        file_id: old.file_id.0,
+        parent: old.parent.0,
+        name: old.name.clone(),
+    };
+    let sql = inner
+        .catalog
+        .publication_callback(mount_id, &plan.operation_id, &actual_in(&actual))
+        .await
+        .unwrap();
+    assert_eq!(sql.entry.as_ref().unwrap().file_id, new.file_id);
+    let dto = inner.callback_delivery(&actual, sql).await.unwrap();
+    let wire::CallbackDelivery::Applied {
+        entry,
+        mutation,
+        receipt,
+    } = dto
+    else {
+        panic!("actual SQL succeeded")
+    };
+    let published = entry.unwrap();
+    assert_eq!(published.entry.file_id, new.file_id.0);
+    assert!(published.retain_id.is_none());
+    assert_eq!(mutation.item.entry.file_id, old.file_id.0);
+    assert!(!mutation.item.entry.present);
+    assert!(mutation.item.retain_id.is_some());
+    assert_eq!(receipt.unwrap().file_id, new.file_id.0);
+    mount.detach(info.session).await.unwrap();
+    host.close().await.unwrap();
+}

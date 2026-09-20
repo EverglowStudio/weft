@@ -1,0 +1,723 @@
+use super::{Inner, MountHost, NativeSession, process, refresh, snapshot};
+use crate::{Error, Result};
+use futures::{FutureExt, future::BoxFuture};
+use std::{
+    fs::{File, OpenOptions},
+    os::unix::fs::OpenOptionsExt,
+    path::PathBuf,
+    sync::Arc,
+};
+use weft_mount_bridge::{self as wire, MountFuture, MountService};
+use weft_mount_catalog as catalog;
+
+fn call<T, F>(
+    inner: Arc<Inner>,
+    session: Option<wire::MountSession>,
+    work: F,
+) -> MountFuture<'static, T>
+where
+    T: Send + 'static,
+    F: FnOnce(Arc<Inner>) -> BoxFuture<'static, Result<T>> + Send + 'static,
+{
+    async move { inner.owned(session, work).await.map_err(snapshot::error) }.boxed()
+}
+
+impl MountHost {
+    /// Attach after the caller's OS mount command and mount-table check succeed.
+    /// Reuse the ready native process registered by Bootstrap and the strict
+    /// Attach path, returning the same public native session in MountInfo.
+    pub async fn attach_mounted(&self, path: PathBuf) -> Result<wire::MountInfo> {
+        self.inner
+            .owned(None, move |inner| {
+                async move {
+                    let request = {
+                        let admission = inner.admission.lock().expect("mount admission");
+                        if admission.closing {
+                            return Err(Error::Closed);
+                        }
+                        let native = admission.session.as_ref().ok_or(Error::Conflict)?;
+                        if !native.ready || native.drained || native.detaching {
+                            return Err(Error::Conflict);
+                        }
+                        wire::AttachRequest {
+                            mount_id: native.session.mount_id.clone(),
+                            path: path
+                                .into_os_string()
+                                .into_string()
+                                .map_err(|_| Error::Invalid("UTF-8 mount path required"))?,
+                            process: native.process.clone(),
+                        }
+                    };
+                    inner.attach(request).await
+                }
+                .boxed()
+            })
+            .await
+    }
+}
+
+impl Inner {
+    async fn info(&self, session: wire::MountSession) -> Result<wire::MountInfo> {
+        let root = self.root_snapshot(false).await?;
+        let path = self.root.clone();
+        let statistics = tokio::task::spawn_blocking(move || process::statistics(&path)).await??;
+        Ok(wire::MountInfo {
+            session,
+            root,
+            volume_uuid: self.options.catalog.mount_id.clone(),
+            volume_name: self.options.volume_name.clone(),
+            statistics,
+        })
+    }
+
+    async fn root_snapshot(&self, native_delivery: bool) -> Result<wire::Snapshot> {
+        if native_delivery {
+            let admission = self.admission.lock().expect("mount admission");
+            if admission
+                .session
+                .as_ref()
+                .is_none_or(|native| native.drained)
+            {
+                return Err(Error::Stale);
+            }
+        }
+        let mut order = self.snapshots.lock().await;
+        let root = self
+            .catalog
+            .get(&self.options.catalog.mount_id, catalog::OccurrenceId::ROOT)
+            .await?;
+        {
+            let mut pin = self.root_pin.lock().expect("session root");
+            if pin.is_none() {
+                *pin = Some(self.active.retain(root.clone())?);
+            }
+        }
+        let mut snapshot = self
+            .snapshot(catalog::OccurrenceId::ROOT.0, &mut order)
+            .await?;
+        if native_delivery {
+            snapshot.retain_id = Some(self.retain_item(root)?);
+        }
+        Ok(snapshot)
+    }
+
+    async fn bootstrap(
+        self: Arc<Self>,
+        request: wire::BootstrapRequest,
+    ) -> Result<wire::MountInfo> {
+        if request.mount_id != self.options.catalog.mount_id {
+            return Err(Error::Conflict);
+        }
+        let _lifecycle = self.lifecycle.lock().await;
+        let existing = {
+            let admission = self.admission.lock().expect("mount admission");
+            match &admission.session {
+                Some(native) if native.process == request.process && !native.drained => {
+                    Some(native.session.clone())
+                }
+                Some(_) => return Err(Error::Conflict),
+                None => None,
+            }
+        };
+        if let Some(session) = existing {
+            return self.info(session).await;
+        }
+        let identity = request.process.clone();
+        let watcher =
+            tokio::task::spawn_blocking(move || process::ProcessWatch::register(&identity))
+                .await??;
+        let session = wire::MountSession {
+            mount_id: request.mount_id,
+            session_id: uuid::Uuid::new_v4().to_string(),
+        };
+        {
+            let mut admission = self.admission.lock().expect("mount admission");
+            if admission.closing {
+                return Err(Error::Closed);
+            }
+            admission.session = Some(NativeSession {
+                session: session.clone(),
+                process: request.process,
+                ready: false,
+                attached: None,
+                path: None,
+                drained: false,
+                detaching: false,
+            });
+        }
+        let inner = self.clone();
+        let observed = session.clone();
+        self.supervisor.spawn(async move {
+            tokio::select! {
+                biased;
+                _ = inner.process_stop.cancelled() => {},
+                result = watcher.wait_exited() => {
+                    match result {
+                        Ok(()) => {
+                            let lost = {
+                                let mut admission = inner.admission.lock().expect("mount admission");
+                                if let Some(native) = admission.session.as_mut().filter(|native| native.session == observed) {
+                                    let lost = !native.detaching || inner.callbacks.pending();
+                                    native.drained = true;
+                                    // Hold the same admission gate used by Begin so no
+                                    // callback can enter after all pending senders fail.
+                                    inner.callbacks.process_exited(&observed);
+                                    lost
+                                } else { false }
+                            };
+                            if lost { inner.fail(weft_mount_publisher::Error::ReplyLost.into()); }
+                            inner.native_changed.notify_waiters();
+                        }
+                        Err(error) => inner.fail(error),
+                    }
+                }
+            }
+        });
+        self.info(session).await
+    }
+
+    async fn attach(self: Arc<Self>, request: wire::AttachRequest) -> Result<wire::MountInfo> {
+        if request.mount_id != self.options.catalog.mount_id {
+            return Err(Error::Conflict);
+        }
+        let _lifecycle = self.lifecycle.lock().await;
+        let path = PathBuf::from(request.path);
+        let (session, attached) = {
+            let gate = self.admission.lock().expect("mount admission");
+            let native = gate.session.as_ref().ok_or(Error::Conflict)?;
+            if native.process != request.process || !native.ready || native.drained {
+                return Err(Error::Conflict);
+            }
+            if native.path.as_ref().is_some_and(|old| old != &path) {
+                return Err(Error::Conflict);
+            }
+            (native.session.clone(), native.attached.is_some())
+        };
+        if !attached {
+            let mount_path = path.clone();
+            tokio::task::spawn_blocking(move || process::verify_mount(&mount_path)).await??;
+            // No catalog/snapshot/admission mutex is held over actual mounted I/O.
+            let mounted = self.publisher.attach(path.clone())?.wait().await?;
+            {
+                let mut gate = self.admission.lock().expect("mount admission");
+                let native = gate.session.as_mut().ok_or(Error::Conflict)?;
+                if native.session != session || native.drained {
+                    return Err(Error::Conflict);
+                }
+                native.attached = Some(mounted);
+                native.path = Some(path);
+            }
+            self.wake.notify_one();
+        }
+        self.info(session).await
+    }
+
+    async fn empty_file(&self) -> Result<weft_storage::items::ItemFile> {
+        let root = self.root.clone();
+        let files = self.files.clone();
+        tokio::task::spawn_blocking(move || {
+            let source = root.join(format!("empty-{}", uuid::Uuid::new_v4()));
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&source)?;
+            let result = file
+                .sync_all()
+                .map_err(Error::from)
+                .and_then(|()| files.import_file(&source).map_err(Error::from));
+            drop(file);
+            let cleanup = std::fs::remove_file(&source)
+                .and_then(|()| File::open(&root)?.sync_all())
+                .map_err(Error::from);
+            let manifest = Error::combine(result, cleanup)?;
+            Ok(weft_storage::items::ItemFile {
+                hash: manifest.hash,
+                size: manifest.size,
+                media_type: "application/octet-stream".into(),
+            })
+        })
+        .await?
+    }
+
+    async fn checked(&self, target: &wire::ItemRequest) -> Result<catalog::Entry> {
+        let entry = self
+            .catalog
+            .get(
+                &self.options.catalog.mount_id,
+                catalog::OccurrenceId(target.item.occurrence_id),
+            )
+            .await?;
+        if entry.file_id.0 != target.item.file_id {
+            return Err(Error::Conflict);
+        }
+        Ok(entry)
+    }
+}
+
+impl MountService for MountHost {
+    fn get_root(&self, mount_id: String) -> MountFuture<'_, wire::Snapshot> {
+        call(self.inner.clone(), None, |inner| {
+            async move {
+                if mount_id != inner.options.catalog.mount_id {
+                    return Err(Error::Conflict);
+                }
+                inner.root_snapshot(true).await
+            }
+            .boxed()
+        })
+    }
+
+    fn bootstrap(&self, request: wire::BootstrapRequest) -> MountFuture<'_, wire::MountInfo> {
+        call(self.inner.clone(), None, |inner| {
+            inner.bootstrap(request).boxed()
+        })
+    }
+
+    fn native_ready(&self, session: wire::MountSession) -> MountFuture<'_, ()> {
+        call(self.inner.clone(), Some(session), |inner| {
+            async move {
+                inner
+                    .admission
+                    .lock()
+                    .expect("mount admission")
+                    .session
+                    .as_mut()
+                    .ok_or(Error::Conflict)?
+                    .ready = true;
+                Ok(())
+            }
+            .boxed()
+        })
+    }
+
+    fn attach(&self, request: wire::AttachRequest) -> MountFuture<'_, wire::MountInfo> {
+        call(self.inner.clone(), None, |inner| {
+            inner.attach(request).boxed()
+        })
+    }
+
+    fn detach(&self, session: wire::MountSession) -> MountFuture<'_, ()> {
+        let inner = self.inner.clone();
+        async move {
+            {
+                let mut admission = inner.admission.lock().expect("mount admission");
+                let native = admission
+                    .session
+                    .as_mut()
+                    .ok_or(Error::Stale)
+                    .map_err(snapshot::error)?;
+                if native.session != session {
+                    return Err(snapshot::error(Error::Stale));
+                }
+                // This endpoint is called only after actual native handler/reply
+                // quiescence. A transport close never calls it implicitly.
+                native.detaching = true;
+            }
+            inner.native_changed.notify_waiters();
+            inner.begin_close().await.map_err(snapshot::error)
+        }
+        .boxed()
+    }
+
+    fn disconnect(&self, session: wire::MountSession) -> MountFuture<'_, ()> {
+        async move {
+            self.inner
+                .check_session(&session, false)
+                .map_err(snapshot::error)?;
+            self.inner.fail(Error::Disconnected);
+            Err(snapshot::error(Error::Disconnected))
+        }
+        .boxed()
+    }
+
+    fn synchronize(&self, session: wire::MountSession) -> MountFuture<'_, ()> {
+        call(self.inner.clone(), Some(session), |inner| {
+            async move {
+                let _order = inner.snapshots.lock().await;
+                // Inspection is queued behind every accepted P15 durable mutation.
+                inner.writeback.list(String::new(), 1)?.wait().await?;
+                Ok(())
+            }
+            .boxed()
+        })
+    }
+
+    fn statistics(&self, session: wire::MountSession) -> MountFuture<'_, wire::VolumeStatistics> {
+        call(self.inner.clone(), Some(session), |inner| {
+            async move {
+                let root = inner.root.clone();
+                tokio::task::spawn_blocking(move || process::statistics(&root)).await?
+            }
+            .boxed()
+        })
+    }
+
+    fn lookup(&self, request: wire::LookupRequest) -> MountFuture<'_, wire::Snapshot> {
+        call(self.inner.clone(), Some(request.session), move |inner| {
+            async move {
+                let mut order = inner.snapshots.lock().await;
+                let entry = inner
+                    .catalog
+                    .lookup(
+                        &inner.options.catalog.mount_id,
+                        catalog::OccurrenceId(request.parent),
+                        &request.name,
+                    )
+                    .await?;
+                let id = entry.occurrence_id.0;
+                let mut snapshot = inner.snapshot(id, &mut order).await?;
+                snapshot.retain_id = Some(inner.retain_item(entry)?);
+                Ok(snapshot)
+            }
+            .boxed()
+        })
+    }
+
+    fn get(&self, request: wire::ItemRequest) -> MountFuture<'_, wire::Snapshot> {
+        call(self.inner.clone(), Some(request.session.clone()), |inner| {
+            async move {
+                let mut order = inner.snapshots.lock().await;
+                inner.checked(&request).await?;
+                inner.snapshot(request.item.occurrence_id, &mut order).await
+            }
+            .boxed()
+        })
+    }
+
+    fn page(&self, request: wire::PageRequest) -> MountFuture<'_, wire::DirectoryPage> {
+        call(self.inner.clone(), Some(request.session), move |inner| {
+            async move {
+                let mut order = inner.snapshots.lock().await;
+                let page = inner
+                    .catalog
+                    .page(
+                        &inner.options.catalog.mount_id,
+                        catalog::OccurrenceId(request.parent),
+                        &request.through,
+                        request.limit,
+                    )
+                    .await?;
+                let mut entries = Vec::with_capacity(page.entries.len());
+                // Enumeration does not retain FSItems; lookup/open own explicit leases.
+                for entry in page.entries {
+                    entries.push(inner.snapshot(entry.occurrence_id.0, &mut order).await?);
+                }
+                inner.wake.notify_one();
+                Ok(wire::DirectoryPage {
+                    entries,
+                    through: page.through,
+                    has_more: page.has_more,
+                })
+            }
+            .boxed()
+        })
+    }
+
+    fn readlink(&self, request: wire::ItemRequest) -> MountFuture<'_, String> {
+        call(self.inner.clone(), Some(request.session.clone()), |inner| {
+            async move {
+                inner
+                    .checked(&request)
+                    .await?
+                    .link_target
+                    .ok_or(Error::Invalid("not a cycle link"))
+            }
+            .boxed()
+        })
+    }
+
+    fn set_attributes(
+        &self,
+        request: wire::SetAttributesRequest,
+    ) -> MountFuture<'_, wire::Snapshot> {
+        call(
+            self.inner.clone(),
+            Some(request.target.session.clone()),
+            |inner| {
+                async move {
+                    let mut order = inner.snapshots.lock().await;
+                    inner.checked(&request.target).await?;
+                    if let Some(size) = request.update.size {
+                        inner
+                            .resize(&request.target.item, request.operation_id.clone(), size)
+                            .await?;
+                    }
+                    let result = inner
+                        .catalog
+                        .set_attributes(&catalog::SetAttributes {
+                            operation_id: request.operation_id,
+                            mount_id: inner.options.catalog.mount_id.clone(),
+                            occurrence_id: catalog::OccurrenceId(request.target.item.occurrence_id),
+                            update: snapshot::update(request.update),
+                        })
+                        .await
+                        .map_err(Error::from);
+                    Error::combine(result, refresh(&inner.owner).await)?;
+                    // An idempotent metadata receipt can be old. Never attach a fresh
+                    // native sequence to that old snapshot; query the current transaction.
+                    inner
+                        .snapshot(request.target.item.occurrence_id, &mut order)
+                        .await
+                }
+                .boxed()
+            },
+        )
+    }
+
+    fn get_xattr(&self, request: wire::XattrRequest) -> MountFuture<'_, Vec<u8>> {
+        call(
+            self.inner.clone(),
+            Some(request.target.session.clone()),
+            |inner| {
+                async move {
+                    inner.checked(&request.target).await?;
+                    Ok(inner
+                        .catalog
+                        .get_xattr(
+                            &inner.options.catalog.mount_id,
+                            catalog::OccurrenceId(request.target.item.occurrence_id),
+                            &request.name,
+                        )
+                        .await?)
+                }
+                .boxed()
+            },
+        )
+    }
+
+    fn list_xattrs(&self, request: wire::ItemRequest) -> MountFuture<'_, Vec<String>> {
+        call(self.inner.clone(), Some(request.session.clone()), |inner| {
+            async move {
+                inner.checked(&request).await?;
+                Ok(inner
+                    .catalog
+                    .list_xattrs(
+                        &inner.options.catalog.mount_id,
+                        catalog::OccurrenceId(request.item.occurrence_id),
+                    )
+                    .await?)
+            }
+            .boxed()
+        })
+    }
+
+    fn set_xattr(&self, request: wire::SetXattrRequest) -> MountFuture<'_, wire::Snapshot> {
+        call(
+            self.inner.clone(),
+            Some(request.target.session.clone()),
+            |inner| {
+                async move {
+                    let mut order = inner.snapshots.lock().await;
+                    inner.checked(&request.target).await?;
+                    let result = inner
+                        .catalog
+                        .set_xattr(&catalog::SetXattr {
+                            operation_id: request.operation_id,
+                            mount_id: inner.options.catalog.mount_id.clone(),
+                            occurrence_id: catalog::OccurrenceId(request.target.item.occurrence_id),
+                            name: request.name,
+                            value: request.value,
+                            policy: match request.policy {
+                                wire::XattrPolicy::Upsert => catalog::XattrPolicy::Upsert,
+                                wire::XattrPolicy::Create => catalog::XattrPolicy::Create,
+                                wire::XattrPolicy::Replace => catalog::XattrPolicy::Replace,
+                                wire::XattrPolicy::Delete => catalog::XattrPolicy::Delete,
+                            },
+                        })
+                        .await
+                        .map_err(Error::from);
+                    Error::combine(result, refresh(&inner.owner).await)?;
+                    inner
+                        .snapshot(request.target.item.occurrence_id, &mut order)
+                        .await
+                }
+                .boxed()
+            },
+        )
+    }
+
+    fn open(&self, request: wire::OpenRequest) -> MountFuture<'_, wire::OpenedHandle> {
+        call(
+            self.inner.clone(),
+            Some(request.target.session.clone()),
+            |inner| async move { inner.open_handle(request).await }.boxed(),
+        )
+    }
+    fn read(&self, request: wire::ReadRequest) -> MountFuture<'_, wire::ReadResult> {
+        call(
+            self.inner.clone(),
+            Some(request.handle.session.clone()),
+            |inner| async move { inner.read_handle(request).await }.boxed(),
+        )
+    }
+    fn write(&self, request: wire::WriteRequest) -> MountFuture<'_, wire::WriteResult> {
+        call(
+            self.inner.clone(),
+            Some(request.handle.session.clone()),
+            |inner| async move { inner.write_handle(request).await }.boxed(),
+        )
+    }
+    fn truncate(&self, request: wire::TruncateRequest) -> MountFuture<'_, wire::Snapshot> {
+        call(
+            self.inner.clone(),
+            Some(request.handle.session.clone()),
+            |inner| async move { inner.truncate_handle(request).await }.boxed(),
+        )
+    }
+    fn flush(&self, request: wire::HandleRequest) -> MountFuture<'_, wire::Snapshot> {
+        call(self.inner.clone(), Some(request.session.clone()), |inner| {
+            async move { inner.flush_handle(request).await }.boxed()
+        })
+    }
+    fn close(&self, request: wire::HandleRequest) -> MountFuture<'_, ()> {
+        call(self.inner.clone(), Some(request.session.clone()), |inner| {
+            async move { inner.close_handle(request).await }.boxed()
+        })
+    }
+
+    fn reclaim(&self, request: wire::ReclaimRequest) -> MountFuture<'_, ()> {
+        async move { self.inner.reclaim(request).map_err(snapshot::error) }.boxed()
+    }
+
+    fn create(&self, request: wire::CreateRequest) -> MountFuture<'_, wire::MutationResult> {
+        call(self.inner.clone(), Some(request.session), move |inner| {
+            async move {
+                let mut order = inner.snapshots.lock().await;
+                if request.attributes.size.is_some_and(|size| size != 0) {
+                    return Err(Error::Invalid("creation requires empty bytes"));
+                }
+                let kind = snapshot::kind(&request.kind);
+                let file = if kind == catalog::EntryKind::File {
+                    Some(inner.empty_file().await?)
+                } else {
+                    None
+                };
+                let result = inner
+                    .catalog
+                    .create(
+                        &inner.store,
+                        &catalog::CreateEntry {
+                            operation_id: request.operation_id,
+                            mount_id: inner.options.catalog.mount_id.clone(),
+                            parent: catalog::OccurrenceId(request.parent),
+                            name: request.name,
+                            kind,
+                            file,
+                            attributes: snapshot::update(request.attributes),
+                        },
+                    )
+                    .await
+                    .map_err(Error::from);
+                let receipt = Error::combine(result, refresh(&inner.owner).await)?;
+                inner
+                    .mutation(receipt.entry, request.parent, None, None, &mut order)
+                    .await
+            }
+            .boxed()
+        })
+    }
+
+    fn rename(&self, request: wire::RenameRequest) -> MountFuture<'_, wire::MutationResult> {
+        call(self.inner.clone(), Some(request.session), move |inner| {
+            async move {
+                let mut order = inner.snapshots.lock().await;
+                let old = inner
+                    .catalog
+                    .get(
+                        &inner.options.catalog.mount_id,
+                        catalog::OccurrenceId(request.source.occurrence_id),
+                    )
+                    .await?;
+                let over = request.replace.as_ref().map(|stamp| stamp.occurrence_id);
+                let destination = request.destination_parent;
+                let result = inner
+                    .catalog
+                    .rename(
+                        &inner.store,
+                        &catalog::RenameEntry {
+                            operation_id: request.operation_id,
+                            mount_id: inner.options.catalog.mount_id.clone(),
+                            source: snapshot::stamp(request.source),
+                            destination_parent: catalog::OccurrenceId(destination),
+                            name: request.name,
+                            replace: request.replace.map(snapshot::stamp),
+                        },
+                    )
+                    .await
+                    .map_err(Error::from);
+                let receipt = Error::combine(result, refresh(&inner.owner).await)?;
+                inner
+                    .mutation(
+                        receipt.entry,
+                        old.parent.0,
+                        Some(destination),
+                        over,
+                        &mut order,
+                    )
+                    .await
+            }
+            .boxed()
+        })
+    }
+
+    fn remove(&self, request: wire::RemoveRequest) -> MountFuture<'_, wire::MutationResult> {
+        call(self.inner.clone(), Some(request.session), |inner| {
+            async move {
+                let mut order = inner.snapshots.lock().await;
+                let result = inner
+                    .catalog
+                    .unlink(
+                        &inner.store,
+                        &catalog::UnlinkEntry {
+                            operation_id: request.operation_id,
+                            mount_id: inner.options.catalog.mount_id.clone(),
+                            expected: snapshot::stamp(request.expected),
+                        },
+                    )
+                    .await
+                    .map_err(Error::from);
+                let receipt = Error::combine(result, refresh(&inner.owner).await)?;
+                let parent = receipt.entry.parent.0;
+                inner
+                    .mutation(receipt.entry, parent, None, None, &mut order)
+                    .await
+            }
+            .boxed()
+        })
+    }
+
+    fn capture_callback(
+        &self,
+        request: wire::CaptureCallbackRequest,
+    ) -> MountFuture<'_, Option<wire::CallbackTicket>> {
+        async move { self.inner.capture(request).map_err(snapshot::error) }.boxed()
+    }
+    fn callback_ticket(
+        &self,
+        request: wire::CallbackTicketRequest,
+    ) -> MountFuture<'_, wire::CallbackTicket> {
+        async move { self.inner.ticket(request).map_err(snapshot::error) }.boxed()
+    }
+    fn begin_callback(
+        &self,
+        request: wire::BeginCallbackRequest,
+    ) -> MountFuture<'_, wire::CallbackDelivery> {
+        async move {
+            self.inner
+                .begin_callback(request)
+                .await
+                .map_err(snapshot::error)
+        }
+        .boxed()
+    }
+    fn complete_callback(&self, request: wire::CompleteCallbackRequest) -> MountFuture<'_, ()> {
+        async move {
+            self.inner
+                .complete_callback(request)
+                .await
+                .map_err(snapshot::error)
+        }
+        .boxed()
+    }
+}

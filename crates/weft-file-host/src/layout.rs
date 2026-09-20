@@ -78,6 +78,20 @@ impl Layout {
     pub fn release(&self) {
         self.lock.lock().expect("host lock").take();
     }
+    pub fn mount_paths(&self, initialize: bool) -> Result<(PathBuf, PathBuf)> {
+        let cache = self.root.join("mount-cache");
+        let dirty = self.root.join("mount-dirty");
+        for (path, marker) in [(&cache, "format"), (&dirty, "owner.json")] {
+            if initialize {
+                DirBuilder::new().mode(0o700).create(path)?;
+            }
+            private_directory(path)?;
+            if !initialize && !fs::symlink_metadata(path.join(marker))?.is_file() {
+                return Err(Error::Invalid("existing mount storage required"));
+            }
+        }
+        Ok((cache, dirty))
+    }
     pub fn bind(&self, name: &str) -> Result<tokio::net::UnixListener> {
         if name.is_empty()
             || name.len() > 32

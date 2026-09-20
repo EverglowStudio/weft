@@ -1,10 +1,11 @@
 //! Native ownership of the existing file, ingest, plugin, logging and Item services.
 //! Product identities and account/route policy remain in the caller.
 #![cfg(unix)]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod error;
 mod layout;
+pub mod mount;
 mod reads;
 
 pub use error::{Error, Result};
@@ -55,6 +56,9 @@ struct Services {
     files: Option<Arc<ManagedFiles>>,
     plugins: Option<Arc<Host>>,
     ingest: Option<Arc<IngestRuntime>>,
+    file_store: Option<weft_core::files::FileStore>,
+    mount: Mutex<Option<mount::Opening>>,
+    mount_failure: tokio::sync::watch::Sender<Option<Error>>,
 }
 impl Default for Services {
     fn default() -> Self {
@@ -69,6 +73,9 @@ impl Default for Services {
             files: None,
             plugins: None,
             ingest: None,
+            file_store: None,
+            mount: Mutex::new(None),
+            mount_failure: tokio::sync::watch::channel(None).0,
         }
     }
 }
@@ -169,6 +176,7 @@ impl FileHost {
             error = owner.item_file_worker_failure() => error.into(),
             error = owner.route_worker_failure() => error.into(),
             error = self.read_failure() => error,
+            error = mount::wait_failure(&self.services) => error,
             result = logs.wait_stopped() => result.err().map(Error::from).unwrap_or(Error::Closed),
             _ = stop.cancelled() => Error::Closed,
         }
@@ -240,8 +248,9 @@ impl FileHost {
         *done = Some(completion.clone());
         completion
     }
-    /// Stop product transport/management first. This joins ingest before its Owner,
-    /// closes every remaining service despite errors, then releases the root lock.
+    /// Detach native mount work while its callback transport is still available,
+    /// then stop product transport. This joins all services before their Owner
+    /// and releases the root lock only after actual completion, including errors.
     pub async fn close(&self) -> Result<()> {
         self.start_close().await
     }
@@ -295,6 +304,8 @@ impl Services {
         let cas = layout.root.join("cas");
         let files =
             tokio::task::spawn_blocking(move || weft_core::files::FileStore::open(cas)).await??;
+        // P15 must share the very same CAS pins and disk writer ownership.
+        self.file_store = Some(files.clone());
         owner.attach_files(files)?;
         self.files = Some(owner.files()?);
         self.plugins = Some(Arc::new(Host::new()));
@@ -326,10 +337,17 @@ impl Services {
     }
     async fn close(&self) -> Result<()> {
         let mut result = Ok(());
+        let opening = self.mount.lock().expect("mount initialization").clone();
+        if let Some(opening) = opening {
+            result = match opening.await {
+                Ok(mount) => mount.close().await,
+                Err(error) => Err(error),
+            };
+        }
         self.read_tasks.close();
         self.read_tasks.wait().await;
         if let Some(error) = self.read_failure.borrow().clone() {
-            result = Err(error);
+            result = Error::combine(result, Err(error));
         }
         if let Some(ingest) = &self.ingest {
             result = Error::combine(result, ingest.close().await.map_err(Error::from));

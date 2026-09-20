@@ -1,0 +1,230 @@
+import Darwin
+import FSKit
+import Foundation
+import os
+import WeftMountBridge
+
+final class WeftVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler,
+                        FSVolume.DataCacheHandler, FSVolume.XattrHandler {
+    let bridge: MountBridge
+    let items: WeftItems
+    let callbacks = NativeCallbacks()
+    private let log = Logger(subsystem: "studio.everglow.weft.fskit", category: "Lifecycle")
+
+    init(bridge: MountBridge, info: MountInfo) throws {
+        let uuid = try required(UUID(uuidString: info.volumeUuid))
+        self.bridge = bridge
+        self.items = WeftItems(bridge)
+        // Bootstrap's root is descriptive and has no native retain token.
+        // The host's session-root pin is independent of any OS root FSItem.
+        super.init(volumeID: FSVolume.Identifier(uuid: uuid), volumeName: FSFileName(string: info.volumeName))
+    }
+
+    func native(_ item: FSItem) throws -> WeftItem { try required(item as? WeftItem) }
+    func id(_ item: FSItem) throws -> UInt64 { try native(item).nativeID }
+
+    var maximumLinkCount: Int { Int(UInt32.max) }
+    var maximumNameLength: Int { 255 }
+    var restrictsOwnershipChanges: Bool { true }
+    var truncatesLongNames: Bool { false }
+    // This is the Rust/SQL representation bound, not a capacity measurement.
+    var maximumFileSize: UInt64 { UInt64(Int64.max) }
+    var maximumFileSizeInBits: Int { 63 }
+    var maximumXattrSize: Int { 64 * 1024 }
+    var enableOpenUnlinkEmulation: Bool { false }
+    var supportedVolumeCapabilities: FSVolume.SupportedCapabilities {
+        let capabilities = FSVolume.SupportedCapabilities()
+        capabilities.supports64BitObjectIDs = true
+        capabilities.supportsHardLinks = false
+        capabilities.supportsSymbolicLinks = true
+        capabilities.supportsSparseFiles = true
+        capabilities.supportsHiddenFiles = true
+        capabilities.supportsPersistentObjectIDs = false
+        capabilities.caseFormat = .sensitive
+        return capabilities
+    }
+
+    var volumeStatistics: FSStatFSResult {
+        let source = bridge.cachedStatistics()
+        let result = FSStatFSResult(fileSystemTypeName: "weftfs")
+        result.blockSize = Int(source.blockSize)
+        result.ioSize = 256 * 1024
+        result.totalBytes = source.totalBytes
+        result.freeBytes = source.freeBytes
+        result.availableBytes = source.availableBytes
+        result.usedBytes = source.totalBytes >= source.freeBytes ? source.totalBytes - source.freeBytes : 0
+        if source.blockSize > 0 {
+            result.totalBlocks = source.totalBytes / UInt64(source.blockSize)
+            result.freeBlocks = source.freeBytes / UInt64(source.blockSize)
+            result.availableBlocks = source.availableBytes / UInt64(source.blockSize)
+            result.usedBlocks = result.usedBytes / UInt64(source.blockSize)
+        }
+        result.totalFiles = source.totalFiles
+        result.freeFiles = source.freeFiles
+        return result
+    }
+
+    func activateVolume(options: FSTaskOptions, replyHandler: @escaping (FSActivateResult?, Error?) -> Void) {
+        let lease: NativeCallbackLease
+        do { lease = try callbacks.admit() }
+        catch { replyHandler(nil, nativeError(error)); return }
+        Task {
+            defer { lease.finish() }
+            var completion = NativeReplyCompletion()
+            do {
+                let snapshot = try await bridge.rootItem()
+                completion = items.deliver(snapshot,
+                    make: { item, _ in try required(FSActivateResult(rootItem: required(item))) }, reply: replyHandler)
+            } catch { replyHandler(nil, nativeError(error)) }
+            await finishNativeReply(completion)
+        }
+    }
+
+    func mount(options: FSTaskOptions) async throws {
+        do { try await bridge.nativeReady() }
+        catch { throw nativeError(error) }
+        // Only the external host can attach after the actual OS mount succeeds.
+    }
+
+    func synchronize(flags: FSSyncFlags) async throws {
+        do { try await bridge.synchronize() }
+        catch { throw nativeError(error) }
+    }
+
+    func unmount() async {
+        callbacks.stopOrdinary()
+        await callbacks.drain()
+        do {
+            try await bridge.detach()
+            await callbacks.drain()
+        }
+        catch {
+            // This SDK callback is nonthrowing. Rust retains the first typed
+            // close failure; neither this callback nor a timeout proves drain.
+            log.error("Unmount drain failed; inspect the library host's typed close result")
+        }
+    }
+
+    func deactivateVolume(options: FSDeactivateOptions) async throws {
+        // FSKit performs sync/unmount/reclaim before deactivation. Avoid new I/O.
+    }
+
+    func recordCloseFailure() {
+        log.error("File close failed; inspect the library host's typed close result")
+    }
+
+    func drainNativeRetains() async {
+        do { try await bridge.drainNativeRetains() }
+        catch {
+            // The block has already replied. Rust retains the typed cleanup
+            // failure; a second reply cannot undo that delivered OS result.
+            log.error("Native retain drain failed; inspect the library host's typed close result")
+        }
+    }
+
+    private func finishNativeReply(_ completion: NativeReplyCompletion) async {
+        do { try await completion.reclaim(using: bridge) }
+        catch { log.error("Native rollback reclaim failed; inspect the library host's typed close result") }
+        // Drain even if reclaim failed. Do not wait for future OS reclaims or
+        // the callback tracker that still includes this native handler.
+        await drainNativeRetains()
+    }
+
+    func reclaimItem(_ item: FSItem) async throws {
+        do {
+            let lease = try callbacks.admit(publisherPossible: true)
+            defer { lease.finish() }
+            let item = try native(item)
+            if items.reclaim(item) {
+                // Never await while holding the FSItem delivery/reclaim lock.
+                // A later FSItem for this FileId has a different immutable ID.
+                try await bridge.reclaimItem(nativeId: item.nativeID)
+            }
+        } catch { throw nativeError(error) }
+    }
+
+    func lookupItem(named name: FSFileName, in directory: FSItem, context: FSContext,
+                    replyHandler: @escaping (FSLookupItemResult?, Error?) -> Void) {
+        let lease: NativeCallbackLease
+        do { lease = try callbacks.admit() }
+        catch { replyHandler(nil, nativeError(error)); return }
+        Task {
+            defer { lease.finish() }
+            var completion = NativeReplyCompletion()
+            do {
+                let snapshot = try await bridge.lookupItem(parentNativeId: id(directory), name: nativeName(name))
+                completion = items.deliver(snapshot, make: { item, attributes in
+                    try required(FSLookupItemResult(foundItem: required(item),
+                        itemName: FSFileName(string: snapshot.entry.name), itemAttributes: attributes))
+                }, reply: replyHandler)
+            } catch { replyHandler(nil, nativeError(error)) }
+            await finishNativeReply(completion)
+        }
+    }
+
+    func attributes(_ request: FSItem.GetAttributesRequest, of item: FSItem,
+                    context: FSContext) async throws -> FSGetAttributesResult {
+        do {
+            let lease = try callbacks.admit()
+            defer { lease.finish() }
+            let snapshot = try await bridge.getItem(nativeId: id(item))
+            return try required(FSGetAttributesResult(attributes: items.attributes(snapshot)))
+        } catch { throw nativeError(error) }
+    }
+
+    func setAttributes(_ request: FSItem.SetAttributesRequest, on item: FSItem,
+                       context: FSContext) async throws -> FSSetAttributesResult {
+        do {
+            let lease = try callbacks.admit()
+            defer { lease.finish() }
+            let attributes = try NativeAttributeRequest(request)
+            let snapshot = try await bridge.setAttributes(nativeId: id(item), update: attributes.update)
+            let result = try required(FSSetAttributesResult(attributes: items.attributes(snapshot), freeSpace: nil))
+            attributes.finish(request, kind: snapshot.entry.kind)
+            return result
+        } catch { throw nativeError(error) }
+    }
+
+    func readSymbolicLink(_ item: FSItem, context: FSContext) async throws -> FSReadSymlinkResult {
+        do {
+            let lease = try callbacks.admit()
+            defer { lease.finish() }
+            let nativeID = try id(item)
+            let contents = try await bridge.readlinkItem(nativeId: nativeID)
+            let snapshot = try await bridge.getItem(nativeId: nativeID)
+            return try required(FSReadSymlinkResult(contents: FSFileName(string: contents),
+                                                    symlinkAttributes: items.attributes(snapshot)))
+        } catch { throw nativeError(error) }
+    }
+
+    func enumerateDirectory(_ directory: FSItem, startingAt cookie: FSDirectoryCookie, verifier: FSDirectoryVerifier,
+                            attributes request: FSItem.GetAttributesRequest?, packer: FSDirectoryEntryPacker,
+                            context: FSContext) async throws -> FSEnumerateDirectoryResult {
+        do {
+            let lease = try callbacks.admit()
+            defer { lease.finish() }
+            let nativeID = try id(directory)
+            var next = cookie.rawValue
+            var current = verifier.rawValue
+            while true {
+                let page = try await bridge.enumerateItem(nativeId: nativeID, cookie: next,
+                                                          verifier: current, includeDots: request == nil)
+                guard page.entries.count <= 128, page.verifier != 0 else { throw fsError(EIO) }
+                current = page.verifier
+                for entry in page.entries {
+                    guard entry.nextCookie != next else { throw fsError(EIO) }
+                    let packed = try items.synchronized {
+                        let attributes = try items.attributesLocked(entry.snapshot)
+                        return packer.packEntry(name: FSFileName(string: entry.snapshot.entry.name),
+                            itemType: attributes.type, itemID: attributes.fileID,
+                            nextCookie: FSDirectoryCookie(entry.nextCookie), attributes: request == nil ? nil : attributes)
+                    }
+                    if !packed { return try required(FSEnumerateDirectoryResult(verifier: current)) }
+                    next = entry.nextCookie
+                }
+                if !page.hasMore { return try required(FSEnumerateDirectoryResult(verifier: current)) }
+                guard !page.entries.isEmpty else { throw fsError(EIO) }
+            }
+        } catch { throw nativeError(error) }
+    }
+}
