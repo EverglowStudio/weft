@@ -1,0 +1,226 @@
+use std::{
+    fs::{self, File, OpenOptions, TryLockError},
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+pub const ACTIVE_FILE: &str = "host.jsonl";
+pub const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
+pub const HISTORY_FILES: usize = 4;
+const LOCK_FILE: &str = "host.lock";
+
+/// Original I/O causes remain available through source(); paths are not redacted.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("log {operation} at {path}: {source}")]
+pub struct OutputError {
+    pub operation: &'static str,
+    pub path: PathBuf,
+    #[source]
+    pub source: Arc<io::Error>,
+    /// A failed rollback after a partial append, if any. Also counted as an I/O error.
+    pub rollback: Option<Arc<io::Error>>,
+}
+
+impl OutputError {
+    pub(crate) fn new(operation: &'static str, path: &Path, source: io::Error) -> Self {
+        Self {
+            operation,
+            path: path.to_owned(),
+            source: Arc::new(source),
+            rollback: None,
+        }
+    }
+}
+
+pub(crate) trait Sink: Send + 'static {
+    fn append(&mut self, record: &[u8]) -> Result<(), OutputError>;
+    fn finish(&mut self) -> Result<(), OutputError>;
+}
+
+pub(crate) struct FileSink {
+    directory: PathBuf,
+    file: Option<File>,
+    size: u64,
+    _lock: File,
+}
+
+impl FileSink {
+    pub fn open(directory: &Path) -> Result<Self, crate::InitError> {
+        fs::create_dir_all(directory)
+            .map_err(|error| OutputError::new("create directory", directory, error))?;
+        let directory = fs::canonicalize(directory)
+            .map_err(|error| OutputError::new("canonicalize directory", directory, error))?;
+        let lock_path = directory.join(LOCK_FILE);
+        regular_or_missing(&lock_path)?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|error| OutputError::new("open lock", &lock_path, error))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(crate::InitError::AlreadyOwned),
+            Err(TryLockError::Error(error)) => {
+                return Err(OutputError::new("lock", &lock_path, error).into());
+            }
+        }
+        for index in 0..=HISTORY_FILES {
+            let path = log_path(&directory, index);
+            regular_or_missing(&path)?;
+            validate_existing(&path)?;
+        }
+        let path = log_path(&directory, 0);
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .append(true)
+            .open(&path)
+            .map_err(|error| OutputError::new("open", &path, error))?;
+        let size = file
+            .metadata()
+            .map_err(|error| OutputError::new("stat", &path, error))?
+            .len();
+        sync_directory(&directory)?;
+        Ok(Self {
+            directory,
+            file: Some(file),
+            size,
+            _lock: lock,
+        })
+    }
+
+    fn rotate(&mut self) -> Result<(), OutputError> {
+        self.finish()?;
+        drop(self.file.take());
+        let oldest = log_path(&self.directory, HISTORY_FILES);
+        remove_if_present(&oldest)?;
+        for index in (0..HISTORY_FILES).rev() {
+            let from = log_path(&self.directory, index);
+            let to = log_path(&self.directory, index + 1);
+            match fs::rename(&from, &to) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound && index != 0 => {}
+                Err(error) => return Err(OutputError::new("rotate", &from, error)),
+            }
+        }
+        let path = log_path(&self.directory, 0);
+        self.file = Some(
+            OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .append(true)
+                .open(&path)
+                .map_err(|error| OutputError::new("create active", &path, error))?,
+        );
+        self.size = 0;
+        sync_directory(&self.directory)
+    }
+}
+
+impl Sink for FileSink {
+    fn append(&mut self, record: &[u8]) -> Result<(), OutputError> {
+        debug_assert!(record.len() <= crate::MAX_RECORD_BYTES && record.ends_with(b"\n"));
+        if self.size + record.len() as u64 > MAX_FILE_BYTES {
+            self.rotate()?;
+        }
+        let path = log_path(&self.directory, 0);
+        let file = self
+            .file
+            .as_mut()
+            .expect("active file while sink is healthy");
+        if let Err(error) = file.write_all(record) {
+            let mut failure = OutputError::new("append", &path, error);
+            failure.rollback = file.set_len(self.size).err().map(Arc::new);
+            return Err(failure);
+        }
+        self.size += record.len() as u64;
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), OutputError> {
+        let path = log_path(&self.directory, 0);
+        self.file
+            .as_ref()
+            .expect("active file while sink is healthy")
+            .sync_all()
+            .map_err(|error| OutputError::new("sync", &path, error))?;
+        sync_directory(&self.directory)
+    }
+}
+
+pub(crate) fn log_path(directory: &Path, index: usize) -> PathBuf {
+    directory.join(if index == 0 {
+        ACTIVE_FILE.to_owned()
+    } else {
+        format!("host.{index}.jsonl")
+    })
+}
+
+fn regular_or_missing(path: &Path) -> Result<(), OutputError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(OutputError::new(
+            "validate path",
+            path,
+            io::Error::other("log path is not a regular file"),
+        )),
+        Err(error) => Err(OutputError::new("stat", path, error)),
+    }
+}
+
+fn validate_existing(path: &Path) -> Result<(), OutputError> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(OutputError::new("open existing", path, error)),
+    };
+    let size = file
+        .metadata()
+        .map_err(|error| OutputError::new("stat", path, error))?
+        .len();
+    if size > MAX_FILE_BYTES {
+        return Err(OutputError::new(
+            "validate size",
+            path,
+            io::Error::other("existing log exceeds 20 MiB"),
+        ));
+    }
+    if size != 0 {
+        file.seek(SeekFrom::End(-1))
+            .map_err(|error| OutputError::new("seek tail", path, error))?;
+        let mut tail = [0];
+        file.read_exact(&mut tail)
+            .map_err(|error| OutputError::new("read tail", path, error))?;
+        if tail != *b"\n" {
+            return Err(OutputError::new(
+                "validate tail",
+                path,
+                io::Error::other("existing log has an incomplete final record"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn remove_if_present(path: &Path) -> Result<(), OutputError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(OutputError::new("remove oldest", path, error)),
+    }
+}
+
+fn sync_directory(path: &Path) -> Result<(), OutputError> {
+    #[cfg(unix)]
+    File::open(path)
+        .and_then(|file| file.sync_all())
+        .map_err(|error| OutputError::new("sync directory", path, error))?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}

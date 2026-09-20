@@ -14,6 +14,7 @@ This repository contains the shared runtime extracted from the running `weft-dem
 | `crates/weft-media` | Pinned media byte sources, typed desired/observed state, generation invalidation, bounded work/resources, and explicit close; platform decoders and presentation remain host responsibilities. |
 | `crates/weft-plugin-sdk` | Independent plugin protocol, provider trait, bounded Connect/UDS transport and instance-bound call leases; no product storage. |
 | `crates/weft-plugin-host` | Native plugin process supervision, bounded scheduling, attempt fencing and streamed delivery. |
+| `crates/weft-host-logging` | Native host-owned tracing output, bounded records/queue, file rotation, runtime target filters, and observable drain/failure; final host and existing storage-error integration remain pending. |
 | `plugins/protocol-fixture` | Separately built executable plugin workspace and real process/UDS contract tests; no business ingest. |
 | `plugins/local-import` | Read-only local-file provider with bounded discovery, pinned ranges and sidecar observations; publication remains an ingest responsibility. |
 | `tools/weft-bindgen` | Native binding-generator CLI in an independent Cargo workspace, using the pinned UniFFI submodule. |
