@@ -66,6 +66,7 @@ impl FileStore {
             &mut table.file,
             before.len(),
             stop,
+            |_, _| {},
         )?;
         write_header(&mut table.file, &summary)?;
         let mut manifest = ManifestFile::open(&table.path, &summary.hash)?;
@@ -76,6 +77,61 @@ impl FileStore {
         check_cancelled(stop)?;
         // Validate a pre-existing object against the verified candidate BEFORE exposing a new
         // manifest. Corrupt or incomplete existing objects are never overwritten or repaired.
+        self.verify_existing_object(&summary, &mut manifest, stop)?;
+        check_source(source, &input, &before)?;
+        check_cancelled(stop)?;
+        self.publish_manifest(&table.path, &summary, stop)?;
+        check_source(source, &input, &before)?;
+        check_cancelled(stop)?;
+        self.publish_object(&blob.path, &summary, stop)?;
+        Ok(summary)
+    }
+
+    /// Seal a caller-owned work file in one sequential copy/hash pass. The caller
+    /// must have durably stopped writes and must exclusively own the source path
+    /// and inode until this method returns (for example, P15's Sealing record,
+    /// dirty-root lock and serial owned worker). The source is always retained.
+    /// Use ordinary import for an independently mutable or unowned source.
+    ///
+    /// Unlike import, this does not reread the source or the newly copied blob.
+    /// Existing or raced-in immutable objects still receive the full validation
+    /// required by no-clobber publication; deduplication/retry may therefore read
+    /// an existing object in addition to the one source pass. Identity/metadata
+    /// rechecks, manifest/blob fsync and publication durability remain unchanged.
+    ///
+    /// Progress reports copied bytes, not durable publication. Cancellation is
+    /// checked at chunk boundaries and before publication. Once the object name
+    /// is published, its durability work finishes even if cancellation races it.
+    pub fn seal_owned_file_cancellable(
+        &self,
+        source: impl AsRef<Path>,
+        stop: &CancellationToken,
+        progress: impl FnMut(u64, u64),
+    ) -> FileResult<Manifest> {
+        check_cancelled(stop)?;
+        let _writer = self.writer()?;
+        let source = source.as_ref();
+        regular_or_missing(source)?;
+        let mut input = File::open(source)?;
+        let before = input.metadata()?;
+        if !before.is_file() || before.len() > MAX_FILE_SIZE {
+            return Err(FileError::Invalid("source type or size out of bounds"));
+        }
+        let mut blob = self.staging("import")?;
+        let mut table = self.staging("manifest")?;
+        let summary = copy_source(
+            &mut input,
+            &mut blob.file,
+            &mut table.file,
+            before.len(),
+            stop,
+            progress,
+        )?;
+        write_header(&mut table.file, &summary)?;
+        let mut manifest = ManifestFile::open(&table.path, &summary.hash)?;
+        blob.file.sync_all()?;
+        check_source(source, &input, &before)?;
+        check_cancelled(stop)?;
         self.verify_existing_object(&summary, &mut manifest, stop)?;
         check_source(source, &input, &before)?;
         check_cancelled(stop)?;
@@ -277,7 +333,10 @@ fn copy_source(
     table: &mut File,
     size: u64,
     stop: &CancellationToken,
+    mut progress: impl FnMut(u64, u64),
 ) -> FileResult<Manifest> {
+    progress(0, size);
+    check_cancelled(stop)?;
     table.write_all(&[0; HEADER_SIZE as usize])?;
     let mut whole = blake3::Hasher::new();
     let mut buffer = vec![0; CHUNK_SIZE];
@@ -290,6 +349,7 @@ fn copy_source(
         table.write_all(blake3::hash(&buffer[..length]).as_bytes())?;
         output.write_all(&buffer[..length])?;
         remaining -= length as u64;
+        progress(size - remaining, size);
     }
     check_cancelled(stop)?;
     if input.read(&mut buffer[..1])? != 0 || input.metadata()?.len() != size {

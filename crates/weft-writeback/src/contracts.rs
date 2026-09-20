@@ -1,0 +1,1210 @@
+use super::*;
+use bytes::Bytes;
+use sea_orm::TransactionTrait;
+use std::{
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use weft_core::files::FileStore;
+use weft_mount_catalog::{CatalogStore, MountConfig, OccurrenceId};
+use weft_storage::{Store, items::*};
+
+mod initialization;
+
+fn id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+fn limits() -> Limits {
+    Limits {
+        max_dirty_bytes: 32 * 1024 * 1024,
+        max_sessions: 32,
+        max_operations_per_session: 1024,
+    }
+}
+
+struct Fixture {
+    root: tempfile::TempDir,
+    store: Arc<Store>,
+    files: FileStore,
+    request: OpenWrite,
+    mount: String,
+}
+
+impl Fixture {
+    async fn new(bytes: &[u8]) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            Store::open(&format!(
+                "sqlite:{}",
+                root.path().join("state.db").display()
+            ))
+            .await
+            .unwrap(),
+        );
+        let catalog = CatalogStore::initialize(&store).await.unwrap();
+        let tx = store
+            .connection()
+            .begin_with_options(sea_orm::TransactionOptions {
+                sqlite_transaction_mode: Some(sea_orm::SqliteTransactionMode::Immediate),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        crate::create_schema(&tx).await.unwrap();
+        tx.commit().await.unwrap();
+        let files = FileStore::open(root.path().join("cas")).unwrap();
+        let source = root.path().join("base.input");
+        std::fs::write(&source, bytes).unwrap();
+        let manifest = files.import_file(&source).unwrap();
+        let initial = ItemFile {
+            hash: manifest.hash,
+            size: manifest.size,
+            media_type: "application/octet-stream".into(),
+        };
+        let space = ItemSpaceKey {
+            app_id: "writeback-contract".into(),
+            workspace_id: id(),
+        };
+        let result = store
+            .item_mutate(
+                &space,
+                &id(),
+                None,
+                &[
+                    ItemMutation::Create {
+                        temp_id: "root".into(),
+                        kind: ItemKind::Folder,
+                        title: "root".into(),
+                        properties: Default::default(),
+                        file: None,
+                    },
+                    ItemMutation::Create {
+                        temp_id: "file".into(),
+                        kind: ItemKind::File,
+                        title: "file".into(),
+                        properties: Default::default(),
+                        file: Some(initial.clone()),
+                    },
+                    ItemMutation::Link {
+                        temp_id: "edge".into(),
+                        parent: ItemRef::Temp("root".into()),
+                        child: ItemRef::Temp("file".into()),
+                        name: "file".into(),
+                        properties: Default::default(),
+                        order: ItemOrderTarget::End,
+                    },
+                    ItemMutation::Link {
+                        temp_id: "alias".into(),
+                        parent: ItemRef::Temp("root".into()),
+                        child: ItemRef::Temp("file".into()),
+                        name: "alias".into(),
+                        properties: Default::default(),
+                        order: ItemOrderTarget::End,
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        let request = OpenWrite {
+            session_id: id(),
+            space: space.clone(),
+            canonical_item_id: result.created_items["file"].clone(),
+            initial_file: initial,
+        };
+        let mount = id();
+        catalog
+            .create_mount(&MountConfig {
+                mount_id: mount.clone(),
+                space,
+                root_item_id: result.created_items["root"].clone(),
+                max_realized_entries: 128,
+            })
+            .await
+            .unwrap();
+        let a = catalog
+            .lookup(&mount, OccurrenceId::ROOT, "file")
+            .await
+            .unwrap();
+        let b = catalog
+            .lookup(&mount, OccurrenceId::ROOT, "alias")
+            .await
+            .unwrap();
+        assert_eq!(a.file_id, b.file_id);
+        assert_ne!(a.occurrence_id, b.occurrence_id);
+        Self {
+            root,
+            store,
+            files,
+            request,
+            mount,
+        }
+    }
+    fn url(&self) -> String {
+        format!("sqlite:{}", self.root.path().join("state.db").display())
+    }
+    fn dirty(&self) -> PathBuf {
+        self.root.path().join("dirty")
+    }
+    fn source(&self) -> Source {
+        Source::local(
+            self.files
+                .open_reader(&self.request.initial_file.hash)
+                .unwrap(),
+        )
+    }
+    async fn runtime(&self) -> Writeback {
+        self.runtime_with(limits()).await
+    }
+    async fn runtime_with(&self, limits: Limits) -> Writeback {
+        Writeback::open(self.store.clone(), self.files.clone(), self.dirty(), limits)
+            .await
+            .unwrap()
+    }
+    async fn handle(&self, runtime: &Writeback) -> WriteHandle {
+        runtime
+            .open_write(
+                self.request.clone(),
+                self.source(),
+                CancellationToken::new(),
+            )
+            .unwrap()
+            .wait()
+            .await
+            .unwrap()
+    }
+    async fn file(&self) -> ItemFile {
+        self.store
+            .item_get(&self.request.space, &self.request.canonical_item_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .summary
+            .file
+            .unwrap()
+    }
+    async fn assert_aliases(&self, expected: &ItemFile) {
+        let catalog = CatalogStore::open(&self.store).await.unwrap();
+        for name in ["file", "alias"] {
+            assert_eq!(
+                catalog
+                    .lookup(&self.mount, OccurrenceId::ROOT, name)
+                    .await
+                    .unwrap()
+                    .file
+                    .as_ref(),
+                Some(expected)
+            );
+        }
+    }
+}
+
+async fn contents(handle: &WriteHandle, size: usize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    while bytes.len() < size {
+        let chunk = handle
+            .read_at(
+                bytes.len() as u64,
+                (size - bytes.len()).min(MAX_WRITE_BYTES),
+            )
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert!(!chunk.is_empty());
+        bytes.extend_from_slice(&chunk);
+    }
+    bytes
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn random_writes_truncate_holes_and_single_canonical_publication() {
+    let base: Vec<u8> = (0..600_123).map(|n| (n % 251) as u8).collect();
+    let f = Fixture::new(&base).await;
+    let runtime = f.runtime().await;
+    let h = f.handle(&runtime).await;
+    assert_eq!(f.files.pin_count(&f.request.initial_file.hash).unwrap(), 0);
+    let mut expected = base;
+    for (offset, data) in [
+        (262_137, b"across a chunk".as_slice()),
+        (65530, b"across 64K"),
+        (11, b"random"),
+    ] {
+        h.write_at(
+            id(),
+            offset,
+            Bytes::copy_from_slice(data),
+            CancellationToken::new(),
+        )
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+        expected[offset as usize..offset as usize + data.len()].copy_from_slice(data);
+    }
+    h.truncate(id(), 77_000, CancellationToken::new())
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    expected.truncate(77_000);
+    h.truncate(id(), 300_000, CancellationToken::new())
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    expected.resize(300_000, 0);
+    h.write_at(
+        id(),
+        300_017,
+        Bytes::from_static(b"tail"),
+        CancellationToken::new(),
+    )
+    .unwrap()
+    .wait()
+    .await
+    .unwrap();
+    expected.resize(300_021, 0);
+    expected[300_017..].copy_from_slice(b"tail");
+    let empty = h
+        .write_at(id(), 900_000, Bytes::new(), CancellationToken::new())
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(empty.size, expected.len() as u64);
+    assert_eq!(contents(&h, expected.len()).await, expected);
+    assert!(
+        h.read_at(expected.len() as u64 + 4096, 32)
+            .unwrap()
+            .wait()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let op = id();
+    let receipt = h
+        .close(op.clone(), CancellationToken::new())
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(
+        receipt.file.hash,
+        blake3::hash(&expected).to_hex().to_string()
+    );
+    assert_eq!(
+        h.close(op, CancellationToken::new())
+            .unwrap()
+            .wait()
+            .await
+            .unwrap(),
+        receipt
+    );
+    assert_eq!(f.file().await, receipt.file);
+    assert!(matches!(
+        h.write_at(
+            id(),
+            0,
+            Bytes::from_static(b"late"),
+            CancellationToken::new()
+        )
+        .unwrap()
+        .wait()
+        .await,
+        Err(Error::Closed)
+    ));
+    f.assert_aliases(&receipt.file).await;
+    let ready = f
+        .store
+        .item_local_file(&f.request.space, &f.request.canonical_item_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ready.status, LocalFileStatus::Ready);
+    assert_eq!(ready.verified_bytes, expected.len() as u64);
+    let snapshot = runtime
+        .snapshot(f.request.session_id.clone())
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert!(!snapshot.pending.unwrap().remote_acknowledged);
+    drop(h);
+    runtime.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropped_observers_close_drain_and_receipt_idempotency() {
+    let f = Fixture::new(b"abcdefgh").await;
+    let runtime = f.runtime().await;
+    let h = f.handle(&runtime).await;
+    let write = id();
+    let close = id();
+    drop(
+        h.write_at(
+            write.clone(),
+            2,
+            Bytes::from_static(b"XY"),
+            CancellationToken::new(),
+        )
+        .unwrap(),
+    );
+    drop(h.close(close.clone(), CancellationToken::new()).unwrap());
+    let first_close = tokio::spawn({
+        let runtime = runtime.clone();
+        async move { runtime.close().await }
+    });
+    // Losing a close observer cannot abort the owned worker.
+    first_close.abort();
+    runtime.close().await.unwrap();
+    runtime.close().await.unwrap();
+    assert!(matches!(h.read_at(0, 8), Err(Error::Closed)));
+    drop(h);
+    let reopened = f.runtime().await;
+    let receipt = reopened
+        .mutation_receipt(f.request.session_id.clone(), write)
+        .unwrap()
+        .wait()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.durable_revision, 2);
+    let h = reopened
+        .resume(f.request.session_id.clone())
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(contents(&h, 8).await, b"abXYefgh");
+    let saved = h
+        .close(close.clone(), CancellationToken::new())
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(
+        h.close(close, CancellationToken::new())
+            .unwrap()
+            .wait()
+            .await
+            .unwrap(),
+        saved
+    );
+    drop(h);
+    reopened.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cas_success_sql_failure_rolls_back_catalog_ready_and_pending_together() {
+    let f = Fixture::new(b"original").await;
+    let runtime = f.runtime().await;
+    let h = f.handle(&runtime).await;
+    h.write_at(
+        id(),
+        0,
+        Bytes::from_static(b"modified"),
+        CancellationToken::new(),
+    )
+    .unwrap()
+    .wait()
+    .await
+    .unwrap();
+    runtime
+        .inject(crate::fault::Fault::PublishSql)
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    let op = id();
+    assert!(matches!(
+        h.close(op.clone(), CancellationToken::new())
+            .unwrap()
+            .wait()
+            .await,
+        Err(Error::Sql(_))
+    ));
+    let snapshot = runtime
+        .snapshot(f.request.session_id.clone())
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(snapshot.phase, Phase::PendingPublish);
+    let pending = snapshot.pending.as_ref().unwrap();
+    assert!(pending.catalog_revision.is_none());
+    assert_eq!(f.file().await, f.request.initial_file);
+    f.assert_aliases(&f.request.initial_file).await;
+    assert!(
+        CatalogStore::new(&f.store)
+            .file_receipt(&crate::publish::file_commit(&snapshot).unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        f.store
+            .item_local_file(&f.request.space, &f.request.canonical_item_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let mut reader = f.files.open_reader(&pending.new_file.hash).unwrap();
+    assert_eq!(reader.read_at(0, 8).unwrap().as_ref(), b"modified");
+    drop(reader);
+    runtime.recover().unwrap().wait().await.unwrap();
+    let receipt = h
+        .close(op, CancellationToken::new())
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(receipt.file, pending.new_file);
+    f.assert_aliases(&receipt.file).await;
+    drop(h);
+    assert!(matches!(runtime.close().await, Err(Error::Sql(_))));
+    assert!(matches!(runtime.close().await, Err(Error::Sql(_))));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn independent_sqlite_writer_wins_without_overwriting_accepted_local_edit() {
+    let f = Fixture::new(b"old data").await;
+    let runtime = f.runtime().await;
+    let h = f.handle(&runtime).await;
+    h.write_at(
+        id(),
+        0,
+        Bytes::from_static(b"my edits"),
+        CancellationToken::new(),
+    )
+    .unwrap()
+    .wait()
+    .await
+    .unwrap();
+    let other = Store::open(&f.url()).await.unwrap();
+    let tx = other
+        .connection()
+        .begin_with_options(sea_orm::TransactionOptions {
+            sqlite_transaction_mode: Some(sea_orm::SqliteTransactionMode::Immediate),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let new_version = ItemFile {
+        hash: blake3::hash(b"remote!!").to_hex().to_string(),
+        size: 8,
+        media_type: "application/octet-stream".into(),
+    };
+    other
+        .item_mutate_in_transaction(
+            &tx,
+            &f.request.space,
+            &id(),
+            None,
+            &[ItemMutation::SetFile {
+                item: ItemRef::Id(f.request.canonical_item_id.clone()),
+                file: new_version.clone(),
+            }],
+        )
+        .await
+        .unwrap();
+    let close = h.close(id(), CancellationToken::new()).unwrap();
+    let mut waiting = tokio::spawn(close.wait());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(75), &mut waiting)
+            .await
+            .is_err(),
+        "Immediate must wait for the independent writer"
+    );
+    tx.commit().await.unwrap();
+    assert!(matches!(
+        waiting.await.unwrap(),
+        Err(Error::Catalog(weft_mount_catalog::CatalogError::Conflict))
+    ));
+    assert_eq!(f.file().await, new_version);
+    assert_eq!(contents(&h, 8).await, b"my edits");
+    let snapshot = runtime
+        .snapshot(f.request.session_id.clone())
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(snapshot.phase, Phase::PendingPublish);
+    assert!(snapshot.pending.unwrap().catalog_revision.is_none());
+    assert!(
+        f.dirty()
+            .join(format!("{}.work", f.request.session_id))
+            .exists()
+    );
+    drop(h);
+    runtime.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quota_checkpoint_pins_and_explicit_remote_ack_gate_retirement() {
+    let f = Fixture::new(b"a").await;
+    let runtime = f
+        .runtime_with(Limits {
+            max_dirty_bytes: 8,
+            ..limits()
+        })
+        .await;
+    let h = f.handle(&runtime).await;
+    let op = id();
+    let receipt = h
+        .write_at(
+            op.clone(),
+            0,
+            Bytes::from_static(b"abc"),
+            CancellationToken::new(),
+        )
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(
+        h.write_at(
+            op.clone(),
+            0,
+            Bytes::from_static(b"abc"),
+            CancellationToken::new()
+        )
+        .unwrap()
+        .wait()
+        .await
+        .unwrap(),
+        receipt
+    );
+    assert!(matches!(
+        h.write_at(op, 0, Bytes::from_static(b"xyz"), CancellationToken::new())
+            .unwrap()
+            .wait()
+            .await,
+        Err(Error::Conflict)
+    ));
+    assert!(matches!(
+        h.write_at(
+            id(),
+            0,
+            Bytes::from_static(b"xyz"),
+            CancellationToken::new()
+        )
+        .unwrap()
+        .wait()
+        .await,
+        Err(Error::Capacity)
+    ));
+    runtime
+        .checkpoint(f.request.session_id.clone())
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    h.write_at(
+        id(),
+        0,
+        Bytes::from_static(b"xyz"),
+        CancellationToken::new(),
+    )
+    .unwrap()
+    .wait()
+    .await
+    .unwrap();
+    let close = h
+        .close(id(), CancellationToken::new())
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert!(matches!(
+        runtime
+            .retire(f.request.session_id.clone())
+            .unwrap()
+            .wait()
+            .await,
+        Err(Error::Busy)
+    ));
+    drop(h);
+    assert!(matches!(
+        runtime
+            .retire(f.request.session_id.clone())
+            .unwrap()
+            .wait()
+            .await,
+        Err(Error::Conflict)
+    ));
+    runtime
+        .acknowledge(f.request.session_id.clone(), close.clone())
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    let pin = runtime
+        .pin(f.request.session_id.clone())
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert!(matches!(
+        runtime
+            .retire(f.request.session_id.clone())
+            .unwrap()
+            .wait()
+            .await,
+        Err(Error::Busy)
+    ));
+    drop(pin);
+    runtime
+        .inject(crate::fault::Fault::CleanupSync)
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert!(matches!(
+        runtime
+            .retire(f.request.session_id.clone())
+            .unwrap()
+            .wait()
+            .await,
+        Err(Error::Io(_))
+    ));
+    assert_eq!(
+        runtime
+            .snapshot(f.request.session_id.clone())
+            .unwrap()
+            .wait()
+            .await
+            .unwrap()
+            .phase,
+        Phase::Retiring
+    );
+    runtime.recover().unwrap().wait().await.unwrap();
+    assert!(
+        runtime
+            .list(String::new(), MAX_PAGE)
+            .unwrap()
+            .wait()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(f.files.open_reader(&close.file.hash).is_ok());
+    assert!(matches!(runtime.close().await, Err(Error::Io(_))));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enospc_and_uncertain_sync_never_acknowledge_before_recovery() {
+    for fault in [
+        crate::fault::Fault::DiskFull,
+        crate::fault::Fault::SyncUncertain,
+    ] {
+        let f = Fixture::new(b"old data").await;
+        let runtime = f.runtime().await;
+        let h = f.handle(&runtime).await;
+        let op = id();
+        runtime.inject(fault).unwrap().wait().await.unwrap();
+        assert!(matches!(
+            h.write_at(
+                op.clone(),
+                0,
+                Bytes::from_static(b"new data"),
+                CancellationToken::new()
+            )
+            .unwrap()
+            .wait()
+            .await,
+            Err(Error::Uncertain { .. })
+        ));
+        assert!(matches!(
+            h.read_at(0, 8).unwrap().wait().await,
+            Err(Error::RecoveryRequired)
+        ));
+        runtime.recover().unwrap().wait().await.unwrap();
+        let result = runtime
+            .mutation_receipt(f.request.session_id.clone(), op)
+            .unwrap()
+            .wait()
+            .await;
+        match fault {
+            crate::fault::Fault::DiskFull => {
+                assert!(matches!(result, Err(Error::Cancelled)));
+                assert_eq!(contents(&h, 8).await, b"old data");
+            }
+            crate::fault::Fault::SyncUncertain => {
+                assert_eq!(result.unwrap().unwrap().durable_revision, 2);
+                assert_eq!(contents(&h, 8).await, b"new data");
+            }
+            _ => unreachable!(),
+        }
+        drop(h);
+        assert!(matches!(
+            runtime.close().await,
+            Err(Error::Uncertain { .. })
+        ));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cached_source_cancellation_and_root_ownership_are_explicit() {
+    let f = Fixture::new(&vec![41; 2 * MAX_WRITE_BYTES + 71]).await;
+    let runtime = f.runtime().await;
+    assert!(matches!(
+        Writeback::open(f.store.clone(), f.files.clone(), f.dirty(), limits()).await,
+        Err(Error::Busy)
+    ));
+    let cache =
+        weft_file_cache::FileCache::open(f.root.path().join("cache"), Default::default()).unwrap();
+    let source = cache
+        .open_local(f.files.open_reader(&f.request.initial_file.hash).unwrap())
+        .unwrap();
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert!(matches!(
+        runtime
+            .open_write(f.request.clone(), Source::cached(source), cancelled)
+            .unwrap()
+            .wait()
+            .await,
+        Err(Error::Cancelled)
+    ));
+    let source = cache
+        .open_local(f.files.open_reader(&f.request.initial_file.hash).unwrap())
+        .unwrap();
+    let h = runtime
+        .open_write(
+            f.request.clone(),
+            Source::cached(source),
+            CancellationToken::new(),
+        )
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(
+        contents(&h, 2 * MAX_WRITE_BYTES + 71).await,
+        vec![41; 2 * MAX_WRITE_BYTES + 71]
+    );
+    assert_eq!(cache.snapshot().pins, 0);
+    cache.close().await.unwrap();
+    drop(h);
+    runtime.close().await.unwrap();
+    let legacy = f.root.path().join("unmarked");
+    std::fs::create_dir(&legacy).unwrap();
+    std::fs::write(legacy.join("valuable"), b"keep").unwrap();
+    assert!(
+        Writeback::open(f.store.clone(), f.files.clone(), legacy.clone(), limits())
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read(legacy.join("valuable")).unwrap(), b"keep");
+    assert!(!legacy.join("writer.lock").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catalog_temp_replace_and_unlink_never_retarget_existing_handle() {
+    let f = Fixture::new(b"original").await;
+    let runtime = f.runtime().await;
+    let old = f.handle(&runtime).await;
+    let catalog = CatalogStore::new(&f.store);
+    let root = catalog
+        .lookup(&f.mount, OccurrenceId::ROOT, ".")
+        .await
+        .unwrap();
+    let target = catalog
+        .lookup(&f.mount, OccurrenceId::ROOT, "file")
+        .await
+        .unwrap();
+    let path = f.root.path().join("replacement.input");
+    std::fs::write(&path, b"replaced").unwrap();
+    let manifest = f.files.import_file(&path).unwrap();
+    let new_file = ItemFile {
+        hash: manifest.hash,
+        size: manifest.size,
+        media_type: "application/octet-stream".into(),
+    };
+    let created = f
+        .store
+        .item_mutate(
+            &f.request.space,
+            &id(),
+            None,
+            &[
+                ItemMutation::Create {
+                    temp_id: "new".into(),
+                    kind: ItemKind::File,
+                    title: "temp".into(),
+                    properties: Default::default(),
+                    file: Some(new_file.clone()),
+                },
+                ItemMutation::Link {
+                    temp_id: "new-edge".into(),
+                    parent: ItemRef::Id(root.canonical_item_id),
+                    child: ItemRef::Temp("new".into()),
+                    name: "temp".into(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let temp = catalog
+        .lookup(&f.mount, OccurrenceId::ROOT, "temp")
+        .await
+        .unwrap();
+    let replaced = catalog
+        .rename(
+            &f.store,
+            &weft_mount_catalog::RenameEntry {
+                operation_id: id(),
+                mount_id: f.mount.clone(),
+                source: temp.stamp(),
+                destination_parent: OccurrenceId::ROOT,
+                name: "file".into(),
+                replace: Some(target.stamp()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_ne!(replaced.entry.file_id, target.file_id);
+    let request = OpenWrite {
+        session_id: id(),
+        space: f.request.space.clone(),
+        canonical_item_id: created.created_items["new"].clone(),
+        initial_file: new_file.clone(),
+    };
+    let new = runtime
+        .open_write(
+            request,
+            Source::local(f.files.open_reader(&new_file.hash).unwrap()),
+            CancellationToken::new(),
+        )
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(contents(&old, 8).await, b"original");
+    assert_eq!(contents(&new, 8).await, b"replaced");
+    catalog
+        .unlink(
+            &f.store,
+            &weft_mount_catalog::UnlinkEntry {
+                operation_id: id(),
+                mount_id: f.mount.clone(),
+                expected: replaced.entry.stamp(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(contents(&new, 8).await, b"replaced");
+    old.write_at(
+        id(),
+        0,
+        Bytes::from_static(b"old edit"),
+        CancellationToken::new(),
+    )
+    .unwrap()
+    .wait()
+    .await
+    .unwrap();
+    let receipt = old
+        .close(id(), CancellationToken::new())
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(receipt.canonical_item_id, f.request.canonical_item_id);
+    assert_eq!(
+        f.store
+            .item_get(&f.request.space, &created.created_items["new"])
+            .await
+            .unwrap()
+            .unwrap()
+            .summary
+            .file,
+        Some(new_file)
+    );
+    assert_eq!(contents(&new, 8).await, b"replaced");
+    drop(old);
+    drop(new);
+    runtime.close().await.unwrap();
+}
+
+struct ReapedChild(Child);
+impl Drop for ReapedChild {
+    fn drop(&mut self) {
+        if self.0.try_wait().is_ok_and(|status| status.is_none()) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admission_is_bounded_and_close_drains_behind_an_independent_sql_lock() {
+    let f = Fixture::new(b"base").await;
+    let runtime = f.runtime().await;
+    let h = f.handle(&runtime).await;
+    let other = Store::open(&f.url()).await.unwrap();
+    let tx = other
+        .connection()
+        .begin_with_options(sea_orm::TransactionOptions {
+            sqlite_transaction_mode: Some(sea_orm::SqliteTransactionMode::Immediate),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut admitted = Vec::new();
+    let mut full = false;
+    for _ in 0..QUEUE_CAPACITY + 3 {
+        match h.write_at(
+            id(),
+            0,
+            Bytes::from_static(b"data"),
+            CancellationToken::new(),
+        ) {
+            Ok(task) => admitted.push(task),
+            Err(Error::Capacity) => {
+                full = true;
+                break;
+            }
+            Err(error) => panic!("unexpected admission error: {error}"),
+        }
+    }
+    assert!(full);
+    assert!(admitted.len() <= QUEUE_CAPACITY + 1);
+    runtime.begin_close();
+    assert!(matches!(
+        h.truncate(id(), 0, CancellationToken::new()),
+        Err(Error::Closed)
+    ));
+    tx.rollback().await.unwrap();
+    let count = admitted.len();
+    for task in admitted {
+        task.wait().await.unwrap();
+    }
+    runtime.close().await.unwrap();
+    drop(h);
+    let reopened = f.runtime().await;
+    assert_eq!(
+        reopened
+            .snapshot(f.request.session_id.clone())
+            .unwrap()
+            .wait()
+            .await
+            .unwrap()
+            .durable_revision,
+        count as u64 + 1
+    );
+    reopened.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_close_preserves_dirty_bytes_and_missing_schema_is_not_initialized() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        Store::open(&format!(
+            "sqlite:{}",
+            root.path().join("missing.db").display()
+        ))
+        .await
+        .unwrap(),
+    );
+    let files = FileStore::open(root.path().join("cas")).unwrap();
+    let untouched = root.path().join("never-created");
+    assert!(
+        Writeback::open(store, files, untouched.clone(), limits())
+            .await
+            .is_err()
+    );
+    assert!(!untouched.exists());
+    let f = Fixture::new(b"original").await;
+    let runtime = f.runtime().await;
+    let h = f.handle(&runtime).await;
+    h.write_at(
+        id(),
+        0,
+        Bytes::from_static(b"modified"),
+        CancellationToken::new(),
+    )
+    .unwrap()
+    .wait()
+    .await
+    .unwrap();
+    let stop = CancellationToken::new();
+    stop.cancel();
+    assert!(matches!(
+        h.close(id(), stop).unwrap().wait().await,
+        Err(Error::Cancelled)
+    ));
+    let snapshot = runtime
+        .snapshot(f.request.session_id.clone())
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(
+        (snapshot.phase, snapshot.durable_revision),
+        (Phase::Dirty, 2)
+    );
+    assert_eq!(contents(&h, 8).await, b"modified");
+    assert_eq!(f.file().await, f.request.initial_file);
+    drop(h);
+    runtime.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sigkill_reopens_real_disk_at_intent_data_cas_and_sql_boundaries() {
+    for boundary in [
+        "after-intent",
+        "after-ready",
+        "after-data-sync",
+        "after-write-commit",
+        "after-cas",
+        "before-publish-commit",
+        "after-publish-commit",
+    ] {
+        let f = Fixture::new(b"original").await;
+        let runtime = f.runtime().await;
+        let handle = f.handle(&runtime).await;
+        drop(handle);
+        runtime.close().await.unwrap();
+        let request_path = f.root.path().join("request.json");
+        std::fs::write(&request_path, serde_json::to_vec(&f.request).unwrap()).unwrap();
+        let marker = f.root.path().join("boundary.marker");
+        let write = id();
+        let close = id();
+        let log = std::fs::File::create(f.root.path().join("child.log")).unwrap();
+        let mut child = ReapedChild(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "contracts::crash_child",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("WEFT_WRITEBACK_CHILD", f.root.path())
+                .env("WEFT_WRITEBACK_CRASH_AT", boundary)
+                .env("WEFT_WRITEBACK_MARKER", &marker)
+                .env("WEFT_WRITEBACK_WRITE", &write)
+                .env("WEFT_WRITEBACK_CLOSE", &close)
+                .stdout(Stdio::from(log.try_clone().unwrap()))
+                .stderr(Stdio::from(log))
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !marker.exists() {
+            assert!(
+                child.0.try_wait().unwrap().is_none(),
+                "child exited at {boundary}: {}",
+                std::fs::read_to_string(f.root.path().join("child.log")).unwrap()
+            );
+            assert!(Instant::now() < deadline, "child did not reach {boundary}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        child.0.kill().unwrap();
+        let status = child.0.wait().unwrap();
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(status.signal(), Some(9));
+        let recovered = f.runtime().await;
+        let h = recovered
+            .resume(f.request.session_id.clone())
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        if boundary == "after-intent" {
+            assert_eq!(contents(&h, 8).await, b"original");
+            assert!(matches!(
+                recovered
+                    .mutation_receipt(f.request.session_id.clone(), write)
+                    .unwrap()
+                    .wait()
+                    .await,
+                Err(Error::Cancelled)
+            ));
+        } else {
+            let mut expected = b"original".to_vec();
+            expected.resize(17, 0);
+            expected.extend_from_slice(b"after-restart");
+            assert_eq!(contents(&h, expected.len()).await, expected);
+            assert_eq!(
+                recovered
+                    .mutation_receipt(f.request.session_id.clone(), write)
+                    .unwrap()
+                    .wait()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .durable_revision,
+                2
+            );
+            if matches!(boundary, "after-cas" | "before-publish-commit") {
+                assert_eq!(f.file().await, f.request.initial_file);
+            }
+            if matches!(
+                boundary,
+                "after-cas" | "before-publish-commit" | "after-publish-commit"
+            ) {
+                let receipt = h
+                    .close(close, CancellationToken::new())
+                    .unwrap()
+                    .wait()
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    receipt.file.hash,
+                    blake3::hash(&expected).to_hex().to_string()
+                );
+            }
+        }
+        drop(h);
+        recovered.close().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "invoked only by the bounded parent SIGKILL contract"]
+async fn crash_child() {
+    let root =
+        PathBuf::from(std::env::var_os("WEFT_WRITEBACK_CHILD").expect("parent child directory"));
+    let request: OpenWrite =
+        serde_json::from_slice(&std::fs::read(root.join("request.json")).unwrap()).unwrap();
+    let store = Arc::new(
+        Store::open(&format!("sqlite:{}", root.join("state.db").display()))
+            .await
+            .unwrap(),
+    );
+    let files = FileStore::open(root.join("cas")).unwrap();
+    let source = Source::local(files.open_reader(&request.initial_file.hash).unwrap());
+    let runtime = Writeback::open(store, files, root.join("dirty"), limits())
+        .await
+        .unwrap();
+    let h = runtime
+        .open_write(request, source, CancellationToken::new())
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    h.write_at(
+        std::env::var("WEFT_WRITEBACK_WRITE").unwrap(),
+        17,
+        Bytes::from_static(b"after-restart"),
+        CancellationToken::new(),
+    )
+    .unwrap()
+    .wait()
+    .await
+    .unwrap();
+    h.close(
+        std::env::var("WEFT_WRITEBACK_CLOSE").unwrap(),
+        CancellationToken::new(),
+    )
+    .unwrap()
+    .wait()
+    .await
+    .unwrap();
+    panic!("child must be killed at its requested durable boundary");
+}
