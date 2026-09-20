@@ -1,54 +1,313 @@
-use super::{ItemSpaceKey, MAX_ITEM_CACHE_BYTES, MAX_ITEM_CACHE_SPACES};
-use loro::LoroDoc;
-use std::collections::VecDeque;
+//! Only committed shard documents enter this bounded cache. Every hit checks SQL revision and hash.
+use super::{crdt, entities::shard, *};
+use crate::{Store, repository::db};
+use loro::{ExportMode, LoroDoc, LoroGraph, VersionVector};
+use sea_orm::{DatabaseTransaction, EntityTrait, QuerySelect};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-struct Entry {
+pub(super) struct Candidate {
+    pub key: ItemSpaceKey,
+    pub id: String,
+    pub kind: ItemShardKind,
+    pub owner: u64,
+    pub doc: LoroDoc,
+    pub base: VersionVector,
+    pub watch: crdt::Watch,
+    pub heads: BTreeSet<String>,
+    pub revision: i64,
+    pub records: usize,
+    pub encoded_bytes: usize,
+    pub created_items: BTreeMap<String, String>,
+    pub created_edges: BTreeMap<String, String>,
+    pub projected_items: u64,
+    pub projected_edges: u64,
+}
+pub(super) type Candidates = BTreeMap<String, Candidate>;
+impl Candidate {
+    pub fn graph(&self) -> LoroGraph {
+        self.doc.get_graph(self.kind.name())
+    }
+    pub fn snapshot(&self) -> ItemResult<Vec<u8>> {
+        let bytes = self
+            .doc
+            .export(ExportMode::Snapshot)
+            .map_err(|_| ItemError::Crdt)?;
+        if bytes.len() > MAX_ITEM_SHARD_BYTES {
+            return Err(ItemError::Capacity);
+        }
+        Ok(bytes)
+    }
+    pub fn updates(&self) -> ItemResult<Vec<u8>> {
+        let bytes = self
+            .doc
+            .export(ExportMode::updates(&self.base))
+            .map_err(|_| ItemError::Crdt)?;
+        crdt::metadata(&bytes)?;
+        Ok(bytes)
+    }
+    pub fn validate_header(&self) -> ItemResult<()> {
+        let header = self.doc.get_map("shard");
+        crdt::check_keys(&header, &["id", "owner", "kind", "app_id", "workspace_id"])?;
+        if crdt::text(&header, "app_id")? != self.key.app_id
+            || crdt::text(&header, "workspace_id")? != self.key.workspace_id
+            || crdt::text(&header, "id")? != self.id
+            || crdt::text(&header, "owner")? != self.owner.to_string()
+            || crdt::text(&header, "kind")? != self.kind.name()
+        {
+            return Err(ItemError::InvalidBatch);
+        }
+        Ok(())
+    }
+}
+struct Resident {
     key: ItemSpaceKey,
-    head: i64,
-    charge: usize,
+    id: String,
+    revision: i64,
+    hash: Vec<u8>,
+    bytes: usize,
     doc: LoroDoc,
 }
-
-/// Bounded by entry count and a charge for history, projection bytes, and operations.
-/// This charge is a retention budget, not a measurement of Loro's process RSS.
-/// A writer takes ownership before editing; failed candidates never reenter the cache.
 #[derive(Default)]
 pub(crate) struct ItemCache {
-    entries: VecDeque<Entry>,
-    bytes: usize,
+    entries: VecDeque<Resident>,
+    pub(super) stats: ItemCacheStats,
 }
-
 impl ItemCache {
-    pub(super) fn take(&mut self, key: &ItemSpaceKey, head: i64) -> Option<LoroDoc> {
-        let i = self.entries.iter().position(|entry| &entry.key == key)?;
-        let entry = self.entries.remove(i)?;
-        self.bytes -= entry.charge;
-        (entry.head == head).then_some(entry.doc)
+    fn get(&mut self, key: &ItemSpaceKey, row: &shard::Model) -> Option<LoroDoc> {
+        let index = self.entries.iter().position(|e| {
+            &e.key == key
+                && e.id == row.doc_id
+                && e.revision == row.revision
+                && e.hash == row.snapshot_hash
+        })?;
+        let value = self.entries.remove(index)?;
+        let doc = value.doc.fork();
+        self.entries.push_back(value);
+        self.stats.hits += 1;
+        Some(doc)
     }
-
-    pub(super) fn invalidate(&mut self, key: &ItemSpaceKey) {
-        let _ = self.take(key, -1);
-    }
-
-    pub(super) fn insert(&mut self, key: ItemSpaceKey, head: i64, charge: usize, doc: LoroDoc) {
-        self.invalidate(&key);
-        if charge > MAX_ITEM_CACHE_BYTES {
+    pub(super) fn insert(
+        &mut self,
+        key: ItemSpaceKey,
+        id: String,
+        revision: i64,
+        bytes: &[u8],
+        doc: LoroDoc,
+    ) {
+        self.entries.retain(|e| e.key != key || e.id != id);
+        if bytes.len() > MAX_ITEM_SHARD_BYTES {
             return;
         }
-        while self.entries.len() >= MAX_ITEM_CACHE_SPACES
-            || self.bytes + charge > MAX_ITEM_CACHE_BYTES
+        while self.entries.len() >= MAX_ITEM_CACHE_DOCS
+            || self.entries.iter().map(|e| e.bytes).sum::<usize>() + bytes.len()
+                > MAX_ITEM_CACHE_BYTES
         {
-            let Some(old) = self.entries.pop_front() else {
+            if self.entries.pop_front().is_none() {
                 break;
-            };
-            self.bytes -= old.charge;
+            }
         }
-        self.bytes += charge;
-        self.entries.push_back(Entry {
+        self.entries.push_back(Resident {
             key,
-            head,
-            charge,
+            id,
+            revision,
+            hash: blake3::hash(bytes).as_bytes().to_vec(),
+            bytes: bytes.len(),
             doc,
         });
+        self.stats.resident_docs = self.entries.len();
+        self.stats.resident_encoded_bytes = self.entries.iter().map(|e| e.bytes).sum();
+        self.stats.peak_docs = self.stats.peak_docs.max(self.stats.resident_docs);
+        self.stats.peak_encoded_bytes = self
+            .stats
+            .peak_encoded_bytes
+            .max(self.stats.resident_encoded_bytes);
+    }
+    pub(super) fn observe(&mut self, candidates: &Candidates) {
+        self.stats.candidate_peak_docs = self.stats.candidate_peak_docs.max(candidates.len());
+        self.stats.candidate_peak_encoded_bytes = self
+            .stats
+            .candidate_peak_encoded_bytes
+            .max(candidates.values().map(|c| c.encoded_bytes).sum());
+    }
+    pub(super) fn candidate_bytes(&mut self, docs: usize, bytes: usize) {
+        self.stats.candidate_peak_docs = self.stats.candidate_peak_docs.max(docs);
+        self.stats.candidate_peak_encoded_bytes =
+            self.stats.candidate_peak_encoded_bytes.max(bytes);
+    }
+    pub(super) fn projected(&mut self, items: u64, edges: u64) {
+        self.stats.projected_items += items;
+        self.stats.projected_edges += edges;
+    }
+}
+pub(super) fn writer(peer: u64, doc_id: &str) -> u64 {
+    let mut hash = blake3::Hasher::new_derive_key("weft.item.shard.writer.v1");
+    hash.update(&peer.to_be_bytes());
+    hash.update(doc_id.as_bytes());
+    u64::from_be_bytes(
+        hash.finalize().as_bytes()[..8]
+            .try_into()
+            .expect("fixed hash prefix"),
+    )
+}
+pub(super) fn fresh(
+    key: &ItemSpaceKey,
+    id: String,
+    kind: ItemShardKind,
+    owner: u64,
+    peer: u64,
+    header: bool,
+) -> ItemResult<Candidate> {
+    let doc = LoroDoc::new();
+    doc.set_peer_id(writer(peer, &id))
+        .map_err(|_| ItemError::Crdt)?;
+    let watch = crdt::Watch::new(&doc, kind);
+    if header {
+        let map = doc.get_map("shard");
+        for (k, v) in [
+            ("app_id", key.app_id.clone()),
+            ("workspace_id", key.workspace_id.clone()),
+            ("id", id.clone()),
+            ("kind", kind.name().to_owned()),
+            ("owner", owner.to_string()),
+        ] {
+            map.insert(k, v).map_err(|_| ItemError::Crdt)?;
+        }
+    }
+    Ok(Candidate {
+        key: key.clone(),
+        id,
+        kind,
+        owner,
+        base: VersionVector::default(),
+        doc,
+        watch,
+        heads: BTreeSet::new(),
+        revision: 0,
+        records: 0,
+        encoded_bytes: 0,
+        created_items: BTreeMap::new(),
+        created_edges: BTreeMap::new(),
+        projected_items: 0,
+        projected_edges: 0,
+    })
+}
+impl Store {
+    pub fn item_cache_stats(&self) -> ItemCacheStats {
+        self.item_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stats
+            .clone()
+    }
+    pub(super) async fn load_shard(
+        &self,
+        tx: &DatabaseTransaction,
+        key: &ItemSpaceKey,
+        peer: u64,
+        candidates: &mut Candidates,
+        id: &str,
+    ) -> ItemResult<()> {
+        if candidates.contains_key(id) {
+            return Ok(());
+        }
+        if candidates.len() >= MAX_ITEM_SHARD_DOCS {
+            return Err(ItemError::Capacity);
+        }
+        use shard::Column::*;
+        let row = db!(shard::Entity::find_by_id((
+            key.app_id.clone(),
+            key.workspace_id.clone(),
+            id.to_owned()
+        ))
+        .select_only()
+        .columns([
+            AppId,
+            WorkspaceId,
+            DocId,
+            Kind,
+            AllocationOwner,
+            Records,
+            Revision,
+            SnapshotBytes,
+            SnapshotHash,
+            Heads
+        ])
+        .expr_as(sea_orm::sea_query::Expr::value(Vec::<u8>::new()), Snapshot)
+        .one(tx))?
+        .ok_or(ItemError::NotFound)?;
+        if row.snapshot_bytes <= 0
+            || row.snapshot_bytes as usize > MAX_ITEM_SHARD_BYTES
+            || row.records < 0
+            || row.records as usize > MAX_ITEM_SHARD_RECORDS
+            || row.revision < 1
+        {
+            return Err(ItemError::Schema);
+        }
+        let kind = ItemShardKind::parse(&row.kind)?;
+        let cached = self
+            .item_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key, &row);
+        let doc = if let Some(doc) = cached {
+            doc
+        } else {
+            let bytes = db!(shard::Entity::find_by_id((
+                key.app_id.clone(),
+                key.workspace_id.clone(),
+                id.to_owned()
+            ))
+            .select_only()
+            .column(Snapshot)
+            .into_tuple::<Vec<u8>>()
+            .one(tx))?
+            .ok_or(ItemError::Schema)?;
+            if bytes.len() != row.snapshot_bytes as usize
+                || blake3::hash(&bytes).as_bytes().as_slice() != row.snapshot_hash
+            {
+                return Err(ItemError::Schema);
+            }
+            let doc = LoroDoc::new();
+            let status = doc.import(&bytes).map_err(|_| ItemError::Schema)?;
+            if status.pending.is_some() {
+                return Err(ItemError::Schema);
+            }
+            // A caller may own an uncommitted outer transaction. Never cache SQL reads here.
+            self.item_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .stats
+                .imports += 1;
+            doc
+        };
+        doc.set_peer_id(writer(peer, id))
+            .map_err(|_| ItemError::Crdt)?;
+        let candidate = Candidate {
+            key: key.clone(),
+            id: id.to_owned(),
+            kind,
+            owner: row
+                .allocation_owner
+                .parse()
+                .map_err(|_| ItemError::Schema)?,
+            base: doc.oplog_vv(),
+            watch: crdt::Watch::new(&doc, kind),
+            doc,
+            heads: serde_json::from_slice(&row.heads).map_err(|_| ItemError::Schema)?,
+            revision: row.revision,
+            records: row.records as usize,
+            encoded_bytes: row.snapshot_bytes as usize,
+            created_items: BTreeMap::new(),
+            created_edges: BTreeMap::new(),
+            projected_items: 0,
+            projected_edges: 0,
+        };
+        candidate.validate_header()?;
+        candidates.insert(id.to_owned(), candidate);
+        self.item_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .observe(candidates);
+        Ok(())
     }
 }

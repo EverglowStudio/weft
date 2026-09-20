@@ -179,7 +179,10 @@ impl Store {
         crate::jobs::create_schema(&transaction).await?;
         crate::items::create_schema(&transaction)
             .await
-            .map_err(|_| StoreError::Database)?;
+            .map_err(|error| match error {
+                crate::items::ItemError::Schema => StoreError::Schema,
+                _ => StoreError::Database,
+            })?;
         crate::pairings::create_schema(&transaction).await?;
         crate::relay::create_schema(&transaction).await?;
         db!(transaction.commit())?;

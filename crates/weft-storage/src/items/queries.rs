@@ -77,8 +77,8 @@ fn decode_ordered_cursor(
     if after.is_empty() {
         return Ok(None);
     }
-    // A 4096-byte canonical key uses 8192 hex bytes, plus escaped scope/anchor fields.
-    if after.len() > 12 * 1024 {
+    // A position has at most 512 hex bytes, plus escaped bounded scope/anchor fields.
+    if after.len() > 4 * 1024 {
         return Err(ItemError::InvalidPage);
     }
     let (scope, direction, saved_parent, position, id): (
@@ -188,6 +188,9 @@ impl Store {
             "app_id",
             "workspace_id",
             "item_id",
+            "doc_id",
+            "native_id",
+            "created_by",
             "kind",
             "title",
             "properties",
@@ -204,19 +207,19 @@ impl Store {
             "app_id",
             "workspace_id",
             "schema_version",
+            "epoch",
+            "change_head",
+            "recover_after",
             "peer_id",
             "head",
             "applied_version",
             "pending",
             "raw_bytes",
-            "operations",
             "projection_bytes",
             "item_records",
             "edge_records",
             "item_count",
             "edge_count",
-            "checkpoint_hash",
-            "checkpoint_head",
         ] {
             query.expr_as(
                 col("weft_item_space", column),
@@ -224,10 +227,6 @@ impl Store {
             );
         }
         query
-            .expr_as(
-                Expr::value(Vec::<u8>::new()),
-                Alias::new("space_checkpoint"),
-            )
             .from(Alias::new("weft_item"))
             .join(
                 JoinType::InnerJoin,
@@ -327,13 +326,21 @@ impl Store {
                         .add(eq_col("e", neighbor_column, "i", "item_id")),
                 )
                 .and_where(col("e", anchor_column).eq(anchor))
-                .and_where(col("e", "visible").eq(true));
+                .and_where(col("e", "alive").eq(true))
+                .join_as(
+                    JoinType::InnerJoin,
+                    Alias::new("weft_item"),
+                    Alias::new("a"),
+                    Cond::all()
+                        .add(eq_col("a", "app_id", "e", "app_id"))
+                        .add(eq_col("a", "workspace_id", "e", "workspace_id"))
+                        .add(eq_col("a", "item_id", "e", anchor_column)),
+                )
+                .and_where(col("a", "alive").eq(true));
             if ordered {
                 if let Some((position, edge_sort)) = after_order {
                     query
-                        .and_where(
-                            col("e", "position_prefix").gte(crdt::position_prefix(&position)),
-                        )
+                        .and_where(col("e", "position").gte(position.clone()))
                         .cond_where(
                             Cond::any()
                                 .add(col("e", "position").gt(position.clone()))
@@ -344,9 +351,8 @@ impl Store {
                                 ),
                         );
                 }
-                // Prefix order is equivalent to full byte order. Only a shared prefix group
-                // needs the full position and immutable ID tie-breaker; long keys stay unindexed.
-                for column in ["position_prefix", "position", "edge_sort"] {
+                // Full bounded positions and UUID byte keys share the covering index.
+                for column in ["position", "edge_sort"] {
                     query.order_by((Alias::new("e"), Alias::new(column)), Order::Asc);
                 }
             } else {
@@ -354,7 +360,14 @@ impl Store {
                     .and_where(col("e", "edge_id").gt(after_id))
                     .order_by((Alias::new("e"), Alias::new("edge_id")), Order::Asc);
             }
-            for column in ["edge_id", "parent_id", "child_id", "properties", "position"] {
+            for column in [
+                "edge_id",
+                "parent_id",
+                "child_id",
+                "name",
+                "properties",
+                "position",
+            ] {
                 query.expr_as(col("e", column), Alias::new(format!("edge_{column}")));
             }
         } else {
@@ -364,7 +377,17 @@ impl Store {
                 .and_where(eq_col("e", "app_id", "i", "app_id"))
                 .and_where(eq_col("e", "workspace_id", "i", "workspace_id"))
                 .and_where(eq_col("e", "child_id", "i", "item_id"))
-                .and_where(col("e", "visible").eq(true))
+                .and_where(col("e", "alive").eq(true))
+                .join_as(
+                    JoinType::InnerJoin,
+                    Alias::new("weft_item"),
+                    Alias::new("p"),
+                    Cond::all()
+                        .add(eq_col("p", "app_id", "e", "app_id"))
+                        .add(eq_col("p", "workspace_id", "e", "workspace_id"))
+                        .add(eq_col("p", "item_id", "e", "parent_id")),
+                )
+                .and_where(col("p", "alive").eq(true))
                 .to_owned();
             query
                 .and_where(Expr::exists(incoming).not())
@@ -397,6 +420,7 @@ impl Store {
                     id,
                     parent: row.try_get("", "edge_parent_id")?,
                     child: row.try_get("", "edge_child_id")?,
+                    name: row.try_get("", "edge_name")?,
                     position,
                     alive: true,
                     visible: true,
@@ -472,80 +496,11 @@ impl Store {
         fact: &LocalFileFact,
         preserve_ready: bool,
     ) -> ItemResult<(Option<LocalFileState>, bool)> {
-        crdt::validate_key(key)?;
-        crdt::node_id(item_id)?;
-        if fact.size > MAX_ITEM_FILE_BYTES
-            || fact.verified_bytes > fact.size
-            || (fact.status == LocalFileStatus::Ready && fact.verified_bytes != fact.size)
-            || (fact.status == LocalFileStatus::Missing && fact.verified_bytes != 0)
-        {
-            return Err(ItemError::InvalidMutation);
-        }
         let tx = persistence::begin(self).await?;
-        let result = async {
-            let _ = persistence::lock_space(&tx, key).await?;
-            let row = db!(item::Entity::find_by_id((
-                key.app_id.clone(),
-                key.workspace_id.clone(),
-                item_id.to_owned()
-            ))
-            .one(&tx))?;
-            let Some(row) = row else {
-                return Ok((None, false));
-            };
-            if !row.alive
-                || row.kind != "file"
-                || row.file_hash.as_deref() != Some(fact.hash.as_str())
-                || row.file_size != Some(fact.size as i64)
-            {
-                return Ok((None, false));
-            }
-            let mut state = local_file_in_transaction(&tx, key, item_id, &fact.hash).await?;
-            let previous = state.clone();
-            // Only a Ready fact for the current complete content can suppress later progress.
-            if preserve_ready
-                && state.hash == fact.hash
-                && state.status == LocalFileStatus::Ready
-                && state.verified_bytes == fact.size
-            {
-                return Ok((Some(state), false));
-            }
-            state.hash = fact.hash.clone();
-            state.status = if fact.status == LocalFileStatus::Downloading && !state.selected {
-                if fact.verified_bytes == 0 {
-                    LocalFileStatus::Missing
-                } else {
-                    LocalFileStatus::Failed
-                }
-            } else {
-                fact.status
-            };
-            state.verified_bytes = fact.verified_bytes;
-            if state == previous {
-                return Ok((Some(state), false));
-            }
-            db!(local_file::Entity::insert(local_file_model(key, &state))
-                .on_conflict(
-                    OnConflict::columns([
-                        local_file::Column::AppId,
-                        local_file::Column::WorkspaceId,
-                        local_file::Column::ItemId,
-                    ])
-                    .update_columns([
-                        local_file::Column::Hash,
-                        local_file::Column::Status,
-                        local_file::Column::VerifiedBytes,
-                    ])
-                    .to_owned()
-                )
-                .exec_without_returning(&tx))?;
-            crate::notify_changed(&tx)
-                .await
-                .map_err(|_| ItemError::Database)?;
-            Ok((Some(state), true))
-        }
-        .await;
-        match result {
+        match self
+            .item_record_file_fact_in_transaction(&tx, key, item_id, fact, preserve_ready)
+            .await
+        {
             Ok(value) => {
                 db!(tx.commit())?;
                 Ok(value)
@@ -555,6 +510,87 @@ impl Store {
                 Err(error)
             }
         }
+    }
+
+    /// Caller owns the transaction and must roll it back on any error. The returned
+    /// change is durable only after that transaction commits; selection/source are preserved.
+    pub async fn item_record_file_fact_in_transaction(
+        &self,
+        tx: &DatabaseTransaction,
+        key: &ItemSpaceKey,
+        item_id: &str,
+        fact: &LocalFileFact,
+        preserve_ready: bool,
+    ) -> ItemResult<(Option<LocalFileState>, bool)> {
+        crdt::validate_key(key)?;
+        crdt::node_id(item_id)?;
+        if fact.size > MAX_ITEM_FILE_BYTES
+            || fact.verified_bytes > fact.size
+            || (fact.status == LocalFileStatus::Ready && fact.verified_bytes != fact.size)
+            || (fact.status == LocalFileStatus::Missing && fact.verified_bytes != 0)
+        {
+            return Err(ItemError::InvalidMutation);
+        }
+        let _ = persistence::lock_space(tx, key).await?;
+        let row = db!(item::Entity::find_by_id((
+            key.app_id.clone(),
+            key.workspace_id.clone(),
+            item_id.to_owned()
+        ))
+        .one(tx))?;
+        let Some(row) = row else {
+            return Ok((None, false));
+        };
+        if !row.alive
+            || row.kind != "file"
+            || row.file_hash.as_deref() != Some(fact.hash.as_str())
+            || row.file_size != Some(fact.size as i64)
+        {
+            return Ok((None, false));
+        }
+        let mut state = local_file_in_transaction(tx, key, item_id, &fact.hash).await?;
+        let previous = state.clone();
+        // Only a Ready fact for the current complete content can suppress later progress.
+        if preserve_ready
+            && state.hash == fact.hash
+            && state.status == LocalFileStatus::Ready
+            && state.verified_bytes == fact.size
+        {
+            return Ok((Some(state), false));
+        }
+        state.hash = fact.hash.clone();
+        state.status = if fact.status == LocalFileStatus::Downloading && !state.selected {
+            if fact.verified_bytes == 0 {
+                LocalFileStatus::Missing
+            } else {
+                LocalFileStatus::Failed
+            }
+        } else {
+            fact.status
+        };
+        state.verified_bytes = fact.verified_bytes;
+        if state == previous {
+            return Ok((Some(state), false));
+        }
+        db!(local_file::Entity::insert(local_file_model(key, &state))
+            .on_conflict(
+                OnConflict::columns([
+                    local_file::Column::AppId,
+                    local_file::Column::WorkspaceId,
+                    local_file::Column::ItemId,
+                ])
+                .update_columns([
+                    local_file::Column::Hash,
+                    local_file::Column::Status,
+                    local_file::Column::VerifiedBytes,
+                ])
+                .to_owned()
+            )
+            .exec_without_returning(tx))?;
+        crate::notify_changed(tx)
+            .await
+            .map_err(|_| ItemError::Database)?;
+        Ok((Some(state), true))
     }
 
     /// Change only selection/source, preserving the current availability under the space lock.

@@ -1,5 +1,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
+mod item_support;
+
 use std::collections::BTreeMap;
 use weft_storage::{Store, items::*};
 
@@ -24,6 +26,7 @@ fn create(temp: &str, kind: ItemKind) -> ItemMutation {
 }
 fn link(temp: &str, parent: ItemRef, child: ItemRef) -> ItemMutation {
     ItemMutation::Link {
+        name: temp.into(),
         order: ItemOrderTarget::End,
         temp_id: temp.into(),
         parent,
@@ -160,25 +163,7 @@ async fn property_removal_and_json_null_conflict_under_the_same_command_id() {
 }
 
 async fn forward(a: &Store, b: &Store, key: &ItemSpaceKey) {
-    let mut after = 0;
-    loop {
-        let page = a.item_page(key, after, 64).await.unwrap();
-        if !page.entries.is_empty() {
-            let entries: Vec<_> = page
-                .entries
-                .into_iter()
-                .map(|b| ItemImport {
-                    batch_id: b.batch_id,
-                    bytes: b.bytes,
-                })
-                .collect();
-            b.item_import_many(key, &entries).await.unwrap();
-        }
-        after = page.through;
-        if after == page.state.head {
-            break;
-        }
-    }
+    item_support::forward(a, b, key).await;
 }
 
 #[tokio::test]
@@ -411,22 +396,13 @@ async fn pending_survives_checkpoint_reopen_and_rebuild() {
         )
         .await
         .unwrap();
-    let source_page = source.item_page(&k, 0, 64).await.unwrap();
+    let source_page = source.item_page(&k, None, 0, 64).await.unwrap();
     let first = &source_page.entries[0];
     let second = &source_page.entries[1];
     let directory = tempfile::tempdir().unwrap();
     let url = format!("sqlite:{}", directory.path().join("items.db").display());
     let target = Store::open(&url).await.unwrap();
-    let receipt = target
-        .item_import_many(
-            &k,
-            &[ItemImport {
-                batch_id: second.batch_id.clone(),
-                bytes: second.bytes.clone(),
-            }],
-        )
-        .await
-        .unwrap();
+    let receipt = item_support::transfer(&source, &target, &k, &second.manifest).await;
     assert_eq!(receipt.state.pending, 1);
     assert!(!receipt.receipts[0].applied);
     let peer = receipt.state.peer_id;
@@ -445,16 +421,7 @@ async fn pending_survives_checkpoint_reopen_and_rebuild() {
     let target = Store::open(&url).await.unwrap();
     assert_eq!(target.item_state(&k).await.unwrap().peer_id, peer);
     assert!(target.item_get(&k, d).await.unwrap().is_none());
-    let accepted = target
-        .item_import_many(
-            &k,
-            &[ItemImport {
-                batch_id: first.batch_id.clone(),
-                bytes: first.bytes.clone(),
-            }],
-        )
-        .await
-        .unwrap();
+    let accepted = item_support::transfer(&source, &target, &k, &first.manifest).await;
     assert_eq!(accepted.state.pending, 0);
     assert_eq!(
         target
@@ -468,13 +435,7 @@ async fn pending_survives_checkpoint_reopen_and_rebuild() {
         "after pending"
     );
     let duplicate = target
-        .item_import_many(
-            &k,
-            &[ItemImport {
-                batch_id: "same-raw-different-id".into(),
-                bytes: second.bytes.clone(),
-            }],
-        )
+        .item_receive_manifest(&k, &second.manifest)
         .await
         .unwrap();
     assert!(duplicate.receipts[0].duplicate && duplicate.receipts[0].applied);
@@ -572,7 +533,8 @@ async fn concurrent_delete_hides_all_parents_and_observed_restore_keeps_identity
                 .entries
                 .is_empty()
         );
-        assert_eq!(s.item_state(&k).await.unwrap().edge_count, 0);
+        // Canonical deletion hides both entries without deleting their independent identities.
+        assert_eq!(s.item_state(&k).await.unwrap().edge_count, 2);
     }
     b.item_mutate(
         &k,
@@ -601,7 +563,7 @@ async fn concurrent_delete_hides_all_parents_and_observed_restore_keeps_identity
 #[tokio::test]
 async fn failed_sql_and_invalid_batches_do_not_publish_or_poison_cache() {
     use weft_storage::sea_orm::{
-        ConnectionTrait, TransactionTrait,
+        ConnectionTrait,
         sea_query::{Alias, Table},
     };
     let s = memory().await;
@@ -612,7 +574,7 @@ async fn failed_sql_and_invalid_batches_do_not_publish_or_poison_cache() {
         .unwrap();
     let p = &before.created_items["p"];
     s.connection()
-        .execute(Table::drop().table(Alias::new("weft_item_edge")))
+        .execute(Table::rename().table(Alias::new("weft_item_edge"), Alias::new("held_item_edge")))
         .await
         .unwrap();
     let mutations = [create("d", ItemKind::Document), link("e", id(p), temp("d"))];
@@ -620,9 +582,10 @@ async fn failed_sql_and_invalid_batches_do_not_publish_or_poison_cache() {
         s.item_mutate(&k, "failed", None, &mutations).await,
         Err(ItemError::Database)
     ));
-    let tx = s.connection().begin().await.unwrap();
-    create_schema(&tx).await.unwrap();
-    tx.commit().await.unwrap();
+    s.connection()
+        .execute(Table::rename().table(Alias::new("held_item_edge"), Alias::new("weft_item_edge")))
+        .await
+        .unwrap();
     assert_eq!(s.item_state(&k).await.unwrap(), before.state);
     let success = s
         .item_mutate(
@@ -643,12 +606,16 @@ async fn failed_sql_and_invalid_batches_do_not_publish_or_poison_cache() {
     ));
     let head = success.state.head;
     assert!(
-        s.item_import_many(
+        s.item_receive_fragment(
             &k,
-            &[ItemImport {
-                batch_id: "bad".into(),
-                bytes: vec![0; 12]
-            }]
+            &ItemFragmentChunk {
+                batch_id: uuid::Uuid::new_v4().to_string(),
+                doc_id: uuid::Uuid::new_v4().to_string(),
+                offset: 1,
+                total_bytes: 12,
+                hash: "a".repeat(64),
+                bytes: vec![0; 12],
+            }
         )
         .await
         .is_err()
@@ -851,7 +818,7 @@ async fn selected_scope_limit_is_explicit_and_does_not_load_items() {
 }
 
 #[tokio::test]
-async fn batch_schema_failure_rolls_back_every_raw_and_allows_retry() {
+async fn invalid_manifest_does_not_publish_and_identity_conflicts_remain_exact() {
     let source = memory().await;
     let target = memory().await;
     let k = key();
@@ -859,45 +826,27 @@ async fn batch_schema_failure_rolls_back_every_raw_and_allows_retry() {
         .item_mutate(&k, "seed", None, &[create("d", ItemKind::Document)])
         .await
         .unwrap();
-    let raw = source.item_page(&k, 0, 1).await.unwrap().entries.remove(0);
-    let valid = ItemImport {
-        batch_id: raw.batch_id,
-        bytes: raw.bytes,
-    };
-    let invalid_doc = loro::LoroDoc::new();
-    invalid_doc
-        .get_map("not-items")
-        .insert("value", "invalid root")
-        .unwrap();
-    let invalid = ItemImport {
-        batch_id: "wrong-schema".into(),
-        bytes: invalid_doc
-            .export(loro::ExportMode::updates(&loro::VersionVector::default()))
-            .unwrap(),
-    };
+    let m = source
+        .item_page(&k, None, 0, 1)
+        .await
+        .unwrap()
+        .entries
+        .remove(0)
+        .manifest;
     let before = target.item_state(&k).await.unwrap();
+    let mut invalid = m.clone();
+    invalid.schema_version += 1;
     assert_eq!(
-        target.item_import_many(&k, &[valid.clone(), invalid]).await,
-        Err(ItemError::Schema)
+        target.item_receive_manifest(&k, &invalid).await,
+        Err(ItemError::InvalidBatch)
     );
     assert_eq!(target.item_state(&k).await.unwrap(), before);
-    assert!(
-        target
-            .item_page(&k, 0, 64)
-            .await
-            .unwrap()
-            .entries
-            .is_empty()
-    );
-    let ack = target.item_import_many(&k, &[valid.clone()]).await.unwrap();
+    let ack = item_support::transfer(&source, &target, &k, &m).await;
     assert_eq!(ack.state.item_count, 1);
-    assert!(!ack.receipts[0].duplicate);
-    let mut conflicting = valid;
-    conflicting.bytes = invalid_doc
-        .export(loro::ExportMode::updates(&loro::VersionVector::default()))
-        .unwrap();
+    let mut conflict = m;
+    conflict.command_digest[0] ^= 1;
     assert_eq!(
-        target.item_import_many(&k, &[conflicting]).await,
+        target.item_receive_manifest(&k, &conflict).await,
         Err(ItemError::Conflict)
     );
     assert_eq!(target.item_state(&k).await.unwrap(), ack.state);

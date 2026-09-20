@@ -1,5 +1,7 @@
 //! Real Loro trees, transactional receipts, recovery and independent body replication.
 #![cfg(not(target_arch = "wasm32"))]
+mod item_support;
+
 use loro::{Container, ExportMode, LoroDoc, ValueOrContainer};
 use std::collections::BTreeMap;
 use weft_storage::{Store, items::*};
@@ -122,22 +124,8 @@ async fn copy(source: &Store, target: &Store, key: &ItemBodyKey) {
         after = page.through;
     }
 }
-async fn copy_organization(source: &Store, target: &Store, key: &ItemBodyKey) {
-    let page = source.item_page(&key.space, 0, 64).await.unwrap();
-    target
-        .item_import_many(
-            &key.space,
-            &page
-                .entries
-                .into_iter()
-                .map(|entry| ItemImport {
-                    batch_id: entry.batch_id,
-                    bytes: entry.bytes,
-                })
-                .collect::<Vec<_>>(),
-        )
-        .await
-        .unwrap();
+async fn copy_organization(a: &Store, b: &Store, key: &ItemBodyKey) {
+    item_support::forward(a, b, &key.space).await;
 }
 fn pseudorandom_text(bytes: usize) -> String {
     let mut state = 0xd1b54a32d192ed03u64;

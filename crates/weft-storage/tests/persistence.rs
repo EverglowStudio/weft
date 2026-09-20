@@ -31,11 +31,14 @@ async fn assert_platform_tables_only(store: &Store) {
             .iter()
             .filter(|name| name.starts_with("weft_item"))
             .count(),
-        7
+        10
     );
     for name in [
         "weft_item_space",
-        "weft_item_update",
+        "weft_item_operation",
+        "weft_item_shard",
+        "weft_item_fragment_chunk",
+        "weft_item_body_clock",
         "weft_item",
         "weft_item_edge",
         "weft_item_local_file",

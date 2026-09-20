@@ -1,10 +1,9 @@
-//! The serialized Item storage contract. IDs are canonical Loro creation-ID strings.
+//! The serialized Item storage contract. Public identities are canonical UUID strings.
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const MAX_ITEM_PAGE: u32 = 128;
 pub const MAX_ITEM_MUTATIONS: usize = 1024;
-pub const MAX_ITEM_BATCH_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_ITEM_PAGE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_ITEM_IMPORT_BATCHES: usize = 64;
 pub const MAX_ITEM_TITLE_BYTES: usize = 1024;
@@ -13,15 +12,9 @@ pub const MAX_ITEM_PROPERTIES_BYTES: usize = 16 * 1024;
 /// File sizes and durable progress must fit SQL's signed 64-bit integer columns.
 /// This is a representation bound, not a product quota or a tested filesystem capacity.
 pub const MAX_ITEM_FILE_BYTES: u64 = i64::MAX as u64;
-pub const MAX_SPACE_ITEMS: usize = 100_000;
-pub const MAX_SPACE_EDGES: usize = 300_000;
-pub const MAX_SPACE_HISTORY_BYTES: usize = 128 * 1024 * 1024;
-pub const MAX_SPACE_PROJECTION_BYTES: usize = 128 * 1024 * 1024;
-pub const MAX_SPACE_BATCHES: usize = 65_536;
-pub const MAX_SPACE_OPERATIONS: u64 = 4 * 1024 * 1024;
 pub const MAX_SPACE_PEERS: usize = 1024;
-pub const MAX_ITEM_CACHE_SPACES: usize = 2;
-pub const MAX_ITEM_CACHE_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_ITEM_CACHE_DOCS: usize = 8;
+pub const MAX_ITEM_CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// Recovery discovery fails with Capacity rather than silently omitting selected scopes.
 pub const MAX_SELECTED_ITEM_SPACES: usize = 256;
 
@@ -65,12 +58,17 @@ pub type ItemVersion = Vec<ItemPeerVersion>;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemSpaceState {
     pub key: ItemSpaceKey,
+    /// This database's journal incarnation, not a replicated workspace identity.
+    pub epoch: String,
     pub peer_id: u64,
     /// Local durable update sequence, not a causal version or remote cursor.
     pub head: u64,
+    /// Application publication sequence; pending operations get a new position when they apply.
+    pub change_head: u64,
     pub applied_version: ItemVersion,
     pub pending: u32,
     pub item_count: u64,
+    /// Alive Entry records, including entries hidden by a deleted canonical endpoint.
     pub edge_count: u64,
 }
 
@@ -96,6 +94,7 @@ pub struct ItemEdge {
     pub id: String,
     pub parent: String,
     pub child: String,
+    pub name: String,
     /// Canonical hexadecimal fractional position within this parent's outgoing edges.
     pub position: String,
     pub alive: bool,
@@ -172,7 +171,17 @@ pub enum ItemMutation {
         temp_id: String,
         parent: ItemRef,
         child: ItemRef,
+        name: String,
         properties: ItemProperties,
+        order: ItemOrderTarget,
+    },
+    SetEdgeName {
+        edge_id: String,
+        name: String,
+    },
+    MoveEdge {
+        edge_id: String,
+        parent: ItemRef,
         order: ItemOrderTarget,
     },
     ReorderEdge {
@@ -238,12 +247,6 @@ pub struct ItemMutationResult {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ItemImport {
-    pub batch_id: String,
-    pub bytes: Vec<u8>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemImportResult {
     pub state: ItemSpaceState,
     pub receipts: Vec<ItemBatchReceipt>,
@@ -253,13 +256,14 @@ pub struct ItemImportResult {
 pub struct ItemBatch {
     pub sequence: u64,
     pub batch_id: String,
-    pub bytes: Vec<u8>,
+    pub manifest: super::ItemManifest,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemRawPage {
     pub state: ItemSpaceState,
     pub through: u64,
+    pub has_more: bool,
     pub entries: Vec<ItemBatch>,
 }
 
@@ -285,7 +289,7 @@ pub struct LocalFileState {
 
 /// A verified observation of one content revision. It cannot change the node's file choice.
 /// The caller must verify CAS bytes before supplying Ready.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalFileFact {
     pub hash: String,
     pub size: u64,
@@ -300,7 +304,7 @@ pub struct LocalFileList {
     pub has_more: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 pub enum ItemError {
     #[error("invalid item identity or space key")]
     InvalidKey,

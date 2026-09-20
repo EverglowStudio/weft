@@ -1,4 +1,4 @@
-//! Item tables; local availability never changes replicated metadata.
+//! Shard journals and incremental projections. Body headers precede large payload columns.
 pub(super) mod space {
     use sea_orm::entity::prelude::*;
     #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
@@ -9,48 +9,96 @@ pub(super) mod space {
         #[sea_orm(primary_key, auto_increment = false)]
         pub workspace_id: String,
         pub schema_version: i32,
+        pub epoch: String,
         pub peer_id: String,
         pub head: i64,
+        pub change_head: i64,
         pub applied_version: Vec<u8>,
         pub pending: i32,
+        pub recover_after: String,
         pub raw_bytes: i64,
-        pub operations: i64,
         pub projection_bytes: i64,
         pub item_records: i64,
         pub edge_records: i64,
         pub item_count: i64,
         pub edge_count: i64,
-        pub checkpoint: Vec<u8>,
-        pub checkpoint_hash: Vec<u8>,
-        pub checkpoint_head: i64,
     }
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
     pub enum Relation {}
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-pub(super) mod update {
+pub(super) mod shard {
     use sea_orm::entity::prelude::*;
     #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-    #[sea_orm(table_name = "weft_item_update")]
+    #[sea_orm(table_name = "weft_item_shard")]
     pub struct Model {
         #[sea_orm(primary_key, auto_increment = false)]
         pub app_id: String,
         #[sea_orm(primary_key, auto_increment = false)]
         pub workspace_id: String,
         #[sea_orm(primary_key, auto_increment = false)]
-        pub sequence: i64,
+        pub doc_id: String,
+        pub kind: String,
+        pub allocation_owner: String,
+        pub records: i32,
+        pub revision: i64,
+        pub snapshot_bytes: i32,
+        pub snapshot_hash: Vec<u8>,
+        pub heads: Vec<u8>,
+        pub snapshot: Vec<u8>,
+    }
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub(super) mod operation {
+    use sea_orm::entity::prelude::*;
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "weft_item_operation")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub app_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub workspace_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
         pub batch_id: String,
-        pub raw_hash: String,
-        pub raw: Vec<u8>,
-        pub end_version: Vec<u8>,
-        pub applied: bool,
-        /// True only when this entire batch is covered by the stored checkpoint.
-        pub checkpointed: bool,
+        pub sequence: Option<i64>,
+        pub change_sequence: Option<i64>,
+        pub writer: Option<String>,
+        pub counter: Option<i32>,
         pub command_id: Option<String>,
         pub command_digest: Option<Vec<u8>>,
-        #[sea_orm(column_type = "Text")]
-        pub created: Option<String>,
+        pub manifest_bytes: i32,
+        pub doc_ids: Vec<u8>,
+        pub durable: bool,
+        pub applied: bool,
+        pub manifest: Option<Vec<u8>>,
+    }
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub(super) mod chunk {
+    use sea_orm::entity::prelude::*;
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "weft_item_fragment_chunk")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub app_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub workspace_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub batch_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub doc_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub offset: i32,
+        pub total_bytes: i32,
+        pub hash: String,
+        pub raw: Vec<u8>,
     }
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
     pub enum Relation {}
@@ -68,18 +116,21 @@ pub(super) mod item {
         pub workspace_id: String,
         #[sea_orm(primary_key, auto_increment = false)]
         pub item_id: String,
+        pub doc_id: String,
+        pub native_id: String,
+        pub created_by: String,
         pub kind: String,
+        pub alive: bool,
+        pub file_hash: Option<String>,
+        pub file_size: Option<i64>,
+        pub media_type: Option<String>,
+        pub projected_bytes: i64,
         #[sea_orm(column_type = "Text")]
         pub title: String,
         #[sea_orm(column_type = "Text")]
         pub properties: String,
         #[sea_orm(column_type = "Text")]
         pub body_ref: Option<String>,
-        pub file_hash: Option<String>,
-        pub file_size: Option<i64>,
-        pub media_type: Option<String>,
-        pub alive: bool,
-        pub projected_bytes: i64,
     }
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
     pub enum Relation {}
@@ -97,18 +148,21 @@ pub(super) mod edge {
         pub workspace_id: String,
         #[sea_orm(primary_key, auto_increment = false)]
         pub edge_id: String,
+        pub doc_id: String,
+        pub native_id: String,
+        pub anchor_id: String,
+        pub reference_id: String,
+        pub created_by: String,
         pub parent_id: String,
         pub child_id: String,
         pub position: Vec<u8>,
-        /// Bounded B-tree key; full positions can exceed PostgreSQL's index tuple limit.
-        pub position_prefix: Vec<u8>,
-        /// Big-endian peer then counter, matching Loro's immutable EdgeId order.
         pub edge_sort: Vec<u8>,
         pub alive: bool,
-        pub visible: bool,
+        pub projected_bytes: i64,
+        #[sea_orm(column_type = "Text")]
+        pub name: String,
         #[sea_orm(column_type = "Text")]
         pub properties: String,
-        pub projected_bytes: i64,
     }
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
     pub enum Relation {}

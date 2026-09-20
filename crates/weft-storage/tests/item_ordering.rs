@@ -1,6 +1,6 @@
 #![cfg(not(target_arch = "wasm32"))]
 
-use loro::{ExportMode, GraphNodeId, LoroDoc};
+use loro::{ExportMode, LoroDoc};
 use std::collections::BTreeMap;
 use weft_storage::{Store, items::*};
 
@@ -22,6 +22,7 @@ fn create(name: &str) -> ItemMutation {
 }
 fn link(name: &str, parent: ItemRef, child: ItemRef, order: ItemOrderTarget) -> ItemMutation {
     ItemMutation::Link {
+        name: name.into(),
         temp_id: name.into(),
         parent,
         child,
@@ -171,7 +172,7 @@ async fn local_order_is_per_edge_atomic_and_persistent() {
         (
             "missing",
             ItemOrderTarget::After {
-                edge_id: "0@999999".into(),
+                edge_id: uuid::Uuid::new_v4().to_string(),
             },
             ItemError::NotFound,
         ),
@@ -244,108 +245,346 @@ async fn local_order_is_per_edge_atomic_and_persistent() {
     reopened.close().await.unwrap();
 }
 
-// Build valid Item metadata with independently authored equal/long positions. Changing
-// the fixture JSON before its first import lets us exercise the public Graph wire format.
-fn raw_fixture(positions: &[(u64, String)]) -> (LoroDoc, String) {
-    let base = LoroDoc::new();
-    base.set_peer_id(1).unwrap();
-    let graph = base.get_graph("items");
-    let parent = graph.create_node().unwrap();
-    let child = graph.create_node().unwrap();
-    for node in [parent, child] {
-        let meta = graph.node_meta(node).unwrap();
-        meta.insert("kind", "folder").unwrap();
-        meta.insert("title", node.to_string()).unwrap();
-        meta.ensure_mergeable_map("properties").unwrap();
-    }
-    base.commit();
-    let seed = base.export(ExportMode::all_updates()).unwrap();
-    let version = base.oplog_vv();
-    for (peer, position) in positions {
-        let branch = LoroDoc::new();
-        branch.import(&seed).unwrap();
-        branch.set_peer_id(*peer).unwrap();
-        let graph = branch.get_graph("items");
-        let edge = graph.create_edge(parent, child).unwrap();
-        graph
-            .edge_meta(edge)
-            .unwrap()
-            .ensure_mergeable_map("properties")
-            .unwrap();
-        branch.commit();
-        let mut schema =
-            branch.export_json_updates_without_peer_compression(&version, &branch.oplog_vv());
-        for change in &mut schema.changes {
-            for op in &mut change.ops {
-                if matches!(op.content, loro::JsonOpContent::Graph(_)) {
-                    let mut json = serde_json::to_value(&op.content).unwrap();
-                    if let Some(edge) = json.get_mut("create_edge") {
-                        edge["position"] = position.clone().into();
-                    }
-                    op.content = serde_json::from_value(json).unwrap();
-                }
-            }
-        }
-        base.import_json_updates(schema).unwrap();
-    }
-    (base, parent.to_string())
-}
-async fn import_doc(store: &Store, batch: &str, doc: &LoroDoc) {
-    store
-        .item_import_many(
+#[tokio::test]
+async fn self_anchor_noops_keep_durable_identity_without_journal_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("noop.db").display());
+    let store = Store::open(&url).await.unwrap();
+    let seed = store
+        .item_mutate(
             &key(),
-            &[ItemImport {
-                batch_id: batch.into(),
-                bytes: doc.export(ExportMode::all_updates()).unwrap(),
+            "seed",
+            None,
+            &[
+                create("p"),
+                create("c"),
+                link("entry", temp("p"), temp("c"), ItemOrderTarget::End),
+            ],
+        )
+        .await
+        .unwrap();
+    let edge = &seed.created_edges["entry"];
+    let state = store.item_state(&key()).await.unwrap();
+    let mut receipts = Vec::new();
+    for (command, order) in [
+        (
+            "noop-before",
+            ItemOrderTarget::Before {
+                edge_id: edge.clone(),
+            },
+        ),
+        (
+            "noop-after",
+            ItemOrderTarget::After {
+                edge_id: edge.clone(),
+            },
+        ),
+    ] {
+        let mutations = [reorder(edge, order)];
+        let result = store
+            .item_mutate(&key(), command, Some(&state.applied_version), &mutations)
+            .await
+            .unwrap();
+        assert_eq!(result.state, state);
+        assert!(result.receipt.durable && result.receipt.applied);
+        assert!(!result.receipt.duplicate);
+        assert_eq!(result.receipt.sequence, 0);
+        assert!(result.created_items.is_empty() && result.created_edges.is_empty());
+        let retry = store
+            .item_mutate(&key(), command, Some(&state.applied_version), &mutations)
+            .await
+            .unwrap();
+        assert_eq!(retry.state, state);
+        assert_eq!(
+            retry.receipt,
+            ItemBatchReceipt {
+                duplicate: true,
+                ..result.receipt.clone()
+            }
+        );
+        assert!(
+            store
+                .item_manifest(&key(), &result.receipt.batch_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        receipts.push((command, mutations, result.receipt));
+    }
+    let manifest = store
+        .item_manifest(&key(), &seed.receipt.batch_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut chunk = store
+        .item_fragment(&key(), &manifest.batch_id, &manifest.parts[0].doc_id, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    chunk.batch_id = receipts[0].2.batch_id.clone();
+    assert_eq!(
+        store.item_receive_fragment(&key(), &chunk).await,
+        Err(ItemError::Conflict)
+    );
+    let mut manifest = manifest;
+    manifest.batch_id = receipts[0].2.batch_id.clone();
+    manifest.command_id = "rebind-noop".into();
+    manifest.writer.peer_id = state.peer_id ^ 1;
+    assert_eq!(
+        store.item_receive_manifest(&key(), &manifest).await,
+        Err(ItemError::Conflict)
+    );
+    assert!(
+        store
+            .item_fragment(&key(), &chunk.batch_id, &chunk.doc_id, 0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .item_pending(&key(), "", 128)
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    let page = store
+        .item_page(&key(), Some(&state.epoch), state.head, 128)
+        .await
+        .unwrap();
+    assert!(page.entries.is_empty() && !page.has_more);
+    let changes = store
+        .item_changes(&key(), Some(&state.epoch), state.change_head, 128)
+        .await
+        .unwrap();
+    assert!(changes.entries.is_empty() && !changes.has_more);
+    assert_eq!(store.item_recover(&key(), 128).await.unwrap(), state);
+    store.close().await.unwrap();
+
+    let store = Store::open(&url).await.unwrap();
+    let noop_ids: Vec<_> = receipts
+        .iter()
+        .map(|(_, _, receipt)| receipt.batch_id.clone())
+        .collect();
+    for (command, mutations, receipt) in receipts {
+        let retry = store
+            .item_mutate(&key(), command, Some(&state.applied_version), &mutations)
+            .await
+            .unwrap();
+        assert_eq!(retry.state, state);
+        assert_eq!(
+            retry.receipt,
+            ItemBatchReceipt {
+                duplicate: true,
+                ..receipt
+            }
+        );
+    }
+    assert_eq!(
+        store
+            .item_mutate(
+                &key(),
+                "noop-before",
+                Some(&state.applied_version),
+                &[reorder(edge, ItemOrderTarget::End)]
+            )
+            .await,
+        Err(ItemError::Conflict)
+    );
+    assert_eq!(store.item_state(&key()).await.unwrap(), state);
+    let next = store
+        .item_mutate(
+            &key(),
+            "next-real-write",
+            Some(&state.applied_version),
+            &[ItemMutation::SetTitle {
+                item: id(&seed.created_items["p"]),
+                title: "changed".into(),
             }],
         )
         .await
         .unwrap();
-}
-async fn assert_matches_graph(store: &Store, parent: &str, doc: &LoroDoc) {
-    let expected = doc
-        .get_graph("items")
-        .ordered_out_edges(GraphNodeId::try_from(parent).unwrap())
-        .unwrap();
-    let actual = list(store, parent, 1).await;
+    let prefix = state
+        .applied_version
+        .iter()
+        .find(|v| v.peer_id == state.peer_id)
+        .unwrap()
+        .counter;
     assert_eq!(
-        actual
-            .iter()
-            .map(|e| (&e.id, &e.position))
-            .collect::<Vec<_>>(),
-        expected
-            .iter()
-            .map(|e| (e.edge_id.to_string(), e.position.to_string()))
-            .collect::<Vec<_>>()
-            .iter()
-            .map(|(id, position)| (id, position))
-            .collect::<Vec<_>>()
+        next.state.applied_version,
+        vec![ItemPeerVersion {
+            peer_id: state.peer_id,
+            counter: prefix + 1
+        }]
     );
+    assert_eq!(next.state.head, state.head + 1);
+    assert_eq!(next.state.change_head, state.change_head + 1);
+    let manifest = store
+        .item_manifest(&key(), &next.receipt.batch_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(manifest.writer.counter, prefix + 1);
+    assert!(
+        manifest
+            .dependencies
+            .iter()
+            .all(|id| !noop_ids.contains(id))
+    );
+    let page = store
+        .item_page(&key(), Some(&state.epoch), state.head, 128)
+        .await
+        .unwrap();
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].batch_id, next.receipt.batch_id);
+    let changes = store
+        .item_changes(&key(), Some(&state.epoch), state.change_head, 128)
+        .await
+        .unwrap();
+    assert_eq!(changes.entries.len(), 1);
+    assert_eq!(changes.entries[0].batch_id, next.receipt.batch_id);
+
+    // A local no-op receipt is not a replicated dependency fact.
+    let mut dependent = manifest;
+    dependent.batch_id = uuid::Uuid::new_v4().to_string();
+    dependent.command_id = "depends-on-local-noop".into();
+    dependent.writer = ItemPeerVersion {
+        peer_id: state.peer_id ^ 1,
+        counter: 1,
+    };
+    dependent.dependencies = vec![noop_ids[0].clone()];
+    store
+        .item_receive_manifest(&key(), &dependent)
+        .await
+        .unwrap();
+    let pending = store.item_pending(&key(), "", 128).await.unwrap();
+    assert_eq!(pending.entries.len(), 1);
+    assert_eq!(pending.entries[0].batch_id, dependent.batch_id);
+    assert_eq!(
+        pending.entries[0].missing_dependencies,
+        dependent.dependencies
+    );
+    assert_eq!(store.item_recover(&key(), 128).await.unwrap().pending, 1);
+    store.close().await.unwrap();
 }
 
+// Rewrite only placement registers in a valid shard update fixture. The public
+// operation and chunk paths still verify the actual Loro bytes and SQL transaction.
+async fn placement_fixture(
+    store: &Store,
+    positions: Vec<Vec<u8>>,
+) -> (String, Vec<String>, ItemManifest, Vec<ItemFragmentChunk>) {
+    use loro::{LoroValue, ValueOrContainer};
+    let mut mutations = vec![create("p"), create("c")];
+    for i in 0..positions.len() {
+        mutations.push(link(
+            &format!("e{i}"),
+            temp("p"),
+            temp("c"),
+            ItemOrderTarget::End,
+        ));
+    }
+    let made = store
+        .item_mutate(&key(), "fixture", None, &mutations)
+        .await
+        .unwrap();
+    let m = store
+        .item_manifest(&key(), &made.receipt.batch_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let part = m
+        .parts
+        .iter()
+        .find(|p| p.kind == ItemShardKind::Entries)
+        .unwrap();
+    let doc = LoroDoc::new();
+    let mut raw = vec![];
+    for offset in (0..part.bytes).step_by(MAX_ITEM_FRAGMENT_CHUNK_BYTES) {
+        raw.extend(
+            store
+                .item_fragment(&key(), &m.batch_id, &part.doc_id, offset)
+                .await
+                .unwrap()
+                .unwrap()
+                .bytes,
+        );
+    }
+    doc.import(&raw).unwrap();
+    doc.set_peer_id(12345).unwrap();
+    let before = doc.oplog_vv();
+    let graph = doc.get_graph("entries");
+    let ids: Vec<_> = (0..positions.len())
+        .map(|i| made.created_edges[&format!("e{i}")].clone())
+        .collect();
+    for edge in graph.edge_records() {
+        let meta = graph.edge_meta(edge.id).unwrap();
+        let Some(ValueOrContainer::Value(LoroValue::String(id))) = meta.get("id") else {
+            panic!("public edge id")
+        };
+        let index = ids.iter().position(|v| v == id.as_ref()).unwrap();
+        meta.insert("placement",serde_json::to_string(&serde_json::json!({"parent_id":made.created_items["p"],"position":positions[index]})).unwrap()).unwrap();
+    }
+    doc.commit();
+    let bytes = doc.export(ExportMode::updates(&before)).unwrap();
+    let batch_id = uuid::Uuid::new_v4().to_string();
+    let meta = ItemFragmentMeta {
+        bytes: bytes.len() as u32,
+        hash: blake3::hash(&bytes).to_hex().to_string(),
+        ..part.clone()
+    };
+    let manifest = ItemManifest {
+        schema_version: ITEM_ORGANIZATION_SCHEMA_VERSION,
+        space: key(),
+        batch_id: batch_id.clone(),
+        writer: ItemPeerVersion {
+            peer_id: 12345,
+            counter: 1,
+        },
+        base_version: made.state.applied_version,
+        dependencies: vec![m.batch_id],
+        parts: vec![meta.clone()],
+        command_id: "fixture-positions".into(),
+        command_digest: vec![9; 32],
+        created_items: Default::default(),
+        created_edges: Default::default(),
+    };
+    let chunks = bytes
+        .chunks(MAX_ITEM_FRAGMENT_CHUNK_BYTES)
+        .enumerate()
+        .map(|(i, bytes)| ItemFragmentChunk {
+            batch_id: batch_id.clone(),
+            doc_id: meta.doc_id.clone(),
+            offset: (i * MAX_ITEM_FRAGMENT_CHUNK_BYTES) as u32,
+            total_bytes: meta.bytes,
+            hash: meta.hash.clone(),
+            bytes: bytes.to_vec(),
+        })
+        .collect();
+    (made.created_items["p"].clone(), ids, manifest, chunks)
+}
 #[tokio::test]
-async fn equal_positions_use_numeric_peer_order_and_project_collision_suffix() {
+async fn equal_positions_use_uuid_order_and_bounded_complete_placement_repair() {
     let store = Store::open("sqlite::memory:").await.unwrap();
-    let (doc, parent) = raw_fixture(&[
-        (10, "80".into()),
-        (2, "80".into()),
-        (u64::MAX - 1, "80".into()),
-    ]);
-    import_doc(&store, "equal", &doc).await;
+    let (parent, mut expected, m, chunks) = placement_fixture(&store, vec![vec![128]; 3]).await;
+    store.item_receive_manifest(&key(), &m).await.unwrap();
+    for c in chunks {
+        store.item_receive_fragment(&key(), &c).await.unwrap();
+    }
+    expected.sort();
     let initial = list(&store, &parent, 1).await;
-    assert_eq!(
-        initial.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
-        ["0@2", "0@10", "0@18446744073709551614"]
-    );
+    assert_eq!(ids(&initial), expected);
+    let before = store.item_cache_stats();
     let moved = store
         .item_mutate(
             &key(),
-            "gap",
+            "repair",
             None,
             &[reorder(
-                &initial[2].id,
+                &expected[2],
                 ItemOrderTarget::Before {
-                    edge_id: initial[1].id.clone(),
+                    edge_id: expected[1].clone(),
                 },
             )],
         )
@@ -355,61 +594,41 @@ async fn equal_positions_use_numeric_peer_order_and_project_collision_suffix() {
     assert_eq!(
         ids(&after),
         [
-            initial[0].id.clone(),
-            initial[2].id.clone(),
-            initial[1].id.clone()
+            expected[0].clone(),
+            expected[2].clone(),
+            expected[1].clone()
         ]
     );
-    assert_ne!(
-        after[2].position, initial[1].position,
-        "collision helper must be projected"
-    );
-    assert_eq!(after[0].position, initial[0].position);
-    let page = store.item_page(&key(), 0, 64).await.unwrap();
-    for entry in page.entries {
-        doc.import(&entry.bytes).unwrap();
-    }
-    assert_matches_graph(&store, &parent, &doc).await;
+    assert!(after.windows(2).all(|w| w[0].position < w[1].position));
+    assert!(store.item_cache_stats().projected_edges - before.projected_edges <= 3);
     assert_eq!(store.item_rebuild(&key()).await.unwrap(), moved.state);
     assert_eq!(list(&store, &parent, 1).await, after);
     store.close().await.unwrap();
 }
-
 async fn long_position_contract(store: &Store) -> String {
-    let mut state = 0xabc123u64;
-    let mut bytes: Vec<u8> = (0..4096)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state as u8
-        })
-        .collect();
-    bytes[4095] = 128;
-    let mut larger = bytes.clone();
-    bytes[300] = 1;
-    larger[300] = 2;
-    let hex = |b: Vec<u8>| loro::GraphPosition::try_from_bytes(b).unwrap().to_string();
-    let (doc, parent) = raw_fixture(&[(10, hex(larger)), (2, hex(bytes))]);
-    import_doc(store, "long", &doc).await;
-    assert_matches_graph(store, &parent, &doc).await;
+    let mut low = vec![1; MAX_ITEM_POSITION_BYTES];
+    low[MAX_ITEM_POSITION_BYTES - 1] = 128;
+    let mut high = low.clone();
+    high[1] = 2;
+    let (parent, _, m, chunks) = placement_fixture(store, vec![high, low]).await;
+    store.item_receive_manifest(&key(), &m).await.unwrap();
+    for c in chunks {
+        store.item_receive_fragment(&key(), &c).await.unwrap();
+    }
     let first = store
         .item_children(&key(), Some(&parent), "", 1)
         .await
         .unwrap();
-    assert!(first.through.len() > 8192);
-    assert_eq!(first.entries[0].edge.as_ref().unwrap().position.len(), 8192);
     assert!(first.has_more);
+    assert_eq!(
+        first.entries[0].edge.as_ref().unwrap().position.len(),
+        2 * MAX_ITEM_POSITION_BYTES
+    );
     let second = store
         .item_children(&key(), Some(&parent), &first.through, 1)
         .await
         .unwrap();
     assert!(!second.has_more);
-    assert_ne!(
-        first.entries[0].edge.as_ref().unwrap().id,
-        second.entries[0].edge.as_ref().unwrap().id
-    );
-    // A keyset cursor names values, not a required live row.
     store
         .item_mutate(
             &key(),
@@ -437,7 +656,7 @@ async fn long_position_contract(store: &Store) -> String {
         Err(ItemError::InvalidPage)
     );
     let mut bad: serde_json::Value = serde_json::from_str(&first.through).unwrap();
-    bad[3] = "8000".into();
+    bad[3] = "80".repeat(MAX_ITEM_POSITION_BYTES + 1).into();
     assert_eq!(
         store
             .item_children(&key(), Some(&parent), &bad.to_string(), 1)
@@ -449,11 +668,25 @@ async fn long_position_contract(store: &Store) -> String {
     assert_eq!(list(store, &parent, 1).await, current);
     parent
 }
-
 #[tokio::test]
-async fn full_length_positions_and_value_cursors_work_in_sqlite() {
+async fn bounded_positions_and_value_cursors_work_in_sqlite() {
     let store = Store::open("sqlite::memory:").await.unwrap();
     long_position_contract(&store).await;
+    store.close().await.unwrap();
+}
+#[tokio::test]
+async fn overlong_position_update_is_not_applied() {
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    let mut position = vec![1; MAX_ITEM_POSITION_BYTES + 1];
+    *position.last_mut().unwrap() = 128;
+    let (_, _, m, chunks) = placement_fixture(&store, vec![position]).await;
+    store.item_receive_manifest(&key(), &m).await.unwrap();
+    let before = store.item_state(&key()).await.unwrap();
+    assert_eq!(
+        store.item_receive_fragment(&key(), &chunks[0]).await,
+        Err(ItemError::Capacity)
+    );
+    assert_eq!(store.item_state(&key()).await.unwrap(), before);
     store.close().await.unwrap();
 }
 
@@ -502,12 +735,7 @@ async fn postgres_ordered_projection_handles_long_keys_and_other_owner() {
             &key(),
             "restore",
             None,
-            &[
-                ItemMutation::RestoreEdge {
-                    edge_id: "0@2".into(),
-                },
-                reorder(&edge.id, ItemOrderTarget::Start),
-            ],
+            &[reorder(&edge.id, ItemOrderTarget::Start)],
         )
         .await
         .unwrap();

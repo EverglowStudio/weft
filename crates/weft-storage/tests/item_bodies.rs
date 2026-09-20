@@ -1,4 +1,6 @@
 #![cfg(not(target_arch = "wasm32"))]
+mod item_support;
+
 use loro::{
     Container, ExportMode, IdSpan, JsonListOp, JsonOpContent, LoroDoc, LoroText, ValueOrContainer,
 };
@@ -37,10 +39,9 @@ async fn document(store: &Store, space: &ItemSpaceKey, command: &str) -> ItemBod
     }
 }
 fn detached_key() -> ItemBodyKey {
-    let doc = LoroDoc::new();
     ItemBodyKey {
         space: space(),
-        item_id: doc.get_graph("items").create_node().unwrap().to_string(),
+        item_id: uuid::Uuid::new_v4().to_string(),
     }
 }
 fn root(key: &ItemBodyKey) -> String {
@@ -308,27 +309,7 @@ async fn forward_bodies(a: &Store, b: &Store, key: &ItemBodyKey) {
     }
 }
 async fn forward_items(a: &Store, b: &Store, key: &ItemSpaceKey) {
-    let mut after = 0;
-    loop {
-        let page = a.item_page(key, after, 64).await.unwrap();
-        if page.entries.is_empty() {
-            break;
-        }
-        b.item_import_many(
-            key,
-            &page
-                .entries
-                .into_iter()
-                .map(|b| ItemImport {
-                    batch_id: b.batch_id,
-                    bytes: b.bytes,
-                })
-                .collect::<Vec<_>>(),
-        )
-        .await
-        .unwrap();
-        after = page.through;
-    }
+    item_support::forward(a, b, key).await;
 }
 async fn count(store: &Store, table: &str) -> i64 {
     store
@@ -969,13 +950,17 @@ async fn import_page_bounds_charge_repeated_input_before_parsing_or_writing() {
         store
             .item_body_import_many(
                 &key,
-                &[import(&key, "retry", &vec![0; MAX_ITEM_BATCH_BYTES + 1])]
+                &[import(
+                    &key,
+                    "retry",
+                    &vec![0; MAX_ITEM_BODY_BATCH_BYTES + 1]
+                )]
             )
             .await,
         Err(ItemError::Capacity)
     );
-    let limit = vec![0; MAX_ITEM_BATCH_BYTES];
-    assert_eq!(MAX_ITEM_PAGE_BYTES, 2 * MAX_ITEM_BATCH_BYTES);
+    let limit = vec![0; MAX_ITEM_BODY_BATCH_BYTES];
+    assert_eq!(MAX_ITEM_PAGE_BYTES, 2 * MAX_ITEM_BODY_BATCH_BYTES);
     assert_eq!(
         store
             .item_body_import_many(

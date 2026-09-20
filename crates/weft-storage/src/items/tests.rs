@@ -14,7 +14,7 @@ fn nested_property_events_mark_only_the_owning_item() {
     let properties = metadata.ensure_mergeable_map("properties").unwrap();
     doc.commit();
 
-    let watch = Watch::new(&doc);
+    let watch = Watch::new(&doc, ItemShardKind::Items);
     properties.insert("source", "\"JSON string\"").unwrap();
     doc.commit();
     let dirty = watch.take(&graph).unwrap();
@@ -30,21 +30,26 @@ fn nested_property_events_mark_only_the_owning_item() {
 }
 
 #[test]
-fn cache_eviction_obeys_count_charge_and_head() {
-    let key = |n: usize| ItemSpaceKey {
-        app_id: "cache".into(),
-        workspace_id: n.to_string(),
-    };
+fn cache_eviction_obeys_document_and_encoded_byte_budgets() {
     let mut cache = ItemCache::default();
-    for n in 0..=MAX_ITEM_CACHE_SPACES {
-        cache.insert(key(n), 1, 1, LoroDoc::new());
+    let key = ItemSpaceKey {
+        app_id: "cache".into(),
+        workspace_id: "bounded".into(),
+    };
+    for n in 0..16 {
+        let doc = LoroDoc::new();
+        doc.get_map("shard").insert("n", n).unwrap();
+        let bytes = doc.export(loro::ExportMode::Snapshot).unwrap();
+        cache.insert(
+            key.clone(),
+            uuid::Uuid::new_v4().to_string(),
+            1,
+            &bytes,
+            doc,
+        );
     }
-    assert!(cache.take(&key(0), 1).is_none());
-    assert!(cache.take(&key(MAX_ITEM_CACHE_SPACES), 1).is_some());
-    cache.insert(key(0), 2, MAX_ITEM_CACHE_BYTES, LoroDoc::new());
-    assert!(cache.take(&key(1), 1).is_none());
-    assert!(cache.take(&key(0), 1).is_none());
-    assert!(cache.take(&key(0), 2).is_none());
-    cache.insert(key(0), 3, MAX_ITEM_CACHE_BYTES + 1, LoroDoc::new());
-    assert!(cache.take(&key(0), 3).is_none());
+    assert_eq!(cache.stats.resident_docs, MAX_ITEM_CACHE_DOCS);
+    assert!(cache.stats.resident_encoded_bytes <= MAX_ITEM_CACHE_BYTES);
+    assert!(cache.stats.peak_docs <= MAX_ITEM_CACHE_DOCS);
+    // SQL revision/hash validation and rollback are exercised by Store contract tests.
 }

@@ -1,5 +1,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
+mod item_support;
+
 use weft_storage::{Store, items::*};
 
 fn key() -> ItemSpaceKey {
@@ -43,23 +45,8 @@ async fn large_descriptors_survive_sql_crdt_sync_rebuild_and_reopen_without_loca
         .item_mutate(&key, "large", None, &sizes.map(create))
         .await
         .unwrap();
-    let page = source.item_page(&key, 0, 64).await.unwrap();
-    assert_eq!(page.entries.len(), 1);
-    let batches: Vec<_> = page
-        .entries
-        .into_iter()
-        .map(|entry| ItemImport {
-            batch_id: entry.batch_id,
-            bytes: entry.bytes,
-        })
-        .collect();
-    let applied = target.item_import_many(&key, &batches).await.unwrap();
-    assert!(
-        applied
-            .receipts
-            .iter()
-            .all(|receipt| receipt.durable && receipt.applied)
-    );
+    item_support::forward(&source, &target, &key).await;
+    assert_eq!(target.item_state(&key).await.unwrap().pending, 0);
     source.close().await.unwrap();
     let source = Store::open(&url).await.unwrap();
     for store in [&source, &target] {

@@ -60,7 +60,7 @@ async fn committed_heads_coalesce_page_reset_and_reopen_without_projection_or_lo
     assert!(!remaining.has_more);
     let ids = [
         keys[1].item_id.clone(),
-        "0@999999".into(),
+        uuid::Uuid::new_v4().to_string(),
         keys[0].item_id.clone(),
     ];
     let states = store.item_body_states(&space, &ids).await.unwrap();

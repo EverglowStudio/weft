@@ -1,11 +1,11 @@
 use super::*;
 use loro::{
-    Container, ContainerTrait, EncodedBlobMode, GraphEdgeId, GraphNodeId, GraphOrderError,
-    GraphOrderTarget, GraphPosition, Index, LoroDoc, LoroGraph, LoroMap, LoroValue, Subscription,
-    ValueOrContainer, VersionVector, event::Diff,
+    Container, ContainerTrait, EncodedBlobMode, GraphEdgeId, GraphNodeId, GraphPosition, Index,
+    LoroDoc, LoroGraph, LoroMap, LoroValue, Subscription, ValueOrContainer, VersionVector,
+    event::Diff,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     sync::{Arc, Mutex},
 };
 
@@ -19,55 +19,40 @@ pub(super) fn validate_key(key: &ItemSpaceKey) -> ItemResult<()> {
         Err(ItemError::InvalidKey)
     }
 }
-pub(super) fn node_id(s: &str) -> ItemResult<GraphNodeId> {
-    let id = GraphNodeId::try_from(s).map_err(|_| ItemError::InvalidKey)?;
+pub(super) fn node_id(s: &str) -> ItemResult<uuid::Uuid> {
+    let id = uuid::Uuid::parse_str(s).map_err(|_| ItemError::InvalidKey)?;
     if id.to_string() != s {
         return Err(ItemError::InvalidKey);
     }
     Ok(id)
 }
-pub(super) fn edge_id(s: &str) -> ItemResult<GraphEdgeId> {
-    let id = GraphEdgeId::try_from(s).map_err(|_| ItemError::InvalidKey)?;
-    if id.to_string() != s {
-        return Err(ItemError::InvalidKey);
-    }
-    Ok(id)
+pub(super) fn edge_id(s: &str) -> ItemResult<uuid::Uuid> {
+    node_id(s)
 }
-pub(super) fn edge_sort(id: GraphEdgeId) -> Vec<u8> {
-    let mut bytes = id.peer.to_be_bytes().to_vec();
-    bytes.extend_from_slice(&id.counter.to_be_bytes());
-    bytes
+pub(super) fn edge_sort(id: uuid::Uuid) -> Vec<u8> {
+    id.as_bytes().to_vec()
 }
-pub(super) const POSITION_PREFIX_BYTES: usize = 256;
-pub(super) fn position_prefix(position: &[u8]) -> Vec<u8> {
-    position[..position.len().min(POSITION_PREFIX_BYTES)].to_vec()
+pub(super) fn native_node(s: &str) -> ItemResult<GraphNodeId> {
+    GraphNodeId::try_from(s).map_err(|_| ItemError::Schema)
+}
+pub(super) fn native_edge(s: &str) -> ItemResult<GraphEdgeId> {
+    GraphEdgeId::try_from(s).map_err(|_| ItemError::Schema)
 }
 pub(super) fn position(hex: &str) -> ItemResult<GraphPosition> {
-    let position = GraphPosition::try_from_hex(hex).map_err(|_| ItemError::InvalidPage)?;
-    if position.to_string() != hex {
+    let value = GraphPosition::try_from_hex(hex).map_err(|_| ItemError::InvalidPage)?;
+    if value.to_string() != hex || value.as_bytes().len() > MAX_ITEM_POSITION_BYTES {
         return Err(ItemError::InvalidPage);
     }
-    Ok(position)
+    Ok(value)
 }
-fn order_target(order: &ItemOrderTarget) -> ItemResult<GraphOrderTarget> {
-    Ok(match order {
-        ItemOrderTarget::Start => GraphOrderTarget::Start,
-        ItemOrderTarget::End => GraphOrderTarget::End,
-        ItemOrderTarget::Before { edge_id: id } => GraphOrderTarget::Before(edge_id(id)?),
-        ItemOrderTarget::After { edge_id: id } => GraphOrderTarget::After(edge_id(id)?),
-    })
-}
-fn order_error(error: GraphOrderError) -> ItemError {
-    match error {
-        GraphOrderError::PositionTooLong => ItemError::Capacity,
-        GraphOrderError::MissingNode
-        | GraphOrderError::EdgeNotVisible
-        | GraphOrderError::AnchorNotVisible => ItemError::NotFound,
-        GraphOrderError::CrossSource | GraphOrderError::InvalidPosition => {
-            ItemError::InvalidMutation
-        }
-        GraphOrderError::Engine(_) => ItemError::Crdt,
+pub(super) fn name(value: &str) -> ItemResult<String> {
+    use unicode_normalization::UnicodeNormalization;
+    let value: String = value.nfc().collect();
+    validate_text(&value, MAX_ITEM_TITLE_BYTES)?;
+    if value.is_empty() || value == "." || value == ".." || value.contains('/') {
+        return Err(ItemError::InvalidMutation);
     }
+    Ok(value)
 }
 pub(super) fn validate_text(value: &str, max: usize) -> ItemResult<()> {
     if value.len() > max {
@@ -142,26 +127,15 @@ pub(super) fn includes(vv: &VersionVector, end: &[ItemPeerVersion]) -> bool {
     end.iter()
         .all(|v| vv.get(&v.peer_id).copied().unwrap_or(0) >= v.counter as i32)
 }
-pub(super) fn metadata(bytes: &[u8]) -> ItemResult<(ItemVersion, u64)> {
-    if bytes.len() > MAX_ITEM_BATCH_BYTES {
+pub(super) fn metadata(bytes: &[u8]) -> ItemResult<()> {
+    if bytes.is_empty() || bytes.len() > MAX_ITEM_SHARD_BYTES {
         return Err(ItemError::Capacity);
     }
     let m = LoroDoc::decode_import_blob_meta(bytes, true).map_err(|_| ItemError::InvalidBatch)?;
     if m.mode != EncodedBlobMode::Updates {
         return Err(ItemError::InvalidBatch);
     }
-    let mut operations = 0u64;
-    for (&peer, &end) in m.partial_end_vv.iter() {
-        let start = m.partial_start_vv.get(&peer).copied().unwrap_or(0);
-        if start < 0 || end < start {
-            return Err(ItemError::InvalidBatch);
-        }
-        operations += (end - start) as u64;
-    }
-    if operations > MAX_SPACE_OPERATIONS {
-        return Err(ItemError::Capacity);
-    }
-    Ok((version(&m.partial_end_vv)?, operations))
+    Ok(())
 }
 
 #[derive(Default)]
@@ -176,14 +150,17 @@ pub(super) struct Watch {
     _subscription: Subscription,
 }
 impl Watch {
-    pub fn new(doc: &LoroDoc) -> Self {
-        let graph_id = doc.get_graph("items").id();
+    pub fn new(doc: &LoroDoc, kind: ItemShardKind) -> Self {
+        let graph_id = doc.get_graph(kind.name()).id();
+        let header_id = doc.get_map("shard").id();
         let dirty = Arc::new(Mutex::new(Dirty::default()));
         let captured = dirty.clone();
         let subscription = doc.subscribe_root(Arc::new(move |event| {
             let mut dirty = captured.lock().expect("item event collector poisoned");
             for entry in event.events {
-                if entry.target == &graph_id {
+                if entry.target == &header_id {
+                    // The immutable header is checked against its SQL mapping at publication.
+                } else if entry.target == &graph_id {
                     if let Diff::Graph(diff) = entry.diff {
                         dirty.nodes.extend(diff.nodes.keys().copied());
                         dirty.edges.extend(diff.edges.keys().copied());
@@ -243,20 +220,20 @@ pub(super) fn parse_kind(kind: &str) -> ItemResult<ItemKind> {
         _ => Err(ItemError::Schema),
     }
 }
-fn scalar_string(map: &LoroMap, key: &str) -> ItemResult<Option<String>> {
+pub(super) fn scalar_string(map: &LoroMap, key: &str) -> ItemResult<Option<String>> {
     match map.get(key) {
         None => Ok(None),
         Some(ValueOrContainer::Value(LoroValue::String(s))) => Ok(Some(s.to_string())),
         _ => Err(ItemError::Schema),
     }
 }
-fn property_map(meta: &LoroMap) -> ItemResult<LoroMap> {
+pub(super) fn property_map(meta: &LoroMap) -> ItemResult<LoroMap> {
     match meta.get("properties") {
         Some(ValueOrContainer::Container(Container::Map(map))) => Ok(map),
         _ => Err(ItemError::Schema),
     }
 }
-fn write_properties(meta: &LoroMap, values: &ItemProperties) -> ItemResult<()> {
+pub(super) fn write_properties(meta: &LoroMap, values: &ItemProperties) -> ItemResult<()> {
     properties_json(values)?;
     let props = meta
         .ensure_mergeable_map("properties")
@@ -289,7 +266,7 @@ pub(super) fn read_properties(meta: &LoroMap) -> ItemResult<ItemProperties> {
     properties_json(&result)?;
     Ok(result)
 }
-fn check_keys(meta: &LoroMap, keys: &[&str]) -> ItemResult<()> {
+pub(super) fn check_keys(meta: &LoroMap, keys: &[&str]) -> ItemResult<()> {
     let LoroValue::Map(values) = meta.get_value() else {
         return Err(ItemError::Schema);
     };
@@ -304,13 +281,26 @@ pub(super) fn read_item(graph: &LoroGraph, id: GraphNodeId) -> ItemResult<Option
         return Ok(None);
     };
     let meta = graph.node_meta(id).map_err(|_| ItemError::Crdt)?;
-    check_keys(&meta, &["kind", "title", "properties", "body_ref", "file"])?;
+    check_keys(
+        &meta,
+        &[
+            "id",
+            "created_by",
+            "kind",
+            "title",
+            "properties",
+            "body_ref",
+            "file",
+        ],
+    )?;
+    let public_id = text(&meta, "id")?;
+    node_id(&public_id)?;
     let kind = parse_kind(&scalar_string(&meta, "kind")?.ok_or(ItemError::Schema)?)?;
     let title = scalar_string(&meta, "title")?.ok_or(ItemError::Schema)?;
     validate_text(&title, MAX_ITEM_TITLE_BYTES)?;
     let properties = read_properties(&meta)?;
     let body_ref = scalar_string(&meta, "body_ref")?;
-    if (kind.has_body() && body_ref.as_deref() != Some(id.to_string().as_str()))
+    if (kind.has_body() && body_ref.as_deref() != Some(public_id.as_str()))
         || (!kind.has_body() && body_ref.is_some())
     {
         return Err(ItemError::Schema);
@@ -329,7 +319,7 @@ pub(super) fn read_item(graph: &LoroGraph, id: GraphNodeId) -> ItemResult<Option
     };
     Ok(Some(Item {
         summary: ItemSummary {
-            id: id.to_string(),
+            id: public_id,
             kind,
             title,
             file,
@@ -339,171 +329,7 @@ pub(super) fn read_item(graph: &LoroGraph, id: GraphNodeId) -> ItemResult<Option
         body_ref,
     }))
 }
-pub(super) fn read_edge(graph: &LoroGraph, id: GraphEdgeId) -> ItemResult<Option<ItemEdge>> {
-    let Some(record) = graph.edge_record(id) else {
-        return Ok(None);
-    };
-    let meta = graph.edge_meta(id).map_err(|_| ItemError::Crdt)?;
-    check_keys(&meta, &["properties"])?;
-    Ok(Some(ItemEdge {
-        id: id.to_string(),
-        parent: record.source.to_string(),
-        child: record.target.to_string(),
-        position: record.position.to_string(),
-        alive: record.alive,
-        visible: record.visible,
-        properties: read_properties(&meta)?,
-    }))
-}
-
-pub(super) type Created = (BTreeMap<String, String>, BTreeMap<String, String>);
-pub(super) fn mutate(doc: &LoroDoc, mutations: &[ItemMutation]) -> ItemResult<Created> {
-    let graph = doc.get_graph("items");
-    let mut nodes = BTreeMap::new();
-    let mut edges = BTreeMap::new();
-    for mutation in mutations {
-        match mutation {
-            ItemMutation::Create {
-                temp_id,
-                kind,
-                title,
-                properties,
-                file,
-            } => {
-                if !valid_id(temp_id) || nodes.contains_key(temp_id) {
-                    return Err(ItemError::InvalidMutation);
-                }
-                validate_text(title, MAX_ITEM_TITLE_BYTES)?;
-                if (*kind == ItemKind::File) != file.is_some() {
-                    return Err(ItemError::InvalidMutation);
-                }
-                let id = graph.create_node().map_err(|_| ItemError::Crdt)?;
-                let meta = graph.node_meta(id).map_err(|_| ItemError::Crdt)?;
-                meta.insert("kind", kind_name(*kind))
-                    .map_err(|_| ItemError::Crdt)?;
-                meta.insert("title", title.as_str())
-                    .map_err(|_| ItemError::Crdt)?;
-                write_properties(&meta, properties)?;
-                if kind.has_body() {
-                    meta.insert("body_ref", id.to_string())
-                        .map_err(|_| ItemError::Crdt)?;
-                }
-                if let Some(file) = file {
-                    set_file(&meta, file)?;
-                }
-                nodes.insert(temp_id.clone(), id.to_string());
-            }
-            ItemMutation::Link {
-                temp_id,
-                parent,
-                child,
-                properties,
-                order,
-            } => {
-                if !valid_id(temp_id) || edges.contains_key(temp_id) {
-                    return Err(ItemError::InvalidMutation);
-                }
-                let parent = resolve(&graph, parent, &nodes)?;
-                let child = resolve(&graph, child, &nodes)?;
-                let id = graph
-                    .create_edge_at(parent, child, order_target(order)?)
-                    .map_err(order_error)?;
-                write_properties(
-                    &graph.edge_meta(id).map_err(|_| ItemError::Crdt)?,
-                    properties,
-                )?;
-                edges.insert(temp_id.clone(), id.to_string());
-            }
-            ItemMutation::ReorderEdge { edge_id: id, order } => {
-                graph
-                    .reorder_edge(edge_id(id)?, order_target(order)?)
-                    .map_err(order_error)?;
-            }
-            ItemMutation::Unlink { edge_id: id } => {
-                let id = edge_id(id)?;
-                if graph.edge_record(id).is_none() {
-                    return Err(ItemError::NotFound);
-                }
-                graph.delete_edge(id).map_err(|_| ItemError::Crdt)?;
-            }
-            ItemMutation::RestoreEdge { edge_id: id } => {
-                let id = edge_id(id)?;
-                if graph.edge_record(id).is_none() {
-                    return Err(ItemError::NotFound);
-                }
-                graph.restore_edge(id).map_err(|_| ItemError::Crdt)?;
-            }
-            ItemMutation::Delete { item } => {
-                graph
-                    .delete_node(resolve(&graph, item, &nodes)?)
-                    .map_err(|_| ItemError::Crdt)?;
-            }
-            ItemMutation::Restore { item } => {
-                graph
-                    .restore_node(resolve(&graph, item, &nodes)?)
-                    .map_err(|_| ItemError::Crdt)?;
-            }
-            ItemMutation::SetTitle { item, title } => {
-                validate_text(title, MAX_ITEM_TITLE_BYTES)?;
-                let meta = graph
-                    .node_meta(resolve(&graph, item, &nodes)?)
-                    .map_err(|_| ItemError::Crdt)?;
-                meta.insert("title", title.as_str())
-                    .map_err(|_| ItemError::Crdt)?;
-            }
-            ItemMutation::SetProperty { item, key, value } => {
-                if !valid_id(key) {
-                    return Err(ItemError::InvalidMutation);
-                }
-                let meta = graph
-                    .node_meta(resolve(&graph, item, &nodes)?)
-                    .map_err(|_| ItemError::Crdt)?;
-                let properties = property_map(&meta)?;
-                if let Some(value) = value {
-                    let json =
-                        serde_json::to_string(value).map_err(|_| ItemError::InvalidMutation)?;
-                    if json.len() > MAX_ITEM_PROPERTIES_BYTES {
-                        return Err(ItemError::Capacity);
-                    }
-                    properties.insert(key, json).map_err(|_| ItemError::Crdt)?;
-                } else {
-                    properties.delete(key).map_err(|_| ItemError::Crdt)?;
-                }
-            }
-            ItemMutation::SetFile { item, file } => {
-                let meta = graph
-                    .node_meta(resolve(&graph, item, &nodes)?)
-                    .map_err(|_| ItemError::Crdt)?;
-                if scalar_string(&meta, "kind")?.as_deref() != Some("file") {
-                    return Err(ItemError::InvalidMutation);
-                }
-                set_file(&meta, file)?;
-            }
-        }
-        if graph.node_count() > MAX_SPACE_ITEMS || graph.edge_count() > MAX_SPACE_EDGES {
-            return Err(ItemError::Capacity);
-        }
-    }
-    doc.commit();
-    Ok((nodes, edges))
-}
-fn resolve(
-    graph: &LoroGraph,
-    item: &ItemRef,
-    created: &BTreeMap<String, String>,
-) -> ItemResult<GraphNodeId> {
-    let s = match item {
-        ItemRef::Id(s) => s,
-        ItemRef::Temp(s) => created.get(s).ok_or(ItemError::InvalidMutation)?,
-    };
-    let id = node_id(s)?;
-    if graph.node_record(id).is_none() {
-        Err(ItemError::NotFound)
-    } else {
-        Ok(id)
-    }
-}
-fn set_file(meta: &LoroMap, file: &ItemFile) -> ItemResult<()> {
+pub(super) fn set_file(meta: &LoroMap, file: &ItemFile) -> ItemResult<()> {
     validate_file(file)?;
     // One map register keeps hash, length, and media type on the same revision.
     meta.insert(
@@ -511,4 +337,55 @@ fn set_file(meta: &LoroMap, file: &ItemFile) -> ItemResult<()> {
         serde_json::to_string(file).map_err(|_| ItemError::InvalidMutation)?,
     )
     .map_err(|_| ItemError::Crdt)
+}
+
+pub(super) fn text(map: &LoroMap, key: &str) -> ItemResult<String> {
+    scalar_string(map, key)?.ok_or(ItemError::Schema)
+}
+impl ItemShardKind {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Items => "items",
+            Self::Entries => "entries",
+        }
+    }
+    pub(super) fn parse(s: &str) -> ItemResult<Self> {
+        match s {
+            "items" => Ok(Self::Items),
+            "entries" => Ok(Self::Entries),
+            _ => Err(ItemError::Schema),
+        }
+    }
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Placement {
+    pub parent_id: String,
+    pub position: Vec<u8>,
+}
+pub(super) fn set_placement(graph: &LoroGraph, edge: GraphEdgeId, p: &Placement) -> ItemResult<()> {
+    node_id(&p.parent_id)?;
+    if p.position.is_empty() || p.position.len() > MAX_ITEM_POSITION_BYTES {
+        return Err(ItemError::Capacity);
+    }
+    GraphPosition::try_from_bytes(p.position.clone()).map_err(|_| ItemError::InvalidMutation)?;
+    graph
+        .edge_meta(edge)
+        .map_err(|_| ItemError::Crdt)?
+        .insert(
+            "placement",
+            serde_json::to_string(p).map_err(|_| ItemError::Crdt)?,
+        )
+        .map_err(|_| ItemError::Crdt)
+}
+pub(super) fn prefix(version: &[ItemPeerVersion], peer: u64) -> u32 {
+    version
+        .iter()
+        .find(|v| v.peer_id == peer)
+        .map_or(0, |v| v.counter)
+}
+pub(super) fn dominates(local: &[ItemPeerVersion], required: &[ItemPeerVersion]) -> bool {
+    required
+        .iter()
+        .all(|v| prefix(local, v.peer_id) >= v.counter)
 }

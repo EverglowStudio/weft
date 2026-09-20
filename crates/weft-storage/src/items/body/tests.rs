@@ -1,6 +1,6 @@
 use super::*;
 use sea_orm::{
-    PaginatorTrait, TransactionTrait,
+    PaginatorTrait,
     sea_query::{Alias, Table},
 };
 
@@ -52,7 +52,7 @@ fn command_and_raw_digests_bind_scope_schema_fields_and_optional_version() {
             app_id: "a".into(),
             workspace_id: "b".into(),
         },
-        item_id: "0@1".into(),
+        item_id: uuid::Uuid::new_v4().to_string(),
     };
     let empty = crdt::encode_version(&[]).unwrap();
     let digest = command_digest(&key, "cmd", None, "你好é");
@@ -74,7 +74,7 @@ fn command_and_raw_digests_bind_scope_schema_fields_and_optional_version() {
             ..key.clone()
         },
         ItemBodyKey {
-            item_id: "1@1".into(),
+            item_id: uuid::Uuid::new_v4().to_string(),
             ..key.clone()
         },
     ] {
@@ -555,7 +555,7 @@ async fn duplicate_raw_operations_and_pending_peers_keep_capacity_across_checkpo
     );
     assert_eq!(store.item_body_get(&key).await.unwrap(), before);
     let pending_key = ItemBodyKey {
-        item_id: "0@99887".into(),
+        item_id: uuid::Uuid::new_v4().to_string(),
         space: key.space.clone(),
     };
     for peer in 0..MAX_ITEM_BODY_PEERS {
@@ -640,6 +640,7 @@ async fn old_body_schema_and_missing_digest_columns_are_rejected() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires an isolated WEFT_TEST_DATABASE_URL PostgreSQL fixture"]
 async fn postgres_existing_bodies_do_not_lock_space_metadata_or_other_body() {
+    use sea_orm::TransactionTrait;
     use std::time::Duration;
     let url = std::env::var("WEFT_TEST_DATABASE_URL").unwrap();
     Store::migrate(&url).await.unwrap();
