@@ -7,6 +7,9 @@ mod queries;
 mod runtime;
 #[cfg(test)]
 mod tests;
+mod text;
+#[cfg(test)]
+mod text_tests;
 mod tree;
 use super::{
     crdt,
@@ -63,14 +66,7 @@ impl BodyCommand<'_> {
                 else {
                     return Err(ItemError::InvalidMutation);
                 };
-                body.update(
-                    text,
-                    loro::UpdateOptions {
-                        timeout_ms: Some(200.0),
-                        ..Default::default()
-                    },
-                )
-                .map_err(|_| ItemError::Crdt)?;
+                self::text::update(&body, text)?;
             }
             Self::Structured(mutations) => {
                 let Some(ValueOrContainer::Container(Container::Map(body))) = root.get("data")

@@ -4,7 +4,7 @@ use sea_orm::{
     sea_query::{Alias, Table},
 };
 
-async fn document(store: &Store, name: &str) -> ItemBodyKey {
+pub(super) async fn document(store: &Store, name: &str) -> ItemBodyKey {
     let space = ItemSpaceKey {
         app_id: "body-tests".into(),
         workspace_id: name.into(),
@@ -29,7 +29,7 @@ async fn document(store: &Store, name: &str) -> ItemBodyKey {
         item_id: result.created_items["doc"].clone(),
     }
 }
-fn entry(key: &ItemBodyKey, id: &str, raw: &[u8]) -> ItemBodyImport {
+pub(super) fn entry(key: &ItemBodyKey, id: &str, raw: &[u8]) -> ItemBodyImport {
     ItemBodyImport {
         key: key.clone(),
         schema_version: ITEM_BODY_SCHEMA_VERSION,
@@ -37,7 +37,7 @@ fn entry(key: &ItemBodyKey, id: &str, raw: &[u8]) -> ItemBodyImport {
         bytes: raw.into(),
     }
 }
-async fn saved(store: &Store, key: &ItemBodyKey) -> body_state::Model {
+pub(super) async fn saved(store: &Store, key: &ItemBodyKey) -> body_state::Model {
     body_state::Entity::find_by_id(pk(key))
         .one(&store.connection)
         .await
