@@ -1,0 +1,26 @@
+fn main() {
+    let mut hash = blake3::Hasher::new_derive_key("weft.media.derive.plugin.v1");
+    for name in [
+        "Cargo.toml",
+        "build.rs",
+        "src/lib.rs",
+        "src/types.rs",
+        "src/error.rs",
+        "src/work.rs",
+        "src/process.rs",
+        "src/scratch.rs",
+        "src/image.rs",
+        "src/video.rs",
+        "src/provider.rs",
+        "src/main.rs",
+        "src/run.rs",
+    ] {
+        println!("cargo:rerun-if-changed={name}");
+        hash.update(name.as_bytes());
+        hash.update(&std::fs::read(name).expect("read media derive source"));
+    }
+    println!(
+        "cargo:rustc-env=WEFT_MEDIA_DERIVE_ARTIFACT={}",
+        hash.finalize().to_hex()
+    );
+}

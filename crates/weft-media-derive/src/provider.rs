@@ -1,0 +1,236 @@
+use crate::{
+    ARTIFACT, DerivationReport, DerivationRequest, Error, PLUGIN_ID, Result, ToolIdentities,
+    ToolPaths, inspect_tools, scratch::Scratch, work::Work,
+};
+use futures::{
+    FutureExt,
+    future::{BoxFuture, Shared},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::File,
+    io::Read,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+use weft_plugin_sdk::*;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerConfig {
+    pub cas_root: PathBuf,
+    /// Exclusive, disjoint from CAS and P12 staging. Only this worker's scratch.
+    pub scratch_root: PathBuf,
+    pub tools: ToolPaths,
+}
+
+type Closed = Shared<BoxFuture<'static, Result<()>>>;
+struct Inner {
+    scratch: Arc<Scratch>,
+    work: Work,
+    tools: ToolIdentities,
+    closed: Mutex<Option<Closed>>,
+}
+
+/// Native P05 provider. The bin owns Server then close; hosts can also embed it
+/// with the same close barrier. No SQL, CAS writer or image scheduler is added.
+#[derive(Clone)]
+pub struct MediaDerive {
+    inner: Arc<Inner>,
+}
+
+impl MediaDerive {
+    /// Blocking filesystem/tool inspection before RPC admission. No background
+    /// recovery runs: generation occurs only for an explicit canonical request.
+    pub fn open(config: WorkerConfig) -> Result<Self> {
+        let tools = inspect_tools(&config.tools)?;
+        let scratch = Arc::new(Scratch::open(
+            &config.scratch_root,
+            &config.cas_root,
+            config.tools,
+        )?);
+        Ok(Self {
+            inner: Arc::new(Inner {
+                scratch,
+                work: Work::new(),
+                tools,
+                closed: Mutex::new(None),
+            }),
+        })
+    }
+
+    pub fn tools(&self) -> &ToolIdentities {
+        &self.inner.tools
+    }
+
+    /// After Server stops: cancel/join children and file reads, clear owned
+    /// scratch, then release its lock. Dropping a close observer retains the task
+    /// and its sticky result. Source CAS and P12 scratch are never reclaimed here.
+    pub async fn close(&self) -> Result<()> {
+        let done = {
+            let mut closed = self.inner.closed.lock().expect("media close lock");
+            closed
+                .get_or_insert_with(|| {
+                    let inner = self.inner.clone();
+                    let task = tokio::spawn(async move {
+                        let result = inner.work.close().await;
+                        let scratch = inner.scratch.clone();
+                        let cleanup =
+                            tokio::task::spawn_blocking(move || scratch.clear_and_unlock())
+                                .await
+                                .map_err(|_| Error::Worker)
+                                .and_then(|result| result);
+                        match (result, cleanup) {
+                            (Ok(()), cleanup) => cleanup,
+                            (Err(error), Ok(())) => Err(error),
+                            (Err(error), Err(cleanup)) => Err(Error::combine(error, cleanup)),
+                        }
+                    });
+                    async move { task.await.map_err(|_| Error::Worker)? }
+                        .boxed()
+                        .shared()
+                })
+                .clone()
+        };
+        done.await
+    }
+
+    async fn prepare(
+        &self,
+        request: DerivationRequest,
+        cancel: &CancellationToken,
+    ) -> Result<DerivationReport> {
+        let scratch = self.inner.scratch.clone();
+        self.inner
+            .work
+            .run(cancel, move |stop| scratch.prepare(&request, stop))
+            .await
+    }
+}
+
+fn request(text: &str, context: &[u8]) -> Result<DerivationRequest> {
+    if !context.is_empty() {
+        return Err(Error::Invalid("media derivation has no per-call context"));
+    }
+    DerivationRequest::parse(text)
+}
+
+fn target(report: &DerivationReport) -> Result<Target> {
+    Ok(Target {
+        id: report.request.canonical()?,
+        display_name: format!("{}.{}", report.key, report.request.operation.extension()),
+        version: format!("{}:{}", report.key, report.output_hash),
+        size: Some(report.output_size),
+        directory: false,
+        metadata: serde_json::to_vec(report).map_err(|_| Error::Invalid("report encoding"))?,
+        ..Default::default()
+    })
+}
+
+impl Plugin for MediaDerive {
+    fn manifest(&self) -> Manifest {
+        Manifest {
+            protocol_version: PROTOCOL_VERSION,
+            plugin_id: PLUGIN_ID.into(),
+            artifact: ARTIFACT.into(),
+            capabilities: vec!["resolve".into(), "read".into()],
+            ..Default::default()
+        }
+    }
+
+    async fn discover(
+        &self,
+        _: Call,
+        _: DiscoverRequest,
+    ) -> std::result::Result<DiscoverResponse, ConnectError> {
+        Err(ConnectError::unimplemented(
+            "media derivation produces one explicitly requested artifact",
+        ))
+    }
+
+    async fn resolve(
+        &self,
+        call: Call,
+        input: ResolveRequest,
+    ) -> std::result::Result<ResolveResponse, ConnectError> {
+        let request = request(&input.target, &input.context).map_err(Error::wire)?;
+        let report = self
+            .prepare(request, &call.cancelled)
+            .await
+            .map_err(Error::wire)?;
+        Ok(ResolveResponse {
+            invocation: Some(call.invocation).into(),
+            target: Some(target(&report).map_err(Error::wire)?).into(),
+            ..Default::default()
+        })
+    }
+
+    async fn read(
+        &self,
+        call: Call,
+        input: ReadRequest,
+    ) -> std::result::Result<PluginStream, ConnectError> {
+        let pinned = input
+            .target
+            .into_option()
+            .ok_or_else(|| ConnectError::invalid_argument("media read target required"))?;
+        let request = request(&pinned.id, &input.context).map_err(Error::wire)?;
+        let scratch = self.inner.scratch.clone();
+        let mut state = self
+            .inner
+            .work
+            .run(&call.cancelled, move |stop| {
+                let report = scratch.report(&request, stop)?;
+                let expected = target(&report)?;
+                if pinned.id != expected.id
+                    || pinned.version != expected.version
+                    || pinned.size != expected.size
+                    || pinned.directory
+                    || input.offset != 0
+                    || input.length != Some(report.output_size)
+                {
+                    return Err(Error::Changed);
+                }
+                Ok(Reading {
+                    file: File::open(scratch.output(&request)?)?,
+                    report,
+                    offset: 0,
+                    hash: blake3::Hasher::new(),
+                })
+            })
+            .await
+            .map_err(Error::wire)?;
+        let provider = self.clone();
+        Ok(Box::pin(async_stream::try_stream! {
+            let mut sequence = 1;
+            loop {
+                let offset = state.offset;
+                let (next, bytes, complete) = provider.inner.work.run(&call.cancelled, move |stop| {
+                    stop.check()?;
+                    let remaining = state.report.output_size.checked_sub(state.offset).ok_or(Error::Changed)?;
+                    let mut bytes = vec![0; remaining.min(MAX_CHUNK_BYTES as u64) as usize];
+                    if remaining != 0 {
+                        state.file.read_exact(&mut bytes)?;
+                        state.hash.update(&bytes);
+                        state.offset += bytes.len() as u64;
+                    } else {
+                        let mut extra = [0];
+                        if state.file.read(&mut extra)? != 0 || state.hash.finalize().to_hex().as_str() != state.report.output_hash { return Err(Error::Changed); }
+                    }
+                    Ok((state, bytes, remaining == 0))
+                }).await.map_err(Error::wire)?;
+                state = next;
+                yield ReadFrame { invocation: Some(call.invocation.clone()).into(), sequence, offset, data: bytes, complete, ..Default::default() };
+                if complete { break; }
+                sequence += 1;
+            }
+        }))
+    }
+}
+
+struct Reading {
+    file: File,
+    report: DerivationReport,
+    offset: u64,
+    hash: blake3::Hasher,
+}

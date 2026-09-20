@@ -14,6 +14,7 @@ This repository contains the shared runtime extracted from the running `weft-dem
 | `crates/weft-ui` | Item document editing sessions and typed state streams, plus common connection phases and UI errors. |
 | `crates/weft-media` | Pinned media byte sources, typed desired/observed state, generation invalidation, bounded work/resources, and explicit close; platform decoders and presentation remain host responsibilities. |
 | `crates/weft-archive` | Bounded CBZ/ZIP page sources, optional native libarchive RAR/7z replay, stable entry identities, reading windows and encoded-page caching over media resource leases. |
+| `crates/weft-media-derive` | Explicit native libvips PNG previews/tiles and FFmpeg remux/playback proxies, with immutable CAS lineage and the existing durable ingest pipeline. See its [worker contract](crates/weft-media-derive/README.md). |
 | `crates/weft-plugin-sdk` | Independent plugin protocol, provider trait, bounded Connect/UDS transport and instance-bound call leases; no product storage. |
 | `crates/weft-plugin-host` | Native plugin process supervision, bounded scheduling, attempt fencing and streamed delivery. |
 | `crates/weft-route-client` | Native explicit direct/proxy transports that consume route leases; no ambient proxy fallback. |

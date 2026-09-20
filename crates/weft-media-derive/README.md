@@ -1,0 +1,317 @@
+# Media derivation
+
+This native Unix crate provides an independent P05 plugin executable and a small
+host helper over the existing P12 ingest runtime. It derives PNG previews/regions,
+copies selected compressed streams into another container, or makes an explicitly
+lossy H.264/AAC playback proxy. The original CAS object is read and verified; tools
+receive a private copy. There is no CAS writer, SQL schema, scheduler, media-session
+replacement, or dependency on the M08/M09 candidates in this crate.
+
+**Status:** central validation passed on 2026-09-20: three identity contracts,
+seven real-tool contracts, strict crate Clippy and WASM native-exclusion checking.
+The tested tools were FFmpeg/ffprobe 9.0.2 and vips/vipsheader 8.18.6. The sole
+independent review completed with 0 P0, 0 P1 and one nonblocking P2: subtitle-only
+remux is rejected by the final audio/video decode check and remains backlog.
+This does not establish M08 product integration or platform presentation.
+
+The implementation was prepared on `3433a170b91e9840d8e0ad35ecc2ee57b9bd176d`,
+branch `feat/m10-media-derivation`; builds, tool installation, lockfile integration
+and execution were owned by the central queue. Release associations are recorded
+in the workspace acceptance record. Evidence is in `.artifacts/m10-central/`
+and `docs/implementations/weft-platform/2026-09-20-provider-fskit-library/M10-acceptance.md`.
+
+## Public contract
+
+The modules have separate responsibilities: `types` owns canonical parameters;
+`image` and `video` own mature tool recipes and output validation; `process`,
+`scratch`, and `work` own child/file lifetimes; `provider` implements the actual
+SDK trait; `run` owns P12 plus the extra provider cleanup barrier. The executable
+in this crate is the only additional process entry point.
+
+```rust,ignore
+DerivationRequest {
+    recipe_version: 1,
+    source: CasSource { hash, size, version },
+    operation: Operation::Thumbnail { max_edge: 1024 },
+    tools: inspected_image_identity,
+}
+
+Operation::Tile {
+    region: Region { x, y, width, height },
+    max_edge,
+}
+
+// runtime: Arc<weft_ingest::IngestRuntime>; executable: absolute PathBuf.
+let submitted = request.submit(node_id, space, parent_item_id)?;
+runtime.submit(submitted.clone()).await?; // durable Pending; explicit execution
+let run = weft_media_derive::start(runtime, submitted, config, executable)?;
+let ready: ReadyDerivation = run.wait().await?;
+// Or: run.cancel_and_wait().await. Await before closing shared files/store.
+```
+
+`WorkerConfig { cas_root, scratch_root, tools: ToolPaths }` uses absolute paths.
+The CAS must already exist. Scratch must have an existing parent, be exclusively
+owned by this worker, and be disjoint from CAS and the host's P12 staging root.
+CAS disjointness and scratch locking are enforced; the host supplies a separate
+P12 staging root. Tools are optional by family, with both executables required
+for a configured family. `inspect_tools` is blocking and belongs on a native
+blocking worker before the request is created.
+
+`ReadyDerivation` contains the original typed `request`, durable `JobSnapshot`,
+`item_id`, actual `ItemFile { hash, size, media_type }`, `reused`, and an optional
+`DerivationReport`. The report is first-generation telemetry, not storage
+authority. It can be absent after Completed reuse or recovery from a prepared
+P12 intent. Never use an estimated output hash as the new source.
+
+`MediaDerive::open`, its actual SDK `Plugin` implementation, and
+`MediaDerive::close` are also available for embedding. An embedding host must stop
+the SDK server, then await provider close. A P05 Cancel acknowledgement alone
+does not join a blocking media task. The `start` helper owns one plugin process
+through P12 cancellation/writer drain, provider shutdown, pipe/file worker joins,
+and successful process reap. A forced/nonzero provider exit is an error, even if
+P12 already committed Ready; the durable job remains queryable in that case.
+Dropping a run observer detaches the owned task, as with P12; it does not cancel.
+Dropping a close observer retains the owned cleanup task and its sticky result.
+If publication has already completed when cancellation wins the observer race,
+the returned durable Completed snapshot still produces Ready rather than Cancelled.
+
+## Identity and existing storage
+
+`CasSource.hash` is the verified lowercase BLAKE3, `size` is the actual CAS length,
+and `version` is the host's true pinned source version. M02 manifest SHA-256 and
+M09 versioned archive entry identities are not CAS BLAKE3. A versioned page must
+first enter CAS through the existing real import path before requesting M10.
+
+The canonical JSON includes all typed parameters, output operation, recipe 1,
+source identity/version, tool version strings, executable BLAKE3 hashes, and
+hashes of complete bounded version/build-configuration output. Its derivation
+key additionally binds `ARTIFACT`, a build-time hash of this crate's implementation
+sources and manifest. The publication key includes the node, Item space and
+parent, so the same bytes in two publication scopes do not alias one job.
+Paths, credentials, routes, UI generation/sequence and M08 explanatory reason are
+not part of this content key. The host retains its original request/reason mapping.
+Executable fingerprints do not inventory every dynamically linked library;
+deployment must retain the inspected tool distribution. These hashes are
+identity evidence, not a claim of hermetic reproducibility across distributions.
+
+`SubmitJob.source` persists the canonical request. P12 owns stable job identity,
+claim/attempt/lease, targets, staged writes, publication intent, CAS sealing, and
+transactional Item/Ready publication. `resolve` generates and validates the file
+before returning its exact length and `key:output_blake3` version. The second
+P12 resolve revalidates and returns the same retained output. `read` serves that
+pinned file in at most 256 KiB frames, followed by an empty completion frame and
+EOF; it verifies length and the final content hash.
+
+P12 currently stores `application/octet-stream` in `ItemFile` and drops
+`Target.metadata`. Consumers interpret the format through `request.operation`
+(`media_type()`/`extension()`), and query quality/tool identity from the durable
+canonical request. Width/height and timings in `Target.metadata`/the optional
+report are transient. No extra root/Item/body layout or compatibility table is
+introduced to disguise these limitations.
+
+## Media recipes and M08 boundary
+
+| Operation | Recipe and validation |
+| --- | --- |
+| `Thumbnail { max_edge }` | Frame 0; libvips file thumbnail API uses loader shrink/pyramid facilities, applies EXIF once, exports RGBA8 sRGB PNG with alpha, fits the edge without enlargement. Orientation is removed/normal. PNG is fully decoded after writing and checked for dimensions, bands, profile, orientation and length. |
+| `Tile { region, max_edge }` | `Region { x, y, width, height }` is half-open, oriented full-resolution coordinates before scaling, left/top origin, x right and y down. Autorotate, validate/crop the region, then use the same PNG recipe. This is an explicit crop; materializing the oriented source can cost a whole-image preparation pass. It is not a viewport tile scheduler or a bounded ROI decoder. |
+| `Remux { container, streams }` | MP4 or Matroska; one to eight sorted, distinct, explicit video/audio/subtitle stream indices. FFmpeg `-c copy`; verify codec/shape/audio properties, packet count, every compressed-payload SHA-256 and PTS/DTS. Allow only one tick per source/output time base for rescaling. Compare packet duration when both containers expose it. No implicit transcoding on failure. |
+| `H264Proxy { video_stream, audio, max_edge, crf, preset }` | Explicitly lossy SDR libx264/yuv420p MP4; edge 64..1920 even, CRF 18..35, preset `Veryfast` or `Medium`, no B frames. Optional `AudioProxy { stream, bitrate_kbps }` requests AAC-LC/twoloop at 64..320 kbps, preserves source sample rate/channel layout (native AAC rates, 1..8 channels), and rejects encoder bitrate clamping. Verify output codec/dimensions/rotation, video packet count/display PTS, audio format and endpoints (at most 2048 samples of AAC padding plus muxer rounding), then decode the complete result. |
+
+Video input demuxers are explicitly limited to MOV/MP4 and Matroska/WebM and the
+file protocol. Strict remux validation can reject a container/codec combination
+that rewrites packet payloads through a bitstream filter. Proxy validation can
+reject inputs without the required per-picture packet/timestamp evidence. HDR
+proxy tone mapping, professional image colour, CICP and gain maps are outside
+recipe 1; recognized HDR/CICP input is rejected. There is no implicit quality,
+route, codec, or source substitution.
+Original image reads use libvips' existing `VIPS_BLOCK_UNTRUSTED` policy, including
+the first header read, to exclude delegate loaders such as ImageMagick/SVG/PDF.
+The real image baseline is JPEG, PNG, native GIF and TIFF; other blocked loader
+families are outside this recipe. That policy is not used to read the private
+native `.v` intermediates produced by these commands.
+
+M08's current `ImageDerivativeRequest.region == None` **or complete stored
+rectangle** maps only to `Thumbnail { max_edge: 1024 }`, including when the reason
+is `TileReaderRequired`. That rectangle is emitted before orientation is known;
+it is not an oriented ROI. M08's current frame/recipe are 0/1. No current M08
+request produces these explicit Tiles and there is no tile-stitching integration.
+
+For an explicitly selected Ready PNG, the host retains
+`Representation::Preview { original }`, closes/drains the old image session, and
+opens a new source-only MediaSession followed by `ImageSession::open/probe`.
+`PinnedFileSource::new` defaults to Original, so the host must preserve the
+preview lineage mapping instead of mislabelling this file. The old session never
+implicitly changes source. The encoded PNG still passes M08's independent 8 MiB
+and 4,194,304-pixel admission checks. Platform premultiplied surfaces are not the
+PNG's transport format. No M08/M09 source or FFI is changed here.
+
+## Ownership, recovery and budgets
+
+| Bound | Enforcement |
+| --- | --- |
+| Execution/admission | One `start` helper run per host process, one actual provider disk/tool operation, two admitted SDK callers. Capacity rejects excess callers; durable Pending work remains in P12. No additional waiting scheduler. |
+| Source/output | CAS source at most 512 MiB; image input at most 67,108,864 pixels; PNG edge at most 2048 and output at most 8 MiB; video output at most 128 MiB. Final output files also use `RLIMIT_FSIZE`. |
+| Scratch reuse | At most eight complete candidates and 256 MiB total, reserving the request's full output budget plus a bounded report. No LRU eviction while a target is pinned. Per-attempt workspace limit 1792 MiB is checked every 10 ms; intermediate files have a 768 MiB per-file limit. This polling budget is not a hard filesystem quota. Unlinked library scratch and filesystem overhead are not a measured disk maximum. |
+| CPU/deadlines | FFmpeg codec/filter threads and libvips concurrency set to two; tool CPU rlimit 180 seconds; each owned operation's wall deadline 180 seconds, checked between reads and while supervising children. Cancellation joins blocking OS I/O; it cannot promise a deadline for a stalled kernel filesystem call. |
+| Buffers/process | At most 8 MiB captured stdout, 64 KiB stderr, 16,384 probed packets, 128 streams, 4 KiB request and 16 KiB report. Pipe readers always drain/join, including overflow. Tools have 64 descriptor and zero core-dump rlimits. FFmpeg single allocation is limited to 64 MiB; libvips cache is disabled with a 32 MiB cache setting and eight cache file handles. These are not process RSS limits. |
+
+The worker holds an exclusive `worker.lock`; tool stdin inherits that descriptor
+while actual inputs are private files (`-nostdin` for FFmpeg). Reopening cannot
+reclaim scratch still held by an orphaned tool after a process kill. After the
+lock becomes available, opening removes owned incomplete `<key>.partial`
+directories; complete candidates are hash-checked on explicit resolve. Unknown
+entries are refused, not swept. Normal close joins every tool and read worker,
+removes its known candidate/partial directories, syncs the root, and releases the
+lock. Cleanup failures remain errors and can leave scratch for an explicit reopen.
+The cancelled job remains cancelled; a different explicit identity can start.
+An expired Running claim resumes only through explicit P12 start. No open-time
+media task or automatic retry runs.
+A forcibly killed provider cannot confirm child completion. The helper returns
+an error; scratch remains unavailable while a surviving tool holds its inherited
+lock. Explicit reopen must wait for that process to exit, rather than removing
+another process's active workspace.
+
+## Research and static evidence
+
+The inspected mature references are the workspace's FFmpeg
+`6397b2b5b6493ed5cb61bd18fdac18a32ae27548` (`fftools`, stream-copy/ffprobe docs,
+native AAC encoder), libvips `bb5b1b63c96a699414157dd20ec933af16d7e6a5`
+(`resample/thumbnail.c`, `conversion/autorot.c`, `foreign/pngsave.c`,
+`tools/vipsheader.c`, `iofuncs/init.c`), and Immich
+`202015ed95dc2aed6c03fc571067d18a1b46bf98` (media repository's mature
+orientation/ICC/thumbnail/FFmpeg pipeline). See also FFmpeg's official
+[stream-copy contract](https://ffmpeg.org/ffmpeg.html#Stream-copy).
+
+During the original preparation, read-only inspection on 2026-09-20 found FFmpeg and ffprobe **8.1** at
+`/opt/homebrew/Cellar/ffmpeg/8.1_1/bin`, Apple clang 17.0.0. `-version`, AAC/libx264
+encoder help, scale filter help, and full option help confirmed the used options,
+including passthrough timing, packet hashes, whitelists and resource controls.
+No media command ran in that preparation pass. `vips`/`vipsheader` were then absent
+from PATH and `/opt/homebrew/bin`; this worktree did not attempt installation.
+These historical facts are not the tool expectations for central validation.
+
+The central queue subsequently installed vips/vipsheader **8.18.6** and restored
+the existing custom Homebrew FFmpeg formula after an x265 dependency update.
+Actual FFmpeg/ffprobe became **9.0.2**, retaining the `--with-libvmaf` build option;
+their successful version output includes `--enable-libvmaf`. No VMAF score is
+claimed. `tool-health-restored.json` records resolved paths, SHA-256 and version
+output; each real request records the actual executable and version-output
+BLAKE3 fingerprints. `tool-options/` records successful help for all five used
+libvips operations, followed by real execution in the passing image contracts.
+
+The fixed input manifest is the existing M02 corpus at
+`.artifacts/media-fixtures/m02-synthetic-v1/manifest.json`, SHA-256
+`13c00a851e0c8b1dbf2787051d0a31098a74d28cd797d5f571c45897e2ac11f7`.
+Contracts verify the manifest and each selected sample before real CAS import.
+No sample generation is required.
+
+## Central validation results and repeatable commands
+
+The central owner integrated this crate, merged its root member/README row,
+added only its package entry to Cargo.lock, and updated the independent
+architecture member/dependency fixtures (`tools/quality.py` and
+`tools/test_quality.py`; 54 engineering self-tests passed). Normal local edges
+remain only core, storage, ingest, plugin-sdk and plugin-host. `compile-01`
+records metadata and the three passing identity contracts; after equivalent
+Clippy fixes, `compile-03` records strict Clippy and rebuilt native test artifacts.
+The six existing core dependency warnings remain recorded; no lint exception was
+added. `wasm-01` records the passing native-exclusion check.
+
+The following are repeatable gate/contract entry points. Central native sampling
+used the already-built test binaries directly, with the exact arguments and
+binary hashes in `native-01/*-report.json`, after compilation finished. Use the
+central checkout/cache; do not compile two worktrees into it concurrently.
+The source-only worktree's Cargo.lock remains unchanged.
+
+```sh
+M10_WORKSPACE=$WORKSPACE
+M10_SOURCE="$M10_WORKSPACE/weft"
+export CARGO_TARGET_DIR="$M10_WORKSPACE/weft-demo/target"
+export CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0
+export WEFT_M10_CORPUS="$M10_WORKSPACE/.artifacts/media-fixtures/m02-synthetic-v1"
+export WEFT_M10_FFMPEG=/opt/homebrew/bin/ffmpeg
+export WEFT_M10_FFPROBE=/opt/homebrew/bin/ffprobe
+export WEFT_M10_PYTHON=$HOME/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3
+# The central owner supplies installed, inspected absolute paths, without fallback.
+: "${WEFT_M10_VIPS:?select actual libvips executable}"
+: "${WEFT_M10_VIPSHEADER:?select matching vipsheader executable}"
+export WEFT_M10_VIPS WEFT_M10_VIPSHEADER
+"$WEFT_M10_VIPS" --version
+"$WEFT_M10_VIPSHEADER" --version
+"$WEFT_M10_VIPS" thumbnail --help-operation
+"$WEFT_M10_VIPS" pngsave --help-operation
+"$WEFT_M10_VIPS" autorot --help-operation
+"$WEFT_M10_VIPS" extract_area --help-operation
+"$WEFT_M10_VIPS" bandjoin_const --help-operation
+cd "$M10_SOURCE"
+cargo test --locked -p weft-media-derive --test identity
+cargo test --locked -p weft-media-derive --lib --test native_contract --no-run
+cargo clippy --locked -p weft-media-derive --all-targets --no-deps -- -D warnings
+cargo check --locked -p weft-media-derive --lib --target wasm32-unknown-unknown
+```
+
+The passing WASM command only checks that the native-only library is excluded
+correctly; it does not establish a WASM media capability. All seven exact
+contracts below passed in `native-01`. Any required rerun must remain serial,
+with compilation finished and source/tool distributions frozen:
+
+```sh
+cargo test --locked -p weft-media-derive --lib process::tests::real_tool_limits_join_pipes_and_reap_before_releasing_scratch -- --ignored --exact --nocapture --test-threads=1
+cargo test --locked -p weft-media-derive --test native_contract real_ffmpeg_to_p12_ready_remux_proxy_and_completed_reuse -- --ignored --exact --nocapture --test-threads=1
+cargo test --locked -p weft-media-derive --test native_contract real_vips_png_orientation_alpha_roi_and_large_inputs -- --ignored --exact --nocapture --test-threads=1
+cargo test --locked -p weft-media-derive --test native_contract two_resolves_pin_one_output_and_cache_capacity_is_reclaimed_on_close -- --ignored --exact --nocapture --test-threads=1
+cargo test --locked -p weft-media-derive --test native_contract cancel_real_encoder_joins_children_reclaims_scratch_and_allows_new_identity -- --ignored --exact --nocapture --test-threads=1
+cargo test --locked -p weft-media-derive --test native_contract changed_tools_and_corrupt_media_fail_without_ready -- --ignored --exact --nocapture --test-threads=1
+cargo test --locked -p weft-media-derive --test native_contract abrupt_ingest_stop_requires_explicit_reopen -- --ignored --exact --nocapture --test-threads=1
+```
+
+Do not blanket-run ignored tests: `ingest_child_entry` is a subprocess entry used
+only by the explicit recovery parent. That parent kills its own real ingest
+process during FFmpeg work, drains the separately owned provider, reopens the
+actual SQL/CAS directories, checks no implicit progress, then starts explicitly
+after lease expiry. The cancellation contract observes a real FFmpeg PID and
+checks it is gone before reusing the same scratch root. The capacity contract
+does two real resolves plus streamed-hash verification, fills the retained output
+budget, closes, and reopens into an actual P12 run. The resource contract uses
+FFprobe output overflow and a real 4K decode to exercise the file-size rlimit;
+its raw failure output is not counted as a valid image.
+
+The video/image contracts combine real tools, P05, P12 durable publication and
+ManagedFiles Ready reads. They check unchanged original objects, explicit quality
+identity separation, completed reuse, decoded output, oriented alpha/ROI against
+Pillow, and both 8192-square strip/tiled M02 images. First generation and Completed
+reuse emit separate JSON records. `first_generation_ms` includes the CAS copy,
+tools and validation up to the report; `source_copy_ms` and `validation_ms` are
+subintervals. `total_ms` also includes process startup, P12 publication/cleanup,
+and the subsequent source/output CAS Ready checks, Item query and scratch
+assertions. It excludes the preceding source import and following Pillow oracle.
+These are single-sample preparation intervals, not reliable tail latency or
+displayed-frame latency.
+
+Recorded first-generation/Completed-reuse `total_ms` for the four-track remux was
+1874/148 ms, with identical Item/file identity; the reused report was absent.
+The 8192-square strip/tiled inputs took 7952/8041 ms for first generation and
+13284/13351 ms for the outer `total_ms`. Both produced a 166317-byte, 1024-square
+RGBA8 sRGB PNG with the same actual content hash. This is one observation per
+request under the actual 9.0.2/8.18.6 tools, not an 8.1 comparison or an OS-cold
+performance guarantee.
+
+For CPU/RSS evidence, central ran the exact already-built binaries under
+`/usr/bin/time -l <absolute-test-binary> --exact <test-name> --ignored --nocapture
+--test-threads=1`. The image contract's outer report took 84.816 seconds across
+eight derivations, imports/checks and Pillow work; that is not a single thumbnail
+time. Its `.time.log` reports 79.74 user seconds, 2.99 system seconds and
+836812800 bytes maximum resident set size at the parent-test observation entry.
+Those fields do not isolate libvips or establish aggregate concurrent child-media
+RSS. The reports explicitly preserve that scope; no time-aligned process-tree
+memory measurement, reliable tail latency, GPU or presentation result is claimed.
+The acceptance document retains the complete measurement boundaries and hashes.
+
+Existing P12 CAS/intent/SQL crash windows and claim fencing reuse the unchanged
+evidence in workspace `P12-platform-acceptance.md` (P12 `de9be365`, combined tip
+`916d8934`): seven unit, fifteen real process, four jobs, four persistence and
+three exact PostgreSQL contracts. This crate adds the real tool-to-Ready
+composition and explicit media/ingest stop cases; it does not duplicate that SQL
+pipeline or claim new PostgreSQL evidence. Product integration, NAS execution,
+mobile decoders and three-platform presentation remain outside this candidate.

@@ -4456,6 +4456,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "weft-media-derive"
+version = "0.1.0"
+dependencies = [
+ "async-stream",
+ "blake3",
+ "futures",
+ "nix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "uuid",
+ "weft-core",
+ "weft-ingest",
+ "weft-plugin-host",
+ "weft-plugin-sdk",
+ "weft-storage",
+]
+
+[[package]]
 name = "weft-plugin-host"
 version = "0.1.0"
 dependencies = [

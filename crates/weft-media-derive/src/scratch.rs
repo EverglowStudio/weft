@@ -1,0 +1,361 @@
+use crate::{
+    DerivationReport, DerivationRequest, Error, MAX_CACHE_BYTES, MAX_CANDIDATES, MAX_OUTPUT_BYTES,
+    MAX_SOURCE_BYTES, Result,
+    process::{self, ToolPaths},
+    work::Stop,
+};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::Instant,
+};
+use weft_core::files::FileStore;
+
+pub(crate) struct Scratch {
+    pub root: PathBuf,
+    lock: Mutex<Option<File>>,
+    pub cas: FileStore,
+    pub tools: ToolPaths,
+}
+
+impl Scratch {
+    /// A private scratch directory has only the retained lock and content-key
+    /// candidate/partial directories. Unknown entries are refused, never swept.
+    pub fn open(root: &Path, cas_root: &Path, tools: ToolPaths) -> Result<Self> {
+        if !root.is_absolute() || !cas_root.is_absolute() {
+            return Err(Error::Invalid("worker roots must be absolute"));
+        }
+        let cas_root = fs::canonicalize(cas_root)?;
+        let root = if root.try_exists()? {
+            fs::canonicalize(root)?
+        } else {
+            let parent = fs::canonicalize(root.parent().ok_or(Error::Invalid("scratch parent"))?)?;
+            parent.join(
+                root.file_name()
+                    .ok_or(Error::Invalid("scratch directory name"))?,
+            )
+        };
+        if root.starts_with(&cas_root) || cas_root.starts_with(&root) {
+            return Err(Error::Invalid("CAS and scratch roots must be disjoint"));
+        }
+        if !root.try_exists()? {
+            fs::create_dir(&root)?;
+        }
+        let lock_path = root.join("worker.lock");
+        if lock_path
+            .symlink_metadata()
+            .is_ok_and(|meta| !meta.is_file())
+        {
+            return Err(Error::Invalid("scratch lock is not regular"));
+        }
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)?;
+        match lock.try_lock() {
+            Ok(()) => (),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(Error::Invalid(
+                    "scratch worker or media child is still active",
+                ));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+        let scratch = Self {
+            root,
+            lock: Mutex::new(Some(lock)),
+            cas: FileStore::open(cas_root)?,
+            tools,
+        };
+        // A full-process stop cannot promote incomplete tool output. Only complete,
+        // hash-validated candidates survive until explicit resumption/reclamation.
+        for path in scratch.directories()? {
+            if path.extension().is_some_and(|value| value == "partial") {
+                fs::remove_dir_all(path)?;
+            }
+        }
+        scratch.cache_usage()?;
+        Ok(scratch)
+    }
+
+    pub fn lock(&self) -> Result<File> {
+        self.lock
+            .lock()
+            .expect("media scratch lock")
+            .as_ref()
+            .ok_or(Error::Closed)?
+            .try_clone()
+            .map_err(Into::into)
+    }
+
+    fn directories(&self) -> Result<Vec<PathBuf>> {
+        let mut paths = Vec::new();
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            if entry.file_name() == "worker.lock" {
+                continue;
+            }
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| Error::Invalid("scratch entry name"))?;
+            let key = name.strip_suffix(".partial").unwrap_or(&name);
+            crate::types::hash(key)?;
+            if !entry.file_type()?.is_dir() || paths.len() > MAX_CANDIDATES {
+                return Err(Error::Invalid("unexpected scratch entry"));
+            }
+            tree_bytes(&entry.path(), 32)?;
+            paths.push(entry.path());
+        }
+        Ok(paths)
+    }
+
+    fn cache_usage(&self) -> Result<(usize, u64)> {
+        let mut count = 0;
+        let mut bytes = 0;
+        for path in self.directories()? {
+            if path.extension().is_some_and(|value| value == "partial") {
+                continue;
+            }
+            count += 1;
+            bytes += tree_bytes(&path, 2)?;
+        }
+        if count > MAX_CANDIDATES || bytes > MAX_CACHE_BYTES {
+            return Err(Error::Capacity);
+        }
+        Ok((count, bytes))
+    }
+
+    pub fn output(&self, request: &DerivationRequest) -> Result<PathBuf> {
+        Ok(self
+            .root
+            .join(request.key()?)
+            .join(format!("output.{}", request.operation.extension())))
+    }
+
+    pub fn prepare(&self, request: &DerivationRequest, stop: &Stop) -> Result<DerivationReport> {
+        stop.check()?;
+        request.validate()?;
+        process::verify_tools(&self.tools, &request.tools, stop)?;
+        let key = request.key()?;
+        let candidate = self.root.join(&key);
+        if candidate.try_exists()? {
+            return self.report(request, stop);
+        }
+        let (count, bytes) = self.cache_usage()?;
+        // Reserve a full result plus its report, rather than admitting optimistic
+        // output sizes. Scratch workspace is separately bounded by the runner.
+        if count >= MAX_CANDIDATES
+            || bytes + request.operation.output_limit() + 16 * 1024 > MAX_CACHE_BYTES
+        {
+            return Err(Error::Capacity);
+        }
+        let partial = self.root.join(format!("{key}.partial"));
+        fs::create_dir(&partial)?;
+        let result = self.generate(request, &partial, stop);
+        match result {
+            Ok(report) => {
+                let published = stop
+                    .check()
+                    .and_then(|_| fs::rename(&partial, &candidate).map_err(Error::from))
+                    .and_then(|_| File::open(&self.root)?.sync_all().map_err(Error::from));
+                if let Err(error) = published {
+                    if partial.try_exists()?
+                        && let Err(cleanup) = fs::remove_dir_all(&partial)
+                    {
+                        return Err(Error::combine(error, cleanup.into()));
+                    }
+                    return Err(error);
+                }
+                Ok(report)
+            }
+            Err(error) => match fs::remove_dir_all(&partial) {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(Error::combine(error, cleanup.into())),
+            },
+        }
+    }
+
+    fn generate(
+        &self,
+        request: &DerivationRequest,
+        directory: &Path,
+        stop: &Stop,
+    ) -> Result<DerivationReport> {
+        let started = Instant::now();
+        let input = directory.join("input");
+        let output_name = format!("output.{}", request.operation.extension());
+        let output = directory.join(&output_name);
+        let mut reader = self.cas.open_reader(&request.source.hash)?;
+        if reader.manifest().size != request.source.size {
+            return Err(Error::Changed);
+        }
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&input)?;
+        let mut hash = blake3::Hasher::new();
+        let mut offset = 0;
+        while offset < request.source.size {
+            stop.check()?;
+            let bytes = reader.read_at(offset, request.source.size)?;
+            if bytes.is_empty() {
+                return Err(Error::Changed);
+            }
+            file.write_all(&bytes)?;
+            hash.update(&bytes);
+            offset += bytes.len() as u64;
+        }
+        if hash.finalize().to_hex().as_str() != request.source.hash {
+            return Err(Error::Changed);
+        }
+        file.sync_all()?;
+        drop(file);
+        drop(reader);
+        let source_copy_ms = millis(started.elapsed());
+        let lock = self.lock()?;
+        let dimensions = if request.operation.is_image() {
+            crate::image::generate(&self.tools, &lock, directory, request, stop)?
+        } else {
+            crate::video::generate(&self.tools, &lock, directory, request, stop)?;
+            None
+        };
+        let validate = Instant::now();
+        if request.operation.is_image() {
+            crate::image::verify(
+                &self.tools,
+                &lock,
+                directory,
+                request,
+                dimensions.ok_or(Error::Worker)?,
+                stop,
+            )?;
+        } else {
+            crate::video::verify(&self.tools, &lock, directory, request, stop)?;
+        }
+        let meta = output.symlink_metadata()?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > request.operation.output_limit() {
+            return Err(Error::Capacity);
+        }
+        let output_hash = process::file_hash(&output, request.operation.output_limit(), stop)?;
+        // Check the copied input after tools, too. Tools never receive a CAS path.
+        if process::file_hash(&input, MAX_SOURCE_BYTES, stop)? != request.source.hash {
+            return Err(Error::Changed);
+        }
+        process::verify_tools(&self.tools, &request.tools, stop)?;
+        let report = DerivationReport {
+            request: request.clone(),
+            key: request.key()?,
+            output_hash,
+            output_size: meta.len(),
+            width: dimensions.map(|value| value.0),
+            height: dimensions.map(|value| value.1),
+            first_generation_ms: millis(started.elapsed()),
+            source_copy_ms,
+            validation_ms: millis(validate.elapsed()),
+        };
+        let encoded = serde_json::to_vec(&report).map_err(|_| Error::Invalid("report encoding"))?;
+        if encoded.len() > 16 * 1024 {
+            return Err(Error::Capacity);
+        }
+        // Remove only this invocation's input/intermediates. Candidate publication
+        // contains exactly one immutable media output and its non-authoritative report.
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            if entry.file_name() == output_name.as_str() {
+                continue;
+            }
+            if entry.file_type()?.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        let mut report_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(directory.join("report.json"))?;
+        report_file.write_all(&encoded)?;
+        report_file.sync_all()?;
+        File::open(output)?.sync_all()?;
+        File::open(directory)?.sync_all()?;
+        Ok(report)
+    }
+
+    pub fn report(&self, request: &DerivationRequest, stop: &Stop) -> Result<DerivationReport> {
+        let directory = self.root.join(request.key()?);
+        tree_bytes(&directory, 2)?;
+        let mut bytes = Vec::new();
+        File::open(directory.join("report.json"))?
+            .take(16 * 1024 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > 16 * 1024 {
+            return Err(Error::Capacity);
+        }
+        let report: DerivationReport =
+            serde_json::from_slice(&bytes).map_err(|_| Error::Media("candidate report"))?;
+        if report.request != *request
+            || report.key != request.key()?
+            || report.output_size == 0
+            || report.output_size > request.operation.output_limit()
+        {
+            return Err(Error::Changed);
+        }
+        let output = self.output(request)?;
+        if output.metadata()?.len() != report.output_size
+            || process::file_hash(&output, MAX_OUTPUT_BYTES, stop)? != report.output_hash
+        {
+            return Err(Error::Changed);
+        }
+        Ok(report)
+    }
+
+    /// Called only after Work::close has joined every media/read operation.
+    /// Preserve the lock and any failure for a repeated close/explicit reopen.
+    pub fn clear_and_unlock(&self) -> Result<()> {
+        if self.lock.lock().expect("media scratch lock").is_none() {
+            return Ok(());
+        }
+        for path in self.directories()? {
+            fs::remove_dir_all(path)?;
+        }
+        File::open(&self.root)?.sync_all()?;
+        self.lock.lock().expect("media scratch lock").take();
+        Ok(())
+    }
+}
+
+pub(crate) fn tree_bytes(root: &Path, limit: usize) -> Result<u64> {
+    fn visit(path: &Path, count: &mut usize, limit: usize, depth: u8) -> Result<u64> {
+        if depth > 4 {
+            return Err(Error::Capacity);
+        }
+        let mut bytes = 0_u64;
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            *count += 1;
+            if *count > limit {
+                return Err(Error::Capacity);
+            }
+            let metadata = entry.path().symlink_metadata()?;
+            let size = if metadata.is_dir() {
+                visit(&entry.path(), count, limit, depth + 1)?
+            } else if metadata.is_file() {
+                metadata.len()
+            } else {
+                return Err(Error::Invalid("nonregular scratch entry"));
+            };
+            bytes = bytes.checked_add(size).ok_or(Error::Capacity)?;
+        }
+        Ok(bytes)
+    }
+    visit(root, &mut 0, limit, 0)
+}
+
+fn millis(duration: std::time::Duration) -> u64 {
+    duration.as_millis().min(u64::MAX as u128) as u64
+}
