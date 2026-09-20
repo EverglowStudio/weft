@@ -1,0 +1,18 @@
+syntax = "proto3";
+package weft.peers.v1;
+
+// Served inside the existing authenticated Connect entry point. Discovery is
+// only a hint; the response binds a configured scope to the actual database node.
+service PeerService {
+  rpc Identify(IdentifyRequest) returns (PeerIdentity);
+}
+message IdentifyRequest {
+  string app_id = 1;
+  string workspace_id = 2;
+}
+message PeerIdentity {
+  string app_id = 1;
+  string workspace_id = 2;
+  string node_id = 3;
+  string service_generation = 4;
+}

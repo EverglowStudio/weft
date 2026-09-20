@@ -1,4 +1,4 @@
-//! Organization and selected-body loops share credentials and close as one Item pairing.
+//! Organization and selected-body loops close as one pairing or verified route.
 use crate::{
     ConnectError,
     client::{Backend, Client},
@@ -107,6 +107,26 @@ impl Drop for ItemPeerSession {
         self.stop.cancel();
     }
 }
+
+/// Run both domains on one verified connection. The route owns reconnection and
+/// closes this Client; a domain failure drops its sibling before returning.
+pub(crate) async fn sync_client(
+    access: ItemAccess,
+    remote: Client,
+    space: ItemSpaceKey,
+    stop: CancellationToken,
+) -> Result<(), ConnectError> {
+    let (organization, _) = watch::channel(PeerStatus::default());
+    let (bodies, _) = watch::channel(PeerStatus::default());
+    tokio::select! { biased;
+        _ = stop.cancelled() => Ok(()),
+        _ = access.stop.cancelled() => Ok(()),
+        _ = remote.stop.cancelled() => Ok(()),
+        result = cycle_client(access.clone(), &remote, &space, &organization, &stop) => result,
+        result = crate::item_body_sync::cycle_client(access.clone(), &remote, &space, &bodies, &stop) => result,
+    }
+}
+
 fn combined(organization: &PeerStatus, body: &PeerStatus) -> PeerStatus {
     let mut result = organization.clone();
     result.durable_batches = organization
@@ -235,6 +255,19 @@ async fn cycle(
         workspace_id: record.workspace_id.clone(),
     };
     let remote = crate::pairing::client(record)?;
+    let result = cycle_client(access, &remote, &key, publish, stop).await;
+    remote.close().await;
+    result
+}
+
+/// Borrow a caller-verified connection without creating a separate lifetime.
+pub(crate) async fn cycle_client(
+    access: ItemAccess,
+    remote: &Client,
+    key: &ItemSpaceKey,
+    publish: &watch::Sender<PeerStatus>,
+    stop: &CancellationToken,
+) -> Result<(), ConnectError> {
     let mut incoming = remote.item_watch(key.clone());
     let mut outgoing = access.item_watch(key.clone());
     let source = SyncClient::Remote(remote.clone());
@@ -245,7 +278,7 @@ async fn cycle(
         let mut last_remote = web_time::Instant::now();
         let mut cursors = HashMap::new();
         loop {
-            if left.key != key || right.key != key {
+            if left.key != *key || right.key != *key {
                 return Err(ConnectError::data_loss("item space mismatch"));
             }
             (left, right) = exchange(&local, &source, right, &mut cursors, publish).await?;
@@ -280,11 +313,11 @@ async fn cycle(
     let result = tokio::select! { biased;
         _ = stop.cancelled() => Ok(()),
         _ = access.stop.cancelled() => Ok(()),
+        _ = remote.stop.cancelled() => Ok(()),
         result = work => result,
     };
     drop(incoming);
     drop(outgoing);
-    remote.close().await;
     result
 }
 

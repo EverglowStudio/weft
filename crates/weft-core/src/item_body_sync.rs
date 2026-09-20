@@ -247,16 +247,28 @@ pub(crate) async fn cycle(
         app_id: record.app_id.clone(),
         workspace_id: record.workspace_id.clone(),
     };
-    let work = run(&access, &remote, &space, publish);
-    let result = tokio::select! { biased;
-        _ = stop.cancelled() => Ok(()),
-        _ = access.stop.cancelled() => Ok(()),
-        result = work => result,
-    };
+    let result = cycle_client(access, &remote, &space, publish, stop).await;
     // Client close drains admitted RPCs. Owner's actor finishes any started SQL
     // transaction even when the response future was cancelled.
     remote.close().await;
     result
+}
+
+/// Borrow a caller-verified connection; cancellation drops the entire scheduler.
+pub(crate) async fn cycle_client(
+    access: ItemAccess,
+    remote: &Client,
+    space: &ItemSpaceKey,
+    publish: &watch::Sender<PeerStatus>,
+    stop: &CancellationToken,
+) -> Result<(), ConnectError> {
+    let work = run(&access, remote, space, publish);
+    tokio::select! { biased;
+        _ = stop.cancelled() => Ok(()),
+        _ = access.stop.cancelled() => Ok(()),
+        _ = remote.stop.cancelled() => Ok(()),
+        result = work => result,
+    }
 }
 
 async fn run(

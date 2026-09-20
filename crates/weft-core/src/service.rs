@@ -36,6 +36,8 @@ pub struct Owner {
     pub(crate) item_peers: tokio::sync::Mutex<
         std::collections::HashMap<String, Arc<crate::item_sync::ItemPeerSession>>,
     >,
+    pub(crate) route_pairings: Vec<String>,
+    pub(crate) route_in_use: std::sync::atomic::AtomicBool,
     done: watch::Receiver<Option<Result<(), ConnectError>>>,
     pub(crate) stop: CancellationToken,
     task: Mutex<Option<TaskHandle<()>>>,
@@ -56,6 +58,12 @@ impl Owner {
         Store::migrate(database_url).await.map_err(storage_error)
     }
     pub async fn open(database_url: &str) -> Result<Arc<Self>, ConnectError> {
+        Self::open_with_route_pairings(database_url, Vec::new()).await
+    }
+    pub(crate) async fn open_with_route_pairings(
+        database_url: &str,
+        route_pairings: Vec<String>,
+    ) -> Result<Arc<Self>, ConnectError> {
         let store = Store::open(database_url).await.map_err(storage_error)?;
         #[cfg(not(target_arch = "wasm32"))]
         let job_store = store.jobs();
@@ -114,6 +122,8 @@ impl Owner {
             changes: notifications,
             identity,
             item_peers: Default::default(),
+            route_pairings,
+            route_in_use: Default::default(),
             done,
             stop,
             task: Mutex::new(Some(task)),

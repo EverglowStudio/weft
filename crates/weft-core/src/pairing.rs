@@ -92,7 +92,12 @@ impl Owner {
         workspace: &str,
         id: &str,
     ) -> Result<Client, ConnectError> {
-        map_key(app, workspace, id)?;
+        let index = map_key(app, workspace, id)?;
+        if self.route_pairings.contains(&index) {
+            return Err(ConnectError::failed_precondition(
+                "pairing belongs to a route session",
+            ));
+        }
         let record = self
             .pairing_submit(|reply| Command::Get(app.into(), workspace.into(), id.into(), reply))
             .await?;
@@ -119,6 +124,10 @@ impl Owner {
     pub(crate) async fn restore_item_peers(self: &Arc<Self>) -> Result<(), ConnectError> {
         let records = self.pairing_submit(Command::Restore).await?;
         for record in records {
+            let index = map_key(&record.app_id, &record.workspace_id, &record.id)?;
+            if self.route_pairings.contains(&index) {
+                continue;
+            }
             self.install_item_peer(record).await?;
         }
         Ok(())
@@ -131,7 +140,12 @@ impl Owner {
             .scope
             .as_option()
             .ok_or_else(|| ConnectError::invalid_argument("pairing scope is required"))?;
-        map_key(&scope.app_id, &scope.workspace_id, &request.pairing_id)?;
+        let index = map_key(&scope.app_id, &scope.workspace_id, &request.pairing_id)?;
+        if self.route_pairings.contains(&index) {
+            return Err(ConnectError::failed_precondition(
+                "pairing belongs to a route session",
+            ));
+        }
         let record = PairingRecord {
             id: request.pairing_id,
             app_id: scope.app_id.clone(),
@@ -150,7 +164,6 @@ impl Owner {
         let probe = client(&record)?;
         probe.close().await;
         // Serialize configuration replacement and old task cleanup first, preventing two local calls from leaving orphaned sync tasks.
-        let index = map_key(&record.app_id, &record.workspace_id, &record.id)?;
         let mut peers = self.item_peers.lock().await;
         self.pairing_submit(|reply| Command::Save(record.clone(), reply))
             .await?;

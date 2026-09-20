@@ -78,3 +78,5 @@ where
 }
 pub use connectrpc::{ConnectError, ErrorCode};
 pub use uniffi_core::async_runtime::CancellationToken;
+
+pub mod peer;
