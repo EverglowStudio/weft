@@ -3708,6 +3708,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "weft-media"
+version = "0.1.0"
+dependencies = [
+ "async-stream",
+ "bytes",
+ "futures",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "uniffi_core",
+ "weft-core",
+]
+
+[[package]]
 name = "weft-plugin-host"
 version = "0.1.0"
 dependencies = [

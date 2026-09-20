@@ -1,0 +1,20 @@
+[package]
+name = "weft-media"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+weft-core = { path = "../weft-core" }
+uniffi_core.workspace = true
+bytes.workspace = true
+futures.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+async-stream = "0.3"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
