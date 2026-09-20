@@ -1,0 +1,34 @@
+[workspace]
+
+[package]
+name = "weft-local-import"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+publish = false
+
+[dependencies]
+weft-plugin-sdk = { path = "../../crates/weft-plugin-sdk" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+futures = "0.3"
+async-stream = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+blake3 = "1"
+rustix = { version = "=1.1.4", features = ["fs"] }
+
+[build-dependencies]
+blake3 = "1"
+
+[dev-dependencies]
+weft-plugin-host = { path = "../../crates/weft-plugin-host" }
+tempfile = "3"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false
