@@ -1,0 +1,224 @@
+use super::{
+    entities::{attempt, catalog},
+    *,
+};
+use crate::{Store, StoreError, repository::db};
+use sea_orm::{
+    ActiveModelTrait, ConnectionTrait, EntityTrait, IntoActiveModel, PaginatorTrait, Schema, Set,
+    TransactionTrait, sea_query::OnConflict,
+};
+
+pub(crate) async fn create_schema(connection: &impl ConnectionTrait) -> Result<(), StoreError> {
+    let schema = Schema::new(connection.get_database_backend());
+    db!(connection.execute(
+        schema
+            .create_table_from_entity(catalog::Entity)
+            .if_not_exists()
+    ))?;
+    db!(connection.execute(
+        schema
+            .create_table_from_entity(attempt::Entity)
+            .if_not_exists()
+    ))?;
+    db!(catalog::Entity::insert(catalog::ActiveModel {
+        id: Set(1),
+        schema_version: Set(1),
+        generation: Set(0),
+        active_json: Set(
+            serde_json::to_string(&RouteCatalog::default()).map_err(|_| StoreError::Schema)?
+        ),
+        candidate_json: Set(None),
+    })
+    .on_conflict(
+        OnConflict::column(catalog::Column::Id)
+            .do_nothing()
+            .to_owned()
+    )
+    .exec_without_returning(connection))?;
+    Ok(())
+}
+
+pub(crate) async fn validate_schema(connection: &impl ConnectionTrait) -> Result<(), StoreError> {
+    let row = db!(catalog::Entity::find_by_id(1).one(connection))
+        .map_err(|_| StoreError::Schema)?
+        .ok_or(StoreError::Schema)?;
+    decode(row).map_err(|_| StoreError::Schema)?;
+    db!(attempt::Entity::find().count(connection)).map_err(|_| StoreError::Schema)?;
+    Ok(())
+}
+
+fn encode(catalog: &RouteCatalog) -> Result<String, RouteStoreError> {
+    catalog.validate()?;
+    let json = serde_json::to_string(catalog).map_err(|_| RouteStoreError::Invalid)?;
+    if json.len() > MAX_CATALOG_BYTES {
+        return Err(RouteStoreError::Capacity);
+    }
+    Ok(json)
+}
+fn decode_catalog(json: &str) -> Result<RouteCatalog, RouteStoreError> {
+    if json.len() > MAX_CATALOG_BYTES {
+        return Err(RouteStoreError::Schema);
+    }
+    let value: RouteCatalog = serde_json::from_str(json).map_err(|_| RouteStoreError::Schema)?;
+    value.validate().map_err(|_| RouteStoreError::Schema)?;
+    Ok(value)
+}
+fn decode(row: catalog::Model) -> Result<RouteCatalogState, RouteStoreError> {
+    if row.schema_version != 1 || row.generation < 0 {
+        return Err(RouteStoreError::Schema);
+    }
+    Ok(RouteCatalogState {
+        active: decode_catalog(&row.active_json)?,
+        candidate: row
+            .candidate_json
+            .as_deref()
+            .map(decode_catalog)
+            .transpose()?,
+        generation: row.generation as u64,
+    })
+}
+
+impl Store {
+    pub async fn route_catalog(&self) -> Result<RouteCatalogState, RouteStoreError> {
+        decode(
+            db!(catalog::Entity::find_by_id(1).one(&self.connection))?
+                .ok_or(RouteStoreError::Schema)?,
+        )
+    }
+
+    /// The candidate is durable before a supervisor drains the current generation.
+    pub async fn route_stage_catalog(
+        &self,
+        candidate: RouteCatalog,
+    ) -> Result<(), RouteStoreError> {
+        let json = encode(&candidate)?;
+        let mut row = db!(catalog::Entity::find_by_id(1).one(&self.connection))?
+            .ok_or(RouteStoreError::Schema)?
+            .into_active_model();
+        row.candidate_json = Set(Some(json));
+        db!(row.update(&self.connection))?;
+        Ok(())
+    }
+
+    /// Reserve an identity before a supervisor starts a new process or direct epoch.
+    /// Failed starts consume the identity but cannot replace either configuration.
+    pub async fn route_reserve_generation(&self) -> Result<RouteCatalogState, RouteStoreError> {
+        let transaction = db!(self.connection.begin())?;
+        let row = db!(catalog::Entity::find_by_id(1).one(&transaction))?
+            .ok_or(RouteStoreError::Schema)?;
+        let mut state = decode(row.clone())?;
+        state.generation = state
+            .generation
+            .checked_add(1)
+            .filter(|n| *n <= i64::MAX as u64)
+            .ok_or(RouteStoreError::Capacity)?;
+        let mut row = row.into_active_model();
+        row.generation = Set(state.generation as i64);
+        db!(row.update(&transaction))?;
+        db!(transaction.commit())?;
+        Ok(state)
+    }
+
+    /// Commit exactly the snapshot that passed readiness, after reserving its generation.
+    pub async fn route_activate_catalog(
+        &self,
+        ready: &RouteCatalogState,
+    ) -> Result<RouteCatalogState, RouteStoreError> {
+        let transaction = db!(self.connection.begin())?;
+        let row = db!(catalog::Entity::find_by_id(1).one(&transaction))?
+            .ok_or(RouteStoreError::Schema)?;
+        let mut state = decode(row.clone())?;
+        if state != *ready {
+            return Err(RouteStoreError::Invalid);
+        }
+        if state.generation == 0 {
+            return Err(RouteStoreError::Invalid);
+        }
+        if let Some(candidate) = state.candidate.take() {
+            state.active = candidate;
+        }
+        let mut row = row.into_active_model();
+        row.active_json = Set(encode(&state.active)?);
+        row.candidate_json = Set(None);
+        row.generation = Set(state.generation as i64);
+        db!(row.update(&transaction))?;
+        db!(transaction.commit())?;
+        Ok(state)
+    }
+
+    /// Disable persists before controller I/O; a failed controller cannot re-enable on restart.
+    pub async fn route_set_enabled(
+        &self,
+        node_id: &str,
+        enabled: bool,
+    ) -> Result<RouteCatalogState, RouteStoreError> {
+        let transaction = db!(self.connection.begin())?;
+        let row = db!(catalog::Entity::find_by_id(1).one(&transaction))?
+            .ok_or(RouteStoreError::Schema)?;
+        let mut state = decode(row.clone())?;
+        if node_id == "direct" {
+            state.active.direct_enabled = enabled;
+            if let Some(candidate) = &mut state.candidate {
+                candidate.direct_enabled = enabled;
+            }
+        } else {
+            let node = state
+                .active
+                .nodes
+                .iter_mut()
+                .find(|node| node.id == node_id)
+                .ok_or(RouteStoreError::NotFound)?;
+            node.enabled = enabled;
+            if let Some(candidate) = &mut state.candidate {
+                if let Some(node) = candidate.nodes.iter_mut().find(|node| node.id == node_id) {
+                    node.enabled = enabled;
+                }
+            }
+        }
+        let mut row = row.into_active_model();
+        row.active_json = Set(encode(&state.active)?);
+        row.candidate_json = Set(state.candidate.as_ref().map(encode).transpose()?);
+        db!(row.update(&transaction))?;
+        db!(transaction.commit())?;
+        Ok(state)
+    }
+
+    /// Receipts are retained. A different node always needs a strictly newer attempt.
+    pub async fn route_claim_attempt(
+        &self,
+        plugin_id: &str,
+        request_id: &str,
+        next: u64,
+    ) -> Result<(), RouteStoreError> {
+        validate_route_id(plugin_id)?;
+        validate_route_id(request_id)?;
+        if next == 0 || next > i64::MAX as u64 {
+            return Err(RouteStoreError::Invalid);
+        }
+        let transaction = db!(self.connection.begin())?;
+        let key = (plugin_id.to_owned(), request_id.to_owned());
+        match db!(attempt::Entity::find_by_id(key).one(&transaction))? {
+            Some(row) => {
+                if next <= row.attempt as u64 {
+                    return Err(RouteStoreError::StaleAttempt);
+                }
+                let mut row = row.into_active_model();
+                row.attempt = Set(next as i64);
+                db!(row.update(&transaction))?;
+            }
+            None => {
+                if db!(attempt::Entity::find().count(&transaction))? >= MAX_ROUTE_REQUESTS {
+                    return Err(RouteStoreError::Capacity);
+                }
+                db!(attempt::Entity::insert(attempt::ActiveModel {
+                    plugin_id: Set(plugin_id.to_owned()),
+                    request_id: Set(request_id.to_owned()),
+                    attempt: Set(next as i64),
+                })
+                .exec_without_returning(&transaction))?;
+            }
+        }
+        db!(transaction.commit())?;
+        Ok(())
+    }
+}

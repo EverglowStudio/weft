@@ -3,6 +3,7 @@ fn main() {
         .files(&[
             "../../proto/weft/v1/files.proto",
             "../../proto/weft/v1/items.proto",
+            "../../proto/weft/v1/routes.proto",
             "../../proto/weft/v1/relay.proto",
             "../../proto/weft/v1/peers.proto",
         ])

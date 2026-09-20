@@ -107,6 +107,7 @@ impl Store {
             .await
             .map_err(|_| StoreError::Schema)?;
         crate::pairings::check_schema(&store.connection).await?;
+        crate::routes::validate_schema(&store.connection).await?;
         crate::relay::validate_schema(&store.connection).await?;
         Ok(store)
     }
@@ -184,6 +185,7 @@ impl Store {
                 _ => StoreError::Database,
             })?;
         crate::pairings::create_schema(&transaction).await?;
+        crate::routes::create_schema(&transaction).await?;
         crate::relay::create_schema(&transaction).await?;
         db!(transaction.commit())?;
         Ok(())

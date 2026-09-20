@@ -1,0 +1,184 @@
+use super::{
+    AcquireRoute, CancellationToken, RouteEndpoint, RouteError, RouteSelection, connect_error,
+};
+use crate::{ConnectError, proto::weft::routes::v1::*, rpc::Handler, service::Owner};
+use connectrpc::{RequestContext, Response, ServiceRequest, ServiceResult, ServiceStream};
+use std::sync::Arc;
+
+fn local(handler: &Handler, context: &RequestContext) -> Result<Arc<Owner>, ConnectError> {
+    handler.require_local(context)?;
+    match handler {
+        Handler::Owner { owner, .. } => Ok(owner.clone()),
+        Handler::Client(_) => Err(ConnectError::unimplemented(
+            "route control requires the owning native host",
+        )),
+    }
+}
+
+fn wire(lease: &super::RouteLease) -> RouteLease {
+    let (endpoint, mixed_address) = match lease.endpoint {
+        RouteEndpoint::Direct => ("direct", String::new()),
+        RouteEndpoint::Mixed { address } => ("mixed", address.to_string()),
+    };
+    RouteLease {
+        plugin_id: lease.plugin_id.clone(),
+        request_id: lease.request_id.clone(),
+        attempt: lease.attempt,
+        lease_id: lease.lease_id.clone(),
+        node_id: lease.node_id.clone(),
+        node_revision: lease.node_revision.clone(),
+        engine_generation: lease.engine_generation,
+        endpoint: endpoint.to_owned(),
+        mixed_address,
+        ..Default::default()
+    }
+}
+
+impl RouteService for Handler {
+    async fn acquire(
+        &self,
+        context: RequestContext,
+        request: ServiceRequest<'_, AcquireRouteRequest>,
+    ) -> ServiceResult<ServiceStream<RouteLeaseEvent>> {
+        let owner = local(self, &context)?;
+        let request = request.to_owned_message();
+        let selection = match request.selection.as_str() {
+            "direct" if request.selection_id.is_empty() => RouteSelection::Direct,
+            "node" => RouteSelection::Node(request.selection_id),
+            "pool" => RouteSelection::Pool(request.selection_id),
+            _ => return Err(ConnectError::invalid_argument("invalid route selection")),
+        };
+        let permit = owner
+            .routes()
+            .await?
+            .acquire(
+                AcquireRoute {
+                    plugin_id: request.plugin_id,
+                    request_id: request.request_id,
+                    attempt: request.attempt,
+                    selection,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .map_err(connect_error)?;
+        let stream = async_stream::try_stream! {
+            let cancellation = permit.cancellation();
+            yield RouteLeaseEvent { lease: Some(wire(permit.lease())).into(), revoked: false, ..Default::default() };
+            cancellation.cancelled().await;
+            yield RouteLeaseEvent { lease: Some(wire(permit.lease())).into(), revoked: true, ..Default::default() };
+            drop(permit);
+        };
+        Ok(Response::new(Box::pin(stream)))
+    }
+
+    async fn release(
+        &self,
+        context: RequestContext,
+        request: ServiceRequest<'_, RouteLeaseKey>,
+    ) -> ServiceResult<RouteResult> {
+        let owner = local(self, &context)?;
+        owner
+            .routes()
+            .await?
+            .release(request.to_owned_message().lease_id)
+            .await
+            .map_err(connect_error)?;
+        Ok(Response::new(RouteResult::default()))
+    }
+
+    async fn list(
+        &self,
+        context: RequestContext,
+        _: ServiceRequest<'_, RouteListRequest>,
+    ) -> ServiceResult<RouteList> {
+        let state = local(self, &context)?.route_catalog().await?;
+        Ok(Response::new(RouteList {
+            nodes: state
+                .active
+                .nodes
+                .into_iter()
+                .map(|node| RouteNode {
+                    id: node.id,
+                    subscription_id: node.subscription_id,
+                    name: node.name,
+                    revision: node.revision,
+                    enabled: node.enabled,
+                    ..Default::default()
+                })
+                .collect(),
+            pools: state
+                .active
+                .pools
+                .into_iter()
+                .map(|pool| RoutePool {
+                    id: pool.id,
+                    node_ids: pool.node_ids,
+                    selected_node: pool.selected_node,
+                    ..Default::default()
+                })
+                .collect(),
+            engine_generation: state.generation,
+            candidate_pending: state.candidate.is_some(),
+            direct_enabled: state.active.direct_enabled,
+            ..Default::default()
+        }))
+    }
+
+    async fn refresh(
+        &self,
+        context: RequestContext,
+        request: ServiceRequest<'_, RefreshRouteRequest>,
+    ) -> ServiceResult<RouteResult> {
+        let owner = local(self, &context)?;
+        let request = request.to_owned_message();
+        let port = u16::try_from(request.first_mixed_port)
+            .map_err(|_| connect_error(RouteError::Invalid))?;
+        let bytes = super::refresh_subscription(&request.https_url, &CancellationToken::new())
+            .await
+            .map_err(connect_error)?;
+        owner
+            .routes()
+            .await?
+            .import_subscription(request.subscription_id, request.https_url, bytes, port)
+            .await
+            .map_err(connect_error)?;
+        Ok(Response::new(RouteResult::default()))
+    }
+
+    async fn set_enabled(
+        &self,
+        context: RequestContext,
+        request: ServiceRequest<'_, SetRouteEnabledRequest>,
+    ) -> ServiceResult<RouteResult> {
+        let owner = local(self, &context)?;
+        let request = request.to_owned_message();
+        owner
+            .routes()
+            .await?
+            .set_enabled(request.node_id, request.enabled)
+            .await
+            .map_err(connect_error)?;
+        Ok(Response::new(RouteResult::default()))
+    }
+
+    async fn put_pool(
+        &self,
+        context: RequestContext,
+        request: ServiceRequest<'_, RoutePool>,
+    ) -> ServiceResult<RouteResult> {
+        let owner = local(self, &context)?;
+        let request = request.to_owned_message();
+        owner
+            .routes()
+            .await?
+            .put_pool(super::RoutePool {
+                id: request.id,
+                node_ids: request.node_ids,
+                selected_node: request.selected_node,
+            })
+            .await
+            .map_err(connect_error)?;
+        Ok(Response::new(RouteResult::default()))
+    }
+}

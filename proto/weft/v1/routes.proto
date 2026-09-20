@@ -1,0 +1,54 @@
+syntax = "proto3";
+package weft.routes.v1;
+
+// Local host IPC only. Lease stream closure revokes the lease. Providers cancel
+// their RouteClient token on revoked=true, stream EOF, or any stream error.
+service RouteService {
+  rpc Acquire(AcquireRouteRequest) returns (stream RouteLeaseEvent);
+  rpc Release(RouteLeaseKey) returns (RouteResult);
+  rpc List(RouteListRequest) returns (RouteList);
+  rpc Refresh(RefreshRouteRequest) returns (RouteResult);
+  rpc SetEnabled(SetRouteEnabledRequest) returns (RouteResult);
+  rpc PutPool(RoutePool) returns (RouteResult);
+}
+message AcquireRouteRequest {
+  string plugin_id = 1;
+  string request_id = 2;
+  uint64 attempt = 3;
+  // Exactly direct, node, or pool. Direct requires an empty selection_id.
+  string selection = 4;
+  string selection_id = 5;
+}
+message RouteLease {
+  string plugin_id = 1;
+  string request_id = 2;
+  uint64 attempt = 3;
+  string lease_id = 4;
+  string node_id = 5;
+  string node_revision = 6;
+  uint64 engine_generation = 7;
+  // Exactly direct or mixed. Direct requires an empty mixed_address.
+  string endpoint = 8;
+  string mixed_address = 9;
+}
+message RouteLeaseEvent { RouteLease lease = 1; bool revoked = 2; }
+message RouteLeaseKey { string lease_id = 1; }
+message RouteResult {}
+message RouteListRequest {}
+message RouteNode {
+  string id = 1;
+  string subscription_id = 2;
+  string name = 3;
+  string revision = 4;
+  bool enabled = 5;
+}
+message RoutePool { string id = 1; repeated string node_ids = 2; string selected_node = 3; }
+message RouteList {
+  repeated RouteNode nodes = 1;
+  repeated RoutePool pools = 2;
+  uint64 engine_generation = 3;
+  bool candidate_pending = 4;
+  bool direct_enabled = 5;
+}
+message RefreshRouteRequest { string subscription_id = 1; string https_url = 2; uint32 first_mixed_port = 3; }
+message SetRouteEnabledRequest { string node_id = 1; bool enabled = 2; }

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/weft-core", "crates/weft-storage", "crates/weft-ui", "crates/weft-plugin-sdk", "crates/weft-plugin-host", "crates/weft-media", "crates/weft-host-logging", "crates/weft-ingest"]
+members = ["crates/weft-core", "crates/weft-storage", "crates/weft-ui", "crates/weft-plugin-sdk", "crates/weft-plugin-host", "crates/weft-media", "crates/weft-host-logging", "crates/weft-ingest", "crates/weft-route-client"]
 exclude = ["vendor/sqlite-wasm-vfs", "uniffi-rs", "connect-rust", "loro", "tools/weft-bindgen", "plugins/protocol-fixture", "plugins/local-import"]
 resolver = "3"
 

@@ -25,6 +25,8 @@ pub struct Owner {
     managed_files: Mutex<Option<Arc<crate::managed_files::ManagedFiles>>>,
     #[cfg(not(target_arch = "wasm32"))]
     item_file_runtime: Mutex<Option<Arc<crate::item_files::ItemFileRuntime>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) route_runtime: tokio::sync::Mutex<Option<Arc<crate::routes::RouteRuntime>>>,
     pub(crate) tx: mpsc::Sender<Operation>,
     pub(crate) change_version: watch::Receiver<u64>,
     changes: watch::Receiver<Result<(), ConnectError>>,
@@ -107,6 +109,8 @@ impl Owner {
             managed_files: Mutex::new(None),
             #[cfg(not(target_arch = "wasm32"))]
             item_file_runtime: Mutex::new(None),
+            #[cfg(not(target_arch = "wasm32"))]
+            route_runtime: Default::default(),
             tx,
             change_version,
             changes: notifications,
@@ -174,6 +178,14 @@ impl Owner {
     pub async fn close(&self) -> Result<(), ConnectError> {
         self.stats.closed.store(true, Ordering::Relaxed);
         #[cfg(not(target_arch = "wasm32"))]
+        let routes = {
+            let runtime = self.route_runtime.lock().await.clone();
+            if let Some(runtime) = &runtime {
+                runtime.begin_close();
+            }
+            runtime
+        };
+        #[cfg(not(target_arch = "wasm32"))]
         let selections = {
             let selections = self.item_file_runtime.lock().unwrap().clone();
             if let Some(runtime) = &selections {
@@ -188,6 +200,11 @@ impl Owner {
                 files.begin_close();
             }
             files
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let route_error = match routes {
+            Some(runtime) => runtime.close().await.err(),
+            None => None,
         };
         #[cfg(not(target_arch = "wasm32"))]
         let selection_error = match selections {
@@ -213,6 +230,10 @@ impl Owner {
             let _ = task.wait().await;
         }
         #[cfg(not(target_arch = "wasm32"))]
+        if let Some(error) = route_error {
+            return Err(ConnectError::unavailable(error.to_string()));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         if file_error.is_some() {
             return Err(ConnectError::unavailable("file worker shutdown failed"));
         }
@@ -225,6 +246,10 @@ impl Owner {
 }
 impl Drop for Owner {
     fn drop(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(runtime) = self.route_runtime.get_mut().as_ref() {
+            runtime.begin_close();
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(runtime) = self.item_file_runtime.get_mut().unwrap().as_ref() {
             runtime.begin_close();

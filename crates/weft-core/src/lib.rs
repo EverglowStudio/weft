@@ -22,6 +22,8 @@ pub mod managed_files;
 mod pairing;
 pub mod port;
 pub mod relay;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod routes;
 pub mod rpc;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod server;

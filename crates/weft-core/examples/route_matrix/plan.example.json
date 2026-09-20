@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "node_id": "REPLACE_FROM_INVENTORY",
+  "comparison_node_id": "REPLACE_FROM_INVENTORY",
+  "exit": {
+    "url": "https://approved-exit-fixture.invalid/ip",
+    "expected_ip": "203.0.113.10",
+    "comparison_expected_ip": "203.0.113.10",
+    "json_pointer": "/ip"
+  },
+  "api": {
+    "url": "https://approved-api.invalid/probe",
+    "headers": {},
+    "expect": {"kind": "json", "pointer": "/ok", "equals": true}
+  },
+  "auth_fixture": {
+    "url": "https://approved-auth-fixture.invalid/probe",
+    "headers": {"authorization": "Bearer REPLACE_WITH_FIXTURE_ONLY_TOKEN"},
+    "expect": {"kind": "json", "pointer": "/authenticated", "equals": true}
+  },
+  "auth_provider": {
+    "url": "https://approved-provider.invalid/read-only-resource",
+    "headers": {"authorization": "Bearer REPLACE_PRIVATELY"},
+    "expect": {"kind": "json", "pointer": "/id", "equals": "REPLACE_WITH_EXPECTED_ID"}
+  },
+  "ranges": {
+    "url": "https://approved-provider.invalid/redirect-to-cdn",
+    "headers": {},
+    "first": {"start": 0, "length": 4096, "blake3": "0000000000000000000000000000000000000000000000000000000000000000"},
+    "second": {"start": 8192, "length": 4096, "blake3": "0000000000000000000000000000000000000000000000000000000000000000"}
+  },
+  "hls": {
+    "manifest_url": "https://approved-media.invalid/media-playlist.m3u8",
+    "manifest_headers": {},
+    "segment_url": "https://approved-cdn.invalid/first-segment.ts",
+    "segment_headers": {},
+    "segment": {"start": 0, "length": 4096, "blake3": "0000000000000000000000000000000000000000000000000000000000000000"}
+  },
+  "mtproto": {"host": "approved-mtproto-endpoint.invalid", "port": 443}
+}

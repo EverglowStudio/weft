@@ -74,7 +74,9 @@ pub struct Service {
 }
 
 pub(crate) fn message_limit(uri: &http::Uri, headers: &http::HeaderMap) -> usize {
-    if uri.path().starts_with("/weft.items.v1.ItemService/Body") {
+    if uri.path().starts_with("/weft.routes.v1.RouteService/") {
+        1024 * 1024
+    } else if uri.path().starts_with("/weft.items.v1.ItemService/Body") {
         let codec = headers
             .get(http::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
@@ -123,6 +125,7 @@ where
 
 /// Method metadata belongs to registered services, not to the byte transport.
 pub const STREAMING_METHODS: &[&str] = &[
+    "/weft.routes.v1.RouteService/Acquire",
     "/weft.items.v1.ItemService/Watch",
     "/weft.items.v1.ItemService/BodyWatch",
     "/weft.items.v1.ItemService/WatchPeer",
@@ -135,6 +138,8 @@ pub fn router(handler: Handler) -> connectrpc::Router {
         handler.clone(),
         connectrpc::Router::new(),
     );
+    #[cfg(not(target_arch = "wasm32"))]
+    let router = crate::proto::weft::routes::v1::RouteServiceExt::register(handler.clone(), router);
     let mut router = crate::proto::weft::relay::v1::RelayServiceExt::register(handler, router);
     for method in ["Submit", "Query", "Pull", "Acknowledge", "Withdraw"] {
         router = router.with_route_limits(

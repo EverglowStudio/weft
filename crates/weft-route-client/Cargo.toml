@@ -1,0 +1,22 @@
+[package]
+name = "weft-route-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+bytes.workspace = true
+reqwest = { version = "=0.13.4", default-features = false, features = ["rustls", "json", "stream"] }
+tokio = { workspace = true, features = ["io-util", "net", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tokio-socks = "=0.5.3"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "process"] }
+serde_json = "1"
