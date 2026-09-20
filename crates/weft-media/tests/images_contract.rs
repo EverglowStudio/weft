@@ -1,0 +1,378 @@
+#![cfg(not(target_arch = "wasm32"))]
+//! Planning/lifetime contracts. No synthetic receipt is image decode/paint evidence.
+use std::sync::Arc;
+use weft_media::{images::*, *};
+
+struct HeaderSource {
+    bytes: Vec<u8>,
+    size: u64,
+}
+impl MediaSource for HeaderSource {
+    fn descriptor(&self) -> SourceDescriptor {
+        SourceDescriptor {
+            identity: SourceIdentity::Versioned {
+                source_id: "image-contract".into(),
+                version: "v1".into(),
+            },
+            size: self.size,
+            representation: Representation::Original,
+            channel: ReadChannel::Pinned,
+        }
+    }
+    fn read_at(
+        &self,
+        offset: u64,
+        length: usize,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, MediaResult<SourceRead>> {
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(MediaError::Cancelled);
+            }
+            let mut bytes = vec![0; length];
+            for (i, byte) in bytes.iter_mut().enumerate() {
+                *byte = self.bytes.get(offset as usize + i).copied().unwrap_or(0);
+            }
+            Ok(SourceRead {
+                source: self.descriptor(),
+                bytes: bytes.into(),
+            })
+        })
+    }
+    fn close(&self) -> BoxFuture<'_, MediaResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+fn png(width: u32, height: u32, size: u64) -> Arc<MediaSession> {
+    // Dimension-only fixture; deliberately not asserted to be a decodable PNG.
+    let mut bytes = vec![0; 32];
+    bytes[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+    bytes[8..12].copy_from_slice(&13u32.to_be_bytes());
+    bytes[12..16].copy_from_slice(b"IHDR");
+    bytes[16..20].copy_from_slice(&width.to_be_bytes());
+    bytes[20..24].copy_from_slice(&height.to_be_bytes());
+    MediaSession::open(Arc::new(HeaderSource { bytes, size })).unwrap()
+}
+fn view(zoom: f64) -> ImageViewport {
+    ImageViewport {
+        width: 400,
+        height: 300,
+        zoom,
+        center_x: 0.5,
+        center_y: 0.5,
+    }
+}
+fn gif() -> Arc<MediaSession> {
+    let mut bytes = vec![0; 32];
+    bytes[..6].copy_from_slice(b"GIF89a");
+    bytes[6..8].copy_from_slice(&800u16.to_le_bytes());
+    bytes[8..10].copy_from_slice(&600u16.to_le_bytes());
+    MediaSession::open(Arc::new(HeaderSource { bytes, size: 32 })).unwrap()
+}
+async fn ready() -> (Arc<MediaSession>, Arc<ImageSession>) {
+    let media = png(800, 600, 32);
+    let image = ImageSession::open(media.clone()).unwrap();
+    image.probe().await.unwrap();
+    image
+        .configure(ImageMetadata {
+            width: 800,
+            height: 600,
+            frame_count: 1,
+            loop_count: Some(1),
+        })
+        .unwrap();
+    image.set_view(view(1.0)).unwrap();
+    (media, image)
+}
+fn submit(work: &mut ImageWork, now: u64) {
+    let request = work.request();
+    work.decoded(
+        request.output_width,
+        request.output_height,
+        Some(80_000),
+        work.reserved_bytes(),
+    )
+    .unwrap();
+    work.submitted(now).unwrap();
+}
+
+#[tokio::test]
+async fn fit_precedes_visible_detail_and_crop_is_oriented() {
+    let (_, image) = ready().await;
+    image.set_view(view(4.0)).unwrap();
+    assert_eq!(image.next_pass().unwrap(), Some(ImagePass::Fit));
+    assert!(matches!(
+        image.begin_frame(ImagePass::Detail),
+        Err(MediaError::InvalidInput)
+    ));
+    let mut fit = image.begin_frame(ImagePass::Fit).unwrap();
+    assert_eq!(
+        fit.request().region,
+        ImageRegion {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600
+        }
+    );
+    submit(&mut fit, 0);
+    assert_eq!(image.next_pass().unwrap(), Some(ImagePass::Detail));
+    let mut detail = image.begin_frame(ImagePass::Detail).unwrap();
+    assert_eq!(
+        detail.request().region,
+        ImageRegion {
+            x: 300,
+            y: 225,
+            width: 200,
+            height: 150
+        }
+    );
+    submit(&mut detail, 1);
+    assert_eq!(image.next_pass().unwrap(), None);
+    assert_eq!(fit.ensure_current(), Err(MediaError::Stale));
+    drop(fit);
+    drop(detail);
+    image.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn superseded_decode_keeps_bytes_and_cannot_poison_new_view() {
+    let (media, image) = ready().await;
+    let mut old = image.begin_frame(ImagePass::Fit).unwrap();
+    let old_request = old.request();
+    let held = media.snapshot().budget.decoded_bytes;
+    let cancel = old.cancellation();
+    let new = image.set_view(view(2.0)).unwrap();
+    assert!(new.generation > old_request.generation);
+    assert!(cancel.is_cancelled());
+    assert_eq!(media.snapshot().budget.decoded_bytes, held);
+    assert_eq!(media.snapshot().budget.in_flight, 1);
+    // A real decoder may fail after cancellation; captured generation is decisive.
+    old.failed(MediaError::Backend);
+    assert_eq!(image.snapshot().error, None);
+    assert_eq!(image.snapshot().generation, new.generation);
+    assert_eq!(media.snapshot().budget.in_flight, 0);
+    assert_eq!(media.snapshot().budget.decoded_bytes, held);
+    assert_eq!(old.ensure_current(), Err(MediaError::Stale));
+    let mut current = image.begin_frame(ImagePass::Fit).unwrap();
+    submit(&mut current, 0);
+    assert_eq!(
+        image.snapshot().submitted.unwrap().generation,
+        new.generation
+    );
+    drop(old);
+    drop(current);
+    image.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn exactly_two_resident_frames_including_cancelled_work() {
+    let (media, image) = ready().await;
+    let mut displayed = image.begin_frame(ImagePass::Fit).unwrap();
+    submit(&mut displayed, 0);
+    image.set_view(view(2.0)).unwrap();
+    let candidate = image.begin_frame(ImagePass::Fit).unwrap();
+    image.set_view(view(3.0)).unwrap();
+    assert!(candidate.cancellation().is_cancelled());
+    assert!(matches!(
+        image.begin_frame(ImagePass::Fit),
+        Err(MediaError::Busy)
+    ));
+    let before = media.snapshot().budget.decoded_bytes;
+    drop(candidate);
+    assert!(media.snapshot().budget.decoded_bytes < before);
+    let newest = image.begin_frame(ImagePass::Fit).unwrap();
+    drop(displayed);
+    drop(newest);
+    image.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn close_waits_for_candidate_and_retains_real_drain_failure() {
+    let (media, image) = ready().await;
+    let mut candidate = image.begin_frame(ImagePass::Fit).unwrap();
+    image.begin_close();
+    assert!(candidate.cancellation().is_cancelled());
+    assert_eq!(image.snapshot().phase, ImagePhase::Closing);
+    assert!(media.snapshot().budget.decoded_bytes > 0);
+    let mut close = Box::pin(image.close());
+    assert!(futures::poll!(close.as_mut()).is_pending());
+    candidate.failed(MediaError::Backend);
+    assert!(futures::poll!(close.as_mut()).is_pending());
+    drop(candidate);
+    assert_eq!(close.await, Err(MediaError::Backend));
+    assert_eq!(image.close().await, Err(MediaError::Backend));
+    assert_eq!(media.snapshot().budget.resources, 0);
+}
+
+#[tokio::test]
+async fn unsupported_capability_does_not_hide_a_later_real_close_failure() {
+    let (_, image) = ready().await;
+    let mut candidate = image.begin_frame(ImagePass::Fit).unwrap();
+    image.report_failure(image.snapshot().generation, MediaError::Unsupported);
+    image.begin_close();
+    candidate.failed(MediaError::Backend);
+    drop(candidate);
+    assert_eq!(image.close().await, Err(MediaError::Backend));
+    assert_eq!(image.snapshot().close_error, Some(MediaError::Backend));
+}
+
+#[tokio::test]
+async fn decoder_report_cannot_invent_submission_or_wrong_sized_output() {
+    let (_, image) = ready().await;
+    let mut candidate = image.begin_frame(ImagePass::Fit).unwrap();
+    assert_eq!(candidate.submitted(0), Err(MediaError::InvalidInput));
+    assert_eq!(
+        candidate.decoded(1, 1, None, 4),
+        Err(MediaError::InvalidInput)
+    );
+    assert_eq!(image.snapshot().submitted, None);
+    drop(candidate);
+    image.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn large_pixels_and_large_encoded_sources_require_explicit_derivation() {
+    for (width, height, size, reason) in [
+        (8192, 8192, 32, ImageDerivativeReason::WholeDecodeLimit),
+        (
+            1024,
+            768,
+            MAX_IMAGE_INPUT_BYTES + 1,
+            ImageDerivativeReason::EncodedInputLimit,
+        ),
+    ] {
+        let media = png(width, height, size);
+        let image = ImageSession::open(media.clone()).unwrap();
+        let state = image.probe().await.unwrap();
+        assert_eq!(state.phase, ImagePhase::DerivativeRequired);
+        let derivative = state.derivative.unwrap();
+        assert_eq!(derivative.reason, reason);
+        assert_eq!(derivative.original, state.source.identity);
+        assert_eq!(derivative.recipe_version, 1);
+        assert!(matches!(
+            image.reserve_input(),
+            Err(MediaError::Unsupported)
+        ));
+        assert!(matches!(
+            image.begin_frame(ImagePass::Fit),
+            Err(MediaError::Unsupported)
+        ));
+        assert_eq!(media.snapshot().budget.decoded_bytes, 0);
+        image.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn orientation_dimensions_must_match_real_header_axes() {
+    let media = png(640, 360, 32);
+    let image = ImageSession::open(media).unwrap();
+    image.probe().await.unwrap();
+    assert_eq!(
+        image.configure(ImageMetadata {
+            width: 360,
+            height: 641,
+            frame_count: 1,
+            loop_count: Some(1)
+        }),
+        Err(MediaError::InvalidInput)
+    );
+    image
+        .configure(ImageMetadata {
+            width: 360,
+            height: 640,
+            frame_count: 1,
+            loop_count: Some(1),
+        })
+        .unwrap();
+    image.set_view(view(1.0)).unwrap();
+    let work = image.begin_frame(ImagePass::Fit).unwrap();
+    assert_eq!(work.request().region.height, 640);
+    drop(work);
+    image.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn animation_timing_and_loop_count_stay_in_rust() {
+    let media = gif();
+    let image = ImageSession::open(media).unwrap();
+    image.probe().await.unwrap();
+    image
+        .configure(ImageMetadata {
+            width: 800,
+            height: 600,
+            frame_count: 3,
+            loop_count: Some(2),
+        })
+        .unwrap();
+    image.set_view(view(1.0)).unwrap();
+    image.set_animating(true).unwrap();
+    for index in 0..6 {
+        let mut work = image.begin_frame(ImagePass::Fit).unwrap();
+        assert_eq!(work.request().frame_index, index % 3);
+        let now = u64::from(index) * 80_000;
+        submit(&mut work, now);
+        assert!(!image.advance(now + 79_999).unwrap());
+        assert_eq!(image.advance(now + 80_000).unwrap(), index != 5);
+        drop(work);
+    }
+    assert!(!image.snapshot().animating);
+    image.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn pause_resume_and_invalid_view_do_not_create_a_catchup_queue() {
+    let media = gif();
+    let image = ImageSession::open(media).unwrap();
+    image.probe().await.unwrap();
+    image
+        .configure(ImageMetadata {
+            width: 800,
+            height: 600,
+            frame_count: 8,
+            loop_count: None,
+        })
+        .unwrap();
+    image.set_view(view(1.0)).unwrap();
+    let mut frame = image.begin_frame(ImagePass::Fit).unwrap();
+    submit(&mut frame, 0);
+    assert!(!image.advance(100_000_000).unwrap());
+    image.set_animating(true).unwrap();
+    assert!(!image.advance(100_000_000).unwrap());
+    assert!(image.advance(100_080_000).unwrap());
+    assert_eq!(image.snapshot().frame_index, 1);
+    assert!(!image.advance(u64::MAX).unwrap());
+    let generation = image.snapshot().generation;
+    assert!(
+        image
+            .set_view(ImageViewport {
+                zoom: f64::NAN,
+                ..view(1.0)
+            })
+            .is_err()
+    );
+    assert_eq!(image.snapshot().generation, generation);
+    drop(frame);
+    image.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn input_and_probe_allocations_remain_charged_until_disposal() {
+    let (media, image) = ready().await;
+    let mut input = image.reserve_input().unwrap();
+    let mut probe = image.reserve_probe_surface().unwrap();
+    input.finish().unwrap();
+    probe.finish().unwrap();
+    assert_eq!(media.snapshot().budget.in_flight, 0);
+    assert_eq!(media.snapshot().budget.resources, 2);
+    assert!(matches!(image.reserve_input(), Err(MediaError::Busy)));
+    image.begin_close();
+    let mut close = Box::pin(image.close());
+    assert!(futures::poll!(close.as_mut()).is_pending());
+    drop(input);
+    drop(probe);
+    close.await.unwrap();
+    assert_eq!(media.snapshot().budget.compressed_bytes, 0);
+    assert_eq!(media.snapshot().budget.decoded_bytes, 0);
+}

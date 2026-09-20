@@ -4,6 +4,7 @@
 
 mod backend;
 mod budget;
+pub mod images;
 mod io;
 mod session;
 mod source;

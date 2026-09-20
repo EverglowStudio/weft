@@ -1,0 +1,166 @@
+use super::*;
+use crate::ReadBuffer;
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use tiff::{
+    decoder::{ChunkType, Decoder},
+    tags::Tag,
+};
+
+const PROBE_BLOCK: usize = 64 * 1024;
+struct Chunk {
+    offset: u64,
+    buffer: ReadBuffer,
+}
+
+/// Synchronous metadata parsers request ranges through Read/Seek. A missing
+/// block stops parsing; the async owner fetches it through M01 and retries.
+/// No parser sees an entire file or an unbudgeted Vec of source bytes.
+struct ProbeReader<'a> {
+    chunks: &'a [Chunk],
+    size: u64,
+    position: u64,
+    missing: Option<u64>,
+}
+impl Read for ProbeReader<'_> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if output.is_empty() || self.position >= self.size {
+            return Ok(0);
+        }
+        if let Some(chunk) = self.chunks.iter().find(|chunk| {
+            self.position >= chunk.offset
+                && self.position < chunk.offset + chunk.buffer.len() as u64
+        }) {
+            let bytes = chunk
+                .buffer
+                .bytes()
+                .map_err(|_| io::Error::other("image source is no longer current"))?;
+            let offset = (self.position - chunk.offset) as usize;
+            let length = output.len().min(bytes.len() - offset);
+            output[..length].copy_from_slice(&bytes[offset..offset + length]);
+            self.position += length as u64;
+            return Ok(length);
+        }
+        self.missing = Some(self.position / PROBE_BLOCK as u64 * PROBE_BLOCK as u64);
+        Err(io::ErrorKind::WouldBlock.into())
+    }
+}
+impl Seek for ProbeReader<'_> {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        self.position = match from {
+            SeekFrom::Start(value) => Some(value),
+            SeekFrom::End(value) => self.size.checked_add_signed(value),
+            SeekFrom::Current(value) => self.position.checked_add_signed(value),
+        }
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        Ok(self.position)
+    }
+}
+
+pub(super) async fn header(
+    media: &MediaSession,
+    generation: u64,
+    size: u64,
+) -> MediaResult<Option<ImageHeader>> {
+    if size < 12 {
+        return Err(MediaError::Integrity);
+    }
+    let mut chunks = Vec::new();
+    let mut offset = 0;
+    let mut used = 0;
+    loop {
+        let length = (size - offset).min(PROBE_BLOCK as u64) as usize;
+        // None means specifically the metadata read budget was exhausted; an
+        // actual M01 admission Busy remains retryable, not a derivation request.
+        if used + length > IMAGE_PROBE_BYTES {
+            return Ok(None);
+        }
+        let buffer = media
+            .read_at(generation, offset, length, WorkPriority::Visible)?
+            .wait()
+            .await?;
+        used += length;
+        chunks.push(Chunk { offset, buffer });
+        let kind = imagesize::image_type(chunks[0].buffer.bytes()?)
+            .map_err(|_| MediaError::Unsupported)?;
+        let mut reader = ProbeReader {
+            chunks: &chunks,
+            size,
+            position: 0,
+            missing: None,
+        };
+        let result = parse(kind, &mut reader);
+        if let Some(missing) = reader.missing {
+            offset = missing;
+        } else {
+            return result.map(Some);
+        }
+    }
+}
+
+fn parse(kind: imagesize::ImageType, reader: &mut ProbeReader<'_>) -> MediaResult<ImageHeader> {
+    let format = match kind {
+        imagesize::ImageType::Png => ImageFormat::Png,
+        imagesize::ImageType::Jpeg => ImageFormat::Jpeg,
+        imagesize::ImageType::Gif => ImageFormat::Gif,
+        imagesize::ImageType::Tiff => ImageFormat::Tiff,
+        _ => return Err(MediaError::Unsupported),
+    };
+    let (stored_width, stored_height, layout) = if format == ImageFormat::Tiff {
+        tiff_header(reader)?
+    } else {
+        let dimensions = kind
+            .reader_size(&mut BufReader::new(reader))
+            .map_err(|_| MediaError::Integrity)?;
+        (
+            u32::try_from(dimensions.width).map_err(|_| MediaError::InvalidInput)?,
+            u32::try_from(dimensions.height).map_err(|_| MediaError::InvalidInput)?,
+            ImageLayout::WholeImage,
+        )
+    };
+    if stored_width == 0 || stored_height == 0 {
+        return Err(MediaError::Integrity);
+    }
+    Ok(ImageHeader {
+        format,
+        stored_width,
+        stored_height,
+        layout,
+    })
+}
+
+fn tiff_header(reader: &mut ProbeReader<'_>) -> MediaResult<(u32, u32, ImageLayout)> {
+    // Metadata only: never call read_image/read_chunk. The library keeps its
+    // default 1 MiB per-value IFD limit; parser scratch is separate from input.
+    let mut decoder = Decoder::new(reader).map_err(|_| MediaError::Integrity)?;
+    let (width, height) = decoder.dimensions().map_err(|_| MediaError::Integrity)?;
+    let layout = match decoder.get_chunk_type() {
+        ChunkType::Tile => match (
+            decoder.get_tag_u32(Tag::TileWidth),
+            decoder.get_tag_u32(Tag::TileLength),
+        ) {
+            (Ok(width), Ok(height)) if width > 0 && height > 0 => {
+                ImageLayout::Tiles { width, height }
+            }
+            _ => ImageLayout::Unknown,
+        },
+        ChunkType::Strip => decoder
+            .get_tag_u32(Tag::RowsPerStrip)
+            .map(|rows_per_strip| ImageLayout::Strips { rows_per_strip })
+            .unwrap_or(ImageLayout::Unknown),
+    };
+    Ok((width, height, layout))
+}
+
+pub(super) fn reason(header: &ImageHeader, size: u64) -> Option<ImageDerivativeReason> {
+    let large = u64::from(header.stored_width) * u64::from(header.stored_height) > MAX_IMAGE_PIXELS;
+    if (large || size > MAX_IMAGE_INPUT_BYTES) && matches!(header.layout, ImageLayout::Tiles { .. })
+    {
+        Some(ImageDerivativeReason::TileReaderRequired)
+    } else if large {
+        Some(ImageDerivativeReason::WholeDecodeLimit)
+    } else if size > MAX_IMAGE_INPUT_BYTES {
+        Some(ImageDerivativeReason::EncodedInputLimit)
+    } else {
+        None
+    }
+}
