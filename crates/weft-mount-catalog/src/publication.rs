@@ -1,0 +1,536 @@
+use crate::{
+    CatalogCursor, CatalogError, CatalogResult, CatalogStore, EntryStamp, MAX_PAGE, OccurrenceId,
+    PendingPublication, PublicationChange, PublicationIntent, PublicationReceipt,
+    SupersededPublication,
+    catalog::{hide, put},
+    entities::{entry, intent, mount},
+    graph, sql,
+};
+
+const MAX_PENDING: u64 = 1024;
+use sea_orm::{
+    ColumnTrait, Condition, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
+    Set, sea_query::Expr,
+};
+
+pub(crate) async fn checked(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    expected: EntryStamp,
+) -> CatalogResult<entry::Model> {
+    let row = sql::entry(tx, mount, expected.occurrence_id).await?;
+    if row.revision as u64 != expected.revision {
+        return Err(CatalogError::Conflict);
+    }
+    Ok(row)
+}
+
+pub(crate) async fn target(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    parent: OccurrenceId,
+    name: &str,
+    source: Option<OccurrenceId>,
+    expected: Option<EntryStamp>,
+) -> CatalogResult<Option<entry::Model>> {
+    let actual = sql::named(tx, mount, parent, name)
+        .await?
+        .filter(|row| Some(OccurrenceId(row.occurrence_id as u64)) != source);
+    match (&actual, expected) {
+        (None, None) => Ok(actual),
+        (Some(row), Some(expected))
+            if row.occurrence_id as u64 == expected.occurrence_id.0
+                && row.revision as u64 == expected.revision =>
+        {
+            Ok(actual)
+        }
+        _ => Err(CatalogError::Conflict),
+    }
+}
+
+async fn preconditions(tx: &DatabaseTransaction, value: &PublicationIntent) -> CatalogResult<()> {
+    match &value.change {
+        PublicationChange::Remove { expected } => {
+            let row = checked(tx, &value.mount_id, *expected).await?;
+            if row.live_name.is_none() || expected.occurrence_id == OccurrenceId::ROOT {
+                return Err(CatalogError::Conflict);
+            }
+        }
+        PublicationChange::Put {
+            expected,
+            desired,
+            replace,
+        } => {
+            let chain = graph::ancestors(tx, &value.mount_id, desired.parent).await?;
+            if let Some(expected) = expected {
+                let old = checked(tx, &value.mount_id, *expected).await?;
+                if old.entry_id.as_deref() != Some(&desired.entry_id)
+                    || old.canonical_item_id != desired.canonical_item_id
+                    || chain
+                        .iter()
+                        .any(|parent| parent.occurrence_id == old.occurrence_id)
+                {
+                    return Err(CatalogError::Conflict);
+                }
+            }
+            if let Some(old) =
+                sql::occurrence(tx, &value.mount_id, desired.parent, &desired.entry_id).await?
+                && expected.map(|v| v.occurrence_id.0) != Some(old.occurrence_id as u64)
+            {
+                return Err(CatalogError::Conflict);
+            }
+            target(
+                tx,
+                &value.mount_id,
+                desired.parent,
+                &desired.name,
+                expected.map(|v| v.occurrence_id),
+                *replace,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn prepare_in_transaction(
+    tx: &DatabaseTransaction,
+    value: &PublicationIntent,
+) -> CatalogResult<PendingPublication> {
+    sql::uuid(&value.operation_id)?;
+    sql::uuid(&value.mount_id)?;
+    sql::uuid(&value.cursor.epoch)?;
+    let payload = sql::encode(value)?;
+    if let Some(old) =
+        intent::Entity::find_by_id((value.mount_id.clone(), value.operation_id.clone()))
+            .one(tx)
+            .await?
+    {
+        if old.payload != payload {
+            return Err(CatalogError::Conflict);
+        }
+        return pending(old);
+    }
+    let mount = sql::mount(tx, &value.mount_id).await?;
+    let current = graph::cursor(tx, &sql::space(&mount)).await?;
+    if value.cursor.epoch != mount.epoch
+        || value.cursor.epoch != current.epoch
+        || value.cursor.through < mount.through as u64
+        || value.cursor.through > current.through
+    {
+        return Err(CatalogError::Conflict);
+    }
+    preconditions(tx, value).await?;
+    let (source, parent, name) = match &value.change {
+        PublicationChange::Put {
+            expected, desired, ..
+        } => {
+            let parent = sql::entry(tx, &value.mount_id, desired.parent).await?;
+            let graph = graph::edge(
+                tx,
+                &sql::space(&mount),
+                &parent.canonical_item_id,
+                &desired.entry_id,
+            )
+            .await?
+            .ok_or(CatalogError::Conflict)?;
+            if graph::desired(tx, &mount, &parent, &graph).await? != *desired {
+                return Err(CatalogError::Conflict);
+            }
+            (
+                expected
+                    .map(|v| sql::number(v.occurrence_id.0))
+                    .transpose()?,
+                parent.occurrence_id,
+                desired.name.clone(),
+            )
+        }
+        PublicationChange::Remove { expected } => {
+            let row = sql::entry(tx, &value.mount_id, expected.occurrence_id).await?;
+            let parent = sql::entry(tx, &value.mount_id, OccurrenceId(row.parent as u64)).await?;
+            if graph::edge(
+                tx,
+                &sql::space(&mount),
+                &parent.canonical_item_id,
+                row.entry_id.as_deref().ok_or(CatalogError::Invalid)?,
+            )
+            .await?
+            .is_some()
+            {
+                return Err(CatalogError::Conflict);
+            }
+            (Some(row.occurrence_id), row.parent, row.name)
+        }
+    };
+    let conflict = Condition::any().add(
+        Condition::all()
+            .add(intent::Column::TargetParent.eq(parent))
+            .add(intent::Column::TargetName.eq(&name)),
+    );
+    let conflict = if let Some(source) = source {
+        conflict.add(intent::Column::SourceOccurrenceId.eq(source))
+    } else {
+        conflict
+    };
+    if intent::Entity::find()
+        .filter(intent::Column::MountId.eq(&value.mount_id))
+        .filter(intent::Column::Settled.eq(false))
+        .filter(intent::Column::SupersededBy.is_null())
+        .filter(conflict)
+        .one(tx)
+        .await?
+        .is_some()
+    {
+        return Err(CatalogError::Conflict);
+    }
+    // Unsettled supersession ancestors still consume admission capacity.
+    let count = intent::Entity::find()
+        .filter(intent::Column::MountId.eq(&value.mount_id))
+        .filter(intent::Column::Settled.eq(false))
+        .select_only()
+        .column(intent::Column::OperationId)
+        .limit(MAX_PENDING)
+        .into_tuple::<String>()
+        .all(tx)
+        .await?
+        .len();
+    if count >= MAX_PENDING as usize {
+        return Err(CatalogError::Capacity);
+    }
+    let model = intent::ActiveModel {
+        mount_id: Set(value.mount_id.clone()),
+        operation_id: Set(value.operation_id.clone()),
+        epoch: Set(value.cursor.epoch.clone()),
+        through: Set(sql::number(value.cursor.through)?),
+        source_occurrence_id: Set(source),
+        target_parent: Set(parent),
+        target_name: Set(name),
+        settled: Set(false),
+        superseded_by: Set(None),
+        payload: Set(payload),
+        receipt: Set(None),
+    };
+    intent::Entity::insert(model).exec(tx).await?;
+    Ok(PendingPublication {
+        intent: value.clone(),
+        receipt: None,
+        superseded: None,
+    })
+}
+
+impl CatalogStore {
+    /// Durable preparation returns before P16 issues a syscall. It never marks
+    /// OS visibility or the graph journal cursor as applied.
+    pub async fn prepare(&self, value: &PublicationIntent) -> CatalogResult<PendingPublication> {
+        let tx = self.begin().await?;
+        let result = prepare_in_transaction(&tx, value).await;
+        sql::finish(tx, result).await
+    }
+
+    /// P16 must first drain the obsolete syscall/callback and reconcile the
+    /// actual OS namespace to the replacement's exact catalog preconditions.
+    /// This reserves a fresh successor; it does not claim either syscall was
+    /// applied. The entire chain blocks the cursor until a real successor
+    /// callback commits. Late callbacks for the obsolete operation conflict.
+    pub async fn supersede(
+        &self,
+        original: &PublicationIntent,
+        replacement: &PublicationIntent,
+    ) -> CatalogResult<PendingPublication> {
+        sql::uuid(&original.operation_id)?;
+        sql::uuid(&original.mount_id)?;
+        sql::uuid(&original.cursor.epoch)?;
+        if original.mount_id != replacement.mount_id
+            || original.cursor.epoch != replacement.cursor.epoch
+            || original.operation_id == replacement.operation_id
+            || replacement.cursor.through < original.cursor.through
+            || !same_subject(&original.change, &replacement.change)
+        {
+            return Err(CatalogError::Conflict);
+        }
+        let tx = self.begin().await?;
+        let result = async {
+            let row = intent::Entity::find_by_id((
+                original.mount_id.clone(),
+                original.operation_id.clone(),
+            ))
+            .one(&tx)
+            .await?
+            .ok_or(CatalogError::Conflict)?;
+            if row.payload != sql::encode(original)? {
+                return Err(CatalogError::Conflict);
+            }
+            if let Some(successor) = row.superseded_by {
+                if successor != replacement.operation_id {
+                    return Err(CatalogError::Conflict);
+                }
+                return prepare_in_transaction(&tx, replacement).await;
+            }
+            if row.settled
+                || intent::Entity::find_by_id((
+                    replacement.mount_id.clone(),
+                    replacement.operation_id.clone(),
+                ))
+                .one(&tx)
+                .await?
+                .is_some()
+            {
+                return Err(CatalogError::Conflict);
+            }
+            // Supersession is for stale catalog preconditions, never an API for
+            // dismissing a still-applicable operation without its callback.
+            match preconditions(&tx, original).await {
+                Err(
+                    CatalogError::Conflict | CatalogError::NotFound | CatalogError::NotDirectory,
+                ) => {}
+                Err(error) => return Err(error),
+                Ok(()) => return Err(CatalogError::Conflict),
+            }
+            intent::Entity::update_many()
+                .col_expr(
+                    intent::Column::SupersededBy,
+                    Expr::val(replacement.operation_id.clone()),
+                )
+                .filter(intent::Column::MountId.eq(&original.mount_id))
+                .filter(intent::Column::OperationId.eq(&original.operation_id))
+                .exec(&tx)
+                .await?;
+            prepare_in_transaction(&tx, replacement).await
+        }
+        .await;
+        sql::finish(tx, result).await
+    }
+
+    /// The real OS callback calls this; a successful syscall return alone must
+    /// not call it. Retries return the exact durable receipt without graph echo.
+    pub async fn apply(&self, mount: &str, operation: &str) -> CatalogResult<PublicationReceipt> {
+        sql::uuid(mount)?;
+        sql::uuid(operation)?;
+        let tx = self.begin().await?;
+        let result = async {
+            let row = intent::Entity::find_by_id((mount.to_owned(), operation.to_owned()))
+                .one(&tx)
+                .await?
+                .ok_or(CatalogError::NotFound)?;
+            if row.superseded_by.is_some() {
+                return Err(CatalogError::Conflict);
+            }
+            if let Some(receipt) = row.receipt {
+                return sql::decode(&receipt);
+            }
+            let value: PublicationIntent = sql::decode(&row.payload)?;
+            preconditions(&tx, &value).await?;
+            let (occurrence_id, revision) = match &value.change {
+                PublicationChange::Remove { expected } => (
+                    expected.occurrence_id,
+                    hide(&tx, mount, expected.occurrence_id).await?,
+                ),
+                PublicationChange::Put {
+                    expected,
+                    desired,
+                    replace,
+                } => {
+                    if let Some(target) = replace {
+                        hide(&tx, mount, target.occurrence_id).await?;
+                    }
+                    let entry =
+                        put(&tx, mount, expected.map(|v| v.occurrence_id), desired, true).await?;
+                    (entry.occurrence_id, entry.revision)
+                }
+            };
+            let applied = sql::entry(&tx, mount, occurrence_id).await?;
+            let receipt = PublicationReceipt {
+                operation_id: operation.into(),
+                occurrence_id,
+                file_id: crate::FileId(applied.file_id as u64),
+                catalog_revision: revision,
+            };
+            intent::Entity::update_many()
+                .col_expr(intent::Column::Settled, Expr::val(true))
+                .col_expr(intent::Column::Receipt, Expr::val(sql::encode(&receipt)?))
+                .filter(intent::Column::MountId.eq(mount))
+                .filter(intent::Column::OperationId.eq(operation))
+                .exec(&tx)
+                .await?;
+            settle_ancestors(&tx, mount, &receipt).await?;
+            Ok(receipt)
+        }
+        .await;
+        sql::finish(tx, result).await
+    }
+
+    pub async fn publication(
+        &self,
+        mount: &str,
+        operation: &str,
+    ) -> CatalogResult<Option<PendingPublication>> {
+        sql::uuid(mount)?;
+        sql::uuid(operation)?;
+        intent::Entity::find_by_id((mount.to_owned(), operation.to_owned()))
+            .one(&self.connection)
+            .await?
+            .map(pending)
+            .transpose()
+    }
+
+    pub async fn pending(
+        &self,
+        mount: &str,
+        after: &str,
+        limit: u32,
+    ) -> CatalogResult<Vec<PendingPublication>> {
+        sql::uuid(mount)?;
+        if !after.is_empty() {
+            sql::uuid(after)?;
+        }
+        if !(1..=MAX_PAGE).contains(&limit) {
+            return Err(CatalogError::Invalid);
+        }
+        intent::Entity::find()
+            .filter(intent::Column::MountId.eq(mount))
+            .filter(intent::Column::Settled.eq(false))
+            .filter(intent::Column::SupersededBy.is_null())
+            .filter(intent::Column::OperationId.gt(after))
+            .order_by_asc(intent::Column::OperationId)
+            .limit(u64::from(limit))
+            .all(&self.connection)
+            .await?
+            .into_iter()
+            .map(pending)
+            .collect()
+    }
+
+    /// Advance only after all prepared callbacks through this position have
+    /// durable receipts. Epoch changes require explicit P16 reconciliation.
+    pub async fn advance_cursor(
+        &self,
+        mount_id: &str,
+        expected: &CatalogCursor,
+        next: &CatalogCursor,
+    ) -> CatalogResult<()> {
+        let tx = self.begin().await?;
+        let result = async {
+            let row = sql::mount(&tx, mount_id).await?;
+            let current = graph::cursor(&tx, &sql::space(&row)).await?;
+            if row.epoch != expected.epoch
+                || row.through as u64 != expected.through
+                || next.epoch != expected.epoch
+                || next.through < expected.through
+                || next.epoch != current.epoch
+                || next.through > current.through
+            {
+                return Err(CatalogError::Conflict);
+            }
+            if intent::Entity::find()
+                .filter(intent::Column::MountId.eq(mount_id))
+                .filter(intent::Column::Settled.eq(false))
+                .filter(intent::Column::Through.lte(sql::number(next.through)?))
+                .one(&tx)
+                .await?
+                .is_some()
+            {
+                return Err(CatalogError::Conflict);
+            }
+            mount::Entity::update_many()
+                .col_expr(
+                    mount::Column::Through,
+                    Expr::val(sql::number(next.through)?),
+                )
+                .filter(mount::Column::MountId.eq(mount_id))
+                .exec(&tx)
+                .await?;
+            Ok(())
+        }
+        .await;
+        sql::finish(tx, result).await
+    }
+}
+
+fn pending(row: intent::Model) -> CatalogResult<PendingPublication> {
+    if row.settled != row.receipt.is_some() {
+        return Err(CatalogError::Schema);
+    }
+    let receipt: Option<PublicationReceipt> =
+        row.receipt.as_deref().map(sql::decode).transpose()?;
+    let (receipt, superseded) = match row.superseded_by {
+        Some(replacement_operation_id) => (
+            None,
+            Some(SupersededPublication {
+                replacement_operation_id,
+                settled_by: receipt,
+            }),
+        ),
+        None => {
+            if receipt
+                .as_ref()
+                .is_some_and(|receipt| receipt.operation_id != row.operation_id)
+            {
+                return Err(CatalogError::Schema);
+            }
+            (receipt, None)
+        }
+    };
+    Ok(PendingPublication {
+        intent: sql::decode(&row.payload)?,
+        receipt,
+        superseded,
+    })
+}
+
+fn same_subject(old: &PublicationChange, new: &PublicationChange) -> bool {
+    use PublicationChange::{Put, Remove};
+    match (old, new) {
+        (
+            Put {
+                expected: None,
+                desired: old,
+                ..
+            },
+            Put { desired: new, .. },
+        ) => old.entry_id == new.entry_id && old.canonical_item_id == new.canonical_item_id,
+        (
+            Put {
+                expected: Some(old),
+                ..
+            }
+            | Remove { expected: old },
+            Put {
+                expected: Some(new),
+                ..
+            }
+            | Remove { expected: new },
+        ) => old.occurrence_id == new.occurrence_id,
+        _ => false,
+    }
+}
+
+async fn settle_ancestors(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    receipt: &PublicationReceipt,
+) -> CatalogResult<()> {
+    let encoded = sql::encode(receipt)?;
+    let mut successor = receipt.operation_id.clone();
+    for _ in 0..MAX_PENDING {
+        let Some(row) = intent::Entity::find()
+            .filter(intent::Column::MountId.eq(mount))
+            .filter(intent::Column::SupersededBy.eq(&successor))
+            .one(tx)
+            .await?
+        else {
+            return Ok(());
+        };
+        if row.settled && row.receipt.as_deref() != Some(encoded.as_str()) {
+            return Err(CatalogError::Conflict);
+        }
+        intent::Entity::update_many()
+            .col_expr(intent::Column::Settled, Expr::val(true))
+            .col_expr(intent::Column::Receipt, Expr::val(encoded.clone()))
+            .filter(intent::Column::MountId.eq(mount))
+            .filter(intent::Column::OperationId.eq(&row.operation_id))
+            .exec(tx)
+            .await?;
+        successor = row.operation_id;
+    }
+    Err(CatalogError::Capacity)
+}

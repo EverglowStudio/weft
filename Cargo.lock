@@ -4555,6 +4555,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "weft-mount-catalog"
+version = "0.1.0"
+dependencies = [
+ "sea-orm",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "unicode-normalization",
+ "uuid",
+ "weft-core",
+ "weft-storage",
+]
+
+[[package]]
 name = "weft-plugin-host"
 version = "0.1.0"
 dependencies = [

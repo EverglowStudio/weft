@@ -1,0 +1,206 @@
+use serde::{Deserialize, Serialize};
+use weft_storage::items::{ItemFile, ItemSpaceKey};
+
+pub const MAX_PAGE: u32 = 128;
+pub const MAX_DEPTH: usize = 256;
+pub const MAX_NAME_BYTES: usize = 255;
+
+/// A durable, mount-local path occurrence. Never a graph UUID or a cookie.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct OccurrenceId(pub u64);
+
+impl OccurrenceId {
+    pub const ROOT: Self = Self(2);
+}
+
+/// Ordinary file aliases of one canonical UUID share this inode identity.
+/// Directories and cycle links have one identity per path occurrence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct FileId(pub u64);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileSnapshot {
+    pub file_id: FileId,
+    pub canonical_item_id: String,
+    pub file: ItemFile,
+    pub content_revision: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountConfig {
+    pub mount_id: String,
+    pub space: ItemSpaceKey,
+    /// One canonical folder is the root; its outgoing edges can span all shards.
+    pub root_item_id: String,
+    /// Bounds visited occurrences, not the authoritative graph's Item count.
+    /// Durable IDs are never evicted or reused to make room.
+    pub max_realized_entries: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EntryKind {
+    Directory,
+    File,
+    CycleLink,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub occurrence_id: OccurrenceId,
+    pub file_id: FileId,
+    pub parent: OccurrenceId,
+    pub entry_id: Option<String>,
+    pub canonical_item_id: String,
+    pub name: String,
+    pub kind: EntryKind,
+    pub file: Option<ItemFile>,
+    /// Relative to this occurrence's parent. A cycle link never expands.
+    pub link_target: Option<String>,
+    pub revision: u64,
+    /// Shared immutable content revision, independent of path rename/unlink.
+    pub content_revision: Option<u64>,
+    pub present: bool,
+}
+
+impl Entry {
+    pub fn stamp(&self) -> EntryStamp {
+        EntryStamp {
+            occurrence_id: self.occurrence_id,
+            revision: self.revision,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntryStamp {
+    pub occurrence_id: OccurrenceId,
+    pub revision: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectoryPage {
+    pub entries: Vec<Entry>,
+    /// Opaque keyset cursor bound to the mount and parent occurrence.
+    pub through: String,
+    pub has_more: bool,
+}
+
+/// A bounded current graph DTO. It is not an applied OS receipt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesiredEntry {
+    pub parent: OccurrenceId,
+    pub entry_id: String,
+    pub canonical_item_id: String,
+    pub name: String,
+    pub kind: EntryKind,
+    pub file: Option<ItemFile>,
+    pub link_target: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogCursor {
+    pub epoch: String,
+    pub through: u64,
+}
+
+/// One realized occurrence per syscall/receipt. P16 plans all affected
+/// occurrences by bounded queries, including aliases of the same graph edge.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PublicationChange {
+    Put {
+        /// None creates an occurrence; Some preserves that OccurrenceId (also on move).
+        expected: Option<EntryStamp>,
+        desired: DesiredEntry,
+        /// Exact destination precondition, including expected absence.
+        replace: Option<EntryStamp>,
+    },
+    Remove {
+        expected: EntryStamp,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicationIntent {
+    pub operation_id: String,
+    pub mount_id: String,
+    pub cursor: CatalogCursor,
+    pub change: PublicationChange,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicationReceipt {
+    pub operation_id: String,
+    pub occurrence_id: OccurrenceId,
+    pub file_id: FileId,
+    pub catalog_revision: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingPublication {
+    pub intent: PublicationIntent,
+    /// Receipt for this operation only; a superseded operation never has one.
+    pub receipt: Option<PublicationReceipt>,
+    pub superseded: Option<SupersededPublication>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SupersededPublication {
+    pub replacement_operation_id: String,
+    /// The actual terminal successor's callback receipt, never an invented
+    /// receipt for the obsolete operation. None still blocks cursor advance.
+    pub settled_by: Option<PublicationReceipt>,
+}
+
+/// P15 calls the catalog hook BEFORE SetFile in the same transaction, after
+/// durable bytes exist. P15 owns SetFile, Ready, dirty and pending publication.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileCommit {
+    pub space: ItemSpaceKey,
+    pub operation_id: String,
+    pub canonical_item_id: String,
+    pub expected_file: ItemFile,
+    pub new_file: ItemFile,
+    pub dirty_session_id: String,
+    pub durable_revision: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileReceipt {
+    pub operation_id: String,
+    pub canonical_item_id: String,
+    pub file: ItemFile,
+    pub catalog_revision: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ActiveStats {
+    pub entries: usize,
+    pub leases: usize,
+    pub peak_entries: usize,
+    pub closed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameEntry {
+    pub operation_id: String,
+    pub mount_id: String,
+    pub source: EntryStamp,
+    pub destination_parent: OccurrenceId,
+    pub name: String,
+    /// None means absent, never an unchecked overwrite.
+    pub replace: Option<EntryStamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnlinkEntry {
+    pub operation_id: String,
+    pub mount_id: String,
+    pub expected: EntryStamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MutationReceipt {
+    pub operation_id: String,
+    pub entry: Entry,
+    pub graph_receipt: weft_storage::items::ItemBatchReceipt,
+}
