@@ -1,0 +1,36 @@
+[package]
+name = "weft-archive"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Uses the host's libarchive ABI; unavailable on WASM. No bundled C build.
+native-libarchive = []
+
+[dependencies]
+weft-media = { path = "../weft-media" }
+weft-core = { path = "../weft-core" }
+bytes.workspace = true
+futures.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+async-stream = "0.3"
+blake3 = "1"
+crc32fast = "1.5"
+rc-zip = { version = "=5.4.1", default-features = false, features = ["deflate"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+zip = { version = "=8.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+serde_json = "1"
+sha2 = "0.10"
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }

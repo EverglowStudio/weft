@@ -13,6 +13,7 @@ This repository contains the shared runtime extracted from the running `weft-dem
 | `crates/weft-core` | Typed clients, database ownership, direct calls, Connect dispatch and byte/HTTP transports, subscriptions, cancellation, peer synchronization, and bounded file transfer. |
 | `crates/weft-ui` | Item document editing sessions and typed state streams, plus common connection phases and UI errors. |
 | `crates/weft-media` | Pinned media byte sources, typed desired/observed state, generation invalidation, bounded work/resources, and explicit close; platform decoders and presentation remain host responsibilities. |
+| `crates/weft-archive` | Bounded CBZ/ZIP page sources, optional native libarchive RAR/7z replay, stable entry identities, reading windows and encoded-page caching over media resource leases. |
 | `crates/weft-plugin-sdk` | Independent plugin protocol, provider trait, bounded Connect/UDS transport and instance-bound call leases; no product storage. |
 | `crates/weft-plugin-host` | Native plugin process supervision, bounded scheduling, attempt fencing and streamed delivery. |
 | `crates/weft-route-client` | Native explicit direct/proxy transports that consume route leases; no ambient proxy fallback. |
@@ -52,6 +53,8 @@ Weft owns three gitlink-pinned fork submodules, excluded from its platform Cargo
 The selected Weft revision's gitlinks are the version locks; final E03 revisions are recorded with its validation evidence.
 
 The [media session API](crates/weft-media/README.md) uses the native P08 `FileReader` for real verified, pinned reads and a byte-only source trait for WASM hosts. Rust owns media intent, backend observations, generations, cancellation and resource accounting. Decoder, rendering and seamless ticket-renewal capability remain pending actual platform validation; synthetic event contract tests do not prove playback.
+
+The [archive page API](crates/weft-archive/README.md) supplies one versioned `MediaSource` per encoded image for M08. It validates archive structure and checksums without claiming image decoding or presentation. Its README records format restrictions, budget scope, public fixture provenance and the integration owner's validation commands.
 
 Standalone builds use relative path dependencies. Fixed Git consumers resolve the platform and nested fork packages from the same full Weft revision. Connect uses Tokio timers on native targets and gloo-timers directly on WASM, without depending on UniFFI; the original UniFFI URL root patch is no longer needed. Binding generation must use the resolved platform's fork, keeping runtime, macros, generator, and generated host on one source. The UniFFI generator uses resolved package sources, removes Cargo's revision query from repository URLs, and pins host dependencies to the full resolved commit. No demo checkout is required to build Weft.
 
