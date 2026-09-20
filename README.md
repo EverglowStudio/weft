@@ -11,6 +11,10 @@ This repository contains the shared runtime extracted from the running `weft-dem
 | `crates/weft-storage` | SeaORM persistence for native SQLite/PostgreSQL and browser OPFS SQLite, platform identity, graph Items and independent Loro bodies, SQL projections, receipts, jobs, pairings, and opaque relay delivery. |
 | `crates/weft-ingest` | Native durable provider ingestion: fenced jobs, bounded disk staging, verified CAS and transactional Item/Ready publication. See its [API and recovery contract](crates/weft-ingest/README.md). |
 | `crates/weft-file-host` | Native local-library owner combining strict open-existing validation, CAS, plugins, ingest completion notifications, bounded pinned reads and owned shutdown. See its [lifetime contract](crates/weft-file-host/README.md). |
+| `crates/weft-mount-catalog` | Node-local lazy graph projection, stable file/occurrence identities, staged native publication and exact callback receipts. |
+| `crates/weft-file-cache` | Bounded random reads over pinned local or remote immutable file snapshots. |
+| `crates/weft-writeback` | Durable writable staging, single-pass CAS sealing and fenced transactional file publication. |
+| `crates/weft-mount-publisher` | Owned native syscalls and callback/reply draining over bounded catalog reconciliation. Production FSKit composition remains a host responsibility. |
 | `crates/weft-core` | Typed clients, database ownership, direct calls, Connect dispatch and byte/HTTP transports, subscriptions, cancellation, peer synchronization, and bounded file transfer. |
 | `crates/weft-ui` | Item document editing sessions and typed state streams, plus common connection phases and UI errors. |
 | `crates/weft-media` | Pinned media byte sources, typed desired/observed state, generation invalidation, bounded work/resources, and explicit close; platform decoders and presentation remain host responsibilities. |

@@ -135,7 +135,7 @@ pub(crate) async fn occurrence(
     Ok(entry::Entity::find()
         .filter(entry::Column::MountId.eq(mount))
         .filter(entry::Column::Parent.eq(number(parent.0)?))
-        .filter(entry::Column::EntryId.eq(edge))
+        .filter(entry::Column::BoundEntryId.eq(edge))
         .one(db)
         .await?)
 }

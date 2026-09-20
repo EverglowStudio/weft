@@ -4,10 +4,10 @@ use crate::{
     SupersededPublication,
     catalog::{hide, put},
     entities::{entry, intent, mount},
-    graph, sql,
+    graph, sql, staging,
 };
 
-const MAX_PENDING: u64 = 1024;
+pub(crate) const MAX_PENDING: u64 = 1024;
 use sea_orm::{
     ColumnTrait, Condition, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
     Set, sea_query::Expr,
@@ -48,52 +48,102 @@ pub(crate) async fn target(
     }
 }
 
-async fn preconditions(tx: &DatabaseTransaction, value: &PublicationIntent) -> CatalogResult<()> {
-    match &value.change {
-        PublicationChange::Remove { expected } => {
-            let row = checked(tx, &value.mount_id, *expected).await?;
-            if row.live_name.is_none() || expected.occurrence_id == OccurrenceId::ROOT {
-                return Err(CatalogError::Conflict);
-            }
-        }
+pub(crate) fn placement(
+    change: &PublicationChange,
+) -> Option<(Option<EntryStamp>, &crate::DesiredEntry, Option<EntryStamp>)> {
+    match change {
         PublicationChange::Put {
             expected,
             desired,
             replace,
-        } => {
-            let chain = graph::ancestors(tx, &value.mount_id, desired.parent).await?;
-            if let Some(expected) = expected {
-                let old = checked(tx, &value.mount_id, *expected).await?;
-                if old.entry_id.as_deref() != Some(&desired.entry_id)
-                    || old.canonical_item_id != desired.canonical_item_id
-                    || chain
-                        .iter()
-                        .any(|parent| parent.occurrence_id == old.occurrence_id)
-                {
-                    return Err(CatalogError::Conflict);
-                }
-            }
-            if let Some(old) =
-                sql::occurrence(tx, &value.mount_id, desired.parent, &desired.entry_id).await?
-                && expected.map(|v| v.occurrence_id.0) != Some(old.occurrence_id as u64)
+        } => Some((*expected, desired, *replace)),
+        PublicationChange::Reproject {
+            expected,
+            desired,
+            replace,
+        } => Some((Some(*expected), desired, *replace)),
+        PublicationChange::Remove { .. } => None,
+    }
+}
+
+pub(crate) async fn preconditions(
+    tx: &DatabaseTransaction,
+    value: &PublicationIntent,
+) -> CatalogResult<()> {
+    if let Some((expected, desired, replace)) = placement(&value.change) {
+        let chain = graph::ancestors(tx, &value.mount_id, desired.parent).await?;
+        if let Some(expected) = expected {
+            let old = checked(tx, &value.mount_id, expected).await?;
+            if old.reserved
+                || old.bound_entry_id.as_deref() != Some(&desired.entry_id)
+                || old.canonical_item_id != desired.canonical_item_id
+                || chain
+                    .iter()
+                    .any(|parent| parent.occurrence_id == old.occurrence_id)
             {
                 return Err(CatalogError::Conflict);
             }
-            target(
-                tx,
-                &value.mount_id,
-                desired.parent,
-                &desired.name,
-                expected.map(|v| v.occurrence_id),
-                *replace,
-            )
-            .await?;
+            let old = sql::snapshot(&old)?;
+            let reproject = matches!(value.change, PublicationChange::Reproject { .. });
+            if reproject != (old.kind != desired.kind || old.link_target != desired.link_target)
+                || (reproject
+                    && (old.kind == crate::EntryKind::File
+                        || desired.kind == crate::EntryKind::File))
+            {
+                return Err(CatalogError::Conflict);
+            }
+        }
+        if let Some(old) =
+            sql::occurrence(tx, &value.mount_id, desired.parent, &desired.entry_id).await?
+            && expected.map(|v| v.occurrence_id.0) != Some(old.occurrence_id as u64)
+        {
+            return Err(CatalogError::Conflict);
+        }
+        target(
+            tx,
+            &value.mount_id,
+            desired.parent,
+            &desired.name,
+            expected.map(|v| v.occurrence_id),
+            replace,
+        )
+        .await?;
+    } else if let PublicationChange::Remove { expected } = &value.change {
+        let row = checked(tx, &value.mount_id, *expected).await?;
+        if row.reserved || row.live_name.is_none() || expected.occurrence_id == OccurrenceId::ROOT {
+            return Err(CatalogError::Conflict);
         }
     }
     Ok(())
 }
 
-async fn prepare_in_transaction(
+// Also used by the legacy unstaged callback, so a previously prepared intent
+// cannot bypass an overlay created before that callback eventually arrives.
+async fn overlay_guard(tx: &DatabaseTransaction, value: &PublicationIntent) -> CatalogResult<()> {
+    if let Some((expected, desired, replace)) = placement(&value.change) {
+        for stamp in [expected, replace].into_iter().flatten() {
+            staging::guard_entry(tx, &value.mount_id, stamp.occurrence_id).await?;
+        }
+        let chain = graph::ancestors(tx, &value.mount_id, desired.parent).await?;
+        if staging::subtree_barrier(tx, &value.mount_id, &chain).await?
+            || staging::blocks(
+                tx,
+                &value.mount_id,
+                desired.parent,
+                &desired.name,
+                &desired.entry_id,
+            )
+            .await?
+        {
+            return Err(CatalogError::Conflict);
+        }
+    } else if let PublicationChange::Remove { expected } = &value.change {
+        staging::guard_entry(tx, &value.mount_id, expected.occurrence_id).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn prepare_in_transaction(
     tx: &DatabaseTransaction,
     value: &PublicationIntent,
 ) -> CatalogResult<PendingPublication> {
@@ -121,46 +171,35 @@ async fn prepare_in_transaction(
         return Err(CatalogError::Conflict);
     }
     preconditions(tx, value).await?;
-    let (source, parent, name) = match &value.change {
-        PublicationChange::Put {
-            expected, desired, ..
-        } => {
-            let parent = sql::entry(tx, &value.mount_id, desired.parent).await?;
-            let graph = graph::edge(
-                tx,
-                &sql::space(&mount),
-                &parent.canonical_item_id,
-                &desired.entry_id,
-            )
-            .await?
-            .ok_or(CatalogError::Conflict)?;
-            if graph::desired(tx, &mount, &parent, &graph).await? != *desired {
-                return Err(CatalogError::Conflict);
-            }
-            (
-                expected
-                    .map(|v| sql::number(v.occurrence_id.0))
-                    .transpose()?,
-                parent.occurrence_id,
-                desired.name.clone(),
-            )
+    overlay_guard(tx, value).await?;
+    let (source, parent, name) = if let Some((expected, desired, _)) = placement(&value.change) {
+        let parent = sql::entry(tx, &value.mount_id, desired.parent).await?;
+        let graph = graph::edge(
+            tx,
+            &sql::space(&mount),
+            &parent.canonical_item_id,
+            &desired.entry_id,
+        )
+        .await?
+        .ok_or(CatalogError::Conflict)?;
+        if graph::desired(tx, &mount, &parent, &graph).await? != *desired {
+            return Err(CatalogError::Conflict);
         }
-        PublicationChange::Remove { expected } => {
-            let row = sql::entry(tx, &value.mount_id, expected.occurrence_id).await?;
-            let parent = sql::entry(tx, &value.mount_id, OccurrenceId(row.parent as u64)).await?;
-            if graph::edge(
-                tx,
-                &sql::space(&mount),
-                &parent.canonical_item_id,
-                row.entry_id.as_deref().ok_or(CatalogError::Invalid)?,
-            )
-            .await?
-            .is_some()
-            {
-                return Err(CatalogError::Conflict);
-            }
-            (Some(row.occurrence_id), row.parent, row.name)
+        (
+            expected
+                .map(|v| sql::number(v.occurrence_id.0))
+                .transpose()?,
+            parent.occurrence_id,
+            desired.name.clone(),
+        )
+    } else if let PublicationChange::Remove { expected } = &value.change {
+        let row = sql::entry(tx, &value.mount_id, expected.occurrence_id).await?;
+        if !staging::removal_allowed(tx, &mount, &row).await? {
+            return Err(CatalogError::Conflict);
         }
+        (Some(row.occurrence_id), row.parent, row.name)
+    } else {
+        return Err(CatalogError::Schema);
     };
     let conflict = Condition::any().add(
         Condition::all()
@@ -188,13 +227,24 @@ async fn prepare_in_transaction(
         .filter(intent::Column::MountId.eq(&value.mount_id))
         .filter(intent::Column::Settled.eq(false))
         .select_only()
-        .column(intent::Column::OperationId)
+        .column(intent::Column::PendingSlots)
         .limit(MAX_PENDING)
-        .into_tuple::<String>()
+        .into_tuple::<i32>()
         .all(tx)
         .await?
-        .len();
-    if count >= MAX_PENDING as usize {
+        .into_iter()
+        .try_fold(0u64, |sum, slots| {
+            if !(1..=2).contains(&slots) {
+                return Err(CatalogError::Schema);
+            }
+            Ok(sum + slots as u64)
+        })?;
+    let slots = if matches!(value.change, PublicationChange::Reproject { .. }) {
+        2
+    } else {
+        1
+    };
+    if count + slots > MAX_PENDING {
         return Err(CatalogError::Capacity);
     }
     let model = intent::ActiveModel {
@@ -206,14 +256,17 @@ async fn prepare_in_transaction(
         target_parent: Set(parent),
         target_name: Set(name),
         settled: Set(false),
+        pending_slots: Set(slots as i32),
         superseded_by: Set(None),
         payload: Set(payload),
         receipt: Set(None),
+        abandonment: Set(None),
     };
     intent::Entity::insert(model).exec(tx).await?;
     Ok(PendingPublication {
         intent: value.clone(),
         receipt: None,
+        abandonment: None,
         superseded: None,
     })
 }
@@ -277,14 +330,20 @@ impl CatalogStore {
             {
                 return Err(CatalogError::Conflict);
             }
-            // Supersession is for stale catalog preconditions, never an API for
-            // dismissing a still-applicable operation without its callback.
-            match preconditions(&tx, original).await {
-                Err(
-                    CatalogError::Conflict | CatalogError::NotFound | CatalogError::NotDirectory,
-                ) => {}
-                Err(error) => return Err(error),
-                Ok(()) => return Err(CatalogError::Conflict),
+            let staged = staging::superseding(&tx, original).await?;
+            // Legacy intents require stale preconditions. Staged reservations
+            // can also be reconciled before first visibility, or by a genuine
+            // reverse callback. Neither case invents an applied receipt.
+            if !staged {
+                match preconditions(&tx, original).await {
+                    Err(
+                        CatalogError::Conflict
+                        | CatalogError::NotFound
+                        | CatalogError::NotDirectory,
+                    ) => {}
+                    Err(error) => return Err(error),
+                    Ok(()) => return Err(CatalogError::Conflict),
+                }
             }
             intent::Entity::update_many()
                 .col_expr(
@@ -295,7 +354,12 @@ impl CatalogStore {
                 .filter(intent::Column::OperationId.eq(&original.operation_id))
                 .exec(&tx)
                 .await?;
-            prepare_in_transaction(&tx, replacement).await
+            let pending = prepare_in_transaction(&tx, replacement).await?;
+            if staged {
+                // No gap in which lazy lookup can realize the successor edge.
+                staging::prepare_in_transaction(&tx, replacement).await?;
+            }
+            Ok(pending)
         }
         .await;
         sql::finish(tx, result).await
@@ -308,11 +372,14 @@ impl CatalogStore {
         sql::uuid(operation)?;
         let tx = self.begin().await?;
         let result = async {
+            if staging::exists(&tx, mount, operation).await? {
+                return Err(CatalogError::Conflict);
+            }
             let row = intent::Entity::find_by_id((mount.to_owned(), operation.to_owned()))
                 .one(&tx)
                 .await?
                 .ok_or(CatalogError::NotFound)?;
-            if row.superseded_by.is_some() {
+            if row.superseded_by.is_some() || row.abandonment.is_some() {
                 return Err(CatalogError::Conflict);
             }
             if let Some(receipt) = row.receipt {
@@ -320,7 +387,13 @@ impl CatalogStore {
             }
             let value: PublicationIntent = sql::decode(&row.payload)?;
             preconditions(&tx, &value).await?;
+            overlay_guard(&tx, &value).await?;
+            if matches!(value.change, PublicationChange::Reproject { .. }) {
+                return Err(CatalogError::Conflict);
+            }
+            staging::graph_current(&tx, &value).await?;
             let (occurrence_id, revision) = match &value.change {
+                PublicationChange::Reproject { .. } => return Err(CatalogError::Conflict),
                 PublicationChange::Remove { expected } => (
                     expected.occurrence_id,
                     hide(&tx, mount, expected.occurrence_id).await?,
@@ -339,21 +412,15 @@ impl CatalogStore {
                 }
             };
             let applied = sql::entry(&tx, mount, occurrence_id).await?;
-            let receipt = PublicationReceipt {
-                operation_id: operation.into(),
+            record_receipt(
+                &tx,
+                mount,
+                operation,
                 occurrence_id,
-                file_id: crate::FileId(applied.file_id as u64),
-                catalog_revision: revision,
-            };
-            intent::Entity::update_many()
-                .col_expr(intent::Column::Settled, Expr::val(true))
-                .col_expr(intent::Column::Receipt, Expr::val(sql::encode(&receipt)?))
-                .filter(intent::Column::MountId.eq(mount))
-                .filter(intent::Column::OperationId.eq(operation))
-                .exec(&tx)
-                .await?;
-            settle_ancestors(&tx, mount, &receipt).await?;
-            Ok(receipt)
+                crate::FileId(applied.file_id as u64),
+                revision,
+            )
+            .await
         }
         .await;
         sql::finish(tx, result).await
@@ -446,39 +513,79 @@ impl CatalogStore {
     }
 }
 
-fn pending(row: intent::Model) -> CatalogResult<PendingPublication> {
-    if row.settled != row.receipt.is_some() {
+pub(crate) fn pending(row: intent::Model) -> CatalogResult<PendingPublication> {
+    if (row.receipt.is_some() && row.abandonment.is_some())
+        || row.settled != (row.receipt.is_some() || row.abandonment.is_some())
+        || !(1..=2).contains(&row.pending_slots)
+    {
         return Err(CatalogError::Schema);
     }
     let receipt: Option<PublicationReceipt> =
         row.receipt.as_deref().map(sql::decode).transpose()?;
-    let (receipt, superseded) = match row.superseded_by {
-        Some(replacement_operation_id) => (
-            None,
-            Some(SupersededPublication {
-                replacement_operation_id,
-                settled_by: receipt,
-            }),
-        ),
+    let abandonment: Option<crate::AbandonmentReceipt> =
+        row.abandonment.as_deref().map(sql::decode).transpose()?;
+    let (receipt, abandonment, superseded) = match row.superseded_by {
+        Some(replacement_operation_id) => {
+            let settled_by = receipt
+                .map(crate::PublicationSettlement::Applied)
+                .or_else(|| abandonment.map(crate::PublicationSettlement::Abandoned));
+            (
+                None,
+                None,
+                Some(SupersededPublication {
+                    replacement_operation_id,
+                    settled_by,
+                }),
+            )
+        }
         None => {
             if receipt
                 .as_ref()
-                .is_some_and(|receipt| receipt.operation_id != row.operation_id)
+                .is_some_and(|r| r.operation_id != row.operation_id)
+                || abandonment
+                    .as_ref()
+                    .is_some_and(|r| r.operation_id != row.operation_id)
             {
                 return Err(CatalogError::Schema);
             }
-            (receipt, None)
+            (receipt, abandonment, None)
         }
     };
     Ok(PendingPublication {
         intent: sql::decode(&row.payload)?,
         receipt,
+        abandonment,
         superseded,
     })
 }
 
+pub(crate) async fn record_receipt(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    operation: &str,
+    occurrence_id: OccurrenceId,
+    file_id: crate::FileId,
+    revision: u64,
+) -> CatalogResult<PublicationReceipt> {
+    let receipt = PublicationReceipt {
+        operation_id: operation.into(),
+        occurrence_id,
+        file_id,
+        catalog_revision: revision,
+    };
+    intent::Entity::update_many()
+        .col_expr(intent::Column::Settled, Expr::val(true))
+        .col_expr(intent::Column::Receipt, Expr::val(sql::encode(&receipt)?))
+        .filter(intent::Column::MountId.eq(mount))
+        .filter(intent::Column::OperationId.eq(operation))
+        .exec(tx)
+        .await?;
+    settle_ancestors(tx, mount, &receipt).await?;
+    Ok(receipt)
+}
+
 fn same_subject(old: &PublicationChange, new: &PublicationChange) -> bool {
-    use PublicationChange::{Put, Remove};
+    use PublicationChange::{Put, Remove, Reproject};
     match (old, new) {
         (
             Put {
@@ -493,11 +600,13 @@ fn same_subject(old: &PublicationChange, new: &PublicationChange) -> bool {
                 expected: Some(old),
                 ..
             }
+            | Reproject { expected: old, .. }
             | Remove { expected: old },
             Put {
                 expected: Some(new),
                 ..
             }
+            | Reproject { expected: new, .. }
             | Remove { expected: new },
         ) => old.occurrence_id == new.occurrence_id,
         _ => false,

@@ -225,7 +225,7 @@ async fn superseded_intent_waits_for_real_successor_receipt_after_writeback_and_
         assert!(settled.receipt.is_none());
         assert_eq!(
             settled.superseded.unwrap().settled_by,
-            Some(receipt.clone())
+            Some(PublicationSettlement::Applied(receipt.clone()))
         );
         assert_eq!(
             catalog

@@ -11,6 +11,7 @@ use weft_storage::{Store, items::*};
 mod directory;
 mod publication;
 mod revision;
+mod staging;
 mod transactions;
 
 const WAIT: Duration = Duration::from_secs(15);

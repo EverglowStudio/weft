@@ -1,0 +1,312 @@
+//! Test the SQL delivery and reply-completion boundary with real SQLite/Owner.
+//! A controlled gate models admission only; this is not a fake mounted volume
+//! and supplies no evidence that FSKit executed or displayed an operation.
+use super::*;
+use crate::contracts::{Fixture, folder, link, plans, temp};
+use std::os::unix::fs::MetadataExt;
+use tokio::sync::oneshot;
+use weft_mount_catalog::{FileId, PublicationChange};
+use weft_storage::sea_orm::{
+    ConnectionTrait,
+    sea_query::{Alias, Table},
+};
+
+const WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+async fn setup() -> (
+    Fixture,
+    Publisher,
+    StagedPublication,
+    PublicationCallback,
+    CallbackTicket,
+) {
+    let fixture = Fixture::new(vec![
+        folder("root"),
+        folder("child"),
+        link("child", temp("root"), temp("child")),
+    ])
+    .await;
+    let repository = fixture.repository().await;
+    let intent = plans(&repository).await.remove(0);
+    assert!(matches!(
+        intent.change,
+        PublicationChange::Put { expected: None, .. }
+    ));
+    let stage = repository.prepare(intent).await.unwrap();
+    let publisher = Publisher::open(fixture.owner.clone(), fixture.config.clone())
+        .await
+        .unwrap();
+    publisher
+        .0
+        .gate
+        .session(Some(Uuid::new_v4().to_string()))
+        .unwrap();
+    let actual = PublicationCallback::Create {
+        parent: stage.temporary.parent,
+        name: stage.temporary.name.clone(),
+        kind: stage.temporary.kind,
+        link_target: stage.temporary.link_target.clone(),
+    };
+    let ticket = publisher
+        .0
+        .gate
+        .arm(&stage.publication.intent.operation_id, actual.clone())
+        .unwrap();
+    (fixture, publisher, stage, actual, ticket)
+}
+
+#[tokio::test]
+async fn sql_delivery_precedes_reply_drain_and_dropped_observers_do_not_skip_either() {
+    tokio::time::timeout(WAIT, async {
+        let (fixture, publisher, stage, actual, ticket) = setup().await;
+        let repository = fixture.repository().await;
+        let before = repository.state().await.unwrap();
+        let (delivered, delivery) = oneshot::channel();
+        let (completed, completion) = oneshot::channel();
+        let task = publisher
+            .callback(ticket.clone(), actual.clone(), move |result| async move {
+                delivered.send(result).unwrap();
+                completion.await.map_err(|_| Error::ReplyLost)?;
+                Ok(())
+            })
+            .unwrap();
+        let result = delivery.await.unwrap().unwrap();
+        assert_eq!(result.staging.phase, PublicationStagePhase::Materialized);
+        assert!(result.receipt.is_none());
+        assert_eq!(
+            result.entry.as_ref().unwrap().file_id,
+            stage.temporary.file_id
+        );
+        let mut final_result = Box::pin(task.wait());
+        assert!(futures::poll!(&mut final_result).is_pending());
+        drop(final_result);
+        assert!(matches!(
+            publisher.0.gate.arm(&ticket.operation_id, actual.clone()),
+            Err(Error::ReconciliationRequired)
+        ));
+        // Model the issued-call join boundary separately from callback SQL.
+        // Its owned gate drain stays pending until the host completion arrives.
+        publisher.0.gate.seal(&ticket).unwrap();
+        let gate = publisher.0.gate.clone();
+        let active_ticket = ticket.clone();
+        drop(
+            publisher
+                .0
+                .worker
+                .submit(move || async move { gate.drain(&active_ticket).await }.boxed())
+                .unwrap(),
+        );
+        publisher.begin_close();
+        let mut close = Box::pin(publisher.close());
+        assert!(futures::poll!(&mut close).is_pending());
+        drop(close);
+        assert!(matches!(
+            publisher.0.gate.quiescent(),
+            Err(Error::ReconciliationRequired)
+        ));
+        // Complete does not enter either queue, so waiting on it is not circular.
+        completed.send(()).unwrap();
+        publisher.close().await.unwrap();
+        assert!(matches!(
+            publisher.callback(ticket, actual, |_| async { Ok(()) }),
+            Err(Error::CallbackMismatch)
+        ));
+        let saved = repository
+            .staging(stage.publication.intent.operation_id)
+            .await
+            .unwrap();
+        assert_eq!(saved, result.staging);
+        let after = repository.state().await.unwrap();
+        assert_eq!(after.head, before.head);
+        assert_eq!(after.change_head, before.change_head);
+        assert_eq!(after.applied_version, before.applied_version);
+        fixture.owner.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn sql_failure_is_delivered_and_reply_failure_survives_close_without_business_retry() {
+    tokio::time::timeout(WAIT, async {
+        let (fixture, publisher, stage, _, ticket) = setup().await;
+        // Drain the initial unissued test ticket, then arm exact bad operands.
+        // Gate accepts only that payload; the real catalog rejects its wrong ID.
+        publisher.0.gate.seal(&ticket).unwrap();
+        assert!(matches!(
+            publisher.0.gate.drain(&ticket).await,
+            Err(Error::ReplyLost)
+        ));
+        let actual = PublicationCallback::Create {
+            parent: OccurrenceId(999),
+            name: stage.temporary.name.clone(),
+            kind: stage.temporary.kind,
+            link_target: stage.temporary.link_target.clone(),
+        };
+        let ticket = publisher
+            .0
+            .gate
+            .arm(&stage.publication.intent.operation_id, actual.clone())
+            .unwrap();
+        let (delivered, delivery) = oneshot::channel();
+        let (completed, completion) = oneshot::channel();
+        drop(
+            publisher
+                .callback(ticket.clone(), actual, move |result| async move {
+                    delivered.send(result).unwrap();
+                    completion.await.map_err(|_| Error::ReplyLost)?;
+                    Err(Error::ReplyLost)
+                })
+                .unwrap(),
+        );
+        assert!(matches!(delivery.await.unwrap(), Err(Error::Catalog(_))));
+        publisher.0.gate.seal(&ticket).unwrap();
+        let gate = publisher.0.gate.clone();
+        drop(
+            publisher
+                .0
+                .worker
+                .submit(move || async move { gate.drain(&ticket).await }.boxed())
+                .unwrap(),
+        );
+        publisher.begin_close();
+        completed.send(()).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                publisher.close().await,
+                Err(Error::Cleanup { .. })
+            ));
+        }
+        let repository = fixture.repository().await;
+        assert_eq!(
+            repository
+                .staging(stage.publication.intent.operation_id)
+                .await
+                .unwrap()
+                .phase,
+            PublicationStagePhase::Reserved
+        );
+        fixture.owner.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+// Ordinary disk directories exercise negative Inspect/no-callback paths only.
+// They cannot establish an FSKit session or a successful publication receipt.
+fn ordinary_disk_state(path: &std::path::Path) -> State {
+    State {
+        binding: Some(Binding {
+            native: Native::open(path, FileId(std::fs::metadata(path).unwrap().ino())).unwrap(),
+        }),
+        ..State::default()
+    }
+}
+
+async fn rename_entry_table(fixture: &Fixture, from: &'static str, to: &'static str) {
+    fixture
+        .owner
+        .storage(move |store| {
+            async move {
+                Ok(store
+                    .connection()
+                    .execute(Table::rename().table(Alias::new(from), Alias::new(to)))
+                    .await)
+            }
+            .boxed()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn discovery_sql_failure_replays_the_unrealized_candidate_before_cursor_advance() {
+    tokio::time::timeout(WAIT, async {
+        let fixture = Fixture::new(vec![
+            folder("root"), folder("child"), link("child", temp("root"), temp("child")),
+        ]).await;
+        let repository = fixture.repository().await;
+        let graph = repository.state().await.unwrap();
+        let before = repository.cursor().await.unwrap();
+        let disk = tempfile::tempdir().unwrap();
+        let mut state = ordinary_disk_state(disk.path());
+        let mut planner = Planner::new(CatalogCursor { epoch: graph.epoch.clone(), through: graph.change_head });
+        // Stop at the real late SQL lookup, after the source page was exhausted
+        // but before an intent exists. No production fault-injection hook.
+        for _ in 0..MAX_WORK_PER_ROUND {
+            if planner.awaiting_source_lookup() { break; }
+            assert!(matches!(planner.tick(&repository).await.unwrap(), Tick::Continue));
+        }
+        assert!(planner.awaiting_source_lookup());
+        state.planner = Some(planner);
+        state.pending.done = true;
+        let gate = Gate::new();
+        gate.session(Some(Uuid::new_v4().to_string())).unwrap();
+        rename_entry_table(&fixture, "weft_mount_entry", "held_mount_entry").await;
+        let error = round(&mut state, &repository, &gate).await.unwrap_err();
+        assert!(matches!(error, Error::Catalog(CatalogError::Database(_))));
+        assert!(std::error::Error::source(&error).is_some());
+        assert!(state.planner.is_none());
+        rename_entry_table(&fixture, "held_mount_entry", "weft_mount_entry").await;
+        assert_eq!(repository.cursor().await.unwrap(), before);
+        assert!(repository.pending(String::new()).await.unwrap().is_empty());
+        assert!(repository.occurrence(OccurrenceId::ROOT, fixture.edges["child"].clone()).await.unwrap().is_none());
+
+        // Retry reaches prepare/create for that same candidate. A local disk
+        // has no catalog callback, so the error and durable reservation remain;
+        // skipping it and reporting a completed cursor would be incorrect.
+        let error = round(&mut state, &repository, &gate).await.unwrap_err();
+        assert!(matches!(error, Error::Cleanup { cause, cleanup }
+            if matches!(*cause, Error::ReplyLost) && matches!(*cleanup, Error::ReconciliationRequired)));
+        let pending = repository.pending(String::new()).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].receipt.is_none() && pending[0].abandonment.is_none());
+        assert!(matches!(&pending[0].intent.change, PublicationChange::Put { expected: None, desired, .. }
+            if desired.entry_id == fixture.edges["child"]));
+        assert_eq!(repository.cursor().await.unwrap(), before);
+        let after = repository.state().await.unwrap();
+        assert_eq!(after.head, graph.head);
+        assert_eq!(after.change_head, graph.change_head);
+        assert_eq!(after.applied_version, graph.applied_version);
+        fixture.owner.close().await.unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_inspect_is_rechecked_on_every_round_without_advancing_cursor() {
+    tokio::time::timeout(WAIT, async {
+        let fixture = Fixture::new(vec![
+            folder("root"),
+            folder("child"),
+            link("child", temp("root"), temp("child")),
+        ])
+        .await;
+        let child = fixture.lookup(OccurrenceId::ROOT, "child".into()).await;
+        let repository = fixture.repository().await;
+        let before = repository.cursor().await.unwrap();
+        let graph = repository.state().await.unwrap();
+        let disk = tempfile::tempdir().unwrap();
+        let mut state = ordinary_disk_state(disk.path());
+        let gate = Gate::new();
+        // Without replay, the first two failures consume observed and realized
+        // candidates respectively; the third retry could falsely complete.
+        for _ in 0..3 {
+            assert!(matches!(
+                round(&mut state, &repository, &gate).await,
+                Err(Error::ReconciliationRequired)
+            ));
+            assert!(state.planner.is_none());
+            assert_eq!(repository.cursor().await.unwrap(), before);
+            assert_eq!(repository.entry(child.occurrence_id).await.unwrap(), child);
+            assert!(repository.pending(String::new()).await.unwrap().is_empty());
+        }
+        let after = repository.state().await.unwrap();
+        assert_eq!(after.head, graph.head);
+        assert_eq!(after.change_head, graph.change_head);
+        assert_eq!(after.applied_version, graph.applied_version);
+        fixture.owner.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}

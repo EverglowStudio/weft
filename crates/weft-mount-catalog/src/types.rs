@@ -114,6 +114,13 @@ pub enum PublicationChange {
         /// Exact destination precondition, including expected absence.
         replace: Option<EntryStamp>,
     },
+    /// A new physical directory/symlink incarnation for this graph edge.
+    /// Old identities and open handles never change their item type or target.
+    Reproject {
+        expected: EntryStamp,
+        desired: DesiredEntry,
+        replace: Option<EntryStamp>,
+    },
     Remove {
         expected: EntryStamp,
     },
@@ -140,6 +147,8 @@ pub struct PendingPublication {
     pub intent: PublicationIntent,
     /// Receipt for this operation only; a superseded operation never has one.
     pub receipt: Option<PublicationReceipt>,
+    /// A reconciled never-installed creation, deliberately not an applied receipt.
+    pub abandonment: Option<AbandonmentReceipt>,
     pub superseded: Option<SupersededPublication>,
 }
 
@@ -148,7 +157,129 @@ pub struct SupersededPublication {
     pub replacement_operation_id: String,
     /// The actual terminal successor's callback receipt, never an invented
     /// receipt for the obsolete operation. None still blocks cursor advance.
-    pub settled_by: Option<PublicationReceipt>,
+    pub settled_by: Option<PublicationSettlement>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PublicationSettlement {
+    Applied(PublicationReceipt),
+    Abandoned(AbandonmentReceipt),
+}
+
+/// Actual fd-relative no-follow observations made after owned syscall/callback
+/// drain. Catalog validates its own facts, not the kernel observation itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NamespaceObservation {
+    Missing {
+        parent: OccurrenceId,
+        name: String,
+    },
+    Present {
+        parent: OccurrenceId,
+        name: String,
+        file_id: FileId,
+        kind: EntryKind,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbandonStaged {
+    pub intent: PublicationIntent,
+    pub session_id: String,
+    /// Last sealed step; zero means no syscall was issued in this session.
+    pub step: u64,
+    pub temporary: NamespaceObservation,
+    pub destination: NamespaceObservation,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbandonmentReceipt {
+    pub operation_id: String,
+    pub session_id: String,
+    pub step: u64,
+    pub catalog_revision: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PublicationStagePhase {
+    Reserved,
+    Materialized,
+    /// Reproject's old object has actually moved into the old slot.
+    Parked,
+    /// The new object is installed. Only forward retirement is now allowed.
+    Installed,
+    Applied,
+    Reverted,
+    Abandoned,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TemporarySlot {
+    Single,
+    New,
+    Old,
+}
+
+/// A durable reservation is not an OS-visible entry. Only real callbacks may
+/// materialize it or settle the original publication.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedPublication {
+    pub publication: PendingPublication,
+    pub phase: PublicationStagePhase,
+    pub temporary: Entry,
+    /// Reproject only. This retains the old identity; present is true only
+    /// while an actual old-slot object still awaits restoration or retirement.
+    pub old_temporary: Option<Entry>,
+    pub source: Option<Entry>,
+    pub destination: Option<Entry>,
+}
+
+/// Actual callback operands, classified by the publisher's syscall-owned
+/// session ticket before entering SQL. Reversal is explicit because a content
+/// refresh can have the same forward and reverse rename operands.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PublicationCallback {
+    Create {
+        parent: OccurrenceId,
+        name: String,
+        kind: EntryKind,
+        link_target: Option<String>,
+    },
+    Rename {
+        file_id: FileId,
+        source_parent: OccurrenceId,
+        source_name: String,
+        destination_parent: OccurrenceId,
+        destination_name: String,
+        over_file_id: Option<FileId>,
+    },
+    Remove {
+        file_id: FileId,
+        parent: OccurrenceId,
+        name: String,
+    },
+    RevertRename {
+        file_id: FileId,
+        source_parent: OccurrenceId,
+        source_name: String,
+        destination_parent: OccurrenceId,
+        destination_name: String,
+        over_file_id: Option<FileId>,
+    },
+    RevertRemove {
+        file_id: FileId,
+        parent: OccurrenceId,
+        name: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicationCallbackResult {
+    pub staging: StagedPublication,
+    /// Snapshot returned by this callback transaction, including a tombstone
+    /// for removal. Never reconstructed from a later, mutable catalog read.
+    pub entry: Option<Entry>,
+    pub receipt: Option<PublicationReceipt>,
 }
 
 /// P15 calls the catalog hook BEFORE SetFile in the same transaction, after

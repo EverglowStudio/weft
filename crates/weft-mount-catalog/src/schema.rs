@@ -4,7 +4,7 @@ use sea_orm::{
     sea_query::{Alias, Expr, ExprTrait, Index, IndexCreateStatement, Query, SqliteQueryBuilder},
 };
 
-pub(crate) const VERSION: i32 = 2;
+pub(crate) const VERSION: i32 = 3;
 
 pub(crate) async fn validate(db: &impl ConnectionTrait) -> CatalogResult<()> {
     let row = metadata::Entity::find_by_id(1)
@@ -41,6 +41,11 @@ pub(crate) async fn validate(db: &impl ConnectionTrait) -> CatalogResult<()> {
         .await
         .map_err(|_| CatalogError::Schema)?;
     name_binding::Entity::find()
+        .limit(1)
+        .all(db)
+        .await
+        .map_err(|_| CatalogError::Schema)?;
+    stage::Entity::find()
         .limit(1)
         .all(db)
         .await
@@ -85,6 +90,7 @@ pub(crate) async fn initialize(tx: &DatabaseTransaction) -> CatalogResult<()> {
         schema.create_table_from_entity(intent::Entity),
         schema.create_table_from_entity(receipt::Entity),
         schema.create_table_from_entity(name_binding::Entity),
+        schema.create_table_from_entity(stage::Entity),
     ] {
         tx.execute(&table).await?;
     }
@@ -104,9 +110,51 @@ pub(crate) async fn initialize(tx: &DatabaseTransaction) -> CatalogResult<()> {
 fn indexes() -> Vec<(&'static str, IndexCreateStatement)> {
     [
         (
+            "weft_mount_observed",
+            "weft_mount_entry",
+            vec!["mount_id", "observed", "kind", "occurrence_id"],
+            false,
+        ),
+        (
+            "weft_mount_stage_occurrence",
+            "weft_mount_stage",
+            vec!["mount_id", "active", "occurrence_id"],
+            false,
+        ),
+        (
+            "weft_mount_stage_old",
+            "weft_mount_stage",
+            vec!["mount_id", "active", "old_occurrence_id"],
+            false,
+        ),
+        (
+            "weft_mount_stage_target",
+            "weft_mount_stage",
+            vec!["mount_id", "active", "target_parent", "target_name"],
+            false,
+        ),
+        (
+            "weft_mount_stage_edge",
+            "weft_mount_stage",
+            vec!["mount_id", "active", "target_parent", "target_edge"],
+            false,
+        ),
+        (
+            "weft_mount_stage_source",
+            "weft_mount_stage",
+            vec!["mount_id", "active", "source_parent", "source_name"],
+            false,
+        ),
+        (
+            "weft_mount_stage_destination",
+            "weft_mount_stage",
+            vec!["mount_id", "active", "destination_occurrence_id"],
+            false,
+        ),
+        (
             "weft_mount_occurrence",
             "weft_mount_entry",
-            vec!["mount_id", "parent", "entry_id"],
+            vec!["mount_id", "parent", "bound_entry_id"],
             true,
         ),
         (

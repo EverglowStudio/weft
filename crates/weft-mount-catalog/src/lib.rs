@@ -19,12 +19,13 @@ mod names;
 mod publication;
 mod schema;
 mod sql;
+mod staging;
 mod types;
 
 pub use active::{ActiveEntries, EntryLease, OpenFile};
 pub use catalog::CatalogStore;
 pub use error::{CatalogError, CatalogResult};
-pub use names::normalize_name;
+pub use names::{normalize_name, temporary_name, temporary_operation};
 pub use types::*;
 
 #[cfg(test)]

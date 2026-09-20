@@ -5,7 +5,7 @@ use crate::{
     entities::{entry, mount},
     graph, name_bindings, names,
     publication::{checked, target},
-    sql,
+    sql, staging,
 };
 use sea_orm::{
     ConnectionTrait, DatabaseTransaction,
@@ -23,6 +23,10 @@ async fn current(
 ) -> CatalogResult<graph::GraphEntry> {
     if value.live_name.is_none() {
         return Err(CatalogError::NotFound);
+    }
+    let chain = graph::ancestors(tx, &mount.mount_id, OccurrenceId(value.parent as u64)).await?;
+    if staging::subtree_barrier(tx, &mount.mount_id, &chain).await? {
+        return Err(CatalogError::Conflict);
     }
     let parent = sql::entry(tx, &mount.mount_id, OccurrenceId(value.parent as u64)).await?;
     let edge = value.entry_id.as_deref().ok_or(CatalogError::Invalid)?;
@@ -60,11 +64,29 @@ impl CatalogStore {
                 return Ok(saved);
             }
             let mount = sql::mount(&tx, &request.mount_id).await?;
+            staging::guard_entry(&tx, &request.mount_id, request.source.occurrence_id).await?;
+            if let Some(replace) = request.replace {
+                staging::guard_entry(&tx, &request.mount_id, replace.occurrence_id).await?;
+            }
+            if staging::blocks(
+                &tx,
+                &request.mount_id,
+                request.destination_parent,
+                &name,
+                "",
+            )
+            .await?
+            {
+                return Err(CatalogError::Conflict);
+            }
             let old = checked(&tx, &request.mount_id, request.source).await?;
             let actual = current(&tx, &mount, &old).await?;
             let chain =
                 graph::ancestors(&tx, &request.mount_id, request.destination_parent).await?;
             let parent = chain.first().ok_or(CatalogError::Schema)?;
+            if staging::subtree_barrier(&tx, &request.mount_id, &chain).await? {
+                return Err(CatalogError::Conflict);
+            }
             if old.kind == "directory"
                 && chain
                     .iter()
@@ -194,6 +216,12 @@ impl CatalogStore {
                     name_bindings::clear(&tx, &request.mount_id, &other.edge_id).await?;
                 }
                 let mut desired = graph::desired(&tx, &mount, parent, &graph).await?;
+                // An actual ordinary rename moves the existing physical item.
+                // P16 must use Reproject for a later changed cycle classification
+                // or symlink target; this callback cannot create a new item type.
+                let applied = sql::snapshot(&old)?;
+                desired.kind = applied.kind;
+                desired.link_target = applied.link_target;
                 if desired.name != name {
                     if overwritten.is_none()
                         || name_bindings::reserved(&tx, &mount, &graph, &name).await?
@@ -241,6 +269,7 @@ impl CatalogStore {
                 return Ok(saved);
             }
             let mount = sql::mount(&tx, &request.mount_id).await?;
+            staging::guard_entry(&tx, &request.mount_id, request.expected.occurrence_id).await?;
             let old = checked(&tx, &request.mount_id, request.expected).await?;
             graph::ancestors(&tx, &request.mount_id, OccurrenceId(old.parent as u64)).await?;
             let actual = current(&tx, &mount, &old).await?;

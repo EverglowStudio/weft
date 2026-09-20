@@ -46,6 +46,9 @@ pub(crate) mod entry {
         pub file_id: i64,
         pub parent: i64,
         pub entry_id: Option<String>,
+        /// Current logical path binding, separate from immutable edge identity.
+        /// Ordinary tombstones remain bound; reservations and retired roots do not.
+        pub bound_entry_id: Option<String>,
         pub canonical_item_id: String,
         pub name: String,
         /// NULL tombstones preserve identity without reserving a directory name.
@@ -57,6 +60,10 @@ pub(crate) mod entry {
         pub link_target: Option<String>,
         pub revision: i64,
         pub content_revision: Option<i64>,
+        /// A new staged identity has never been returned by a real callback.
+        pub reserved: bool,
+        /// Only root creation or an actual filesystem page call sets this.
+        pub observed: bool,
     }
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
     pub enum Relation {}
@@ -98,11 +105,14 @@ pub(crate) mod intent {
         pub target_parent: i64,
         pub target_name: String,
         pub settled: bool,
+        pub pending_slots: i32,
         pub superseded_by: Option<String>,
         #[sea_orm(column_type = "Text")]
         pub payload: String,
         #[sea_orm(column_type = "Text")]
         pub receipt: Option<String>,
+        #[sea_orm(column_type = "Text")]
+        pub abandonment: Option<String>,
     }
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
     pub enum Relation {}
@@ -140,6 +150,34 @@ pub(crate) mod receipt {
         pub payload: String,
         #[sea_orm(column_type = "Text")]
         pub result: String,
+    }
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub(crate) mod stage {
+    use sea_orm::entity::prelude::*;
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "weft_mount_stage")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub mount_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub operation_id: String,
+        pub occurrence_id: i64,
+        pub old_occurrence_id: Option<i64>,
+        pub target_parent: i64,
+        pub target_name: String,
+        pub target_edge: Option<String>,
+        pub source_parent: i64,
+        pub source_name: String,
+        pub destination_occurrence_id: Option<i64>,
+        /// Reverted but unsuperseded intents still reserve their final edge.
+        pub active: bool,
+        pub phase: String,
+        #[sea_orm(column_type = "Text")]
+        pub state: String,
     }
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
     pub enum Relation {}

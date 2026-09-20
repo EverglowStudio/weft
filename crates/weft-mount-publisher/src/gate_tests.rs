@@ -1,0 +1,115 @@
+use super::*;
+use weft_mount_catalog::{FileId, OccurrenceId};
+
+fn rename() -> PublicationCallback {
+    PublicationCallback::Rename {
+        file_id: FileId(3),
+        source_parent: OccurrenceId::ROOT,
+        source_name: ".weft-publish-00000000-0000-4000-8000-000000000001".into(),
+        destination_parent: OccurrenceId::ROOT,
+        destination_name: "final".into(),
+        over_file_id: None,
+    }
+}
+
+#[tokio::test]
+async fn a_sealed_step_joins_every_admitted_callback_and_rejects_late_tickets() {
+    let gate = Gate::new();
+    gate.session(Some("session".into())).unwrap();
+    let expected = rename();
+    let ticket = gate.arm("operation", expected.clone()).unwrap();
+    let first = gate.admit(&ticket, &expected).unwrap();
+    let duplicate = gate.admit(&ticket, &expected).unwrap();
+    gate.seal(&ticket).unwrap();
+    assert!(matches!(
+        gate.admit(&ticket, &expected),
+        Err(Error::CallbackMismatch)
+    ));
+    let mut drained = Box::pin(gate.drain(&ticket));
+    assert!(futures::poll!(&mut drained).is_pending());
+    first.finish(Ok(())).unwrap();
+    assert!(futures::poll!(&mut drained).is_pending());
+    duplicate.finish(Ok(())).unwrap();
+    drained.await.unwrap();
+    let next = gate.arm("operation", expected.clone()).unwrap();
+    assert!(next.step > ticket.step);
+    assert!(matches!(
+        gate.admit(&ticket, &expected),
+        Err(Error::CallbackMismatch)
+    ));
+    gate.admit(&next, &expected)
+        .unwrap()
+        .finish(Ok(()))
+        .unwrap();
+    gate.seal(&next).unwrap();
+    gate.drain(&next).await.unwrap();
+}
+
+#[tokio::test]
+async fn ordinary_operands_with_the_same_inode_are_not_publisher_callbacks() {
+    let gate = Gate::new();
+    gate.session(Some("session".into())).unwrap();
+    let expected = rename();
+    let ticket = gate.arm("operation", expected.clone()).unwrap();
+    let mut ordinary = expected.clone();
+    if let PublicationCallback::Rename { source_name, .. } = &mut ordinary {
+        *source_name = "ordinary".into();
+    }
+    assert!(matches!(
+        gate.admit(&ticket, &ordinary),
+        Err(Error::CallbackMismatch)
+    ));
+    let mut other_session = ticket.clone();
+    other_session.session_id = "retired-session".into();
+    assert!(matches!(
+        gate.admit(&other_session, &expected),
+        Err(Error::CallbackMismatch)
+    ));
+    gate.admit(&ticket, &expected)
+        .unwrap()
+        .finish(Ok(()))
+        .unwrap();
+    gate.seal(&ticket).unwrap();
+    gate.drain(&ticket).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_dropped_internal_callback_lease_cannot_manufacture_successful_drain() {
+    let gate = Gate::new();
+    gate.session(Some("session".into())).unwrap();
+    let expected = rename();
+    let ticket = gate.arm("operation", expected.clone()).unwrap();
+    let lease = gate.admit(&ticket, &expected).unwrap();
+    gate.seal(&ticket).unwrap();
+    drop(lease);
+    assert!(matches!(gate.drain(&ticket).await, Err(Error::ReplyLost)));
+}
+
+#[tokio::test]
+async fn callback_attempt_budget_and_quiescent_proof_require_full_drain() {
+    let gate = Gate::new();
+    gate.session(Some("bounded-session".into())).unwrap();
+    assert_eq!(gate.quiescent().unwrap(), ("bounded-session".into(), 0));
+    let expected = rename();
+    let ticket = gate.arm("operation", expected.clone()).unwrap();
+    let mut leases = Vec::new();
+    for _ in 0..MAX_CALLBACK_ATTEMPTS {
+        leases.push(gate.admit(&ticket, &expected).unwrap());
+    }
+    assert!(matches!(
+        gate.admit(&ticket, &expected),
+        Err(Error::Capacity)
+    ));
+    gate.seal(&ticket).unwrap();
+    assert!(matches!(
+        gate.quiescent(),
+        Err(Error::ReconciliationRequired)
+    ));
+    let mut drain = Box::pin(gate.drain(&ticket));
+    for lease in leases {
+        assert!(futures::poll!(&mut drain).is_pending());
+        lease.finish(Ok(())).unwrap();
+    }
+    drain.await.unwrap();
+    assert_eq!(gate.quiescent().unwrap(), (ticket.session_id, ticket.step));
+}

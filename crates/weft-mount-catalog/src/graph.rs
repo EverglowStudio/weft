@@ -201,12 +201,21 @@ pub(crate) async fn unseen(
         .from_as(Alias::new("weft_mount_entry"), Alias::new("c"))
         .and_where(col("c", "mount_id").eq(&mount.mount_id))
         .and_where(col("c", "parent").eq(parent.occurrence_id))
-        .and_where(col("c", "entry_id").eq(col("e", "edge_id")))
+        .and_where(col("c", "bound_entry_id").eq(col("e", "edge_id")))
         .to_owned();
     let mut query = edges(&sql::space(mount), &parent.canonical_item_id);
     columns(&mut query);
+    let staged = Query::select()
+        .expr(Expr::val(1))
+        .from_as(Alias::new("weft_mount_stage"), Alias::new("t"))
+        .and_where(col("t", "mount_id").eq(&mount.mount_id))
+        .and_where(col("t", "active").eq(true))
+        .and_where(col("t", "target_parent").eq(parent.occurrence_id))
+        .and_where(col("t", "target_edge").eq(col("e", "edge_id")))
+        .to_owned();
     query
         .and_where(Expr::exists(existing).not())
+        .and_where(Expr::exists(staged).not())
         .and_where(col("e", "edge_id").gt(after))
         .order_by((Alias::new("e"), Alias::new("edge_id")), Order::Asc)
         .limit(u64::from(limit));

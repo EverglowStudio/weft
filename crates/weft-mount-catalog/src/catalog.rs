@@ -2,11 +2,11 @@ use crate::{
     CatalogCursor, CatalogError, CatalogResult, DesiredEntry, DirectoryPage, Entry, EntryKind,
     MAX_PAGE, MountConfig, OccurrenceId,
     entities::{entry, mount, object},
-    graph, names, schema, sql,
+    graph, names, schema, sql, staging,
 };
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DatabaseTransaction, DbBackend, EntityTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, DatabaseTransaction, DbBackend,
+    EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
     sea_query::{Expr, ExprTrait},
 };
 use weft_storage::Store;
@@ -110,6 +110,7 @@ impl CatalogStore {
                 file_id: Set(2),
                 parent: Set(2),
                 entry_id: Set(None),
+                bound_entry_id: Set(None),
                 canonical_item_id: Set(config.root_item_id.clone()),
                 name: Set(String::new()),
                 live_name: Set(Some(String::new())),
@@ -120,6 +121,8 @@ impl CatalogStore {
                 link_target: Set(None),
                 revision: Set(sql::number(revision)?),
                 content_revision: Set(None),
+                reserved: Set(false),
+                observed: Set(true),
             }
             .insert(&tx)
             .await?;
@@ -132,12 +135,26 @@ impl CatalogStore {
     /// Get the applied identity, including an unlinked identity retained for old FDs.
     pub async fn get(&self, mount: &str, id: OccurrenceId) -> CatalogResult<Entry> {
         sql::uuid(mount)?;
-        sql::snapshot(&sql::entry(&self.connection, mount, id).await?)
+        let row = sql::entry(&self.connection, mount, id).await?;
+        if row.reserved {
+            return Err(CatalogError::NotFound);
+        }
+        sql::snapshot(&row)
     }
 
     /// Get current shared inode attributes independently of a particular path.
     pub async fn file(&self, mount: &str, id: crate::FileId) -> CatalogResult<crate::FileSnapshot> {
         sql::uuid(mount)?;
+        if entry::Entity::find()
+            .filter(entry::Column::MountId.eq(mount))
+            .filter(entry::Column::FileId.eq(sql::number(id.0)?))
+            .filter(entry::Column::Reserved.eq(false))
+            .one(&self.connection)
+            .await?
+            .is_none()
+        {
+            return Err(CatalogError::NotFound);
+        }
         let value = object::Entity::find()
             .filter(object::Column::MountId.eq(mount))
             .filter(object::Column::FileId.eq(sql::number(id.0)?))
@@ -176,9 +193,15 @@ impl CatalogStore {
             if name == ".." {
                 return sql::snapshot(chain.get(1).unwrap_or(directory));
             }
-            let name = names::normalize_name(name)?;
+            let name = names::component(name)?;
             if let Some(row) = sql::named(&tx, &mount.mount_id, parent, &name).await? {
                 return sql::snapshot(&row);
+            }
+            if names::reserved(&name) {
+                return Err(CatalogError::NotFound);
+            }
+            if staging::subtree_barrier(&tx, &mount.mount_id, &chain).await? {
+                return Err(CatalogError::NotFound);
             }
             for value in graph::lookup(&tx, &mount, directory, &name).await? {
                 // An existing occurrence is an applied snapshot, including tombstones.
@@ -190,7 +213,9 @@ impl CatalogStore {
                     continue;
                 }
                 let desired = graph::desired(&tx, &mount, directory, &value).await?;
-                if desired.name == name {
+                if desired.name == name
+                    && !staging::blocks(&tx, &mount.mount_id, parent, &name, &value.edge_id).await?
+                {
                     return put(&tx, &mount.mount_id, None, &desired, false).await;
                 }
             }
@@ -212,43 +237,72 @@ impl CatalogStore {
         if !(1..=MAX_PAGE).contains(&limit) {
             return Err(CatalogError::Invalid);
         }
-        let after_id = if after.is_empty() {
-            String::new()
+        let (after_id, after_occurrence) = if after.is_empty() {
+            (String::new(), 0)
         } else {
-            let (saved_mount, saved_parent, id): (String, OccurrenceId, String) =
+            let (saved_mount, saved_parent, id, occurrence): (String, OccurrenceId, String, u64) =
                 sql::decode(after).map_err(|_| CatalogError::Invalid)?;
             if saved_mount != mount || saved_parent != parent {
                 return Err(CatalogError::Invalid);
             }
             sql::uuid(&id)?;
-            id
+            (id, sql::number(occurrence)?)
         };
         let tx = self.begin().await?;
         let result = async {
             let mount = sql::mount(&tx, mount).await?;
             let chain = graph::ancestors(&tx, &mount.mount_id, parent).await?;
             let directory = chain.first().ok_or(CatalogError::Schema)?;
+            // Only an actual page request observes a directory, including an
+            // empty one. Publisher discovery uses observed_directories/desired.
+            entry::Entity::update_many()
+                .col_expr(entry::Column::Observed, Expr::val(true))
+                .filter(entry::Column::MountId.eq(&mount.mount_id))
+                .filter(entry::Column::OccurrenceId.eq(sql::number(parent.0)?))
+                .exec(&tx)
+                .await?;
             let applied = entry::Entity::find()
                 .filter(entry::Column::MountId.eq(&mount.mount_id))
                 .filter(entry::Column::Parent.eq(sql::number(parent.0)?))
-                .filter(entry::Column::EntryId.gt(&after_id))
+                .filter(
+                    Condition::any()
+                        .add(entry::Column::EntryId.gt(&after_id))
+                        .add(
+                            Condition::all()
+                                .add(entry::Column::EntryId.eq(&after_id))
+                                .add(entry::Column::OccurrenceId.gt(after_occurrence)),
+                        ),
+                )
                 .filter(entry::Column::LiveName.is_not_null())
                 .order_by_asc(entry::Column::EntryId)
+                .order_by_asc(entry::Column::OccurrenceId)
                 .limit(u64::from(limit) + 1)
                 .all(&tx)
                 .await?;
-            let fresh = graph::unseen(&tx, &mount, directory, &after_id, limit + 1).await?;
+            let fresh = if staging::subtree_barrier(&tx, &mount.mount_id, &chain).await? {
+                Vec::new()
+            } else {
+                graph::unseen(&tx, &mount, directory, &after_id, limit + 1).await?
+            };
             enum Row {
                 Applied(entry::Model),
                 Fresh(graph::GraphEntry),
             }
-            let mut rows: Vec<(String, Row)> = applied
+            let mut rows: Vec<((String, u64), Row)> = applied
                 .into_iter()
-                .map(|row| (row.entry_id.clone().unwrap_or_default(), Row::Applied(row)))
+                .map(|row| {
+                    (
+                        (
+                            row.entry_id.clone().unwrap_or_default(),
+                            row.occurrence_id as u64,
+                        ),
+                        Row::Applied(row),
+                    )
+                })
                 .chain(
                     fresh
                         .into_iter()
-                        .map(|row| (row.edge_id.clone(), Row::Fresh(row))),
+                        .map(|row| ((row.edge_id.clone(), 0), Row::Fresh(row))),
                 )
                 .collect();
             rows.sort_by(|a, b| a.0.cmp(&b.0));
@@ -256,8 +310,8 @@ impl CatalogStore {
             rows.truncate(limit as usize);
             let mut through = after.to_owned();
             let mut entries = Vec::with_capacity(rows.len());
-            for (id, row) in rows {
-                through = sql::encode(&(&mount.mount_id, parent, id))?;
+            for ((id, occurrence), row) in rows {
+                through = sql::encode(&(&mount.mount_id, parent, &id, occurrence))?;
                 let value = match row {
                     Row::Applied(row) => sql::snapshot(&row)?,
                     Row::Fresh(row) => {
@@ -267,12 +321,23 @@ impl CatalogStore {
                         if sql::named(&tx, &mount.mount_id, parent, &desired.name)
                             .await?
                             .is_some()
+                            || staging::blocks(
+                                &tx,
+                                &mount.mount_id,
+                                parent,
+                                &desired.name,
+                                &row.edge_id,
+                            )
+                            .await?
                         {
                             continue;
                         }
                         put(&tx, &mount.mount_id, None, &desired, false).await?
                     }
                 };
+                // A fresh candidate receives its durable occurrence here. The
+                // cursor must pass that row as well, not return it again next page.
+                through = sql::encode(&(&mount.mount_id, parent, &id, value.occurrence_id.0))?;
                 entries.push(value);
             }
             Ok(DirectoryPage {
@@ -306,6 +371,52 @@ impl CatalogStore {
         sql::finish(tx, result).await
     }
 
+    /// Indexed existing path identity, including tombstones. A new reservation
+    /// has not been materialized and is not an existing filesystem occurrence.
+    pub async fn occurrence(
+        &self,
+        mount: &str,
+        parent: OccurrenceId,
+        edge: &str,
+    ) -> CatalogResult<Option<Entry>> {
+        sql::uuid(mount)?;
+        sql::uuid(edge)?;
+        let parent_row = sql::entry(&self.connection, mount, parent).await?;
+        if parent_row.kind != "directory" || parent_row.reserved {
+            return Err(CatalogError::NotDirectory);
+        }
+        sql::occurrence(&self.connection, mount, parent, edge)
+            .await?
+            .filter(|row| !row.reserved)
+            .as_ref()
+            .map(sql::snapshot)
+            .transpose()
+    }
+
+    /// Exact applied destination precondition without lazy realization or a
+    /// directory-observed side effect. Reserved names resolve only real stages.
+    pub async fn applied_lookup(
+        &self,
+        mount: &str,
+        parent: OccurrenceId,
+        name: &str,
+    ) -> CatalogResult<Option<Entry>> {
+        sql::uuid(mount)?;
+        let name = names::component(name)?;
+        let tx = self.begin().await?;
+        let result = async {
+            graph::ancestors(&tx, mount, parent).await?;
+            sql::named(&tx, mount, parent, &name)
+                .await?
+                .filter(|row| !row.reserved)
+                .as_ref()
+                .map(sql::snapshot)
+                .transpose()
+        }
+        .await;
+        sql::finish(tx, result).await
+    }
+
     /// Bounded fan-out discovery; never enumerate all possible graph paths.
     pub async fn realized(
         &self,
@@ -321,7 +432,13 @@ impl CatalogStore {
         }
         let mut query = entry::Entity::find()
             .filter(entry::Column::MountId.eq(mount))
+            .filter(entry::Column::Reserved.eq(false))
             .filter(entry::Column::OccurrenceId.gt(sql::number(after.0)?));
+        query = query.filter(
+            Condition::any()
+                .add(entry::Column::BoundEntryId.is_not_null())
+                .add(entry::Column::OccurrenceId.eq(2)),
+        );
         if let Some(id) = canonical {
             sql::uuid(id)?;
             query = query.filter(entry::Column::CanonicalItemId.eq(id));
@@ -338,6 +455,77 @@ impl CatalogStore {
             .iter()
             .map(sql::snapshot)
             .collect()
+    }
+
+    /// Directories actually enumerated by the filesystem. Does not observe or
+    /// expand any directory merely by discovering it.
+    pub async fn observed_directories(
+        &self,
+        mount: &str,
+        after: OccurrenceId,
+        limit: u32,
+    ) -> CatalogResult<Vec<Entry>> {
+        sql::uuid(mount)?;
+        if !(1..=MAX_PAGE).contains(&limit) {
+            return Err(CatalogError::Invalid);
+        }
+        entry::Entity::find()
+            .filter(entry::Column::MountId.eq(mount))
+            .filter(entry::Column::Observed.eq(true))
+            .filter(
+                Condition::any()
+                    .add(entry::Column::BoundEntryId.is_not_null())
+                    .add(entry::Column::OccurrenceId.eq(2)),
+            )
+            .filter(entry::Column::Reserved.eq(false))
+            .filter(entry::Column::Kind.eq("directory"))
+            .filter(entry::Column::LiveName.is_not_null())
+            .filter(entry::Column::OccurrenceId.gt(sql::number(after.0)?))
+            .order_by_asc(entry::Column::OccurrenceId)
+            .limit(u64::from(limit))
+            .all(&self.connection)
+            .await?
+            .iter()
+            .map(sql::snapshot)
+            .collect()
+    }
+
+    /// Bounded postorder discovery for the publisher. Never visits graph edges
+    /// or observes a directory. Only physically present realized children count.
+    pub async fn realized_children(
+        &self,
+        mount: &str,
+        parent: OccurrenceId,
+        after: OccurrenceId,
+        limit: u32,
+    ) -> CatalogResult<Vec<Entry>> {
+        sql::uuid(mount)?;
+        if !(1..=MAX_PAGE).contains(&limit) {
+            return Err(CatalogError::Invalid);
+        }
+        let tx = self.begin().await?;
+        let result = async {
+            let directory = sql::entry(&tx, mount, parent).await?;
+            if directory.reserved || directory.kind != "directory" {
+                return Err(CatalogError::NotDirectory);
+            }
+            entry::Entity::find()
+                .filter(entry::Column::MountId.eq(mount))
+                .filter(entry::Column::Parent.eq(sql::number(parent.0)?))
+                .filter(entry::Column::OccurrenceId.ne(sql::number(parent.0)?))
+                .filter(entry::Column::OccurrenceId.gt(sql::number(after.0)?))
+                .filter(entry::Column::Reserved.eq(false))
+                .filter(entry::Column::LiveName.is_not_null())
+                .order_by_asc(entry::Column::OccurrenceId)
+                .limit(u64::from(limit))
+                .all(&tx)
+                .await?
+                .iter()
+                .map(sql::snapshot)
+                .collect()
+        }
+        .await;
+        sql::finish(tx, result).await
     }
 
     pub async fn cursor(&self, mount: &str) -> CatalogResult<CatalogCursor> {
@@ -379,9 +567,28 @@ pub(crate) async fn put(
     desired: &DesiredEntry,
     publish: bool,
 ) -> CatalogResult<Entry> {
+    store_entry(tx, mount, existing, desired, publish, false).await
+}
+
+pub(crate) async fn reserve(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    desired: &DesiredEntry,
+) -> CatalogResult<Entry> {
+    store_entry(tx, mount, None, desired, false, true).await
+}
+
+async fn store_entry(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    existing: Option<OccurrenceId>,
+    desired: &DesiredEntry,
+    publish: bool,
+    reserved: bool,
+) -> CatalogResult<Entry> {
     sql::uuid(&desired.entry_id)?;
     sql::uuid(&desired.canonical_item_id)?;
-    if names::normalize_name(&desired.name)? != desired.name
+    if names::component(&desired.name)? != desired.name
         || (desired.kind == EntryKind::File) != desired.file.is_some()
         || (desired.kind == EntryKind::CycleLink) != desired.link_target.is_some()
     {
@@ -397,6 +604,10 @@ pub(crate) async fn put(
     if id == OccurrenceId::ROOT {
         return Err(CatalogError::Invalid);
     }
+    let observed = match existing {
+        Some(id) => sql::entry(tx, mount, id).await?.observed,
+        None => false,
+    };
     let revision = sql::revision(tx).await?;
     let object = if let Some(file) = &desired.file {
         Some(
@@ -420,9 +631,10 @@ pub(crate) async fn put(
         parent: Set(sql::number(desired.parent.0)?),
         file_id: Set(object.as_ref().map_or(sql::number(id.0)?, |o| o.file_id)),
         entry_id: Set(Some(desired.entry_id.clone())),
+        bound_entry_id: Set((!reserved).then(|| desired.entry_id.clone())),
         canonical_item_id: Set(desired.canonical_item_id.clone()),
         name: Set(desired.name.clone()),
-        live_name: Set(Some(desired.name.clone())),
+        live_name: Set((!reserved).then(|| desired.name.clone())),
         kind: Set(match desired.kind {
             EntryKind::Directory => "directory",
             EntryKind::File => "file",
@@ -435,6 +647,8 @@ pub(crate) async fn put(
         link_target: Set(desired.link_target.clone()),
         revision: Set(sql::number(revision)?),
         content_revision: Set(object.as_ref().map(|o| o.revision)),
+        reserved: Set(reserved),
+        observed: Set(observed),
     };
     let row = if existing.is_some() {
         row.update(tx).await?
