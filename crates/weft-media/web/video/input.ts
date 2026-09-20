@@ -12,8 +12,6 @@ export class VideoInput {
   private sliceBytes = MAX_PACKET_BYTES;
   private pending = new Set<Promise<unknown>>();
   private closed = false;
-  private probeBytes = 0;
-  private probing = true;
   private failure: unknown = null;
   private admission: Promise<void> | null = null;
 
@@ -27,7 +25,11 @@ export class VideoInput {
         // The public size callback runs before the orchestrator can allocate a
         // parser-requested slice, unlike CustomSource's later read callback.
         await (this.admission ??= (async () => {
-          const clusterBytes = await admitVideoSource(io, (start, length) => this.read(start, length));
+          let headerBytes = 0;
+          const clusterBytes = await admitVideoSource(io, (start, length) => {
+            if ((headerBytes += length) > INPUT_CACHE_BYTES) io.fail("Busy");
+            return this.read(start, length);
+          });
           if (clusterBytes) {
             // Metadata-only Matroska packets retain their whole cluster via
             // 1.58.1's packet lookup. Cover the serialized key/next/audio/loop
@@ -80,7 +82,6 @@ export class VideoInput {
     if (this.failure) throw this.failure;
     if (this.closed) this.io.fail("Stale");
     if (length > MAX_PACKET_BYTES) this.io.fail("Busy");
-    if (this.probing && (this.probeBytes += length) > INPUT_CACHE_BYTES) this.io.fail("Busy");
     const work = this.io.read(this.generation, start, length);
     this.pending.add(work);
     void work.finally(() => this.pending.delete(work)).catch(() => {});
@@ -91,7 +92,14 @@ export class VideoInput {
     if (!(await this.input.canRead())) this.io.fail("Unsupported");
     const video = await this.input.getPrimaryVideoTrack();
     const audio = await this.input.getAudioTracks();
-    const duration = await this.input.getDurationFromMetadata();
+    // Matroska duration metadata also queries first packets and loads their
+    // admitted clusters. Those bytes have a cluster lease, not a header budget.
+    // Query tracks serially to avoid simultaneous full-cluster slice copies.
+    let duration: number | null = null;
+    for (const track of await this.input.getTracks()) {
+      const value = await track.getDurationFromMetadata();
+      if (value !== null) duration = Math.max(duration ?? 0, value);
+    }
     if (!video || audio.length > 32 || duration === null || !Number.isFinite(duration) || duration <= 0) this.io.fail("Unsupported");
     const videoCodec = await video.getCodecParameterString();
     if (!videoCodec) this.io.fail("Unsupported");
@@ -108,7 +116,6 @@ export class VideoInput {
     };
     this.io.current(this.generation);
     if (this.failure) throw this.failure;
-    this.probing = false;
     return { metadata, video, audio };
   }
 

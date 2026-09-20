@@ -8,9 +8,10 @@ receipt's actual Cargo platform source.
 
 `VideoInput` uses the library's public `CustomSource` with a 1 MiB byte cache and
 no speculative prefetch. Each Rust read is at most 1 MiB and is admitted by Rust;
-the source callback is still split into at most 256 KiB blocks. Container probing
-reads at most 1 MiB and requires duration metadata. Missing codecs/duration or an
-unsupported format fail explicitly. It uses only public Input/track/packet APIs.
+the source callback is still split into at most 256 KiB blocks. The structural
+header probe reads at most 1 MiB. Duration metadata is required. Missing
+codecs/duration or an unsupported format fail explicitly. It uses only public
+Input/track/packet APIs.
 
 The public `CustomSource.getSize` gate first walks bounded container headers.
 This is size admission, not another demuxer: version 1.58.1 allocates its requested
@@ -28,6 +29,12 @@ resolves. The public `ReadableStream` source form supplies a larger admitted
 cluster through sequential reads of at most 1 MiB, with no speculative pull and
 actual cancellation drain. The fixed M02 MKV has 1,332,346/1,392,281-byte clusters:
 metadata-only packet queries still retain these full clusters in 1.58.1.
+This includes `getDurationFromMetadata()`, which reads first packets to determine
+the segment's earliest timestamp. These already-admitted, separately charged
+cluster reads are not counted again against the structural header-probe limit.
+Track duration queries run serially and retain the same maximum-duration result;
+they do not create simultaneous per-track cluster slices. Metadata/index size,
+cluster size, cache/read limits and the shared compressed budget are unchanged.
 Ogg admission checks page/lacing sizes and caps continued packet bytes at 1 MiB.
 These checks do not add formats or make large indexes supported.
 
