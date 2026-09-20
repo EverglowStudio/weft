@@ -99,8 +99,16 @@ retain their existing semantics.
 
 Reads request at most 256 KiB and fill the SDK buffer across block boundaries.
 A short verified P14 block is not EOF. Only the fixed reader's size permits a
-short FSKit read. Each write offers at most 256 KiB and reports its real short
-write count. Rust owns the P14/P15 handles, persistence, fsync/flush, sealing,
+short FSKit read. One native write consumes its entire supplied buffer through
+sequential Rust writes of at most 256 KiB. The offset advances by each actual
+Rust write count; success reports the full native length and the last real
+snapshot. The callback lease spans every awaited write and result construction.
+A zero-length write reads current attributes without mutating content. Invalid
+ranges fail before writing; zero progress or an oversized Rust count fails with
+`EIO`. A later RPC or native-result failure returns the real error, with earlier
+applied chunks left intact, rather than reporting a successful short write.
+There is no FSKit continuation guarantee for the unconsumed tail of a successful
+write reply. Rust owns the P14/P15 handles, persistence, fsync/flush, sealing,
 and first close error. `DataCacheHandler` grants `noCache` and receives a single
 final close after all kernel references are gone. That close has no error
 return; successful write replies therefore rely on Rust's durable write
@@ -130,6 +138,7 @@ extension, and preserve its artifact hashes and actual observed callbacks:
 | Process exit | Kill the recorded extension instance, observe its actual OS exit, retain typed ReplyLost, then drain host resources; PID/start/nonce mismatch is not accepted |
 | Identity | Same-file aliases share FileId; rename affects one occurrence; replacement changes the target identity while another alias and old open reader keep their old object |
 | I/O | Unaligned reads crossing 256 KiB boundaries, large SDK buffers, true EOF, fixed-version reads during replacement, sparse/truncate, write/close/reopen bytes |
+| Complete native writes | Record the actual native input length and reply count for 256 KiB, 256 KiB + 1, and 1 MiB buffers; every Rust payload stays at most 256 KiB with contiguous offsets and the exact final tail. Finder copying the 3,066,033-byte MP4 must preserve length and SHA after close/reopen. Zero length performs no write; overflow fails before any chunk; an error after an applied chunk remains an error and the callback lease lasts through its completion. These observations remain pending central execution. |
 | Ordinary metadata | FinderInfo and empty xattrs, create/replace/delete errors, aggregate limit, mode/flags/timestamps, non-file size request, local durability |
 | Actual applications | Finder copy/new folder/rename/trash, TextEdit new/edit/save/replacement, IINA open/seek/close on the mounted file; capture visible application outcomes |
 | Shutdown | Stop ordinary admission, keep callback/Complete transport alive through actual drain, normal unmount/reclaim/deactivate, repeated close retaining the first error |
@@ -140,6 +149,7 @@ continue the existing P18 acceptance and do not introduce another review round.
 
 Public SDK references: Apple's [FSKit passthrough sample](https://developer.apple.com/documentation/fskit/building-a-passthrough-file-system),
 [UnaryFileSystemExtension](https://developer.apple.com/documentation/fskit/unaryfilesystemextension),
-and [tryReclaim](https://developer.apple.com/documentation/fskit/fsitem/tryreclaim(_:)).
+[tryReclaim](https://developer.apple.com/documentation/fskit/fsitem/tryreclaim(_:)),
+and [FSWriteFileResult](https://developer.apple.com/documentation/fskit/fswritefileresult/init(byteswritten:itemattributes:freespace:)).
 The checked local headers are the macOS 27 SDK's `FSVolume.h`,
 `FSVolumeHandlerResult.h`, `FSItem.h`, and `FSVolumeDataCacheHandler.h`.

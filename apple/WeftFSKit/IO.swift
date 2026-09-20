@@ -48,13 +48,32 @@ extension WeftVolume {
             let lease = try callbacks.admit()
             defer { lease.finish() }
             guard offset >= 0 else { throw fsError(EINVAL) }
-            // FSKit retries a short write. Each ABI/Connect payload remains at
-            // most one 256 KiB block, without copying the entire offered buffer.
-            let bytes = Data(contents.prefix(256 * 1024))
-            let result = try await bridge.writeItem(nativeId: id(item), offset: UInt64(offset), data: bytes)
-            guard Int(result.written) <= bytes.count, result.written > 0 || bytes.isEmpty else { throw fsError(EIO) }
-            return try required(FSWriteFileResult(bytesWritten: Int(result.written),
-                itemAttributes: items.attributes(result.snapshot), freeSpace: nil))
+            let (endOffset, overflow) = UInt64(offset).addingReportingOverflow(UInt64(contents.count))
+            guard !overflow, endOffset <= UInt64(Int64.max) else { throw fsError(EOVERFLOW) }
+            let nativeID = try id(item)
+            if contents.isEmpty {
+                let snapshot = try await bridge.getItem(nativeId: nativeID)
+                return try required(FSWriteFileResult(bytesWritten: 0,
+                    itemAttributes: items.attributes(snapshot), freeSpace: nil))
+            }
+            // FSKit expects the complete native buffer on a successful reply.
+            // Await each bounded Rust write while retaining this callback lease;
+            // a later failure is returned without disguising it as a short success.
+            var written = 0
+            repeat {
+                let length = min(contents.count - written, 256 * 1024)
+                let start = contents.index(contents.startIndex, offsetBy: written)
+                let end = contents.index(start, offsetBy: length)
+                let bytes = Data(contents[start..<end])
+                let result = try await bridge.writeItem(nativeId: nativeID,
+                    offset: UInt64(offset) + UInt64(written), data: bytes)
+                guard result.written > 0, Int(result.written) <= bytes.count else { throw fsError(EIO) }
+                written += Int(result.written)
+                if written == contents.count {
+                    return try required(FSWriteFileResult(bytesWritten: written,
+                        itemAttributes: items.attributes(result.snapshot), freeSpace: nil))
+                }
+            } while true
         } catch { throw nativeError(error) }
     }
 
