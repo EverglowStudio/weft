@@ -72,6 +72,58 @@ Browser adapters implement `MediaSource` with an immutable File snapshot or a
 version-checked remote range channel. A path/name/lastModified tuple alone is not
 a reliable content identity. The trait permits local WASM futures and objects.
 
+### Native P14 cache source (M12 first slice)
+
+`CacheSource::new(reader: weft_file_cache::CacheReader, representation: Representation)
+-> MediaResult<CacheSource>` adopts one real `FileCache::open_local` or
+`FileCache::open_remote` reader. It implements `MediaSource` and is exported only
+on native targets. Construction performs no content read: the immutable manifest
+provides the CAS identity and size, while the caller explicitly supplies Original,
+Remux, Proxy or Preview and the original identity for derived content. Invalid
+lineage is rejected. An Item replacement cannot retarget an already-open source.
+
+```rust,ignore
+// Open cache readers on a native blocking worker, using a published hash/size snapshot.
+let source = CacheSource::new(reader, representation)?;
+let session = MediaSession::open(Arc::new(source))?;
+// Consume bounded MediaSession reads and release their buffers before closing.
+session.close().await?;
+// Other consumers may still own readers. The host closes the shared cache last.
+```
+
+Each source call returns the exact requested range, including an unaligned range
+crossing cache blocks, and admits at most 256 KiB. It advances by P14's actual
+returned slice length, copies into one bounded output, and drops each cache
+`ReadBuffer` before requesting another block. Empty EOF reads are valid;
+overflow, out-of-bounds and oversized calls are `InvalidInput`. MediaSession
+continues to split its larger requests and own the retained media budget. P14's
+separate resident reservation covers its verified block and transport allowance;
+the two logical budgets are not a combined process-memory limit. The source trait
+has no priority parameter, so cache requests use the existing Foreground lane;
+MediaSession still controls visible/prefetch admission and cancellation.
+
+The adapter awaits P14's actual work completion after cancellation. Dropping a
+read future drops its P14 observer and requests cancellation; the cache scheduler
+still owns and drains the I/O. Dropping the source requests reader shutdown.
+`close` waits for that reader's work and buffers, releases its descriptor/pin, and
+preserves the first real error on repeated calls, even if a close waiter is
+dropped. It never closes the shared FileCache. P14's typed capacity, integrity,
+cancellation, closed, input and worker errors retain their media categories;
+other transport/storage failures become `Io` without exposing credentials.
+
+The descriptor uses `ReadChannel::Pinned`; `renew` remains the trait's default
+`Unsupported`. P14 can internally refresh a same-content ticket after an actual
+401/403, but has no explicit renewal API to expose. This slice adds no route,
+catalog service, full-file copy, Web disk cache or platform playback claim.
+
+`tests/cache_sources.rs` prepares real disk SQLite Item snapshots, imported CAS,
+authenticated FileService/FileHttp over TCP, cross-block exact reads, fixed
+versions, expired tickets, admission pressure, cancellation, observer loss and
+owned close/drain contracts. Only actual HTTP body delivery and the real blocking
+worker are gated; file RPCs and content are not mocked. These new M12 contracts
+have not been built or run by the source-only worker. NAS/provider, FSKit, Trove
+entry points and the three platform consumers remain separate M12 integration.
+
 Requests are at most 1 MiB and are split into 256 KiB block-boundary reads. The
 32 MiB compressed budget covers in-flight destinations, one source scratch block
 per read and retained result buffers. The 128 MiB decoded budget covers reserved
@@ -83,8 +135,9 @@ unpartitioned limit: 512 finished prefetch leases can still block visible admiss
 until handles are actually released (P2 backlog). There is no unbounded waiting
 queue; exhausted capacity returns `Busy`. Platform decoder scratch,
 GPU allocations and FFI copies must be reported/accounted separately; these budgets
-are not process RSS limits. This first implementation retains caller-owned read
-buffers; a shared automatic eviction cache is not implemented.
+are not process RSS limits. MediaSession retains caller-owned read buffers and
+does not evict them automatically. CacheSource separately consumes the host-owned
+P14 block cache with its own admission, eviction and retention bounds.
 
 Renewable descriptors bind a stable opaque channel ID and exact source version and
 size. The adapter owns its credentials. Renewal cannot retarget a source or rewrite
@@ -116,18 +169,23 @@ From the integrated Weft checkout, with initialized pinned submodules and the sh
 target directory selected by the coordinator:
 
 ```sh
-CARGO_INCREMENTAL=0 cargo test -p weft-media --offline -j 2
+CARGO_INCREMENTAL=0 cargo test -p weft-media --test cache_sources --offline -j 2 -- --test-threads=1
+CARGO_INCREMENTAL=0 cargo test -p weft-media --test native_sources --test contracts --locked -j 2
+CARGO_INCREMENTAL=0 cargo clippy -p weft-media --all-targets --locked -j 2 --no-deps -- -D warnings
 CARGO_INCREMENTAL=0 cargo check -p weft-media --tests --target wasm32-unknown-unknown --locked -j 2
 cargo fmt --all -- --check
 ```
 
-The first native test command lets Cargo add the new workspace package to the
-existing lockfile without a blanket dependency re-resolution. Once integrated,
-use `--locked` for subsequent native test runs. `--test native_sources` selects the
+The first command lets the coordinator update only the new package dependency
+edges in the existing lockfile, using already-resolved workspace dependencies.
+Inspect that diff; no worker lockfile or root manifest change is included.
+Once integrated, use `--locked` for subsequent native test runs.
+`--test cache_sources` selects this new M12 slice; `--test native_sources` selects the
 real file contracts; `--test contracts` selects lifecycle/control/budget contracts.
 The WASM `--tests` check also compiles a source retaining `Rc<Cell<_>>` and a local
-future, without executing a browser. The coordinator must add `weft-media` to the
-workspace architecture member/dependency allowlists (`weft-media -> weft-core`).
+future, without executing a browser. The coordinator updates the workspace
+architecture dependency allowlist for `weft-media -> weft-file-cache`. The native
+test dependency on `weft-storage` is reported separately by the existing checker.
 
 Native tests exercise real imported CAS bytes, pin release, local replacement,
 multi-block reads, latest-seek rejection, cancellation/draining, budget pressure

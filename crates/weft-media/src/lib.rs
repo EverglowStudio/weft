@@ -11,9 +11,13 @@ mod source;
 mod types;
 
 #[cfg(not(target_arch = "wasm32"))]
+mod cache_source;
+#[cfg(not(target_arch = "wasm32"))]
 mod native;
 
 pub use budget::{ReadBuffer, ReadTask, ResourceLease};
+#[cfg(not(target_arch = "wasm32"))]
+pub use cache_source::CacheSource;
 #[cfg(unix)]
 pub use native::LocalFileSource;
 #[cfg(not(target_arch = "wasm32"))]

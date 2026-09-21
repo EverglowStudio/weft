@@ -4675,13 +4675,21 @@ dependencies = [
  "async-stream",
  "bytes",
  "futures",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "imagesize",
  "tempfile",
  "thiserror 2.0.20",
  "tiff",
  "tokio",
+ "tower",
  "uniffi_core",
  "weft-core",
+ "weft-file-cache",
+ "weft-storage",
 ]
 
 [[package]]
