@@ -124,6 +124,34 @@ impl Fixture {
             .unwrap()
     }
 
+    /// A graph move has no prepared publication yet. Native lookup/page must
+    /// leave its destination absent so the publisher can reuse the old source.
+    pub(crate) async fn guarded_move_target(
+        &self,
+        parent: OccurrenceId,
+        edge: String,
+        name: String,
+    ) {
+        let mount = self.config.mount_id.clone();
+        let lookup = self
+            .owner
+            .storage(move |store| {
+                async move { Ok(CatalogStore::new(store).lookup(&mount, parent, &name).await) }
+                    .boxed()
+            })
+            .await
+            .unwrap();
+        assert!(matches!(lookup, Err(CatalogError::NotFound)));
+        let page = self.page(parent).await;
+        assert!(
+            page.entries
+                .iter()
+                .all(|entry| entry.entry_id.as_deref() != Some(edge.as_str()))
+        );
+        let repository = self.repository().await;
+        assert!(repository.occurrence(parent, edge).await.unwrap().is_none());
+    }
+
     pub(crate) async fn mutate(&self, mutations: Vec<ItemMutation>) -> ItemMutationResult {
         let key = self.config.space.clone();
         self.owner
@@ -309,6 +337,12 @@ async fn observed_keyset_crosses_128_and_does_not_expand_lookup_only_directories
 
 #[tokio::test]
 async fn graph_move_plans_parent_namespace_before_reprojecting_descendants() {
+    use crate::native::{Component, Native};
+    use std::{
+        fs,
+        os::unix::fs::{MetadataExt, symlink},
+    };
+
     let fixture = Fixture::new(vec![
         folder("root"),
         folder("a"),
@@ -324,6 +358,25 @@ async fn graph_move_plans_parent_namespace_before_reprojecting_descendants() {
     let b = fixture.lookup(a.occurrence_id, "b".into()).await;
     let back = fixture.lookup(b.occurrence_id, "back".into()).await;
     assert_eq!(back.kind, EntryKind::CycleLink);
+    // Actual ordinary-disk rename checks are separate from the SQL identities.
+    // Explicit catalog callbacks below do not emulate an FSKit mount.
+    let disk = tempfile::tempdir().unwrap();
+    fs::create_dir_all(disk.path().join("a/b")).unwrap();
+    symlink("..", disk.path().join("a/b/back")).unwrap();
+    let held = fs::File::open(disk.path().join("a/b")).unwrap();
+    let disk_inode = held.metadata().unwrap().ino();
+    let native = Native::open(
+        disk.path(),
+        FileId(fs::metadata(disk.path()).unwrap().ino()),
+    )
+    .unwrap();
+    let root = native.directory(&[]).unwrap();
+    let source_parent = native
+        .directory(&[Component {
+            name: "a".into(),
+            file_id: FileId(fs::metadata(disk.path().join("a")).unwrap().ino()),
+        }])
+        .unwrap();
     fixture
         .mutate(vec![ItemMutation::MoveEdge {
             edge_id: fixture.edges["b"].clone(),
@@ -332,6 +385,16 @@ async fn graph_move_plans_parent_namespace_before_reprojecting_descendants() {
         }])
         .await;
     let repository = fixture.repository().await;
+    let cursor = repository.cursor().await.unwrap();
+    assert!(repository.pending(String::new()).await.unwrap().is_empty());
+    // Reproduce graph03's exact race: stat/readdir reach the new parent before
+    // the first publisher reservation. Neither may allocate a competing B.
+    fixture
+        .guarded_move_target(OccurrenceId::ROOT, fixture.edges["b"].clone(), "b".into())
+        .await;
+    assert!(repository.pending(String::new()).await.unwrap().is_empty());
+    assert_eq!(repository.entry(b.occurrence_id).await.unwrap(), b);
+    assert_eq!(repository.entry(back.occurrence_id).await.unwrap(), back);
     let intents = plans(&repository).await;
     let moved = intents.iter().find(|intent| matches!(&intent.change, PublicationChange::Put { expected: Some(stamp), desired, .. } if stamp.occurrence_id == b.occurrence_id && desired.parent == OccurrenceId::ROOT)).unwrap();
     assert!(
@@ -350,9 +413,25 @@ async fn graph_move_plans_parent_namespace_before_reprojecting_descendants() {
         back
     );
     // Advance only the SQL fixture through catalog callbacks to inspect the
-    // next planner decision. This is not evidence of an OS rename or mount.
+    // next planner decision. Ordinary disk calls prove rename identity only;
+    // they do not establish native callback correlation or mounted visibility.
     let stage = repository.prepare(moved.clone()).await.unwrap();
-    repository
+    assert_eq!(stage.temporary.occurrence_id, b.occurrence_id);
+    assert_eq!(stage.temporary.file_id, b.file_id);
+    assert_eq!(stage.temporary.native_incarnation, b.native_incarnation);
+    assert!(stage.old_temporary.is_none());
+    source_parent
+        .rename("b", &source_parent, &stage.temporary.name, false)
+        .unwrap();
+    assert_eq!(
+        source_parent
+            .observe(&stage.temporary.name)
+            .unwrap()
+            .unwrap()
+            .file_id,
+        FileId(disk_inode)
+    );
+    let materialized = repository
         .callback(
             moved.operation_id.clone(),
             PublicationCallback::Rename {
@@ -368,9 +447,34 @@ async fn graph_move_plans_parent_namespace_before_reprojecting_descendants() {
         )
         .await
         .unwrap();
+    assert_eq!(
+        materialized.staging.phase,
+        PublicationStagePhase::Materialized
+    );
+    assert!(materialized.receipt.is_none());
+    assert_eq!(repository.cursor().await.unwrap(), cursor);
     let PublicationChange::Put { desired, .. } = &moved.change else {
         unreachable!()
     };
+    source_parent
+        .rename(&stage.temporary.name, &root, &desired.name, false)
+        .unwrap();
+    assert!(
+        source_parent
+            .observe(&stage.temporary.name)
+            .unwrap()
+            .is_none()
+    );
+    assert!(source_parent.observe("b").unwrap().is_none());
+    assert_eq!(
+        root.observe("b").unwrap().unwrap().file_id,
+        FileId(disk_inode)
+    );
+    assert_eq!(held.metadata().unwrap().ino(), disk_inode);
+    assert_eq!(
+        fs::read_link(disk.path().join("b/back")).unwrap(),
+        std::path::Path::new("..")
+    );
     let result = repository
         .callback(
             moved.operation_id.clone(),
@@ -389,10 +493,40 @@ async fn graph_move_plans_parent_namespace_before_reprojecting_descendants() {
         .unwrap();
     assert_eq!(result.staging.phase, PublicationStagePhase::Applied);
     assert_eq!(result.receipt.as_ref().unwrap().file_id, b.file_id);
+    assert_eq!(
+        result.receipt.as_ref().unwrap().native_incarnation,
+        b.native_incarnation
+    );
+    assert_eq!(
+        result.receipt.as_ref().unwrap().occurrence_id,
+        b.occurrence_id
+    );
+    let installed = repository.entry(b.occurrence_id).await.unwrap();
+    assert_eq!(installed.parent, OccurrenceId::ROOT);
+    assert_eq!(installed.name, "b");
+    assert_eq!(installed.file_id, b.file_id);
+    assert_eq!(installed.native_incarnation, b.native_incarnation);
     let next = plans(&repository).await;
     assert!(next.iter().any(|intent| matches!(&intent.change,
         PublicationChange::Reproject { expected, desired, .. }
         if expected.occurrence_id == back.occurrence_id && desired.kind == EntryKind::Directory)));
+    assert!(!next.iter().any(|intent| matches!(&intent.change,
+        PublicationChange::Remove { expected }
+        if expected.occurrence_id == b.occurrence_id || expected.occurrence_id == back.occurrence_id)));
+    let reproject = next.into_iter().find(|intent| matches!(&intent.change,
+        PublicationChange::Reproject { expected, .. } if expected.occurrence_id == back.occurrence_id)).unwrap();
+    let stage = repository.prepare(reproject).await.unwrap();
+    assert_eq!(stage.source.as_ref(), Some(&back));
+    assert_eq!(stage.temporary.kind, EntryKind::Directory);
+    assert_ne!(stage.temporary.file_id, back.file_id);
+    assert_eq!(stage.old_temporary.as_ref().unwrap().file_id, back.file_id);
+    assert!(stage.publication.receipt.is_none());
+    assert!(matches!(
+        repository
+            .advance(cursor, stage.publication.intent.cursor)
+            .await,
+        Err(Error::Catalog(CatalogError::Conflict))
+    ));
     // Planning does not prematurely convert the old symlink's identity.
     assert_eq!(repository.entry(back.occurrence_id).await.unwrap(), back);
     fixture.owner.close().await.unwrap();

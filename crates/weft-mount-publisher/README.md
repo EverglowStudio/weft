@@ -335,3 +335,67 @@ postorder callbacks, receipt/cursor blocking, each restart phase, collisions and
 late replies. Verify real kernel size/cache refresh and Finder/TextEdit/player
 behavior separately. SQL/DTO assertions, ordinary-directory disk tests and the
 older P04 mount reports cannot substitute for these production checks.
+
+## Graph03 Move identity guard: source contracts
+
+This follow-up changes only contract sources and this README. All production
+publisher files remain byte-for-byte identical to
+`e573329cae36911d59fc1ea7f11fe4e4897ab729`, including the content-incarnation repair,
+Inspector, strict stage verification, callback lanes and admission budgets.
+
+The graph03 production report reached the remote-content, held-FD, alias rename,
+move, atomic-replace and unlink checks before failing the first
+`cycle-to-directory-physical-replacement` check. Its OS observations showed a new
+B inode and a new directory at B/back while the original B disappeared. The
+check also requires B's original identity to survive its ordinary graph Move;
+observing a directory at back alone is insufficient. Later graph cases did not
+run, and the original 25-second budget and inode assertions remain unchanged.
+
+The required catalog delta guards both fresh lookup and fresh page realization
+before their first `put(None)`. A bound, present, nonreserved occurrence of the
+same edge whose actual parent has a different canonical Item from the current
+graph parent is a source awaiting physical Move. Lookup returns the existing
+NotFound error and page omits that destination until publication can preserve
+the source. Different parent occurrences of the same canonical Item remain
+valid aliases, as do new edges. The catalog guard uses the existing edge index
+and a bounded existence query; it adds no schema or public API. Catalog contracts
+cover those legitimate aliases and release of the guard after the Move.
+
+With no destination occurrence, the existing publisher Source scan reuses the
+present old occurrence whose edge is no longer desired at its applied parent.
+The existing namespace Put performs source-to-Single and Single-to-final renames
+with the original OccurrenceId, FileId and native incarnation. Only after its
+actual terminal callback changes applied ancestry can the original back edge
+be planned as Reproject. No new publisher branch, wakeup or synthetic receipt is
+needed, and a fresh Create cannot substitute for this directory Move.
+
+Two source contracts exercise this boundary:
+
+- `contracts::graph_move_plans_parent_namespace_before_reprojecting_descendants`
+  now calls real SQLite lookup and page before any stage reservation. Both must
+  leave the target absent. It performs two actual descriptor-relative renames on
+  an ordinary disk directory, retains an open directory FD and checks its inode.
+  Separate explicit SQL callback fixtures preserve the catalog source identity,
+  then prepare the original back occurrence's Reproject with a distinct physical
+  FileId. That pending Reproject has no receipt and blocks cursor advance. Disk
+  inodes and catalog IDs are independent; this is not mounted callback evidence.
+- `runtime::tests::guarded_move_unmounted_round_survives_observer_drop_close_and_reopen`
+  accepts an actual unmounted reconciliation round behind a controlled real
+  Owner queue barrier. Dropping the Task observer cannot finish close before that
+  work drains. Repeated close and SQLite reopen preserve the old B/back, absent
+  destination, unadvanced cursor and backlog; subsequent planning still selects
+  the old B. No mount, native callback or physical publication is simulated.
+
+These changes depend on the catalog Move guard and have not been compiled or
+executed in this worktree. After integrating the matching catalog delta, central
+can run these exact filters with its existing target:
+
+```sh
+CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked --offline -p weft-mount-publisher --lib contracts::graph_move_plans_parent_namespace_before_reprojecting_descendants -- --exact
+CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked --offline -p weft-mount-publisher --lib runtime::tests::guarded_move_unmounted_round_survives_observer_drop_close_and_reopen -- --exact
+```
+
+The original mounted graph remains the production acceptance boundary. This
+delta neither expands simultaneous remote-content/path-change support nor
+changes the already-integrated content-incarnation implementation. It does not
+establish complete P18 acceptance.

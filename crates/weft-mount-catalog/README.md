@@ -1,18 +1,51 @@
 # Native graph mount catalog (P18 candidate)
 
-The P18 schema-4 baseline at central Weft
-`1d2a1a947bee0ba9ea9fae60f0c207c0f8830326` passed 49 catalog contracts and strict
-Clippy centrally. This source-only schema-5 delta adds native content
-incarnations after an observed production remote-replacement failure. Its eight
-new contracts (57 distinct catalog contracts total) have **not** been built or
-run by this worker. The baseline results, historical freezes and P16 reports are
-preserved; they do not validate this delta or a production mount.
+The schema-5 native incarnation baseline was published as Weft
+`e573329cae36911d59fc1ea7f11fe4e4897ab729`, with 57 catalog contracts passing
+centrally. This source-only delta addresses the later production graph03 Move
+identity failure: fresh lookup/page could allocate a destination before the OS
+publisher moved the existing occurrence. Three new contracts (60 distinct total)
+have **not** been built or run by this worker. The baseline results, historical
+freezes and P16 reports are preserved; they do not validate this new delta or
+replace production mounted verification.
 
 The crate projects existing P10 Folder/File Items and Entry edges into lazily
 realized paths. It stores a node-local applied catalog, durable publication
 intents and idempotent receipts on the existing platform Store connection. It
 does not mount a filesystem, serialize document bodies, read media bytes, own a
 storage actor, or run background work. P16 supplies the actual OS publisher.
+
+## Lazy realization while an edge awaits a move
+
+Before a fresh lookup/page candidate allocates an occurrence, the same Immediate
+transaction checks the existing mount/edge index for a bound, present,
+non-reserved occurrence whose actual parent's canonical ID differs from the
+current graph edge's parent ID. An exact parent join returns at most one match;
+it does not load all aliases or walk the graph. While that source exists, lookup
+returns the existing `NotFound` and page omits the fresh candidate while advancing
+its bounded enumeration cursor. No new identity, pending intent, receipt or
+negative-cache record is written by this check.
+
+The publisher's existing Source plan still sees the old occurrence and performs
+the two actual renames. Its final callback preserves OccurrenceId, FileId and
+native incarnation, changes the applied parent, and makes the target visible.
+The old child's updated ancestor chain can then require the existing Reproject
+flow; lazy access cannot create a competing parent and hide that requirement.
+The check uses canonical parent equality, not path spelling or parent occurrence
+inequality: multiple occurrences of the same canonical directory may realize
+the same edge normally, and a new alias with a different edge is unaffected.
+It recomputes current graph facts after reopen or a graph move back, with no
+persistent barrier to clear. Schema, indexes, public APIs, budgets, P15 and native
+content-incarnation behavior are unchanged.
+
+`tests::staging::move_identity` adds real SQLite/P10, ordinary disk rename and
+reopen contracts for the pre-prepare lookup/page window, stable moved directory
+and held FDs, old cycle-link reprojection, bounded page progress, legal file and
+directory aliases, and graph reversal before publication. These tests call
+catalog callbacks after real local disk operations; they do not exercise FSKit
+or prove the mounted graph03 contract. The original production predicates and
+25-second bound remain unchanged. `P18-MOVE-IDENTITY-01.json` records the separate
+delta against e573329; `P18-INCARNATION-01.json` and its patch remain unchanged.
 
 ## Native content replacement delta
 
@@ -609,9 +642,10 @@ These are real SQLite/P10 and local disk catalog contracts. They directly call
 catalog callbacks after local disk operations; they do **not** prove a mounted
 FSKit handler, native ticket admission, dropped-observer drain, cross-process
 kernel cache behavior or Finder/TextEdit acceptance. Those require P18's central
-native/mounted suite. The 49 baseline contracts passed centrally; this worker
-has not built, tested or mounted the incarnation delta. Its eight new source
-contracts are listed in `P18-INCARNATION-01.json`.
+native/mounted suite. The 49 schema-4 contracts and then all 57 schema-5 contracts
+passed centrally. The eight incarnation contracts are listed in the unchanged
+`P18-INCARNATION-01.json`; its original source-only status is a historical record.
+This worker has not built, tested or mounted the three new Move identity contracts.
 The original large-directory bound remains 120 seconds, other contracts retain
 the 15-second bound. No timeout/assertion weakening is used.
 
@@ -626,13 +660,13 @@ builds remain central-owned. Only this crate adds the already-used `blake3`
 dependency for bounded xattr receipts. P15 FileCommit/FileReceipt/rename/unlink
 parameters and the file-commit hook's source bytes are unchanged.
 
-Run the complete 57-contract scope once (49 baseline + 8 incarnation), then strict Clippy,
-in the central Weft checkout after hash-guarded assembly. This incarnation delta
-changes no dependencies or root files:
+Run the complete 60-contract scope once (57 released + 3 Move identity), then
+strict Clippy, in the central Weft checkout after hash-guarded assembly. This
+Move identity delta changes no dependencies or root files:
 
 ```sh
-env -u CARGO_BUILD_TARGET CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=$WORKSPACE/weft-demo/target cargo test --locked -p weft-mount-catalog --lib -- --test-threads=1
-env -u CARGO_BUILD_TARGET CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=$WORKSPACE/weft-demo/target cargo clippy --locked -p weft-mount-catalog --all-targets -- -D warnings
+env -u CARGO_BUILD_TARGET CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=$WORKSPACE/weft-demo/target cargo test --locked --offline -p weft-mount-catalog --lib -- --test-threads=1
+env -u CARGO_BUILD_TARGET CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=$WORKSPACE/weft-demo/target cargo clippy --locked --offline -p weft-mount-catalog --all-targets -- -D warnings
 ```
 
 Implementation references: actual P10 transaction/query types; released P04

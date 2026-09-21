@@ -13,6 +13,140 @@ use weft_storage::sea_orm::{
 
 const WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
+#[tokio::test]
+async fn guarded_move_unmounted_round_survives_observer_drop_close_and_reopen() {
+    use weft_storage::items::{ItemMutation, ItemOrderTarget, ItemRef};
+
+    tokio::time::timeout(WAIT, async {
+        let mut fixture = Fixture::new(vec![
+            folder("root"),
+            folder("a"),
+            folder("b"),
+            link("a", temp("root"), temp("a")),
+            link("b", temp("a"), temp("b")),
+            link("back", temp("b"), temp("a")),
+        ])
+        .await;
+        let a = fixture.lookup(OccurrenceId::ROOT, "a".into()).await;
+        let b = fixture.lookup(a.occurrence_id, "b".into()).await;
+        let back = fixture.lookup(b.occurrence_id, "back".into()).await;
+        fixture
+            .mutate(vec![ItemMutation::MoveEdge {
+                edge_id: fixture.edges["b"].clone(),
+                parent: ItemRef::Id(fixture.config.root_item_id.clone()),
+                order: ItemOrderTarget::End,
+            }])
+            .await;
+        fixture
+            .guarded_move_target(OccurrenceId::ROOT, fixture.edges["b"].clone(), "b".into())
+            .await;
+        let repository = fixture.repository().await;
+        let cursor = repository.cursor().await.unwrap();
+        let graph = repository.state().await.unwrap();
+        let publisher = Publisher::open(fixture.owner.clone(), fixture.config.clone())
+            .await
+            .unwrap();
+
+        // Block the real Owner lane before an accepted, unmounted round reads
+        // SQL. Dropping its observer cannot let close skip that queued work.
+        let (entered, entry) = oneshot::channel();
+        let (released, release) = oneshot::channel();
+        let owner = fixture.owner.clone();
+        let blocked = tokio::spawn(async move {
+            owner
+                .storage(move |_| {
+                    async move {
+                        entered.send(()).unwrap();
+                        release.await.unwrap();
+                        Ok(())
+                    }
+                    .boxed()
+                })
+                .await
+                .unwrap();
+        });
+        entry.await.unwrap();
+        // Run the production round in its existing submit lane and observe
+        // completion independently of the Task that this contract drops.
+        let (started, start) = oneshot::channel();
+        let (finished, finish) = oneshot::channel();
+        let task = publisher
+            .submit(move |state, repository, gate| {
+                async move {
+                    started.send(()).unwrap();
+                    let progress = round(state, repository, gate).await?;
+                    finished.send(progress.clone()).unwrap();
+                    Ok(progress)
+                }
+                .boxed()
+            })
+            .unwrap();
+        start.await.unwrap();
+        let mut observer = Box::pin(task.wait());
+        assert!(futures::poll!(&mut observer).is_pending());
+        drop(observer);
+        publisher.begin_close();
+        let mut close = Box::pin(publisher.close());
+        assert!(futures::poll!(&mut close).is_pending());
+        drop(close);
+        released.send(()).unwrap();
+        blocked.await.unwrap();
+        let drained = finish.await.unwrap();
+        assert!(!drained.mounted);
+        assert!(drained.more);
+        assert_eq!(drained.published, 0);
+        assert_eq!(drained.cursor, cursor);
+        assert_eq!(drained.target.through, graph.change_head);
+        for _ in 0..2 {
+            publisher.close().await.unwrap();
+        }
+        assert_eq!(repository.cursor().await.unwrap(), cursor);
+        assert!(repository.pending(String::new()).await.unwrap().is_empty());
+        assert_eq!(repository.entry(b.occurrence_id).await.unwrap(), b);
+        assert_eq!(repository.entry(back.occurrence_id).await.unwrap(), back);
+        drop(publisher);
+        drop(repository);
+
+        // The pre-reservation guard is reconstructed from persisted facts.
+        // No mount, callback, receipt or physical publication is simulated.
+        fixture.reopen().await;
+        fixture
+            .guarded_move_target(OccurrenceId::ROOT, fixture.edges["b"].clone(), "b".into())
+            .await;
+        let repository = fixture.repository().await;
+        let publisher = Publisher::open(fixture.owner.clone(), fixture.config.clone())
+            .await
+            .unwrap();
+        let progress = publisher.reconcile().unwrap().wait().await.unwrap();
+        assert!(!progress.mounted);
+        assert!(progress.more);
+        assert_eq!(progress.published, 0);
+        assert_eq!(progress.cursor, cursor);
+        assert_eq!(progress.target.through, graph.change_head);
+        assert!(repository.pending(String::new()).await.unwrap().is_empty());
+        assert_eq!(repository.entry(b.occurrence_id).await.unwrap(), b);
+        assert_eq!(repository.entry(back.occurrence_id).await.unwrap(), back);
+        let next = plans(&repository).await;
+        assert!(next.iter().any(|intent| matches!(&intent.change,
+            PublicationChange::Put { expected: Some(expected), desired, .. }
+            if expected.occurrence_id == b.occurrence_id && desired.parent == OccurrenceId::ROOT)));
+        assert!(!next.iter().any(|intent| matches!(&intent.change,
+            PublicationChange::Put { expected: None, desired, .. }
+            if desired.entry_id == fixture.edges["b"])));
+        assert!(!next.iter().any(|intent| matches!(&intent.change,
+            PublicationChange::Remove { expected }
+            if expected.occurrence_id == b.occurrence_id || expected.occurrence_id == back.occurrence_id)));
+        let after = repository.state().await.unwrap();
+        assert_eq!(after.head, graph.head);
+        assert_eq!(after.change_head, graph.change_head);
+        assert_eq!(after.applied_version, graph.applied_version);
+        publisher.close().await.unwrap();
+        fixture.owner.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 #[test]
 fn reverse_classification_preserves_both_exact_native_incarnations() {
     let ticket = CallbackTicket {

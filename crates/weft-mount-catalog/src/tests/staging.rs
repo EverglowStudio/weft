@@ -2,6 +2,7 @@ use super::*;
 use sea_orm::{ColumnTrait, IntoActiveModel, QueryFilter};
 
 mod abandon;
+mod move_identity;
 mod namespace;
 mod recovery;
 mod reproject;

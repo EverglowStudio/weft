@@ -222,6 +222,38 @@ pub(crate) async fn unseen(
     db.query_all(&query).await?.into_iter().map(row).collect()
 }
 
+/// A moved edge's applied source must reach its new parent through publication,
+/// not a fresh lazy identity. Parent occurrence IDs alone cannot distinguish a
+/// move from legal aliases of the same canonical directory.
+pub(crate) async fn has_moved_source(
+    db: &impl ConnectionTrait,
+    mount: &str,
+    edge: &GraphEntry,
+) -> CatalogResult<bool> {
+    // Use the existing (mount, edge, occurrence) index and exact parent join.
+    // Return at most one match without loading the edge's aliases or graph.
+    let query = Query::select()
+        .expr(Expr::val(1))
+        .from_as(Alias::new("weft_mount_entry"), Alias::new("c"))
+        .join_as(
+            JoinType::InnerJoin,
+            Alias::new("weft_mount_entry"),
+            Alias::new("p"),
+            Cond::all()
+                .add(col("p", "mount_id").eq(col("c", "mount_id")))
+                .add(col("p", "occurrence_id").eq(col("c", "parent"))),
+        )
+        .and_where(col("c", "mount_id").eq(mount))
+        .and_where(col("c", "entry_id").eq(&edge.edge_id))
+        .and_where(col("c", "bound_entry_id").eq(&edge.edge_id))
+        .and_where(col("c", "live_name").is_not_null())
+        .and_where(col("c", "reserved").eq(false))
+        .and_where(col("p", "canonical_item_id").ne(&edge.parent_id))
+        .limit(1)
+        .to_owned();
+    Ok(db.query_one(&query).await?.is_some())
+}
+
 pub(crate) async fn lookup(
     db: &impl ConnectionTrait,
     mount: &mount::Model,

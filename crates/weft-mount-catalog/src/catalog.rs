@@ -210,6 +210,7 @@ impl CatalogStore {
                 if sql::occurrence(&tx, &mount.mount_id, parent, &value.edge_id)
                     .await?
                     .is_some()
+                    || graph::has_moved_source(&tx, &mount.mount_id, &value).await?
                 {
                     continue;
                 }
@@ -330,6 +331,7 @@ impl CatalogStore {
                                 &row.edge_id,
                             )
                             .await?
+                            || graph::has_moved_source(&tx, &mount.mount_id, &row).await?
                         {
                             continue;
                         }
