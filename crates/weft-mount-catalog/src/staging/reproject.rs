@@ -26,26 +26,30 @@ pub(super) async fn no_children(
 fn rename(
     source: &Entry,
     destination: &Entry,
-    over: Option<crate::FileId>,
+    over: Option<&Entry>,
     reverse: bool,
 ) -> PublicationCallback {
     if reverse {
         PublicationCallback::RevertRename {
             file_id: source.file_id,
+            native_incarnation: source.native_incarnation,
             source_parent: source.parent,
             source_name: source.name.clone(),
             destination_parent: destination.parent,
             destination_name: destination.name.clone(),
-            over_file_id: over,
+            over_file_id: over.map(|e| e.file_id),
+            over_native_incarnation: over.map(|e| e.native_incarnation),
         }
     } else {
         PublicationCallback::Rename {
             file_id: source.file_id,
+            native_incarnation: source.native_incarnation,
             source_parent: source.parent,
             source_name: source.name.clone(),
             destination_parent: destination.parent,
             destination_name: destination.name.clone(),
-            over_file_id: over,
+            over_file_id: over.map(|e| e.file_id),
+            over_native_incarnation: over.map(|e| e.native_incarnation),
         }
     }
 }
@@ -182,7 +186,7 @@ async fn install(
     let mut final_entry = state.temporary.clone();
     final_entry.parent = desired.parent;
     final_entry.name = desired.name.clone();
-    let over = state.destination.as_ref().map(|entry| entry.file_id);
+    let over = state.destination.as_ref();
     if *callback != rename(&state.temporary, &final_entry, over, false) {
         return Err(CatalogError::Conflict);
     }
@@ -293,6 +297,7 @@ async fn discard_new(
     if *callback
         != (PublicationCallback::RevertRemove {
             file_id: temporary.file_id,
+            native_incarnation: temporary.native_incarnation,
             parent: temporary.parent,
             name: temporary.name.clone(),
         })
@@ -325,6 +330,7 @@ async fn retire(
     if *callback
         != (PublicationCallback::Remove {
             file_id: old.file_id,
+            native_incarnation: old.native_incarnation,
             parent: old.parent,
             name: old.name.clone(),
         })

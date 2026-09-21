@@ -172,6 +172,8 @@ pub(crate) fn snapshot(row: &entry::Model) -> CatalogResult<Entry> {
     };
     if row.occurrence_id < 2
         || row.file_id < 2
+        || row.native_incarnation < 2
+        || (kind != EntryKind::File && row.native_incarnation != row.file_id)
         || row.parent < 2
         || row.revision < 0
         || row.content_revision.is_some_and(|revision| revision < 0)
@@ -184,6 +186,7 @@ pub(crate) fn snapshot(row: &entry::Model) -> CatalogResult<Entry> {
     Ok(Entry {
         occurrence_id: OccurrenceId(row.occurrence_id as u64),
         file_id: FileId(row.file_id as u64),
+        native_incarnation: row.native_incarnation as u64,
         parent: OccurrenceId(row.parent as u64),
         entry_id: row.entry_id.clone(),
         canonical_item_id: row.canonical_item_id.clone(),

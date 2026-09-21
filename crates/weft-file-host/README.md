@@ -203,8 +203,8 @@ Production startup is ordered as follows:
 Ordinary create prepares and durably imports a real empty CAS object outside
 SQL, then calls catalog `create(&Store, &CreateEntry)` for its P10 Create/Link,
 Ready fact and metadata transaction. Rename/unlink and native attributes/xattrs
-use the catalog APIs. Successful P15 write/truncate calls catalog `touch_file`
-with a stable operation UUID. Close reserves the P15 session UUID for sealing
+use the catalog APIs. Successful P15 write/truncate calls catalog `touch_file_native`
+with the exact native incarnation and a stable operation UUID. Close reserves the P15 session UUID for sealing
 and publication, then refreshes Owner without another metadata touch. A
 write-capable open with no mutation preserves mtime/ctime; actual same-byte
 writes still touch metadata, and close preserves later explicit time updates.
@@ -215,11 +215,13 @@ their documented separate transaction boundaries; metadata failure is returned
 even if bytes already committed. P15 completion/recovery always awaits a real
 `Owner::storage_write` no-op notification, including failure cleanup.
 
-Open takes a client UUID and fixed `ItemIdentity`. Each open owns an independent
+Open takes a client UUID, fixed `ItemIdentity` and `native_incarnation`.
+The session/occurrence/FileId/incarnation must match an existing native retain;
+a latest occurrence is never a fallback for an unretained file. Each open owns an independent
 P13 OpenFile lease. Clean reads use P14 `open_local` or the explicitly configured
 `open_remote` on a fixed manifest; they never call `FileHost::read_item` again.
 Old clean handles keep their original size and sequence after a replacement.
-Dirty handles share the existing P15 writer for their FileId. Every P15 write
+Dirty handles share the existing P15 writer only within `(FileId, incarnation)`. Every P15 write
 is durable before acknowledgment; flush joins ordered inspection without
 prematurely sealing a still-open writer. Last-writer close seals and joins the
 actual P15 publication. Repeated close keeps its error. A valid current-session
@@ -233,7 +235,7 @@ space, canonical object and initial file; the sample includes the writer's
 session UUID and durable revision. Writes, truncates, size attributes, opens,
 last-writer seal and explicit recovery share the existing snapshot gate. A
 sample therefore joins an in-flight mutation rather than treating its old SQL
-revision as stable. This gate is released before native stat or any callback.
+revision as stable. This gate is released before native stat or waiting for a native reply.
 After close, sampling rereads the current catalog, including a seal which has
 already reached Published. Changed samples restart bounded P16 discovery
 without advancing the old cursor. Stable size, identity, kind and link-target
@@ -248,20 +250,76 @@ pages at most 128 entries, and catalog/P14/P15 maintain their own storage limits
 Admission uses owned tasks: dropping a request or close observer never cancels
 the accepted SQL/disk work or its refresh, and failures reach `wait_failure`.
 
+## Native content incarnations
+
+Wire `Snapshot.native_incarnation` and `ItemRequest.native_incarnation` are
+nonzero. Wire Entry and ItemIdentity keep their existing fields. The catalog
+owns persistent file incarnations; directories and cycle links use their
+physical FileId (root is 2). P15 in-place writes, truncates and seals preserve
+the incarnation even when the CAS hash or content revision changes. External
+SetFile publication installs a new incarnation with the same public FileId.
+All realized aliases of that content use that incarnation, and each alias is
+updated only by its own real Create/rename-over callback.
+
+`attributes_native` selects the exact occurrence and incarnation, including
+retained tombstones. A native object first delivered for a publication temporary
+keeps that original identity after installation at the final alias. While that
+incarnation is current, its temporary identity sees the same P15 content and
+metadata as its aliases; retirement freezes that incarnation's catalog content
+and attributes. A real matching native retain permits `open_retained_file` on
+that tombstone. The strict ordinary P13 `open_file` behavior is unchanged.
+Old P14 readers keep their original manifest and snapshot size/sequence. A/C
+share native objects and monotonic attribute high-water marks only within the
+same `(FileId, incarnation)`; Swift still reports the stable external FileId.
+
+Write admission uses catalog `validate_native`; metadata mutations and native
+xattr access also validate incarnation inside their SQL transaction. This
+checks canonical current content, including when another alias still exposes
+the old generation. A retired native object cannot mutate the new generation.
+Xattrs have no historical byte store: old-generation native get/list returns a
+typed conflict. P15's existing expected-file transaction remains the final
+publication fence. Metadata touch, owned close, first errors and Owner refresh
+retain their existing responsibilities.
+
+Rename/Remove callbacks echo the actual native incarnation; Rename's over-file
+and over-incarnation options must be present together. `mutation.item` describes
+the actual temporary/native identity, while Applied.entry may describe the
+final namespace occurrence. Only mutation.item receives a token; an entry copy
+shares it only if the complete identity matches. Neither parent nor over-item
+allocates a token. A's synchronous native retirement disconnects dedup before
+C releases its Items lock; asynchronous cleanup then closes only the original
+native ID and exact tokens.
+
+This delta covers remote content replacement at the same parent/name. A change
+which combines content replacement with a move or rename remains an explicit
+catalog Conflict with pending work; it must not advance the publisher cursor or
+invent a receipt. That combined case is not implemented by this delta.
+
+The new `mount::callbacks::tests::incarnation_tests` source covers real
+SQLite/CAS/P14/P15 old/new readers, per-alias replacement, temporary identities,
+ordinary same-generation writes, exact reclaim, and two independently completed
+reply IDs. The latter uses real catalog SQL and the production private reply
+handler/registry/turn, not P16's private Gate or a fabricated mounted syscall.
+An additional callback test covers owned waiting after an observer is dropped.
+These contracts are prepared source only. Central must run them together with
+P16 Gate/Task contracts and the unchanged production graph fixture. The SDK
+same-fileID probe does not establish production multi-Create alias publication
+or the complete mounted graph contract.
+
 ## Native leases and callback drain
 
 GetRoot, Lookup and every `MutationResult.item` allocate a fresh `retain_id`.
 There are at most 4096 native tokens, plus the independent root pin and open
 handle leases. Parents, over-item, page and attribute snapshots have no token.
 An Applied callback's optional entry shares the mutation-item token when they
-name the same identity. P16 reproject retirement can return the new installed
+name the same occurrence, FileId and incarnation. P16 reproject retirement can return the new installed
 entry while the actual callback removes the old temporary inode; that separate
 publication entry has no native token. Mutation uses exact actual operands and
 staging to retrieve the actual fixed object/tombstone. The entire Begin DTO,
 including its token, is replayed without allocating again.
 
 Reclaim carries `{ target: ItemRequest, retain_id }` and removes only that exact
-session/occurrence/FileId lease. A delayed old reclaim cannot delete a later
+session/occurrence/FileId/incarnation lease. A delayed old reclaim cannot delete a later
 lookup's lease. Duplicate absent tokens in the current live session are harmless;
 cross-session or mismatched live-token targets fail. Reclaim runs directly in
 the resource registry, remains available while ordinary admission is closed,
@@ -273,9 +331,16 @@ joins it after publisher delivery before Complete. Delivery errors follow the
 same cleanup path; no native block is replied twice.
 
 Begin reserves a reply ID, full public session, P16 ticket and exact actual
-callback before invoking P16. Its reply closure publishes Applied or Failed
+callback before invoking P16. Its owned tracker first takes a private callback
+turn, then the snapshot gate, and enqueues P16 SQL. Every callback follows this
+order. The turn mirrors P16's existing serial callback lane: a later attempt
+cannot hold the snapshot gate behind an earlier native reply. The production
+reply handler constructs the full DTO and releases the snapshot gate before
+publishing Applied or Failed
 (including real SQL errors) to a watch slot, then waits for the independent
-Complete oneshot. An owned tracker joins `Task::wait`; Begin does not. Complete
+Complete oneshot. The owned tracker joins `Task::wait` before releasing its
+callback turn; Begin does not wait for that task. Complete and Reclaim acquire
+neither the turn nor the snapshot gate. Complete
 validates the full original request and directly signals the registry, then
 joins that owned result. The P16 Gate lease therefore lasts through actual
 native completion, not merely SQL commit. Ordinary writes/attributes are never

@@ -97,6 +97,7 @@ async fn new_directory_reopens_unexpanded_and_reverts_before_real_successor_inst
         assert!(!temporary.exists());
         let reverse = PublicationCallback::RevertRemove {
             file_id: stage.temporary.file_id,
+            native_incarnation: stage.temporary.native_incarnation,
             parent: stage.temporary.parent,
             name: stage.temporary.name.clone(),
         };
@@ -265,6 +266,7 @@ async fn new_directory_revert_keeps_realized_children_and_pending_after_reopen()
                     &plan.operation_id,
                     &PublicationCallback::RevertRemove {
                         file_id: stage.temporary.file_id,
+                        native_incarnation: stage.temporary.native_incarnation,
                         parent: stage.temporary.parent,
                         name: stage.temporary.name.clone(),
                     }
@@ -391,11 +393,13 @@ async fn final_callback_rechecks_ancestor_and_reverted_barrier_waits_for_atomic_
         .unwrap();
         let reverse = PublicationCallback::RevertRename {
             file_id: child.file_id,
+            native_incarnation: child.native_incarnation,
             source_parent: child.parent,
             source_name: child_stage.temporary.name,
             destination_parent: child.parent,
             destination_name: child.name.clone(),
             over_file_id: None,
+            over_native_incarnation: None,
         };
         callback(&f, &child_plan, &reverse).await;
         // Parent never materialized because the proof disappeared. Restore the
@@ -414,11 +418,13 @@ async fn final_callback_rechecks_ancestor_and_reverted_barrier_waits_for_atomic_
         std::fs::rename(disk.join(&parent_stage.temporary.name), disk.join("P1")).unwrap();
         let reverse = PublicationCallback::RevertRename {
             file_id: parent.file_id,
+            native_incarnation: parent.native_incarnation,
             source_parent: parent.parent,
             source_name: parent_stage.temporary.name,
             destination_parent: parent.parent,
             destination_name: parent.name.clone(),
             over_file_id: None,
+            over_native_incarnation: None,
         };
         let restored = callback(&f, &parent_plan, &reverse).await.entry.unwrap();
         f.mutate(&[

@@ -111,7 +111,11 @@ impl Executor {
             return Err(Error::ReconciliationRequired);
         }
         if stage.phase == PublicationStagePhase::Reserved {
-            match stage.source.as_ref().filter(|entry| entry.present) {
+            match stage
+                .source
+                .as_ref()
+                .filter(|entry| entry.present && !content_replacement(&stage))
+            {
                 Some(source) => {
                     self.rename(&operation, source, &stage.temporary, None, false)
                         .await?
@@ -131,6 +135,7 @@ impl Executor {
                         && stage.destination.as_ref().is_some_and(|entry| {
                             entry.kind == EntryKind::File
                                 && entry.file_id == stage.temporary.file_id
+                                && entry.native_incarnation == stage.temporary.native_incarnation
                         })
                     {
                         self.verify_entry(stage.destination.clone().expect("checked destination"))
@@ -276,20 +281,24 @@ impl Executor {
             let callback = if reverse {
                 PublicationCallback::RevertRename {
                     file_id: source.file_id,
+                    native_incarnation: source.native_incarnation,
                     source_parent: source.parent,
                     source_name: source.name.clone(),
                     destination_parent: destination.parent,
                     destination_name: destination.name.clone(),
                     over_file_id: replace.as_ref().map(|entry| entry.file_id),
+                    over_native_incarnation: replace.as_ref().map(|entry| entry.native_incarnation),
                 }
             } else {
                 PublicationCallback::Rename {
                     file_id: source.file_id,
+                    native_incarnation: source.native_incarnation,
                     source_parent: source.parent,
                     source_name: source.name.clone(),
                     destination_parent: destination.parent,
                     destination_name: destination.name.clone(),
                     over_file_id: replace.as_ref().map(|entry| entry.file_id),
+                    over_native_incarnation: replace.as_ref().map(|entry| entry.native_incarnation),
                 }
             };
             Ok((
@@ -315,12 +324,14 @@ impl Executor {
             let callback = if reverse {
                 PublicationCallback::RevertRemove {
                     file_id: entry.file_id,
+                    native_incarnation: entry.native_incarnation,
                     parent: entry.parent,
                     name: entry.name.clone(),
                 }
             } else {
                 PublicationCallback::Remove {
                     file_id: entry.file_id,
+                    native_incarnation: entry.native_incarnation,
                     parent: entry.parent,
                     name: entry.name.clone(),
                 }
@@ -357,7 +368,10 @@ impl Executor {
             require_phase(&stage, PublicationStagePhase::Materialized)?;
         }
         require_phase(&stage, PublicationStagePhase::Materialized)?;
-        if !reproject && let Some(source) = stage.source.as_ref().filter(|entry| entry.present) {
+        if !reproject
+            && !content_replacement(&stage)
+            && let Some(source) = stage.source.as_ref().filter(|entry| entry.present)
+        {
             self.rename(&operation, &stage.temporary, source, None, true)
                 .await?;
         } else {
@@ -549,6 +563,23 @@ impl Executor {
         self.verify_entry(self.repository.entry(receipt.occurrence_id).await?)
             .await
     }
+}
+
+// A remote content Put preserves its logical alias and FileId. Catalog reserves
+// a distinct temporary occurrence with a shared new native incarnation; the old
+// final name stays installed until the actual rename-over callback commits.
+fn content_replacement(stage: &StagedPublication) -> bool {
+    let PublicationChange::Put { desired, .. } = &stage.publication.intent.change else {
+        return false;
+    };
+    stage.source.as_ref().is_some_and(|source| {
+        source.present
+            && source.kind == EntryKind::File
+            && desired.kind == EntryKind::File
+            && source.file != desired.file
+            && source.file_id == stage.temporary.file_id
+            && source.native_incarnation != stage.temporary.native_incarnation
+    })
 }
 
 fn require_phase(stage: &StagedPublication, expected: PublicationStagePhase) -> Result<()> {

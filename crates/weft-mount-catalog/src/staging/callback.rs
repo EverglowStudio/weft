@@ -6,28 +6,34 @@ use crate::{
 
 fn rename_callback(state: &State, destination: &Entry, revert: bool) -> PublicationCallback {
     let temporary = &state.temporary;
-    let over_file_id = if revert {
+    let over = if revert {
         None
     } else {
-        state.destination.as_ref().map(|e| e.file_id)
+        state.destination.as_ref()
     };
+    let over_file_id = over.map(|e| e.file_id);
+    let over_native_incarnation = over.map(|e| e.native_incarnation);
     if revert {
         PublicationCallback::RevertRename {
             file_id: temporary.file_id,
+            native_incarnation: temporary.native_incarnation,
             source_parent: temporary.parent,
             source_name: temporary.name.clone(),
             destination_parent: destination.parent,
             destination_name: destination.name.clone(),
             over_file_id,
+            over_native_incarnation,
         }
     } else {
         PublicationCallback::Rename {
             file_id: temporary.file_id,
+            native_incarnation: temporary.native_incarnation,
             source_parent: temporary.parent,
             source_name: temporary.name.clone(),
             destination_parent: destination.parent,
             destination_name: destination.name.clone(),
             over_file_id,
+            over_native_incarnation,
         }
     }
 }
@@ -37,11 +43,13 @@ fn first_callback(state: &State) -> PublicationCallback {
     match state.source.as_ref().filter(|source| source.present) {
         Some(source) => PublicationCallback::Rename {
             file_id: source.file_id,
+            native_incarnation: source.native_incarnation,
             source_parent: source.parent,
             source_name: source.name.clone(),
             destination_parent: temporary.parent,
             destination_name: temporary.name.clone(),
             over_file_id: None,
+            over_native_incarnation: None,
         },
         None => PublicationCallback::Create {
             parent: temporary.parent,
@@ -148,6 +156,7 @@ async fn temporary_current(
         || current.parent != temporary.parent
         || current.name != temporary.name
         || current.file_id != temporary.file_id
+        || current.native_incarnation != temporary.native_incarnation
         || current.kind != temporary.kind
         || current.canonical_item_id != temporary.canonical_item_id
         || (forward && current != *temporary)
@@ -205,6 +214,7 @@ async fn forward(
             destination.name = desired.name.clone();
             let same_inode = state.destination.as_ref().is_some_and(|entry| {
                 entry.file_id == current.file_id
+                    && entry.native_incarnation == current.native_incarnation
                     && entry.canonical_item_id == current.canonical_item_id
                     && entry.kind == EntryKind::File
                     && current.kind == EntryKind::File
@@ -215,6 +225,7 @@ async fn forward(
                 // the actual unlink of the temporary link can settle this Put.
                 PublicationCallback::Remove {
                     file_id: current.file_id,
+                    native_incarnation: current.native_incarnation,
                     parent: current.parent,
                     name: current.name.clone(),
                 }
@@ -263,6 +274,7 @@ async fn forward(
             if *callback
                 != (PublicationCallback::Remove {
                     file_id: current.file_id,
+                    native_incarnation: current.native_incarnation,
                     parent: current.parent,
                     name: current.name.clone(),
                 })
@@ -329,6 +341,7 @@ async fn revert(
             if *callback
                 != (PublicationCallback::RevertRemove {
                     file_id: current.file_id,
+                    native_incarnation: current.native_incarnation,
                     parent: current.parent,
                     name: current.name.clone(),
                 })
@@ -382,7 +395,16 @@ pub(super) async fn apply(
     if before.publication.superseded.is_some() || before.publication.abandonment.is_some() {
         return Err(CatalogError::Conflict);
     }
-    let entry = if matches!(
+    let entry = if content::staged(&state) {
+        content::apply(
+            tx,
+            &mut row,
+            &mut state,
+            &before.publication.intent,
+            callback,
+        )
+        .await?
+    } else if matches!(
         before.publication.intent.change,
         PublicationChange::Reproject { .. }
     ) {

@@ -51,7 +51,7 @@ internally. This crate does not mount, sign, enable, or supervise an extension.
 
 ## Two-stage publication reply
 
-1. Capture `ActualCallback` using the original native parent/name/FileId
+1. Capture `ActualCallback` using the original native parent/name/FileId/incarnation
    operands at handler entry. `captureCallback(actual:)` returns a complete P16
    ticket or `None` for an ordinary operation. A stale reserved operation must
    fail; it must not become an ordinary mutation. Capture once and keep that
@@ -59,7 +59,7 @@ internally. This crate does not mount, sign, enable, or supervise an extension.
 2. `callback(ticket:actual:reply:)` synchronously admits an owned Rust task and
    retains the foreign `NativeReply`. The generated ABI uses a retained,
    cross-thread, reentrant foreign async contract. Reentry is needed only for
-   synchronous `retainItem`/`selectSnapshot` during native result delivery. No
+   synchronous `retainItem`/`selectSnapshot`/`retireItem` during native result delivery. No
    Rust state lock is held across foreign code.
 3. `BeginCallback` contains the public session, random reply UUID, full P16
    ticket, and exact actual operands. It returns `CallbackDelivery`, including
@@ -105,11 +105,30 @@ not discard an uncertain native reply. No additional Forget RPC is required.
 ## Native items, I/O, and directory cookies
 
 `retainItem(snapshot:)` returns an immutable native ID. Swift stores only the
-actual FSItem plus that ID. Ordinary aliases share FileId; directories/cycle
-links have occurrence-specific FileIds. The original native lifecycle identity
+actual FSItem plus that ID, keyed by this native ID. Every delivery calls
+`retainItem`, including an alias of an existing FSItem. Rust deduplicates by
+`(entry.file_id, native_incarnation)`: ordinary file aliases in one content
+incarnation share a native ID, while a remote replacement gets a different ID
+and FSItem with the same external FileId. Directories/cycle links use their
+occurrence-specific physical FileId as the incarnation. All incarnations are
+nonzero. The host assigns file incarnations at remote publication boundaries;
+ordinary P15 writes remain in their existing incarnation. Neither content hash
+nor revision is used to invent an incarnation in this crate.
+
+`Snapshot.native_incarnation` and `ItemRequest.native_incarnation` carry that
+exact identity; wire `Entry` and `ItemIdentity` are unchanged. File get/open
+must resolve the existing host native retain registry by validated public
+session, occurrence, FileId and incarnation, never substitute the current
+catalog version. Directory/root queries validate the public session and use
+`incarnation == file_id`. Open, read, write, truncate, flush, get and attribute
+updates validate the returned snapshot against the native binding. The original native lifecycle identity
 never changes because a path is renamed, replaced, or unlinked. Only explicit
 namespace rename/remove resolves its SDK-supplied parent/name and verifies the
-expected FileId before obtaining a current occurrence stamp.
+expected FileId and incarnation before obtaining a current occurrence stamp.
+Actual Rename/Remove include `native_incarnation`; Rename also includes
+`over_native_incarnation`, strictly paired with `over_file_id`. These exact
+operands survive capture, Begin replay and Complete without recapture. Create
+gets its incarnation from the host's exact staged result.
 
 `Snapshot.retain_id: Option<String>` names one exact host native lease.
 GetRoot, Lookup and every `MutationResult.item` issue a fresh token. Parents,
@@ -124,7 +143,7 @@ root FSItem during volume initialization: activation calls `rootItem()` (the
 existing GetRoot RPC) and delivers that snapshot under the Items lock.
 
 A native ID owns its original token permanently. Reusing a native FSItem calls
-`selectSnapshot` with the incoming snapshot; an additional token is queued once
+`retainItem` and then `selectSnapshot` with the incoming snapshot; an additional token is queued once
 for exact release. The original owner's token is never treated as surplus.
 Selection preserves the input token while choosing attributes/sequence. New
 token-producing RPCs reserve a bounded Rust ownership slot before admission;
@@ -139,18 +158,28 @@ under the same lock, invoke the real error reply once, then await
 after that exact rollback and capture cleanup. Later cleanup failure cannot
 invoke an already completed OS reply a second time.
 
+Inside every successful `FSItem.tryReclaim` closure, including construction
+rollback, Swift calls synchronous `retireItem(nativeId:)` before removing the
+native map entry. Retirement removes only that ID's deduplication index; it
+does no I/O, closes no handle and has no fallible branch. Unknown/repeated IDs
+are successful no-ops. A fresh retain in the gap before async reclaim therefore
+gets a new native ID even for the same FileId/incarnation. The retired object's
+original token and handles remain owned and budgeted until exact-ID reclaim
+finishes. No old cleanup can remove the new ID's index, token or handles.
+
 `ReclaimRequest { target: ItemRequest, retain_id: String }` never releases by
 occurrence alone. A late old native reclaim therefore cannot release a new
 generation's token, including when both name the same occurrence. The host
 accepts an unknown token idempotently only after validating the current public
-session; a known token with a different target/session is rejected. Native
+session; a known token with a different target/incarnation/session is rejected. Native
 cleanup runs as owned work during stopping, independently of ordinary admission.
 Release errors remain typed on the client session's eventual detach result.
 
 Call synchronous `selectSnapshot(nativeId:snapshot:)` within the native Items
-lock **before** constructing `FSItem.Attributes`. FileId-shared sequence
+lock **before** constructing `FSItem.Attributes`. `(FileId, incarnation)`-shared sequence
 watermarks prevent an old network response from receiving a newer framework
-attribute sequence. `nativeId == 0` supports unretained enumeration rows. An
+attribute sequence. The old incarnation's reader/size cannot be promoted by a
+new incarnation's attributes. `nativeId == 0` supports unretained enumeration rows. An
 evicted watermark establishes a conservative sequence floor; an old unseen
 snapshot is rejected rather than delivered backward. The host assigns sequence
 numbers at the real SQL query/mutation linearization point.
@@ -209,11 +238,24 @@ or fake FFI handles are checked in.
 DTO replay, changed-payload rejection, retained foreign completion ordering,
 SQL-error delivery, dropped observer ownership, completion failure, frame
 bounds, native identity/attribute high-water behavior, exact retain generations,
-surplus deduplication, release gates, and retained cleanup failures. Its service is an
+surplus deduplication, release gates, and retained cleanup failures.
+`src/contracts/incarnations.rs` adds same-incarnation multi-Create alias reuse,
+old/new attribute and handle isolation, fixed-incarnation response checks,
+retire-before-reclaim races, and exact callback source/over operands. Its service is an
 explicit transport fixture: it does not pretend to execute SQL or mount FSKit.
 The FileHost workset must provide actual P13/P14/P15/P16 contracts, and the native
 workset must provide real FSKit reply, sandbox, mount, signing and syscall
 evidence.
+
+The independent SDK probe proved distinct FSItem objects with external FileId
+50 and held-old/new-open bytes on macOS 27.0 (26A428), Xcode 27.0 (27A266a).
+Its final verdict SHA256 is
+`a7803ef4aeafa2bbf8ea18f204e26422dbd0edb8a66194a9e1fbcf0edb3aaa3c`.
+The probe used one Create followed by a temporary alias link. Production uses
+an actual Create for every realized alias and returns the same new-incarnation
+FSItem for those Create replies. The probe does not prove that extra behavior:
+the original production graph contract must still demonstrate every alias's
+new opens, held old descriptors, bytes, sizes and stable external FileId.
 
 Worker validation is limited to source inspection, rustfmt parsing/formatting
 and write-scope checks. No build, test execution, bindgen, install, target/lock

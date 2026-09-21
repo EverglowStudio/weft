@@ -89,7 +89,7 @@ struct Inner {
     root_pin: Mutex<Option<EntryLease>>,
     /// Ordinary snapshots and dirty mutations share one ordering point. No
     /// publisher syscall or native completion wait ever acquires this gate.
-    snapshots: tokio::sync::Mutex<snapshot::Ordering>,
+    snapshots: Arc<tokio::sync::Mutex<snapshot::Ordering>>,
     lifecycle: tokio::sync::Mutex<()>,
     wake: Notify,
     native_changed: Notify,
@@ -249,7 +249,7 @@ impl MountHost {
             handles: Mutex::new(BTreeMap::new()),
             items: Mutex::new(BTreeMap::new()),
             root_pin: Mutex::new(None),
-            snapshots: tokio::sync::Mutex::new(snapshot::Ordering::default()),
+            snapshots: Arc::new(tokio::sync::Mutex::new(snapshot::Ordering::default())),
             lifecycle: tokio::sync::Mutex::new(()),
             wake: Notify::new(),
             native_changed: Notify::new(),

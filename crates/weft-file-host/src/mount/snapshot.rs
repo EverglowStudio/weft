@@ -80,6 +80,81 @@ pub(super) fn stamp(value: wire::EntryStamp) -> catalog::EntryStamp {
 }
 
 impl Inner {
+    pub(super) async fn native_attributes(
+        &self,
+        target: &wire::ItemRequest,
+    ) -> Result<catalog::AttributeSnapshot> {
+        if target.native_incarnation == 0 {
+            return Err(Error::Stale);
+        }
+        let observed = self
+            .catalog
+            .attributes_native(
+                &self.options.catalog.mount_id,
+                catalog::OccurrenceId(target.item.occurrence_id),
+                target.native_incarnation,
+            )
+            .await?;
+        if observed.entry.file_id.0 != target.item.file_id
+            || observed.entry.native_incarnation != target.native_incarnation
+        {
+            return Err(Error::Stale);
+        }
+        // Directory queries used by enumeration need no FSItem lease. Files
+        // must already belong to this native session and exact incarnation.
+        // A current occurrence with the same public FileId is never a fallback.
+        if observed.entry.kind == catalog::EntryKind::File
+            && !self
+                .items
+                .lock()
+                .expect("native items")
+                .values()
+                .any(|item| {
+                    let entry = item.lease.entry();
+                    item.session == target.session
+                        && entry.occurrence_id.0 == target.item.occurrence_id
+                        && entry.file_id.0 == target.item.file_id
+                        && entry.native_incarnation == target.native_incarnation
+                })
+        {
+            return Err(Error::Stale);
+        }
+        Ok(observed)
+    }
+
+    pub(super) async fn current_entry(&self, target: &wire::ItemRequest) -> Result<catalog::Entry> {
+        self.native_attributes(target).await?;
+        let current = self
+            .catalog
+            .validate_native(
+                &self.options.catalog.mount_id,
+                catalog::OccurrenceId(target.item.occurrence_id),
+                target.native_incarnation,
+            )
+            .await?;
+        if current.entry.file_id.0 != target.item.file_id {
+            return Err(Error::Stale);
+        }
+        Ok(current.entry)
+    }
+
+    pub(super) async fn snapshot_at(
+        &self,
+        occurrence: u64,
+        native_incarnation: u64,
+        order: &mut Ordering,
+    ) -> Result<wire::Snapshot> {
+        let snapshot = self
+            .catalog
+            .attributes_native(
+                &self.options.catalog.mount_id,
+                catalog::OccurrenceId(occurrence),
+                native_incarnation,
+            )
+            .await?;
+        self.convert_snapshot(snapshot, order).await
+    }
+
     pub(super) async fn snapshot(
         &self,
         occurrence: u64,
@@ -110,7 +185,9 @@ impl Inner {
             },
             |file| file.size,
         );
-        if let Some(writer) = self.writer_for(snapshot.entry.file_id.0) {
+        if let Some(writer) =
+            self.writer_for(snapshot.entry.file_id.0, snapshot.entry.native_incarnation)
+        {
             size = self
                 .writeback
                 .snapshot(writer.request().session_id.clone())?
@@ -121,6 +198,7 @@ impl Inner {
         let attrs = snapshot.attributes;
         Ok(wire::Snapshot {
             retain_id: None,
+            native_incarnation: snapshot.entry.native_incarnation,
             entry: entry(snapshot.entry),
             parent_file_id: snapshot.parent_file_id.0,
             attributes: wire::Attributes {
@@ -177,6 +255,7 @@ impl Inner {
             if retained.session != request.target.session
                 || retained.lease.entry().occurrence_id.0 != request.target.item.occurrence_id
                 || retained.lease.entry().file_id.0 != request.target.item.file_id
+                || retained.lease.entry().native_incarnation != request.target.native_incarnation
             {
                 return Err(Error::Conflict);
             }
@@ -190,12 +269,16 @@ impl Inner {
         exact: catalog::Entry,
         source: u64,
         destination: Option<u64>,
-        over: Option<u64>,
+        over: Option<(u64, u64)>,
         order: &mut Ordering,
     ) -> Result<wire::MutationResult> {
         let observed = self
             .catalog
-            .attributes(&self.options.catalog.mount_id, exact.occurrence_id)
+            .attributes_native(
+                &self.options.catalog.mount_id,
+                exact.occurrence_id,
+                exact.native_incarnation,
+            )
             .await?;
         if observed.entry != exact {
             return Err(Error::Conflict);
@@ -207,7 +290,7 @@ impl Inner {
             None => None,
         };
         let over_item = match over {
-            Some(id) => Some(self.snapshot(id, order).await?),
+            Some((id, incarnation)) => Some(self.snapshot_at(id, incarnation, order).await?),
             None => None,
         };
         // Reserve the native lease only once every fallible SQL/DTO operation

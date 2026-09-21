@@ -54,17 +54,20 @@ fn rename_operand(
 ) -> PublicationCallback {
     PublicationCallback::Rename {
         file_id: from.file_id,
+        native_incarnation: from.native_incarnation,
         source_parent: from.parent,
         source_name: from.name.clone(),
         destination_parent: parent,
         destination_name: name.into(),
         over_file_id: over,
+        over_native_incarnation: over.map(|id| id.0),
     }
 }
 
 fn remove_operand(entry: &Entry) -> PublicationCallback {
     PublicationCallback::Remove {
         file_id: entry.file_id,
+        native_incarnation: entry.native_incarnation,
         parent: entry.parent,
         name: entry.name.clone(),
     }
@@ -336,11 +339,13 @@ async fn p15_content_revision_survives_real_reverse_rename_and_atomic_successor_
         ));
         let reverse = PublicationCallback::RevertRename {
             file_id: source.file_id,
+            native_incarnation: source.native_incarnation,
             source_parent: source.parent,
             source_name: stage.temporary.name.clone(),
             destination_parent: source.parent,
             destination_name: source.name.clone(),
             over_file_id: None,
+            over_native_incarnation: None,
         };
         std::fs::rename(disk.join(&stage.temporary.name), disk.join(&source.name)).unwrap();
         let reverted = callback(&f, &plan, &reverse).await;
@@ -571,6 +576,7 @@ async fn independent_sqlite_reservations_and_callback_replays_keep_ids_and_capac
         std::fs::remove_file(&path).unwrap();
         let reverse = PublicationCallback::RevertRemove {
             file_id: a.temporary.file_id,
+            native_incarnation: a.temporary.native_incarnation,
             parent: a.temporary.parent,
             name: a.temporary.name.clone(),
         };

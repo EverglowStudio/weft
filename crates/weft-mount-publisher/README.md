@@ -5,10 +5,12 @@ filesystem. P13 owns every intent, stage, identity, receipt and cursor. Preparat
 is not visibility; a syscall result is not a catalog receipt; a delivered SQL
 result is not native reply drain.
 
-This is a source-only candidate for macOS and Linux. It requires the P16 catalog
-schema-3 candidate, which strictly rejects the previous layout. Root Cargo
-membership and dependency integration belong to the central integrator. No P16
-build, test run, production FSKit wiring or mount validation is claimed here.
+The P18 content-incarnation repair is a source-only delta over central Weft
+`1d2a1a947bee0ba9ea9fae60f0c207c0f8830326`, including its existing
+`reconcile_with_inspector` repair. It requires the matching catalog incarnation
+candidate and P18 host/bridge changes. No build, test run, or production mount
+validation of this delta has been performed in its source worktree. Historical
+P16 module evidence remains separate from production FSKit acceptance.
 
 ## Public entry points
 
@@ -20,6 +22,7 @@ Accepted initialization remains owned if the caller drops its future.
 | --- | --- |
 | `attach(PathBuf) -> Result<Task<MountedSession>>` | After a real host mount, open its root without following symlinks and verify the catalog root inode/type. Return a new session UUID for the authenticated callback bridge. A matching inode alone does not prove a real mount. |
 | `reconcile() -> Result<Task<Progress>>` | One bounded round. Continue while `more && mounted`; also wake after organization changes and actual directory enumeration. |
+| `reconcile_with_inspector(Inspector) -> Result<Task<Progress>>` | Use the host's coherent applied file and optional durable dirty revision only for ordinary planner inspection. Active publication and staging retain their strict verification. |
 | `callback_ticket(session, operation) -> Result<CallbackTicket>` | Capture session/op/step/direction at native handler entry. Parse the operation and slot with catalog's `temporary_operation`; never infer it from a matching inode. |
 | `callback(ticket, actual, reply) -> Result<Task<PublicationCallbackResult>>` | Own callback SQL and native reply completion on the separate callback lane. The exact generic signature is in `src/runtime.rs`. |
 | `supersede(operation, replacement) -> Result<Task<StagedPublication>>` | Join existing work, inspect durable phase, physically reverse a pre-install temporary object if needed, verify namespace and then link the replacement intent. Installed Reproject cannot supersede. |
@@ -85,7 +88,8 @@ symlink target. SQL and Owner are released before a syscall.
 | Change | Actual operations and callback boundaries |
 | --- | --- |
 | New or hidden-source Put | Exclusive create/mkdir/symlink Single, then rename to final. Hidden identities use Create, not a nonexistent source rename. |
-| Existing same-kind Put | Rename source to Single, then rename to final. Regular-file aliases with the exact same destination inode use terminal unlink(Single), since POSIX rename would be a no-op. |
+| Existing same-kind namespace Put | Rename source to Single, then rename to final. Regular-file aliases use terminal unlink(Single) only when destination FileId **and native incarnation** both match, since POSIX rename would be a no-op. |
+| Remote file-content Put at the same parent/name | Exclusive Create Single with a new native incarnation, then rename over the exact old FileId/incarnation. The old final name stays installed until that callback commits. |
 | Remove | Reserve the parent barrier, remove already-realized children postorder, then rename source to Single and unlink/rmdir it. |
 | Reproject | Create New, park the old physical source at Old, rename New to final, retire old children postorder and finally unlink/rmdir Old. |
 
@@ -95,6 +99,64 @@ leases and open FDs retain the old identity. A new symlink is created with the
 actual target and checked with `readlinkat`; rename or a new DTO cannot change an
 old symlink's bytes. The catalog atomically switches its logical path binding
 only on the actual install callback. This crate owns no parallel path binding.
+
+Remote content replacement stays a `PublicationChange::Put`; it never invokes
+Reproject. Catalog recognizes a present file whose applied `source.file` differs
+from `desired.file`, reserves a separate temporary OccurrenceId, and gives it the
+same public FileId with a different nonzero `native_incarnation`. Temporary
+occurrences consume the existing realized-identity budget and are never reused.
+The source and destination snapshots retain the exact old alias and incarnation.
+`old_temporary` is absent and the temporary uses Single. The Create callback
+returns the temporary occurrence; the rename-over callback installs the new
+incarnation at the original alias OccurrenceId and returns its real receipt.
+
+Every realized alias of the canonical file uses the same new incarnation for
+that publication target, but each requires its own actual Create and rename-over.
+The first installed alias cannot update the other aliases' applied file snapshots
+or make the planner skip them. The shared new FileId alone cannot justify an
+unlink/no-op success. Non-file/root incarnations remain their physical FileIds;
+ordinary P15 writes and closes update content within their existing incarnation.
+Held old native objects, readers, size and highwater remain tied to the old one.
+
+Rename/RevertRename callbacks freeze `native_incarnation` and the paired
+`over_file_id`/`over_native_incarnation` options. Remove/RevertRemove freeze their
+source incarnation. Create has no caller-supplied incarnation; its exact ticket
+and reserved name select the catalog temporary. The existing Gate compares the
+entire expected callback and session/operation/step/direction before admission,
+including on retries and reverse operations. Stat still verifies public inode,
+type, size and path; stat alone cannot distinguish two incarnations with the same
+public inode. Actual callback operands and durable catalog facts supply that
+additional proof. No size/identity inspection or active-stage check is weakened.
+
+Before installation, failure recovery joins the syscall and native reply, then
+removes only the new temporary through an exact RevertRemove callback. It never
+renames the temporary over the retained old source. Reverted has no applied
+receipt; reopening uses the existing recovery/supersede path. Applied recovery
+uses the real receipt and namespace checks and never recreates an applied object.
+Pending/error/late-reply ownership and repeated close errors use the existing
+owned lanes; this delta adds no worker, callback API, token or journal.
+
+P18's private callback-turn guard mirrors the publisher's existing serial
+callback lane: acquire turn, acquire snapshot guard, run SQL and assemble the
+exact DTO, release snapshot guard, deliver Begin, await Complete/Task, then release
+turn. Thus another callback waits for its turn without holding the snapshot
+guard across an earlier callback's native reply. Already-accepted P15 operations
+finish under that snapshot guard before the switch. Complete and Reclaim never
+take turn; no publisher queue or admission budget changes. Publisher holds
+neither host guard nor SQL across native syscalls. The host delivers the temporary native
+identity as `mutation.item`. If `Applied.entry` has a different occurrence,
+FileId or incarnation, its `retain_id` is None; only the mutation's existing token
+is owned by A/C. Matching complete identities may share that token. Catalog's
+`attributes_native(mount, occurrence, incarnation)` preserves old tombstones and
+allows an archived temporary to read its own still-current incarnation; it never
+redirects that native identity to a newer remote incarnation.
+
+Simultaneously changing remote content and its parent or name is **not
+implemented by this delta**. Catalog retains the original intent pending and
+returns Conflict before a syscall, with no receipt or cursor advance. Pure
+namespace changes and pure content replacements retain their separate supported
+paths. No extra Installed/New/Old recovery flow is introduced. This limitation
+and unexecuted production validation prevent a claim of complete P18 acceptance.
 
 Reproject phases are Reserved → Materialized → Parked → Installed → Applied.
 Before install, error recovery first joins/seals/drains the failed step, reads
@@ -213,6 +275,39 @@ Contract sources distinguish these evidence boundaries:
   fixture callbacks; only the successor callbacks settle the old chains and
   unblock the cursor. Catalog IDs are not those local disk inodes, so these
   contracts do not claim mounted callback correlation or kernel visibility.
+- `content_tests.rs`: real SQLite/CAS source contracts for two applied aliases,
+  stable public FileId, shared new incarnation, exact callbacks, retained old
+  attributes/reader/FD bytes, per-alias receipt/cursor fencing, materialized reopen
+  and reverse removal, and precise pending rejection of simultaneous content and
+  path changes. Ordinary-disk calls have independent physical inodes; fixture
+  byte copies are test setup, never publisher behavior. The executor contract
+  executes real exclusive Create in an ordinary directory and requires ReplyLost
+  with no install or receipt when no native callback occurs. Gate/runtime sources
+  also cover stale source/over incarnations and exact reverse classification.
+
+The content repair's contract sources have not been executed here. After
+integrating the matching catalog/host/bridge candidates, central can run:
+
+```sh
+CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked --offline -p weft-mount-publisher --lib content_tests::
+CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked --offline -p weft-mount-publisher --lib gate::tests::replacement_ticket_fences_source_and_over_incarnations_with_the_same_file_id -- --exact
+CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked --offline -p weft-mount-publisher --lib runtime::tests::reverse_classification_preserves_both_exact_native_incarnations -- --exact
+CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked --offline -p weft-mount-publisher --lib
+CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo clippy --locked --offline -p weft-mount-publisher --all-targets -- -D warnings
+```
+
+These are central commands, not a request to run duplicate worktree builds. The
+baseline Inspector contracts and existing callback/drop/close contracts remain
+unchanged apart from required incarnation operands in callback fixtures.
+
+The separate macOS SDK probe proved one Create of the new FSItem, one POSIX link
+for its other temporary alias, and two rename-over operations while keeping an
+old FD readable. Production instead issues Create for **each** realized alias
+and must return the already-retained shared `(FileId, incarnation)` FSItem for a
+subsequent Create. That exact production behavior still needs the original
+mounted graph02 contract, including fresh 90-byte reads, old 78-byte FD reads,
+all alias replacements and real callback/reply drain. Neither the SDK probe nor
+the ordinary-disk/SQL sources above proves this production path.
 
 The R1-01/R1-03 repair adds four contract sources while retaining the original
 20 contracts. None has been run in this worktree. Central can select the new

@@ -313,6 +313,7 @@ async fn ordinary_create_cannot_enter_materialized_publication_directory() {
                 &plan.operation_id,
                 &PublicationCallback::RevertRemove {
                     file_id: stage.temporary.file_id,
+                    native_incarnation: stage.temporary.native_incarnation,
                     parent: stage.temporary.parent,
                     name: stage.temporary.name,
                 },

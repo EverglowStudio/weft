@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 mod abandon;
 mod callback;
+mod content;
 mod reproject;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -68,6 +69,16 @@ async fn snapshot(
         || (phase == PublicationStagePhase::Abandoned) != publication.abandonment.is_some()
     {
         return Err(CatalogError::Schema);
+    }
+    if let Some(receipt) = &publication.receipt {
+        let applied = state.terminal_entry.as_ref().ok_or(CatalogError::Schema)?;
+        if receipt.occurrence_id != applied.occurrence_id
+            || receipt.file_id != applied.file_id
+            || receipt.native_incarnation != applied.native_incarnation
+            || receipt.catalog_revision != applied.revision
+        {
+            return Err(CatalogError::Schema);
+        }
     }
     let mut temporary = state.temporary.clone();
     temporary.present = matches!(
@@ -407,7 +418,7 @@ pub(crate) async fn prepare_in_transaction(
         }
         None => None,
     };
-    let destination = match replace {
+    let mut destination = match replace {
         Some(stamp) => {
             guard_entry(tx, &value.mount_id, stamp.occurrence_id).await?;
             Some(sql::snapshot(
@@ -431,6 +442,19 @@ pub(crate) async fn prepare_in_transaction(
     }
     if is_reproject && source.is_none() {
         return Err(CatalogError::Invalid);
+    }
+    let content_replacement = matches!(value.change, PublicationChange::Put { .. })
+        && source
+            .as_ref()
+            .zip(desired)
+            .is_some_and(|(source, desired)| content::replaces(source, desired));
+    if content_replacement {
+        let source = source.as_ref().ok_or(CatalogError::Schema)?;
+        let desired = desired.ok_or(CatalogError::Schema)?;
+        if source.parent != desired.parent || source.name != desired.name {
+            return Err(CatalogError::Conflict);
+        }
+        destination = Some(source.clone());
     }
     let slot = if is_reproject {
         TemporarySlot::New
@@ -467,7 +491,16 @@ pub(crate) async fn prepare_in_transaction(
     {
         return Err(CatalogError::Conflict);
     }
-    let mut temporary = if !is_reproject && let Some(source) = &source {
+    let mut temporary = if content_replacement {
+        crate::incarnation::reserve(
+            tx,
+            &value.mount_id,
+            source.as_ref().ok_or(CatalogError::Schema)?,
+            desired.ok_or(CatalogError::Schema)?,
+            &temporary_name,
+        )
+        .await?
+    } else if !is_reproject && let Some(source) = &source {
         source.clone()
     } else {
         let mut desired = desired.ok_or(CatalogError::Invalid)?.clone();
@@ -583,6 +616,9 @@ pub(crate) async fn superseding(
         return Err(CatalogError::Conflict);
     }
     let state: State = sql::decode(&row.state)?;
+    if content::staged(&state) {
+        crate::incarnation::discard_temporary(tx, &row.mount_id, &state.temporary, false).await?;
+    }
     if state.source.is_none() || state.old_temporary.is_some() {
         // Keep the reserved ID/tombstone and capacity forever, but do not let
         // that obsolete edge association prevent the successor's reservation.
@@ -613,8 +649,19 @@ impl CatalogStore {
         value: &PublicationIntent,
     ) -> CatalogResult<StagedPublication> {
         let tx = self.begin().await?;
-        let result = prepare_in_transaction(&tx, value).await;
-        sql::finish(tx, result).await
+        let result = async {
+            publication::prepare_in_transaction(&tx, value).await?;
+            // This unsupported combination remains a durable pending intent;
+            // it cannot disappear or advance the cursor on a prepare error.
+            if !exists(&tx, &value.mount_id, &value.operation_id).await?
+                && content::mixed(&tx, value).await?
+            {
+                return Ok(None);
+            }
+            prepare_in_transaction(&tx, value).await.map(Some)
+        }
+        .await;
+        sql::finish(tx, result).await?.ok_or(CatalogError::Conflict)
     }
 
     pub async fn staging(
@@ -651,6 +698,34 @@ impl CatalogStore {
         sql::uuid(mount)?;
         sql::uuid(operation)?;
         sql::encode(callback)?;
+        match callback {
+            PublicationCallback::Rename {
+                native_incarnation,
+                over_file_id,
+                over_native_incarnation,
+                ..
+            }
+            | PublicationCallback::RevertRename {
+                native_incarnation,
+                over_file_id,
+                over_native_incarnation,
+                ..
+            } => {
+                if *native_incarnation < 2
+                    || over_file_id.is_some() != over_native_incarnation.is_some()
+                    || over_native_incarnation.is_some_and(|inc| inc < 2)
+                {
+                    return Err(CatalogError::Conflict);
+                }
+            }
+            PublicationCallback::Remove {
+                native_incarnation, ..
+            }
+            | PublicationCallback::RevertRemove {
+                native_incarnation, ..
+            } if *native_incarnation < 2 => return Err(CatalogError::Conflict),
+            _ => {}
+        }
         let tx = self.begin().await?;
         let result = callback::apply(&tx, mount, operation, callback).await;
         sql::finish(tx, result).await

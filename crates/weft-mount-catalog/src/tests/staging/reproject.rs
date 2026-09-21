@@ -336,11 +336,13 @@ async fn actual_directory_cycle_reprojection_keeps_old_ids_fds_and_retires_posto
         ));
         let reverse = PublicationCallback::RevertRename {
             file_id: old.file_id,
+            native_incarnation: old.native_incarnation,
             source_parent: old.parent,
             source_name: old.name.clone(),
             destination_parent: directory.parent,
             destination_name: directory.name.clone(),
             over_file_id: None,
+            over_native_incarnation: None,
         };
         assert!(matches!(
             f.catalog
@@ -489,11 +491,13 @@ async fn parked_reversal_reopens_cleanup_only_and_keeps_old_binding_without_rece
         std::fs::rename(path.join(&old_temp.name), path.join("loop")).unwrap();
         let undo = PublicationCallback::RevertRename {
             file_id: old.file_id,
+            native_incarnation: old.native_incarnation,
             source_parent: old.parent,
             source_name: old_temp.name.clone(),
             destination_parent: old.parent,
             destination_name: old.name.clone(),
             over_file_id: None,
+            over_native_incarnation: None,
         };
         let restored = callback(&f, &plan, &undo).await.entry.unwrap();
         let f = reopen(f).await;
@@ -515,6 +519,7 @@ async fn parked_reversal_reopens_cleanup_only_and_keeps_old_binding_without_rece
         std::fs::remove_file(path.join(&stage.temporary.name)).unwrap();
         let remove = PublicationCallback::RevertRemove {
             file_id: stage.temporary.file_id,
+            native_incarnation: stage.temporary.native_incarnation,
             parent: stage.temporary.parent,
             name: stage.temporary.name.clone(),
         };

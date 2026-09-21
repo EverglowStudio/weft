@@ -135,11 +135,11 @@ final class WeftVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler,
             let lease = try callbacks.admit(publisherPossible: true)
             defer { lease.finish() }
             let item = try native(item)
-            if items.reclaim(item) {
-                // Never await while holding the FSItem delivery/reclaim lock.
-                // A later FSItem for this FileId has a different immutable ID.
-                try await bridge.reclaimItem(nativeId: item.nativeID)
-            }
+            let completion = items.reclaim(item)
+            // Retirement was synchronous under the native lock. Join the old
+            // ID's cleanup outside it, even if retirement reported a failure.
+            try await completion.reclaim(using: bridge)
+            if let failure = completion.failure { throw failure }
         } catch { throw nativeError(error) }
     }
 

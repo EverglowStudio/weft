@@ -572,6 +572,9 @@ pub(crate) async fn record_receipt(
         occurrence_id,
         file_id,
         catalog_revision: revision,
+        native_incarnation: sql::entry(tx, mount, occurrence_id)
+            .await?
+            .native_incarnation as u64,
     };
     intent::Entity::update_many()
         .col_expr(intent::Column::Settled, Expr::val(true))

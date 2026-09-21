@@ -79,7 +79,7 @@ message Attributes {
   int64 modify_time_ns = 8; int64 change_time_ns = 9; int64 birth_time_ns = 10;
   uint32 flags = 11; int64 added_time_ns = 12; int64 backup_time_ns = 13;
 }
-message Snapshot { Entry entry = 1; Attributes attributes = 2; uint64 parent_file_id = 3; uint64 sequence = 4; optional string retain_id = 5; }
+message Snapshot { Entry entry = 1; Attributes attributes = 2; uint64 parent_file_id = 3; uint64 sequence = 4; optional string retain_id = 5; uint64 native_incarnation = 6; }
 message AttributeUpdate {
   optional uint32 mode = 1; optional uint32 uid = 2; optional uint32 gid = 3;
   optional uint64 size = 4; optional int64 access_time_ns = 5;
@@ -90,7 +90,7 @@ message MountInfo {
   MountSession session = 1; Snapshot root = 2; string volume_uuid = 3;
   string volume_name = 4; VolumeStatistics statistics = 5;
 }
-message ItemRequest { MountSession session = 1; ItemIdentity item = 2; }
+message ItemRequest { MountSession session = 1; ItemIdentity item = 2; uint64 native_incarnation = 3; }
 message ReclaimRequest { ItemRequest target = 1; string retain_id = 2; }
 message LookupRequest { MountSession session = 1; uint64 parent = 2; string name = 3; }
 message PageRequest { MountSession session = 1; uint64 parent = 2; string through = 3; uint32 limit = 4; }
@@ -124,8 +124,9 @@ message CallbackCreate { uint64 parent = 1; string name = 2; EntryKind kind = 3;
 message CallbackRename {
   uint64 file_id = 1; uint64 source_parent = 2; string source_name = 3;
   uint64 destination_parent = 4; string destination_name = 5; optional uint64 over_file_id = 6;
+  uint64 native_incarnation = 7; optional uint64 over_native_incarnation = 8;
 }
-message CallbackRemove { uint64 file_id = 1; uint64 parent = 2; string name = 3; }
+message CallbackRemove { uint64 file_id = 1; uint64 parent = 2; string name = 3; uint64 native_incarnation = 4; }
 message ActualCallback {
   oneof actual { CallbackCreate create = 1; CallbackRename rename = 2; CallbackRemove remove = 3; }
 }

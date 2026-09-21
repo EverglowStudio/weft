@@ -48,6 +48,8 @@ pub enum EntryKind {
 pub struct Entry {
     pub occurrence_id: OccurrenceId,
     pub file_id: FileId,
+    /// Physical native object generation. Only remote content publication changes it.
+    pub native_incarnation: u64,
     pub parent: OccurrenceId,
     pub entry_id: Option<String>,
     pub canonical_item_id: String,
@@ -139,6 +141,7 @@ pub struct PublicationReceipt {
     pub operation_id: String,
     pub occurrence_id: OccurrenceId,
     pub file_id: FileId,
+    pub native_incarnation: u64,
     pub catalog_revision: u64,
 }
 
@@ -247,27 +250,33 @@ pub enum PublicationCallback {
     },
     Rename {
         file_id: FileId,
+        native_incarnation: u64,
         source_parent: OccurrenceId,
         source_name: String,
         destination_parent: OccurrenceId,
         destination_name: String,
         over_file_id: Option<FileId>,
+        over_native_incarnation: Option<u64>,
     },
     Remove {
         file_id: FileId,
+        native_incarnation: u64,
         parent: OccurrenceId,
         name: String,
     },
     RevertRename {
         file_id: FileId,
+        native_incarnation: u64,
         source_parent: OccurrenceId,
         source_name: String,
         destination_parent: OccurrenceId,
         destination_name: String,
         over_file_id: Option<FileId>,
+        over_native_incarnation: Option<u64>,
     },
     RevertRemove {
         file_id: FileId,
+        native_incarnation: u64,
         parent: OccurrenceId,
         name: String,
     },

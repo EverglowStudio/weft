@@ -43,7 +43,7 @@ impl Inner {
         }
         let mut size = file.size;
         let mut write_revision = None;
-        if let Some(writer) = self.writer_for(entry.file_id.0) {
+        if let Some(writer) = self.writer_for(entry.file_id.0, entry.native_incarnation) {
             let status = self
                 .writeback
                 .snapshot(writer.request().session_id.clone())?

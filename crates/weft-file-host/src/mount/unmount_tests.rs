@@ -32,6 +32,7 @@ async fn prepare_unmount_owned_join_keeps_native_controls_available() {
     let target = wire::ItemRequest {
         session: info.session.clone(),
         item: created.item.entry.identity(),
+        native_incarnation: created.item.native_incarnation,
     };
     let opened = mount
         .open(wire::OpenRequest {

@@ -108,6 +108,7 @@ impl CatalogStore {
                 mount_id: Set(config.mount_id.clone()),
                 occurrence_id: Set(2),
                 file_id: Set(2),
+                native_incarnation: Set(2),
                 parent: Set(2),
                 entry_id: Set(None),
                 bound_entry_id: Set(None),
@@ -608,6 +609,18 @@ async fn store_entry(
         Some(id) => sql::entry(tx, mount, id).await?.observed,
         None => false,
     };
+    if let Some(existing) = existing {
+        let previous = sql::entry(tx, mount, existing).await?;
+        if previous.kind == "file" {
+            let current =
+                crate::incarnation::object(tx, mount, &previous.canonical_item_id).await?;
+            // Ordinary namespace mutation cannot turn an old physical object
+            // into the current native generation during partial alias cutover.
+            if previous.native_incarnation != current.native_incarnation {
+                return Err(CatalogError::Conflict);
+            }
+        }
+    }
     let revision = sql::revision(tx).await?;
     let object = if let Some(file) = &desired.file {
         Some(
@@ -630,6 +643,9 @@ async fn store_entry(
         occurrence_id: Set(sql::number(id.0)?),
         parent: Set(sql::number(desired.parent.0)?),
         file_id: Set(object.as_ref().map_or(sql::number(id.0)?, |o| o.file_id)),
+        native_incarnation: Set(object
+            .as_ref()
+            .map_or(sql::number(id.0)?, |o| o.native_incarnation)),
         entry_id: Set(Some(desired.entry_id.clone())),
         bound_entry_id: Set((!reserved).then(|| desired.entry_id.clone())),
         canonical_item_id: Set(desired.canonical_item_id.clone()),
@@ -683,6 +699,15 @@ async fn file_object(
         {
             return Ok(old);
         }
+        if crate::entities::native_mount::Entity::find_by_id(mount.to_owned())
+            .one(tx)
+            .await?
+            .is_some()
+        {
+            // A configured native mount requires actual Create/rename-over.
+            // The graph-only apply entry point cannot update kernel objects.
+            return Err(CatalogError::Conflict);
+        }
         update_object(tx, mount, canonical, file, revision).await?;
         return object::Entity::find_by_id((mount.to_owned(), canonical.to_owned()))
             .one(tx)
@@ -693,6 +718,7 @@ async fn file_object(
         mount_id: Set(mount.into()),
         canonical_item_id: Set(canonical.into()),
         file_id: Set(sql::number(first.0)?),
+        native_incarnation: Set(sql::number(first.0)?),
         file_hash: Set(file.hash.clone()),
         file_size: Set(sql::number(file.size)?),
         media_type: Set(file.media_type.clone()),

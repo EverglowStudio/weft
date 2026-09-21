@@ -55,6 +55,7 @@ impl Fixture {
         wire::ItemRequest {
             session: self.session.clone(),
             item: result.item.entry.identity(),
+            native_incarnation: result.item.native_incarnation,
         }
     }
 

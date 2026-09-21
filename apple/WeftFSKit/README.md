@@ -18,11 +18,24 @@ central commands are in [tools/fskit](../../tools/fskit/README.md).
 
 ## Native lifetime and ordering
 
-`WeftItems` holds only native objects indexed by FileId. Ordinary file aliases
-share an FSItem. Rust supplies distinct directory-occurrence identities. Each
-FSItem has an immutable Rust-allocated native ID; rename and replacement never
-redirect an old FSItem or open reader by path. SDK parent/name operands are sent
-separately to Rust's actual-callback helpers.
+`WeftItems` holds only native objects indexed by Rust-allocated native ID. Every
+item-returning delivery first calls `retainItem`; Rust deduplicates the exact
+`(FileId, nativeIncarnation)` identity and owns its metadata high-water mark.
+Aliases within one incarnation therefore share an FSItem. Remote publication
+can deliver a different FSItem with the same public `FSItem.Attributes.fileID`
+while the old object and reader remain alive. Swift keeps no incarnation,
+content-version, snapshot or token dictionary.
+
+The generated DTO is `Snapshot.nativeIncarnation: UInt64`, nonzero; bridge
+`Entry` and `ItemIdentity` are unchanged. Non-files use their physical FileId
+(root 2); only the agreed remote content-publication boundary advances a file's
+incarnation. Ordinary P15 writes, flushes and seals keep it. The native ID is
+immutable and never follows a path to a new incarnation. The host validates
+exact retained identity and returns the corresponding reader/file/size snapshot.
+Attribute-only replies and enumeration use `selectSnapshot(0, incoming)`; Rust
+selects the high-water mark of that DTO's incarnation, never another version of
+the same FileId. SDK parent/name operands remain separate. Actual-callback
+helpers obtain source/over incarnations from their original native IDs.
 
 `Snapshot.retainId` is an optional, exact host acquisition token. GetRoot,
 Lookup, and every `MutationResult.item` carry a fresh token. Parent/over-item,
@@ -34,8 +47,8 @@ to the installed or restored object. Swift always consumes `mutation.item`,
 including its actual removed-object tombstone, and ignores `Applied.entry` for
 native delivery. Rust's `retainItem` binds the original token permanently to the
 allocated native ID.
-When reusing an FSItem, synchronous `selectSnapshot` takes ownership of the
-incoming surplus token and queues its exact occurrence/token for release.
+When reusing an FSItem, synchronous `retainItem` takes ownership of the incoming
+surplus token and queues its exact occurrence/incarnation/token for release.
 The bounded queue, in-flight releases, and retained cleanup errors live in Rust.
 Swift does not keep a token or cleanup table.
 
@@ -47,9 +60,15 @@ and delivers its FSItem under the native items lock.
 The same `NSLock` covers Rust's synchronous snapshot selection, complete
 `FSItem.Attributes` construction, native item delivery, and `tryReclaim`.
 Snapshot sequence/high-water state and enumeration cookies belong to Rust.
-The lock never spans I/O or an `await`. A successful `tryReclaim` removes the
-native object under that lock, then reclaims that specific Rust native ID
-outside the lock. Future OS reclaim does not delay the current callback reply.
+The lock never spans I/O or an `await`. Inside a successful `tryReclaim` block,
+synchronous `retireItem` first disconnects Rust's native-ID reuse index, then
+Swift removes that exact native object. Retirement performs no I/O, closes no
+handles and does not stop ordinary admission. A lookup between retirement and
+the old asynchronous cleanup obtains a new native ID; the old cleanup cannot
+retarget or remove it. Only after leaving the lock does this callback await
+`reclaimItem` for its exact retired ID. Retirement failures are carried with the
+current cleanup and do not skip that await. Future OS reclaim does not delay
+the current callback reply.
 
 Create, rename, remove, and publisher cycle-link creation use explicit SDK reply
 blocks. Exact operands are frozen at handler entry. Rust captures an optional
@@ -68,12 +87,16 @@ callback tracker or future OS reclaim. Creating a future, losing an observer,
 a disconnected IPC channel, or a deadline is not completion proof.
 
 If native result construction fails after creating an FSItem, the same locked
-delivery scope invokes `tryReclaim` on that still-undelivered object and removes
-it from the native map. It replies with the actual error once, exits the lock,
+delivery scope invokes `tryReclaim` on that still-undelivered object,
+synchronously retires its Rust ID and removes it from the native map. It replies
+with the actual error once, exits the lock,
 then awaits reclaim of that exact native ID before the retained foreign future
 can finish. Only the current invocation's native ID and error cross this cleanup
 boundary. A later reclaim or drain error remains a typed Rust failure; it never
 causes a second OS reply or turns failed cleanup into successful completion.
+When another alias's Create reuses an already-delivered FSItem, a failed result
+constructor does not reclaim that shared object: only this invocation's newly
+created native object is eligible for rollback. Its surplus token still drains.
 
 `NativeProcessIdentity` reads its PID and kernel start time with public
 `proc_pidinfo(PROC_PIDTBSDINFO)` and adds one process-wide launch nonce. The
@@ -146,12 +169,14 @@ extension, and preserve its artifact hashes and actual observed callbacks:
 
 | Contract | Required observation |
 | --- | --- |
-| Native delivery/reclaim ordering | Real lookup/create delivery races with `tryReclaim`; old exact-token reclaim cannot release a new acquisition; alias surplus tokens drain; failed result construction reclaims its undelivered FSItem before callback completion |
+| Native delivery/reclaim ordering | Real lookup/create delivery races with `tryReclaim`; synchronously retire the old native ID, acquire the same logical/incarnation key before its asynchronous reclaim completes, then prove old cleanup cannot remove the new native ID or its exact token. Alias surplus tokens drain; failed construction retires/reclaims only its newly created undelivered object before callback completion. |
 | Root lifetime | Probe/bootstrap consume no native token; activation acquires a fresh root token separate from the session-root pin |
 | Two-phase publication | Pause the actual native reply/cleanup; Begin returns SQL DTO while the publisher task remains pending; Complete and task drain follow actual return |
 | Error and drop paths | SQL error reaches the real SDK block, dropped observer retains reply work, duplicate Begin does not rerun SQL, disconnect/deadline never becomes success |
 | Process exit | Kill the recorded extension instance, observe its actual OS exit, retain typed ReplyLost, then drain host resources; PID/start/nonce mismatch is not accepted |
-| Identity | Same-file aliases share FileId; rename affects one occurrence; replacement changes the target identity while another alias and old open reader keep their old object |
+| Identity | Same-incarnation file aliases share a native ID/FSItem; different content incarnations retain the same public FileId and distinct native objects. Ordinary rename affects one occurrence and never retargets an old native ID. |
+| Remote content publication | Keep the original graph02 assertions and timeout: after public SetFile, every realized alias's fresh open returns the new bytes/size with unchanged inode, while the held old FD returns its old bytes/size with the same inode. Each alias requires its real Create and rename-over reply; metadata/cursor advancement alone is insufficient. Ordinary P15 in-place writes retain the incarnation and their established shared-write behavior. |
+| Multiple Create deliveries of one incarnation | Each publisher alias supplies a fresh exact token for the same new `(FileId, incarnation)`; `retainItem` must return the same native ID and C must hand the same existing FSItem to every real Create reply. Record source/over objects during replacement. A later Create result-construction failure must preserve that already-delivered FSItem and release only the surplus acquisition. This requires production mounted evidence; the independent probe used link for its second alias. |
 | I/O | Unaligned reads crossing 256 KiB boundaries, large SDK buffers, true EOF, fixed-version reads during replacement, sparse/truncate, write/close/reopen bytes |
 | Complete native writes | Record the actual native input length and reply count for 256 KiB, 256 KiB + 1, and 1 MiB buffers; every Rust payload stays at most 256 KiB with contiguous offsets and the exact final tail. Finder copying the 3,066,033-byte MP4 must preserve length and SHA after close/reopen. Zero length performs no write; overflow fails before any chunk; an error after an applied chunk remains an error and the callback lease lasts through its completion. These observations remain pending central execution. |
 | Ordinary metadata | FinderInfo and empty xattrs, create/replace/delete errors, aggregate limit, mode/flags/timestamps, non-file size request, local durability |
@@ -162,6 +187,28 @@ extension, and preserve its artifact hashes and actual observed callbacks:
 Do not substitute direct Rust calls, prototype tests, a platform compile, or a
 constructed Swift callback for those native/runtime observations. These checks
 continue the existing P18 acceptance and do not introduce another review round.
+
+The A bridge's direct contracts must cover same-key native reuse and surplus
+tokens, different-incarnation high-water isolation, and retirement followed by
+new retention before old cleanup completes. C prepares the native ordering and
+mounted contracts above without a handwritten bridge mock or another test-only
+production API. Regenerate the formal bindings after assembling the matching
+A/B/catalog/publisher sources before compiling this adapter.
+
+The separate same-fileID platform probe did pass on macOS 27.0 (26A428),
+Xcode 27.0 (27A266a), run `9b4cb161422a4f4884f1f77fb02ff135`: external inode 50,
+G0 backend 5/objectTag 3 with 78-byte held reads, G1 backend 8/objectTag 4 with
+90-byte fresh reads, and two actual G1-over-G0 rename entries/replies.
+Its verdict SHA256 is
+`a7803ef4aeafa2bbf8ea18f204e26422dbd0edb8a66194a9e1fbcf0edb3aaa3c`;
+the OS evidence SHA256 is
+`cd48768a5bedd2d02eca715de1afd97831dc4bb002820b50062a3951f35e52e2`.
+Those archived files live under the C worktree's
+`.artifacts/p18-incarnation-sdk-01/.artifacts/runs/9b4cb161422a4f4884f1f77fb02ff135/evidence/`.
+All driver FDs closed and the probe was normally cleaned up. This establishes
+the tested SDK capability only. It created G1 once and linked a temporary alias;
+it does not establish production's repeated Create delivery, catalog staging,
+writer fencing, Begin/Complete, recovery or full graph02 acceptance.
 
 `Contracts/AttributeMode.swift` directly exercises the production converter with
 real SDK requests: the observed full regular-file mode, all permission bits,

@@ -101,13 +101,8 @@ impl MountBridge {
             };
             let mut prefix = Vec::new();
             if dots {
-                let mut current = inner
-                    .client
-                    .get(ItemRequest {
-                        session: inner.session(),
-                        item: item.identity.clone(),
-                    })
-                    .await?;
+                let mut current = inner.client.get(item.target(inner.session())).await?;
+                item.check(&current)?;
                 let mut parent = inner
                     .client
                     .get(ItemRequest {
@@ -116,8 +111,16 @@ impl MountBridge {
                             occurrence_id: current.entry.parent,
                             file_id: current.parent_file_id,
                         },
+                        native_incarnation: current.parent_file_id,
                     })
                     .await?;
+                if parent.entry.kind != EntryKind::Directory
+                    || parent.entry.occurrence_id != current.entry.parent
+                    || parent.entry.file_id != current.parent_file_id
+                    || parent.native_incarnation != current.parent_file_id
+                {
+                    return Err(stale());
+                }
                 current.entry.name = ".".into();
                 parent.entry.name = "..".into();
                 prefix.push(current);

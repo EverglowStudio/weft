@@ -44,6 +44,7 @@ pub(crate) mod entry {
         #[sea_orm(primary_key, auto_increment = false)]
         pub occurrence_id: i64,
         pub file_id: i64,
+        pub native_incarnation: i64,
         pub parent: i64,
         pub entry_id: Option<String>,
         /// Current logical path binding, separate from immutable edge identity.
@@ -80,6 +81,7 @@ pub(crate) mod object {
         #[sea_orm(primary_key, auto_increment = false)]
         pub canonical_item_id: String,
         pub file_id: i64,
+        pub native_incarnation: i64,
         pub file_hash: String,
         pub file_size: i64,
         pub media_type: String,
@@ -237,6 +239,57 @@ pub(crate) mod xattr {
         #[sea_orm(primary_key, auto_increment = false)]
         pub name: String,
         pub value: Vec<u8>,
+    }
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+/// At most one generation per allocated temporary occurrence. Initial file
+/// generations use their original FileId. No generation number is recycled.
+pub(crate) mod incarnation {
+    use sea_orm::entity::prelude::*;
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "weft_mount_incarnation")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub mount_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub native_incarnation: i64,
+        pub canonical_item_id: String,
+        pub file_id: i64,
+        pub base_incarnation: i64,
+        pub file_hash: String,
+        pub file_size: i64,
+        pub media_type: String,
+        pub revision: i64,
+        #[sea_orm(column_type = "Text")]
+        pub initial_attributes: Option<String>,
+        /// Last same-generation file/attributes at the actual next cutover.
+        #[sea_orm(column_type = "Text")]
+        pub frozen: Option<String>,
+    }
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+/// Retained native identity, including overwritten aliases and consumed temps.
+/// Only an actual callback may create this fact, never a reservation.
+pub(crate) mod native_entry {
+    use sea_orm::entity::prelude::*;
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "weft_mount_native_entry")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub mount_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub occurrence_id: i64,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub native_incarnation: i64,
+        pub parent_file_id: i64,
+        #[sea_orm(column_type = "Text")]
+        pub entry: String,
     }
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
     pub enum Relation {}

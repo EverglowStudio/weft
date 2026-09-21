@@ -56,12 +56,15 @@ impl Inner {
         Ok(handle)
     }
 
-    pub(super) fn writer_for(&self, file_id: u64) -> Option<WriteHandle> {
+    pub(super) fn writer_for(&self, file_id: u64, native_incarnation: u64) -> Option<WriteHandle> {
         self.handles
             .lock()
             .expect("mount handles")
             .values()
-            .filter(|handle| handle.request.target.item.file_id == file_id)
+            .filter(|handle| {
+                handle.request.target.item.file_id == file_id
+                    && handle.request.target.native_incarnation == native_incarnation
+            })
             .find_map(|handle| handle.writer())
     }
 
@@ -124,25 +127,30 @@ impl Inner {
                 handles.remove(&key);
             }
         }
-        let value = self
-            .catalog
-            .attributes(
-                &self.options.catalog.mount_id,
-                OccurrenceId(request.target.item.occurrence_id),
-            )
-            .await?;
-        if value.entry.file_id.0 != request.target.item.file_id {
-            return Err(Error::Conflict);
+        let value = self.native_attributes(&request.target).await?;
+        if request.mode == wire::OpenMode::Write {
+            self.current_entry(&request.target).await?;
         }
-        let lease = self.active.retain(value.entry.clone())?.open_file()?;
+        // native_attributes proved a real retain for this exact incarnation.
+        // Its original temporary occurrence may already be a tombstone.
+        let lease = self
+            .active
+            .retain(value.entry.clone())?
+            .open_retained_file()?;
         let snapshot = self.convert_snapshot(value, &mut order).await?;
         let resource = match request.mode {
-            wire::OpenMode::Read => match self.writer_for(request.target.item.file_id) {
+            wire::OpenMode::Read => match self.writer_for(
+                request.target.item.file_id,
+                request.target.native_incarnation,
+            ) {
                 Some(writer) => Resource::Write(writer),
                 None => Resource::Read(Arc::new(self.reader(lease.file().clone()).await?)),
             },
             wire::OpenMode::Write => {
-                if let Some(writer) = self.writer_for(request.target.item.file_id) {
+                if let Some(writer) = self.writer_for(
+                    request.target.item.file_id,
+                    request.target.native_incarnation,
+                ) {
                     Resource::Write(writer)
                 } else {
                     let source = self.reader(lease.file().clone()).await?;
@@ -223,7 +231,11 @@ impl Inner {
                 let length = u64::from(request.length).min(status.size - start) as usize;
                 let data = writer.read_at(start, length)?.wait().await?.to_vec();
                 let snapshot = self
-                    .snapshot(handle.request.target.item.occurrence_id, &mut order)
+                    .snapshot_at(
+                        handle.request.target.item.occurrence_id,
+                        handle.request.target.native_incarnation,
+                        &mut order,
+                    )
                     .await?;
                 Ok(wire::ReadResult { data, snapshot })
             }
@@ -249,6 +261,7 @@ impl Inner {
         if request.operation_id == writer.request().session_id {
             return Err(Error::Invalid("reserved close operation"));
         }
+        self.current_entry(&handle.request.target).await?;
         let written = request.data.len() as u32;
         let result = writer
             .write_at(
@@ -261,12 +274,16 @@ impl Inner {
             .await;
         self.finish_data(
             result.map(|_| ()).map_err(Error::from),
-            handle.request.target.item.occurrence_id,
+            &handle.request.target,
             &request.operation_id,
         )
         .await?;
         let snapshot = self
-            .snapshot(handle.request.target.item.occurrence_id, &mut order)
+            .snapshot_at(
+                handle.request.target.item.occurrence_id,
+                handle.request.target.native_incarnation,
+                &mut order,
+            )
             .await?;
         Ok(wire::WriteResult { written, snapshot })
     }
@@ -287,6 +304,7 @@ impl Inner {
         if request.operation_id == writer.request().session_id {
             return Err(Error::Invalid("reserved close operation"));
         }
+        self.current_entry(&handle.request.target).await?;
         let result = writer
             .truncate(
                 request.operation_id.clone(),
@@ -297,12 +315,16 @@ impl Inner {
             .await;
         self.finish_data(
             result.map(|_| ()).map_err(Error::from),
-            handle.request.target.item.occurrence_id,
+            &handle.request.target,
             &request.operation_id,
         )
         .await?;
-        self.snapshot(handle.request.target.item.occurrence_id, &mut order)
-            .await
+        self.snapshot_at(
+            handle.request.target.item.occurrence_id,
+            handle.request.target.native_incarnation,
+            &mut order,
+        )
+        .await
     }
 
     pub(super) async fn flush_handle(
@@ -320,8 +342,12 @@ impl Inner {
                     .snapshot(writer.request().session_id.clone())?
                     .wait()
                     .await?;
-                self.snapshot(handle.request.target.item.occurrence_id, &mut order)
-                    .await
+                self.snapshot_at(
+                    handle.request.target.item.occurrence_id,
+                    handle.request.target.native_incarnation,
+                    &mut order,
+                )
+                .await
             }
         }
     }
@@ -349,15 +375,16 @@ impl Inner {
     async fn finish_data(
         &self,
         result: Result<()>,
-        occurrence: u64,
+        target: &wire::ItemRequest,
         operation: &str,
     ) -> Result<()> {
         let result = match result {
             Ok(()) => self
                 .catalog
-                .touch_file(
+                .touch_file_native(
                     &self.options.catalog.mount_id,
-                    OccurrenceId(occurrence),
+                    OccurrenceId(target.item.occurrence_id),
+                    target.native_incarnation,
                     operation,
                 )
                 .await
@@ -431,26 +458,19 @@ impl Inner {
 
     pub(super) async fn resize(
         &self,
-        item: &wire::ItemIdentity,
+        target: &wire::ItemRequest,
         operation: String,
         size: u64,
     ) -> Result<()> {
-        let entry = self
-            .catalog
-            .get(
-                &self.options.catalog.mount_id,
-                OccurrenceId(item.occurrence_id),
-            )
-            .await?;
-        if entry.file_id.0 != item.file_id {
-            return Err(Error::Conflict);
-        }
+        let entry = self.current_entry(target).await?;
+        let item = &target.item;
         // FSKit specifies that size on a non-file is ignored.
         if entry.kind != weft_mount_catalog::EntryKind::File {
             return Ok(());
         }
         let mut temporary = false;
-        let writer = if let Some(writer) = self.writer_for(item.file_id) {
+        let writer = if let Some(writer) = self.writer_for(item.file_id, target.native_incarnation)
+        {
             writer
         } else {
             snapshot::uuid(&operation)?;
@@ -496,8 +516,7 @@ impl Inner {
             .await
             .map(|_| ())
             .map_err(Error::from);
-        self.finish_data(result, item.occurrence_id, &operation)
-            .await?;
+        self.finish_data(result, target, &operation).await?;
         if temporary {
             let result = writer
                 .close(

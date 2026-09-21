@@ -39,6 +39,9 @@ struct State {
 pub(super) struct Registry {
     state: Mutex<State>,
     tasks: TaskTracker,
+    // Mirror the publisher's single callback queue before taking the mutation
+    // gate. A queued retry must not hold that gate behind a prior native reply.
+    turn: tokio::sync::Mutex<()>,
     observers: Arc<Semaphore>,
     completions: Arc<Semaphore>,
     sealed: AtomicBool,
@@ -53,6 +56,7 @@ impl Registry {
                 retired_step_floor: 0,
             }),
             tasks: TaskTracker::new(),
+            turn: tokio::sync::Mutex::new(()),
             observers: Arc::new(Semaphore::new(MAX_ACTIVE)),
             completions: Arc::new(Semaphore::new(MAX_ACTIVE)),
             sealed: AtomicBool::new(false),
@@ -266,45 +270,21 @@ impl Inner {
         let ticket = ticket_in(&slot.begin.ticket);
         let actual = actual_in(&slot.begin.actual);
         let inner = self.clone();
-        let delivery = slot.clone();
-        // callback() only enqueues; no observer await lies between reserving
-        // the slot and installing the independent owned Task waiter.
-        let result = self
-            .publisher
-            .callback(ticket, actual, move |result| async move {
-                let (dto, conversion) = match result {
-                    Ok(result) => match inner
-                        .callback_delivery(&delivery.begin.actual, result)
-                        .await
-                    {
-                        Ok(dto) => (dto, Ok(())),
-                        Err(error) => (
-                            wire::CallbackDelivery::Failed {
-                                error: snapshot::error(error.clone()),
-                            },
-                            Err(error),
-                        ),
-                    },
-                    Err(error) => (
-                        wire::CallbackDelivery::Failed {
-                            error: snapshot::error(error.into()),
-                        },
-                        Ok(()),
-                    ),
-                };
-                delivery.delivery.send_replace(Some(dto));
-                // SQL errors are delivered too. Only actual Complete (or proven
-                // process exit) discharges the Gate's native-reply lease.
-                let replied = receive.await.unwrap_or(Err(publisher::Error::ReplyLost));
-                if let Err(error) = conversion {
-                    inner.fail(error);
-                    return Err(publisher::Error::ReplyLost);
-                }
-                replied
-            });
-        let inner = self.clone();
-        let completed = slot.clone();
+        // Registration installs this owned waiter immediately. Dropping Begin
+        // cannot abandon a callback waiting for accepted P15 work to complete.
         self.callbacks.tasks.spawn(async move {
+            let _turn = inner.callbacks.turn.lock().await;
+            let order = inner.snapshots.clone().lock_owned().await;
+            let delivery = slot.clone();
+            let replying = inner.clone();
+            let result = inner
+                .publisher
+                .callback(ticket, actual, move |result| async move {
+                    replying
+                        .reply_callback(delivery, receive, order, result)
+                        .await
+                });
+            let completed = slot.clone();
             let result = match result {
                 Ok(task) => task.wait().await.map(|_| ()).map_err(Error::from),
                 Err(error) => {
@@ -335,6 +315,48 @@ impl Inner {
             completed.done.send_replace(Some(result));
             completed.drained.store(true, Ordering::Release);
         });
+    }
+
+    async fn reply_callback(
+        self: &Arc<Self>,
+        delivery: Arc<Slot>,
+        receive: NativeReplyCompletion,
+        order: tokio::sync::OwnedMutexGuard<snapshot::Ordering>,
+        result: publisher::Result<catalog::PublicationCallbackResult>,
+    ) -> publisher::Result<()> {
+        let mut order = order;
+        let (dto, conversion) = match result {
+            Ok(result) => match self
+                .callback_delivery(&delivery.begin.actual, result, &mut order)
+                .await
+            {
+                Ok(dto) => (dto, Ok(())),
+                Err(error) => (
+                    wire::CallbackDelivery::Failed {
+                        error: snapshot::error(error.clone()),
+                    },
+                    Err(error),
+                ),
+            },
+            Err(error) => (
+                wire::CallbackDelivery::Failed {
+                    error: snapshot::error(error.into()),
+                },
+                Ok(()),
+            ),
+        };
+        // Never hold the mutation gate across the native block or its
+        // independent Complete. SQL and the complete DTO precede release.
+        drop(order);
+        delivery.delivery.send_replace(Some(dto));
+        // SQL errors are delivered too. Only actual Complete (or proven
+        // process exit) discharges the Gate's native-reply lease.
+        let replied = receive.await.unwrap_or(Err(publisher::Error::ReplyLost));
+        if let Err(error) = conversion {
+            self.fail(error);
+            return Err(publisher::Error::ReplyLost);
+        }
+        replied
     }
 
     pub(super) async fn complete_callback(
@@ -422,6 +444,7 @@ impl Inner {
         &self,
         actual: &wire::ActualCallback,
         result: catalog::PublicationCallbackResult,
+        order: &mut snapshot::Ordering,
     ) -> Result<wire::CallbackDelivery> {
         // The publication receipt can name a different inode: reproject retire
         // returns the new installed entry while the actual remove targets old.
@@ -445,20 +468,24 @@ impl Inner {
                 }
                 wire::ActualCallback::Rename {
                     file_id,
+                    native_incarnation,
                     source_parent,
                     source_name,
                     ..
                 } => {
                     candidate.file_id.0 == *file_id
+                        && candidate.native_incarnation == *native_incarnation
                         && candidate.parent.0 == *source_parent
                         && candidate.name == *source_name
                 }
                 wire::ActualCallback::Remove {
                     file_id,
+                    native_incarnation,
                     parent,
                     name,
                 } => {
                     candidate.file_id.0 == *file_id
+                        && candidate.native_incarnation == *native_incarnation
                         && candidate.parent.0 == *parent
                         && candidate.name == *name
                 }
@@ -466,6 +493,7 @@ impl Inner {
             if matches {
                 if identity.as_ref().is_some_and(|old: &catalog::Entry| {
                     old.occurrence_id != candidate.occurrence_id
+                        || old.native_incarnation != candidate.native_incarnation
                 }) {
                     return Err(Error::Conflict);
                 }
@@ -473,34 +501,48 @@ impl Inner {
             }
         }
         let identity = identity.ok_or(Error::Conflict)?;
-        let (source, destination, over_file_id) = match actual {
+        let (source, destination, over_identity) = match actual {
             wire::ActualCallback::Create { parent, .. }
             | wire::ActualCallback::Remove { parent, .. } => (*parent, None, None),
             wire::ActualCallback::Rename {
                 source_parent,
                 destination_parent,
                 over_file_id,
+                over_native_incarnation,
                 ..
-            } => (*source_parent, Some(*destination_parent), *over_file_id),
+            } => {
+                let over = match (*over_file_id, *over_native_incarnation) {
+                    (Some(file), Some(incarnation)) => Some((file, incarnation)),
+                    (None, None) => None,
+                    _ => return Err(Error::Conflict),
+                };
+                (*source_parent, Some(*destination_parent), over)
+            }
         };
-        let over = over_file_id
-            .map(|id| {
+        let over = over_identity
+            .map(|(id, incarnation)| {
                 result
                     .staging
                     .destination
                     .as_ref()
-                    .filter(|entry| entry.file_id.0 == id)
-                    .map(|entry| entry.occurrence_id.0)
+                    .filter(|entry| {
+                        entry.file_id.0 == id && entry.native_incarnation == incarnation
+                    })
+                    .map(|entry| (entry.occurrence_id.0, entry.native_incarnation))
                     .ok_or(Error::Conflict)
             })
             .transpose()?;
-        let mut order = self.snapshots.lock().await;
         let exact = self
             .catalog
-            .attributes(&self.options.catalog.mount_id, identity.occurrence_id)
+            .attributes_native(
+                &self.options.catalog.mount_id,
+                identity.occurrence_id,
+                identity.native_incarnation,
+            )
             .await?
             .entry;
         if exact.file_id != identity.file_id
+            || exact.native_incarnation != identity.native_incarnation
             || exact.canonical_item_id != identity.canonical_item_id
         {
             return Err(Error::Conflict);
@@ -515,20 +557,25 @@ impl Inner {
             Some(expected) => {
                 let observed = self
                     .catalog
-                    .attributes(&self.options.catalog.mount_id, expected.occurrence_id)
+                    .attributes_native(
+                        &self.options.catalog.mount_id,
+                        expected.occurrence_id,
+                        expected.native_incarnation,
+                    )
                     .await?;
                 if observed.entry != expected {
                     return Err(Error::Conflict);
                 }
-                Some(self.convert_snapshot(observed, &mut order).await?)
+                Some(self.convert_snapshot(observed, order).await?)
             }
             None => None,
         };
         let mutation = self
-            .mutation(exact, source, destination, over, &mut order)
+            .mutation(exact, source, destination, over, order)
             .await?;
         if let Some(entry) = entry.as_mut()
             && entry.entry.identity() == mutation.item.entry.identity()
+            && entry.native_incarnation == mutation.item.native_incarnation
         {
             *entry = mutation.item.clone();
         }
@@ -582,25 +629,31 @@ fn actual_in(value: &wire::ActualCallback) -> catalog::PublicationCallback {
         },
         wire::ActualCallback::Rename {
             file_id,
+            native_incarnation,
             source_parent,
             source_name,
             destination_parent,
             destination_name,
             over_file_id,
+            over_native_incarnation,
         } => catalog::PublicationCallback::Rename {
             file_id: catalog::FileId(file_id),
+            native_incarnation,
             source_parent: catalog::OccurrenceId(source_parent),
             source_name,
             destination_parent: catalog::OccurrenceId(destination_parent),
             destination_name,
             over_file_id: over_file_id.map(catalog::FileId),
+            over_native_incarnation,
         },
         wire::ActualCallback::Remove {
             file_id,
+            native_incarnation,
             parent,
             name,
         } => catalog::PublicationCallback::Remove {
             file_id: catalog::FileId(file_id),
+            native_incarnation,
             parent: catalog::OccurrenceId(parent),
             name,
         },

@@ -19,13 +19,23 @@ impl RetainReservation {
         state.retain_reservations -= 1;
         self.held = false;
         let token = snapshot.retain_id.as_ref().ok_or_else(stale)?;
-        track_retain(&mut state, token, snapshot.entry.identity())
+        track_retain(
+            &mut state,
+            token,
+            snapshot.entry.identity(),
+            snapshot.native_incarnation,
+        )
     }
 }
 
-fn track_retain(state: &mut State, token: &str, item: ItemIdentity) -> Result<()> {
+fn track_retain(
+    state: &mut State,
+    token: &str,
+    item: ItemIdentity,
+    native_incarnation: u64,
+) -> Result<()> {
     if let Some(retained) = state.retains.get(token) {
-        return if retained.item == item {
+        return if retained.item == item && retained.native_incarnation == native_incarnation {
             Ok(())
         } else {
             Err(stale())
@@ -45,6 +55,7 @@ fn track_retain(state: &mut State, token: &str, item: ItemIdentity) -> Result<()
         token.to_owned(),
         NativeRetain {
             item,
+            native_incarnation,
             native_id: None,
             release: false,
         },
@@ -57,7 +68,12 @@ fn release_snapshot(state: &mut State, snapshot: &Snapshot) -> Result<()> {
         if state.released_retains.contains(token) {
             return Ok(());
         }
-        track_retain(state, token, snapshot.entry.identity())?;
+        track_retain(
+            state,
+            token,
+            snapshot.entry.identity(),
+            snapshot.native_incarnation,
+        )?;
         if let Some(retained) = state.retains.get_mut(token)
             && retained.native_id.is_none()
         {
@@ -156,9 +172,11 @@ impl Inner {
                     .retains
                     .iter()
                     .find(|(_, value)| value.release)
-                    .map(|(token, value)| (token.clone(), value.item.clone()))
+                    .map(|(token, value)| {
+                        (token.clone(), value.item.clone(), value.native_incarnation)
+                    })
             };
-            let Some((retain_id, item)) = pending else {
+            let Some((retain_id, item, native_incarnation)) = pending else {
                 return Ok(());
             };
             self.client
@@ -166,6 +184,7 @@ impl Inner {
                     target: ItemRequest {
                         session: self.session(),
                         item,
+                        native_incarnation,
                     },
                     retain_id: retain_id.clone(),
                 })
@@ -198,17 +217,15 @@ impl Inner {
         let opened = self
             .client
             .open(OpenRequest {
-                target: ItemRequest {
-                    session: self.session(),
-                    item: item.identity.clone(),
-                },
+                target: item.target(self.session()),
                 handle_id: handle_id.clone(),
                 mode,
             })
             .await?;
-        if opened.handle_id != handle_id || opened.snapshot.entry.file_id != item.identity.file_id {
+        if opened.handle_id != handle_id {
             return Err(stale());
         }
+        item.check(&opened.snapshot)?;
         Ok(opened)
     }
     async fn close_handles(&self, io: &mut ItemIo) -> Result<()> {
@@ -232,16 +249,10 @@ impl MountBridge {
         snapshot.validate()?;
         if native_id != 0 {
             let item = state.items.get(&native_id).ok_or_else(stale)?;
-            if item.identity.file_id != snapshot.entry.file_id
-                || item.kind != snapshot.entry.kind
-                || (item.kind != EntryKind::File
-                    && item.identity.occurrence_id != snapshot.entry.occurrence_id)
-            {
-                return Err(stale());
-            }
+            item.check(&snapshot)?;
         }
-        let file_id = snapshot.entry.file_id;
-        if let Some(high) = state.high.get_mut(&file_id) {
+        let key = native_key(&snapshot);
+        if let Some(high) = state.high.get_mut(&key) {
             if high.sequence > snapshot.sequence {
                 snapshot.sequence = high.sequence;
                 snapshot.attributes = high.attributes.clone();
@@ -266,12 +277,7 @@ impl MountBridge {
                 let evict = state
                     .high_order
                     .iter()
-                    .position(|file| {
-                        !state
-                            .items
-                            .values()
-                            .any(|item| item.identity.file_id == *file)
-                    })
+                    .position(|file| !state.items.values().any(|item| item.key() == *file))
                     .ok_or_else(capacity)?;
                 if let Some(old) = state.high_order.remove(evict)
                     && let Some(old) = state.high.remove(&old)
@@ -280,13 +286,13 @@ impl MountBridge {
                 }
             }
             state.high.insert(
-                file_id,
+                key,
                 AttributesVersion {
                     sequence: snapshot.sequence,
                     attributes: snapshot.attributes.clone(),
                 },
             );
-            state.high_order.push_back(file_id);
+            state.high_order.push_back(key);
         }
         Ok(snapshot)
     }
@@ -311,8 +317,18 @@ impl MountBridge {
             return Err(stale());
         }
         release_snapshot(&mut state, &snapshot)?;
+        let key = native_key(&snapshot);
         if let Some(native_id) = state.retains.get(&token).and_then(|v| v.native_id) {
+            if state.current_items.get(&key) != Some(&native_id) {
+                return Err(stale());
+            }
             Self::select(&mut state, native_id, snapshot)?;
+            return Ok(native_id);
+        }
+        if let Some(native_id) = state.current_items.get(&key).copied() {
+            Self::select(&mut state, native_id, snapshot)?;
+            // The existing native keeps its original exact token. The fresh
+            // alias token remains queued for owned release outside the Items lock.
             return Ok(native_id);
         }
         if state.items.len() >= MAX_NATIVE_ITEMS {
@@ -328,12 +344,26 @@ impl MountBridge {
             native_id,
             Arc::new(NativeItem {
                 identity: snapshot.entry.identity(),
+                native_incarnation: snapshot.native_incarnation,
                 retain_id: token,
                 kind: snapshot.entry.kind,
                 io: AsyncMutex::new(ItemIo::default()),
             }),
         );
+        state.current_items.insert(key, native_id);
         Ok(native_id)
+    }
+
+    /// Call inside the successful FSItem.tryReclaim block, under the same Items
+    /// lock as retain/delivery. Disconnect deduplication before asynchronous
+    /// cleanup starts; a subsequent lookup must receive a fresh native ID.
+    /// Repeated retirement, including after exact cleanup, is an idempotent no-op.
+    pub fn retire_item(&self, native_id: u64) -> Result<()> {
+        let mut state = lock(&self.inner.state);
+        state
+            .current_items
+            .retain(|_, current| *current != native_id);
+        Ok(())
     }
 
     /// Synchronous and I/O-free. Construct FSItem.Attributes only after this
@@ -385,9 +415,13 @@ impl MountBridge {
     }
     pub async fn get_item(&self, native_id: u64) -> Result<Snapshot> {
         let inner = self.inner.clone();
-        let target = inner.target(native_id)?;
-        self.owned(async move { inner.client.get(target).await })
-            .await
+        let item = inner.item(native_id)?;
+        self.owned(async move {
+            let snapshot = inner.client.get(item.target(inner.session())).await?;
+            item.check(&snapshot)?;
+            Ok(snapshot)
+        })
+        .await
     }
     pub async fn readlink_item(&self, native_id: u64) -> Result<String> {
         let inner = self.inner.clone();
@@ -401,16 +435,18 @@ impl MountBridge {
         update: AttributeUpdate,
     ) -> Result<Snapshot> {
         let inner = self.inner.clone();
-        let target = inner.target(native_id)?;
+        let item = inner.item(native_id)?;
         self.owned(async move {
-            inner
+            let snapshot = inner
                 .client
                 .set_attributes(SetAttributesRequest {
-                    target,
+                    target: item.target(inner.session()),
                     operation_id: uuid(),
                     update,
                 })
-                .await
+                .await?;
+            item.check(&snapshot)?;
+            Ok(snapshot)
         })
         .await
     }
@@ -434,18 +470,20 @@ impl MountBridge {
         policy: XattrPolicy,
     ) -> Result<Snapshot> {
         let inner = self.inner.clone();
-        let target = inner.target(native_id)?;
+        let item = inner.item(native_id)?;
         self.owned(async move {
-            inner
+            let snapshot = inner
                 .client
                 .set_xattr(SetXattrRequest {
-                    target,
+                    target: item.target(inner.session()),
                     operation_id: uuid(),
                     name,
                     value,
                     policy,
                 })
-                .await
+                .await?;
+            item.check(&snapshot)?;
+            Ok(snapshot)
         })
         .await
     }
@@ -484,9 +522,7 @@ impl MountBridge {
                 })
                 .await?;
             bound(result.data.len() <= length as usize)?;
-            if result.snapshot.entry.file_id != item.identity.file_id {
-                return Err(stale());
-            }
+            item.check(&result.snapshot)?;
             Ok(result)
         })
         .await
@@ -514,6 +550,7 @@ impl MountBridge {
                 })
                 .await?;
             bound(result.written as usize <= length)?;
+            item.check(&result.snapshot)?;
             Ok(result)
         })
         .await
@@ -524,14 +561,16 @@ impl MountBridge {
         self.owned(async move {
             let mut io = item.io.lock().await;
             let handle = inner.open_handle(&item, &mut io, OpenMode::Write).await?;
-            inner
+            let snapshot = inner
                 .client
                 .truncate(TruncateRequest {
                     handle: inner.handle(handle.handle_id),
                     operation_id: uuid(),
                     size,
                 })
-                .await
+                .await?;
+            item.check(&snapshot)?;
+            Ok(snapshot)
         })
         .await
     }
@@ -543,17 +582,13 @@ impl MountBridge {
             if io.reclaimed {
                 return Err(stale());
             }
-            if let Some(id) = io.write.as_ref().or(io.read.as_ref()) {
-                inner.client.flush(inner.handle(id.clone())).await
+            let snapshot = if let Some(id) = io.write.as_ref().or(io.read.as_ref()) {
+                inner.client.flush(inner.handle(id.clone())).await?
             } else {
-                inner
-                    .client
-                    .get(ItemRequest {
-                        session: inner.session(),
-                        item: item.identity.clone(),
-                    })
-                    .await
-            }
+                inner.client.get(item.target(inner.session())).await?
+            };
+            item.check(&snapshot)?;
+            Ok(snapshot)
         })
         .await
     }
@@ -571,6 +606,9 @@ impl MountBridge {
             .await
     }
     pub async fn reclaim_item(&self, native_id: u64) -> Result<()> {
+        // Native callers already retired under their Items lock. Keep direct
+        // Rust cleanup safe as well; this cannot reconnect a retired identity.
+        self.retire_item(native_id)?;
         // Rollback of an escaped publisher reply can happen while detach is
         // waiting for that very reply. Never wait for detach from this path.
         if lock(&self.inner.state).detached {
@@ -636,8 +674,11 @@ impl MountBridge {
         destination_name: String,
         over_native_id: Option<u64>,
     ) -> Result<ActualCallback> {
+        let item = self.inner.item(native_id)?;
+        let over = over_native_id.map(|id| self.inner.item(id)).transpose()?;
         let actual = ActualCallback::Rename {
-            file_id: self.inner.item(native_id)?.identity.file_id,
+            file_id: item.identity.file_id,
+            native_incarnation: item.native_incarnation,
             source_parent: self
                 .inner
                 .item(source_parent_native_id)?
@@ -650,9 +691,8 @@ impl MountBridge {
                 .identity
                 .occurrence_id,
             destination_name,
-            over_file_id: over_native_id
-                .map(|id| self.inner.item(id).map(|item| item.identity.file_id))
-                .transpose()?,
+            over_file_id: over.as_ref().map(|item| item.identity.file_id),
+            over_native_incarnation: over.as_ref().map(|item| item.native_incarnation),
         };
         actual.validate()?;
         Ok(actual)
@@ -663,8 +703,10 @@ impl MountBridge {
         parent_native_id: u64,
         name: String,
     ) -> Result<ActualCallback> {
+        let item = self.inner.item(native_id)?;
         let actual = ActualCallback::Remove {
-            file_id: self.inner.item(native_id)?.identity.file_id,
+            file_id: item.identity.file_id,
+            native_incarnation: item.native_incarnation,
             parent: self.inner.item(parent_native_id)?.identity.occurrence_id,
             name,
         };
@@ -727,11 +769,13 @@ impl MountBridge {
         self.owned(async move {
             let ActualCallback::Rename {
                 file_id,
+                native_incarnation,
                 source_parent,
                 source_name,
                 destination_parent,
                 destination_name,
                 over_file_id,
+                over_native_incarnation,
             } = actual
             else {
                 unreachable!()
@@ -750,7 +794,7 @@ impl MountBridge {
             source_retain.receive(&source)?;
             inner.release_snapshot(&source);
             inner.drain_retains().await?;
-            if source.entry.file_id != file_id {
+            if native_key(&source) != (file_id, native_incarnation) {
                 return Err(stale());
             }
             let replace = if let Some(over) = over_file_id {
@@ -766,7 +810,9 @@ impl MountBridge {
                 over_retain.receive(&entry)?;
                 inner.release_snapshot(&entry);
                 inner.drain_retains().await?;
-                if entry.entry.file_id != over {
+                if entry.entry.file_id != over
+                    || Some(entry.native_incarnation) != over_native_incarnation
+                {
                     return Err(stale());
                 }
                 Some(EntryStamp {
@@ -792,6 +838,13 @@ impl MountBridge {
                 })
                 .await?;
             reservation.receive(&mutation.item)?;
+            if native_key(&mutation.item) != (file_id, native_incarnation)
+                || mutation.over_item.as_ref().map(native_key)
+                    != over_file_id.zip(over_native_incarnation)
+            {
+                inner.release_snapshot(&mutation.item);
+                return Err(stale());
+            }
             Ok(mutation)
         })
         .await
@@ -807,6 +860,7 @@ impl MountBridge {
         self.owned(async move {
             let ActualCallback::Remove {
                 file_id,
+                native_incarnation,
                 parent,
                 name,
             } = actual
@@ -825,7 +879,7 @@ impl MountBridge {
             lookup_retain.receive(&entry)?;
             inner.release_snapshot(&entry);
             inner.drain_retains().await?;
-            if entry.entry.file_id != file_id {
+            if native_key(&entry) != (file_id, native_incarnation) {
                 return Err(stale());
             }
             let reservation = inner.reserve_retain()?;
@@ -841,6 +895,10 @@ impl MountBridge {
                 })
                 .await?;
             reservation.receive(&mutation.item)?;
+            if native_key(&mutation.item) != (file_id, native_incarnation) {
+                inner.release_snapshot(&mutation.item);
+                return Err(stale());
+            }
             Ok(mutation)
         })
         .await

@@ -4,11 +4,13 @@ use weft_mount_catalog::{FileId, OccurrenceId};
 fn rename() -> PublicationCallback {
     PublicationCallback::Rename {
         file_id: FileId(3),
+        native_incarnation: 3,
         source_parent: OccurrenceId::ROOT,
         source_name: ".weft-publish-00000000-0000-4000-8000-000000000001".into(),
         destination_parent: OccurrenceId::ROOT,
         destination_name: "final".into(),
         over_file_id: None,
+        over_native_incarnation: None,
     }
 }
 
@@ -112,4 +114,65 @@ async fn callback_attempt_budget_and_quiescent_proof_require_full_drain() {
     }
     drain.await.unwrap();
     assert_eq!(gate.quiescent().unwrap(), (ticket.session_id, ticket.step));
+}
+
+#[tokio::test]
+async fn replacement_ticket_fences_source_and_over_incarnations_with_the_same_file_id() {
+    let gate = Gate::new();
+    gate.session(Some("replacement-session".into())).unwrap();
+    let mut expected = rename();
+    if let PublicationCallback::Rename {
+        native_incarnation,
+        over_file_id,
+        over_native_incarnation,
+        ..
+    } = &mut expected
+    {
+        *native_incarnation = 41;
+        *over_file_id = Some(FileId(3));
+        *over_native_incarnation = Some(17);
+    }
+    let ticket = gate.arm("content-operation", expected.clone()).unwrap();
+    for (source, over_file, over_incarnation) in [
+        (17, Some(FileId(3)), Some(17)),
+        (41, Some(FileId(3)), Some(41)),
+        (0, Some(FileId(3)), Some(17)),
+        (41, Some(FileId(3)), None),
+        (41, None, Some(17)),
+        (41, None, None),
+    ] {
+        let mut stale = expected.clone();
+        if let PublicationCallback::Rename {
+            native_incarnation,
+            over_file_id,
+            over_native_incarnation,
+            ..
+        } = &mut stale
+        {
+            *native_incarnation = source;
+            *over_file_id = over_file;
+            *over_native_incarnation = over_incarnation;
+        }
+        assert!(matches!(
+            gate.admit(&ticket, &stale),
+            Err(Error::CallbackMismatch)
+        ));
+    }
+    let accepted = gate.admit(&ticket, &expected).unwrap();
+    gate.seal(&ticket).unwrap();
+    let mut drain = Box::pin(gate.drain(&ticket));
+    assert!(futures::poll!(&mut drain).is_pending());
+    accepted.finish(Err::<(), _>(Error::ReplyLost)).unwrap_err();
+    assert!(matches!(drain.await, Err(Error::ReplyLost)));
+    let next = gate.arm("content-operation", expected.clone()).unwrap();
+    assert!(matches!(
+        gate.admit(&ticket, &expected),
+        Err(Error::CallbackMismatch)
+    ));
+    gate.admit(&next, &expected)
+        .unwrap()
+        .finish(Ok(()))
+        .unwrap();
+    gate.seal(&next).unwrap();
+    gate.drain(&next).await.unwrap();
 }

@@ -13,6 +13,8 @@ use std::{
 };
 use tokio::sync::{Notify, oneshot};
 
+mod incarnations;
+
 const TOKEN: &str = "mount-contract-token-0123456789abcdef";
 fn id() -> String {
     uuid::Uuid::new_v4().to_string()
@@ -49,6 +51,7 @@ fn snapshot(file_id: u64, occurrence_id: u64, sequence: u64) -> Snapshot {
             backup_time_ns: 0,
         },
         parent_file_id: 2,
+        native_incarnation: file_id,
         sequence,
         retain_id: None,
     }
@@ -107,9 +110,10 @@ struct Fixture {
     drained: Arc<AtomicUsize>,
     changed: Arc<Notify>,
     complete_unavailable: AtomicBool,
-    native_pins: Mutex<BTreeMap<String, ItemIdentity>>,
+    native_pins: Mutex<BTreeMap<String, (ItemIdentity, u64)>>,
     reclaimed: Mutex<Vec<ReclaimRequest>>,
     reclaim_gate: Mutex<Option<ReclaimGate>>,
+    io: Mutex<incarnations::FixtureIo>,
 }
 struct ReclaimGate {
     seen: oneshot::Sender<ReclaimRequest>,
@@ -121,7 +125,10 @@ impl Fixture {
         if let CallbackDelivery::Applied { mutation, .. } = &delivery {
             native_pins.insert(
                 mutation.item.retain_id.clone().unwrap(),
-                mutation.item.entry.identity(),
+                (
+                    mutation.item.entry.identity(),
+                    mutation.item.native_incarnation,
+                ),
             );
         }
         Arc::new(Self {
@@ -137,14 +144,15 @@ impl Fixture {
             native_pins: Mutex::new(native_pins),
             reclaimed: Mutex::new(Vec::new()),
             reclaim_gate: Mutex::new(None),
+            io: Mutex::new(incarnations::FixtureIo::default()),
         })
     }
     fn pin(&self, mut snapshot: Snapshot) -> Snapshot {
         let token = id();
-        self.native_pins
-            .lock()
-            .unwrap()
-            .insert(token.clone(), snapshot.entry.identity());
+        self.native_pins.lock().unwrap().insert(
+            token.clone(),
+            (snapshot.entry.identity(), snapshot.native_incarnation),
+        );
         snapshot.retain_id = Some(token);
         snapshot
     }
@@ -301,13 +309,12 @@ impl MountService for Fixture {
     }
     fn get(&self, request: ItemRequest) -> MountFuture<'_, Snapshot> {
         async move {
-            if request.item == self.info.root.entry.identity() {
+            if request.item == self.info.root.entry.identity()
+                && request.native_incarnation == self.info.root.native_incarnation
+            {
                 Ok(self.info.root.clone())
             } else {
-                Err(MountError::new(
-                    FailureCode::NotFound,
-                    "fixture item missing",
-                ))
+                self.fixture_get(request)
             }
         }
         .boxed()
@@ -339,12 +346,18 @@ impl MountService for Fixture {
     unsupported!(get_xattr, XattrRequest, Vec<u8>);
     unsupported!(list_xattrs, ItemRequest, Vec<String>);
     unsupported!(set_xattr, SetXattrRequest, Snapshot);
-    unsupported!(open, OpenRequest, OpenedHandle);
-    unsupported!(read, ReadRequest, ReadResult);
+    fn open(&self, request: OpenRequest) -> MountFuture<'_, OpenedHandle> {
+        async move { self.fixture_open(request) }.boxed()
+    }
+    fn read(&self, request: ReadRequest) -> MountFuture<'_, ReadResult> {
+        async move { self.fixture_read(request) }.boxed()
+    }
     unsupported!(write, WriteRequest, WriteResult);
     unsupported!(truncate, TruncateRequest, Snapshot);
     unsupported!(flush, HandleRequest, Snapshot);
-    unsupported!(close, HandleRequest, ());
+    fn close(&self, request: HandleRequest) -> MountFuture<'_, ()> {
+        async move { self.fixture_close(request) }.boxed()
+    }
     fn reclaim(&self, request: ReclaimRequest) -> MountFuture<'_, ()> {
         async move {
             if request.target.session != self.info.session {
@@ -357,7 +370,11 @@ impl MountService for Fixture {
             }
             let mut pins = self.native_pins.lock().unwrap();
             if let Some(identity) = pins.get(&request.retain_id)
-                && identity != &request.target.item
+                && identity
+                    != &(
+                        request.target.item.clone(),
+                        request.target.native_incarnation,
+                    )
             {
                 return Err(MountError::new(
                     FailureCode::Conflict,
@@ -370,7 +387,9 @@ impl MountService for Fixture {
         }
         .boxed()
     }
-    unsupported!(create, CreateRequest, MutationResult);
+    fn create(&self, request: CreateRequest) -> MountFuture<'_, MutationResult> {
+        async move { self.fixture_create(request) }.boxed()
+    }
     unsupported!(rename, RenameRequest, MutationResult);
     unsupported!(remove, RemoveRequest, MutationResult);
     unsupported!(
@@ -704,6 +723,7 @@ async fn native_identity_never_rebinds_and_alias_attributes_share_highwater() {
     let mut replacement = original;
     replacement.retain_id = None;
     replacement.entry.file_id = 20;
+    replacement.native_incarnation = 20;
     replacement.sequence = 13;
     assert!(bridge.select_snapshot(native, replacement.clone()).is_err());
     let replacement_native = bridge.retain_item(fixture.pin(replacement)).unwrap();
@@ -774,6 +794,7 @@ async fn exact_old_native_reclaim_keeps_new_generation_and_surplus_releases_once
     let old_id = bridge.retain_item(old.clone()).unwrap();
     // The old native object has passed tryReclaim, but its asynchronous exact
     // reclaim has not started. A new FSItem may now hold the same occurrence.
+    bridge.retire_item(old_id).unwrap();
     let new = bridge.root_item().await.unwrap();
     let new_id = bridge.retain_item(new.clone()).unwrap();
     assert_ne!(old_id, new_id);
@@ -929,6 +950,7 @@ async fn publication_sql_entry_cannot_rebind_the_actual_native_mutation_token() 
     let mut begin = request(fixture.info.session.clone());
     begin.actual = ActualCallback::Remove {
         file_id: 10,
+        native_incarnation: 10,
         parent: 2,
         name: "temporary".into(),
     };

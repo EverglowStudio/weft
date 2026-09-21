@@ -160,6 +160,10 @@ pub struct Snapshot {
     pub entry: Entry,
     pub attributes: Attributes,
     pub parent_file_id: u64,
+    /// Native content identity, distinct from the stable public FileId. The host
+    /// advances file incarnations only at remote publication boundaries, never
+    /// for ordinary P15 writes. Directories and links use their physical FileId.
+    pub native_incarnation: u64,
     /// Assigned at the host's real query/mutation linearization point.
     pub sequence: u64,
     /// Exact host native lease. Only GetRoot, Lookup and mutation.item issue it.
@@ -194,6 +198,8 @@ pub struct MountInfo {
 pub struct ItemRequest {
     pub session: MountSession,
     pub item: ItemIdentity,
+    /// Exact retained native incarnation; a newer catalog entry is not a fallback.
+    pub native_incarnation: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -384,14 +390,17 @@ pub enum ActualCallback {
     },
     Rename {
         file_id: u64,
+        native_incarnation: u64,
         source_parent: u64,
         source_name: String,
         destination_parent: u64,
         destination_name: String,
         over_file_id: Option<u64>,
+        over_native_incarnation: Option<u64>,
     },
     Remove {
         file_id: u64,
+        native_incarnation: u64,
         parent: u64,
         name: String,
     },

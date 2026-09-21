@@ -14,8 +14,8 @@ final class WeftItem: FSItem {
     }
 }
 
-/// The only Swift map contains native FSItem objects, never catalog metadata.
-/// Ordinary aliases share FileId; directory occurrences have distinct FileIds.
+/// The only Swift map contains native FSItem objects keyed by Rust native ID.
+/// Rust owns incarnation selection and alias sharing, never a Swift version map.
 final class WeftItems: @unchecked Sendable {
     private let lock = NSLock()
     private let bridge: MountBridge
@@ -31,25 +31,25 @@ final class WeftItems: @unchecked Sendable {
 
     // Only call inside synchronized(). No I/O or await occurs.
     private func itemLocked(_ snapshot: Snapshot, created: inout WeftItem?) throws -> (WeftItem, Snapshot) {
-        let fileID = snapshot.entry.fileId
+        // Rust deduplicates by (FileId, nativeIncarnation), retaining the first
+        // exact token and owning release of every surplus alias acquisition.
+        let nativeID = try bridge.retainItem(snapshot: snapshot)
         let item: WeftItem
-        if let existing = values[fileID] {
-            // Rust keeps this native ID's original token and queues the fresh
-            // incoming token for release, including an alias's own occurrence.
+        if let existing = values[nativeID] {
             item = existing
         } else {
-            item = WeftItem(fileID: fileID, nativeID: try bridge.retainItem(snapshot: snapshot))
-            values[fileID] = item
+            item = WeftItem(fileID: snapshot.entry.fileId, nativeID: nativeID)
+            values[nativeID] = item
             created = item
         }
         return (item, try bridge.selectSnapshot(nativeId: item.nativeID, snapshot: snapshot))
     }
 
     func attributesLocked(_ incoming: Snapshot) throws -> FSItem.Attributes {
-        let nativeID = values[incoming.entry.fileId]?.nativeID ?? 0
-        // Rust owns the bounded, FileId-shared high water mark. A late old reply
-        // must not acquire a newer FSKit sequence number with older attributes.
-        let snapshot = try bridge.selectSnapshot(nativeId: nativeID, snapshot: incoming)
+        // The DTO carries its exact incarnation. Rust selects that scope's
+        // bounded high water mark, including unretained enumeration rows.
+        // A current incarnation must never replace an old reader's size.
+        let snapshot = try bridge.selectSnapshot(nativeId: 0, snapshot: incoming)
         return try nativeAttributesLocked(snapshot)
     }
 
@@ -116,8 +116,11 @@ final class WeftItems: @unchecked Sendable {
                 if let created {
                     // No reply has exposed this object to the OS, and the same
                     // lock prevents another lookup from delivering it first.
-                    if reclaimLocked(created) { reclaimNativeID = created.nativeID }
-                    else {
+                    let cleanup = reclaimLocked(created)
+                    reclaimNativeID = cleanup.reclaimNativeID
+                    if let cleanupFailure = cleanup.failure {
+                        failure = cleanupFailure
+                    } else if reclaimNativeID == nil {
                         failure = MountError.Failure(code: .internal,
                             message: "Undelivered native item rejected reclaim")
                     }
@@ -128,15 +131,22 @@ final class WeftItems: @unchecked Sendable {
         }
     }
 
-    private func reclaimLocked(_ item: WeftItem) -> Bool {
-        item.tryReclaim {
-            if self.values[item.fileID] === item {
-                self.values.removeValue(forKey: item.fileID)
+    private func reclaimLocked(_ item: WeftItem) -> NativeReplyCompletion {
+        var failure: MountError?
+        let reclaimed = item.tryReclaim {
+            // Break Rust's reuse index before another lookup can acquire this
+            // lock. The old ID/handles remain for exact, owned async cleanup.
+            do { try self.bridge.retireItem(nativeId: item.nativeID) }
+            catch { failure = replyFailure(error) }
+            if self.values[item.nativeID] === item {
+                self.values.removeValue(forKey: item.nativeID)
             }
         }
+        return NativeReplyCompletion(failure: failure,
+                                     reclaimNativeID: reclaimed ? item.nativeID : nil)
     }
 
-    func reclaim(_ item: WeftItem) -> Bool {
+    func reclaim(_ item: WeftItem) -> NativeReplyCompletion {
         synchronized { reclaimLocked(item) }
     }
 }

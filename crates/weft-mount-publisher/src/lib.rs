@@ -30,3 +30,6 @@ pub const MAX_CALLBACK_ATTEMPTS: usize = 16;
 
 #[cfg(test)]
 mod contracts;
+
+#[cfg(test)]
+mod content_tests;

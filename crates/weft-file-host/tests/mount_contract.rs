@@ -185,6 +185,7 @@ async fn real_authenticated_connect_queries_the_composed_host() {
                 target: wire::ItemRequest {
                     session: info.session.clone(),
                     item: root.entry.identity(),
+                    native_incarnation: root.native_incarnation,
                 },
                 retain_id: root.retain_id.unwrap(),
             })
@@ -381,6 +382,7 @@ mod macos {
         let target = wire::ItemRequest {
             session: info.session.clone(),
             item: created.item.entry.identity(),
+            native_incarnation: created.item.native_incarnation,
         };
         let empty = created.item.entry.file.as_ref().unwrap();
         assert_eq!(empty.hash, blake3::hash(b"").to_hex().to_string());
@@ -483,6 +485,7 @@ mod macos {
                 session: info.session.clone(),
                 actual: wire::ActualCallback::Remove {
                     file_id: created.item.entry.file_id,
+                    native_incarnation: created.item.native_incarnation,
                     parent: 2,
                     name: "actual.bin".into(),
                 },
@@ -516,7 +519,8 @@ mod macos {
                 .open(wire::OpenRequest {
                     target: wire::ItemRequest {
                         session: info.session.clone(),
-                        item: info.root.entry.identity()
+                        item: info.root.entry.identity(),
+                        native_incarnation: info.root.native_incarnation,
                     },
                     handle_id: handle.handle_id.clone(),
                     mode: wire::OpenMode::Read,
@@ -614,6 +618,7 @@ mod macos {
                 target: wire::ItemRequest {
                     session: info.session.clone(),
                     item: created.item.entry.identity(),
+                    native_incarnation: created.item.native_incarnation,
                 },
                 handle_id: id(),
                 mode: wire::OpenMode::Write,
@@ -680,6 +685,7 @@ mod macos {
         let target = wire::ItemRequest {
             session: info.session.clone(),
             item: info.root.entry.identity(),
+            native_incarnation: info.root.native_incarnation,
         };
         let first = wire::SetAttributesRequest {
             target: target.clone(),

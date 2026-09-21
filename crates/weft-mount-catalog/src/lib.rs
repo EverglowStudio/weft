@@ -13,6 +13,7 @@ mod entities;
 mod error;
 mod file_commit;
 mod graph;
+mod incarnation;
 mod mutations;
 mod name_bindings;
 mod names;

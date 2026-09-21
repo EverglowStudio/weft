@@ -375,7 +375,8 @@ fn same(entry: &Entry, desired: &DesiredEntry) -> bool {
 }
 
 /// A symlink's target and a physical item's type are immutable for an open
-/// identity. Reproject creates a new FSItem; ordinary file updates preserve it.
+/// identity. Reproject changes projection identity; remote file content keeps
+/// Put and reserves a distinct native incarnation in its dedicated catalog stage.
 pub(crate) fn put_change(
     entry: Option<&Entry>,
     desired: DesiredEntry,

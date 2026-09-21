@@ -357,11 +357,13 @@ async fn graph_move_plans_parent_namespace_before_reprojecting_descendants() {
             moved.operation_id.clone(),
             PublicationCallback::Rename {
                 file_id: b.file_id,
+                native_incarnation: b.native_incarnation,
                 source_parent: b.parent,
                 source_name: b.name.clone(),
                 destination_parent: stage.temporary.parent,
                 destination_name: stage.temporary.name.clone(),
                 over_file_id: None,
+                over_native_incarnation: None,
             },
         )
         .await
@@ -374,11 +376,13 @@ async fn graph_move_plans_parent_namespace_before_reprojecting_descendants() {
             moved.operation_id.clone(),
             PublicationCallback::Rename {
                 file_id: b.file_id,
+                native_incarnation: b.native_incarnation,
                 source_parent: stage.temporary.parent,
                 source_name: stage.temporary.name,
                 destination_parent: desired.parent,
                 destination_name: desired.name.clone(),
                 over_file_id: None,
+                over_native_incarnation: None,
             },
         )
         .await

@@ -249,17 +249,7 @@ impl Inner {
     }
 
     async fn checked(&self, target: &wire::ItemRequest) -> Result<catalog::Entry> {
-        let entry = self
-            .catalog
-            .get(
-                &self.options.catalog.mount_id,
-                catalog::OccurrenceId(target.item.occurrence_id),
-            )
-            .await?;
-        if entry.file_id.0 != target.item.file_id {
-            return Err(Error::Conflict);
-        }
-        Ok(entry)
+        Ok(self.native_attributes(target).await?.entry)
     }
 }
 
@@ -374,7 +364,9 @@ impl MountService for MountHost {
                     )
                     .await?;
                 let id = entry.occurrence_id.0;
-                let mut snapshot = inner.snapshot(id, &mut order).await?;
+                let mut snapshot = inner
+                    .snapshot_at(id, entry.native_incarnation, &mut order)
+                    .await?;
                 snapshot.retain_id = Some(inner.retain_item(entry)?);
                 Ok(snapshot)
             }
@@ -386,8 +378,8 @@ impl MountService for MountHost {
         call(self.inner.clone(), Some(request.session.clone()), |inner| {
             async move {
                 let mut order = inner.snapshots.lock().await;
-                inner.checked(&request).await?;
-                inner.snapshot(request.item.occurrence_id, &mut order).await
+                let observed = inner.native_attributes(&request).await?;
+                inner.convert_snapshot(observed, &mut order).await
             }
             .boxed()
         })
@@ -409,7 +401,15 @@ impl MountService for MountHost {
                 let mut entries = Vec::with_capacity(page.entries.len());
                 // Enumeration does not retain FSItems; lookup/open own explicit leases.
                 for entry in page.entries {
-                    entries.push(inner.snapshot(entry.occurrence_id.0, &mut order).await?);
+                    entries.push(
+                        inner
+                            .snapshot_at(
+                                entry.occurrence_id.0,
+                                entry.native_incarnation,
+                                &mut order,
+                            )
+                            .await?,
+                    );
                 }
                 inner.wake.notify_one();
                 Ok(wire::DirectoryPage {
@@ -448,7 +448,7 @@ impl MountService for MountHost {
                     inner.checked(&request.target).await?;
                     if let Some(size) = request.update.size {
                         inner
-                            .resize(&request.target.item, request.operation_id.clone(), size)
+                            .resize(&request.target, request.operation_id.clone(), size)
                             .await?;
                     }
                     let result = inner
@@ -457,6 +457,7 @@ impl MountService for MountHost {
                             operation_id: request.operation_id,
                             mount_id: inner.options.catalog.mount_id.clone(),
                             occurrence_id: catalog::OccurrenceId(request.target.item.occurrence_id),
+                            native_incarnation: request.target.native_incarnation,
                             update: snapshot::update(request.update),
                         })
                         .await
@@ -465,7 +466,11 @@ impl MountService for MountHost {
                     // An idempotent metadata receipt can be old. Never attach a fresh
                     // native sequence to that old snapshot; query the current transaction.
                     inner
-                        .snapshot(request.target.item.occurrence_id, &mut order)
+                        .snapshot_at(
+                            request.target.item.occurrence_id,
+                            request.target.native_incarnation,
+                            &mut order,
+                        )
                         .await
                 }
                 .boxed()
@@ -482,9 +487,10 @@ impl MountService for MountHost {
                     inner.checked(&request.target).await?;
                     Ok(inner
                         .catalog
-                        .get_xattr(
+                        .get_xattr_native(
                             &inner.options.catalog.mount_id,
                             catalog::OccurrenceId(request.target.item.occurrence_id),
+                            request.target.native_incarnation,
                             &request.name,
                         )
                         .await?)
@@ -500,9 +506,10 @@ impl MountService for MountHost {
                 inner.checked(&request).await?;
                 Ok(inner
                     .catalog
-                    .list_xattrs(
+                    .list_xattrs_native(
                         &inner.options.catalog.mount_id,
                         catalog::OccurrenceId(request.item.occurrence_id),
+                        request.native_incarnation,
                     )
                     .await?)
             }
@@ -524,6 +531,7 @@ impl MountService for MountHost {
                             operation_id: request.operation_id,
                             mount_id: inner.options.catalog.mount_id.clone(),
                             occurrence_id: catalog::OccurrenceId(request.target.item.occurrence_id),
+                            native_incarnation: request.target.native_incarnation,
                             name: request.name,
                             value: request.value,
                             policy: match request.policy {
@@ -537,7 +545,11 @@ impl MountService for MountHost {
                         .map_err(Error::from);
                     Error::combine(result, refresh(&inner.owner).await)?;
                     inner
-                        .snapshot(request.target.item.occurrence_id, &mut order)
+                        .snapshot_at(
+                            request.target.item.occurrence_id,
+                            request.target.native_incarnation,
+                            &mut order,
+                        )
                         .await
                 }
                 .boxed()
@@ -637,7 +649,19 @@ impl MountService for MountHost {
                         catalog::OccurrenceId(request.source.occurrence_id),
                     )
                     .await?;
-                let over = request.replace.as_ref().map(|stamp| stamp.occurrence_id);
+                let over = match request.replace.as_ref() {
+                    Some(stamp) => {
+                        let entry = inner
+                            .catalog
+                            .get(
+                                &inner.options.catalog.mount_id,
+                                catalog::OccurrenceId(stamp.occurrence_id),
+                            )
+                            .await?;
+                        Some((entry.occurrence_id.0, entry.native_incarnation))
+                    }
+                    None => None,
+                };
                 let destination = request.destination_parent;
                 let result = inner
                     .catalog

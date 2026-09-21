@@ -20,6 +20,42 @@ mod directory;
 mod items;
 
 type Completion = Shared<BoxFuture<'static, Result<()>>>;
+type NativeKey = (u64, u64);
+
+fn native_key(snapshot: &Snapshot) -> NativeKey {
+    (snapshot.entry.file_id, snapshot.native_incarnation)
+}
+
+fn check_native_mutation(actual: &ActualCallback, mutation: &MutationResult) -> Result<()> {
+    match actual {
+        ActualCallback::Create { .. } => Ok(()),
+        ActualCallback::Rename {
+            file_id,
+            native_incarnation,
+            over_file_id,
+            over_native_incarnation,
+            ..
+        } => {
+            if native_key(&mutation.item) != (*file_id, *native_incarnation)
+                || mutation.over_item.as_ref().map(native_key)
+                    != (*over_file_id).zip(*over_native_incarnation)
+            {
+                return Err(stale());
+            }
+            Ok(())
+        }
+        ActualCallback::Remove {
+            file_id,
+            native_incarnation,
+            ..
+        } => {
+            if native_key(&mutation.item) != (*file_id, *native_incarnation) {
+                return Err(stale());
+            }
+            Ok(())
+        }
+    }
+}
 
 #[uniffi::export(foreign)]
 pub trait NativeReply: Send + Sync {
@@ -54,9 +90,35 @@ struct AttributesVersion {
 
 struct NativeItem {
     identity: ItemIdentity,
+    native_incarnation: u64,
     retain_id: String,
     kind: EntryKind,
     io: AsyncMutex<ItemIo>,
+}
+
+impl NativeItem {
+    fn key(&self) -> NativeKey {
+        (self.identity.file_id, self.native_incarnation)
+    }
+
+    fn target(&self, session: MountSession) -> ItemRequest {
+        ItemRequest {
+            session,
+            item: self.identity.clone(),
+            native_incarnation: self.native_incarnation,
+        }
+    }
+
+    fn check(&self, snapshot: &Snapshot) -> Result<()> {
+        if self.key() != native_key(snapshot)
+            || self.kind != snapshot.entry.kind
+            || (self.kind != EntryKind::File
+                && self.identity.occurrence_id != snapshot.entry.occurrence_id)
+        {
+            return Err(stale());
+        }
+        Ok(())
+    }
 }
 
 // Only native lease ownership, never catalog or publication state. A slot is
@@ -64,6 +126,7 @@ struct NativeItem {
 // queue the incoming token without allocating beyond the native lease budget.
 struct NativeRetain {
     item: ItemIdentity,
+    native_incarnation: u64,
     native_id: Option<u64>,
     release: bool,
 }
@@ -87,13 +150,17 @@ struct Enumeration {
 struct State {
     next_native: u64,
     items: BTreeMap<u64, Arc<NativeItem>>,
+    // Reclaim detaches this index synchronously, before asynchronous I/O cleanup.
+    // Retired items remain in `items` and consume budget until their exact drain.
+    current_items: BTreeMap<NativeKey, u64>,
     retains: BTreeMap<String, NativeRetain>,
     retain_reservations: usize,
     released_retains: VecDeque<String>,
     retain_release: Option<Completion>,
-    // File-scoped attributes only. A newer alias never redirects an old item.
-    high: BTreeMap<u64, AttributesVersion>,
-    high_order: VecDeque<u64>,
+    // Aliases share attributes within one native incarnation. A remote version
+    // can neither promote an old reader's size nor redirect its fixed identity.
+    high: BTreeMap<NativeKey, AttributesVersion>,
+    high_order: VecDeque<NativeKey>,
     retired_snapshot_floor: u64,
     enumeration_sequence: u64,
     enumerations: VecDeque<Enumeration>,
@@ -169,10 +236,7 @@ impl Inner {
             .ok_or_else(stale)
     }
     fn target(&self, native_id: u64) -> Result<ItemRequest> {
-        Ok(ItemRequest {
-            session: self.session(),
-            item: self.item(native_id)?.identity.clone(),
-        })
+        Ok(self.item(native_id)?.target(self.session()))
     }
     fn handle(&self, handle_id: String) -> HandleRequest {
         HandleRequest {
@@ -507,7 +571,13 @@ impl MountBridge {
                     Ok(delivery) => {
                         let retained = match &delivery {
                             CallbackDelivery::Applied { mutation, .. } => {
-                                reservation.receive(&mutation.item)
+                                reservation.receive(&mutation.item).and_then(|()| {
+                                    let result = check_native_mutation(&begin.actual, mutation);
+                                    if result.is_err() {
+                                        inner.release_snapshot(&mutation.item);
+                                    }
+                                    result
+                                })
                             }
                             CallbackDelivery::Failed { .. } => Ok(()),
                         };

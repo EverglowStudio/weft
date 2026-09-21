@@ -1,18 +1,115 @@
 # Native graph mount catalog (P18 candidate)
 
-The released P13 baseline is `4f64a2c766934834712da1966f4a6692e6b2c165`.
-Its 17 native contracts and strict Clippy passed centrally. The seeded P16
-schema-3 candidate, including selected R1-02, passed 35 native contracts and
-strict Clippy centrally. This source-only P18 candidate adds ordinary creation
-and persistent native attributes/xattrs. It has not been built, tested or mounted
-by this worker; the earlier results do not validate schema 4 or these new paths.
-The original P13/P16 manifests and reports remain unchanged.
+The P18 schema-4 baseline at central Weft
+`1d2a1a947bee0ba9ea9fae60f0c207c0f8830326` passed 49 catalog contracts and strict
+Clippy centrally. This source-only schema-5 delta adds native content
+incarnations after an observed production remote-replacement failure. Its eight
+new contracts (57 distinct catalog contracts total) have **not** been built or
+run by this worker. The baseline results, historical freezes and P16 reports are
+preserved; they do not validate this delta or a production mount.
 
 The crate projects existing P10 Folder/File Items and Entry edges into lazily
 realized paths. It stores a node-local applied catalog, durable publication
 intents and idempotent receipts on the existing platform Store connection. It
 does not mount a filesystem, serialize document bodies, read media bytes, own a
 storage actor, or run background work. P16 supplies the actual OS publisher.
+
+## Native content replacement delta
+
+`Entry.native_incarnation` and `PublicationReceipt.native_incarnation` identify
+the exact physical native object while `FileId` stays stable across ordinary
+file aliases. Initial files, directories, cycle links and root use their FileId
+(root 2). Only a remote content publication allocates a new file incarnation;
+ordinary P15 writes/seals keep the same incarnation. A content incarnation is a
+durable allocated identity, not a hash, byte revision or every-write counter.
+
+A same-parent/same-name `Put` whose present File source has different bytes
+reserves a fresh temporary occurrence, with the same FileId and a new native
+incarnation shared by aliases publishing that target from the same current
+generation. `source` and `destination` both preserve the exact old applied alias;
+`temporary` has a new occurrence, and `old_temporary` is None. The actual
+`Create(Single)` callback materializes only the temp. The actual `Rename` over
+the exact old `(FileId, incarnation)` installs the new bytes into the original
+alias occurrence. Other realized aliases keep their old row until their own
+Create/rename-over callbacks. FileId equality alone never selects the hardlink
+unlink shortcut; that also requires equal incarnation. This branch does not use
+Reproject or Installed.
+
+**Content combined with a name or parent change is unimplemented in this delta.**
+`prepare_staged` returns `Conflict` after preserving the exact durable pending
+intent, with no stage, receipt or cursor advance. It never leaves the old name
+behind while claiming success. Pure rename/move and pure content publication
+remain separate supported paths. This explicit boundary prevents claiming full
+P18 acceptance. A configured native mount also rejects unstaged `apply` that
+would publish different bytes without the required native callbacks.
+
+Rename/RevertRename carry the source `native_incarnation` and
+`over_native_incarnation`, paired strictly with `over_file_id`. Remove/RevertRemove
+carry the source incarnation; Create derives the reserved new object from its
+owned ticket. Terminal callbacks and receipts persist exact operands and return
+the original result on an exact replay. A late first callback, different
+incarnation, or unpaired over operand conflicts. Materialized recovery removes
+only the actual new temp through RevertRemove; the original source remains.
+No SQL transaction spans a syscall. The host drains accepted writes and owns
+callback admission/reply completion; the catalog does not manufacture proof of
+kernel execution or drain from a boolean.
+
+```rust,ignore
+catalog.attributes_native(mount, occurrence, native_incarnation).await
+    -> CatalogResult<AttributeSnapshot>
+catalog.validate_native(mount, occurrence, native_incarnation).await
+    -> CatalogResult<AttributeSnapshot>
+catalog.touch_file_native(mount, occurrence, native_incarnation, operation_id).await
+    -> CatalogResult<AttributeSnapshot>
+catalog.get_xattr_native(mount, occurrence, native_incarnation, name).await
+    -> CatalogResult<Vec<u8>>
+catalog.list_xattrs_native(mount, occurrence, native_incarnation).await
+    -> CatalogResult<Vec<String>>
+```
+
+`attributes` keeps namespace-current semantics. `attributes_native` locates the
+exact occurrence/incarnation row or an actual retired native identity; it never
+falls back to another incarnation. Overwritten source identities and installed
+temp identities return `present=false`, their original parent FileId and their
+own generation's bytes/attributes. While a temp's incarnation remains canonical
+current, that retained temp identity sees subsequent same-generation P15 sealed
+bytes and metadata. It can be validated for writes without rebinding to the
+final path. The next actual cutover freezes the previous generation's latest
+file, content revision and metadata in the same transaction. Link count counts
+only visible realized entries in that exact incarnation. AttributeSnapshot's SQL
+revision remains the coherent transaction revision, including changes to old
+aliases' live link count; it does not relabel historical bytes as newer content.
+The callback materialized/final Entry equals the corresponding native snapshot
+Entry at delivery, including content revision.
+
+SetAttributes and SetXattr require `native_incarnation`. Their Immediate
+transaction checks canonical current before reading a saved mutation receipt
+or changing metadata. Touch has the same SQL fence and a fixed operation UUID,
+never a retry-generated timestamp. Native xattr reads require current incarnation;
+xattrs remain shared by current FileId with the existing quotas. A stale
+incarnation returns `Conflict`; this delta does not add xattr history.
+
+`EntryLease::open_file` still rejects a non-present namespace entry.
+`open_retained_file` only removes that presence check, retaining kind/file
+validation. Its caller must first match a real retained native registry identity
+(session, occurrence, FileId, incarnation); it is not a namespace lookup shortcut.
+The host's first temp native identity may remain retained after final installation.
+Catalog creates no tokens: a different final Applied.entry identity has no second
+retain token; only the actual mutation item is handed to the native bridge.
+
+Every new temp consumes the existing realized-entry budget permanently; deleted
+temp rows do not refund IDs or capacity. A content stage consumes one of the
+existing 1024 pending slots. Each replacement retains at most two exact native
+history rows, with bounded 16-KiB encodings, and at most one new generation per
+allocated temp. Page/depth/xattr bounds and P15 FileCommit/Receipt/hook signatures
+are unchanged. SQL failure rolls back cutover, history, namespace and receipt
+together. The native object's issued syscall and typed errors remain host-owned.
+
+The new source contracts use real SQLite/Store, CAS, ordinary disk FDs and reopen;
+they are not FSKit handler or kernel-cache evidence. Production each-alias Create
+plus rename-over, retained FSItem sharing, and the original graph02 old-FD/new-open
+contract must still run centrally. The separate SDK probe used Create plus a
+linked temporary alias and is not production acceptance.
 
 ## Initialization and database ownership
 
@@ -22,16 +119,17 @@ Both reject non-SQLite backends. NAS/cloud PostgreSQL nodes receive published
 business versions through P10/P11 and the file pipeline; they do not initialize
 this local mount domain. The crate exports no API on `wasm32`.
 
-Schema version 4 owns eleven tables: `weft_mount_metadata`, `weft_mount`,
+Schema version 5 owns thirteen tables: `weft_mount_metadata`, `weft_mount`,
 `weft_mount_entry`, `weft_mount_object`, `weft_mount_intent`,
 `weft_mount_receipt`, `weft_mount_name_binding`, `weft_mount_stage`,
-`weft_mount_native`, `weft_mount_attributes` and `weft_mount_xattr`. Initialization uses SeaORM
+`weft_mount_native`, `weft_mount_attributes`, `weft_mount_xattr`,
+`weft_mount_incarnation` and `weft_mount_native_entry`. Initialization uses SeaORM
 schema generation and SeaQuery indexes. Existing tables are validated, never
 repaired or migrated. Strict open
-checks the version, required columns and exact definitions of all twenty-one required
+checks the version, required columns and exact definitions of all twenty-three required
 indexes. A missing, partial, old or differently indexed layout returns `Schema`.
 Ordinary reads never create tables or indexes.
-Versions 1, 2 and 3 are explicitly rejected by this candidate. There
+Versions 1, 2, 3 and 4 are explicitly rejected by this candidate. There
 is no upgrade path that rewrites an existing catalog during open.
 
 The two additional indexes on the existing P10 edge projection are explicitly
@@ -126,9 +224,9 @@ marks only actually consumed FSKit fields. Size/truncate and dirty-file ordering
 remain in P15; size, allocated size, change time and link count are not settable
 catalog fields. Ordinary create/rename/unlink maintain inode change time and
 parent modify/change time. The P15 hook is unchanged; after a successful byte
-mutation the host calls `touch_file` with that operation's stable UUID before
+mutation the native host calls `touch_file_native` with that operation's stable UUID before
 reporting success. It uses a separate receipt scope with a fixed mount/occurrence
-payload: only its first transaction samples real wall-clock time for both mtime
+and expected-incarnation payload: only its first transaction samples real wall-clock time for both mtime
 and ctime. Retrying after a lost reply or reopen returns the original snapshot,
 without generating a different timestamp payload or overwriting later metadata.
 The touch is a separate metadata transaction, not a claim of atomic byte I/O
@@ -483,7 +581,7 @@ Two selected P16 R1-02 contracts additionally cover unexpanded Materialized
 directory reversal and retained realized children after reopen. These 35 seed
 contracts remain in the P18 candidate. The schema-index rejection contract now
 restores `schema::VERSION` after testing version 2, so its subsequent missing-index
-assertions actually reach schema 4 validation; its timeout and assertions are
+assertions actually reach the current schema validation; its timeout and assertions are
 unchanged. A new contract separately verifies strict rejection of version 3.
 
 Fourteen P18 contracts under `tests::native` add:
@@ -511,7 +609,9 @@ These are real SQLite/P10 and local disk catalog contracts. They directly call
 catalog callbacks after local disk operations; they do **not** prove a mounted
 FSKit handler, native ticket admission, dropped-observer drain, cross-process
 kernel cache behavior or Finder/TextEdit acceptance. Those require P18's central
-native/mounted suite. No worker build, test or mount has run.
+native/mounted suite. The 49 baseline contracts passed centrally; this worker
+has not built, tested or mounted the incarnation delta. Its eight new source
+contracts are listed in `P18-INCARNATION-01.json`.
 The original large-directory bound remains 120 seconds, other contracts retain
 the 15-second bound. No timeout/assertion weakening is used.
 
@@ -526,8 +626,9 @@ builds remain central-owned. Only this crate adds the already-used `blake3`
 dependency for bounded xattr receipts. P15 FileCommit/FileReceipt/rename/unlink
 parameters and the file-commit hook's source bytes are unchanged.
 
-Run the complete 49-contract scope once (35 seed + 14 new), then strict Clippy,
-in the central Weft checkout after hash-guarded assembly and central lock update:
+Run the complete 57-contract scope once (49 baseline + 8 incarnation), then strict Clippy,
+in the central Weft checkout after hash-guarded assembly. This incarnation delta
+changes no dependencies or root files:
 
 ```sh
 env -u CARGO_BUILD_TARGET CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=$WORKSPACE/weft-demo/target cargo test --locked -p weft-mount-catalog --lib -- --test-threads=1

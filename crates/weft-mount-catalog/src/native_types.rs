@@ -71,6 +71,8 @@ pub struct SetAttributes {
     pub operation_id: String,
     pub mount_id: String,
     pub occurrence_id: OccurrenceId,
+    /// Checked in the mutation transaction, including for retained temp identities.
+    pub native_incarnation: u64,
     pub update: AttributeUpdate,
 }
 
@@ -87,6 +89,8 @@ pub struct SetXattr {
     pub operation_id: String,
     pub mount_id: String,
     pub occurrence_id: OccurrenceId,
+    /// Checked in the mutation transaction, including for retained temp identities.
+    pub native_incarnation: u64,
     /// Exact UTF-8 key; directory-name normalization does not apply.
     pub name: String,
     /// Empty is a present value for Upsert/Create/Replace. Delete requires an

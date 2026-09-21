@@ -246,6 +246,9 @@ impl Validate for Snapshot {
         bound(
             self.entry.file_id != 0
                 && self.entry.occurrence_id != 0
+                && self.native_incarnation != 0
+                && (self.entry.kind == EntryKind::File
+                    || self.native_incarnation == self.entry.file_id)
                 && self.sequence != 0
                 && self.entry.name.len() <= 255
                 && self
@@ -267,7 +270,9 @@ impl Validate for MountInfo {
 impl Validate for ItemRequest {
     fn validate(&self) -> Result<()> {
         self.session.validate()?;
-        bound(self.item.file_id != 0 && self.item.occurrence_id != 0)
+        bound(
+            self.item.file_id != 0 && self.item.occurrence_id != 0 && self.native_incarnation != 0,
+        )
     }
 }
 impl Validate for ReclaimRequest {
@@ -455,22 +460,35 @@ impl Validate for ActualCallback {
             }
             Self::Rename {
                 file_id,
+                native_incarnation,
                 source_parent,
                 source_name,
                 destination_parent,
                 destination_name,
-                ..
+                over_file_id,
+                over_native_incarnation,
             } => {
-                bound(*file_id != 0 && *source_parent != 0 && *destination_parent != 0)?;
+                bound(
+                    *file_id != 0
+                        && *native_incarnation != 0
+                        && *source_parent != 0
+                        && *destination_parent != 0,
+                )?;
+                bound(match (over_file_id, over_native_incarnation) {
+                    (None, None) => true,
+                    (Some(file), Some(incarnation)) => *file != 0 && *incarnation != 0,
+                    _ => false,
+                })?;
                 name(source_name)?;
                 name(destination_name)
             }
             Self::Remove {
                 file_id,
+                native_incarnation,
                 parent,
                 name: n,
             } => {
-                bound(*file_id != 0 && *parent != 0)?;
+                bound(*file_id != 0 && *native_incarnation != 0 && *parent != 0)?;
                 name(n)
             }
         }

@@ -111,6 +111,15 @@ impl CatalogStore {
             let same_file = other
                 .as_ref()
                 .is_some_and(|other| !actual.directory && other.item_id == actual.item_id);
+            if same_file
+                && overwritten
+                    .as_ref()
+                    .is_some_and(|target| target.native_incarnation != old.native_incarnation)
+            {
+                // Same logical inode is not a physical hardlink no-op across
+                // an in-progress remote content cutover.
+                return Err(CatalogError::Conflict);
+            }
             let unchanged = old.parent as u64 == request.destination_parent.0 && old.name == name;
             let raw_name = if unchanged {
                 actual.name.clone()

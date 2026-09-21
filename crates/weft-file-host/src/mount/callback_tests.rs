@@ -10,6 +10,10 @@ use weft_storage::items::{ItemKind, ItemMutation, ItemSpaceKey};
 mod close_tests;
 
 #[cfg(target_os = "macos")]
+#[path = "incarnation_tests.rs"]
+mod incarnation_tests;
+
+#[cfg(target_os = "macos")]
 #[path = "inspection_tests.rs"]
 mod inspection_tests;
 
@@ -97,6 +101,7 @@ fn request(mount: &str, step: u64) -> wire::BeginCallbackRequest {
         },
         actual: wire::ActualCallback::Remove {
             file_id: 11,
+            native_incarnation: 11,
             parent: 2,
             name: "actual".into(),
         },
@@ -142,6 +147,7 @@ async fn sql_failure_is_replayable_until_independent_native_completion() {
     let mut changed = begin.clone();
     changed.actual = wire::ActualCallback::Remove {
         file_id: 12,
+        native_incarnation: 12,
         parent: 2,
         name: "actual".into(),
     };
@@ -347,6 +353,7 @@ async fn exact_native_token_survives_old_reclaim_and_closing_ordinary_lane() {
         target: wire::ItemRequest {
             session: info.session.clone(),
             item: old.entry.identity(),
+            native_incarnation: old.native_incarnation,
         },
         retain_id: old_token,
     };
@@ -363,6 +370,7 @@ async fn exact_native_token_survives_old_reclaim_and_closing_ordinary_lane() {
         target: wire::ItemRequest {
             session: info.session.clone(),
             item: new.entry.identity(),
+            native_incarnation: new.native_incarnation,
         },
         retain_id: new_token.clone(),
     };
@@ -520,11 +528,13 @@ async fn reproject_retirement_delivers_the_actual_tombstone_not_the_receipt_inod
             &plan.operation_id,
             &catalog::PublicationCallback::Rename {
                 file_id: back.file_id,
+                native_incarnation: back.native_incarnation,
                 source_parent: back.parent,
                 source_name: back.name.clone(),
                 destination_parent: old.parent,
                 destination_name: old.name.clone(),
                 over_file_id: None,
+                over_native_incarnation: None,
             },
         )
         .await
@@ -537,11 +547,13 @@ async fn reproject_retirement_delivers_the_actual_tombstone_not_the_receipt_inod
             &plan.operation_id,
             &catalog::PublicationCallback::Rename {
                 file_id: new.file_id,
+                native_incarnation: new.native_incarnation,
                 source_parent: new.parent,
                 source_name: new.name.clone(),
                 destination_parent: back.parent,
                 destination_name: back.name.clone(),
                 over_file_id: None,
+                over_native_incarnation: None,
             },
         )
         .await
@@ -549,6 +561,7 @@ async fn reproject_retirement_delivers_the_actual_tombstone_not_the_receipt_inod
     std::fs::remove_file(disk.join("B").join(&old.name)).unwrap();
     let actual = wire::ActualCallback::Remove {
         file_id: old.file_id.0,
+        native_incarnation: old.native_incarnation,
         parent: old.parent.0,
         name: old.name.clone(),
     };
@@ -558,7 +571,13 @@ async fn reproject_retirement_delivers_the_actual_tombstone_not_the_receipt_inod
         .await
         .unwrap();
     assert_eq!(sql.entry.as_ref().unwrap().file_id, new.file_id);
-    let dto = inner.callback_delivery(&actual, sql).await.unwrap();
+    let dto = {
+        let mut order = inner.snapshots.lock().await;
+        inner
+            .callback_delivery(&actual, sql, &mut order)
+            .await
+            .unwrap()
+    };
     let wire::CallbackDelivery::Applied {
         entry,
         mutation,
@@ -575,5 +594,65 @@ async fn reproject_retirement_delivers_the_actual_tombstone_not_the_receipt_inod
     assert!(mutation.item.retain_id.is_some());
     assert_eq!(receipt.unwrap().file_id, new.file_id.0);
     mount.detach(info.session).await.unwrap();
+    host.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_callback_keeps_ordinary_gate_free_and_survives_observer_drop() {
+    let (_temporary, host, mount) = host().await;
+    let inner = &mount.inner;
+    // Model an already-owned callback's wait for native completion, without
+    // claiming a mounted syscall. The next real Publisher admission must wait
+    // outside the ordinary mutation gate.
+    let turn = inner.callbacks.turn.lock().await;
+    let begin = request(&inner.options.catalog.mount_id, 1);
+    let (slot, receive) = inner
+        .callbacks
+        .register(begin.clone(), &inner.publisher)
+        .unwrap();
+    drop(slot.delivery.subscribe());
+    inner.start_callback(slot.clone(), receive.unwrap());
+    let mut done = slot.done.subscribe();
+    let ordinary = tokio::time::timeout(Duration::from_secs(2), inner.snapshots.lock())
+        .await
+        .unwrap();
+    assert!(slot.delivery.borrow().is_none());
+    drop(turn);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), done.changed())
+            .await
+            .is_err()
+    );
+    assert!(
+        slot.delivery.borrow().is_none(),
+        "accepted data owns the mutation gate first"
+    );
+    drop(ordinary);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while done.borrow_and_update().is_none() {
+            done.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        *slot.delivery.borrow(),
+        Some(wire::CallbackDelivery::Failed { .. })
+    ));
+    let ordinary = inner.snapshots.lock().await;
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            inner.complete_callback(wire::CompleteCallbackRequest {
+                begin,
+                outcome: wire::NativeReplyOutcome::Replied,
+            })
+        )
+        .await
+        .unwrap()
+        .is_err()
+    );
+    drop(ordinary);
+    inner.callbacks.drain().await;
     host.close().await.unwrap();
 }

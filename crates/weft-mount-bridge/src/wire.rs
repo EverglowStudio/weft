@@ -188,6 +188,7 @@ record!(Snapshot {
     entry,
     attributes,
     parent_file_id,
+    native_incarnation,
     sequence,
     retain_id
 });
@@ -210,7 +211,11 @@ record!(MountInfo {
     volume_name,
     statistics
 });
-record!(ItemRequest { session, item });
+record!(ItemRequest {
+    session,
+    item,
+    native_incarnation
+});
 record!(ReclaimRequest { target, retain_id });
 record!(LookupRequest {
     session,
@@ -356,26 +361,32 @@ impl Wire for ActualCallback {
             })),
             Self::Rename {
                 file_id,
+                native_incarnation,
                 source_parent,
                 source_name,
                 destination_parent,
                 destination_name,
                 over_file_id,
+                over_native_incarnation,
             } => Actual::Rename(Box::new(p::CallbackRename {
                 file_id,
+                native_incarnation,
                 source_parent,
                 source_name,
                 destination_parent,
                 destination_name,
                 over_file_id,
+                over_native_incarnation,
                 ..Default::default()
             })),
             Self::Remove {
                 file_id,
+                native_incarnation,
                 parent,
                 name,
             } => Actual::Remove(Box::new(p::CallbackRemove {
                 file_id,
+                native_incarnation,
                 parent,
                 name,
                 ..Default::default()
@@ -397,14 +408,17 @@ impl Wire for ActualCallback {
             },
             Actual::Rename(v) => Self::Rename {
                 file_id: v.file_id,
+                native_incarnation: v.native_incarnation,
                 source_parent: v.source_parent,
                 source_name: v.source_name,
                 destination_parent: v.destination_parent,
                 destination_name: v.destination_name,
                 over_file_id: v.over_file_id,
+                over_native_incarnation: v.over_native_incarnation,
             },
             Actual::Remove(v) => Self::Remove {
                 file_id: v.file_id,
+                native_incarnation: v.native_incarnation,
                 parent: v.parent,
                 name: v.name,
             },

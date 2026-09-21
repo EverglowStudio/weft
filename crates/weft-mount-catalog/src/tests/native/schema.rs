@@ -53,7 +53,13 @@ async fn schema_four_strictly_rejects_three_and_missing_native_layout_without_re
             (
                 "weft_mount_inode_links",
                 "weft_mount_entry",
-                vec!["mount_id", "file_id", "reserved", "live_name"],
+                vec![
+                    "mount_id",
+                    "file_id",
+                    "native_incarnation",
+                    "reserved",
+                    "live_name",
+                ],
                 false,
             ),
         ] {

@@ -71,6 +71,70 @@ impl CatalogStore {
         sql::finish(tx, result).await
     }
 
+    pub async fn get_xattr_native(
+        &self,
+        mount: &str,
+        occurrence: OccurrenceId,
+        native_incarnation: u64,
+        key: &str,
+    ) -> CatalogResult<Vec<u8>> {
+        name(key)?;
+        let tx = self.begin().await?;
+        let result = async {
+            let value = crate::incarnation::validate(&tx, mount, occurrence, native_incarnation)
+                .await?
+                .entry;
+            config(&tx, mount).await?;
+            let row = xattr::Entity::find_by_id((
+                mount.to_owned(),
+                sql::number(value.file_id.0)?,
+                key.to_owned(),
+            ))
+            .one(&tx)
+            .await?
+            .ok_or(CatalogError::NoAttribute)?;
+            if row.value.len() > MAX_XATTR_BYTES {
+                return Err(CatalogError::Schema);
+            }
+            Ok(row.value)
+        }
+        .await;
+        sql::finish(tx, result).await
+    }
+
+    /// One complete bounded list. Empty values remain listed; exact key bytes
+    /// are preserved and the final NUL-separated list is at most 32 KiB.
+    pub async fn list_xattrs_native(
+        &self,
+        mount: &str,
+        occurrence: OccurrenceId,
+        native_incarnation: u64,
+    ) -> CatalogResult<Vec<String>> {
+        let tx = self.begin().await?;
+        let result = async {
+            let value = crate::incarnation::validate(&tx, mount, occurrence, native_incarnation)
+                .await?
+                .entry;
+            config(&tx, mount).await?;
+            let names = xattr::Entity::find()
+                .select_only()
+                .column(xattr::Column::Name)
+                .filter(xattr::Column::MountId.eq(mount))
+                .filter(xattr::Column::FileId.eq(sql::number(value.file_id.0)?))
+                .order_by_asc(xattr::Column::Name)
+                .limit(MAX_XATTR_NAMES as u64 + 1)
+                .into_tuple::<String>()
+                .all(&tx)
+                .await?;
+            if names.len() > MAX_XATTR_NAMES || names.iter().any(|key| name(key).is_err()) {
+                return Err(CatalogError::Schema);
+            }
+            Ok(names)
+        }
+        .await;
+        sql::finish(tx, result).await
+    }
+
     pub async fn set_xattr(&self, request: &SetXattr) -> CatalogResult<AttributeSnapshot> {
         sql::uuid(&request.operation_id)?;
         sql::uuid(&request.mount_id)?;
@@ -88,6 +152,7 @@ impl CatalogStore {
             "xattr",
             &request.mount_id,
             request.occurrence_id,
+            request.native_incarnation,
             &request.name,
             request.policy,
             request.value.len(),
@@ -95,10 +160,17 @@ impl CatalogStore {
         ))?;
         let tx = self.begin().await?;
         let result = async {
+            let value = crate::incarnation::validate(
+                &tx,
+                &request.mount_id,
+                request.occurrence_id,
+                request.native_incarnation,
+            )
+            .await?
+            .entry;
             if let Some(saved) = sql::saved(&tx, &scope, &request.operation_id, &payload).await? {
                 return Ok(saved);
             }
-            let value = fixed_entry(&tx, &request.mount_id, request.occurrence_id).await?;
             let owner = config(&tx, &request.mount_id).await?;
             let mut attrs = load(&tx, &owner, &value).await?;
             let key = (
@@ -161,7 +233,13 @@ impl CatalogStore {
             attrs.change_time_ns = now_ns()?;
             save(&tx, attrs).await?;
             sql::revision(&tx).await?;
-            let result = snapshot(&tx, &request.mount_id, request.occurrence_id).await?;
+            let result = crate::incarnation::snapshot(
+                &tx,
+                &request.mount_id,
+                request.occurrence_id,
+                request.native_incarnation,
+            )
+            .await?;
             sql::save(&tx, &scope, &request.operation_id, payload, &result).await?;
             Ok(result)
         }

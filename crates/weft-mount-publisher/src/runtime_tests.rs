@@ -13,6 +13,53 @@ use weft_storage::sea_orm::{
 
 const WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
+#[test]
+fn reverse_classification_preserves_both_exact_native_incarnations() {
+    let ticket = CallbackTicket {
+        session_id: Uuid::new_v4().to_string(),
+        operation_id: Uuid::new_v4().to_string(),
+        step: 1,
+        direction: Direction::Revert,
+    };
+    let actual = PublicationCallback::Rename {
+        file_id: FileId(50),
+        native_incarnation: 8,
+        source_parent: OccurrenceId::ROOT,
+        source_name: "temporary".into(),
+        destination_parent: OccurrenceId::ROOT,
+        destination_name: "final".into(),
+        over_file_id: Some(FileId(50)),
+        over_native_incarnation: Some(5),
+    };
+    assert!(matches!(
+        classify(&ticket, actual).unwrap(),
+        PublicationCallback::RevertRename {
+            file_id: FileId(50),
+            native_incarnation: 8,
+            over_file_id: Some(FileId(50)),
+            over_native_incarnation: Some(5),
+            ..
+        }
+    ));
+    assert!(matches!(
+        classify(
+            &ticket,
+            PublicationCallback::Remove {
+                file_id: FileId(50),
+                native_incarnation: 8,
+                parent: OccurrenceId::ROOT,
+                name: "temporary".into(),
+            }
+        )
+        .unwrap(),
+        PublicationCallback::RevertRemove {
+            file_id: FileId(50),
+            native_incarnation: 8,
+            ..
+        }
+    ));
+}
+
 async fn setup() -> (
     Fixture,
     Publisher,

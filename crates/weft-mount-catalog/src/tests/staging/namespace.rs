@@ -172,6 +172,7 @@ async fn reserved_prefix_uses_the_same_reversible_nfc_tilde_and_suffix_namespace
             &plan,
             &PublicationCallback::RevertRemove {
                 file_id: stage.temporary.file_id,
+                native_incarnation: stage.temporary.native_incarnation,
                 parent: stage.temporary.parent,
                 name: internal,
             },

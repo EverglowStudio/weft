@@ -188,6 +188,7 @@ async fn reverted_creation_abandons_only_after_real_temp_removal_and_exact_desti
         std::fs::remove_file(&path).unwrap();
         let reverse = PublicationCallback::RevertRemove {
             file_id: stage.temporary.file_id,
+            native_incarnation: stage.temporary.native_incarnation,
             parent: stage.temporary.parent,
             name: stage.temporary.name.clone(),
         };

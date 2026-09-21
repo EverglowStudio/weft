@@ -3,6 +3,7 @@ use sea_orm::{ColumnTrait, QueryFilter};
 
 mod attributes;
 mod create;
+mod incarnation;
 mod schema;
 mod xattrs;
 
@@ -56,6 +57,7 @@ fn set_attrs(f: &Fixture, entry: &Entry, update: AttributeUpdate) -> SetAttribut
         operation_id: id(),
         mount_id: f.config.mount_id.clone(),
         occurrence_id: entry.occurrence_id,
+        native_incarnation: entry.native_incarnation,
         update,
     }
 }
@@ -65,6 +67,7 @@ fn xattr(f: &Fixture, entry: &Entry, name: &str, value: Vec<u8>, policy: XattrPo
         operation_id: id(),
         mount_id: f.config.mount_id.clone(),
         occurrence_id: entry.occurrence_id,
+        native_incarnation: entry.native_incarnation,
         name: name.into(),
         value,
         policy,

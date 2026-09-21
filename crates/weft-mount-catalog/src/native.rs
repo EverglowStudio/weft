@@ -167,12 +167,21 @@ async fn snapshot(
     id: OccurrenceId,
 ) -> CatalogResult<AttributeSnapshot> {
     let value = fixed_entry(tx, mount, id).await?;
-    let parent = sql::snapshot(&sql::entry(tx, mount, value.parent).await?)?;
+    crate::incarnation::snapshot(tx, mount, id, value.native_incarnation).await
+}
+
+pub(crate) async fn raw_snapshot(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    value: Entry,
+    parent_file_id: crate::FileId,
+) -> CatalogResult<AttributeSnapshot> {
     let owner = config(tx, mount).await?;
     let row = load(tx, &owner, &value).await?;
     let link_count = entry::Entity::find()
         .filter(entry::Column::MountId.eq(mount))
         .filter(entry::Column::FileId.eq(sql::number(value.file_id.0)?))
+        .filter(entry::Column::NativeIncarnation.eq(sql::number(value.native_incarnation)?))
         .filter(entry::Column::Reserved.eq(false))
         .filter(entry::Column::LiveName.is_not_null())
         .count(tx)
@@ -186,7 +195,7 @@ async fn snapshot(
     }
     Ok(AttributeSnapshot {
         entry: value,
-        parent_file_id: parent.file_id,
+        parent_file_id,
         attributes: Attributes {
             mode: row.mode as u32,
             uid: owner.uid as u32,
@@ -316,17 +325,30 @@ impl CatalogStore {
         let payload = sql::encode(&("attributes", request))?;
         let tx = self.begin().await?;
         let result = async {
+            let value = crate::incarnation::validate(
+                &tx,
+                &request.mount_id,
+                request.occurrence_id,
+                request.native_incarnation,
+            )
+            .await?
+            .entry;
             if let Some(saved) = sql::saved(&tx, &scope, &request.operation_id, &payload).await? {
                 return Ok(saved);
             }
-            let value = fixed_entry(&tx, &request.mount_id, request.occurrence_id).await?;
             let owner = config(&tx, &request.mount_id).await?;
             validate_update(&owner, &request.update)?;
             let mut row = load(&tx, &owner, &value).await?;
             apply_update(&mut row, &request.update, now_ns()?);
             save(&tx, row).await?;
             sql::revision(&tx).await?;
-            let result = snapshot(&tx, &request.mount_id, request.occurrence_id).await?;
+            let result = crate::incarnation::snapshot(
+                &tx,
+                &request.mount_id,
+                request.occurrence_id,
+                request.native_incarnation,
+            )
+            .await?;
             sql::save(&tx, &scope, &request.operation_id, payload, &result).await?;
             Ok(result)
         }
@@ -370,6 +392,76 @@ impl CatalogStore {
             save(&tx, row).await?;
             sql::revision(&tx).await?;
             let result = snapshot(&tx, mount, occurrence).await?;
+            sql::save(&tx, &scope, operation_id, payload, &result).await?;
+            Ok(result)
+        }
+        .await;
+        sql::finish(tx, result).await
+    }
+    /// Exact retained native identity; never retargets an old generation.
+    pub async fn attributes_native(
+        &self,
+        mount: &str,
+        occurrence: OccurrenceId,
+        native_incarnation: u64,
+    ) -> CatalogResult<AttributeSnapshot> {
+        let tx = self.begin().await?;
+        let result = crate::incarnation::snapshot(&tx, mount, occurrence, native_incarnation).await;
+        sql::finish(tx, result).await
+    }
+
+    /// The generation must be canonical current, even if this occurrence is an
+    /// installed temporary tombstone or an alias awaiting its own replacement.
+    pub async fn validate_native(
+        &self,
+        mount: &str,
+        occurrence: OccurrenceId,
+        native_incarnation: u64,
+    ) -> CatalogResult<AttributeSnapshot> {
+        let tx = self.begin().await?;
+        let result = crate::incarnation::validate(&tx, mount, occurrence, native_incarnation).await;
+        sql::finish(tx, result).await
+    }
+
+    /// Stable host byte-operation UUID plus expected native generation. The
+    /// fence, first real timestamp and saved receipt share one transaction.
+    pub async fn touch_file_native(
+        &self,
+        mount: &str,
+        occurrence: OccurrenceId,
+        native_incarnation: u64,
+        operation_id: &str,
+    ) -> CatalogResult<AttributeSnapshot> {
+        sql::uuid(mount)?;
+        sql::uuid(operation_id)?;
+        let scope = sql::encode(&("touch-file-native", mount))?;
+        let payload = sql::encode(&(mount, occurrence, native_incarnation))?;
+        let tx = self.begin().await?;
+        let result = async {
+            let value = crate::incarnation::validate(&tx, mount, occurrence, native_incarnation)
+                .await?
+                .entry;
+            if let Some(saved) = sql::saved(&tx, &scope, operation_id, &payload).await? {
+                return Ok(saved);
+            }
+            if value.kind != EntryKind::File {
+                return Err(CatalogError::NotFile);
+            }
+            let owner = config(&tx, mount).await?;
+            let mut row = load(&tx, &owner, &value).await?;
+            let at = now_ns()?;
+            apply_update(
+                &mut row,
+                &AttributeUpdate {
+                    modify_time_ns: Some(at),
+                    ..Default::default()
+                },
+                at,
+            );
+            save(&tx, row).await?;
+            sql::revision(&tx).await?;
+            let result =
+                crate::incarnation::snapshot(&tx, mount, occurrence, native_incarnation).await?;
             sql::save(&tx, &scope, operation_id, payload, &result).await?;
             Ok(result)
         }

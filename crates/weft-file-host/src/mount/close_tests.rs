@@ -49,6 +49,7 @@ impl Fixture {
             target: wire::ItemRequest {
                 session: info.session,
                 item: made.item.entry.identity(),
+                native_incarnation: made.item.native_incarnation,
             },
         };
         let seed = fixture.open(wire::OpenMode::Write).await;

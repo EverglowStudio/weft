@@ -7,7 +7,7 @@ use tokio::sync::watch;
 use weft_storage::items::ItemFile;
 
 struct State {
-    counts: BTreeMap<OccurrenceId, usize>,
+    counts: BTreeMap<(OccurrenceId, u64), usize>,
     leases: usize,
     peak: usize,
     limit: usize,
@@ -56,12 +56,14 @@ impl ActiveEntries {
         let leases = state.leases.checked_add(1).ok_or(CatalogError::Capacity)?;
         let count = state
             .counts
-            .get(&entry.occurrence_id)
+            .get(&(entry.occurrence_id, entry.native_incarnation))
             .copied()
             .unwrap_or(0)
             .checked_add(1)
             .ok_or(CatalogError::Capacity)?;
-        state.counts.insert(entry.occurrence_id, count);
+        state
+            .counts
+            .insert((entry.occurrence_id, entry.native_incarnation), count);
         state.leases = leases;
         state.peak = state.peak.max(state.counts.len());
         Ok(EntryLease {
@@ -123,6 +125,13 @@ impl EntryLease {
         if !self.entry.present {
             return Err(CatalogError::NotFound);
         }
+        self.open_retained_file()
+    }
+
+    /// The host must first validate an actual retained native session/occurrence/
+    /// FileId/incarnation. Unlinked and replaced objects remain openable through
+    /// that exact identity; ordinary namespace open keeps its presence check.
+    pub fn open_retained_file(self) -> CatalogResult<OpenFile> {
         if self.entry.kind != EntryKind::File || self.entry.file.is_none() {
             return Err(CatalogError::NotFile);
         }
@@ -154,10 +163,15 @@ impl Drop for EntryLease {
             .state
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if let Some(count) = state.counts.get_mut(&self.entry.occurrence_id) {
+        if let Some(count) = state
+            .counts
+            .get_mut(&(self.entry.occurrence_id, self.entry.native_incarnation))
+        {
             *count -= 1;
             if *count == 0 {
-                state.counts.remove(&self.entry.occurrence_id);
+                state
+                    .counts
+                    .remove(&(self.entry.occurrence_id, self.entry.native_incarnation));
             }
             state.leases -= 1;
         }

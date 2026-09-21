@@ -32,20 +32,24 @@ fn rename_operand(source: &Entry, destination: &Entry, reverse: bool) -> Publica
     if reverse {
         PublicationCallback::RevertRename {
             file_id: source.file_id,
+            native_incarnation: source.native_incarnation,
             source_parent: source.parent,
             source_name: source.name.clone(),
             destination_parent: destination.parent,
             destination_name: destination.name.clone(),
             over_file_id: None,
+            over_native_incarnation: None,
         }
     } else {
         PublicationCallback::Rename {
             file_id: source.file_id,
+            native_incarnation: source.native_incarnation,
             source_parent: source.parent,
             source_name: source.name.clone(),
             destination_parent: destination.parent,
             destination_name: destination.name.clone(),
             over_file_id: None,
+            over_native_incarnation: None,
         }
     }
 }
@@ -174,6 +178,7 @@ async fn restored_parent_contract(reopen_reverted_parent: bool) {
         .await;
     let remove = PublicationCallback::Remove {
         file_id: materialized.temporary.file_id,
+        native_incarnation: materialized.temporary.native_incarnation,
         parent: materialized.temporary.parent,
         name: materialized.temporary.name.clone(),
     };
