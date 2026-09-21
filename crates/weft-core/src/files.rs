@@ -19,6 +19,8 @@ pub use disk::FileStore;
 pub use manifest::{Manifest, ManifestPage};
 pub use network::{FileClient, FileHandler, FileRemote, service, service_with_http};
 pub use offline::check_ready_read_only;
+#[cfg(unix)]
+pub use offline::{check_manifest_read_only, write_manifest_from_object};
 pub use reader::FileReader;
 pub use transfer::{Transfer, TransferPhase, TransferState};
 

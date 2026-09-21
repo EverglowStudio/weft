@@ -3,6 +3,7 @@ use super::{
     validate_hash,
 };
 use std::{
+    borrow::BorrowMut,
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
     path::Path,
@@ -79,23 +80,31 @@ impl ManifestPage {
     }
 }
 
-/// This handle is opened independently for every reader. File::try_clone would share seek state.
-pub(super) struct ManifestFile {
+/// Own an independently opened descriptor or exclusively borrow one; never clone seek state.
+pub(super) struct ManifestFile<F = File> {
     pub summary: Manifest,
-    file: File,
+    file: F,
 }
 
 impl ManifestFile {
     /// Validate only the fixed header and file length; hash table entries are read on demand.
     pub fn open(path: &Path, hash: &str) -> FileResult<Self> {
         validate_hash(hash)?;
-        let mut file = File::open(path)?;
-        let metadata = file.metadata()?;
+        Self::from_file(File::open(path)?, hash)
+    }
+}
+
+impl<F: BorrowMut<File>> ManifestFile<F> {
+    /// Own or borrow an existing descriptor without cloning its open-file description.
+    pub(super) fn from_file(mut file: F, hash: &str) -> FileResult<Self> {
+        validate_hash(hash)?;
+        let metadata = file.borrow_mut().metadata()?;
         if !metadata.is_file() || metadata.len() < HEADER_SIZE {
             return Err(FileError::Invalid("persisted manifest length"));
         }
+        file.borrow_mut().seek(SeekFrom::Start(0))?;
         let mut header = [0; HEADER_SIZE as usize];
-        file.read_exact(&mut header)?;
+        file.borrow_mut().read_exact(&mut header)?;
         if &header[..8] != MAGIC || &header[8..72] != hash.as_bytes() {
             return Err(FileError::Integrity(
                 "persisted manifest version or identity",
@@ -116,18 +125,22 @@ impl ManifestFile {
 
     pub fn chunk_hash(&mut self, index: u64) -> FileResult<[u8; 32]> {
         self.summary.chunk_len(index)?;
-        self.file.seek(SeekFrom::Start(table_offset(index)?))?;
+        self.file
+            .borrow_mut()
+            .seek(SeekFrom::Start(table_offset(index)?))?;
         let mut hash = [0; 32];
-        self.file.read_exact(&mut hash)?;
+        self.file.borrow_mut().read_exact(&mut hash)?;
         Ok(hash)
     }
 
     pub fn page(&mut self, start: u64) -> FileResult<ManifestPage> {
         let length = self.summary.page_len(start)?;
-        self.file.seek(SeekFrom::Start(table_offset(start)?))?;
+        self.file
+            .borrow_mut()
+            .seek(SeekFrom::Start(table_offset(start)?))?;
         let mut chunk_hashes = vec![[0; 32]; length];
         for hash in &mut chunk_hashes {
-            self.file.read_exact(hash)?;
+            self.file.borrow_mut().read_exact(hash)?;
         }
         Ok(ManifestPage {
             hash: self.summary.hash.clone(),

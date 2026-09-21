@@ -309,7 +309,7 @@ fn check_source(path: &Path, input: &File, before: &fs::Metadata) -> FileResult<
     Ok(())
 }
 
-fn same_source(before: &fs::Metadata, after: &fs::Metadata) -> FileResult<bool> {
+pub(super) fn same_source(before: &fs::Metadata, after: &fs::Metadata) -> FileResult<bool> {
     if !after.is_file() || before.len() != after.len() || before.modified()? != after.modified()? {
         return Ok(false);
     }
@@ -327,9 +327,9 @@ fn same_source(before: &fs::Metadata, after: &fs::Metadata) -> FileResult<bool> 
     Ok(true)
 }
 
-fn copy_source(
+pub(super) fn copy_source(
     input: &mut File,
-    output: &mut File,
+    output: &mut impl Write,
     table: &mut File,
     size: u64,
     stop: &CancellationToken,
@@ -365,7 +365,7 @@ fn copy_source(
 /// table entry and the whole-file root before reporting full content verification.
 pub(super) fn verify_file(
     file: &mut File,
-    manifest: &mut ManifestFile,
+    manifest: &mut ManifestFile<impl std::borrow::BorrowMut<File>>,
     stop: &CancellationToken,
 ) -> FileResult<()> {
     check_cancelled(stop)?;
