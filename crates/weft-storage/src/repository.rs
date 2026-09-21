@@ -36,6 +36,12 @@ pub enum StoreError {
     Database,
     #[error("browser OPFS storage is unavailable or already owned by another worker")]
     BrowserStorage,
+    #[error("{primary}; storage cleanup also failed: {cleanup}")]
+    Cleanup {
+        #[source]
+        primary: Box<StoreError>,
+        cleanup: Box<StoreError>,
+    },
 }
 
 impl From<DbErr> for StoreError {
@@ -99,11 +105,14 @@ impl Store {
 
     pub async fn open(url: &str) -> Result<Self, StoreError> {
         let store = Self::connect(url, true).await?;
-        if store.connection.get_database_backend() == DbBackend::Sqlite {
-            store.bootstrap().await?;
+        let result = async {
+            if store.connection.get_database_backend() == DbBackend::Sqlite {
+                store.bootstrap().await?;
+            }
+            store.validate().await
         }
-        store.validate().await?;
-        Ok(store)
+        .await;
+        store.finish_open(result).await
     }
 
     /// Native service open: validate only, without DDL or creating a missing SQLite file.
@@ -111,11 +120,23 @@ impl Store {
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn open_existing(url: &str) -> Result<Self, StoreError> {
         let store = Self::connect(url, false).await?;
-        if let Err(error) = store.validate().await {
-            store.connection.close_by_ref().await?;
-            return Err(error);
+        let result = store.validate().await;
+        store.finish_open(result).await
+    }
+
+    // The caller owns this future through completion, including failed startup cleanup.
+    // Do not spawn an independent Store owner or replace an earlier error with a close error.
+    async fn finish_open(self, result: Result<(), StoreError>) -> Result<Self, StoreError> {
+        match result {
+            Ok(()) => Ok(self),
+            Err(primary) => Err(match self.close().await {
+                Ok(()) => primary,
+                Err(cleanup) => StoreError::Cleanup {
+                    primary: Box::new(primary),
+                    cleanup: Box::new(cleanup),
+                },
+            }),
         }
-        Ok(store)
     }
 
     async fn validate(&self) -> Result<(), StoreError> {
@@ -144,8 +165,8 @@ impl Store {
 
     pub async fn migrate(url: &str) -> Result<(), StoreError> {
         let store = Self::connect(url, true).await?;
-        store.bootstrap().await?;
-        store.close().await
+        let result = store.bootstrap().await;
+        store.finish_open(result).await?.close().await
     }
 
     async fn bootstrap(&self) -> Result<(), StoreError> {
@@ -246,10 +267,25 @@ impl Store {
     }
 
     pub async fn close(self) -> Result<(), StoreError> {
-        db!(self.connection.close_by_ref())?;
+        let result = db!(self.connection.close_by_ref()).map_err(StoreError::from);
         drop(self.connection);
         #[cfg(target_arch = "wasm32")]
-        self._lease.release()?;
-        Ok(())
+        {
+            // Release OPFS after dropping the connection even when database close failed.
+            // Drop is only a fallback and cannot report a second cleanup error.
+            match (result, self._lease.release()) {
+                (Ok(()), release) => release,
+                (Err(primary), Ok(())) => Err(primary),
+                (Err(primary), Err(cleanup)) => Err(StoreError::Cleanup {
+                    primary: Box::new(primary),
+                    cleanup: Box::new(cleanup),
+                }),
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        result
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests;

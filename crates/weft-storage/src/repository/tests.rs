@@ -1,0 +1,252 @@
+use super::*;
+use sea_orm::sea_query::{Alias, Expr, ExprTrait, Query};
+
+const WAIT: Duration = Duration::from_secs(5);
+
+async fn old_database(url: &str) {
+    let store = Store::open(url).await.unwrap();
+    store
+        .connection
+        .execute(
+            Query::update()
+                .table(Alias::new("weft_metadata"))
+                .value(Alias::new("schema_version"), 4),
+        )
+        .await
+        .unwrap();
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_bootstrap_and_validation_wait_for_real_sqlite_pool_drain() {
+    for bootstrap in [true, false] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("old.db");
+        let url = format!("sqlite:{}", path.display());
+        old_database(&url).await;
+        let before = std::fs::read(&path).unwrap();
+        let store = Store::connect(&url, false).await.unwrap();
+        let result = if bootstrap {
+            store.bootstrap().await
+        } else {
+            store.validate().await
+        };
+        assert!(matches!(result, Err(StoreError::Schema)));
+
+        // A checked-out real connection prevents SQLx close from completing. Observing
+        // CloseEvent proves that cleanup started; the held checkout proves it must wait.
+        let pool = store.connection.get_sqlite_connection_pool().clone();
+        let held = pool.acquire().await.unwrap();
+        let closing = tokio::spawn(async move {
+            store
+                .finish_open(result)
+                .await
+                .err()
+                .expect("startup must fail")
+        });
+        tokio::time::timeout(WAIT, pool.close_event())
+            .await
+            .expect("failed startup must explicitly close its pool");
+        assert!(
+            !closing.is_finished(),
+            "startup returned before the pool drained"
+        );
+        assert!(
+            pool.acquire().await.is_err(),
+            "closed pool admitted a new reader"
+        );
+        drop(held);
+        let error = tokio::time::timeout(WAIT, closing)
+            .await
+            .expect("cleanup did not finish after releasing the checkout")
+            .unwrap();
+        assert!(matches!(error, StoreError::Schema));
+        assert!(pool.is_closed());
+        assert_eq!(pool.size(), 0);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+}
+
+#[tokio::test]
+async fn public_startup_failures_preserve_the_schema_error_and_release_the_database() {
+    for entry in ["open", "open_existing", "migrate"] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("old.db");
+        let url = format!("sqlite:{}", path.display());
+        old_database(&url).await;
+        let before = std::fs::read(&path).unwrap();
+        let result = match entry {
+            "open" => Store::open(&url).await.map(drop),
+            "open_existing" => Store::open_existing(&url).await.map(drop),
+            "migrate" => Store::migrate(&url).await,
+            _ => unreachable!(),
+        };
+        assert!(matches!(result, Err(StoreError::Schema)), "{entry}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        // The failed bootstrap's transaction must not retain SQLite's write lock.
+        let connection = Database::connect(&url).await.unwrap();
+        let transaction = tokio::time::timeout(
+            WAIT,
+            connection.begin_with_options(sea_orm::TransactionOptions {
+                sqlite_transaction_mode: Some(sea_orm::SqliteTransactionMode::Immediate),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let row = metadata::Entity::find_by_id(METADATA_ID)
+            .one(&transaction)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.schema_version, 4);
+        transaction.rollback().await.unwrap();
+        connection.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn open_validation_failure_after_successful_bootstrap_still_closes() {
+    let directory = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", directory.path().join("late.db").display());
+    let store = Store::open(&url).await.unwrap();
+    store
+        .connection
+        .execute(
+            Query::update()
+                .table(Alias::new("weft_ingest_quota"))
+                .value(Alias::new("schema_version"), 0),
+        )
+        .await
+        .unwrap();
+    store.close().await.unwrap();
+
+    let store = Store::connect(&url, true).await.unwrap();
+    store.bootstrap().await.unwrap();
+    let result = store.validate().await;
+    assert!(matches!(result, Err(StoreError::Schema)));
+    let pool = store.connection.get_sqlite_connection_pool().clone();
+    let error = store.finish_open(result).await.err().unwrap();
+    assert!(matches!(error, StoreError::Schema));
+    assert!(pool.is_closed());
+    assert_eq!(pool.size(), 0);
+    assert!(matches!(Store::open(&url).await, Err(StoreError::Schema)));
+    let connection = Database::connect(&url).await.unwrap();
+    let version: i32 = connection
+        .query_one(
+            Query::select()
+                .column(Alias::new("schema_version"))
+                .from(Alias::new("weft_ingest_quota"))
+                .and_where(Expr::col(Alias::new("id")).eq(1)),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "schema_version")
+        .unwrap();
+    assert_eq!(version, 0, "failed validation must not repair the version");
+    connection.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn successful_startup_retains_the_connection_until_explicit_close() {
+    let directory = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", directory.path().join("current.db").display());
+    Store::migrate(&url).await.unwrap();
+    let store = Store::connect(&url, false).await.unwrap();
+    let pool = store.connection.get_sqlite_connection_pool().clone();
+    let validated = store.validate().await;
+    let store = store.finish_open(validated).await.unwrap();
+    assert!(!pool.is_closed());
+    let identity = store.identity().await.unwrap();
+    store.close().await.unwrap();
+    assert!(pool.is_closed());
+    assert_eq!(pool.size(), 0);
+    let reopened = Store::open_existing(&url).await.unwrap();
+    assert_eq!(reopened.identity().await.unwrap(), identity);
+    reopened.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn cleanup_error_keeps_the_primary_and_the_driver_close_failure() {
+    use std::error::Error;
+
+    let directory = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", directory.path().join("empty.db").display());
+    let mut store = Store::connect(&url, true).await.unwrap();
+    let result = store.validate().await;
+    assert!(matches!(result, Err(StoreError::Schema)));
+
+    // Native SQLx close always returns Ok after draining. Close the real SQLite pool
+    // first, then use SeaORM's actual Disconnected close error to cover composition.
+    // This is a driver-state fault, not evidence of a naturally failing SQLite close.
+    let connection = std::mem::take(&mut store.connection);
+    let pool = connection.get_sqlite_connection_pool().clone();
+    connection.close().await.unwrap();
+    assert!(pool.is_closed());
+    assert_eq!(pool.size(), 0);
+    let error = store.finish_open(result).await.err().unwrap();
+    let StoreError::Cleanup { primary, cleanup } = &error else {
+        panic!("cleanup failure replaced the primary error: {error:?}");
+    };
+    assert!(matches!(primary.as_ref(), StoreError::Schema));
+    assert!(matches!(cleanup.as_ref(), StoreError::Database));
+    assert_eq!(error.source().unwrap().to_string(), primary.to_string());
+    let display = error.to_string();
+    assert!(display.contains(&primary.to_string()));
+    assert!(display.contains(&cleanup.to_string()));
+    assert!(!display.contains(&url));
+    assert!(!format!("{error:?}").contains("Disconnected"));
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "requires a fresh, empty, isolated WEFT_TEST_DATABASE_URL PostgreSQL database"]
+async fn postgres_failed_initialization_drains_and_service_open_does_not_provision() {
+    let url = std::env::var("WEFT_TEST_DATABASE_URL").expect("fresh isolated PostgreSQL fixture");
+    assert!(matches!(Store::open(&url).await, Err(StoreError::Schema)));
+    assert!(matches!(
+        Store::open_existing(&url).await,
+        Err(StoreError::Schema)
+    ));
+    Store::migrate(&url).await.unwrap();
+    let store = Store::open_existing(&url).await.unwrap();
+    let identity = store.identity().await.unwrap();
+    store.close().await.unwrap();
+    let reopened = Store::open_existing(&url).await.unwrap();
+    assert_eq!(reopened.identity().await.unwrap(), identity);
+    reopened
+        .connection
+        .execute(
+            Query::update()
+                .table(Alias::new("weft_metadata"))
+                .value(Alias::new("schema_version"), 4),
+        )
+        .await
+        .unwrap();
+    reopened.close().await.unwrap();
+
+    let store = Store::connect(&url, false).await.unwrap();
+    let result = store.bootstrap().await;
+    assert!(matches!(result, Err(StoreError::Schema)));
+    let pool = store.connection.get_postgres_connection_pool().clone();
+    let held = pool.acquire().await.unwrap();
+    let closing = tokio::spawn(async move { store.finish_open(result).await.err().unwrap() });
+    tokio::time::timeout(WAIT, pool.close_event())
+        .await
+        .unwrap();
+    assert!(!closing.is_finished());
+    drop(held);
+    assert!(matches!(
+        tokio::time::timeout(WAIT, closing).await.unwrap().unwrap(),
+        StoreError::Schema
+    ));
+    assert!(pool.is_closed());
+    assert_eq!(pool.size(), 0);
+    assert!(matches!(
+        Store::migrate(&url).await,
+        Err(StoreError::Schema)
+    ));
+}

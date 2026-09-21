@@ -74,8 +74,27 @@ impl Owner {
         Self::start(store, route_pairings).await
     }
     async fn start(store: Store, route_pairings: Vec<String>) -> Result<Arc<Self>, ConnectError> {
-        let changes = store.changes().await.map_err(storage_error)?;
-        let identity = store.identity().await.map_err(storage_error)?;
+        let prepared = async {
+            let changes = store.changes().await?;
+            let identity = store.identity().await?;
+            Ok::<_, StoreError>((changes, identity))
+        }
+        .await;
+        let (changes, identity) = match prepared {
+            Ok(prepared) => prepared,
+            Err(primary) => {
+                // The preparation scope drops Changes before close waits for its
+                // listener checkout to return. The caller owns this entire future.
+                let error = match store.close().await {
+                    Ok(()) => primary,
+                    Err(cleanup) => StoreError::Cleanup {
+                        primary: Box::new(primary),
+                        cleanup: Box::new(cleanup),
+                    },
+                };
+                return Err(storage_error(error));
+            }
+        };
         let (tx, mut rx) = mpsc::channel(16);
         let (changed, change_version) = watch::channel(0u64);
         let (events, notifications) = watch::channel(Ok(()));
@@ -329,8 +348,12 @@ pub fn storage_error(error: StoreError) -> ConnectError {
     match error {
         StoreError::InvalidDatabase => ConnectError::invalid_argument(message),
         StoreError::Schema => ConnectError::failed_precondition(message),
-        StoreError::Database | StoreError::BrowserStorage => ConnectError::unavailable(message),
+        StoreError::Database | StoreError::BrowserStorage | StoreError::Cleanup { .. } => {
+            ConnectError::unavailable(message)
+        }
     }
 }
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod startup_tests;
 #[cfg(test)]
 mod tests;
