@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    files::{FileClient, FileRemote, FileResult, Manifest, ManifestPage, TransferPhase},
+    files::{FileRemote, Manifest, TransferPhase, fixed_file_remote},
     service::Operation,
 };
 use futures::{
@@ -531,13 +531,14 @@ impl Worker {
             })
             .await?;
         let client = crate::pairing::client(&record)?;
-        let (transport, config) = client.connection().ok_or_else(|| {
-            ConnectError::failed_precondition("source pairing has no file transport")
-        })?;
-        Ok(Arc::new(SizedRemote {
-            inner: FileClient::new(transport, config),
-            expected: file.clone(),
-        }))
+        fixed_file_remote(
+            client,
+            Manifest {
+                hash: file.hash.clone(),
+                size: file.size,
+            },
+        )
+        .map_err(|error| file_error(error.into()))
     }
 
     async fn fact(
@@ -595,46 +596,4 @@ enum Attempt {
     Ready,
     Changed,
     Failed,
-}
-
-/// The existing transfer validates chunks and the whole hash. Bind its manifest to Item size
-/// before accepting any network bytes; neither metadata nor a successful RPC can publish Ready.
-struct SizedRemote {
-    inner: FileClient,
-    expected: ItemFile,
-}
-
-impl FileRemote for SizedRemote {
-    fn manifest<'a>(&'a self, hash: &'a str) -> BoxFuture<'a, FileResult<Manifest>> {
-        Box::pin(async move {
-            let manifest =
-                crate::timeout(Duration::from_secs(30), self.inner.manifest(hash)).await??;
-            if manifest.hash != self.expected.hash || manifest.size != self.expected.size {
-                return Err(FileError::Integrity(
-                    "remote manifest differs from Item metadata",
-                ));
-            }
-            Ok(manifest)
-        })
-    }
-
-    fn manifest_page<'a>(
-        &'a self,
-        hash: &'a str,
-        start: u64,
-    ) -> BoxFuture<'a, FileResult<ManifestPage>> {
-        Box::pin(async move {
-            crate::timeout(
-                Duration::from_secs(30),
-                self.inner.manifest_page(hash, start),
-            )
-            .await?
-        })
-    }
-
-    fn chunk<'a>(&'a self, hash: &'a str, index: u64) -> BoxFuture<'a, FileResult<Vec<u8>>> {
-        Box::pin(async move {
-            crate::timeout(Duration::from_secs(30), self.inner.chunk(hash, index)).await?
-        })
-    }
 }

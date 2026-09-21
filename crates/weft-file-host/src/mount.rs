@@ -7,7 +7,9 @@ mod inspection;
 mod process;
 mod service;
 mod snapshot;
+mod writeback;
 pub use process::identity as extension_process_identity;
+pub use writeback::WritebackPage;
 
 use crate::{Error, FileHost, Result, Services};
 use futures::{

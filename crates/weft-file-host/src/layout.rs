@@ -14,7 +14,7 @@ pub(crate) struct Layout {
     bound: Mutex<BTreeSet<String>>,
 }
 impl Layout {
-    pub fn open(path: &Path, initialize: bool) -> Result<Self> {
+    pub fn open(path: &Path, initialize: bool, local_cas: bool) -> Result<Self> {
         let root = std::path::absolute(path)?;
         if initialize {
             DirBuilder::new().mode(0o700).create(&root)?;
@@ -49,6 +49,9 @@ impl Layout {
             bound: Mutex::new(BTreeSet::new()),
         };
         for name in ["cas", "staging", "logs"] {
+            if name == "cas" && !local_cas {
+                continue;
+            }
             let path = layout.root.join(name);
             if initialize {
                 DirBuilder::new().mode(0o700).create(&path)?;

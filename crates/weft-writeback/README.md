@@ -158,6 +158,15 @@ rewritten to imply validation of a later dependency revision.
 
 ## Retention, quota and shutdown
 
+`Snapshot::published_receipt() -> Result<Option<FileReceipt>>` projects the
+original receipt for `Published` and `Retiring` through the existing receipt
+decoder. Other phases, including `PendingPublish`, return `None`; malformed
+published fields retain the original typed error. This pure projection does
+not query the current Item, perform SQL, acknowledge anything, or add an
+original-transaction version vector to the persisted receipt. A coordinator
+still verifies exact remote bytes before calling `acknowledge`, and must await
+the separate `retire` operation subject to the original pin checks.
+
 Limits bound logical work-file lengths, retained redo payloads, session count
 and durable operation records per session. Sparse holes are conservatively
 charged by logical length. During an unconfirmed shrink the old length remains

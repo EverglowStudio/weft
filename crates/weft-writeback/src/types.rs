@@ -96,6 +96,17 @@ pub struct Snapshot {
     pub pending: Option<PendingVersion>,
 }
 
+impl Snapshot {
+    /// Project the original published receipt, without querying the current Item.
+    /// PendingPublish has not committed publication and never yields a receipt.
+    pub fn published_receipt(&self) -> Result<Option<crate::FileReceipt>> {
+        match self.phase {
+            Phase::Published | Phase::Retiring => crate::publish::receipt(self).map(Some),
+            _ => Ok(None),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MutationReceipt {

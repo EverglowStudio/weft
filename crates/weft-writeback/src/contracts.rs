@@ -12,6 +12,7 @@ use weft_mount_catalog::{CatalogStore, MountConfig, OccurrenceId};
 use weft_storage::{Store, items::*};
 
 mod initialization;
+mod receipt;
 
 fn id() -> String {
     uuid::Uuid::new_v4().to_string()

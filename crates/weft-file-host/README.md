@@ -18,6 +18,26 @@ configuration and a P07 log filter. No plugin is registered or job started
 automatically. Partial initialization remains on disk for diagnosis; a later
 open cannot reset or repair it.
 
+`initialize_with_cas(config: Config, cas_root: PathBuf)` and
+`open_with_cas(config: Config, cas_root: PathBuf)` return the same
+`Result<Arc<FileHost>>` through the original owned launch and close path. They
+select the supplied CAS instead of `data_root/cas`; the library still owns its
+private database, logs and ingest staging. This mode neither creates nor
+requires a library-local `cas` directory. Config and the standard entry points
+are unchanged. Supply the external path on every open; FileHost does not persist
+or infer this binding, and an invalid supplied path never falls back locally.
+
+The generation adapter must validate the selected external root and its normal,
+nonsymlink CAS directories, and retain every required source gate in its owned
+task until the host has actually closed. These methods do not validate a
+generation, stop an old writer, or acquire those source gates. They are runtime
+writer entry points, not read-only prepare/probe operations. The same FileStore
+is attached once to Owner/ManagedFiles and shared with ingest, P15 and file
+serving. Existing external directories and objects are not chmodded. Direct
+temporary SQLite/CAS contract sources cover selection, unchanged standard
+entry points, reopen, existing object preservation and startup cleanup; worker
+verification is source-only and central execution remains pending.
+
 The root is mode 0700 and exclusively locked until close has drained all
 services. The database is `library.sqlite`, initially mode 0600. Database/CAS,
 credentials, staging and logs are runtime state and must not be committed.
@@ -43,6 +63,49 @@ causes; repeated close observes the same final result. A polled close keeps
 running if its observer is dropped. Drop starts that same join when a Tokio
 runtime is available; shutting down the runtime or killing the process still
 requires the existing durable recovery contracts, not a flush promise.
+
+## Published writeback coordination
+
+`FileHost::writeback_page(after: String, limit: u32)` forwards to the existing
+mount's owned P15 runtime. Its `mount::WritebackPage` contains `mount_id`,
+`source_node_id`, the configured `space`, `source_epoch`, `required_applied`,
+`through`, `exhausted`, and the raw `entries: Vec<weft_writeback::Snapshot>`.
+The limit is strictly 1 through 128. `through` is the last raw session UUID
+(the input cursor for an empty page), and `exhausted` means raw length is less
+than the limit. Filtering out dirty or acknowledged sessions must not change
+cursor advancement. Start each sweep from an empty cursor: new UUIDs can sort
+before the previous sweep's cursor.
+
+The gate first reads the P15 page, then reads `Owner::item_state` for the same
+database and configured space. `required_applied` is a conservative publication
+fence taken after the page, not a vector stored by the original publication
+transaction. It can include later operations. A receiver must cover every
+writer counter; its local epoch/head/catalog revision are not comparable to
+the source's local counters. The raw page also contains unpublished sessions;
+only `Published` sessions with a projected receipt are candidates for remote ACK.
+
+`acknowledge_writeback(session_id, FileReceipt)` calls the original exact P15
+acknowledgement. The caller must first establish the intended remote node's
+metadata fence and complete, durable verification of that receipt's exact
+hash/size. Current Item Ready, a successful RPC, a manifest, or partial cache
+coverage cannot acknowledge an older receipt. `retire_writeback(session_id)`
+is separate and retains the original ACK and zero-pin requirements; Busy is
+retryable. These methods use the existing mount slot and `Inner::owned`, with
+the existing snapshot ordering and close barrier. No mount yields Conflict,
+close rejects admission, and dropped observers do not abandon admitted work.
+No network request is made while these gates are held.
+
+`with_lan_files(LanConfig) -> Result<LanConfig>` attaches the same existing
+FileStore to a caller-owned authenticated listener. It creates neither a
+second writer nor a ManagedFiles runtime. Configure once so FileService and
+FileHttp share the registry, and stop/join the external listener before host
+close. The helper does not supervise that listener or provide a NAS ACK service.
+
+Direct source contracts cover raw pagination, exact old-version receipts,
+same-database fences, ACK/pin/reopen behavior, bounded admission and observer
+drop during close. This P19 continuation was prepared source-only; its tests,
+the product coordinator, actual NAS and mounted writeback remain subject to
+central verification.
 
 ## SQLite refresh and strict existing opens
 

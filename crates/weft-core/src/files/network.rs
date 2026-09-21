@@ -3,7 +3,7 @@ use super::{
     MAX_MESSAGE_SIZE, Manifest, ManifestPage, validate_hash,
 };
 use crate::{
-    file_http::FileHttp, file_reads::ReadTicket, proto::weft::files::v1 as wire,
+    client::Client, file_http::FileHttp, file_reads::ReadTicket, proto::weft::files::v1 as wire,
     transport::Transport,
 };
 use connectrpc::{ConnectError, RequestContext, Response, ServiceRequest, ServiceResult};
@@ -66,6 +66,76 @@ impl FileClient {
     /// to the trusted node origin associated with this client; no file content is read here.
     pub async fn open_read(&self, hash: &str, ttl_seconds: u32) -> FileResult<ReadTicket> {
         Ok(crate::file_reads::request_ticket(&self.rpc, hash, ttl_seconds).await?)
+    }
+}
+
+/// Bind the existing authenticated file transport to one immutable hash/size.
+/// Each RPC retains the existing 30-second bound and observes the Client lifetime.
+/// Downloading, complete verification and durable publication remain ManagedFiles work.
+pub fn fixed_file_remote(client: Client, expected: Manifest) -> FileResult<Arc<dyn FileRemote>> {
+    expected.validate()?;
+    let stop = client.lifetime();
+    if stop.is_cancelled() {
+        return Err(FileError::Cancelled);
+    }
+    let (transport, config) = client
+        .connection()
+        .ok_or(FileError::Invalid("fixed file remote requires a transport"))?;
+    Ok(Arc::new(FixedRemote {
+        inner: FileClient::new(transport, config),
+        expected,
+        stop,
+    }))
+}
+
+struct FixedRemote {
+    inner: FileClient,
+    expected: Manifest,
+    stop: crate::CancellationToken,
+}
+
+impl FixedRemote {
+    async fn request<T>(
+        &self,
+        hash: &str,
+        request: impl std::future::Future<Output = FileResult<T>>,
+    ) -> FileResult<T> {
+        if hash != self.expected.hash {
+            return Err(FileError::Integrity("request differs from fixed file hash"));
+        }
+        tokio::select! { biased;
+            _ = self.stop.cancelled() => Err(FileError::Cancelled),
+            result = crate::timeout(Duration::from_secs(30), request) => result?,
+        }
+    }
+}
+
+impl FileRemote for FixedRemote {
+    fn manifest<'a>(&'a self, hash: &'a str) -> BoxFuture<'a, FileResult<Manifest>> {
+        Box::pin(async move {
+            let manifest = self.request(hash, self.inner.manifest(hash)).await?;
+            if manifest != self.expected {
+                return Err(FileError::Integrity(
+                    "remote manifest differs from expected file",
+                ));
+            }
+            Ok(manifest)
+        })
+    }
+
+    fn manifest_page<'a>(
+        &'a self,
+        hash: &'a str,
+        start: u64,
+    ) -> BoxFuture<'a, FileResult<ManifestPage>> {
+        Box::pin(async move {
+            self.request(hash, self.inner.manifest_page(hash, start))
+                .await
+        })
+    }
+
+    fn chunk<'a>(&'a self, hash: &'a str, index: u64) -> BoxFuture<'a, FileResult<Vec<u8>>> {
+        Box::pin(async move { self.request(hash, self.inner.chunk(hash, index)).await })
     }
 }
 

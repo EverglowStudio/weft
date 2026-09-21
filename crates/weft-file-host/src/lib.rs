@@ -83,19 +83,36 @@ impl Default for Services {
 impl FileHost {
     /// Create a new private root. An existing path is rejected, even if it is empty.
     pub async fn initialize(config: Config) -> Result<Arc<Self>> {
-        Self::launch(config, true).await
+        Self::launch(config, None, true).await
     }
     /// Reopen current native SQLite state; never create a database or repair its schema.
     pub async fn open(config: Config) -> Result<Arc<Self>> {
-        Self::launch(config, false).await
+        Self::launch(config, None, false).await
     }
 
-    async fn launch(config: Config, initialize: bool) -> Result<Arc<Self>> {
+    /// Create a new private library with an explicitly selected external CAS.
+    /// The caller validates its generation binding and owns source gates until
+    /// this host has really closed. This does not prove a previous writer stopped.
+    pub async fn initialize_with_cas(config: Config, cas_root: PathBuf) -> Result<Arc<Self>> {
+        Self::launch(config, Some(cas_root), true).await
+    }
+
+    /// Reopen the existing library using the caller's validated CAS binding.
+    /// Supply it on every open; no alternate root is inferred or persisted here.
+    pub async fn open_with_cas(config: Config, cas_root: PathBuf) -> Result<Arc<Self>> {
+        Self::launch(config, Some(cas_root), false).await
+    }
+
+    async fn launch(
+        config: Config,
+        cas_root: Option<PathBuf>,
+        initialize: bool,
+    ) -> Result<Arc<Self>> {
         // Dropping the opening observer leaves ownership with this task. Its
         // returned host is dropped (and drains) if nobody receives it.
         tokio::spawn(async move {
             let mut services = Services::default();
-            let result = services.open(config, initialize).await;
+            let result = services.open(config, cas_root, initialize).await;
             match result {
                 Ok(()) => Ok(Arc::new(Self {
                     services: Arc::new(services),
@@ -122,6 +139,17 @@ impl FileHost {
     }
     pub fn files(&self) -> Arc<ManagedFiles> {
         self.services.files.as_ref().expect("attached CAS").clone()
+    }
+    /// Attach this host's existing CAS to a caller-owned authenticated listener.
+    /// Configure once before serving; the caller must stop and join the listener
+    /// before closing this host. This does not create another CAS writer/runtime.
+    pub fn with_lan_files(
+        &self,
+        config: weft_core::lan::LanConfig,
+    ) -> Result<weft_core::lan::LanConfig> {
+        let _gate = self.done.lock().expect("host close");
+        self.ensure_open()?;
+        Ok(config.with_files(self.services.file_store.as_ref().expect("same CAS").clone()))
     }
     pub fn ingest(&self) -> Arc<IngestRuntime> {
         self.services
@@ -266,10 +294,16 @@ impl Drop for FileHost {
 }
 
 impl Services {
-    async fn open(&mut self, config: Config, initialize: bool) -> Result<()> {
+    async fn open(
+        &mut self,
+        config: Config,
+        cas_root: Option<PathBuf>,
+        initialize: bool,
+    ) -> Result<()> {
+        let local_cas = cas_root.is_none();
         self.layout = Some(
             tokio::task::spawn_blocking(move || {
-                layout::Layout::open(&config.data_root, initialize)
+                layout::Layout::open(&config.data_root, initialize, local_cas)
             })
             .await??,
         );
@@ -301,7 +335,7 @@ impl Services {
                 "Owner and ingest database identities differ",
             ));
         }
-        let cas = layout.root.join("cas");
+        let cas = cas_root.unwrap_or_else(|| layout.root.join("cas"));
         let files =
             tokio::task::spawn_blocking(move || weft_core::files::FileStore::open(cas)).await??;
         // P15 must share the very same CAS pins and disk writer ownership.
