@@ -2,7 +2,7 @@ use crate::{Error, Result, repository::Repository};
 use std::collections::VecDeque;
 use uuid::Uuid;
 use weft_mount_catalog::{
-    CatalogCursor, CatalogError, DesiredEntry, Entry, EntryKind, EntryStamp, MAX_PAGE,
+    CatalogCursor, CatalogError, DesiredEntry, Entry, EntryKind, EntryStamp, MAX_DEPTH, MAX_PAGE,
     OccurrenceId, PublicationChange, PublicationIntent, temporary_operation,
 };
 
@@ -90,6 +90,13 @@ impl Planner {
         match self.phase {
             Phase::Observed => {
                 if let Some(directory) = self.directory.as_mut() {
+                    let Some(current) =
+                        observed_directory(repository, directory.directory.occurrence_id).await?
+                    else {
+                        self.directory = None;
+                        return Ok(Tick::Continue);
+                    };
+                    directory.directory = current;
                     if let Some(edge) = directory.edges.pop_front() {
                         if let Some(desired) = repository
                             .desired(directory.directory.occurrence_id, edge)
@@ -114,8 +121,10 @@ impl Planner {
                             .filter_map(|entry| entry.edge.map(|edge| edge.id))
                             .collect();
                     }
-                } else if let Some(directory) = self.rows.pop_front() {
-                    if directory.present && directory.kind == EntryKind::Directory {
+                } else if let Some(cached) = self.rows.pop_front() {
+                    if let Some(directory) =
+                        observed_directory(repository, cached.occurrence_id).await?
+                    {
                         self.directory = Some(DirectoryScan {
                             directory,
                             after: String::new(),
@@ -352,6 +361,34 @@ impl Planner {
     }
 }
 
+/// An observed page or edge batch can outlive a publication that retires its
+/// directory. Discard only that unreachable cached scan; Realized still owns
+/// ordinary tombstone restoration. Missing rows and SQL errors remain errors.
+async fn observed_directory(
+    repository: &Repository,
+    occurrence: OccurrenceId,
+) -> Result<Option<Entry>> {
+    let directory = repository.entry(occurrence).await?;
+    let mut current = directory.clone();
+    let mut seen = Vec::new();
+    for depth in 0..MAX_DEPTH {
+        if !current.present || current.kind != EntryKind::Directory {
+            return Ok(None);
+        }
+        if seen.contains(&current.occurrence_id) {
+            return Err(CatalogError::Schema.into());
+        }
+        if current.occurrence_id == OccurrenceId::ROOT {
+            return Ok(Some(directory));
+        }
+        seen.push(current.occurrence_id);
+        if depth + 1 < MAX_DEPTH {
+            current = repository.entry(current.parent).await?;
+        }
+    }
+    Err(CatalogError::Capacity.into())
+}
+
 pub(crate) async fn desired_at(
     repository: &Repository,
     parent: OccurrenceId,
@@ -399,3 +436,7 @@ pub(crate) fn put_change(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "planner_retirement_tests.rs"]
+mod retirement_tests;

@@ -480,3 +480,41 @@ test filters, previous/new complete snapshots and a guarded central patch. The
 original production graph, inode assertions and 25-second budget remain required.
 No historical graph04/05/06 result is reclassified as passing, and this source
 candidate does not establish complete P18 acceptance.
+
+## Observed directory caches after retirement
+
+Graph07 on central `8d45ff79c77f32f01b0460678ed6df080b0338e9` passed the
+visible directory/cycle replacements and retained descriptor assertions, then
+the host reported `Publisher(Catalog(NotFound))`. The saved, closed single-read
+catalog sample shows both Reprojects Applied with receipts, no active or
+unsettled publication, and retained hidden observed directories 31, 32 and 34.
+It does not capture the in-memory planner or prove the exact throwing call.
+State request 0022 failed to connect; it was not a business NotFound response.
+
+An Observed page and an already-open DirectoryScan can survive publications in
+the same planner pass. Both consumption points now re-read the original
+occurrence and its current applied ancestor chain, bounded by `MAX_DEPTH`.
+An explicitly hidden or non-directory entry ends only that cached scan. Missing
+rows, database errors, malformed rows and ancestor cycles remain typed failures;
+there is no global NotFound catch, identity rebinding or full-pass restart.
+Realized/Existing and ordinary tombstone restoration are unchanged, as are the
+executor oracle, callback Gate, public APIs and all scheduling budgets.
+
+The check does not hold a transaction through the subsequent desired query.
+Publisher publications are serialized on the same owned worker, so its own
+retirement cannot interleave there. A separate external namespace writer can
+still change the chain between the check and desired's transaction; that error
+retains its original fatal behavior. This delta does not claim to solve that
+separate concurrent-mutation boundary.
+
+Three additional source-only contracts cover an actual observed page and an
+opened edge batch across real P10 Move, catalog Reproject/postorder callbacks and
+ordinary disk operations; ordinary Remove/Restore retaining the original
+occurrence; and missing-row, missing-ancestor, cycle and real SQL failure
+propagation. Both caches resume their original Planner. Disk identities remain
+separate from catalog identities, so these are not mounted callback evidence.
+The previous 50 contract sources are unchanged; all 53 must be run centrally.
+No test, build, live database access, mount operation or new review was run for
+this candidate. Graph07 remains failed, and its original timeout and inode
+assertions remain required. Exact filters, hashes and complete previous/new
+snapshots are in `.artifacts/p18-observed-cache-01/` in the publisher worktree.
