@@ -1,6 +1,6 @@
 use crate::*;
 use connectrpc::{RequestContext, Response, ServiceRequest, ServiceResult};
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use hyper_util::{
     rt::{TokioExecutor, TokioIo},
     service::TowerToHyperService,
@@ -9,6 +9,7 @@ use std::{
     collections::HashMap,
     future::Future,
     io,
+    panic::AssertUnwindSafe,
     path::Path,
     sync::{
         Arc, Mutex,
@@ -16,7 +17,8 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{net::UnixListener, sync::Notify, task::JoinSet};
+use tokio::{net::UnixListener, runtime::Handle, sync::Notify, task::JoinSet};
+use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
 
 pub type PluginStream = connectrpc::ServiceStream<ReadFrame>;
 pub type UnixClient = PluginServiceClient<connectrpc::client::SharedHttp2Connection>;
@@ -48,6 +50,7 @@ pub struct Call {
 
 /// Providers own their external I/O. Return lazy streams and stop any owned
 /// background work when `Call::cancelled` fires or the returned future is dropped.
+/// Join that work and release per-call resources in `Plugin::finish_call`.
 /// The SDK owns wire validation, credit and transport shutdown, never ingest.
 pub trait Plugin: Send + Sync + 'static {
     fn manifest(&self) -> Manifest;
@@ -66,6 +69,16 @@ pub trait Plugin: Send + Sync + 'static {
         call: Call,
         request: ReadRequest,
     ) -> impl Future<Output = Result<PluginStream, ConnectError>> + Send;
+
+    /// Called exactly once for each started lease, after its provider future
+    /// and stream have been dropped, on success, error, cancellation or close.
+    /// The SDK owns and awaits this future independently of RPC observers.
+    /// Return only after owned workers, children, pipes and scratch resources
+    /// have finished cleanup; cancellation alone is not a cleanup failure.
+    /// Providers with no additional asynchronous cleanup may use the default.
+    fn finish_call(&self, _call: Call) -> impl Future<Output = Result<(), ConnectError>> + Send {
+        std::future::ready(Ok(()))
+    }
 }
 
 #[derive(Default)]
@@ -81,29 +94,82 @@ struct Active {
     started: AtomicBool,
 }
 type Key = (String, u64, u64);
+#[derive(Default)]
+struct Calls {
+    active: HashMap<Key, Arc<Active>>,
+    // One service-wide error prevents a removed failed lease from becoming a
+    // successful late Cancel, without retaining a history of completed calls.
+    failure: Option<ConnectError>,
+}
+impl Calls {
+    fn cleanup_result(&self) -> Result<(), ConnectError> {
+        self.failure.clone().map_or(Ok(()), Err)
+    }
+}
 struct State {
     stop: CancellationToken,
     instance_id: String,
-    active: Mutex<HashMap<Key, Arc<Active>>>,
+    calls: Mutex<Calls>,
+    tracker: TaskTracker,
     next_lease: AtomicU64,
 }
-struct CallGuard {
-    state: Arc<State>,
-    key: Key,
-    active: Arc<Active>,
-}
-impl Drop for CallGuard {
-    fn drop(&mut self) {
-        self.active.cancelled.cancel();
-        self.state
-            .active
+impl State {
+    fn cleanup_result(&self) -> Result<(), ConnectError> {
+        self.calls
             .lock()
-            .expect("plugin active lock")
-            .remove(&self.key);
-        self.active.finished.cancel();
+            .expect("plugin calls lock")
+            .cleanup_result()
+    }
+
+    fn close(&self) {
+        let mut calls = self.calls.lock().expect("plugin calls lock");
+        self.stop.cancel();
+        retire(&mut calls.active, |_| true);
+        // Admission creates its tracker token under this same lock. Waiting
+        // cannot miss a started call whose provider has not dropped yet.
+        self.tracker.close();
     }
 }
-impl CallGuard {
+struct CallGuard<P: Plugin> {
+    state: Arc<State>,
+    plugin: Arc<P>,
+    key: Key,
+    active: Arc<Active>,
+    runtime: Handle,
+    _tracked: TaskTrackerToken,
+}
+impl<P: Plugin> Drop for CallGuard<P> {
+    fn drop(&mut self) {
+        self.active.cancelled.cancel();
+        let state = self.state.clone();
+        let plugin = self.plugin.clone();
+        let key = self.key.clone();
+        let active = self.active.clone();
+        let call = self.call();
+        // Register cleanup before this guard's tracker token drops. Neither a
+        // lost RPC observer nor the transport abort deadline owns this task.
+        drop(self.state.tracker.spawn_on(
+            async move {
+                // Wrap construction as well as polling: a provider may panic
+                // before returning its future. Never expose the panic payload.
+                let result = AssertUnwindSafe(async { plugin.finish_call(call).await })
+                    .catch_unwind()
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(ConnectError::internal("plugin call cleanup panicked"))
+                    });
+                let mut calls = state.calls.lock().expect("plugin calls lock");
+                if let Err(error) = result {
+                    calls.failure.get_or_insert(error);
+                }
+                calls.active.remove(&key);
+                active.finished.cancel();
+            },
+            &self.runtime,
+        ));
+    }
+}
+impl<P: Plugin> CallGuard<P> {
     fn call(&self) -> Call {
         Call {
             invocation: Invocation {
@@ -134,13 +200,13 @@ impl CallGuard {
     }
 }
 
-struct ReadLease {
+struct ReadLease<P: Plugin> {
     // Fields drop in declaration order: release provider resources before the
-    // call guard retires the lease and notifies Cancel/Open waiters.
+    // call guard schedules asynchronous cleanup and eventual lease retirement.
     provider: PluginStream,
-    call: CallGuard,
+    call: CallGuard<P>,
 }
-impl Drop for ReadLease {
+impl<P: Plugin> Drop for ReadLease<P> {
     fn drop(&mut self) {
         // HTTP/2 may drop the response before a Cancel RPC arrives. Notify the
         // provider before its stream destructor runs on that path as well.
@@ -149,7 +215,7 @@ impl Drop for ReadLease {
 }
 
 pub struct Server<P> {
-    plugin: P,
+    plugin: Arc<P>,
     manifest: Manifest,
     state: Arc<State>,
 }
@@ -160,12 +226,13 @@ impl<P: Plugin> Server<P> {
         check_manifest(&manifest)?;
         let instance_id = manifest.instance_id.clone();
         Ok(Self {
-            plugin,
+            plugin: Arc::new(plugin),
             manifest,
             state: Arc::new(State {
                 stop: CancellationToken::new(),
                 instance_id,
-                active: Mutex::new(HashMap::new()),
+                calls: Mutex::new(Calls::default()),
+                tracker: TaskTracker::new(),
                 next_lease: AtomicU64::new(1),
             }),
         })
@@ -174,10 +241,7 @@ impl<P: Plugin> Server<P> {
         &self,
         invocation: Option<&Invocation>,
         capability: &str,
-    ) -> Result<CallGuard, ConnectError> {
-        if self.state.stop.is_cancelled() {
-            return Err(ConnectError::unavailable("plugin is closing"));
-        }
+    ) -> Result<CallGuard<P>, ConnectError> {
         if !self
             .manifest
             .capabilities
@@ -197,8 +261,13 @@ impl<P: Plugin> Server<P> {
             invocation.attempt,
             invocation.lease_id,
         );
-        let active = self.state.active.lock().expect("plugin active lock");
-        let entry = active
+        let calls = self.state.calls.lock().expect("plugin calls lock");
+        calls.cleanup_result()?;
+        if self.state.stop.is_cancelled() {
+            return Err(ConnectError::unavailable("plugin is closing"));
+        }
+        let entry = calls
+            .active
             .get(&key)
             .cloned()
             .ok_or_else(|| ConnectError::aborted("plugin invocation lease is not active"))?;
@@ -212,16 +281,22 @@ impl<P: Plugin> Server<P> {
         }
         Ok(CallGuard {
             state: self.state.clone(),
+            plugin: self.plugin.clone(),
             key,
             active: entry,
+            runtime: Handle::current(),
+            _tracked: self.state.tracker.token(),
         })
     }
 
     /// The caller owns the socket directory and removes it after serve returns.
     /// Close stops requests and joins every connection, aborting stuck transport
-    /// tasks after two seconds. Providers must not block a Tokio worker thread.
+    /// tasks after two seconds, then joins all accepted call cleanup. Cleanup
+    /// failures remain ConnectError sources of the returned io::Error. Providers
+    /// must not block a Tokio worker thread; the host owns forced process reaping.
     pub async fn serve(self, listener: UnixListener, stop: CancellationToken) -> io::Result<()> {
         let state = self.state.clone();
+        let _stop_on_drop = state.stop.clone().drop_guard();
         let service =
             connectrpc::ConnectRpcService::new(Arc::new(self).register(connectrpc::Router::new()))
                 .with_limits(
@@ -261,7 +336,7 @@ impl<P: Plugin> Server<P> {
             }
         };
         drop(listener);
-        state.stop.cancel();
+        state.close();
         if tokio::time::timeout(Duration::from_secs(2), async {
             while connections.join_next().await.is_some() {}
         })
@@ -271,6 +346,8 @@ impl<P: Plugin> Server<P> {
             connections.abort_all();
             while connections.join_next().await.is_some() {}
         }
+        state.tracker.wait().await;
+        state.cleanup_result().map_err(io::Error::other)?;
         result
     }
 }
@@ -299,25 +376,40 @@ impl<P: Plugin> PluginService for Server<P> {
         if invocation.instance_id != self.state.instance_id {
             return Err(ConnectError::aborted("plugin process instance changed"));
         }
-        if invocation.lease_id != 0 || self.state.stop.is_cancelled() {
+        if invocation.lease_id != 0 {
             return Err(ConnectError::failed_precondition(
                 "cannot open plugin invocation",
             ));
         }
         loop {
-            let pending = {
-                let mut active = self.state.active.lock().expect("plugin active lock");
-                if active
-                    .keys()
-                    .any(|key| key.0 == invocation.request_id && key.1 >= invocation.attempt)
-                {
-                    return Err(ConnectError::aborted("duplicate or stale plugin attempt"));
+            let (pending, duplicate) = {
+                let mut calls = self.state.calls.lock().expect("plugin calls lock");
+                calls.cleanup_result()?;
+                if self.state.stop.is_cancelled() {
+                    return Err(ConnectError::unavailable("plugin is closing"));
                 }
-                let pending = retire(&mut active, |key| key.0 == invocation.request_id);
-                if pending.is_empty() {
-                    if self.state.stop.is_cancelled() {
-                        return Err(ConnectError::unavailable("plugin is closing"));
+                let active = &mut calls.active;
+                let duplicate = active
+                    .keys()
+                    .any(|key| key.0 == invocation.request_id && key.1 >= invocation.attempt);
+                let pending = if duplicate {
+                    // A duplicate must not revoke a live call. Once that call
+                    // is retiring, wait for real cleanup before the refusal.
+                    let pending: Vec<_> = active
+                        .iter()
+                        .filter(|(key, entry)| {
+                            key.0 == invocation.request_id && entry.cancelled.is_cancelled()
+                        })
+                        .map(|(_, entry)| entry.clone())
+                        .collect();
+                    if pending.is_empty() {
+                        return Err(ConnectError::aborted("duplicate or stale plugin attempt"));
                     }
+                    pending
+                } else {
+                    retire(active, |key| key.0 == invocation.request_id)
+                };
+                if pending.is_empty() {
                     if active.len() >= PLUGIN_SLOTS {
                         return Err(ConnectError::resource_exhausted(
                             "plugin execution slots exhausted",
@@ -348,12 +440,16 @@ impl<P: Plugin> PluginService for Server<P> {
                     );
                     return Ok(Response::new(invocation));
                 }
-                pending
+                (pending, duplicate)
             };
-            // Reusing a slot waits for the prior provider future/stream to drop.
-            // The service deadline and host process grace bound a stuck peer.
+            // Reusing a slot waits for provider drop and asynchronous cleanup.
+            // Lost waiters do not own or cancel that cleanup.
             for previous in pending {
                 previous.finished.cancelled().await;
+            }
+            self.state.cleanup_result()?;
+            if duplicate {
+                return Err(ConnectError::aborted("duplicate or stale plugin attempt"));
             }
         }
     }
@@ -464,9 +560,10 @@ impl<P: Plugin> PluginService for Server<P> {
         }
         let active = self
             .state
-            .active
+            .calls
             .lock()
-            .expect("plugin active lock")
+            .expect("plugin calls lock")
+            .active
             .get(&(
                 invocation.request_id.clone(),
                 invocation.attempt,
@@ -498,8 +595,8 @@ impl<P: Plugin> PluginService for Server<P> {
             return Err(ConnectError::aborted("plugin process instance changed"));
         }
         let pending = {
-            let mut active = self.state.active.lock().expect("plugin active lock");
-            retire(&mut active, |key| {
+            let mut calls = self.state.calls.lock().expect("plugin calls lock");
+            retire(&mut calls.active, |key| {
                 key.0 == invocation.request_id
                     && key.1 == invocation.attempt
                     && (invocation.lease_id == 0 || key.2 == invocation.lease_id)
@@ -508,6 +605,7 @@ impl<P: Plugin> PluginService for Server<P> {
         for previous in pending {
             previous.finished.cancelled().await;
         }
+        self.state.cleanup_result()?;
         Ok(Response::new(Empty::default()))
     }
     async fn shutdown(
@@ -515,7 +613,9 @@ impl<P: Plugin> PluginService for Server<P> {
         _: RequestContext,
         _: ServiceRequest<'_, Empty>,
     ) -> ServiceResult<Empty> {
-        self.state.stop.cancel();
+        self.state.close();
+        self.state.tracker.wait().await;
+        self.state.cleanup_result()?;
         Ok(Response::new(Empty::default()))
     }
 }
@@ -540,3 +640,7 @@ fn retire(
     });
     pending
 }
+
+#[cfg(test)]
+#[path = "runtime_contract.rs"]
+mod contract;

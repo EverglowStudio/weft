@@ -18,6 +18,8 @@ async fn resolve(&self, call: Call, request: ResolveRequest)
     -> Result<ResolveResponse, ConnectError>;
 async fn read(&self, call: Call, request: ReadRequest)
     -> Result<PluginStream, ConnectError>;
+// Optional when the provider owns no additional asynchronous resources.
+async fn finish_call(&self, call: Call) -> Result<(), ConnectError>;
 ```
 
 `PluginStream` is `connectrpc::ServiceStream<ReadFrame>`, a boxed `Send` stream
@@ -25,6 +27,26 @@ of `Result<ReadFrame, ConnectError>`. It should produce bytes lazily. Do not
 block Tokio threads or launch detached work. Any provider-owned work must stop
 when `call.cancelled` fires or the operation/stream is dropped. The SDK also
 selects cancellation around provider futures and every stream poll.
+
+The exact hook signature is
+`fn finish_call(&self, call: Call) -> impl Future<Output = Result<(), ConnectError>> + Send`.
+It defaults to `Ok(())` for providers with no additional asynchronous cleanup.
+For each lease that begins a business method, the SDK drops the provider
+future and any returned stream, then calls this hook **exactly once** in an
+SDK-owned task. This includes success, business error, cancellation, observer
+loss, an unpolled returned stream, and server close. A begun but unpolled
+provider future also gets the hook; an Open reservation that never begins a
+business method does not. `Call`, invocation identity and the wire protocol
+are unchanged.
+
+Use the full `(instance_id, request_id, attempt, lease_id)` to identify owned
+resources. Register child/worker ownership before yielding, let cancellation
+or Drop request stop, and retain join handles for `finish_call`. The hook must
+wait for child kill/wait, pipe/file worker joins and per-call scratch cleanup;
+it must not cancel its own cleanup when `call.cancelled` is set. Normal
+cancellation and a business error are not themselves cleanup failures.
+Independently owned, bounded immutable output caches may outlive a call.
+Dropping an RPC waiting for the hook does not drop the SDK-owned cleanup.
 
 Set `Manifest.protocol_version` to `PROTOCOL_VERSION`, a stable `plugin_id`, an
 immutable artifact/build identifier, and the implemented capabilities from
@@ -101,8 +123,10 @@ provider implementations do not need to call these control RPCs themselves.
    The SDK returns a fresh nonzero process-local lease. Every business RPC
    must present this active lease and may execute it only once. There are at
    most two active leases per plugin. Opening a newer attempt revokes an
-   in-flight older attempt for the same request; a duplicate/older in-flight
-   attempt is rejected.
+   in-flight older attempt for the same request and waits for its finish hook;
+   a duplicate/older in-flight attempt is rejected without cancelling a newer
+   call. If the same request is already finishing, that refusal waits for its
+   cleanup too. A finalizing lease still occupies one of the two slots.
 3. For reads, `Acknowledge(AcknowledgeRequest)` is a **separate unary Connect
    RPC**, carrying the complete invocation and the last consumed sequence.
    It is cumulative, can repeat the current value, cannot decrease or exceed
@@ -114,18 +138,38 @@ provider implementations do not need to call these control RPCs themselves.
    already retired lease is a harmless no-op; it cannot revive the lease or
    grant credit to another invocation.
 4. `Cancel(Invocation)` is idempotent and retires that exact lease, canceling
-   and waiting for its SDK-owned provider future/stream to drop before the
-   execution slot is reused. The host sends it after completion and on errors, deadline,
+   and waiting for its provider future/stream to drop **and its finish hook to
+   succeed** before acknowledging cleanup. The host sends it after completion and on errors, deadline,
    cancellation or a dropped call. If the Open reply was lost, lease zero
    revokes this request/attempt in the exact current instance. It cannot
    cancel a newer attempt. Dropping the SDK service future/stream also
-   retires its lease. A retired lease cannot execute again; no growing
+   starts the same owned cleanup. Concurrent/repeated Cancel waits for that
+   cleanup. An ordinary business response or a completion frame alone is not
+   a cleanup acknowledgement. A retired lease cannot execute again; no growing
    tombstone catalog is required.
 5. Owned process close stops new admission, cancels and waits for all host
    calls, sends `Shutdown`, waits for the process, then kills and reaps it if
    the grace period expires. The socket directory is removed afterward.
    An explicitly registered development socket is externally owned: host
    close retires its calls and drops its connection without Shutdown/kill.
+
+The SDK retains the **first cleanup failure for the server's lifetime** before
+removing the failed lease. It rejects new Open/business calls and returns that
+same typed error to subsequent Cancel, including a late Cancel with no active
+entry. Hook panics during construction or polling become `Internal`, without
+exposing the panic payload. A provider business error does not poison cleanup.
+There is no per-ID completed-result history; successful retired leases need no
+retained entry. This service-wide failure policy also applies to other calls'
+later cleanup acknowledgements.
+
+`Shutdown` stops admission and waits for accepted cleanup. `serve` keeps the
+existing two-second connection grace/abort bound, then joins all accepted
+call cleanup before returning. A cleanup failure is retained as a
+`ConnectError` source inside its returned `io::Error`. The SDK adds no cleanup
+timeout and does not turn a transport abort into success. Keep the Tokio
+runtime alive while draining. The host's existing control timeout and forced
+process kill/reap remain independent; forced process exit or runtime teardown
+cannot prove that a provider's tools and scratch finished SDK cleanup.
 
 After restart, a lease number can repeat but its instance UUID cannot be
 mistaken for the old process's identity. SDK Open, business, ACK and Cancel
@@ -141,3 +185,28 @@ responsible for durable lease/attempt validation in the transaction that
 publishes an ingest, including retries across host restarts. Do not create an
 older `Attempt` from plugin output or interpret SDK admission as commit
 authority.
+
+## Cleanup contracts
+
+`tests/call_drain.rs` runs a real SDK plugin over UDS with a direct shell/cat
+child, stdin/stdout/stderr pipes and per-call temporary files. It checks actual
+wait/reap, pipe EOF and scratch removal before a successful Cancel; it also
+covers repeated Cancel/Open, dropped observers, sticky unlink errors and hook
+panics, business errors, and close beyond the transport grace period. A direct
+service contract checks a returned stream dropped without polling, including
+Drop outside the Tokio thread; `src/runtime_contract.rs` covers begin without
+polling the provider future. These are SDK lifecycle contracts, not FFmpeg,
+remote host, process-tree or product acceptance.
+
+The source-only call-drain handoff has not run these contracts. Its dev-dependency
+and lockfile changes are supplied separately in the handoff `wiring.patch`.
+After applying that patch in the integration checkout, the queued checks are:
+
+```sh
+CARGO_INCREMENTAL=0 cargo test -p weft-plugin-sdk --locked -j 2
+CARGO_INCREMENTAL=0 cargo clippy -p weft-plugin-sdk --all-targets --locked -j 2 -- -D warnings
+```
+
+Use the integration owner's existing shared target and pinned fork checkouts.
+Existing host/process contracts remain a separate integration check; this
+source-only handoff does not rebuild their independent fixture workspace.
