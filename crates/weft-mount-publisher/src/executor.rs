@@ -124,7 +124,13 @@ impl Executor {
             }
             stage = self.repository.staging(operation.clone()).await?;
             require_phase(&stage, PublicationStagePhase::Materialized)?;
-            self.verify_entry(stage.temporary.clone()).await?;
+            self.verify_entry(stage.temporary.clone())
+                .await
+                .inspect_err(|error| {
+                    if matches!(error, Error::ReconciliationRequired) {
+                        diagnose_verify(VerifyReason::MaterializedTemporary);
+                    }
+                })?;
         }
         if stage.phase == PublicationStagePhase::Materialized {
             match &stage.publication.intent.change {
@@ -420,26 +426,57 @@ impl Executor {
     }
 
     pub(crate) async fn verify_entry(&self, entry: Entry) -> Result<()> {
-        let directory = self.directory(entry.parent).await?;
+        let directory = self.directory(entry.parent).await.inspect_err(|error| {
+            if matches!(error, Error::ReconciliationRequired) {
+                diagnose_verify(VerifyReason::ParentIdentity);
+            }
+        })?;
         native::blocking(move || {
-            let observed = directory.observe(&entry.name)?;
+            let observed = directory.observe(&entry.name).inspect_err(|error| {
+                if matches!(error, Error::ReconciliationRequired) {
+                    diagnose_verify(VerifyReason::NativeObservation);
+                }
+            })?;
             if !entry.present {
                 // A later ordinary create can legitimately reuse this name,
                 // but it cannot make the retired inode visible there again.
                 return if observed.is_some_and(|observed| observed.file_id == entry.file_id) {
+                    diagnose_verify(VerifyReason::RetiredIdentityVisible);
                     Err(Error::ReconciliationRequired)
                 } else {
                     Ok(())
                 };
             }
-            let observed = observed.ok_or(Error::ReconciliationRequired)?;
-            identity(Some(observed.clone()), &entry)?;
+            let observed = observed.ok_or_else(|| {
+                diagnose_verify(VerifyReason::ExpectedEntryMissing);
+                Error::ReconciliationRequired
+            })?;
+            identity(Some(observed.clone()), &entry).inspect_err(|_| {
+                diagnose_verify(if observed.file_id != entry.file_id {
+                    VerifyReason::FileIdentity
+                } else if observed.kind != entry.kind {
+                    VerifyReason::Kind
+                } else {
+                    VerifyReason::LinkTarget
+                });
+            })?;
             if entry
                 .file
                 .as_ref()
                 .is_some_and(|file| file.size != observed.size)
                 || entry.link_target != observed.link_target
             {
+                if let Some(file) = &entry.file
+                    && file.size != observed.size
+                {
+                    diagnose_verify(VerifyReason::Size {
+                        expected: file.size,
+                        actual: observed.size,
+                        file: entry.kind == EntryKind::File,
+                    });
+                } else {
+                    diagnose_verify(VerifyReason::LinkTarget);
+                }
                 return Err(Error::ReconciliationRequired);
             }
             Ok(())
@@ -563,6 +600,55 @@ impl Executor {
         self.verify_entry(self.repository.entry(receipt.occurrence_id).await?)
             .await
     }
+}
+
+// Temporary failure-only diagnostics. No paths, identifiers, content, new SQL,
+// or fallible logging may replace the existing reconciliation error. Stat does
+// not expose native incarnation; matching public FileId cannot prove it.
+enum VerifyReason {
+    ParentIdentity,
+    NativeObservation,
+    RetiredIdentityVisible,
+    ExpectedEntryMissing,
+    FileIdentity,
+    Kind,
+    LinkTarget,
+    Size {
+        expected: u64,
+        actual: u64,
+        file: bool,
+    },
+    MaterializedTemporary,
+}
+
+fn diagnose_verify(reason: VerifyReason) {
+    use std::io::Write;
+
+    let tag = match reason {
+        VerifyReason::ParentIdentity => "parent_identity",
+        VerifyReason::NativeObservation => "native_observation",
+        VerifyReason::RetiredIdentityVisible => "retired_identity_visible",
+        VerifyReason::ExpectedEntryMissing => "expected_entry_missing",
+        VerifyReason::FileIdentity => "file_identity",
+        VerifyReason::Kind => "kind",
+        VerifyReason::LinkTarget => "link_target",
+        VerifyReason::Size { .. } => "size",
+        VerifyReason::MaterializedTemporary => "materialized_temporary",
+    };
+    let mut output = std::io::stderr().lock();
+    let _ = if let VerifyReason::Size {
+        expected,
+        actual,
+        file,
+    } = reason
+    {
+        writeln!(
+            output,
+            "[p16.verify_entry] reason={tag} expected_size={expected} actual_size={actual} file={file} same_file=true same_incarnation=not_observable_from_stat"
+        )
+    } else {
+        writeln!(output, "[p16.verify_entry] reason={tag}")
+    };
 }
 
 // A remote content Put preserves its logical alias and FileId. Catalog reserves
