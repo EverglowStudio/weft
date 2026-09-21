@@ -86,6 +86,20 @@ token releases, remains available while stopping, and never waits on its own
 callback tracker or future OS reclaim. Creating a future, losing an observer,
 a disconnected IPC channel, or a deadline is not completion proof.
 
+A normal `Failed` DTO still invokes `replyHandler(nil, nativeError(error))`.
+Once that block returns, the invocation releases its captures and finishes its
+cleanup before the foreign method returns successfully. This acknowledges
+delivery of the error; the SDK receives the same error and the mutation remains
+rejected. Result-construction, retirement and reclaim failures still throw.
+Rust must require successful DTO fetch/validation, native delivery, retain drain
+and Complete before completing the owned callback successfully; it preserves
+every actual failure and never clears a previously retained session failure.
+The host keeps the original typed catalog outcome with the immutable full Begin
+payload. Only that Rust outcome and its complete rollback/drain/namespace proof
+can authorize controlled obsolete rejection and the subsequent real reverse.
+Swift does not classify errors by code, message or equality. Ordinary SQL and
+publication failures continue through the host's failed Complete result.
+
 If native result construction fails after creating an FSItem, the same locked
 delivery scope invokes `tryReclaim` on that still-undelivered object,
 synchronously retires its Rust ID and removes it from the native map. It replies
@@ -173,6 +187,9 @@ extension, and preserve its artifact hashes and actual observed callbacks:
 | Root lifetime | Probe/bootstrap consume no native token; activation acquires a fresh root token separate from the session-root pin |
 | Two-phase publication | Pause the actual native reply/cleanup; Begin returns SQL DTO while the publisher task remains pending; Complete and task drain follow actual return |
 | Error and drop paths | SQL error reaches the real SDK block, dropped observer retains reply work, duplicate Begin does not rerun SQL, disconnect/deadline never becomes success |
+| Negative reply completion | The real block receives the original mapped error exactly once; release captures and finish current cleanup before the foreign future returns, then drain queued/in-flight retains before Complete with the original Begin. Only successful fetch/validation, native delivery, release and Complete may finish the owned callback successfully. Preserve a pre-existing session error. |
+| Negative reply failure boundaries | Native result/attribute construction, retirement, reclaim, retain drain and Complete failures remain failures, including simultaneous failures and observer drop. A duplicate delivery awaits the same completion without a second block. Generic SQL/publication failures still fail Complete. |
+| Controlled obsolete rejection | Rust must retain the top-level typed `ObsoleteRejected` with completed rollback and exact Begin/ticket/actual. Every accepted attempt must drain; a sticky real failure, mixed Applied/Rejected, or repeat-attempt ABA mismatch prevents recovery. Only the exact syscall `EAGAIN`, all-attempt rejection/drain, unchanged stage/no receipt and actual descriptor namespace pre-state proof allow the subsequent real reverse/recovery. No successful mutation receipt is fabricated. |
 | Process exit | Kill the recorded extension instance, observe its actual OS exit, retain typed ReplyLost, then drain host resources; PID/start/nonce mismatch is not accepted |
 | Identity | Same-incarnation file aliases share a native ID/FSItem; different content incarnations retain the same public FileId and distinct native objects. Ordinary rename affects one occurrence and never retargets an old native ID. |
 | Remote content publication | Keep the original graph02 assertions and timeout: after public SetFile, every realized alias's fresh open returns the new bytes/size with unchanged inode, while the held old FD returns its old bytes/size with the same inode. Each alias requires its real Create and rename-over reply; metadata/cursor advancement alone is insufficient. Ordinary P15 in-place writes retain the incarnation and their established shared-write behavior. |

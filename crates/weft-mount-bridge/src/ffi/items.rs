@@ -48,7 +48,9 @@ fn track_retain(
     // bound for direct Rust callers of synchronous retain/select.
     if state.retains.len() + state.retain_reservations >= MAX_NATIVE_ITEMS {
         let error = capacity();
-        state.reply_failure.get_or_insert(error.clone());
+        state
+            .reply_failure
+            .record(FailureStage::RetainDrain, error.clone());
         return Err(error);
     }
     state.retains.insert(
@@ -102,7 +104,7 @@ impl Inner {
     pub(super) fn release_snapshot(&self, snapshot: &Snapshot) {
         let mut state = lock(&self.state);
         if let Err(error) = release_snapshot(&mut state, snapshot) {
-            state.reply_failure.get_or_insert(error);
+            state.reply_failure.record(FailureStage::RetainDrain, error);
         }
     }
 
@@ -136,7 +138,9 @@ impl Inner {
                             .unwrap_or_else(|_| Err(task_error()));
                         let mut state = lock(&inner.state);
                         if let Err(error) = &result {
-                            state.reply_failure.get_or_insert(error.clone());
+                            state
+                                .reply_failure
+                                .record(FailureStage::RetainDrain, error.clone());
                         }
                         result
                     });
@@ -148,7 +152,7 @@ impl Inner {
                 }
             };
             if let Err(error) = done.await {
-                lock(&self.state).reply_failure.get_or_insert(error.clone());
+                self.record_failure(FailureStage::RetainDrain, &error);
                 return Err(error);
             }
             let mut state = lock(&self.state);

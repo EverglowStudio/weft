@@ -1,5 +1,13 @@
 use std::sync::Arc;
 
+/// Content-only rejection of an exact ordinary file publication callback.
+/// This is not proof that a native reply or syscall has completed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallbackObsoleteReason {
+    SameIncarnationContentChanged,
+    DesiredFileChanged,
+}
+
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum CatalogError {
     #[error("invalid mount identity, name, cursor, or limit")]
@@ -28,6 +36,10 @@ pub enum CatalogError {
     Unsupported,
     #[error("catalog or graph precondition changed")]
     Conflict,
+    /// Returned at the callback boundary only after the transaction rolled back.
+    /// A Rollback containing this cause is fatal, not an obsolete disposition.
+    #[error("publication callback rejected obsolete content: {reason:?}")]
+    ObsoleteRejected { reason: CallbackObsoleteReason },
     #[error("mount catalog capacity reached")]
     Capacity,
     #[error("mount entry registry is closed")]

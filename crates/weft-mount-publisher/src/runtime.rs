@@ -1,10 +1,11 @@
 use crate::{
     CallbackTicket, Direction, Error, Inspector, MountedSession, Progress, Result, Task,
     executor::Executor,
-    gate::Gate,
+    gate::{Gate, obsolete, rejected},
     native::{self, Native},
     planner::{Planner, Tick},
-    publication::Publication,
+    publication::{Publication, TickResult},
+    queue::Completion as CallbackCompletion,
     repository::Repository,
     worker::Worker,
 };
@@ -66,6 +67,7 @@ impl State {
                 .native
                 .clone(),
             gate: gate.clone(),
+            inspector: None,
         })
     }
 }
@@ -171,9 +173,9 @@ impl Publisher {
         self.submit(move |state, repository, gate| round(state, repository, gate).boxed())
     }
 
-    /// Inspect ordinary files against the host's current catalog/writeback
-    /// snapshots. Active publication and staging retain their strict checks.
-    /// A changed sample restarts bounded discovery without advancing its cursor.
+    /// Inspect exact native identities against coherent catalog/writeback
+    /// snapshots, including active File Put. Changed samples yield bounded
+    /// work; obsolete intents must really reverse before being superseded.
     pub fn reconcile_with_inspector(&self, inspector: Inspector) -> Result<Task<Progress>> {
         self.submit(move |state, repository, gate| {
             async move { round_with_inspector(state, repository, gate, Some(&inspector)).await }
@@ -203,11 +205,27 @@ impl Publisher {
         let actual = classify(&ticket, actual)?;
         let lease = self.0.gate.admit(&ticket, &actual)?;
         let repository = self.0.repository.clone();
-        self.0.worker.callback(move || {
+        self.0.worker.callback_owned(move || {
             async move {
-                let result = repository.callback(ticket.operation_id, actual).await;
+                let result = match lease.rejection() {
+                    Ok(Some(reason)) => Err(rejected(reason)),
+                    Ok(None) => repository.callback(ticket.operation_id, actual).await,
+                    Err(error) => Err(error),
+                };
+                let result = lease.record(result);
                 let replied = reply(result.clone()).await;
-                lease.finish(Error::combine(result, replied))
+                if let (Err(error), Ok(())) = (&result, &replied)
+                    && let Some(reason) = obsolete(error)
+                {
+                    return match lease.finish_rejected(reason) {
+                        Ok(()) => CallbackCompletion {
+                            logical: result,
+                            fatal: Ok(()),
+                        },
+                        Err(fatal) => CallbackCompletion::ordinary(Err(fatal)),
+                    };
+                }
+                CallbackCompletion::ordinary(lease.finish(Error::combine(result, replied)))
             }
             .boxed()
         })
@@ -338,12 +356,15 @@ async fn round_inner(
         state.planner = Some(Planner::new(target));
         state.pending = Pending::default();
     }
-    let executor = state.executor(repository, gate)?;
+    let mut executor = state.executor(repository, gate)?;
+    executor.inspector = inspector.cloned();
     while progress.scanned < MAX_WORK_PER_ROUND && progress.published < MAX_PUBLICATIONS_PER_ROUND {
         progress.scanned += 1;
         if let Some(publication) = state.publication.as_mut() {
-            if publication.tick(&executor).await? {
-                progress.published += 1;
+            match publication.tick(&executor).await? {
+                TickResult::Published => progress.published += 1,
+                TickResult::Yield => return Ok(progress),
+                TickResult::Continue => {}
             }
             if publication.done() {
                 state.publication = None;
@@ -477,3 +498,7 @@ mod tests;
 #[cfg(test)]
 #[path = "inspection_tests.rs"]
 mod inspection_tests;
+
+#[cfg(test)]
+#[path = "rejection_tests.rs"]
+mod rejection_tests;

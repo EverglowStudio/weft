@@ -254,9 +254,10 @@ async fn restored_parent_contract(reopen_reverted_parent: bool) {
         publication.schedule(child_stage.clone(), true).unwrap();
         publication
     };
-    let recovery = successor_after_reconcile(&repository, child_stage.clone())
-        .await
-        .unwrap();
+    let recovery =
+        successor_after_reconcile(&repository, child_stage.clone(), OccurrenceId(0), true)
+            .await
+            .unwrap();
     assert!(
         matches!(&recovery, Recovery::Ancestor(stage) if stage.publication.intent == parent_plan)
     );
@@ -269,7 +270,7 @@ async fn restored_parent_contract(reopen_reverted_parent: bool) {
     assert!(parent_path.is_dir() && parent_path.join("child").is_dir());
     assert!(!disk.path().join(&parent_stage.temporary.name).exists());
     assert!(!parent_path.join(&child_stage.temporary.name).exists());
-    let recovery = successor_after_reconcile(&repository, parent_stage)
+    let recovery = successor_after_reconcile(&repository, parent_stage, OccurrenceId(0), true)
         .await
         .unwrap();
     assert!(
@@ -302,7 +303,7 @@ async fn restored_parent_contract(reopen_reverted_parent: bool) {
     ));
     let mut resumed =
         Publication::resume(repository.staging(CHILD_OPERATION.into()).await.unwrap());
-    let recovery = successor_after_reconcile(&repository, child_stage)
+    let recovery = successor_after_reconcile(&repository, child_stage, OccurrenceId(0), true)
         .await
         .unwrap();
     assert!(

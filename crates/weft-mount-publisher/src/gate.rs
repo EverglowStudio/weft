@@ -1,7 +1,33 @@
 use crate::{CallbackTicket, Direction, Error, MAX_CALLBACK_ATTEMPTS, Result};
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
-use weft_mount_catalog::PublicationCallback;
+use weft_mount_catalog::{CallbackObsoleteReason, CatalogError, PublicationCallback};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Disposition {
+    Applied,
+    Rejected(CallbackObsoleteReason),
+}
+
+impl Disposition {
+    pub(crate) fn applied(self) -> Result<()> {
+        match self {
+            Self::Applied => Ok(()),
+            Self::Rejected(reason) => Err(rejected(reason)),
+        }
+    }
+}
+
+pub(crate) fn obsolete(error: &Error) -> Option<CallbackObsoleteReason> {
+    match error {
+        Error::Catalog(CatalogError::ObsoleteRejected { reason }) => Some(*reason),
+        _ => None,
+    }
+}
+
+pub(crate) fn rejected(reason: CallbackObsoleteReason) -> Error {
+    CatalogError::ObsoleteRejected { reason }.into()
+}
 
 struct Call {
     ticket: CallbackTicket,
@@ -10,6 +36,7 @@ struct Call {
     accepted: usize,
     sealed: bool,
     failure: Option<Error>,
+    disposition: Option<Disposition>,
 }
 
 struct State {
@@ -89,6 +116,7 @@ impl Gate {
             accepted: 0,
             sealed: false,
             failure: None,
+            disposition: None,
         });
         Ok(ticket)
     }
@@ -137,7 +165,7 @@ impl Gate {
         Ok(())
     }
 
-    pub(crate) async fn drain(&self, ticket: &CallbackTicket) -> Result<()> {
+    pub(crate) async fn drain(&self, ticket: &CallbackTicket) -> Result<Disposition> {
         let mut changed = self.0.changed.subscribe();
         loop {
             {
@@ -153,7 +181,7 @@ impl Gate {
                             if call.accepted == 0 {
                                 Err(Error::ReplyLost)
                             } else {
-                                Ok(())
+                                call.disposition.ok_or(Error::ReplyLost)
                             }
                         },
                         Err,
@@ -172,34 +200,114 @@ pub(crate) struct CallbackLease {
 }
 
 impl CallbackLease {
-    pub(crate) fn finish<T>(mut self, result: Result<T>) -> Result<T> {
-        self.release(result.as_ref().map(|_| ()).map_err(Clone::clone));
-        result
+    /// The serial callback lane consults this before SQL. Once rejected, every
+    /// already accepted attempt replays that exact verdict even after an ABA.
+    pub(crate) fn rejection(&self) -> Result<Option<CallbackObsoleteReason>> {
+        let state = self.gate.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        let call = state
+            .call
+            .as_ref()
+            .filter(|c| c.ticket == self.ticket)
+            .ok_or(Error::CallbackMismatch)?;
+        if let Some(error) = &call.failure {
+            return Err(error.clone());
+        }
+        Ok(match call.disposition {
+            Some(Disposition::Rejected(reason)) => Some(reason),
+            _ => None,
+        })
     }
 
-    fn release(&mut self, result: Result<()>) {
+    /// Record SQL before publishing its DTO. No later reply can turn an applied
+    /// attempt, a different rejection, or a true failure into all-rejected.
+    pub(crate) fn record<T>(&self, result: Result<T>) -> Result<T> {
         let mut state = self.gate.0.state.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(call) = state.call.as_mut()
+        let call = state
+            .call
+            .as_mut()
+            .filter(|c| c.ticket == self.ticket)
+            .ok_or(Error::CallbackMismatch)?;
+        let disposition = match &result {
+            Ok(_) => Some(Disposition::Applied),
+            Err(error) => match obsolete(error) {
+                Some(reason) => Some(Disposition::Rejected(reason)),
+                None => {
+                    call.failure.get_or_insert(error.clone());
+                    None
+                }
+            },
+        };
+        if let Some(next) = disposition {
+            if call.disposition.is_some_and(|old| old != next) {
+                call.failure.get_or_insert(Error::CallbackMismatch);
+            } else {
+                call.disposition = Some(next);
+            }
+        }
+        match &call.failure {
+            // Reply completion can add Cleanup to the original SQL error.
+            // Preserve that complete causal result while retaining the first
+            // failure in the step. A naked logical marker never masks it.
+            Some(_)
+                if result
+                    .as_ref()
+                    .is_err_and(|error| obsolete(error).is_none()) =>
+            {
+                result
+            }
+            Some(error) => Err(error.clone()),
+            None => result,
+        }
+    }
+
+    /// Only called after the actual negative reply and its owned cleanup return
+    /// Ok. The observer retains the original typed error; the lane retains no
+    /// new failure. A previous failure must reach the Task as well as drain.
+    pub(crate) fn finish_rejected(mut self, reason: CallbackObsoleteReason) -> Result<()> {
+        let checked = match self.rejection() {
+            Ok(Some(saved)) if saved == reason => Ok(()),
+            Ok(_) => Err(Error::CallbackMismatch),
+            Err(error) => Err(error),
+        };
+        self.release(checked)
+    }
+
+    pub(crate) fn finish<T>(mut self, result: Result<T>) -> Result<T> {
+        let result = self.record(result);
+        let released = self.release(result.as_ref().map(|_| ()).map_err(Clone::clone));
+        match result {
+            Ok(value) => released.map(|()| value),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn release(&mut self, result: Result<()>) -> Result<()> {
+        let mut state = self.gate.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        let outcome = if let Some(call) = state.call.as_mut()
             && call.ticket == self.ticket
         {
             call.active -= 1;
             if let Err(error) = result {
                 call.failure.get_or_insert(error);
             }
-        }
+            call.failure.clone().map_or(Ok(()), Err)
+        } else {
+            Err(Error::CallbackMismatch)
+        };
         self.finished = true;
         drop(state);
         self.gate
             .0
             .changed
             .send_modify(|revision| *revision = revision.wrapping_add(1));
+        outcome
     }
 }
 
 impl Drop for CallbackLease {
     fn drop(&mut self) {
         if !self.finished {
-            self.release(Err(Error::ReplyLost));
+            let _ = self.release(Err(Error::ReplyLost));
         }
     }
 }

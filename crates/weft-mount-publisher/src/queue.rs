@@ -8,6 +8,20 @@ use tokio::sync::{mpsc, oneshot};
 
 type Work = Box<dyn FnOnce() -> BoxFuture<'static, Result<()>> + Send>;
 
+/// Only the callback owner can acknowledge a logical rejection after reply
+/// cleanup. The generic queue never classifies catalog errors as recoverable.
+pub(crate) struct Completion<T> {
+    pub logical: Result<T>,
+    pub fatal: Result<()>,
+}
+
+impl<T> Completion<T> {
+    pub(crate) fn ordinary(logical: Result<T>) -> Self {
+        let fatal = logical.as_ref().map(|_| ()).map_err(Clone::clone);
+        Self { logical, fatal }
+    }
+}
+
 struct Inner {
     admission: Mutex<Option<mpsc::Sender<Work>>>,
     done: Shared<BoxFuture<'static, Result<()>>>,
@@ -34,6 +48,14 @@ impl Queue {
         T: Send + 'static,
         F: FnOnce() -> BoxFuture<'static, Result<T>> + Send + 'static,
     {
+        self.submit_owned(move || async move { Completion::ordinary(work().await) }.boxed())
+    }
+
+    pub(crate) fn submit_owned<T, F>(&self, work: F) -> Result<Task<T>>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> BoxFuture<'static, Completion<T>> + Send + 'static,
+    {
         let (reply, receive) = oneshot::channel();
         let work: Work = Box::new(move || {
             async move {
@@ -41,11 +63,10 @@ impl Queue {
                 // Join also turns a task panic into a retained close failure.
                 let result = match tokio::spawn(async move { work().await }).await {
                     Ok(result) => result,
-                    Err(error) => Err(Error::from(error)),
+                    Err(error) => Completion::ordinary(Err(Error::from(error))),
                 };
-                let outcome = result.as_ref().map(|_| ()).map_err(Clone::clone);
-                let _ = reply.send(result);
-                outcome
+                let _ = reply.send(result.logical);
+                result.fatal
             }
             .boxed()
         });

@@ -13,6 +13,7 @@ use std::{
 };
 use tokio::sync::{Notify, oneshot};
 
+mod completion;
 mod incarnations;
 
 const TOKEN: &str = "mount-contract-token-0123456789abcdef";
@@ -110,6 +111,9 @@ struct Fixture {
     drained: Arc<AtomicUsize>,
     changed: Arc<Notify>,
     complete_unavailable: AtomicBool,
+    // The fixture's final host control result, independent of native delivery.
+    // It does not manufacture catalog rollback or publisher rejection proof.
+    complete_error: Mutex<Option<MountError>>,
     native_pins: Mutex<BTreeMap<String, (ItemIdentity, u64)>>,
     reclaimed: Mutex<Vec<ReclaimRequest>>,
     reclaim_gate: Mutex<Option<ReclaimGate>>,
@@ -141,6 +145,7 @@ impl Fixture {
             drained: Arc::new(AtomicUsize::new(0)),
             changed: Arc::new(Notify::new()),
             complete_unavailable: AtomicBool::new(false),
+            complete_error: Mutex::new(None),
             native_pins: Mutex::new(native_pins),
             reclaimed: Mutex::new(Vec::new()),
             reclaim_gate: Mutex::new(None),
@@ -271,9 +276,15 @@ impl MountService for Fixture {
                     "wrong Complete payload",
                 ));
             }
+            let completed = self
+                .complete_error
+                .lock()
+                .unwrap()
+                .clone()
+                .map_or(Ok(()), Err);
             if let Some(previous) = &slot.outcome {
                 return if previous == &request.outcome {
-                    Ok(())
+                    completed
                 } else {
                     Err(MountError::new(
                         FailureCode::Conflict,
@@ -284,7 +295,7 @@ impl MountService for Fixture {
             self.completes.fetch_add(1, Ordering::SeqCst);
             slot.outcome = Some(request.outcome.clone());
             slot.sender.take().unwrap().send(request.outcome).unwrap();
-            Ok(())
+            completed
         }
         .boxed()
     }

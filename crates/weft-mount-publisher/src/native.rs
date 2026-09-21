@@ -26,6 +26,7 @@ struct Root {
 #[derive(Clone)]
 pub(crate) struct Native(Arc<Root>);
 
+#[derive(Clone)]
 pub(crate) struct Directory {
     root: Arc<Root>,
     file: Arc<File>,

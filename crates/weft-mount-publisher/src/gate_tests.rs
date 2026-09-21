@@ -1,6 +1,114 @@
 use super::*;
 use weft_mount_catalog::{FileId, OccurrenceId};
 
+#[tokio::test]
+async fn rejection_is_sticky_for_every_attempt_and_requires_every_acknowledgement() {
+    let gate = Gate::new();
+    gate.session(Some("rejection-session".into())).unwrap();
+    let expected = rename();
+    let ticket = gate.arm("operation", expected.clone()).unwrap();
+    let leases: Vec<_> = (0..MAX_CALLBACK_ATTEMPTS)
+        .map(|_| gate.admit(&ticket, &expected).unwrap())
+        .collect();
+    let reason = CallbackObsoleteReason::DesiredFileChanged;
+    assert_eq!(
+        obsolete(
+            &leases[0]
+                .record(Err::<(), _>(rejected(reason)))
+                .unwrap_err()
+        ),
+        Some(reason)
+    );
+    gate.seal(&ticket).unwrap();
+    let mut drain = Box::pin(gate.drain(&ticket));
+    for lease in leases {
+        assert!(futures::poll!(&mut drain).is_pending());
+        assert_eq!(lease.rejection().unwrap(), Some(reason));
+        lease.finish_rejected(reason).unwrap();
+    }
+    assert_eq!(drain.await.unwrap(), Disposition::Rejected(reason));
+    let next = gate.arm("operation", expected.clone()).unwrap();
+    assert!(matches!(
+        gate.admit(&ticket, &expected),
+        Err(Error::CallbackMismatch)
+    ));
+    let fresh = gate.admit(&next, &expected).unwrap();
+    assert_eq!(fresh.rejection().unwrap(), None);
+    fresh.finish(Ok(())).unwrap();
+    gate.seal(&next).unwrap();
+    assert_eq!(gate.drain(&next).await.unwrap(), Disposition::Applied);
+}
+
+#[tokio::test]
+async fn mixed_or_dropped_attempts_reach_both_task_result_and_step_failure() {
+    for mixed in [true, false] {
+        let gate = Gate::new();
+        gate.session(Some("session".into())).unwrap();
+        let expected = rename();
+        let ticket = gate.arm("operation", expected.clone()).unwrap();
+        let first = gate.admit(&ticket, &expected).unwrap();
+        let second = gate.admit(&ticket, &expected).unwrap();
+        let reason = CallbackObsoleteReason::DesiredFileChanged;
+        first.record(Err::<(), _>(rejected(reason))).unwrap_err();
+        if mixed {
+            assert!(matches!(
+                second.finish(Ok(())),
+                Err(Error::CallbackMismatch)
+            ));
+        } else {
+            drop(second);
+        }
+        let error = first.finish_rejected(reason).unwrap_err();
+        assert!(
+            obsolete(&error).is_none(),
+            "B must not acknowledge a naked marker"
+        );
+        gate.seal(&ticket).unwrap();
+        assert!(gate.drain(&ticket).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn nested_rejection_and_reply_failure_never_become_control_results() {
+    let gate = Gate::new();
+    gate.session(Some("session".into())).unwrap();
+    let expected = rename();
+    let ticket = gate.arm("operation", expected.clone()).unwrap();
+    let lease = gate.admit(&ticket, &expected).unwrap();
+    let wrapped = Error::combine(
+        Err::<(), _>(rejected(CallbackObsoleteReason::DesiredFileChanged)),
+        Err(Error::ReplyLost),
+    );
+    let error = lease.finish(wrapped).unwrap_err();
+    assert!(matches!(error, Error::Cleanup { .. }));
+    assert_eq!(obsolete(&error), None);
+    gate.seal(&ticket).unwrap();
+    assert!(matches!(
+        gate.drain(&ticket).await,
+        Err(Error::Cleanup { .. })
+    ));
+    let ticket = gate.arm("rollback-operation", expected.clone()).unwrap();
+    let lease = gate.admit(&ticket, &expected).unwrap();
+    let rollback = Error::Catalog(CatalogError::Rollback {
+        primary: Box::new(CatalogError::ObsoleteRejected {
+            reason: CallbackObsoleteReason::DesiredFileChanged,
+        }),
+        rollback: Arc::new(weft_storage::sea_orm::DbErr::Custom(
+            "rollback failed".into(),
+        )),
+    });
+    assert_eq!(obsolete(&rollback), None);
+    assert!(matches!(
+        lease.finish(Err::<(), _>(rollback)),
+        Err(Error::Catalog(CatalogError::Rollback { .. }))
+    ));
+    gate.seal(&ticket).unwrap();
+    assert!(matches!(
+        gate.drain(&ticket).await,
+        Err(Error::Catalog(CatalogError::Rollback { .. }))
+    ));
+}
+
 fn rename() -> PublicationCallback {
     PublicationCallback::Rename {
         file_id: FileId(3),

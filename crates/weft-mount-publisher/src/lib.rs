@@ -12,6 +12,7 @@ mod repository;
 mod runtime;
 mod task;
 mod types;
+mod verification;
 mod worker;
 
 pub use error::{Error, Result};

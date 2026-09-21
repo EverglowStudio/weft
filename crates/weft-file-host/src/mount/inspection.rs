@@ -33,10 +33,22 @@ impl Inner {
         // gate. In particular, close cannot remove its handle here and leave us
         // sampling the old catalog while its real P15 seal is still in flight.
         let _order = self.snapshots.lock().await;
-        let entry = self
+        let row = self
             .catalog
             .get(&self.options.catalog.mount_id, occurrence)
             .await?;
+        // Retained temporary rows may carry the original publication payload.
+        // Resolve that exact incarnation through the same authoritative path
+        // as native attributes before overlaying its owned P15 writer.
+        let entry = self
+            .catalog
+            .attributes_native(
+                &self.options.catalog.mount_id,
+                occurrence,
+                row.native_incarnation,
+            )
+            .await?
+            .entry;
         let file = entry.file.as_ref().ok_or(Error::Conflict)?;
         if entry.kind != EntryKind::File {
             return Err(Error::Conflict);

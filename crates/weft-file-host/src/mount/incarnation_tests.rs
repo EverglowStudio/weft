@@ -525,6 +525,116 @@ async fn exact_reclaim_cannot_release_another_incarnation_or_its_open_reader() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inspection_samples_applied_incarnation_with_a_retained_temporary_writer() {
+    let f = Fixture::new().await;
+    f.remote(NEW).await;
+    let (native, _) = f.replace(f.first.entry.occurrence_id).await;
+    f.replace(f.alias.entry.occurrence_id).await;
+    let occurrence = catalog::OccurrenceId(f.first.entry.occurrence_id);
+    let temporary = catalog::OccurrenceId(native.entry.occurrence_id);
+    assert_ne!(occurrence, temporary);
+    let writer = f.open(&native, wire::OpenMode::Write).await;
+    f.mount
+        .truncate(wire::TruncateRequest {
+            handle: writer.clone(),
+            operation_id: id(),
+            size: 0,
+        })
+        .await
+        .unwrap();
+    f.mount
+        .write(wire::WriteRequest {
+            handle: writer.clone(),
+            operation_id: id(),
+            offset: 0,
+            data: LOCAL.to_vec(),
+        })
+        .await
+        .unwrap();
+    let dirty = f.mount.inner.inspect_snapshot(occurrence).await.unwrap();
+    assert_eq!(dirty.entry.occurrence_id, occurrence);
+    assert_eq!(dirty.entry.native_incarnation, native.native_incarnation);
+    assert!(dirty.entry.present);
+    assert_eq!(dirty.entry.file.as_ref().unwrap().size, NEW.len() as u64);
+    assert_eq!(dirty.size, LOCAL.len() as u64);
+    assert_eq!(dirty.write_revision.unwrap().session_id, writer.handle_id);
+    f.close(writer).await;
+    let sealed = f.mount.inner.inspect_snapshot(occurrence).await.unwrap();
+    assert_eq!(sealed.entry.file.as_ref().unwrap().size, LOCAL.len() as u64);
+    assert_eq!(sealed.size, LOCAL.len() as u64);
+    assert!(sealed.write_revision.is_none());
+    assert_eq!(
+        sealed.entry,
+        f.mount
+            .inner
+            .catalog
+            .attributes_native(&f.session.mount_id, occurrence, native.native_incarnation,)
+            .await
+            .unwrap()
+            .entry
+    );
+    // P16's occurrence-only inspector must not invent an incarnation for a
+    // consumed temporary row. Native access still has its exact retained ID.
+    assert!(matches!(
+        f.mount.inner.inspect_snapshot(temporary).await,
+        Err(crate::Error::Catalog(catalog::CatalogError::NotFound))
+    ));
+    let retained = f.mount.get(target(&f.session, &native)).await.unwrap();
+    assert!(!retained.entry.present);
+    assert_eq!(retained.attributes.size, LOCAL.len() as u64);
+    let old = f.mount.get(target(&f.session, &f.first)).await.unwrap();
+    assert_eq!(old.native_incarnation, f.first.native_incarnation);
+    assert_eq!(old.attributes.size, OLD.len() as u64);
+
+    f.remote(OLD).await;
+    let (next, _) = f.replace(f.first.entry.occurrence_id).await;
+    f.replace(f.alias.entry.occurrence_id).await;
+    let current_writer = f.open(&next, wire::OpenMode::Write).await;
+    f.mount
+        .write(wire::WriteRequest {
+            handle: current_writer.clone(),
+            operation_id: id(),
+            offset: 0,
+            data: NEW.to_vec(),
+        })
+        .await
+        .unwrap();
+    let newer_dirty = f.mount.inner.inspect_snapshot(occurrence).await.unwrap();
+    assert_eq!(
+        newer_dirty.entry.native_incarnation,
+        next.native_incarnation
+    );
+    assert_eq!(newer_dirty.size, NEW.len() as u64);
+    assert_eq!(
+        newer_dirty.write_revision.unwrap().session_id,
+        current_writer.handle_id
+    );
+    f.close(current_writer).await;
+    let current = f.mount.inner.inspect_snapshot(occurrence).await.unwrap();
+    assert_ne!(
+        current.entry.native_incarnation,
+        sealed.entry.native_incarnation
+    );
+    assert_eq!(current.size, NEW.len() as u64);
+    assert_eq!(
+        current.entry,
+        f.mount
+            .inner
+            .catalog
+            .attributes_native(&f.session.mount_id, occurrence, next.native_incarnation,)
+            .await
+            .unwrap()
+            .entry
+    );
+    let retired = f.mount.get(target(&f.session, &native)).await.unwrap();
+    assert_eq!(retired.native_incarnation, native.native_incarnation);
+    assert_eq!(retired.entry.file, retained.entry.file);
+    assert_eq!(retired.attributes.size, LOCAL.len() as u64);
+    assert!(f.mount.inner.snapshots.try_lock().is_ok());
+    f.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_reply_ids_share_the_step_without_holding_data_gate_across_native_completion() {
     use std::sync::atomic::Ordering;
     use std::time::Duration;

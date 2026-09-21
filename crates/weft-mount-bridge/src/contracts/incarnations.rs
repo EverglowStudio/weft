@@ -510,7 +510,9 @@ async fn callback_wrong_source_or_over_incarnation_replies_failure_and_drains_it
             }
         ));
         assert_eq!(fixture.completes.load(Ordering::SeqCst), 0);
-        exit.send(Err(error.clone())).unwrap();
+        // The negative block completed correctly. The invalid fetched native
+        // binding must still fail the task, Complete and session independently.
+        exit.send(Ok(())).unwrap();
         assert_eq!(task.wait().await, Err(error.clone()));
         fixture.await_drained(1).await;
         assert_eq!(native.calls.load(Ordering::SeqCst), 1);

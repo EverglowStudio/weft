@@ -151,7 +151,7 @@ implementing `weft_mount_bridge::MountService`. Options contain the existing
 optional existing authenticated core Client for remote fixed versions.
 There is no mount CLI in this crate.
 
-Initialization installs the catalog's schema 4 and P15's schema explicitly.
+Initialization installs the catalog's schema 5 and P15's schema explicitly.
 Existing opens require both schemas and the private `mount-cache/format` and
 `mount-dirty/owner.json` markers. Older schemas, missing directories and missing
 markers fail without repair. P15 opens against the same Store pool used by
@@ -242,6 +242,15 @@ without advancing the old cursor. Stable size, identity, kind and link-target
 mismatches remain errors, and publication/staging checks remain strict.
 Inspection errors keep their real typed source and the existing first-error
 close behavior. No extra dirty state, reader or global wait-for-clean is added.
+
+Under that same gate the inspector first reads the occurrence's applied row,
+then calls `attributes_native` for that exact row's incarnation before sampling
+its writer. This is the same content resolver used by native attributes. An
+applied occurrence is sampled in its row's incarnation; a retained native
+temporary may own that same generation's writer. A consumed temporary with no
+applied row remains NotFound for this occurrence-only inspector, while exact
+native queries can still read its history. Another incarnation's writer cannot
+supply the sample's size or durable revision. The gate still ends before native stat.
 
 There are at most 32 admitted ordinary operations, 128 active handles and 128
 completed handle receipts. Closed handle receipts can be evicted; client UUIDs
@@ -346,6 +355,33 @@ joins that owned result. The P16 Gate lease therefore lasts through actual
 native completion, not merely SQL commit. Ordinary writes/attributes are never
 classified by matching an active FileId.
 
+`NativeReplyOutcome::Replied` confirms that a real positive **or negative**
+native block returned and its captures/retains finished cleanup. It does not
+mean SQL or namespace publication succeeded. C returns native success after
+delivering an ordinary Failed DTO; real SDK construction, retirement or reclaim
+failures still fail. A acknowledges an owned Failed delivery only when Begin,
+native reply, retain drain and Complete all succeed, preserving every real
+failure and any earlier session failure. This uses the existing wire shape.
+
+Before exposing a Failed DTO, B binds only a top-level catalog
+`ObsoleteRejected { reason }` to the slot's immutable full Begin. The catalog
+emits this classification only after successful SQL rollback; its reasons are
+`SameIncarnationContentChanged` and `DesiredFileChanged`. After the actual owned
+P16 Task returns, the same top-level reason plus that slot's Replied outcome
+allows Complete to acknowledge delivery. The logical SQL rejection still
+belongs to P16. B never unwraps Rollback/Cleanup, infers success from equal wire
+errors, or treats a generic Conflict as obsolete. CompleteFailed always retains
+the real native failure. Existing first failures and admission stops are never
+cleared by a later delivered rejection.
+
+P16 owns the separate whole-step decision: every accepted attempt must retain
+the same rejection without an Applied attempt, real reply/drain failures must
+remain fatal, the actual syscall must return EAGAIN, and the durable phase,
+absence of a receipt and descriptor namespace must prove no installation.
+Only then may it reverse and reconcile the obsolete intent. A Complete ACK is
+not that proof or a publication receipt. Sticky retry/ABA/mixed-attempt handling
+stays in P16's existing Gate, not in this host's replay registry.
+
 The registry bounds active replies at 64 and completed replay slots at 128,
 with 64 Begin observers and an independent 64 Complete observers. Incomplete
 slots are never evicted. A completed slot is evictable only after its P16 ticket
@@ -421,6 +457,19 @@ typed SQL failures. P16's separate low-level contracts compare against actual
 local filesystem stat results and check bounded cursor-preserving retries;
 they do not emulate or establish an FSKit mount.
 
+The additional exact-incarnation inspection contract covers an applied alias
+whose writer is owned by a retained temporary, a later generation's dirty and
+sealed writes, fixed old native attributes, and the NotFound boundary for a
+consumed temporary without an applied row. Six `mount::callbacks::tests::rejection_tests` use real
+catalog transactions with the private production reply handler, turn, registry
+and completion classifier: both obsolete reasons, dropped observers, exact
+replay, an independently completed second attempt, ordinary query/reclaim,
+negative reply plus a real reclaim failure, generic SQL Conflict, equal wire
+errors, and preserved nested/previous failures. Typed carrier checks do not
+pretend to inject a database rollback failure. These are composition contracts;
+P16's actual Gate/Task, sticky ABA/mixed attempts and mounted EAGAIN/namespace
+proof require its own contracts and the unchanged central graph fixture.
+
 Close timestamp contracts use real SQLite/CAS/P15 state to distinguish a
 zero-operation session from same-byte writes and same-size truncates. They
 check a shared writer whose last resource belongs to a read handle, fixed old
@@ -428,14 +477,16 @@ readers, repeated close, and explicit mtime after a mutation. Publication and
 its catalog revision still complete while close preserves the existing time
 attributes. These contracts do not establish TextEdit save acceptance.
 
-Integrate the P16 published source, D's schema-4 catalog/touch-file bundle and
-A's token-enabled bridge, plus the P16 inspection hook delta, before verifying
-this crate. The parent resolves workspace membership/lock once; this worker
+Integrate D's schema-5 incarnation catalog and typed obsolete rejection, P16's
+inspection/rejection envelope, and A/C's negative-reply completion changes before
+verifying this delta. The public wire shape is unchanged. The parent resolves
+workspace membership/lock once; this worker
 changed neither. Use its single
 shared target, with no concurrent worktree builds:
 
 ```sh
-CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked --offline -p weft-file-host --lib mount::callback_tests::close_tests -- --test-threads=1
+CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked --offline -p weft-file-host --lib mount::callbacks::tests::rejection_tests -- --test-threads=1
+CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked --offline -p weft-file-host --lib mount::callbacks::tests::incarnation_tests::inspection_samples_applied_incarnation_with_a_retained_temporary_writer -- --exact --test-threads=1
 CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked --offline -p weft-mount-publisher --lib -- --test-threads=1
 CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked --offline -p weft-file-host --lib mount:: -- --test-threads=1
 CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked --offline -p weft-file-host --test mount_contract -- --test-threads=1

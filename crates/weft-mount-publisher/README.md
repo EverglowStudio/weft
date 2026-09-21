@@ -5,12 +5,13 @@ filesystem. P13 owns every intent, stage, identity, receipt and cursor. Preparat
 is not visibility; a syscall result is not a catalog receipt; a delivered SQL
 result is not native reply drain.
 
-The P18 content-incarnation repair is a source-only delta over central Weft
-`1d2a1a947bee0ba9ea9fae60f0c207c0f8830326`, including its existing
-`reconcile_with_inspector` repair. It requires the matching catalog incarnation
-candidate and P18 host/bridge changes. No build, test run, or production mount
-validation of this delta has been performed in its source worktree. Historical
-P16 module evidence remains separate from production FSKit acceptance.
+The current P18 obsolete-publication repair is a source-only delta over central
+`5d91172bc96f7a778a742b1dfec72902906eaf3b`. It inherits the integrated incarnation
+and Move identity repairs and removes the temporary verify diagnostics. It
+requires the matching catalog ObsoleteRejected, host slot/Inspector and native
+negative-reply completion changes. No build, test run or production mount
+validation of this candidate has been performed in its source worktree.
+Historical P16/module and graph reports remain separate evidence.
 
 ## Public entry points
 
@@ -22,7 +23,7 @@ Accepted initialization remains owned if the caller drops its future.
 | --- | --- |
 | `attach(PathBuf) -> Result<Task<MountedSession>>` | After a real host mount, open its root without following symlinks and verify the catalog root inode/type. Return a new session UUID for the authenticated callback bridge. A matching inode alone does not prove a real mount. |
 | `reconcile() -> Result<Task<Progress>>` | One bounded round. Continue while `more && mounted`; also wake after organization changes and actual directory enumeration. |
-| `reconcile_with_inspector(Inspector) -> Result<Task<Progress>>` | Use the host's coherent applied file and optional durable dirty revision only for ordinary planner inspection. Active publication and staging retain their strict verification. |
+| `reconcile_with_inspector(Inspector) -> Result<Task<Progress>>` | Use coherent exact-identity samples around real stat for planner inspection and active ordinary File Put. Changed samples yield; obsolete intents reverse before replacement. SQL intent fences remain strict. |
 | `callback_ticket(session, operation) -> Result<CallbackTicket>` | Capture session/op/step/direction at native handler entry. Parse the operation and slot with catalog's `temporary_operation`; never infer it from a matching inode. |
 | `callback(ticket, actual, reply) -> Result<Task<PublicationCallbackResult>>` | Own callback SQL and native reply completion on the separate callback lane. The exact generic signature is in `src/runtime.rs`. |
 | `supersede(operation, replacement) -> Result<Task<StagedPublication>>` | Join existing work, inspect durable phase, physically reverse a pre-install temporary object if needed, verify namespace and then link the replacement intent. Installed Reproject cannot supersede. |
@@ -338,8 +339,8 @@ older P04 mount reports cannot substitute for these production checks.
 
 ## Graph03 Move identity guard: source contracts
 
-This follow-up changes only contract sources and this README. All production
-publisher files remain byte-for-byte identical to
+That historical follow-up changed only contract sources and this README. Its production
+publisher files remained byte-for-byte identical to
 `e573329cae36911d59fc1ea7f11fe4e4897ab729`, including the content-incarnation repair,
 Inspector, strict stage verification, callback lanes and admission budgets.
 
@@ -399,3 +400,83 @@ The original mounted graph remains the production acceptance boundary. This
 delta neither expands simultaneous remote-content/path-change support nor
 changes the already-integrated content-incarnation implementation. It does not
 establish complete P18 acceptance.
+
+## Graph04/05 obsolete ordinary File Put: source candidate
+
+The active oracle samples the exact occurrence before and after descriptor-based
+stat. Occurrence, FileId, incarnation, canonical Item, parent, name, kind,
+presence, edge and link target remain fixed. The complete samples include file,
+content/row revision and optional P15 session/durable revision. Equal samples
+still require the actual size; a stable missing entry, wrong identity or size is
+fatal. Changed samples return a bounded Resample without cursor progress. Dirty
+size alone can be Ready while the original SQL file remains unchanged. A sealed
+file or changed graph intent is Obsolete; the sampled file never rewrites the
+old intent or authorizes its forward SQL. This runs before the first arm and
+after actual Create/Rename drain before the Materialized terminal arm, including
+direct Materialized recovery. Restored and applied files use coherent sampling
+with exact identity fences too. Installed/Applied objects are never reversed.
+
+The last sample cannot prevent a later SQL race. Only catalog's top-level
+`ObsoleteRejected { reason }`, emitted after successful full rollback, enters the
+private callback control path. Rollback/Cleanup wrappers, generic Conflict and
+all other errors remain fatal. Gate records every accepted attempt for the full
+immutable ticket and operands, replays a sticky rejection without re-running SQL
+after an ABA, and forbids mixed Applied/Rejected results. The public callback
+signature is unchanged: after a genuine negative reply and owned cleanup return
+Ok, its Task still reports the original typed rejection to the host, while a
+private envelope prevents only that acknowledged result from poisoning lane
+close. Existing Gate failures also reach the Task; they are never cleared.
+
+The executor requires the joined namespace syscall's exact EAGAIN, all admitted
+attempts rejected and drained, unchanged durable pre-phase with no receipt, and
+unchanged names through the retained parent descriptors. It also checks exact
+catalog occurrences/incarnations and the old destination or its absence; stat
+alone cannot distinguish generations sharing a public inode. Only this entire
+combination becomes Obsolete. A successful syscall plus rejection, an unrelated
+I/O error, late/mismatched attempt, mixed outcome, unknown reply, native failure,
+retain/reclaim failure or failed completion cannot take this path. The host and
+bridge still retain their own close responsibility. No wire code/message or
+error-string comparison establishes recovery.
+
+Obsolete uses the existing real reverse/drain and supersede path. A source-less
+alias first reads canonical current through `file(FileId)`, comparing the complete
+ItemFile, not size or a historical alias. When graph content differs, a bounded
+realized page selects a present, bound, non-temporary, same-path file and
+`validate_native` proves that exact incarnation is current. Its ordinary content
+replacement must actually finish before the pending source-less successor is
+prepared. Recovery reuses an existing dependency and re-reads fresh desired and
+canonical current afterwards; a receipt is not permanent proof of currentness.
+No legal current source means pending plus typed failure, not repeated blind ID
+allocation. Existing frame, page, callback, round and durable pending budgets are
+unchanged. Mixed remote content plus parent/name change remains unsupported.
+
+Fourteen additional contracts are provided, unexecuted in this worktree:
+
+- Active Ready/Resample/Obsolete, equal-size dirty revision changes and strict
+  identity/missing/size failures use real local stat with explicit sample
+  fixtures. Full P15 session/host serialization is covered by the host contracts.
+- Real Owner/SQLite callback rejection, delayed reply, observer drop, graph ABA,
+  repeat close/reopen, generic SQL failure and negative-reply cleanup failures
+  exercise the production callback lane. Admission is controlled; these tests do
+  not claim a mounted native reply or a kernel-generated namespace EAGAIN.
+- Gate contracts cover all 16 attempts, stale tickets, mixed/dropped attempts and
+  nested failure retention. Executor contracts classify exact errno and use
+  actual descriptor-relative rename/create to reject a changed namespace.
+- Real P15 catalog hook plus SetFile/Ready, disk reverse, SQL reopen, canonical
+  content dependency, pending reuse, successor receipt and late-callback checks
+  cover both same-incarnation seal and subsequent remote content. Ordinary-disk
+  hardlinks in these fixtures do not prove FSKit's multi-alias Create behavior.
+
+After assembling the matching catalog, host, bridge and Swift candidates, central
+must run the full publisher library and strict Clippy with its existing target:
+
+```sh
+CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked --offline -p weft-mount-publisher --lib
+CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo clippy --locked --offline -p weft-mount-publisher --all-targets -- -D warnings
+```
+
+The independent `.artifacts/p18-obsolete-recovery-01/` bundle contains exact new
+test filters, previous/new complete snapshots and a guarded central patch. The
+original production graph, inode assertions and 25-second budget remain required.
+No historical graph04/05/06 result is reclassified as passing, and this source
+candidate does not establish complete P18 acceptance.

@@ -3,7 +3,7 @@ use crate::{Error, Result};
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -26,9 +26,34 @@ struct Reply {
 struct Slot {
     begin: wire::BeginCallbackRequest,
     delivery: watch::Sender<Option<wire::CallbackDelivery>>,
+    // Only the original, top-level SQL result can establish this proof. It is
+    // fixed before delivery and belongs to this exact immutable Begin payload.
+    obsolete: OnceLock<catalog::CallbackObsoleteReason>,
     reply: Mutex<Reply>,
     drained: AtomicBool,
     done: watch::Sender<Option<Result<()>>>,
+}
+
+impl Slot {
+    fn completion_result(&self, result: publisher::Result<()>) -> Result<()> {
+        // Called only after the owned publisher Task has actually returned.
+        // Replied confirms both positive and negative native reply delivery,
+        // including retain cleanup; it never implies SQL/namespace success.
+        if let Err(publisher::Error::Catalog(catalog::CatalogError::ObsoleteRejected { reason })) =
+            &result
+            && self.obsolete.get() == Some(reason)
+            && matches!(
+                self.reply.lock().expect("native reply").outcome,
+                Some(wire::NativeReplyOutcome::Replied)
+            )
+        {
+            return Ok(());
+        }
+        // In particular, do not peel Cleanup/Rollback or compare wire errors.
+        // P16 separately proves all attempts rejected, EAGAIN and no install
+        // before it can reverse/reconcile this logical rejection.
+        result.map_err(Error::from)
+    }
 }
 
 struct State {
@@ -122,6 +147,7 @@ impl Registry {
         let slot = Arc::new(Slot {
             begin,
             delivery: watch::channel(None).0,
+            obsolete: OnceLock::new(),
             reply: Mutex::new(Reply {
                 outcome: None,
                 sender: Some(sender),
@@ -286,7 +312,7 @@ impl Inner {
                 });
             let completed = slot.clone();
             let result = match result {
-                Ok(task) => task.wait().await.map(|_| ()).map_err(Error::from),
+                Ok(task) => completed.completion_result(task.wait().await.map(|_| ())),
                 Err(error) => {
                     // No callback was admitted. There is no native SQL result
                     // to wait for; make rejection replayable without a second lane.
@@ -325,6 +351,11 @@ impl Inner {
         result: publisher::Result<catalog::PublicationCallbackResult>,
     ) -> publisher::Result<()> {
         let mut order = order;
+        if let Err(publisher::Error::Catalog(catalog::CatalogError::ObsoleteRejected { reason })) =
+            &result
+        {
+            delivery.obsolete.get_or_init(|| *reason);
+        }
         let (dto, conversion) = match result {
             Ok(result) => match self
                 .callback_delivery(&delivery.begin.actual, result, &mut order)

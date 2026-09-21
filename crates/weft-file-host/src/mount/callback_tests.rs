@@ -18,6 +18,10 @@ mod incarnation_tests;
 mod inspection_tests;
 
 #[cfg(target_os = "macos")]
+#[path = "rejection_tests.rs"]
+mod rejection_tests;
+
+#[cfg(target_os = "macos")]
 #[path = "unmount_tests.rs"]
 mod unmount_tests;
 

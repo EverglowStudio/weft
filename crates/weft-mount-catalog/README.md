@@ -1,19 +1,71 @@
 # Native graph mount catalog (P18 candidate)
 
-The schema-5 native incarnation baseline was published as Weft
-`e573329cae36911d59fc1ea7f11fe4e4897ab729`, with 57 catalog contracts passing
-centrally. This source-only delta addresses the later production graph03 Move
-identity failure: fresh lookup/page could allocate a destination before the OS
-publisher moved the existing occurrence. Three new contracts (60 distinct total)
-have **not** been built or run by this worker. The baseline results, historical
-freezes and P16 reports are preserved; they do not validate this new delta or
-replace production mounted verification.
+The schema-5 incarnation and Move-identity baseline was published as Weft
+`8c99b688451b20ee3859ab8764fb66a0557d90ff`, with 60 catalog contracts and strict
+Clippy passing centrally. This source-only delta adds exact content-obsolete
+callback rejection for the later graph04/05 failures. Eight new contracts
+(68 distinct total) have **not** been built or run by this worker. The original
+60 remain, with one necessary assertion changed from generic Conflict to the
+precise same-incarnation rejection; its reversal, old-reader and timeout checks
+are unchanged. Historical freezes and reports remain unchanged. Module evidence
+does not replace the pending production mounted verification.
 
 The crate projects existing P10 Folder/File Items and Entry edges into lazily
 realized paths. It stores a node-local applied catalog, durable publication
 intents and idempotent receipts on the existing platform Store connection. It
 does not mount a filesystem, serialize document bodies, read media bytes, own a
 storage actor, or run background work. P16 supplies the actual OS publisher.
+
+## Content-obsolete callback rejection
+
+`CatalogError::ObsoleteRejected { reason: CallbackObsoleteReason }` is limited to
+ordinary Single File Put forward callbacks: the Reserved first callback and the
+Materialized terminal callback. The reason is either
+`SameIncarnationContentChanged` or `DesiredFileChanged` (Clone, Copy, Debug,
+PartialEq, Eq). Public methods, callback/staging DTOs and schema 5 are unchanged.
+
+The callback first matches the frozen actual operands, including exact native
+incarnations and paired over identity. Existing phase, scope, epoch, ancestry,
+namespace and destination checks must all pass before rejection, and before the
+first SQL write. Same-incarnation change requires the same complete Entry apart
+from file/content revision and the accompanying P15 entry revision, with the
+current canonical object agreeing on FileId, incarnation, full ItemFile and
+content revision. The new content revision must advance past the saved entry
+revision and equal the current entry revision. A revision-only change or a later
+namespace revision remains Conflict. Desired-file change permits only the full
+ItemFile (hash, size and media type) to differ; parent/name, edge, canonical, kind
+and link target must still match. Same-incarnation change has fixed precedence
+when both content facts changed. Non-content conflicts always take precedence.
+
+Native attributes/xattrs were not part of the frozen Entry predicate and do not
+change Entry.revision. Their existing semantics remain intact: concurrent attrs
+and the global metadata revision are not obsolete reasons or new conflicts.
+There is no added attribute history or stage metadata snapshot. Normal replay,
+reverse callbacks, Remove plans, content-incarnation replacement and Reproject
+retain their existing paths. A late callback cannot gain a rejection disposition.
+
+The public callback returns a top-level rejection only after `sql::finish` has
+successfully rolled back. The original intent, stage, namespace, receipts,
+allocation budget and cursor stay unchanged. Database failures and
+`Rollback { primary, rollback }`, even when primary is ObsoleteRejected, remain
+fatal; callers must not unwrap them into control results. Catalog proves neither
+native reply completion nor syscall outcome. P16/B must separately correlate the
+exact ticket, complete every admitted reply, drain owned work and prove the
+expected native rejection and unchanged namespace before real reversal/recovery.
+In particular, graph05's observed ReplyLost cannot be retroactively classified
+as a completed recoverable step.
+
+`tests::staging::obsolete` prepares eight real Store/SQLite contracts for both
+reasons, repeat/reopen, same-byte content revision, metadata semantics, exact
+operand and mixed-conflict precedence, true local-disk reverse, terminal replay,
+final SQL CHECK failure, retained close causes and cursor/receipt preservation.
+Only the isolated rollback-failure test uses the explicitly authorized fixed
+`tx.execute_unprepared("ROLLBACK")` control statement: SeaQuery lacks a transaction
+control builder and SeaORM rollback consumes its handle. Ending that test
+transaction behind the handle makes `sql::finish` issue a real second rollback
+and preserves both its failure and the original typed cause. This is not domain
+SQL, a production fault hook, or access to the mounted library. These contracts
+are source-only and are not FSKit, reply-completion or mounted acceptance evidence.
 
 ## Lazy realization while an edge awaits a move
 

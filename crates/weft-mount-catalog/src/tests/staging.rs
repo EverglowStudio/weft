@@ -4,6 +4,7 @@ use sea_orm::{ColumnTrait, IntoActiveModel, QueryFilter};
 mod abandon;
 mod move_identity;
 mod namespace;
+mod obsolete;
 mod recovery;
 mod reproject;
 
@@ -336,7 +337,9 @@ async fn p15_content_revision_survives_real_reverse_rename_and_atomic_successor_
             f.catalog
                 .publication_callback(&plan.mount_id, &plan.operation_id, &forward)
                 .await,
-            Err(CatalogError::Conflict)
+            Err(CatalogError::ObsoleteRejected {
+                reason: CallbackObsoleteReason::SameIncarnationContentChanged
+            })
         ));
         let reverse = PublicationCallback::RevertRename {
             file_id: source.file_id,

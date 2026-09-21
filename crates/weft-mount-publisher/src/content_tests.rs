@@ -16,15 +16,131 @@ use weft_core::files::FileStore;
 use weft_mount_catalog::*;
 use weft_storage::items::{ItemFile, ItemKind, ItemMutation, ItemOrderTarget, ItemRef};
 
-struct Files {
-    sql: Fixture,
-    disk: tempfile::TempDir,
-    old: [Entry; 2],
-    new_file: ItemFile,
+pub(crate) struct Files {
+    pub(crate) sql: Fixture,
+    pub(crate) disk: tempfile::TempDir,
+    pub(crate) old: [Entry; 2],
+    pub(crate) new_file: ItemFile,
 }
 
 impl Files {
-    async fn new() -> Self {
+    pub(crate) async fn alias(&self, name: &str) -> StagedPublication {
+        let result = self
+            .sql
+            .mutate(vec![link(
+                name,
+                ItemRef::Id(self.sql.config.root_item_id.clone()),
+                ItemRef::Id(self.old[0].canonical_item_id.clone()),
+            )])
+            .await;
+        let repository = self.sql.repository().await;
+        let desired = repository
+            .desired(OccurrenceId::ROOT, result.created_edges[name].clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let state = repository.state().await.unwrap();
+        repository
+            .prepare(PublicationIntent {
+                operation_id: uuid::Uuid::new_v4().to_string(),
+                mount_id: self.sql.config.mount_id.clone(),
+                cursor: CatalogCursor {
+                    epoch: state.epoch,
+                    through: state.change_head,
+                },
+                change: PublicationChange::Put {
+                    expected: None,
+                    desired,
+                    replace: None,
+                },
+            })
+            .await
+            .unwrap()
+    }
+
+    /// Exercise the real P15 catalog hook plus SetFile/Ready in one Immediate
+    /// transaction. The full P15 session/host interlock belongs to B's contracts.
+    pub(crate) async fn seal(&self) -> ItemFile {
+        use weft_storage::{
+            items::{LocalFileFact, LocalFileStatus},
+            sea_orm::{SqliteTransactionMode, TransactionOptions, TransactionTrait},
+        };
+        fs::write(self.disk.path().join("alpha"), [b's'; 84]).unwrap();
+        let manifest = FileStore::open(self.disk.path().join("cas"))
+            .unwrap()
+            .import_file(self.disk.path().join("alpha"))
+            .unwrap();
+        let file = ItemFile {
+            hash: manifest.hash,
+            size: manifest.size,
+            media_type: "application/octet-stream".into(),
+        };
+        let request = FileCommit {
+            space: self.sql.config.space.clone(),
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            canonical_item_id: self.old[0].canonical_item_id.clone(),
+            expected_file: self.old[0].file.clone().unwrap(),
+            new_file: file.clone(),
+            dirty_session_id: uuid::Uuid::new_v4().to_string(),
+            durable_revision: 3,
+        };
+        self.sql
+            .owner
+            .storage_write(move |store| {
+                async move {
+                    let tx = store
+                        .connection()
+                        .begin_with_options(TransactionOptions {
+                            sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                            ..Default::default()
+                        })
+                        .await
+                        .unwrap();
+                    let catalog = CatalogStore::new(store);
+                    let receipt = catalog
+                        .commit_file_in_transaction(&tx, &request)
+                        .await
+                        .unwrap();
+                    store
+                        .item_mutate_in_transaction(
+                            &tx,
+                            &request.space,
+                            &request.operation_id,
+                            None,
+                            &[ItemMutation::SetFile {
+                                item: ItemRef::Id(request.canonical_item_id.clone()),
+                                file: request.new_file.clone(),
+                            }],
+                        )
+                        .await
+                        .unwrap();
+                    store
+                        .item_record_file_fact_in_transaction(
+                            &tx,
+                            &request.space,
+                            &request.canonical_item_id,
+                            &LocalFileFact {
+                                hash: request.new_file.hash.clone(),
+                                size: request.new_file.size,
+                                status: LocalFileStatus::Ready,
+                                verified_bytes: request.new_file.size,
+                            },
+                            false,
+                        )
+                        .await
+                        .unwrap();
+                    tx.commit().await.unwrap();
+                    assert_eq!(catalog.file_receipt(&request).await.unwrap(), Some(receipt));
+                    Ok(())
+                }
+                .boxed()
+            })
+            .await
+            .unwrap();
+        file
+    }
+
+    pub(crate) async fn new() -> Self {
         let disk = tempfile::tempdir().unwrap();
         fs::write(disk.path().join("alpha"), [b'o'; 78]).unwrap();
         fs::hard_link(disk.path().join("alpha"), disk.path().join("beta")).unwrap();
@@ -82,7 +198,7 @@ impl Files {
         }
     }
 
-    async fn change(&self, mut extra: Vec<ItemMutation>) {
+    pub(crate) async fn change(&self, mut extra: Vec<ItemMutation>) {
         extra.push(ItemMutation::SetFile {
             item: ItemRef::Id(self.old[0].canonical_item_id.clone()),
             file: self.new_file.clone(),
@@ -90,7 +206,7 @@ impl Files {
         self.sql.mutate(extra).await;
     }
 
-    fn native(&self) -> Native {
+    pub(crate) fn native(&self) -> Native {
         Native::open(
             self.disk.path(),
             FileId(fs::metadata(self.disk.path()).unwrap().ino()),
@@ -117,7 +233,7 @@ impl Files {
             .unwrap()
     }
 
-    async fn create(
+    pub(crate) async fn create(
         &self,
         repository: &Repository,
         stage: &StagedPublication,
@@ -183,7 +299,7 @@ async fn plan_for(repository: &Repository, occurrence: OccurrenceId) -> Publicat
         .expect("unapplied alias must remain discoverable")
 }
 
-fn install(stage: &StagedPublication) -> PublicationCallback {
+pub(crate) fn install(stage: &StagedPublication) -> PublicationCallback {
     let destination = stage.destination.as_ref().unwrap();
     PublicationCallback::Rename {
         file_id: stage.temporary.file_id,
@@ -400,6 +516,7 @@ async fn executor_creates_new_temporary_but_missing_native_callback_cannot_insta
         repository: repository.clone(),
         native: files.native(),
         gate: gate.clone(),
+        inspector: None,
     };
     assert!(matches!(
         executor.publish(stage.clone()).await,

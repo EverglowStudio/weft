@@ -3,10 +3,10 @@ use futures::{FutureExt, future::BoxFuture};
 use std::sync::Arc;
 use weft_core::service::Owner;
 use weft_mount_catalog::{
-    AbandonStaged, AbandonmentReceipt, CatalogCursor, CatalogError, CatalogResult, CatalogStore,
-    DesiredEntry, Entry, EntryKind, MAX_DEPTH, MAX_PAGE, MountConfig, OccurrenceId,
-    PendingPublication, PublicationCallback, PublicationCallbackResult, PublicationIntent,
-    StagedPublication,
+    AbandonStaged, AbandonmentReceipt, AttributeSnapshot, CatalogCursor, CatalogError,
+    CatalogResult, CatalogStore, DesiredEntry, Entry, EntryKind, FileId, FileSnapshot, MAX_DEPTH,
+    MAX_PAGE, MountConfig, OccurrenceId, PendingPublication, PublicationCallback,
+    PublicationCallbackResult, PublicationIntent, StagedPublication,
 };
 use weft_storage::items::{ItemList, ItemSpaceState};
 
@@ -54,6 +54,26 @@ impl Repository {
     pub(crate) async fn entry(&self, id: OccurrenceId) -> Result<Entry> {
         self.catalog(move |catalog, mount| async move { catalog.get(&mount, id).await }.boxed())
             .await
+    }
+
+    /// Scheduling only: this is canonical current content, not native identity.
+    pub(crate) async fn file(&self, id: FileId) -> Result<FileSnapshot> {
+        self.catalog(move |catalog, mount| async move { catalog.file(&mount, id).await }.boxed())
+            .await
+    }
+
+    pub(crate) async fn validate_native(&self, value: &Entry) -> Result<AttributeSnapshot> {
+        let occurrence = value.occurrence_id;
+        let incarnation = value.native_incarnation;
+        self.catalog(move |catalog, mount| {
+            async move {
+                catalog
+                    .validate_native(&mount, occurrence, incarnation)
+                    .await
+            }
+            .boxed()
+        })
+        .await
     }
 
     pub(crate) async fn path(&self, parent: OccurrenceId) -> Result<Vec<Component>> {

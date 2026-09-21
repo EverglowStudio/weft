@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 mod abandon;
 mod callback;
 mod content;
+mod obsolete;
 mod reproject;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -155,21 +156,7 @@ pub(crate) async fn graph_current(
     let mount = scope_current(tx, value).await?;
     match &value.change {
         PublicationChange::Put { desired, .. } | PublicationChange::Reproject { desired, .. } => {
-            names::normalize_name(&desired.name)?;
-            let chain = graph::ancestors(tx, &value.mount_id, desired.parent).await?;
-            if subtree_barrier(tx, &value.mount_id, &chain).await? {
-                return Err(CatalogError::Conflict);
-            }
-            let parent = sql::entry(tx, &value.mount_id, desired.parent).await?;
-            let edge = graph::edge(
-                tx,
-                &sql::space(&mount),
-                &parent.canonical_item_id,
-                &desired.entry_id,
-            )
-            .await?
-            .ok_or(CatalogError::Conflict)?;
-            if graph::desired(tx, &mount, &parent, &edge).await? != *desired {
+            if desired_current(tx, &mount, desired).await? != *desired {
                 return Err(CatalogError::Conflict);
             }
         }
@@ -181,6 +168,28 @@ pub(crate) async fn graph_current(
         }
     }
     Ok(())
+}
+
+async fn desired_current(
+    tx: &DatabaseTransaction,
+    mount: &mount::Model,
+    desired: &crate::DesiredEntry,
+) -> CatalogResult<crate::DesiredEntry> {
+    names::normalize_name(&desired.name)?;
+    let chain = graph::ancestors(tx, &mount.mount_id, desired.parent).await?;
+    if subtree_barrier(tx, &mount.mount_id, &chain).await? {
+        return Err(CatalogError::Conflict);
+    }
+    let parent = sql::entry(tx, &mount.mount_id, desired.parent).await?;
+    let edge = graph::edge(
+        tx,
+        &sql::space(mount),
+        &parent.canonical_item_id,
+        &desired.entry_id,
+    )
+    .await?
+    .ok_or(CatalogError::Conflict)?;
+    graph::desired(tx, mount, &parent, &edge).await
 }
 
 pub(crate) async fn subtree_barrier(
@@ -689,6 +698,9 @@ impl CatalogStore {
 
     /// The caller owns a syscall-specific callback ticket, captured at native
     /// handler admission. Never classify a delayed callback using a newer ticket.
+    /// A top-level ObsoleteRejected proves a content-only rejection and successful
+    /// SQL rollback. Native reply completion, syscall drain and namespace checks
+    /// remain the caller's responsibility; never recover from a Rollback wrapper.
     pub async fn publication_callback(
         &self,
         mount: &str,

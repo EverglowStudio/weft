@@ -326,7 +326,7 @@ pub(super) fn error(error: Error) -> wire::MountError {
         | Error::Publisher(weft_mount_publisher::Error::Capacity) => F::Capacity,
         Error::Catalog(C::Capacity) => F::NoSpace,
         Error::Conflict
-        | Error::Catalog(C::Conflict)
+        | Error::Catalog(C::Conflict | C::ObsoleteRejected { .. })
         | Error::Writeback(weft_writeback::Error::Conflict) => F::Conflict,
         Error::Closed
         | Error::Catalog(C::Closed)

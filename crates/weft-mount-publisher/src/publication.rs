@@ -1,8 +1,9 @@
 use crate::{
     Error, Result,
-    executor::Executor,
+    executor::{Executor, Forward},
     planner::{desired_at, put_change},
     repository::Repository,
+    verification::Check,
 };
 use uuid::Uuid;
 use weft_mount_catalog::{
@@ -10,15 +11,31 @@ use weft_mount_catalog::{
     PublicationIntent, PublicationStagePhase, StagedPublication,
 };
 
+mod dependency;
+use dependency::content_dependency;
+
 struct Frame {
     stage: StagedPublication,
     after: OccurrenceId,
     recover: bool,
+    reuse_reserved: bool,
 }
 
 enum Recovery {
     Ready(StagedPublication),
     Ancestor(StagedPublication),
+    Dependency {
+        stage: StagedPublication,
+        recover: bool,
+    },
+    Scan(OccurrenceId),
+    Resample,
+}
+
+pub(crate) enum TickResult {
+    Continue,
+    Published,
+    Yield,
 }
 
 /// At most MAX_DEPTH stage snapshots and one child row. The parent reservation
@@ -34,6 +51,7 @@ impl Publication {
                 stage,
                 after: OccurrenceId(0),
                 recover: false,
+                reuse_reserved: true,
             }],
         }
     }
@@ -65,6 +83,7 @@ impl Publication {
             stage,
             after: OccurrenceId(0),
             recover,
+            reuse_reserved: true,
         });
         Ok(())
     }
@@ -79,16 +98,32 @@ impl Publication {
                 frame.stage = stage;
                 frame.recover = false;
                 frame.after = OccurrenceId(0);
+                frame.reuse_reserved = true;
                 Ok(())
             }
             Recovery::Ancestor(stage) => self.schedule(stage, true),
+            Recovery::Dependency { stage, recover } => self.schedule(stage, recover),
+            Recovery::Scan(after) => {
+                self.frames
+                    .last_mut()
+                    .ok_or(Error::ReconciliationRequired)?
+                    .after = after;
+                Ok(())
+            }
+            Recovery::Resample => {
+                self.frames
+                    .last_mut()
+                    .ok_or(Error::ReconciliationRequired)?
+                    .after = OccurrenceId(0);
+                Ok(())
+            }
         }
     }
 
     /// Returns whether one actual publication completed. Each call handles one
     /// child discovery, recovery, or publication, so the runtime can yield after
     /// a bounded number of steps even for a large removed directory.
-    pub(crate) async fn tick(&mut self, executor: &Executor) -> Result<bool> {
+    pub(crate) async fn tick(&mut self, executor: &Executor) -> Result<TickResult> {
         let frame = self.frames.last().ok_or(Error::ReconciliationRequired)?;
         let operation = frame.stage.publication.intent.operation_id.clone();
         let stage = executor.repository.staging(operation.clone()).await?;
@@ -97,12 +132,17 @@ impl Publication {
                 return Err(Error::ReconciliationRequired);
             }
             self.frames.pop();
-            return Ok(false);
+            return Ok(TickResult::Continue);
         }
         if frame.recover {
-            let recovered = recover(executor, stage).await?;
+            let recovered = recover(executor, stage, frame.after, frame.reuse_reserved).await?;
+            let resample = matches!(recovered, Recovery::Resample);
             self.recovered(recovered)?;
-            return Ok(false);
+            return Ok(if resample {
+                TickResult::Yield
+            } else {
+                TickResult::Continue
+            });
         }
         if let Some(parent) = retiring_directory(&stage)
             && let Some(child) = executor.repository.child_after(parent, frame.after).await?
@@ -129,28 +169,40 @@ impl Publication {
                 }
             };
             self.schedule(child_stage.0, child_stage.1)?;
-            return Ok(false);
+            return Ok(TickResult::Continue);
         }
         match executor.publish(stage).await {
-            Ok(completed) => {
+            Ok(Forward::Resample) => Ok(TickResult::Yield),
+            Ok(Forward::Obsolete) => {
+                let frame = self.frames.last_mut().expect("active publication frame");
+                frame.recover = true;
+                frame.reuse_reserved = false;
+                frame.after = OccurrenceId(0);
+                Ok(TickResult::Continue)
+            }
+            Ok(Forward::Advanced(completed)) => {
                 if completed.phase != PublicationStagePhase::Applied {
                     let frame = self.frames.last_mut().expect("active publication frame");
-                    frame.stage = completed;
-                    return Ok(false);
+                    frame.stage = *completed;
+                    return Ok(TickResult::Continue);
                 }
                 let removed = completed.temporary.occurrence_id;
                 self.frames.pop();
                 if let Some(parent) = self.frames.last_mut() {
                     // Do not skip a child merely because an old pending Put
                     // completed. It still needs its actual postorder Remove.
-                    if matches!(
+                    if parent.recover {
+                        // A content dependency may have changed canonical
+                        // current. Re-read it rather than trusting its receipt.
+                        parent.after = OccurrenceId(0);
+                    } else if matches!(
                         completed.publication.intent.change,
                         PublicationChange::Remove { .. }
                     ) {
                         parent.after = removed;
                     }
                 }
-                Ok(true)
+                Ok(TickResult::Published)
             }
             Err(error) => {
                 self.frames
@@ -187,13 +239,13 @@ async fn rollback_before_install(executor: &Executor, operation: &str) -> Result
     let stage = executor.repository.staging(operation.to_owned()).await?;
     match stage.phase {
         PublicationStagePhase::Materialized | PublicationStagePhase::Parked => {
-            executor.revert(stage).await?;
-            Ok(())
+            let reverted = executor.revert(stage).await?;
+            executor.verify_unmaterialized(&reverted).await.map(|_| ())
         }
         PublicationStagePhase::Installed => executor.verify_installed(&stage).await,
         PublicationStagePhase::Applied => executor.publish(stage).await.map(|_| ()),
         PublicationStagePhase::Reserved | PublicationStagePhase::Reverted => {
-            executor.verify_unmaterialized(&stage).await
+            executor.verify_unmaterialized(&stage).await.map(|_| ())
         }
         PublicationStagePhase::Abandoned => Ok(()),
     }
@@ -227,11 +279,20 @@ async fn pending_for(
     }
 }
 
-async fn recover(executor: &Executor, mut stage: StagedPublication) -> Result<Recovery> {
+async fn recover(
+    executor: &Executor,
+    mut stage: StagedPublication,
+    after: OccurrenceId,
+    reuse_reserved: bool,
+) -> Result<Recovery> {
     if stage.phase == PublicationStagePhase::Applied {
         // Receipt may be durable even when its reply was lost. No syscall or
         // business mutation is repeated; publish verifies the real namespace.
-        return executor.publish(stage).await.map(Recovery::Ready);
+        return match executor.publish(stage).await? {
+            Forward::Advanced(stage) => Ok(Recovery::Ready(*stage)),
+            Forward::Resample => Ok(Recovery::Resample),
+            Forward::Obsolete => Err(Error::ReconciliationRequired),
+        };
     }
     if stage.phase == PublicationStagePhase::Installed {
         executor.verify_installed(&stage).await?;
@@ -242,8 +303,9 @@ async fn recover(executor: &Executor, mut stage: StagedPublication) -> Result<Re
         PublicationStagePhase::Materialized | PublicationStagePhase::Parked
     ) {
         stage = executor.revert(stage).await?;
-    } else {
-        executor.verify_unmaterialized(&stage).await?;
+    }
+    if executor.verify_unmaterialized(&stage).await? == Check::Resample {
+        return Ok(Recovery::Resample);
     }
     if let PublicationChange::Put {
         expected: None,
@@ -263,7 +325,16 @@ async fn recover(executor: &Executor, mut stage: StagedPublication) -> Result<Re
         // NotApplied identity after real namespace absence and owned drain.
         return executor.abandon(stage).await.map(Recovery::Ready);
     }
-    successor_after_reconcile(&executor.repository, stage).await
+    let reusable = if stage.phase == PublicationStagePhase::Reserved {
+        match executor.preflight(&stage).await? {
+            Check::Resample => return Ok(Recovery::Resample),
+            Check::Ready => reuse_reserved,
+            Check::Obsolete => false,
+        }
+    } else {
+        false
+    };
+    successor_after_reconcile(&executor.repository, stage, after, reusable).await
 }
 
 /// Call only after the owned step drained and its actual namespace was checked
@@ -271,6 +342,8 @@ async fn recover(executor: &Executor, mut stage: StagedPublication) -> Result<Re
 async fn successor_after_reconcile(
     repository: &Repository,
     stage: StagedPublication,
+    after: OccurrenceId,
+    reusable: bool,
 ) -> Result<Recovery> {
     let original = stage.publication.intent.clone();
     if matches!(original.change, PublicationChange::Remove { .. }) {
@@ -301,8 +374,14 @@ async fn successor_after_reconcile(
             return Ok(Recovery::Ancestor(ancestor));
         }
     }
+    if let Some(dependency) = content_dependency(repository, &stage, after).await? {
+        return Ok(dependency);
+    }
     let replacement = replacement(repository, &stage).await?;
-    if stage.phase == PublicationStagePhase::Reserved && original.change == replacement.change {
+    if reusable
+        && stage.phase == PublicationStagePhase::Reserved
+        && original.change == replacement.change
+    {
         // A never-issued unchanged reservation can be used directly; reopening
         // it does not consume another permanent identity or supersede budget.
         return Ok(Recovery::Ready(stage));
@@ -417,3 +496,7 @@ pub(crate) async fn replacement(
 #[cfg(test)]
 #[path = "publication_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "recovery_content_tests.rs"]
+mod recovery_content_tests;

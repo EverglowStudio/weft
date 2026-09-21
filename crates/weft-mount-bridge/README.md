@@ -76,6 +76,11 @@ internally. This crate does not mount, sign, enable, or supervise an extension.
    cleanup captures before returning. Duplicate foreign delivery must observe
    the same completed native outcome, never call the block again. Constructing
    a future or taking a reply closure is not completion.
+   Successfully invoking `replyHandler(nil, nativeError(error))` for a Failed
+   DTO is a completed negative reply: after captures and cleanup finish, the
+   foreign future returns `Ok(())`. Actual SDK construction, reply invocation,
+   retirement or reclaim failures still return `Err`. Native code does not
+   classify business rejection by matching an error code, message or equality.
 6. Rust then awaits `drainNativeRetains()` on both successful and failed native
    delivery. This joins queued and executing surplus-token releases without
    waiting for the callback tracker containing itself or future OS reclaim.
@@ -94,6 +99,35 @@ and on detach. There is no automatic new-ID SQL replay or success on timeout.
 The host retains uncertain slots until explicit reconciliation/process-exit
 handling. Actual process death must be observed by the host, not inferred from
 HTTP disconnection.
+
+`NativeReplyOutcome::Replied` means the real positive or negative native reply
+and retained-token drain completed; it is not an SQL success receipt. An owned
+negative-delivery job returns `Ok(())` only when Begin returned the typed Failed
+DTO, the foreign future succeeded, retained-token drain succeeded and Complete
+returned success. No existing session failure is cleared. Generic SQL, database
+and late-operation errors remain errors through the host's final Task/Complete.
+Only the host may accept its original top-level typed `ObsoleteRejected` and
+rollback proof, bound to the immutable Begin/session/reply ID/ticket/actual.
+This bridge never recognizes obsolete work from the wire's Conflict/EAGAIN
+projection. An error wrapped in rollback/cleanup is not a successful rejection.
+
+Begin, native reply, retain drain and Complete failures are recorded separately.
+Complete's Failed projection includes both native and drain failures when they
+coexist, preserving the first real failure code and later stage/code causes.
+Complete RPC failure is appended to the owned result; it never causes a second
+native block or a rebound Complete payload. Session diagnostics keep the first
+error in each of five fixed stages, including other owned bridge cleanup, in
+observed order. Each cause's UTF-8 text is limited to 512 bytes; the combined
+projection fits within 4 KiB. These diagnostics use the existing code/message
+fields and are never parsed for recovery decisions. Existing first failures
+remain latched through detach, including after a later successful negative reply.
+
+Publisher acceptance remains a separate typed decision across every admitted
+attempt: all replies must drain; mixed Applied/Rejected or any real failure is
+fatal. Exact EAGAIN, unchanged stage/no receipt and descriptor-based evidence
+that the namespace was not installed must precede controlled obsolete handling
+and real reverse/recovery. Neither successful Complete nor these bridge tests
+prove that whole-step condition or change historical failed mount evidence.
 
 The host registry should bound active replies at 64 and completed replay DTOs
 at 128. Uncompleted entries are never evicted. Completed entries can retire only
@@ -243,6 +277,13 @@ surplus deduplication, release gates, and retained cleanup failures.
 old/new attribute and handle isolation, fixed-incarnation response checks,
 retire-before-reclaim races, and exact callback source/over operands. Its service is an
 explicit transport fixture: it does not pretend to execute SQL or mount FSKit.
+`src/contracts/completion.rs` adds completed negative replies with a dropped
+observer and gated retain cleanup, exact DTO/Complete replay, generic host SQL
+failure, native/drain failures equal to a business error, simultaneous native/
+drain/Complete errors, earlier-session-error retention, Begin transport failure
+and native-future panic. All use the actual Connect route and retained NativeReply future.
+The internal diagnostic contract also checks bounded UTF-8 multi-cause projection.
+These are prepared contract sources, not executed evidence for the new semantics.
 The FileHost workset must provide actual P13/P14/P15/P16 contracts, and the native
 workset must provide real FSKit reply, sandbox, mount, signing and syscall
 evidence.

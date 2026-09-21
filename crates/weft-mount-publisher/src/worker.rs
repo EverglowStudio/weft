@@ -1,4 +1,7 @@
-use crate::{Error, Result, Task, queue::Queue};
+use crate::{
+    Error, Result, Task,
+    queue::{Completion as CallbackCompletion, Queue},
+};
 use futures::{
     FutureExt,
     future::{BoxFuture, Shared},
@@ -35,12 +38,21 @@ impl Worker {
         self.0.syscalls.submit(work)
     }
 
+    #[cfg(test)]
     pub(crate) fn callback<T, F>(&self, work: F) -> Result<Task<T>>
     where
         T: Send + 'static,
         F: FnOnce() -> BoxFuture<'static, Result<T>> + Send + 'static,
     {
         self.0.callbacks.submit(work)
+    }
+
+    pub(crate) fn callback_owned<T, F>(&self, work: F) -> Result<Task<T>>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> BoxFuture<'static, CallbackCompletion<T>> + Send + 'static,
+    {
+        self.0.callbacks.submit_owned(work)
     }
 
     pub(crate) fn begin_close(&self) {

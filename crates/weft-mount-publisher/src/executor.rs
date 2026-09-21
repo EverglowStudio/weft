@@ -1,14 +1,16 @@
 use crate::{
     Error, Inspector, Result,
-    gate::Gate,
+    gate::{Disposition, Gate, rejected},
     native::{self, Directory, Native, Observed},
     repository::Repository,
+    verification::{Check, ordinary_file_put, same_identity},
 };
 use weft_mount_catalog::{
     AbandonStaged, Entry, EntryKind, NamespaceObservation, OccurrenceId, PublicationCallback,
     PublicationChange, PublicationStagePhase, StagedPublication,
 };
 
+#[derive(Clone)]
 enum Call {
     Create {
         directory: Directory,
@@ -31,6 +33,27 @@ enum Call {
 }
 
 impl Call {
+    fn observe(&self) -> Result<Vec<Option<Observed>>> {
+        match self {
+            Self::Create {
+                directory, name, ..
+            }
+            | Self::Remove {
+                directory, name, ..
+            } => Ok(vec![directory.observe(name)?]),
+            Self::Rename {
+                source,
+                name,
+                destination,
+                name_after,
+                ..
+            } => Ok(vec![
+                source.observe(name)?,
+                destination.observe(name_after)?,
+            ]),
+        }
+    }
+
     fn run(self) -> Result<()> {
         match self {
             Self::Create {
@@ -59,10 +82,17 @@ pub(crate) struct Executor {
     pub repository: Repository,
     pub native: Native,
     pub gate: Gate,
+    pub inspector: Option<Inspector>,
+}
+
+pub(crate) enum Forward {
+    Advanced(Box<StagedPublication>),
+    Resample,
+    Obsolete,
 }
 
 impl Executor {
-    async fn directory(&self, parent: OccurrenceId) -> Result<Directory> {
+    pub(crate) async fn directory(&self, parent: OccurrenceId) -> Result<Directory> {
         let components = self.repository.path(parent).await?;
         let native = self.native.clone();
         native::blocking(move || native.directory(&components)).await
@@ -73,33 +103,61 @@ impl Executor {
         operation: &str,
         callback: PublicationCallback,
         call: Call,
-    ) -> Result<()> {
+    ) -> Result<Disposition> {
+        // Keep the exact same parent descriptors until after all replies drain.
+        // Only content size may change while checking a rejected namespace op.
+        let observation = call.clone();
+        let (observation, before) = native::blocking(move || {
+            let before = observation.observe()?;
+            Ok((observation, before))
+        })
+        .await?;
         let ticket = self.gate.arm(operation, callback)?;
         // Neither Owner, SQL nor an admission mutex is held here. Keep the
         // blocking task owned until the actual filesystem call returns.
         let called = native::blocking(move || call.run()).await;
         self.gate.seal(&ticket)?;
         let callbacks = self.gate.drain(&ticket).await;
-        Error::combine(called, callbacks)
+        let disposition = joined_step(called, callbacks)?;
+        if let Disposition::Rejected(reason) = disposition {
+            let unchanged = native::blocking(move || {
+                let after = observation.observe()?;
+                if same_namespace(&before, &after) {
+                    Ok(())
+                } else {
+                    Err(Error::ReconciliationRequired)
+                }
+            })
+            .await;
+            if let Err(error) = unchanged {
+                return Error::combine(Err(rejected(reason)), Err(error));
+            }
+        }
+        Ok(disposition)
     }
 
     /// Execute one bounded forward segment. Installing a Reproject returns
     /// Installed without retiring its old root: Publication must first drain
     /// the already-realized old subtree in actual postorder.
-    pub(crate) async fn publish(&self, mut stage: StagedPublication) -> Result<StagedPublication> {
+    pub(crate) async fn publish(&self, mut stage: StagedPublication) -> Result<Forward> {
         let operation = stage.publication.intent.operation_id.clone();
         if stage.publication.superseded.is_some() {
             return Err(Error::ReconciliationRequired);
         }
         if stage.phase == PublicationStagePhase::Applied {
-            self.verify_applied(&stage).await?;
-            return Ok(stage);
+            return Ok(match self.verify_applied(&stage).await? {
+                Check::Resample => Forward::Resample,
+                Check::Ready | Check::Obsolete => Forward::Advanced(Box::new(stage)),
+            });
         }
         if matches!(
             stage.publication.intent.change,
             PublicationChange::Reproject { .. }
         ) {
-            return self.reproject(stage).await;
+            return self
+                .reproject(stage)
+                .await
+                .map(|stage| Forward::Advanced(Box::new(stage)));
         }
         if let PublicationChange::Put { desired, .. } = &stage.publication.intent.change
             && stage.source.as_ref().is_some_and(|entry| {
@@ -111,7 +169,12 @@ impl Executor {
             return Err(Error::ReconciliationRequired);
         }
         if stage.phase == PublicationStagePhase::Reserved {
-            match stage
+            match self.preflight(&stage).await? {
+                Check::Resample => return Ok(Forward::Resample),
+                Check::Obsolete => return Ok(Forward::Obsolete),
+                Check::Ready => {}
+            }
+            let disposition = match stage
                 .source
                 .as_ref()
                 .filter(|entry| entry.present && !content_replacement(&stage))
@@ -121,19 +184,25 @@ impl Executor {
                         .await?
                 }
                 None => self.create(&operation, &stage.temporary).await?,
+            };
+            if self.not_installed(&stage, disposition).await? {
+                return Ok(Forward::Obsolete);
             }
             stage = self.repository.staging(operation.clone()).await?;
             require_phase(&stage, PublicationStagePhase::Materialized)?;
-            self.verify_entry(stage.temporary.clone())
-                .await
-                .inspect_err(|error| {
-                    if matches!(error, Error::ReconciliationRequired) {
-                        diagnose_verify(VerifyReason::MaterializedTemporary);
-                    }
-                })?;
+            if !ordinary_file_put(&stage) {
+                self.verify_entry(stage.temporary.clone()).await?;
+            }
         }
         if stage.phase == PublicationStagePhase::Materialized {
-            match &stage.publication.intent.change {
+            // The preceding Create/Rename has joined its actual native reply.
+            // Directly resumed Materialized stages pass the same pre-arm check.
+            match self.preflight(&stage).await? {
+                Check::Resample => return Ok(Forward::Resample),
+                Check::Obsolete => return Ok(Forward::Obsolete),
+                Check::Ready => {}
+            }
+            let disposition = match &stage.publication.intent.change {
                 PublicationChange::Put { desired, .. } => {
                     // POSIX rename between two names of the same inode is a
                     // no-op. This strictly validated alias case needs unlink.
@@ -144,9 +213,13 @@ impl Executor {
                                 && entry.native_incarnation == stage.temporary.native_incarnation
                         })
                     {
-                        self.verify_entry(stage.destination.clone().expect("checked destination"))
+                        if !ordinary_file_put(&stage) {
+                            self.verify_entry(
+                                stage.destination.clone().expect("checked destination"),
+                            )
                             .await?;
-                        self.remove(&operation, &stage.temporary, false).await?;
+                        }
+                        self.remove(&operation, &stage.temporary, false).await?
                     } else {
                         let mut final_entry = stage.temporary.clone();
                         final_entry.parent = desired.parent;
@@ -158,19 +231,24 @@ impl Executor {
                             stage.destination.clone(),
                             false,
                         )
-                        .await?;
+                        .await?
                     }
                 }
                 PublicationChange::Remove { .. } => {
                     self.remove(&operation, &stage.temporary, false).await?
                 }
                 PublicationChange::Reproject { .. } => unreachable!("handled above"),
+            };
+            if self.not_installed(&stage, disposition).await? {
+                return Ok(Forward::Obsolete);
             }
             stage = self.repository.staging(operation).await?;
         }
         require_phase(&stage, PublicationStagePhase::Applied)?;
-        self.verify_applied(&stage).await?;
-        Ok(stage)
+        Ok(match self.verify_applied(&stage).await? {
+            Check::Resample => Forward::Resample,
+            Check::Ready | Check::Obsolete => Forward::Advanced(Box::new(stage)),
+        })
     }
 
     async fn reproject(&self, mut stage: StagedPublication) -> Result<StagedPublication> {
@@ -181,14 +259,14 @@ impl Executor {
                 .old_temporary
                 .as_ref()
                 .ok_or(Error::ReconciliationRequired)?;
-            self.remove(&operation, old, false).await?;
+            self.remove(&operation, old, false).await?.applied()?;
             stage = self.repository.staging(operation).await?;
             require_phase(&stage, PublicationStagePhase::Applied)?;
             self.verify_applied(&stage).await?;
             return Ok(stage);
         }
         if stage.phase == PublicationStagePhase::Reserved {
-            self.create(&operation, &stage.temporary).await?;
+            self.create(&operation, &stage.temporary).await?.applied()?;
             stage = self.repository.staging(operation.clone()).await?;
             require_phase(&stage, PublicationStagePhase::Materialized)?;
             // This includes readlinkat: a returned DTO cannot update a symlink.
@@ -201,7 +279,9 @@ impl Executor {
                 .old_temporary
                 .as_ref()
                 .ok_or(Error::ReconciliationRequired)?;
-            self.rename(&operation, source, old, None, false).await?;
+            self.rename(&operation, source, old, None, false)
+                .await?
+                .applied()?;
             stage = self.repository.staging(operation.clone()).await?;
             require_phase(&stage, PublicationStagePhase::Parked)?;
             self.verify_entry(
@@ -230,18 +310,21 @@ impl Executor {
                 stage.destination.clone(),
                 false,
             )
-            .await?;
+            .await?
+            .applied()?;
             stage = self.repository.staging(operation).await?;
         }
         match stage.phase {
             PublicationStagePhase::Installed => self.verify_installed(&stage).await?,
-            PublicationStagePhase::Applied => self.verify_applied(&stage).await?,
+            PublicationStagePhase::Applied => {
+                self.verify_applied(&stage).await?;
+            }
             _ => return Err(Error::ReconciliationRequired),
         }
         Ok(stage)
     }
 
-    async fn create(&self, operation: &str, entry: &Entry) -> Result<()> {
+    async fn create(&self, operation: &str, entry: &Entry) -> Result<Disposition> {
         let entry = entry.clone();
         let directory = self.directory(entry.parent).await?;
         let (callback, call) = native::blocking(move || {
@@ -272,7 +355,7 @@ impl Executor {
         destination: &Entry,
         replace: Option<Entry>,
         reverse: bool,
-    ) -> Result<()> {
+    ) -> Result<Disposition> {
         let source = source.clone();
         let destination = destination.clone();
         let directory = self.directory(source.parent).await?;
@@ -322,7 +405,7 @@ impl Executor {
         self.syscall(operation, callback, call).await
     }
 
-    async fn remove(&self, operation: &str, entry: &Entry, reverse: bool) -> Result<()> {
+    async fn remove(&self, operation: &str, entry: &Entry, reverse: bool) -> Result<Disposition> {
         let entry = entry.clone();
         let directory = self.directory(entry.parent).await?;
         let (callback, call) = native::blocking(move || {
@@ -369,7 +452,9 @@ impl Executor {
                 .as_ref()
                 .ok_or(Error::ReconciliationRequired)?;
             let source = stage.source.as_ref().ok_or(Error::ReconciliationRequired)?;
-            self.rename(&operation, old, source, None, true).await?;
+            self.rename(&operation, old, source, None, true)
+                .await?
+                .applied()?;
             stage = self.repository.staging(operation.clone()).await?;
             require_phase(&stage, PublicationStagePhase::Materialized)?;
         }
@@ -379,16 +464,18 @@ impl Executor {
             && let Some(source) = stage.source.as_ref().filter(|entry| entry.present)
         {
             self.rename(&operation, &stage.temporary, source, None, true)
-                .await?;
+                .await?
+                .applied()?;
         } else {
-            self.remove(&operation, &stage.temporary, true).await?;
+            self.remove(&operation, &stage.temporary, true)
+                .await?
+                .applied()?;
         }
         stage = self.repository.staging(operation).await?;
         require_phase(&stage, PublicationStagePhase::Reverted)?;
         if stage.publication.receipt.is_some() {
             return Err(Error::ReconciliationRequired);
         }
-        self.verify_unmaterialized(&stage).await?;
         Ok(stage)
     }
 
@@ -426,57 +513,26 @@ impl Executor {
     }
 
     pub(crate) async fn verify_entry(&self, entry: Entry) -> Result<()> {
-        let directory = self.directory(entry.parent).await.inspect_err(|error| {
-            if matches!(error, Error::ReconciliationRequired) {
-                diagnose_verify(VerifyReason::ParentIdentity);
-            }
-        })?;
+        let directory = self.directory(entry.parent).await?;
         native::blocking(move || {
-            let observed = directory.observe(&entry.name).inspect_err(|error| {
-                if matches!(error, Error::ReconciliationRequired) {
-                    diagnose_verify(VerifyReason::NativeObservation);
-                }
-            })?;
+            let observed = directory.observe(&entry.name)?;
             if !entry.present {
                 // A later ordinary create can legitimately reuse this name,
                 // but it cannot make the retired inode visible there again.
                 return if observed.is_some_and(|observed| observed.file_id == entry.file_id) {
-                    diagnose_verify(VerifyReason::RetiredIdentityVisible);
                     Err(Error::ReconciliationRequired)
                 } else {
                     Ok(())
                 };
             }
-            let observed = observed.ok_or_else(|| {
-                diagnose_verify(VerifyReason::ExpectedEntryMissing);
-                Error::ReconciliationRequired
-            })?;
-            identity(Some(observed.clone()), &entry).inspect_err(|_| {
-                diagnose_verify(if observed.file_id != entry.file_id {
-                    VerifyReason::FileIdentity
-                } else if observed.kind != entry.kind {
-                    VerifyReason::Kind
-                } else {
-                    VerifyReason::LinkTarget
-                });
-            })?;
+            let observed = observed.ok_or(Error::ReconciliationRequired)?;
+            identity(Some(observed.clone()), &entry)?;
             if entry
                 .file
                 .as_ref()
                 .is_some_and(|file| file.size != observed.size)
                 || entry.link_target != observed.link_target
             {
-                if let Some(file) = &entry.file
-                    && file.size != observed.size
-                {
-                    diagnose_verify(VerifyReason::Size {
-                        expected: file.size,
-                        actual: observed.size,
-                        file: entry.kind == EntryKind::File,
-                    });
-                } else {
-                    diagnose_verify(VerifyReason::LinkTarget);
-                }
                 return Err(Error::ReconciliationRequired);
             }
             Ok(())
@@ -484,24 +540,25 @@ impl Executor {
         .await
     }
 
-    async fn verify_absent(&self, entry: &Entry) -> Result<()> {
+    pub(crate) async fn verify_absent(&self, entry: &Entry) -> Result<()> {
         let directory = self.directory(entry.parent).await?;
         let name = entry.name.clone();
         native::blocking(move || absent(directory.observe(&name)?)).await
     }
 
-    pub(crate) async fn verify_unmaterialized(&self, stage: &StagedPublication) -> Result<()> {
+    pub(crate) async fn verify_unmaterialized(&self, stage: &StagedPublication) -> Result<Check> {
         self.verify_absent(&stage.temporary).await?;
         if let Some(old) = &stage.old_temporary {
             self.verify_absent(old).await?;
         }
         if let Some(source) = &stage.source {
-            // P15 can update content/revision concurrently. Revert restores
-            // only the namespace, so check the current committed attributes.
-            self.verify_entry(self.repository.entry(source.occurrence_id).await?)
-                .await?;
+            let current = self.repository.entry(source.occurrence_id).await?;
+            if !same_identity(source, &current) {
+                return Err(Error::ReconciliationRequired);
+            }
+            return self.check_entry(&current).await;
         }
-        Ok(())
+        Ok(Check::Ready)
     }
 
     pub(crate) async fn abandon(&self, stage: StagedPublication) -> Result<StagedPublication> {
@@ -587,7 +644,7 @@ impl Executor {
         .await
     }
 
-    async fn verify_applied(&self, stage: &StagedPublication) -> Result<()> {
+    async fn verify_applied(&self, stage: &StagedPublication) -> Result<Check> {
         self.verify_absent(&stage.temporary).await?;
         if let Some(old) = &stage.old_temporary {
             self.verify_absent(old).await?;
@@ -597,64 +654,20 @@ impl Executor {
             .receipt
             .as_ref()
             .ok_or(Error::ReconciliationRequired)?;
-        self.verify_entry(self.repository.entry(receipt.occurrence_id).await?)
-            .await
+        let current = self.repository.entry(receipt.occurrence_id).await?;
+        if current.file_id != receipt.file_id
+            || current.native_incarnation != receipt.native_incarnation
+        {
+            return Err(Error::ReconciliationRequired);
+        }
+        self.check_entry(&current).await
     }
-}
-
-// Temporary failure-only diagnostics. No paths, identifiers, content, new SQL,
-// or fallible logging may replace the existing reconciliation error. Stat does
-// not expose native incarnation; matching public FileId cannot prove it.
-enum VerifyReason {
-    ParentIdentity,
-    NativeObservation,
-    RetiredIdentityVisible,
-    ExpectedEntryMissing,
-    FileIdentity,
-    Kind,
-    LinkTarget,
-    Size {
-        expected: u64,
-        actual: u64,
-        file: bool,
-    },
-    MaterializedTemporary,
-}
-
-fn diagnose_verify(reason: VerifyReason) {
-    use std::io::Write;
-
-    let tag = match reason {
-        VerifyReason::ParentIdentity => "parent_identity",
-        VerifyReason::NativeObservation => "native_observation",
-        VerifyReason::RetiredIdentityVisible => "retired_identity_visible",
-        VerifyReason::ExpectedEntryMissing => "expected_entry_missing",
-        VerifyReason::FileIdentity => "file_identity",
-        VerifyReason::Kind => "kind",
-        VerifyReason::LinkTarget => "link_target",
-        VerifyReason::Size { .. } => "size",
-        VerifyReason::MaterializedTemporary => "materialized_temporary",
-    };
-    let mut output = std::io::stderr().lock();
-    let _ = if let VerifyReason::Size {
-        expected,
-        actual,
-        file,
-    } = reason
-    {
-        writeln!(
-            output,
-            "[p16.verify_entry] reason={tag} expected_size={expected} actual_size={actual} file={file} same_file=true same_incarnation=not_observable_from_stat"
-        )
-    } else {
-        writeln!(output, "[p16.verify_entry] reason={tag}")
-    };
 }
 
 // A remote content Put preserves its logical alias and FileId. Catalog reserves
 // a distinct temporary occurrence with a shared new native incarnation; the old
 // final name stays installed until the actual rename-over callback commits.
-fn content_replacement(stage: &StagedPublication) -> bool {
+pub(crate) fn content_replacement(stage: &StagedPublication) -> bool {
     let PublicationChange::Put { desired, .. } = &stage.publication.intent.change else {
         return false;
     };
@@ -676,7 +689,7 @@ fn require_phase(stage: &StagedPublication, expected: PublicationStagePhase) -> 
     }
 }
 
-fn identity(observed: Option<Observed>, entry: &Entry) -> Result<()> {
+pub(crate) fn identity(observed: Option<Observed>, entry: &Entry) -> Result<()> {
     match observed {
         Some(observed)
             if observed.file_id == entry.file_id
@@ -696,3 +709,42 @@ fn absent(observed: Option<Observed>) -> Result<()> {
         Ok(())
     }
 }
+
+fn same_namespace(before: &[Option<Observed>], after: &[Option<Observed>]) -> bool {
+    before.len() == after.len()
+        && before
+            .iter()
+            .zip(after)
+            .all(|(before, after)| match (before, after) {
+                (None, None) => true,
+                (Some(before), Some(after)) => {
+                    before.file_id == after.file_id
+                        && before.kind == after.kind
+                        && before.link_target == after.link_target
+                }
+                _ => false,
+            })
+}
+
+/// EAGAIN is necessary, never sufficient: the caller must still prove the
+/// durable pre-phase and the unchanged descriptor namespace before recovery.
+fn joined_step(called: Result<()>, callbacks: Result<Disposition>) -> Result<Disposition> {
+    match (called, callbacks) {
+        (Ok(()), Ok(Disposition::Applied)) => Ok(Disposition::Applied),
+        (Err(Error::Io(error)), Ok(Disposition::Rejected(reason)))
+            if error.raw_os_error() == Some(rustix::io::Errno::AGAIN.raw_os_error()) =>
+        {
+            Ok(Disposition::Rejected(reason))
+        }
+        (called, Ok(Disposition::Rejected(reason))) => {
+            Error::combine(called, Err(rejected(reason))).map(|()| Disposition::Applied)
+        }
+        (called, callbacks) => {
+            Error::combine(called, callbacks.map(|_| ())).map(|()| Disposition::Applied)
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "executor_tests.rs"]
+mod tests;

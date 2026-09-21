@@ -95,13 +95,24 @@ async fn materialize(
     if *callback != first_callback(state) {
         return Err(CatalogError::Conflict);
     }
-    graph_current(tx, value).await?;
+    let classify = obsolete::eligible(state, value);
+    let graph_changed = if classify {
+        obsolete::graph(tx, value).await?
+    } else {
+        graph_current(tx, value).await?;
+        None
+    };
     let current =
         sql::snapshot(&sql::entry(tx, &row.mount_id, state.temporary.occurrence_id).await?)?;
     let expected = state.source.as_ref().unwrap_or(&state.temporary);
-    if current != *expected {
-        return Err(CatalogError::Conflict);
-    }
+    let entry_changed = if classify {
+        obsolete::entry(tx, &row.mount_id, expected, &current).await?
+    } else {
+        if current != *expected {
+            return Err(CatalogError::Conflict);
+        }
+        None
+    };
     graph::ancestors(tx, &row.mount_id, state.temporary.parent).await?;
     if sql::named(
         tx,
@@ -129,6 +140,9 @@ async fn materialize(
         )
         .await?;
     }
+    // All non-content checks precede this rejection and the first SQL write.
+    // Same-incarnation publication takes precedence if both content facts moved.
+    obsolete::reject(entry_changed.or(graph_changed))?;
     let temporary = namespace(
         tx,
         &row.mount_id,
@@ -195,6 +209,51 @@ pub(super) async fn removable(
     Ok(())
 }
 
+fn forward_callback(
+    state: &State,
+    value: &PublicationIntent,
+) -> CatalogResult<PublicationCallback> {
+    let temporary = &state.temporary;
+    match &value.change {
+        PublicationChange::Put { desired, .. } => {
+            if same_inode(state, desired) {
+                // rename(temp, final) between aliases is a POSIX no-op. Only
+                // the actual unlink of the temporary link can settle this Put.
+                Ok(PublicationCallback::Remove {
+                    file_id: temporary.file_id,
+                    native_incarnation: temporary.native_incarnation,
+                    parent: temporary.parent,
+                    name: temporary.name.clone(),
+                })
+            } else {
+                let mut destination = temporary.clone();
+                destination.parent = desired.parent;
+                destination.name = desired.name.clone();
+                Ok(rename_callback(state, &destination, false))
+            }
+        }
+        PublicationChange::Remove { .. } => Ok(PublicationCallback::Remove {
+            file_id: temporary.file_id,
+            native_incarnation: temporary.native_incarnation,
+            parent: temporary.parent,
+            name: temporary.name.clone(),
+        }),
+        PublicationChange::Reproject { .. } => Err(CatalogError::Conflict),
+    }
+}
+
+fn same_inode(state: &State, desired: &crate::DesiredEntry) -> bool {
+    let temporary = &state.temporary;
+    state.destination.as_ref().is_some_and(|entry| {
+        entry.file_id == temporary.file_id
+            && entry.native_incarnation == temporary.native_incarnation
+            && entry.canonical_item_id == temporary.canonical_item_id
+            && entry.kind == EntryKind::File
+            && temporary.kind == EntryKind::File
+            && desired.kind == EntryKind::File
+    })
+}
+
 async fn forward(
     tx: &DatabaseTransaction,
     row: &mut stage::Model,
@@ -202,39 +261,38 @@ async fn forward(
     value: &PublicationIntent,
     callback: &PublicationCallback,
 ) -> CatalogResult<Entry> {
-    let current = temporary_current(tx, &row.mount_id, state, true).await?;
-    graph_current(tx, value).await?;
+    let classify = obsolete::eligible(state, value);
+    // Admission is against immutable operands, not a freshly loaded row that
+    // might let an unrelated callback inherit a content-only disposition.
+    if classify && *callback != forward_callback(state, value)? {
+        return Err(CatalogError::Conflict);
+    }
+    let (current, entry_changed) = if classify {
+        let current =
+            sql::snapshot(&sql::entry(tx, &row.mount_id, state.temporary.occurrence_id).await?)?;
+        let reason = obsolete::entry(tx, &row.mount_id, &state.temporary, &current).await?;
+        (current, reason)
+    } else {
+        (
+            temporary_current(tx, &row.mount_id, state, true).await?,
+            None,
+        )
+    };
+    let graph_changed = if classify {
+        obsolete::graph(tx, value).await?
+    } else {
+        graph_current(tx, value).await?;
+        None
+    };
+    if !classify && *callback != forward_callback(state, value)? {
+        return Err(CatalogError::Conflict);
+    }
     let applied = match &value.change {
         PublicationChange::Reproject { .. } => return Err(CatalogError::Conflict),
         PublicationChange::Put {
             desired, replace, ..
         } => {
-            let mut destination = current.clone();
-            destination.parent = desired.parent;
-            destination.name = desired.name.clone();
-            let same_inode = state.destination.as_ref().is_some_and(|entry| {
-                entry.file_id == current.file_id
-                    && entry.native_incarnation == current.native_incarnation
-                    && entry.canonical_item_id == current.canonical_item_id
-                    && entry.kind == EntryKind::File
-                    && current.kind == EntryKind::File
-                    && desired.kind == EntryKind::File
-            });
-            let expected_callback = if same_inode {
-                // rename(temp, final) between aliases is a POSIX no-op. Only
-                // the actual unlink of the temporary link can settle this Put.
-                PublicationCallback::Remove {
-                    file_id: current.file_id,
-                    native_incarnation: current.native_incarnation,
-                    parent: current.parent,
-                    name: current.name.clone(),
-                }
-            } else {
-                rename_callback(state, &destination, false)
-            };
-            if *callback != expected_callback {
-                return Err(CatalogError::Conflict);
-            }
+            let same_inode = same_inode(state, desired);
             let chain = graph::ancestors(tx, &row.mount_id, desired.parent).await?;
             if chain
                 .iter()
@@ -251,14 +309,17 @@ async fn forward(
                 *replace,
             )
             .await?;
-            if let Some(target) = target {
-                let target = sql::snapshot(&target)?;
+            let target = target.as_ref().map(sql::snapshot).transpose()?;
+            if let Some(target) = &target {
                 if (target.kind == EntryKind::Directory) != (current.kind == EntryKind::Directory)
                     || (target.file_id == current.file_id && !same_inode)
                 {
                     return Err(CatalogError::Conflict);
                 }
-                removable(tx, &row.mount_id, &target).await?;
+                removable(tx, &row.mount_id, target).await?;
+            }
+            obsolete::reject(entry_changed.or(graph_changed))?;
+            if let Some(target) = target {
                 hide(tx, &row.mount_id, target.occurrence_id).await?;
             }
             put(
@@ -271,16 +332,6 @@ async fn forward(
             .await?
         }
         PublicationChange::Remove { .. } => {
-            if *callback
-                != (PublicationCallback::Remove {
-                    file_id: current.file_id,
-                    native_incarnation: current.native_incarnation,
-                    parent: current.parent,
-                    name: current.name.clone(),
-                })
-            {
-                return Err(CatalogError::Conflict);
-            }
             removable(tx, &row.mount_id, &current).await?;
             hide(tx, &row.mount_id, current.occurrence_id).await?;
             sql::snapshot(&sql::entry(tx, &row.mount_id, current.occurrence_id).await?)?

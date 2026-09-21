@@ -38,7 +38,9 @@ extension WeftVolume {
             switch delivery {
             case let .failed(error):
                 replyHandler(nil, nativeError(error))
-                return NativeReplyCompletion(failure: error)
+                // The native error was delivered. Rust retains the typed
+                // operation result and decides its disposition at Complete.
+                return NativeReplyCompletion()
             case let .applied(_, _, result):
                 // Applied.entry describes the P16 result, which can differ
                 // from the actual removed object. Consume only mutation.item.

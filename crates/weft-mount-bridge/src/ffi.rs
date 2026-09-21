@@ -16,8 +16,11 @@ use std::{
 };
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
+mod completion;
 mod directory;
 mod items;
+
+use completion::{FailureStage, ReplyFailures};
 
 type Completion = Shared<BoxFuture<'static, Result<()>>>;
 type NativeKey = (u64, u64);
@@ -168,7 +171,7 @@ struct State {
     cleanup_pending: usize,
     stopping: bool,
     detached: bool,
-    reply_failure: Option<MountError>,
+    reply_failure: ReplyFailures,
     close: Option<Completion>,
 }
 
@@ -282,7 +285,9 @@ impl Inner {
             let mut state = lock(&self.state);
             if state.cleanup_pending >= MAX_PENDING_OPERATIONS {
                 let error = capacity();
-                state.reply_failure.get_or_insert(error.clone());
+                state
+                    .reply_failure
+                    .record(FailureStage::BridgeCleanup, error.clone());
                 return Err(error);
             }
             state.cleanup_pending += 1;
@@ -299,9 +304,7 @@ impl Inner {
                 .await
                 .unwrap_or_else(|_| Err(task_error()));
             if let Err(error) = &result {
-                lock(&inner.state)
-                    .reply_failure
-                    .get_or_insert(error.clone());
+                inner.record_failure(FailureStage::BridgeCleanup, error);
             }
             result
         });
@@ -326,9 +329,7 @@ impl Inner {
                 Ok(result) => result,
                 Err(_) => {
                     let error = task_error();
-                    lock(&owner.state)
-                        .reply_failure
-                        .get_or_insert(error.clone());
+                    owner.record_failure(FailureStage::BridgeCleanup, &error);
                     Err(error)
                 }
             }
@@ -507,7 +508,7 @@ impl MountBridge {
                         }
                         inner.client.close_transport().await;
                     }
-                    let native = lock(&inner.state).reply_failure.clone();
+                    let native = lock(&inner.state).reply_failure.error();
                     match (native, detached) {
                         (Some(error), _) => Err(error),
                         (None, result) => result,
@@ -565,6 +566,7 @@ impl MountBridge {
         };
         begin.validate()?;
         let work = self.inner.owned(true, async move {
+            let mut failures = ReplyFailures::default();
             let fetched = match inner.reserve_retain() {
                 Err(error) => Err(error),
                 Ok(reservation) => match inner.client.begin_callback(begin.clone()).await {
@@ -588,9 +590,13 @@ impl MountBridge {
             };
             let delivery = match &fetched {
                 Ok(delivery) => delivery.clone(),
-                Err(error) => CallbackDelivery::Failed {
-                    error: error.clone(),
-                },
+                Err(error) => {
+                    failures.record(FailureStage::Begin, error.clone());
+                    inner.record_failure(FailureStage::Begin, error);
+                    CallbackDelivery::Failed {
+                        error: error.clone(),
+                    }
+                }
             };
             // Await the foreign future itself. Creating it is not native drain.
             let native = AssertUnwindSafe(async { reply.deliver(delivery).await })
@@ -598,38 +604,37 @@ impl MountBridge {
                 .await
                 .unwrap_or_else(|_| Err(task_error()));
             drop(reply);
+            if let Err(error) = &native {
+                failures.record(FailureStage::NativeReply, error.clone());
+                inner.record_failure(FailureStage::NativeReply, error);
+            }
             if let Ok(CallbackDelivery::Applied { mutation, .. }) = &fetched {
                 // A foreign throw before retain/select must still release the
                 // incoming token. Adopted native owners keep their original pin.
                 inner.release_snapshot(&mutation.item);
             }
             let released = inner.drain_retains().await;
-            let outcome = match (&fetched, &native, &released) {
-                (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
-                    NativeReplyOutcome::Failed {
-                        error: error.clone(),
-                    }
-                }
-                _ => NativeReplyOutcome::Replied,
+            if let Err(error) = &released {
+                failures.record(FailureStage::RetainDrain, error.clone());
+                inner.record_failure(FailureStage::RetainDrain, error);
+            }
+            let outcome = match failures.error() {
+                Some(error) => NativeReplyOutcome::Failed { error },
+                None => NativeReplyOutcome::Replied,
             };
             let completed = inner
                 .client
                 .complete_callback(CompleteCallbackRequest { begin, outcome })
                 .await;
-            let result = match (fetched, native, released, completed) {
-                (_, _, _, Err(error))
-                | (_, _, Err(error), _)
-                | (_, Err(error), _, _)
-                | (Err(error), _, _, _) => Err(error),
-                (Ok(CallbackDelivery::Failed { error }), _, _, _) => Err(error),
-                _ => Ok(()),
-            };
-            if let Err(error) = &result {
-                lock(&inner.state)
-                    .reply_failure
-                    .get_or_insert(error.clone());
+            if let Err(error) = &completed {
+                failures.record(FailureStage::Complete, error.clone());
+                inner.record_failure(FailureStage::Complete, error);
             }
-            result
+            // Replied means the real positive OR negative native block and its
+            // cleanup completed. Only the host's typed slot/Task may accept a
+            // logical rejection; ordinary SQL failures still fail Complete.
+            // No failure is inferred from or forgiven by DTO error code/text.
+            failures.error().map_or(Ok(()), Err)
         })?;
         Ok(Arc::new(ReplyTask {
             completion: work.shared(),

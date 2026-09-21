@@ -77,6 +77,7 @@ impl InspectionFixture {
             repository: self.repository.clone(),
             native: self.native.clone(),
             gate: Gate::new(),
+            inspector: None,
         }
     }
 
@@ -146,6 +147,81 @@ fn samples(before: InspectSnapshot, after: InspectSnapshot) -> Inspector {
             .expect("exactly two samples");
         futures::future::ready(Ok(value)).boxed()
     })
+}
+
+#[tokio::test]
+async fn active_file_oracle_distinguishes_dirty_ready_sealed_obsolete_and_changed_samples() {
+    use crate::verification::Check;
+    let fixture = InspectionFixture::new().await;
+    fixture.write_native();
+    let mut executor = fixture.executor();
+    let dirty = fixture.dirty();
+    executor.inspector = Some(fixed(dirty.clone()));
+    assert_eq!(
+        executor.check_entry(&fixture.entry).await.unwrap(),
+        Check::Ready
+    );
+    let sealed = fixture.sealed();
+    executor.inspector = Some(fixed(sealed.clone()));
+    assert_eq!(
+        executor.check_entry(&fixture.entry).await.unwrap(),
+        Check::Obsolete
+    );
+    executor.inspector = Some(samples(dirty.clone(), sealed));
+    assert_eq!(
+        executor.check_entry(&fixture.entry).await.unwrap(),
+        Check::Resample
+    );
+    let mut next_write = dirty.clone();
+    next_write.write_revision.as_mut().unwrap().durable_revision += 1;
+    executor.inspector = Some(samples(dirty, next_write));
+    assert_eq!(
+        executor.check_entry(&fixture.entry).await.unwrap(),
+        Check::Resample
+    );
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn active_file_oracle_keeps_exact_identity_and_stable_size_or_missing_failures() {
+    let fixture = InspectionFixture::new().await;
+    fixture.write_native();
+    let dirty = fixture.dirty();
+    let mut executor = fixture.executor();
+    for field in 0..10 {
+        let mut wrong = dirty.clone();
+        match field {
+            0 => wrong.entry.occurrence_id.0 += 1,
+            1 => wrong.entry.file_id.0 += 1,
+            2 => wrong.entry.native_incarnation += 1,
+            3 => wrong.entry.parent = OccurrenceId(99),
+            4 => wrong.entry.name = "another".into(),
+            5 => wrong.entry.kind = EntryKind::Directory,
+            6 => wrong.entry.canonical_item_id = Uuid::new_v4().to_string(),
+            7 => wrong.entry.present = false,
+            8 => wrong.entry.entry_id = Some(Uuid::new_v4().to_string()),
+            _ => wrong.entry.link_target = Some("..".into()),
+        }
+        executor.inspector = Some(fixed(wrong));
+        assert!(matches!(
+            executor.check_entry(&fixture.entry).await,
+            Err(Error::ReconciliationRequired)
+        ));
+    }
+    let mut wrong_size = dirty.clone();
+    wrong_size.size += 1;
+    executor.inspector = Some(fixed(wrong_size));
+    assert!(matches!(
+        executor.check_entry(&fixture.entry).await,
+        Err(Error::ReconciliationRequired)
+    ));
+    fs::remove_file(fixture.disk.path().join("native/source")).unwrap();
+    executor.inspector = Some(fixed(dirty));
+    assert!(matches!(
+        executor.check_entry(&fixture.entry).await,
+        Err(Error::ReconciliationRequired)
+    ));
+    fixture.close().await;
 }
 
 #[tokio::test]
