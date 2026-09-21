@@ -11,12 +11,14 @@ mod disk;
 mod layout;
 mod manifest;
 mod network;
+mod offline;
 mod reader;
 mod transfer;
 
 pub use disk::FileStore;
 pub use manifest::{Manifest, ManifestPage};
 pub use network::{FileClient, FileHandler, FileRemote, service, service_with_http};
+pub use offline::check_ready_read_only;
 pub use reader::FileReader;
 pub use transfer::{Transfer, TransferPhase, TransferState};
 

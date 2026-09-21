@@ -119,20 +119,26 @@ impl Store {
     }
 
     async fn validate(&self) -> Result<(), StoreError> {
+        Self::validate_connection(&self.connection).await
+    }
+
+    pub(crate) async fn validate_connection(
+        connection: &impl ConnectionTrait,
+    ) -> Result<(), StoreError> {
         // PG service processes only validate; a separate provisioning process executes DDL.
-        let row = db!(metadata::Entity::find_by_id(METADATA_ID).one(&self.connection))
+        let row = db!(metadata::Entity::find_by_id(METADATA_ID).one(connection))
             .map_err(|_| StoreError::Schema)?
             .ok_or(StoreError::Schema)?;
         if row.schema_version != SCHEMA_VERSION {
             return Err(StoreError::Schema);
         }
-        crate::jobs::validate_schema(&self.connection).await?;
-        crate::items::validate_schema(&self.connection)
+        crate::jobs::validate_schema(connection).await?;
+        crate::items::validate_schema(connection)
             .await
             .map_err(|_| StoreError::Schema)?;
-        crate::pairings::check_schema(&self.connection).await?;
-        crate::routes::validate_schema(&self.connection).await?;
-        crate::relay::validate_schema(&self.connection).await?;
+        crate::pairings::check_schema(connection).await?;
+        crate::routes::validate_schema(connection).await?;
+        crate::relay::validate_schema(connection).await?;
         Ok(())
     }
 

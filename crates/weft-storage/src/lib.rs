@@ -8,10 +8,12 @@ mod changes;
 mod entities;
 pub mod items;
 pub mod jobs;
+mod offline;
 pub mod pairings;
 pub mod relay;
 mod repository;
 pub mod routes;
 
 pub use changes::{Changes, notify_changed};
+pub use offline::{OfflineCheck, OfflineFileCursor, OfflineReadyFile, OfflineReadyPage};
 pub use repository::{Store, StoreError};

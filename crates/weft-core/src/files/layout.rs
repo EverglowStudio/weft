@@ -23,18 +23,7 @@ impl FileStore {
     }
 
     fn sharded_path(&self, directory: &str, hash: &str, extension: &str) -> FileResult<PathBuf> {
-        validate_hash(hash)?;
-        let mut path = self.root.as_ref().clone();
-        for component in [directory, &hash[..2], &hash[2..4]] {
-            path.push(component);
-            directory_or_missing(&path)?;
-        }
-        path.push(hash);
-        if !extension.is_empty() {
-            path.set_extension(extension);
-        }
-        regular_or_missing(&path)?;
-        Ok(path)
+        sharded_path(&self.root, directory, hash, extension)
     }
 
     // Retain the lock file: unlinking it would allow processes to lock different inodes.
@@ -79,6 +68,26 @@ impl FileStore {
             .open(&path)?;
         Ok(StagedFile { file, path })
     }
+}
+
+pub(super) fn sharded_path(
+    root: &Path,
+    directory: &str,
+    hash: &str,
+    extension: &str,
+) -> FileResult<PathBuf> {
+    validate_hash(hash)?;
+    let mut path = root.to_path_buf();
+    for component in [directory, &hash[..2], &hash[2..4]] {
+        path.push(component);
+        directory_or_missing(&path)?;
+    }
+    path.push(hash);
+    if !extension.is_empty() {
+        path.set_extension(extension);
+    }
+    regular_or_missing(&path)?;
+    Ok(path)
 }
 
 /// Own only files created by this operation. Cleanup never removes sources or final objects.
