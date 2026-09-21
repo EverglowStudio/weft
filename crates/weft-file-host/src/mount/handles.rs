@@ -395,12 +395,9 @@ impl Inner {
                         Ok(task) => task.wait().await.map(|_| ()).map_err(Error::from),
                         Err(error) => Err(error.into()),
                     };
-                    self.finish_data(
-                        result,
-                        handle.request.target.item.occurrence_id,
-                        &writer.request().session_id,
-                    )
-                    .await
+                    // Writes/truncates own their durable timestamp changes.
+                    // Sealing must preserve an untouched file or explicit mtime.
+                    Error::combine(result, refresh(&self.owner).await)
                 }
             }
             None => Err(Error::Closed),
@@ -511,8 +508,8 @@ impl Inner {
                 .await
                 .map(|_| ())
                 .map_err(Error::from);
-            self.finish_data(result, item.occurrence_id, &writer.request().session_id)
-                .await?;
+            // The durable truncate already touched metadata before this seal.
+            Error::combine(result, refresh(&self.owner).await)?;
         }
         Ok(())
     }

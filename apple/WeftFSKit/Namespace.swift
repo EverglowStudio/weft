@@ -55,6 +55,7 @@ extension WeftVolume {
             guard type == .file || type == .directory else { throw fsError(ENOTSUP) }
             let kind: EntryKind = type == .directory ? .directory : .file
             let attributes = try NativeAttributeRequest(request, creating: true)
+            try attributes.validateType(kind)
             let parentID = try id(directory)
             let name = try nativeName(name)
             let actual = try bridge.createActual(parentNativeId: parentID, name: name, kind: kind, linkTarget: nil)

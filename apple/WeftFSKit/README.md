@@ -123,6 +123,21 @@ catalog's 256 KiB aggregate budget. Empty values remain distinct from missing
 attributes. File aliases share metadata and xattrs. Unsupported flags report an
 error rather than pretending to enforce immutable/compressed semantics.
 
+The SDK's `mode` can contain a complete POSIX mode: native-ui-03 actually supplied
+`0100644` for an existing regular file. The adapter accepts permission-only modes
+or `S_IFREG`/`S_IFDIR`/`S_IFLNK` plus permissions, checks any type against the same
+immutable native ID's current Rust entry, and passes only `07777` to the catalog.
+The type check uses `getItem` outside the Items lock and within the same callback
+lease, before the attribute mutation. No type or metadata is cached in Swift.
+Create checks the SDK create operand and any explicit request type instead.
+Mismatched types, other type encodings, and bits outside `S_IFMT | 07777` return
+`EINVAL`; the ordinary read-only `.type` guard is unchanged. Permission-only
+requests need no extra lookup. The converter does not alter the SDK request or
+mark attributes consumed before the existing successful result boundary.
+The unchanged diagnostic field `mode_invalid` records raw bits outside `07777`,
+including a valid type; it is historical input evidence, not the new rejection
+predicate. Earlier diagnostic artifacts remain unchanged.
+
 ## Central acceptance still required
 
 These are source-level contracts, not results of a build or live mount. The
@@ -140,6 +155,7 @@ extension, and preserve its artifact hashes and actual observed callbacks:
 | I/O | Unaligned reads crossing 256 KiB boundaries, large SDK buffers, true EOF, fixed-version reads during replacement, sparse/truncate, write/close/reopen bytes |
 | Complete native writes | Record the actual native input length and reply count for 256 KiB, 256 KiB + 1, and 1 MiB buffers; every Rust payload stays at most 256 KiB with contiguous offsets and the exact final tail. Finder copying the 3,066,033-byte MP4 must preserve length and SHA after close/reopen. Zero length performs no write; overflow fails before any chunk; an error after an applied chunk remains an error and the callback lease lasts through its completion. These observations remain pending central execution. |
 | Ordinary metadata | FinderInfo and empty xattrs, create/replace/delete errors, aggregate limit, mode/flags/timestamps, non-file size request, local durability |
+| POSIX mode conversion | Run the direct SDK contract below, then repeat the actual Finder MP4 copy: full `0100644` must reach a successful native result with mode consumed, retain the item's file type, and preserve the mounted length/SHA after close/reopen. Reject mismatched types, unknown bits and unsupported type encodings without an attribute mutation. Actual Finder validation remains pending. |
 | Actual applications | Finder copy/new folder/rename/trash, TextEdit new/edit/save/replacement, IINA open/seek/close on the mounted file; capture visible application outcomes |
 | Shutdown | Stop ordinary admission, keep callback/Complete transport alive through actual drain, normal unmount/reclaim/deactivate, repeated close retaining the first error |
 
@@ -147,9 +163,38 @@ Do not substitute direct Rust calls, prototype tests, a platform compile, or a
 constructed Swift callback for those native/runtime observations. These checks
 continue the existing P18 acceptance and do not introduce another review round.
 
+`Contracts/AttributeMode.swift` directly exercises the production converter with
+real SDK requests: the observed full regular-file mode, all permission bits,
+file/directory/cycle-link type matches and mismatches, all other `S_IFMT`
+encodings, high unknown bits, create operand consistency, unchanged read-only
+and time guards, and the original consumed/non-file-size behavior. It is source
+prepared for central execution, not an executed test or a mounted result.
+The production packaging glob excludes this subdirectory. In the central queue,
+from the Weft repository root, set `P18_BINDINGS` and `P18_BUNDLE` to the same
+formal generation/bundle pair and `P18_MODE_OUT` to a new artifact directory:
+
+```sh
+mkdir "$P18_MODE_OUT"
+xcrun swiftc -parse-as-library -j 2 -swift-version 5 \
+  -sdk "$(xcrun --sdk macosx --show-sdk-path)" \
+  -target "$(uname -m)-apple-macos27.0" \
+  -module-cache-path "$P18_MODE_OUT/module-cache" \
+  -I "$P18_BINDINGS" -I "$P18_BUNDLE/module" \
+  -Xcc "-fmodule-map-file=$P18_BINDINGS/WeftMountBridgeFFI.modulemap" \
+  apple/WeftFSKit/NativeSupport.swift apple/WeftFSKit/Attributes.swift \
+  apple/WeftFSKit/Contracts/AttributeMode.swift \
+  "$P18_BUNDLE/module/WeftMountBridge.o" "$P18_BINDINGS/libweft_mount_bridge.a" \
+  -framework FSKit -framework Security -framework SystemConfiguration \
+  -lresolv -liconv -o "$P18_MODE_OUT/attribute-mode-contract"
+"$P18_MODE_OUT/attribute-mode-contract"
+```
+
 Public SDK references: Apple's [FSKit passthrough sample](https://developer.apple.com/documentation/fskit/building-a-passthrough-file-system),
 [UnaryFileSystemExtension](https://developer.apple.com/documentation/fskit/unaryfilesystemextension),
 [tryReclaim](https://developer.apple.com/documentation/fskit/fsitem/tryreclaim(_:)),
 and [FSWriteFileResult](https://developer.apple.com/documentation/fskit/fswritefileresult/init(byteswritten:itemattributes:freespace:)).
 The checked local headers are the macOS 27 SDK's `FSVolume.h`,
-`FSVolumeHandlerResult.h`, `FSItem.h`, and `FSVolumeDataCacheHandler.h`.
+`FSVolumeHandlerResult.h`, `FSItem.h`, `FSVolumeDataCacheHandler.h`, and Darwin's
+`sys/_types/_s_ifmt.h`. This SDK exposes the property as
+[`FSItem.Attributes.mode`](https://developer.apple.com/documentation/fskit/fsitem/attributes/mode);
+it does not expose a property named `posixMode` in these headers or its Swift interface.

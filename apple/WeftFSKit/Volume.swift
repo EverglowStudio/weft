@@ -174,15 +174,32 @@ final class WeftVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler,
 
     func setAttributes(_ request: FSItem.SetAttributesRequest, on item: FSItem,
                        context: FSContext) async throws -> FSSetAttributesResult {
+        var diagnostic = NativeSetAttributesDiagnostic(request)
         do {
             let lease = try callbacks.admit()
             defer { lease.finish() }
             let attributes = try NativeAttributeRequest(request)
-            let snapshot = try await bridge.setAttributes(nativeId: id(item), update: attributes.update)
-            let result = try required(FSSetAttributesResult(attributes: items.attributes(snapshot), freeSpace: nil))
+            let nativeID = try id(item)
+            if attributes.requiresTypeCheck {
+                diagnostic.stage = .bridge
+                let current = try await bridge.getItem(nativeId: nativeID)
+                diagnostic.stage = .convert
+                try attributes.validateType(current.entry.kind)
+            }
+            diagnostic.stage = .bridge
+            let snapshot = try await bridge.setAttributes(nativeId: nativeID, update: attributes.update)
+            let result = try required(FSSetAttributesResult(attributes: diagnostic.nativeAttributes {
+                try items.attributes(snapshot)
+            }, freeSpace: nil))
             attributes.finish(request, kind: snapshot.entry.kind)
+            diagnostic.stage = .returnReady
+            diagnostic.succeeded(consumed: request.consumedAttributes)
             return result
-        } catch { throw nativeError(error) }
+        } catch {
+            let mapped = nativeError(error)
+            diagnostic.failed(original: error, mapped: mapped)
+            throw mapped
+        }
     }
 
     func readSymbolicLink(_ item: FSItem, context: FSContext) async throws -> FSReadSymlinkResult {

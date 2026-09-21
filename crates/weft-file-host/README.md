@@ -203,9 +203,12 @@ Production startup is ordered as follows:
 Ordinary create prepares and durably imports a real empty CAS object outside
 SQL, then calls catalog `create(&Store, &CreateEntry)` for its P10 Create/Link,
 Ready fact and metadata transaction. Rename/unlink and native attributes/xattrs
-use the catalog APIs. Successful P15 write/truncate/seal calls catalog
-`touch_file` with a stable operation UUID; the close operation reserves the P15
-session UUID. Touch receipts contain no retry clock. The host rereads current
+use the catalog APIs. Successful P15 write/truncate calls catalog `touch_file`
+with a stable operation UUID. Close reserves the P15 session UUID for sealing
+and publication, then refreshes Owner without another metadata touch. A
+write-capable open with no mutation preserves mtime/ctime; actual same-byte
+writes still touch metadata, and close preserves later explicit time updates.
+Touch receipts contain no retry clock. The host rereads current
 attributes before assigning a new snapshot sequence, so an older idempotent
 metadata receipt cannot relabel old values as new. Metadata and P15 bytes have
 their documented separate transaction boundaries; metadata failure is returned
@@ -353,6 +356,13 @@ typed SQL failures. P16's separate low-level contracts compare against actual
 local filesystem stat results and check bounded cursor-preserving retries;
 they do not emulate or establish an FSKit mount.
 
+Close timestamp contracts use real SQLite/CAS/P15 state to distinguish a
+zero-operation session from same-byte writes and same-size truncates. They
+check a shared writer whose last resource belongs to a read handle, fixed old
+readers, repeated close, and explicit mtime after a mutation. Publication and
+its catalog revision still complete while close preserves the existing time
+attributes. These contracts do not establish TextEdit save acceptance.
+
 Integrate the P16 published source, D's schema-4 catalog/touch-file bundle and
 A's token-enabled bridge, plus the P16 inspection hook delta, before verifying
 this crate. The parent resolves workspace membership/lock once; this worker
@@ -360,6 +370,7 @@ changed neither. Use its single
 shared target, with no concurrent worktree builds:
 
 ```sh
+CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked --offline -p weft-file-host --lib mount::callback_tests::close_tests -- --test-threads=1
 CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked --offline -p weft-mount-publisher --lib -- --test-threads=1
 CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked --offline -p weft-file-host --lib mount:: -- --test-threads=1
 CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked --offline -p weft-file-host --test mount_contract -- --test-threads=1
