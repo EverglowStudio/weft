@@ -45,10 +45,38 @@ fn durable_request_round_trip_is_canonical_and_scope_does_not_alias_publication(
             .submit("node-a".into(), space.clone(), None)
             .unwrap()
     );
-    let second = request.submit("node-b".into(), space, None).unwrap();
+    let second = request
+        .submit("node-b".into(), space.clone(), None)
+        .unwrap();
     assert_ne!(first.key, second.key);
+    assert_ne!(first.publication_scope, second.publication_scope);
     assert_eq!(first.source, second.source);
     assert_eq!(first.source, encoded);
+    assert_eq!(first.expected_root, None);
+    let mut other_space = space.clone();
+    other_space.workspace_id = "another-library".into();
+    let third = request.submit("node-a".into(), other_space, None).unwrap();
+    assert_ne!(first.key, third.key);
+    assert_ne!(first.publication_scope, third.publication_scope);
+    let mut other_app = space.clone();
+    other_app.app_id = "another-product".into();
+    let fourth = request.submit("node-a".into(), other_app, None).unwrap();
+    assert_ne!(first.key, fourth.key);
+    assert_ne!(first.publication_scope, fourth.publication_scope);
+    let parent = "00000000-0000-4000-8000-000000000001";
+    let placement = request
+        .submit("node-a".into(), space.clone(), Some(parent.into()))
+        .unwrap();
+    assert_ne!(first.key, placement.key);
+    assert_eq!(first.publication_scope, placement.publication_scope);
+    assert_eq!(first.source, placement.source);
+    assert_eq!(placement.parent_item_id.as_deref(), Some(parent));
+    let mut other_recipe = request.clone();
+    other_recipe.operation = Operation::Thumbnail { max_edge: 512 };
+    let different_output = other_recipe.submit("node-a".into(), space, None).unwrap();
+    assert_ne!(first.key, different_output.key);
+    assert_eq!(first.publication_scope, different_output.publication_scope);
+    assert_ne!(first.source, different_output.source);
     assert_eq!(
         DerivationRequest::parse(&first.source)
             .unwrap()

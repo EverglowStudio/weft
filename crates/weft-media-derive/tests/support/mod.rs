@@ -15,6 +15,13 @@ pub const WAIT: Duration = Duration::from_secs(240);
 pub const MANIFEST_SHA256: &str =
     "13c00a851e0c8b1dbf2787051d0a31098a74d28cd797d5f571c45897e2ac11f7";
 
+pub fn expect_ready(outcome: DerivationOutcome) -> ReadyDerivation {
+    match outcome {
+        DerivationOutcome::Ready(ready) => *ready,
+        other => panic!("expected retained Ready derivation details: {other:?}"),
+    }
+}
+
 pub fn env_path(name: &str) -> PathBuf {
     std::env::var_os(name)
         .map(PathBuf::from)
@@ -174,10 +181,12 @@ impl Harness {
             PathBuf::from(env!("CARGO_BIN_EXE_weft-media-derive")),
         )
         .unwrap();
-        let ready = tokio::time::timeout(WAIT, run.wait())
-            .await
-            .unwrap()
-            .unwrap();
+        let ready = expect_ready(
+            tokio::time::timeout(WAIT, run.wait())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
         let original = self.files.ready_path(&request.source.hash).await.unwrap();
         assert_eq!(
             std::fs::metadata(original).unwrap().len(),

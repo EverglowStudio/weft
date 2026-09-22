@@ -1,4 +1,4 @@
-use crate::{Error, Result, disk::Verified, publish, runtime::Inner};
+use crate::{Error, Result, disk::Verified, runtime::Inner};
 use std::sync::Arc;
 use weft_plugin_host::{Attempt, PluginHandle};
 use weft_plugin_sdk::{CancellationToken, DiscoverRequest, ReadRequest, ResolveRequest, Target};
@@ -32,11 +32,9 @@ pub(crate) async fn run(
         attempt.ensure_current()?;
         if target.item_id.is_none() {
             if target.intent.is_none() {
+                inner.jobs.pin_publication(claim, &target.key).await?;
                 target = if target.source.directory {
-                    inner
-                        .jobs
-                        .prepare(claim, &target.key, publish::create(&target, None)?)
-                        .await?
+                    inner.jobs.prepare(claim, &target.key, None).await?
                 } else {
                     download(inner, claim, plugin, context, attempt, writer_stop, &target).await?
                 };
@@ -46,7 +44,7 @@ pub(crate) async fn run(
                 target = inner.jobs.target(key, &target.key).await?;
             }
             attempt.ensure_current()?;
-            publish::target(&inner.store, &inner.jobs, claim, &target).await?;
+            inner.store.publish_job_target(claim, &target.key).await?;
             if let Some(name) = &target.stage_name {
                 inner.staging.remove(name).await?;
             }
@@ -80,22 +78,12 @@ pub(crate) async fn run(
                 .await?;
         }
     }
-    while let Some(mut placement) = inner.jobs.next_placement(key).await? {
+    while let Some(placement) = inner.jobs.next_placement(key).await? {
         attempt.ensure_current()?;
-        if placement.intent.is_none() {
-            let child = inner
-                .jobs
-                .target(key, &placement.target_key)
-                .await?
-                .item_id
-                .ok_or(JobError::Schema)?;
-            let intent = publish::placement(&placement, child)?;
-            placement = inner
-                .jobs
-                .prepare_placement(claim, &placement, intent)
-                .await?;
-        }
-        publish::extra_link(&inner.store, &inner.jobs, claim, &placement).await?;
+        inner
+            .store
+            .publish_job_placement(claim, &placement.parent_item_id, &placement.target_key)
+            .await?;
     }
     Ok(())
 }
@@ -230,17 +218,14 @@ async fn download(
     attempt.ensure_current()?;
     let Verified { hash, size } = verified;
     inner.jobs.progress(claim, &target.key, &name, size).await?;
-    let intent = publish::create(
-        &target,
-        Some(ItemFile {
-            hash,
-            size,
-            media_type: "application/octet-stream".into(),
-        }),
-    )?;
+    let file = Some(ItemFile {
+        hash,
+        size,
+        media_type: "application/octet-stream".into(),
+    });
     // This durable intent precedes any CAS sealing. A commit with a lost reply
     // is recovered from SQL; the raw file is retained on every failure path.
-    Ok(inner.jobs.prepare(claim, &target.key, intent).await?)
+    Ok(inner.jobs.prepare(claim, &target.key, file).await?)
 }
 
 async fn seal(

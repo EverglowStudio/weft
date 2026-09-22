@@ -16,6 +16,7 @@ pub enum Error {
     ProcessIdentity,
     #[error("native transport disconnected; callback resources remain owned")]
     Disconnected,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[error(transparent)]
     Native(#[from] weft_mount_bridge::MountError),
     #[error(transparent)]
@@ -24,6 +25,7 @@ pub enum Error {
     Cache(#[from] weft_file_cache::CacheError),
     #[error(transparent)]
     Writeback(#[from] weft_writeback::Error),
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[error(transparent)]
     Publisher(#[from] weft_mount_publisher::Error),
     #[error("file host filesystem operation failed")]

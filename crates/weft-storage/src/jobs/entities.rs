@@ -8,7 +8,13 @@ pub(super) mod job {
         pub namespace: String,
         #[sea_orm(primary_key, auto_increment = false)]
         pub command_id: String,
-        pub request: Vec<u8>,
+        pub request: Option<Vec<u8>>,
+        pub publication_scope: String,
+        pub plugin_id: String,
+        pub app_id: String,
+        pub workspace_id: String,
+        pub details: String,
+        pub result: Option<Vec<u8>>,
         pub request_digest: String,
         pub target_node: String,
         pub state: String,
@@ -52,8 +58,11 @@ pub(super) mod target {
         pub edge_id: Option<String>,
         pub stage_name: Option<String>,
         pub staged_bytes: i64,
+        pub publication: Option<Vec<u8>>,
+        pub final_plan: Option<Vec<u8>>,
         pub intent: Option<Vec<u8>>,
         pub sealed: bool,
+        pub publication_base: Option<Vec<u8>>,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -76,7 +85,8 @@ pub(super) mod placement {
         #[sea_orm(primary_key, auto_increment = false)]
         pub target_key: String,
         pub name: String,
-        pub intent: Option<Vec<u8>>,
+        pub publication: Option<Vec<u8>>,
+        pub final_plan: Option<Vec<u8>>,
         pub edge_id: Option<String>,
     }
 
@@ -97,6 +107,71 @@ pub(super) mod quota {
         pub accepted: i32,
     }
 
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub(super) mod scope {
+    use sea_orm::entity::prelude::*;
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "weft_publication_scope")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub namespace: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub publication_scope: String,
+        pub plugin_id: String,
+        pub target_node: String,
+        pub app_id: String,
+        pub workspace_id: String,
+    }
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub(super) mod object {
+    use sea_orm::entity::prelude::*;
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "weft_publication_object")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub namespace: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub publication_scope: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub target_key: String,
+        #[sea_orm(column_type = "Text")]
+        pub canonical_id: String,
+        pub item_id: String,
+        pub revision: i64,
+        pub source_version: String,
+        pub kind: String,
+        pub file: Option<Vec<u8>>,
+        pub baseline: Vec<u8>,
+    }
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub(super) mod publication_placement {
+    use sea_orm::entity::prelude::*;
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "weft_publication_placement")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub namespace: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub publication_scope: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub parent_item_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub target_key: String,
+        pub edge_id: String,
+        pub baseline: Vec<u8>,
+    }
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
     pub enum Relation {}
     impl ActiveModelBehavior for ActiveModel {}

@@ -5,6 +5,7 @@
 
 mod error;
 mod layout;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod mount;
 mod reads;
 
@@ -57,7 +58,10 @@ struct Services {
     plugins: Option<Arc<Host>>,
     ingest: Option<Arc<IngestRuntime>>,
     file_store: Option<weft_core::files::FileStore>,
+    cas_root: Option<PathBuf>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     mount: Mutex<Option<mount::Opening>>,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     mount_failure: tokio::sync::watch::Sender<Option<Error>>,
 }
 impl Default for Services {
@@ -74,7 +78,10 @@ impl Default for Services {
             plugins: None,
             ingest: None,
             file_store: None,
+            cas_root: None,
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             mount: Mutex::new(None),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             mount_failure: tokio::sync::watch::channel(None).0,
         }
     }
@@ -126,6 +133,13 @@ impl FileHost {
     }
     pub fn root(&self) -> &Path {
         &self.services.layout.as_ref().expect("opened layout").root
+    }
+    /// Return the selected path passed to this host's FileStore at open.
+    /// This is the external CAS root or the standard library-local CAS path.
+    /// The accessor adds no normalization or root validation.
+    /// The path remains available during and after close.
+    pub fn cas_root(&self) -> &Path {
+        self.services.cas_root.as_deref().expect("opened CAS")
     }
     pub fn owner(&self) -> Arc<Owner> {
         self.services.owner.as_ref().expect("opened Owner").clone()
@@ -200,13 +214,26 @@ impl FileHost {
         let owner = self.owner();
         let stop = owner.lifetime();
         let logs = self.logging().observer();
-        tokio::select! {
-            error = owner.item_file_worker_failure() => error.into(),
-            error = owner.route_worker_failure() => error.into(),
-            error = self.read_failure() => error,
-            error = mount::wait_failure(&self.services) => error,
-            result = logs.wait_stopped() => result.err().map(Error::from).unwrap_or(Error::Closed),
-            _ = stop.cancelled() => Error::Closed,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            tokio::select! {
+                error = owner.item_file_worker_failure() => error.into(),
+                error = owner.route_worker_failure() => error.into(),
+                error = self.read_failure() => error,
+                error = mount::wait_failure(&self.services) => error,
+                result = logs.wait_stopped() => result.err().map(Error::from).unwrap_or(Error::Closed),
+                _ = stop.cancelled() => Error::Closed,
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            tokio::select! {
+                error = owner.item_file_worker_failure() => error.into(),
+                error = owner.route_worker_failure() => error.into(),
+                error = self.read_failure() => error,
+                result = logs.wait_stopped() => result.err().map(Error::from).unwrap_or(Error::Closed),
+                _ = stop.cancelled() => Error::Closed,
+            }
         }
     }
     pub async fn register_local_import(&self, registration: Registration) -> Result<PluginHandle> {
@@ -336,8 +363,11 @@ impl Services {
             ));
         }
         let cas = cas_root.unwrap_or_else(|| layout.root.join("cas"));
-        let files =
-            tokio::task::spawn_blocking(move || weft_core::files::FileStore::open(cas)).await??;
+        let (files, cas) = tokio::task::spawn_blocking(move || {
+            weft_core::files::FileStore::open(&cas).map(|files| (files, cas))
+        })
+        .await??;
+        self.cas_root = Some(cas);
         // P15 must share the very same CAS pins and disk writer ownership.
         self.file_store = Some(files.clone());
         owner.attach_files(files)?;
@@ -371,12 +401,15 @@ impl Services {
     }
     async fn close(&self) -> Result<()> {
         let mut result = Ok(());
-        let opening = self.mount.lock().expect("mount initialization").clone();
-        if let Some(opening) = opening {
-            result = match opening.await {
-                Ok(mount) => mount.close().await,
-                Err(error) => Err(error),
-            };
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let opening = self.mount.lock().expect("mount initialization").clone();
+            if let Some(opening) = opening {
+                result = match opening.await {
+                    Ok(mount) => mount.close().await,
+                    Err(error) => Err(error),
+                };
+            }
         }
         self.read_tasks.close();
         self.read_tasks.wait().await;

@@ -117,7 +117,7 @@ async fn open_validation_failure_after_successful_bootstrap_still_closes() {
         .execute(
             Query::update()
                 .table(Alias::new("weft_ingest_quota"))
-                .value(Alias::new("schema_version"), 0),
+                .value(Alias::new("accepted"), -1),
         )
         .await
         .unwrap();
@@ -134,19 +134,19 @@ async fn open_validation_failure_after_successful_bootstrap_still_closes() {
     assert_eq!(pool.size(), 0);
     assert!(matches!(Store::open(&url).await, Err(StoreError::Schema)));
     let connection = Database::connect(&url).await.unwrap();
-    let version: i32 = connection
+    let accepted: i32 = connection
         .query_one(
             Query::select()
-                .column(Alias::new("schema_version"))
+                .column(Alias::new("accepted"))
                 .from(Alias::new("weft_ingest_quota"))
                 .and_where(Expr::col(Alias::new("id")).eq(1)),
         )
         .await
         .unwrap()
         .unwrap()
-        .try_get("", "schema_version")
+        .try_get("", "accepted")
         .unwrap();
-    assert_eq!(version, 0, "failed validation must not repair the version");
+    assert_eq!(accepted, -1, "failed validation must not repair the quota");
     connection.close().await.unwrap();
 }
 

@@ -37,10 +37,29 @@ pub enum Error {
     Rpc(#[source] Arc<ConnectError>),
     #[error("plugin call cleanup failed: {0}")]
     Cleanup(#[source] Arc<Error>),
+    #[error("plugin call failed and cleanup also failed")]
+    CallCleanup {
+        #[source]
+        cause: Arc<Error>,
+        cleanup: Arc<Error>,
+    },
     #[error("plugin process I/O failed: {0}")]
     Io(#[source] Arc<std::io::Error>),
     #[error("plugin supervisor task stopped unexpectedly")]
     WorkerStopped,
+}
+impl Error {
+    pub(crate) fn has_cleanup(&self) -> bool {
+        matches!(self, Self::Cleanup(_) | Self::CallCleanup { .. })
+    }
+
+    pub(crate) fn is_protocol(&self) -> bool {
+        let mut cause = self;
+        while let Self::CallCleanup { cause: primary, .. } = cause {
+            cause = primary.as_ref();
+        }
+        matches!(cause, Self::Protocol(_))
+    }
 }
 impl From<ConnectError> for Error {
     fn from(value: ConnectError) -> Self {

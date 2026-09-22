@@ -46,3 +46,36 @@ version/lease/attempt refusal, cross-process-instance lease fencing,
 externally managed development sockets,
 and invalid wire sequence/attempt/size/page/end-of-stream rejection. These
 are protocol/process checks, not actual provider/NAS/download/ingest evidence.
+
+`tests/action_contract.rs` adds independent source contracts for the explicit
+Action unary. Its action fixture owns a real Unix pipe worker, a scratch file
+and a release socket for each complete invocation. The provider future owns
+the pipe writer; `finish_call` joins EOF/release before removing scratch. The
+host result and close must remain pending while those resources are live.
+The tests also cover an accepted business error, observer loss, cancellation,
+supersede, deadline, a real nonempty-directory cleanup failure, invalid echo,
+oversize response, absent capability and process exit after acceptance. Call
+and PID counts check that errors do not cause automatic replay or restart;
+cleanup success additionally checks real paths and process reaping.
+
+The additional dual-error Action contract combines a real permission-denied
+reply or cancellation with the nonempty-directory unlink failure. It checks
+both typed causes, pipe/worker completion, process reaping, and identical
+retained causes across repeated close and rejected new work. The original
+success-plus-cleanup-failure case remains `Error::Cleanup`. The 19 process
+contracts retain their timeouts and resource assertions; failed Cancel and
+interrupted cleanup waits now also assert `CallCleanup` and retain both causes
+across repeated observations. Ordinary business errors with successful cleanup
+remain covered by the existing Action contract.
+
+These changes are source-only. The original Action `wiring.patch` enables
+Tokio `io-util` for this fixture; the dual-error delta needs no wiring change.
+After integration, the build owner can queue both targets serially:
+
+```sh
+CARGO_INCREMENTAL=0 cargo test -j 2 --locked --manifest-path plugins/protocol-fixture/Cargo.toml --test action_contract --test process_contract -- --test-threads=1
+```
+
+These contracts do not make an HTTP payment or prove external exactly-once
+execution. P17's durable fence and 32 KiB site request/result contract are
+validated in its independent workstream.

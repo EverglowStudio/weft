@@ -1,5 +1,5 @@
 //! Real host/SQLite/CAS/Connect contracts. No filesystem mount is emulated.
-#![cfg(unix)]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::{path::Path, sync::Arc, time::Duration};
 use weft_file_host::{

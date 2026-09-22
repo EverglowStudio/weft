@@ -19,11 +19,14 @@ use weft_plugin_sdk::{CancellationToken, HOST_SLOTS, MAX_QUEUED};
 use weft_storage::{
     Store,
     jobs::{
-        JobClaim, JobError, JobKey, JobSnapshot, JobState, JobStore, SubmitJob, validate_lease,
+        CompletedJobReceipt, JobClaim, JobError, JobKey, JobRecord, JobSnapshot, JobState,
+        JobStore, SubmitJob, validate_lease,
     },
 };
 
-type Completion = Shared<BoxFuture<'static, Result<JobSnapshot>>>;
+tokio::task_local! { static IN_COMPLETION_OBSERVER: (); }
+
+type Completion = Shared<BoxFuture<'static, Result<JobRecord>>>;
 
 /// A host wakeup after an owned attempt/control task has drained. This is not a
 /// publication acknowledgment. The callback is fixed at construction and is
@@ -31,6 +34,23 @@ type Completion = Shared<BoxFuture<'static, Result<JobSnapshot>>>;
 pub type CompletionObserver = Arc<
     dyn Fn() -> BoxFuture<'static, std::result::Result<(), weft_core::ConnectError>> + Send + Sync,
 >;
+
+/// Host-owned preparation after the durable claim exists. Keep any RoutePermit
+/// alive through the original RunHandle completion; returned bytes do not own it.
+/// The callback must observe cancellation and join its own IO before returning.
+pub type ContextPreparation = Arc<
+    dyn Fn(
+            Attempt,
+            CancellationToken,
+        ) -> BoxFuture<'static, std::result::Result<Vec<u8>, weft_core::ConnectError>>
+        + Send
+        + Sync,
+>;
+
+enum ContextInput {
+    Fixed(Vec<u8>),
+    Prepared(ContextPreparation),
+}
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -92,6 +112,7 @@ struct Active {
     stop: CancellationToken,
     done: Completion,
     cancelling: bool,
+    compacting: bool,
 }
 
 /// Dropping an observer never drops a provider/disk task. Durable query remains
@@ -102,7 +123,7 @@ pub struct RunHandle {
 }
 impl RunHandle {
     pub async fn wait(&self) -> Result<JobSnapshot> {
-        self.done.clone().await
+        Ok(self.done.clone().await?.into_full()?)
     }
 }
 
@@ -166,7 +187,7 @@ impl IngestRuntime {
         &self.inner.jobs
     }
 
-    pub async fn submit(&self, request: SubmitJob) -> Result<JobSnapshot> {
+    pub async fn submit(&self, request: SubmitJob) -> Result<JobRecord> {
         let done = {
             let mut admission = self.inner.admission.lock().expect("ingest admission");
             if self.inner.stop.is_cancelled() {
@@ -218,7 +239,29 @@ impl IngestRuntime {
         if context.len() > weft_plugin_sdk::MAX_CONTROL_BYTES {
             return Err(Error::Capacity);
         }
-        let snapshot = self.inner.jobs.query(key).await?;
+        self.start_inner(key, plugin, ContextInput::Fixed(context))
+            .await
+    }
+
+    /// Prepare transient context using the actual claim's invocation. Preparation
+    /// shares the attempt's heartbeat, cancellation and owned cleanup lifetime.
+    pub async fn start_with_context(
+        &self,
+        key: &JobKey,
+        plugin: PluginHandle,
+        prepare: ContextPreparation,
+    ) -> Result<RunHandle> {
+        self.start_inner(key, plugin, ContextInput::Prepared(prepare))
+            .await
+    }
+
+    async fn start_inner(
+        &self,
+        key: &JobKey,
+        plugin: PluginHandle,
+        context: ContextInput,
+    ) -> Result<RunHandle> {
+        let snapshot = self.inner.jobs.query(key).await?.into_full()?;
         if snapshot.request.target_node != self.inner.node
             || snapshot.request.plugin_id != plugin.manifest().plugin_id
             || snapshot.request.artifact != plugin.manifest().artifact
@@ -260,7 +303,9 @@ impl IngestRuntime {
                     .execute(task_key, plugin, context, task_stop, queued)
                     .await
             };
-            inner.completed(result).await
+            inner
+                .completed(result.map(Box::new).map(JobRecord::Full))
+                .await
         });
         let done = async move { task.await? }.boxed().shared();
         active.insert(
@@ -269,12 +314,13 @@ impl IngestRuntime {
                 stop,
                 done: done.clone(),
                 cancelling: false,
+                compacting: false,
             },
         );
         Ok(RunHandle { done })
     }
 
-    pub async fn cancel_and_wait(&self, key: &JobKey) -> Result<JobSnapshot> {
+    pub async fn cancel_and_wait(&self, key: &JobKey) -> Result<JobRecord> {
         key.validate()?;
         let done = {
             let mut admission = self.inner.admission.lock().expect("ingest admission");
@@ -282,6 +328,11 @@ impl IngestRuntime {
                 return Err(Error::Closed);
             }
             let active = &mut admission.active;
+            if active.get(key).is_some_and(|entry| {
+                entry.compacting && entry.done.clone().now_or_never().is_none()
+            }) {
+                return Err(JobError::Conflict.into());
+            }
             if let Some(entry) = active.get(key).filter(|entry| entry.cancelling)
                 && !matches!(entry.done.clone().now_or_never(), Some(Err(_)))
             {
@@ -313,6 +364,7 @@ impl IngestRuntime {
                         stop,
                         done: done.clone(),
                         cancelling: true,
+                        compacting: false,
                     },
                 );
                 done
@@ -321,6 +373,82 @@ impl IngestRuntime {
         // The owned control task, including SQL and scratch cleanup, remains
         // tracked if this observer is dropped. Close awaits the same join.
         done.await
+    }
+
+    /// Explicit owned compaction joins the entire prior completion, including its
+    /// observer, before reclaiming scratch or SQL detail. Do not call from that
+    /// same job's completion observer (it would wait for itself).
+    pub async fn compact_completed(&self, key: &JobKey) -> Result<CompletedJobReceipt> {
+        if IN_COMPLETION_OBSERVER.try_with(|_| ()).is_ok() {
+            return Err(Error::Invalid(
+                "compaction cannot join from a completion observer",
+            ));
+        }
+        key.validate()?;
+        let done = {
+            let mut admission = self.inner.admission.lock().expect("ingest admission");
+            if self.inner.stop.is_cancelled() {
+                return Err(Error::Closed);
+            }
+            let active = &mut admission.active;
+            if let Some(entry) = active.get(key).filter(|e| e.compacting)
+                && !matches!(entry.done.clone().now_or_never(), Some(Err(_)))
+            {
+                entry.done.clone()
+            } else {
+                self.inner.reap_completed(active, Some(key));
+                if !active.contains_key(key) && active.len() >= HOST_SLOTS + MAX_QUEUED {
+                    return Err(Error::Capacity);
+                }
+                let previous = active.get(key).map(|e| e.done.clone());
+                let inner = self.inner.clone();
+                let task_key = key.clone();
+                let task = tokio::spawn(async move {
+                    let joined = match previous {
+                        Some(previous) => previous.await.map(|_| ()),
+                        None => Ok(()),
+                    };
+                    let result = async {
+                        // Completed SQL state can precede the final observer. Await its
+                        // actual completion; never replace/drop the executing owner.
+                        match inner.jobs.query(&task_key).await? {
+                            JobRecord::Full(v) if v.state == JobState::Completed => {
+                                inner.remove_withdrawn_stages(&task_key).await?
+                            }
+                            JobRecord::Compacting(_) | JobRecord::Compacted(_) => {}
+                            _ => {
+                                return Err(Error::Invalid("only completed jobs can be compacted"));
+                            }
+                        }
+                        Ok(JobRecord::Compacted(
+                            inner.jobs.compact_completed(&task_key).await?,
+                        ))
+                    }
+                    .await;
+                    let result = match (joined, result) {
+                        (Ok(()), result) => result,
+                        (Err(primary), Ok(_)) => Err(primary),
+                        (Err(primary), Err(cleanup)) => Err(Error::combine(primary, cleanup)),
+                    };
+                    inner.completed(result).await
+                });
+                let done = async move { task.await? }.boxed().shared();
+                active.insert(
+                    key.clone(),
+                    Active {
+                        stop: CancellationToken::new(),
+                        done: done.clone(),
+                        cancelling: false,
+                        compacting: true,
+                    },
+                );
+                done
+            }
+        };
+        match done.await? {
+            JobRecord::Compacted(v) => Ok(v),
+            _ => Err(JobError::Schema.into()),
+        }
     }
 
     pub fn begin_close(&self) {
@@ -366,10 +494,11 @@ impl Drop for IngestRuntime {
 }
 
 impl Inner {
-    async fn completed(&self, result: Result<JobSnapshot>) -> Result<JobSnapshot> {
+    async fn completed(&self, result: Result<JobRecord>) -> Result<JobRecord> {
         // No admission, SQL, or failure lock is held across this external callback.
         let notification = match &self.completion {
-            Some(completion) => completion()
+            Some(completion) => IN_COMPLETION_OBSERVER
+                .scope((), completion())
                 .await
                 .map_err(|error| Error::Completion(Arc::new(error))),
             None => Ok(()),
@@ -420,7 +549,7 @@ impl Inner {
         self: Arc<Self>,
         key: JobKey,
         worker: Option<Completion>,
-    ) -> Result<JobSnapshot> {
+    ) -> Result<JobRecord> {
         let cancelled = self.jobs.cancel(&key).await.map_err(Error::from);
         let joined = match worker {
             Some(worker) => worker.await.map(|_| ()),
@@ -428,7 +557,7 @@ impl Inner {
         };
         // Business failure does not make joined scratch unsafe to reclaim.
         // Withdrawal must be durable first; preserve every cleanup failure.
-        let cleanup = if matches!(&cancelled, Ok(snapshot) if snapshot.state == JobState::Cancelled)
+        let cleanup = if matches!(&cancelled, Ok(snapshot) if snapshot.state() == JobState::Cancelled)
         {
             self.remove_withdrawn_stages(&key).await
         } else {
@@ -472,7 +601,7 @@ impl Inner {
         self: Arc<Self>,
         key: JobKey,
         plugin: PluginHandle,
-        context: Vec<u8>,
+        context: ContextInput,
         stop: CancellationToken,
         queued: OwnedSemaphorePermit,
     ) -> Result<JobSnapshot> {
@@ -487,7 +616,7 @@ impl Inner {
             .claim(&key, &self.node, &self.worker, self.config.lease_ms)
             .await?;
         let observation = Observation::begin(Operation::JobAttempt);
-        let result = self.run_claim(&claim, &plugin, &context, &stop).await;
+        let result = self.run_claim(&claim, &plugin, context, &stop).await;
         observation.finish(match &result {
             Ok(_) => Outcome::Succeeded,
             Err(error) if error.interrupted() => Outcome::Interrupted,
@@ -500,7 +629,7 @@ impl Inner {
         self: &Arc<Self>,
         claim: &JobClaim,
         plugin: &PluginHandle,
-        context: &[u8],
+        context: ContextInput,
         stop: &CancellationToken,
     ) -> Result<JobSnapshot> {
         let attempt = Attempt::new(
@@ -509,15 +638,30 @@ impl Inner {
         )?;
         let disk_stop = weft_core::CancellationToken::new();
         let writer_stop = CancellationToken::new();
-        let work = pipeline::run(
-            self,
-            claim,
-            plugin,
-            context,
-            &attempt,
-            &disk_stop,
-            &writer_stop,
-        );
+        let work = async {
+            let context = match context {
+                ContextInput::Fixed(bytes) => bytes,
+                ContextInput::Prepared(prepare) => prepare(attempt.clone(), writer_stop.clone())
+                    .await
+                    .map_err(|error| Error::ContextPreparation(Arc::new(error)))?,
+            };
+            if context.len() > weft_plugin_sdk::MAX_CONTROL_BYTES {
+                return Err(Error::Capacity);
+            }
+            // A callback can finish successfully after cancellation was signalled.
+            // That must never authorize the first Resolve or any later provider IO.
+            attempt.ensure_current()?;
+            pipeline::run(
+                self,
+                claim,
+                plugin,
+                &context,
+                &attempt,
+                &disk_stop,
+                &writer_stop,
+            )
+            .await
+        };
         tokio::pin!(work);
         let heartbeat_stop = CancellationToken::new();
         let heartbeat_inner = self.clone();

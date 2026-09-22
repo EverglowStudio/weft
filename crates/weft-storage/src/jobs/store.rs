@@ -1,6 +1,6 @@
 use super::{
     entities::{job, quota, target},
-    types::{decode, encode, validate_text},
+    types::{encode, validate_text},
     *,
 };
 use crate::Store;
@@ -27,21 +27,21 @@ impl JobStore {
     }
 
     pub async fn begin(&self) -> JobResult<DatabaseTransaction> {
-        Ok(self
-            .connection
-            .begin_with_options(sea_orm::TransactionOptions {
-                isolation_level: (self.backend() == DbBackend::Postgres)
-                    .then_some(sea_orm::IsolationLevel::ReadCommitted),
-                sqlite_transaction_mode: (self.backend() == DbBackend::Sqlite)
-                    .then_some(sea_orm::SqliteTransactionMode::Immediate),
-                ..Default::default()
-            })
-            .await?)
+        begin(&self.connection).await
     }
 
-    pub async fn query(&self, key: &JobKey) -> JobResult<JobSnapshot> {
+    pub async fn query(&self, key: &JobKey) -> JobResult<JobRecord> {
+        Self::query_connection(&self.connection, key).await
+    }
+
+    /// Read one original command through a caller-owned connection or transaction.
+    /// This does not open a pool, start a transaction or recover a claim.
+    pub async fn query_connection(
+        connection: &impl ConnectionTrait,
+        key: &JobKey,
+    ) -> JobResult<JobRecord> {
         key.validate()?;
-        read(&self.connection, key).await?.ok_or(JobError::NotFound)
+        read(connection, key).await?.ok_or(JobError::NotFound)
     }
 
     pub async fn list(
@@ -49,7 +49,7 @@ impl JobStore {
         namespace: &str,
         after: &str,
         limit: u32,
-    ) -> JobResult<Vec<JobSnapshot>> {
+    ) -> JobResult<Vec<JobRecord>> {
         validate_text(namespace, 128)?;
         if limit == 0 || limit > MAX_PAGE || after.len() > 128 || after.contains('\0') {
             return Err(JobError::Invalid("invalid job page"));
@@ -62,16 +62,16 @@ impl JobStore {
             .all(&self.connection)
             .await?
             .into_iter()
-            .map(snapshot)
+            .map(super::records::record)
             .collect()
     }
 
-    pub async fn submit(&self, request: SubmitJob) -> JobResult<JobSnapshot> {
+    pub async fn submit(&self, request: SubmitJob) -> JobResult<JobRecord> {
         let digest = request.digest()?;
         let tx = self.begin().await?;
         let result = async {
             if let Some(previous) = read(&tx, &request.key).await? {
-                return if previous.request_digest == digest {
+                return if previous.request_digest() == digest {
                     Ok(previous)
                 } else {
                     Err(JobError::Conflict)
@@ -90,7 +90,7 @@ impl JobStore {
                 // Another pool can have committed this same identity while
                 // this transaction waited for the final quota slot.
                 if let Some(previous) = read(&tx, &request.key).await? {
-                    return if previous.request_digest == digest {
+                    return if previous.request_digest() == digest {
                         Ok(previous)
                     } else {
                         Err(JobError::Conflict)
@@ -101,7 +101,13 @@ impl JobStore {
             let inserted = E::insert(job::ActiveModel {
                 namespace: Set(request.key.namespace.clone()),
                 command_id: Set(request.key.command_id.clone()),
-                request: Set(encode(&request)?),
+                request: Set(Some(encode(&request)?)),
+                publication_scope: Set(request.publication_scope.clone()),
+                plugin_id: Set(request.plugin_id.clone()),
+                app_id: Set(request.space.app_id.clone()),
+                workspace_id: Set(request.space.workspace_id.clone()),
+                details: Set("full".into()),
+                result: Set(None),
                 request_digest: Set(digest.clone()),
                 target_node: Set(request.target_node.clone()),
                 state: Set("pending".into()),
@@ -135,9 +141,10 @@ impl JobStore {
                     .await?;
             }
             let previous = read(&tx, &request.key).await?.ok_or(JobError::Schema)?;
-            if previous.request_digest != digest {
+            if previous.request_digest() != digest {
                 return Err(JobError::Conflict);
             }
+            super::ledger::lock_scope(&tx, &request).await?;
             Ok(previous)
         }
         .await;
@@ -187,7 +194,7 @@ impl JobStore {
             if changed.rows_affected != 1 {
                 return Err(JobError::LeaseLost);
             }
-            let snapshot = read(&tx, key).await?.ok_or(JobError::Schema)?;
+            let snapshot = read_full(&tx, key).await?;
             Ok(JobClaim { snapshot, token })
         }
         .await;
@@ -207,9 +214,7 @@ impl JobStore {
                 .filter(job_key(&claim.snapshot.request.key))
                 .exec(&tx)
                 .await?;
-            read(&tx, &claim.snapshot.request.key)
-                .await?
-                .ok_or(JobError::Schema)
+            read_full(&tx, &claim.snapshot.request.key).await
         }
         .await;
         finish(tx, result).await
@@ -240,7 +245,7 @@ impl JobStore {
 
     /// Durable withdrawal wins against later publication and never reopens this
     /// identity. The runtime separately joins local provider and disk cleanup.
-    pub async fn cancel(&self, key: &JobKey) -> JobResult<JobSnapshot> {
+    pub async fn cancel(&self, key: &JobKey) -> JobResult<JobRecord> {
         key.validate()?;
         let tx = self.begin().await?;
         let result = async {
@@ -291,9 +296,7 @@ impl JobStore {
                 .filter(job_key(&claim.snapshot.request.key))
                 .exec(&tx)
                 .await?;
-            read(&tx, &claim.snapshot.request.key)
-                .await?
-                .ok_or(JobError::Schema)
+            read_full(&tx, &claim.snapshot.request.key).await
         }
         .await;
         finish(tx, result).await
@@ -306,7 +309,7 @@ impl JobStore {
         let result = async {
             self.guard_in_transaction(&tx, claim).await?;
             let key = &claim.snapshot.request.key;
-            let current = read(&tx, key).await?.ok_or(JobError::Schema)?;
+            let current = read_full(&tx, key).await?;
             let unfinished = Condition::any().add(T::ItemId.is_null()).add(
                 Condition::all()
                     .add(T::Directory.eq(true))
@@ -328,7 +331,28 @@ impl JobStore {
             {
                 return Err(JobError::Invalid("job still has unpublished work"));
             }
+            let root = super::targets::read(
+                &tx,
+                key,
+                current.root_target.as_deref().ok_or(JobError::Schema)?,
+            )
+            .await?
+            .publication
+            .ok_or(JobError::Schema)?
+            .object;
+            let receipt = CompletedJobReceipt {
+                key: key.clone(),
+                request_digest: current.request_digest,
+                root: root.reference,
+                root_item_id: root.item_id,
+                root_object_revision: root.revision,
+                targets: current.targets,
+                placements: current.placements,
+                published_files: current.published_files,
+                published_bytes: current.published_bytes,
+            };
             E::update_many()
+                .col_expr(C::Result, Expr::val(encode(&receipt)?))
                 .col_expr(C::State, Expr::val("completed"))
                 .col_expr(C::ClaimToken, Expr::val(Option::<String>::None))
                 .col_expr(C::LeaseUntilMs, Expr::val(Option::<i64>::None))
@@ -337,7 +361,7 @@ impl JobStore {
                 .filter(job_key(key))
                 .exec(&tx)
                 .await?;
-            read(&tx, key).await?.ok_or(JobError::Schema)
+            read_full(&tx, key).await
         }
         .await;
         finish(tx, result).await
@@ -346,6 +370,19 @@ impl JobStore {
     pub(super) fn backend(&self) -> DbBackend {
         self.connection.get_database_backend()
     }
+}
+
+pub(super) async fn begin(connection: &DatabaseConnection) -> JobResult<DatabaseTransaction> {
+    let backend = connection.get_database_backend();
+    Ok(connection
+        .begin_with_options(sea_orm::TransactionOptions {
+            isolation_level: (backend == DbBackend::Postgres)
+                .then_some(sea_orm::IsolationLevel::ReadCommitted),
+            sqlite_transaction_mode: (backend == DbBackend::Sqlite)
+                .then_some(sea_orm::SqliteTransactionMode::Immediate),
+            ..Default::default()
+        })
+        .await?)
 }
 
 pub(super) fn job_key(key: &JobKey) -> Condition {
@@ -389,67 +426,25 @@ pub(super) async fn finish<T>(tx: DatabaseTransaction, result: JobResult<T>) -> 
             tx.commit().await?;
             Ok(value)
         }
-        Err(error) => {
-            tx.rollback().await?;
-            Err(error)
-        }
+        Err(error) => Err(match tx.rollback().await {
+            Ok(()) => error,
+            Err(cleanup) => JobError::Cleanup {
+                primary: std::sync::Arc::new(error),
+                cleanup: std::sync::Arc::new(cleanup.into()),
+            },
+        }),
     }
 }
 
-async fn read(connection: &impl ConnectionTrait, key: &JobKey) -> JobResult<Option<JobSnapshot>> {
+pub(super) async fn read(
+    connection: &impl ConnectionTrait,
+    key: &JobKey,
+) -> JobResult<Option<JobRecord>> {
     E::find_by_id((key.namespace.clone(), key.command_id.clone()))
         .one(connection)
         .await?
-        .map(snapshot)
+        .map(super::records::record)
         .transpose()
-}
-
-fn snapshot(row: job::Model) -> JobResult<JobSnapshot> {
-    let request: SubmitJob = decode(&row.request)?;
-    if request.key.namespace != row.namespace
-        || request.key.command_id != row.command_id
-        || request.target_node != row.target_node
-        || request.digest()? != row.request_digest
-        || row.attempt < 0
-        || row.revision < 1
-        || row.targets < 0
-        || row.targets > MAX_TARGETS as i64
-        || row.placements < 0
-        || row.placements > MAX_TARGETS as i64
-        || row.published_files < 0
-        || row.published_bytes < 0
-    {
-        return Err(JobError::Schema);
-    }
-    let state = match row.state.as_str() {
-        "pending" => JobState::Pending,
-        "running" => JobState::Running,
-        "paused" => JobState::Paused,
-        "completed" => JobState::Completed,
-        "cancelled" => JobState::Cancelled,
-        "failed" => JobState::Failed,
-        _ => return Err(JobError::Schema),
-    };
-    if state == JobState::Running
-        && (row.attempt == 0 || row.claim_token.is_none() || row.lease_until_ms.is_none())
-    {
-        return Err(JobError::Schema);
-    }
-    Ok(JobSnapshot {
-        request,
-        request_digest: row.request_digest,
-        state,
-        attempt: row.attempt as u64,
-        worker_id: row.worker_id,
-        lease_until_ms: row.lease_until_ms,
-        revision: row.revision as u64,
-        root_target: row.root_target,
-        targets: row.targets as u64,
-        placements: row.placements as u64,
-        published_files: row.published_files as u64,
-        published_bytes: row.published_bytes as u64,
-        failure: row.failure.as_deref().map(decode).transpose()?,
-    })
 }
 
 pub fn validate_lease(value: u32) -> JobResult<()> {
@@ -472,4 +467,14 @@ fn now_ms(backend: DbBackend) -> Expr {
             .mul(86_400_000)
     };
     value.cast_as(Alias::new("bigint"))
+}
+
+pub(super) async fn read_full(
+    connection: &impl ConnectionTrait,
+    key: &JobKey,
+) -> JobResult<JobSnapshot> {
+    read(connection, key)
+        .await?
+        .ok_or(JobError::NotFound)?
+        .into_full()
 }

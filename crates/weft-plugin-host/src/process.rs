@@ -389,10 +389,9 @@ async fn supervise(
         && let Some(status) = report.status
         && !status.success()
     {
-        let mut failure = runtime.failure.lock().expect("plugin failure lock");
-        if !matches!(*failure, Some(Error::Protocol(_))) {
-            *failure = Some(Error::Crashed(status));
-        }
+        // Shutdown may make the SDK exit with its retained cleanup failure.
+        // That later exit must not replace the cause already saved by a call.
+        runtime.fail(Error::Crashed(status));
     }
     if let Some(directory) = directory
         && let Err(error) = directory.close()
@@ -458,6 +457,15 @@ async fn reap(
         });
     };
     if let Some(status) = status.or(child.try_wait()?) {
+        // An exit observed before Shutdown can explain a racing Cancel
+        // transport failure. Preserve the existing crash/protocol precedence
+        // only here; a later shutdown exit cannot establish that ordering.
+        if !status.success() {
+            let mut failure = runtime.failure.lock().expect("plugin failure lock");
+            if !failure.as_ref().is_some_and(Error::is_protocol) {
+                *failure = Some(Error::Crashed(status));
+            }
+        }
         return Ok(ExitReport {
             status: Some(status),
             forced: false,

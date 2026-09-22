@@ -9,6 +9,8 @@ service PluginService {
   rpc Open(Invocation) returns (Invocation);
   rpc Discover(DiscoverRequest) returns (DiscoverResponse);
   rpc Resolve(ResolveRequest) returns (ResolveResponse);
+  // Explicit opaque action. No idempotency guarantee or automatic replay.
+  rpc Action(ActionRequest) returns (ActionResponse);
   rpc Read(ReadRequest) returns (stream ReadFrame);
   // Cumulative application credit: sequence is the last consumed frame.
   rpc Acknowledge(AcknowledgeRequest) returns (Empty);
@@ -23,7 +25,7 @@ message Manifest {
   string plugin_id = 2;
   // An immutable build/revision identifier, checked against registration.
   string artifact = 3;
-  repeated string capabilities = 4; // discover, resolve, read
+  repeated string capabilities = 4; // discover, resolve, read, action
   // Assigned by SDK Server, unique to this serving process instance.
   string instance_id = 5;
 }
@@ -64,6 +66,22 @@ message ResolveRequest {
   bytes context = 3;
 }
 message ResolveResponse { Invocation invocation = 1; Target target = 2; }
+message ActionRequest {
+  Invocation invocation = 1;
+  // Provider-defined, versioned action name; 1..128 UTF-8 bytes.
+  string action = 2;
+  // Opaque input. The complete request must fit the 1 MiB control bound;
+  // individual action contracts may impose a smaller payload bound.
+  bytes payload = 3;
+  // Opaque per-call provider configuration, within the existing control bound.
+  bytes context = 4;
+}
+message ActionResponse {
+  Invocation invocation = 1;
+  // Opaque result within the 1 MiB control bound and the action's own bound.
+  // Transport success is not an external exactly-once receipt.
+  bytes payload = 2;
+}
 message ReadRequest {
   Invocation invocation = 1;
   Target target = 2;

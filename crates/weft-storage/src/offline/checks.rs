@@ -14,7 +14,10 @@ const PLACEMENT: &str = "weft_ingest_placement";
 const SPACE_KEY: &[(&str, &str)] = &[("app_id", "app_id"), ("workspace_id", "workspace_id")];
 const JOB_KEY: &[(&str, &str)] = &[("namespace", "namespace"), ("command_id", "command_id")];
 
-pub(super) async fn check(connection: &impl ConnectionTrait) -> Result<(), StoreError> {
+pub(super) async fn check(
+    connection: &impl ConnectionTrait,
+    recovery_node: Option<&str>,
+) -> Result<(), StoreError> {
     // Normal route open checks the receipt count; offline format admission also checks
     // every receipt column even when that table has no rows.
     db!(connection.query_all(
@@ -40,6 +43,7 @@ pub(super) async fn check(connection: &impl ConnectionTrait) -> Result<(), Store
     references(connection).await?;
     states(connection).await?;
     job_references(connection).await?;
+    crate::jobs::offline::check(connection, recovery_node).await?;
     // No expiry inference: a stale claim still needs explicit recovery under the old writer.
     // A historical worker_id survives pause/complete and is not an active lease.
     for (table, condition) in [
@@ -52,13 +56,6 @@ pub(super) async fn check(connection: &impl ConnectionTrait) -> Result<(), Store
                 .or(col("r", "durable").eq(false)),
         ),
         ("weft_item_body_update", col("r", "applied").eq(false)),
-        (
-            JOB,
-            col("r", "state")
-                .eq("running")
-                .or(col("r", "claim_token").is_not_null())
-                .or(col("r", "lease_until_ms").is_not_null()),
-        ),
         (LOCAL, col("r", "status").eq("downloading")),
         (
             "weft_relay_command",
@@ -171,11 +168,10 @@ async fn references(connection: &impl ConnectionTrait) -> Result<(), StoreError>
     reject(
         connection,
         JOB,
-        col("r", "root_target").is_not_null().and(missing(
-            TARGET,
-            JOB_KEY,
-            &[("root_target", "target_key")],
-        )),
+        col("r", "details")
+            .eq("full")
+            .and(col("r", "root_target").is_not_null())
+            .and(missing(TARGET, JOB_KEY, &[("root_target", "target_key")])),
     )
     .await?;
     Ok(())
@@ -290,20 +286,14 @@ async fn states(connection: &impl ConnectionTrait) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// The job's immutable request contains its Item namespace. Decode one bounded request
-/// at a time, then check published target/placement references with SQL anti-joins.
+/// The retained header binds the Item namespace even after detail compaction.
+/// Check one header at a time and use SQL anti-joins for target/placement references.
 async fn job_references(connection: &impl ConnectionTrait) -> Result<(), StoreError> {
     let mut after: Option<(String, String)> = None;
     loop {
         let mut query = Query::select();
         query.from(Alias::new(JOB)).limit(1);
-        for name in [
-            "namespace",
-            "command_id",
-            "request",
-            "request_digest",
-            "target_node",
-        ] {
+        for name in ["namespace", "command_id", "app_id", "workspace_id"] {
             query.column(Alias::new(name));
         }
         query
@@ -323,20 +313,8 @@ async fn job_references(connection: &impl ConnectionTrait) -> Result<(), StoreEr
         };
         let namespace: String = row.try_get("", "namespace")?;
         let command: String = row.try_get("", "command_id")?;
-        let bytes: Vec<u8> = row.try_get("", "request")?;
-        if bytes.len() > crate::jobs::MAX_CONTROL_BYTES {
-            return Err(StoreError::Schema);
-        }
-        let request: crate::jobs::SubmitJob =
-            serde_json::from_slice(&bytes).map_err(|_| StoreError::Schema)?;
-        if request.key.namespace != namespace
-            || request.key.command_id != command
-            || request.target_node != row.try_get::<String>("", "target_node")?
-            || request.digest().map_err(|_| StoreError::Schema)?
-                != row.try_get::<String>("", "request_digest")?
-        {
-            return Err(StoreError::Schema);
-        }
+        let app_id: String = row.try_get("", "app_id")?;
+        let workspace_id: String = row.try_get("", "workspace_id")?;
         for (table, column, target, target_column) in [
             (TARGET, "item_id", ITEM, "item_id"),
             (TARGET, "edge_id", EDGE, "edge_id"),
@@ -346,8 +324,8 @@ async fn job_references(connection: &impl ConnectionTrait) -> Result<(), StoreEr
             let present = Query::select()
                 .expr(Expr::val(1))
                 .from_as(Alias::new(target), Alias::new("p"))
-                .and_where(col("p", "app_id").eq(&request.space.app_id))
-                .and_where(col("p", "workspace_id").eq(&request.space.workspace_id))
+                .and_where(col("p", "app_id").eq(&app_id))
+                .and_where(col("p", "workspace_id").eq(&workspace_id))
                 .and_where(col("p", target_column).eq(col("r", column)))
                 .to_owned();
             reject(

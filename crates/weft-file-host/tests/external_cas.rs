@@ -44,6 +44,7 @@ async fn external_cas_is_shared_preserved_and_reopened_without_a_library_cas() {
         .unwrap();
     let identity = host.owner().identity().to_owned();
     assert_eq!(host.root(), std::path::absolute(&root).unwrap().as_path());
+    assert_eq!(host.cas_root(), cas.as_path());
     assert!(!root.join("cas").exists());
     assert!(root.join("library.sqlite").is_file());
     assert!(root.join("logs").is_dir());
@@ -66,10 +67,12 @@ async fn external_cas_is_shared_preserved_and_reopened_without_a_library_cas() {
     assert_eq!(after.mode(), old_metadata.mode());
     host.close().await.unwrap();
     host.close().await.unwrap();
+    assert_eq!(host.cas_root(), cas.as_path());
     // Standard open still requires its own local CAS. It does not infer this binding.
     assert!(FileHost::open(config(&root)).await.is_err());
     assert!(!root.join("cas").exists());
     let reopened = FileHost::open_with_cas(config(&root), cas).await.unwrap();
+    assert_eq!(reopened.cas_root(), host.cas_root());
     assert_eq!(reopened.owner().identity(), identity);
     for manifest in [old, new] {
         let reader = reopened.files().open_reader(&manifest.hash).await.unwrap();
@@ -77,6 +80,7 @@ async fn external_cas_is_shared_preserved_and_reopened_without_a_library_cas() {
         reopened.files().ready_path(&manifest.hash).await.unwrap();
     }
     reopened.close().await.unwrap();
+    assert_eq!(reopened.cas_root(), host.cas_root());
 }
 
 #[tokio::test]
@@ -84,6 +88,8 @@ async fn explicit_cas_selection_and_standard_entry_points_keep_their_own_roots()
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().join("library");
     let host = FileHost::initialize(config(&root)).await.unwrap();
+    let local_cas = host.root().join("cas");
+    assert_eq!(host.cas_root(), local_cas.as_path());
     let input = temporary.path().join("local.input");
     fs::write(&input, b"standard local bytes").unwrap();
     let local = host.files().import_file(&input).await.unwrap();
@@ -101,17 +107,24 @@ async fn explicit_cas_selection_and_standard_entry_points_keep_their_own_roots()
         &temporary.path().join("external.input"),
         b"selected bytes",
     );
-    let selected = FileHost::open_with_cas(config(&root), cas).await.unwrap();
+    let selected = FileHost::open_with_cas(config(&root), cas.clone())
+        .await
+        .unwrap();
+    assert_eq!(selected.cas_root(), cas.as_path());
     assert_eq!(
         selected.files().ready_path(&external.hash).await.unwrap(),
         path
     );
     assert!(selected.files().ready_path(&local.hash).await.is_err());
     selected.close().await.unwrap();
+    assert_eq!(selected.cas_root(), cas.as_path());
     let standard = FileHost::open(config(&root)).await.unwrap();
+    assert_eq!(standard.cas_root(), local_cas.as_path());
     assert!(standard.files().ready_path(&local.hash).await.is_ok());
     assert!(standard.files().ready_path(&external.hash).await.is_err());
     standard.close().await.unwrap();
+    assert_eq!(standard.cas_root(), local_cas.as_path());
+    assert_eq!(host.cas_root(), local_cas.as_path());
 }
 
 #[tokio::test]

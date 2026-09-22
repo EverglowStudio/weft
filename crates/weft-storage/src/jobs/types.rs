@@ -1,4 +1,4 @@
-use crate::items::{ItemFile, ItemMutation, ItemSpaceKey};
+use crate::items::{ItemBatchReceipt, ItemError, ItemFile, ItemKind, ItemSpaceKey};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -21,12 +21,15 @@ pub struct JobKey {
 #[serde(deny_unknown_fields)]
 pub struct SubmitJob {
     pub key: JobKey,
+    pub publication_scope: String,
     pub target_node: String,
     pub plugin_id: String,
     pub artifact: String,
     pub space: ItemSpaceKey,
     pub parent_item_id: Option<String>,
     pub source: String,
+    /// Optional exact provider root pinned by a prior explicit inspection.
+    pub expected_root: Option<SourceTarget>,
     pub name: String,
     pub max_file_bytes: u64,
 }
@@ -34,6 +37,7 @@ pub struct SubmitJob {
 impl SubmitJob {
     pub fn validate(&self) -> JobResult<()> {
         self.key.validate()?;
+        validate_text(&self.publication_scope, 128)?;
         for value in [
             &self.target_node,
             &self.plugin_id,
@@ -45,6 +49,14 @@ impl SubmitJob {
         }
         validate_text(&self.source, 4096)?;
         validate_name(&self.name)?;
+        if let Some(root) = &self.expected_root {
+            root.validate()?;
+            if !root.directory && (root.version.is_empty() || root.size.is_none()) {
+                return Err(JobError::Invalid(
+                    "expected file root requires a version and size",
+                ));
+            }
+        }
         if let Some(parent) = &self.parent_item_id {
             validate_uuid(parent)?;
         }
@@ -146,6 +158,7 @@ impl JobClaim {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SourceTarget {
     pub id: String,
     pub name: String,
@@ -172,44 +185,10 @@ impl SourceTarget {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PublishIntent {
-    pub command_id: String,
-    pub mutations: Vec<ItemMutation>,
     pub file: Option<ItemFile>,
     pub digest: String,
-}
-
-impl PublishIntent {
-    pub fn new(
-        command_id: String,
-        mutations: Vec<ItemMutation>,
-        file: Option<ItemFile>,
-    ) -> JobResult<Self> {
-        validate_text(&command_id, 128)?;
-        let digest = blake3::hash(&encode(&(&mutations, &file))?)
-            .to_hex()
-            .to_string();
-        Ok(Self {
-            command_id,
-            mutations,
-            file,
-            digest,
-        })
-    }
-
-    pub fn validate(&self) -> JobResult<()> {
-        if Self::new(
-            self.command_id.clone(),
-            self.mutations.clone(),
-            self.file.clone(),
-        )?
-        .digest
-            != self.digest
-        {
-            return Err(JobError::Schema);
-        }
-        Ok(())
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -226,6 +205,7 @@ pub struct TargetSnapshot {
     pub staged_bytes: u64,
     pub intent: Option<PublishIntent>,
     pub sealed: bool,
+    pub publication: Option<PublicationReceipt>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -233,7 +213,7 @@ pub struct PlacementSnapshot {
     pub parent_item_id: String,
     pub target_key: String,
     pub name: String,
-    pub intent: Option<PublishIntent>,
+    pub publication: Option<PublicationPlacementReceipt>,
     pub edge_id: Option<String>,
 }
 
@@ -253,6 +233,14 @@ pub enum JobError {
     Schema,
     #[error("pinned provider identity, version, or size changed")]
     SourceChanged,
+    #[error(transparent)]
+    Item(#[from] ItemError),
+    #[error("{primary}; job cleanup also failed: {cleanup}")]
+    Cleanup {
+        #[source]
+        primary: Arc<JobError>,
+        cleanup: Arc<JobError>,
+    },
     #[error("job database operation failed")]
     Database(#[source] Arc<sea_orm::DbErr>),
 }
@@ -301,10 +289,142 @@ pub(super) fn encode(value: &impl Serialize) -> JobResult<Vec<u8>> {
     Ok(bytes)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub(super) fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> JobResult<T> {
+pub(super) fn decode<T: serde::de::DeserializeOwned + Serialize>(bytes: &[u8]) -> JobResult<T> {
     if bytes.len() > MAX_CONTROL_BYTES {
         return Err(JobError::Schema);
     }
-    serde_json::from_slice(bytes).map_err(|_| JobError::Schema)
+    let value: T = serde_json::from_slice(bytes).map_err(|_| JobError::Schema)?;
+    // jobs2 writes one canonical encoding. Unknown fields or shapes must not be
+    // silently discarded by nested shared DTOs that allow unknown JSON fields.
+    if serde_json::to_vec(&value)
+        .map_err(|_| JobError::Schema)?
+        .as_slice()
+        != bytes
+    {
+        return Err(JobError::Schema);
+    }
+    Ok(value)
+}
+
+/// Stable publication identity, independent of a command or provider attempt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicationRef {
+    pub namespace: String,
+    pub publication_scope: String,
+    pub target_key: String,
+}
+
+impl PublicationRef {
+    pub fn validate(&self) -> JobResult<()> {
+        validate_text(&self.namespace, 128)?;
+        validate_text(&self.publication_scope, 128)?;
+        if !valid_digest(&self.target_key) {
+            return Err(JobError::Invalid("invalid target key"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicationObject {
+    pub reference: PublicationRef,
+    pub revision: u64,
+    pub item_id: String,
+    pub source_version: String,
+    pub kind: ItemKind,
+    pub file: Option<ItemFile>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PublicationEffect {
+    Created,
+    Updated,
+    Unchanged,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicationReceipt {
+    pub object: PublicationObject,
+    pub effect: PublicationEffect,
+    pub item_receipt: Option<ItemBatchReceipt>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicationPlacementReceipt {
+    pub object: PublicationRef,
+    pub item_id: String,
+    pub parent_item_id: String,
+    pub edge_id: String,
+    pub created: bool,
+    pub item_receipt: Option<ItemBatchReceipt>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompletedJobReceipt {
+    pub key: JobKey,
+    pub request_digest: String,
+    pub root: PublicationRef,
+    pub root_item_id: String,
+    pub root_object_revision: u64,
+    pub targets: u64,
+    pub placements: u64,
+    pub published_files: u64,
+    pub published_bytes: u64,
+}
+
+/// Compaction preserves a command's exact digest and result, not its full request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "details", content = "value", rename_all = "snake_case")]
+pub enum JobRecord {
+    Full(Box<JobSnapshot>),
+    Compacting(CompletedJobReceipt),
+    Compacted(CompletedJobReceipt),
+}
+
+impl JobRecord {
+    pub fn key(&self) -> &JobKey {
+        match self {
+            Self::Full(value) => &value.request.key,
+            Self::Compacting(value) | Self::Compacted(value) => &value.key,
+        }
+    }
+    pub fn request_digest(&self) -> &str {
+        match self {
+            Self::Full(value) => &value.request_digest,
+            Self::Compacting(value) | Self::Compacted(value) => &value.request_digest,
+        }
+    }
+    pub fn state(&self) -> JobState {
+        match self {
+            Self::Full(value) => value.state,
+            _ => JobState::Completed,
+        }
+    }
+    /// Explicitly require retained details; a compacted command never becomes a new job.
+    pub fn into_full(self) -> JobResult<JobSnapshot> {
+        match self {
+            Self::Full(value) => Ok(*value),
+            _ => Err(JobError::Invalid("job details are compacting or compacted")),
+        }
+    }
+}
+
+pub(super) fn valid_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfflineJobRecoveryPage {
+    pub jobs: Vec<JobKey>,
+    pub through: Option<JobKey>,
+    pub exhausted: bool,
 }

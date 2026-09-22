@@ -3,6 +3,7 @@
 
 mod error;
 mod image;
+mod image_request;
 mod process;
 mod provider;
 mod run;
@@ -12,9 +13,10 @@ mod video;
 mod work;
 
 pub use error::{Error, Result};
+pub use image_request::image_request;
 pub use process::{ToolPaths, inspect_tools};
 pub use provider::{MediaDerive, WorkerConfig};
-pub use run::{DerivationRun, ReadyDerivation, start};
+pub use run::{DerivationOutcome, DerivationRun, ReadyDerivation, start};
 pub use types::*;
 
 pub const PLUGIN_ID: &str = "weft.media-derive";

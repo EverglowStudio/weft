@@ -10,7 +10,7 @@ publish = false
 [dependencies]
 weft-plugin-sdk = { path = "../../crates/weft-plugin-sdk" }
 connectrpc = { path = "../../connect-rust/connectrpc", default-features = false, features = ["client", "server", "json"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
 async-stream = "0.3"
 hyper = { version = "1", features = ["http2", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }

@@ -1,0 +1,676 @@
+#![cfg(not(target_arch = "wasm32"))]
+//! Real SQL contracts for cross-command publication and offline maintenance.
+use weft_storage::{
+    Store, StoreError,
+    items::*,
+    jobs::*,
+    sea_orm::{
+        ConnectionTrait,
+        sea_query::{Alias, Expr, ExprTrait, Query, Table},
+    },
+};
+
+async fn request(store: &Store) -> SubmitJob {
+    let scope = uuid::Uuid::new_v4().to_string();
+    SubmitJob {
+        key: JobKey {
+            namespace: "generic-publication".into(),
+            command_id: uuid::Uuid::new_v4().to_string(),
+        },
+        publication_scope: scope.clone(),
+        target_node: store.identity().await.unwrap(),
+        plugin_id: "provider".into(),
+        artifact: "binary1".into(),
+        space: ItemSpaceKey {
+            app_id: "generic".into(),
+            workspace_id: scope,
+        },
+        parent_item_id: None,
+        source: "object".into(),
+        expected_root: None,
+        name: "Original title".into(),
+        max_file_bytes: 4096,
+    }
+}
+fn next(request: &SubmitJob) -> SubmitJob {
+    let mut r = request.clone();
+    r.key.command_id = uuid::Uuid::new_v4().to_string();
+    r
+}
+fn file(bytes: &[u8]) -> ItemFile {
+    ItemFile {
+        hash: blake3::hash(bytes).to_hex().to_string(),
+        size: bytes.len() as u64,
+        media_type: "application/octet-stream".into(),
+    }
+}
+async fn prepare(
+    store: &Store,
+    request: &SubmitJob,
+    version: &str,
+    bytes: &[u8],
+) -> (JobClaim, TargetSnapshot) {
+    let jobs = JobStore::new(store);
+    jobs.submit(request.clone()).await.unwrap();
+    let claim = jobs
+        .claim(&request.key, &request.target_node, "worker", 60_000)
+        .await
+        .unwrap();
+    let target = jobs
+        .record_root(
+            &claim,
+            SourceTarget {
+                id: request.source.clone(),
+                name: request.name.clone(),
+                version: version.into(),
+                size: Some(bytes.len() as u64),
+                directory: false,
+            },
+        )
+        .await
+        .unwrap();
+    jobs.pin_publication(&claim, &target.key).await.unwrap();
+    let stage = format!("{}.part", uuid::Uuid::new_v4());
+    jobs.start_staging(&claim, &target.key, &stage)
+        .await
+        .unwrap();
+    jobs.progress(&claim, &target.key, &stage, bytes.len() as u64)
+        .await
+        .unwrap();
+    let f = file(bytes);
+    jobs.prepare(&claim, &target.key, Some(f.clone()))
+        .await
+        .unwrap();
+    jobs.sealed(&claim, &target.key, &f.hash, f.size)
+        .await
+        .unwrap();
+    (claim, jobs.target(&request.key, &target.key).await.unwrap())
+}
+async fn mutate(store: &Store, space: &ItemSpaceKey, mutation: ItemMutation) -> ItemMutationResult {
+    store
+        .item_mutate(space, &uuid::Uuid::new_v4().to_string(), None, &[mutation])
+        .await
+        .unwrap()
+}
+async fn count(store: &Store, table: &str, column: &str) -> i32 {
+    store
+        .connection()
+        .query_one(
+            Query::select()
+                .column(Alias::new(column))
+                .from(Alias::new(table)),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", column)
+        .unwrap()
+}
+
+async fn publication_lifecycle(url: &str) {
+    let store = Store::open_existing(url).await.unwrap();
+    let jobs = JobStore::new(&store);
+    let r = request(&store).await;
+    let (a, ta) = prepare(&store, &r, "v1", b"first").await;
+    let first = store.publish_job_target(&a, &ta.key).await.unwrap();
+    assert_eq!(first.effect, PublicationEffect::Created);
+    assert!(first.item_receipt.as_ref().unwrap().durable);
+    jobs.complete(&a).await.unwrap();
+    let (b, tb) = prepare(&store, &next(&r), "v1", b"first").await;
+    let before = store.item_state(&r.space).await.unwrap();
+    let reused = store.publish_job_target(&b, &tb.key).await.unwrap();
+    assert_eq!(reused.object, first.object);
+    assert_eq!(reused.effect, PublicationEffect::Unchanged);
+    assert!(reused.item_receipt.is_none());
+    assert_eq!(before, store.item_state(&r.space).await.unwrap());
+    jobs.complete(&b).await.unwrap();
+    let (c, tc) = prepare(&store, &next(&r), "v2", b"second").await;
+    // An unrelated publication in the same space does not invalidate the pin.
+    mutate(
+        &store,
+        &r.space,
+        ItemMutation::Create {
+            temp_id: "unrelated".into(),
+            kind: ItemKind::Folder,
+            title: "Unrelated".into(),
+            properties: Default::default(),
+            file: None,
+        },
+    )
+    .await;
+    let update = store.publish_job_target(&c, &tc.key).await.unwrap();
+    assert_eq!(update.object.item_id, first.object.item_id);
+    assert_eq!(update.object.revision, 2);
+    assert_eq!(update.effect, PublicationEffect::Updated);
+    assert_eq!(
+        store
+            .item_local_file(&r.space, &first.object.item_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .hash,
+        file(b"second").hash
+    );
+    assert_eq!(
+        jobs.target(&r.key, &ta.key).await.unwrap().publication,
+        Some(first.clone())
+    );
+    jobs.complete(&c).await.unwrap();
+    let before_quota = count(&store, "weft_ingest_quota", "accepted").await;
+    let summary = jobs.compact_completed(&r.key).await.unwrap();
+    assert_eq!(summary.root_object_revision, 1);
+    assert_eq!(summary.root_item_id, first.object.item_id);
+    assert_eq!(jobs.compact_completed(&r.key).await.unwrap(), summary);
+    assert_eq!(
+        count(&store, "weft_ingest_quota", "accepted").await,
+        before_quota - 1
+    );
+    assert!(jobs.targets(&r.key, "", 128).await.unwrap().is_empty());
+    assert_eq!(
+        jobs.submit(r.clone()).await.unwrap(),
+        JobRecord::Compacted(summary.clone())
+    );
+    let mut changed = r.clone();
+    changed.name = "other".into();
+    assert!(matches!(
+        jobs.submit(changed).await,
+        Err(JobError::Conflict)
+    ));
+    assert_eq!(
+        jobs.publication_object(&first.object.reference)
+            .await
+            .unwrap(),
+        Some(update.object)
+    );
+    assert!(Store::check_offline(store.connection()).await.is_ok());
+    drop(jobs);
+    store.close().await.unwrap();
+    let reopened = Store::open_existing(url).await.unwrap();
+    assert_eq!(
+        JobStore::new(&reopened).query(&r.key).await.unwrap(),
+        JobRecord::Compacted(summary)
+    );
+    reopened.close().await.unwrap();
+}
+#[tokio::test]
+async fn stable_item_update_historical_proof_compaction_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("ledger.db").display());
+    Store::migrate(&url).await.unwrap();
+    publication_lifecycle(&url).await;
+}
+
+async fn absent_and_stale_pins(url: &str) {
+    let store = Store::open_existing(url).await.unwrap();
+    let other = Store::open_existing(url).await.unwrap();
+    let jobs = JobStore::new(&store);
+    let r = request(&store).await;
+    let (a, ta) = prepare(&store, &r, "v1", b"bytes").await;
+    let (b, tb) = prepare(&other, &next(&r), "v1", b"bytes").await;
+    let (one, two) = tokio::join!(
+        store.publish_job_target(&a, &ta.key),
+        other.publish_job_target(&b, &tb.key)
+    );
+    let one = one.unwrap();
+    let two = two.unwrap();
+    assert_eq!(one.object, two.object);
+    assert_ne!(one.effect, two.effect);
+    assert_eq!(
+        one.item_receipt.is_some() as u32 + two.item_receipt.is_some() as u32,
+        1
+    );
+    jobs.complete(&a).await.unwrap();
+    jobs.complete(&b).await.unwrap();
+    let (c, tc) = prepare(&store, &next(&r), "v2", b"new").await;
+    let (d, td) = prepare(&other, &next(&r), "v3", b"newer").await;
+    store.publish_job_target(&c, &tc.key).await.unwrap();
+    assert!(matches!(
+        other.publish_job_target(&d, &td.key).await,
+        Err(JobError::Conflict)
+    ));
+    let (bad, tbad) = prepare(&store, &next(&r), "v2", b"different").await;
+    assert!(matches!(
+        store.publish_job_target(&bad, &tbad.key).await,
+        Err(JobError::SourceChanged)
+    ));
+    assert!(
+        jobs.target(&d.snapshot().request.key, &td.key)
+            .await
+            .unwrap()
+            .publication
+            .is_none()
+    );
+    drop(jobs);
+    store.close().await.unwrap();
+    other.close().await.unwrap();
+}
+#[tokio::test]
+async fn two_pools_absent_same_version_reuse_and_revision_pin_rejects_stale_download() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("concurrent.db").display());
+    Store::migrate(&url).await.unwrap();
+    absent_and_stale_pins(&url).await;
+}
+#[tokio::test]
+async fn user_projection_and_entry_edits_are_conflicts_without_restore() {
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    let jobs = JobStore::new(&store);
+    let mut r = request(&store).await;
+    let parent = mutate(
+        &store,
+        &r.space,
+        ItemMutation::Create {
+            temp_id: "parent".into(),
+            kind: ItemKind::Folder,
+            title: "Parent".into(),
+            properties: Default::default(),
+            file: None,
+        },
+    )
+    .await
+    .created_items["parent"]
+        .clone();
+    r.parent_item_id = Some(parent);
+    let (a, ta) = prepare(&store, &r, "v1", b"first").await;
+    let one = store.publish_job_target(&a, &ta.key).await.unwrap();
+    jobs.complete(&a).await.unwrap();
+    let edge = jobs.target(&r.key, &ta.key).await.unwrap().edge_id.unwrap();
+    let (same, tsame) = prepare(&store, &next(&r), "v1", b"first").await;
+    let before = store.item_state(&r.space).await.unwrap();
+    assert!(
+        store
+            .publish_job_target(&same, &tsame.key)
+            .await
+            .unwrap()
+            .item_receipt
+            .is_none()
+    );
+    assert_eq!(before, store.item_state(&r.space).await.unwrap());
+    jobs.complete(&same).await.unwrap();
+    let (b, tb) = prepare(&store, &next(&r), "v2", b"second").await;
+    mutate(
+        &store,
+        &r.space,
+        ItemMutation::SetTitle {
+            item: ItemRef::Id(one.object.item_id.clone()),
+            title: "User title".into(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        store.publish_job_target(&b, &tb.key).await,
+        Err(JobError::Conflict)
+    ));
+    // A fully restored projection is deliberately not an Item history/ABA promise.
+    mutate(
+        &store,
+        &r.space,
+        ItemMutation::SetTitle {
+            item: ItemRef::Id(one.object.item_id.clone()),
+            title: r.name.clone(),
+        },
+    )
+    .await;
+    mutate(
+        &store,
+        &r.space,
+        ItemMutation::SetEdgeName {
+            edge_id: edge.clone(),
+            name: "User entry".into(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        store.publish_job_target(&b, &tb.key).await,
+        Err(JobError::Conflict)
+    ));
+    mutate(
+        &store,
+        &r.space,
+        ItemMutation::SetEdgeName {
+            edge_id: edge,
+            name: r.name.clone(),
+        },
+    )
+    .await;
+    mutate(
+        &store,
+        &r.space,
+        ItemMutation::Delete {
+            item: ItemRef::Id(one.object.item_id.clone()),
+        },
+    )
+    .await;
+    assert!(matches!(
+        store.publish_job_target(&b, &tb.key).await,
+        Err(JobError::Conflict)
+    ));
+    assert_eq!(
+        jobs.publication_object(&one.object.reference)
+            .await
+            .unwrap(),
+        Some(one.object)
+    );
+    drop(jobs);
+    store.close().await.unwrap();
+}
+#[tokio::test]
+async fn expected_root_is_in_digest_and_rejects_changed_resolve_before_any_target() {
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    let jobs = JobStore::new(&store);
+    let mut r = request(&store).await;
+    let expected = SourceTarget {
+        id: "canonical".into(),
+        name: "provider name".into(),
+        version: "opaque-v1".into(),
+        size: Some(5),
+        directory: false,
+    };
+    r.expected_root = Some(expected.clone());
+    jobs.submit(r.clone()).await.unwrap();
+    let mut changed = r.clone();
+    changed.expected_root.as_mut().unwrap().version = "opaque-v2".into();
+    assert_ne!(r.digest().unwrap(), changed.digest().unwrap());
+    assert!(matches!(
+        jobs.submit(changed).await,
+        Err(JobError::Conflict)
+    ));
+    let claim = jobs
+        .claim(&r.key, &r.target_node, "worker", 60_000)
+        .await
+        .unwrap();
+    let mut changed = expected.clone();
+    changed.version = "opaque-v2".into();
+    assert!(matches!(
+        jobs.record_root(&claim, changed).await,
+        Err(JobError::SourceChanged)
+    ));
+    assert!(jobs.targets(&r.key, "", 128).await.unwrap().is_empty());
+    for table in [
+        "weft_ingest_target",
+        "weft_publication_object",
+        "weft_publication_placement",
+        "weft_item",
+        "weft_item_local_file",
+    ] {
+        assert_eq!(row_count(&store, table).await, 0);
+    }
+    let first = jobs.record_root(&claim, expected.clone()).await.unwrap();
+    let mut display_only = expected;
+    display_only.name = "new label".into();
+    assert_eq!(jobs.record_root(&claim, display_only).await.unwrap(), first);
+    assert_eq!(row_count(&store, "weft_ingest_target").await, 1);
+
+    drop(jobs);
+    store.close().await.unwrap();
+}
+#[tokio::test]
+async fn explicit_recovery_is_bounded_clears_owner_only_and_strict_open_does_not_recover() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("recovery.db").display());
+    let store = Store::open(&url).await.unwrap();
+    let jobs = JobStore::new(&store);
+    let mut before = Vec::new();
+    for _ in 0..129 {
+        let r = request(&store).await;
+        jobs.submit(r.clone()).await.unwrap();
+        let claim = jobs
+            .claim(&r.key, &r.target_node, "lost-owner", 60_000)
+            .await
+            .unwrap();
+        before.push(claim.snapshot().clone());
+    }
+    drop(jobs);
+    store.close().await.unwrap();
+    let store = Store::open_existing(&url).await.unwrap();
+    assert!(matches!(
+        Store::check_offline(store.connection()).await,
+        Err(StoreError::Schema)
+    ));
+    assert_eq!(
+        Store::check_offline_for_job_recovery(store.connection())
+            .await
+            .unwrap()
+            .node_id,
+        store.identity().await.unwrap()
+    );
+    assert!(store.recover_offline_job_claims(None, 0).await.is_err());
+    assert!(store.recover_offline_job_claims(None, 129).await.is_err());
+    let first = store.recover_offline_job_claims(None, 128).await.unwrap();
+    assert_eq!(first.jobs.len(), 128);
+    assert!(!first.exhausted);
+    let last = store
+        .recover_offline_job_claims(first.through, 128)
+        .await
+        .unwrap();
+    assert_eq!(last.jobs.len(), 1);
+    assert!(last.exhausted);
+    let jobs = JobStore::new(&store);
+    for mut old in before {
+        let now = jobs
+            .query(&old.request.key)
+            .await
+            .unwrap()
+            .into_full()
+            .unwrap();
+        old.state = JobState::Paused;
+        old.worker_id = None;
+        old.lease_until_ms = None;
+        old.revision += 1;
+        assert_eq!(now, old);
+    }
+    Store::check_offline(store.connection()).await.unwrap();
+    drop(jobs);
+    store.close().await.unwrap();
+}
+#[tokio::test]
+async fn foreign_node_and_malformed_claim_reject_recovery_admission() {
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    let jobs = JobStore::new(&store);
+    let mut r = request(&store).await;
+    r.target_node = format!("owner-{}", uuid::Uuid::new_v4());
+    jobs.submit(r.clone()).await.unwrap();
+    jobs.claim(&r.key, &r.target_node, "foreign", 60_000)
+        .await
+        .unwrap();
+    assert!(
+        Store::check_offline_for_job_recovery(store.connection())
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        store.recover_offline_job_claims(None, 128).await,
+        Err(JobError::Conflict)
+    ));
+    assert_eq!(jobs.query(&r.key).await.unwrap().state(), JobState::Running);
+    store
+        .connection()
+        .execute(
+            Query::update()
+                .table(Alias::new("weft_ingest_job"))
+                .value(Alias::new("claim_token"), "malformed"),
+        )
+        .await
+        .unwrap();
+    assert!(
+        Store::check_offline_for_job_recovery(store.connection())
+            .await
+            .is_err()
+    );
+    drop(jobs);
+    store.close().await.unwrap();
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "requires an isolated WEFT_TEST_DATABASE_URL PostgreSQL fixture"]
+async fn postgres_publication_lifecycle_and_two_pool_claim_object_space_locking() {
+    let url = std::env::var("WEFT_TEST_DATABASE_URL").expect("isolated PostgreSQL fixture");
+    Store::migrate(&url).await.unwrap();
+    publication_lifecycle(&url).await;
+    absent_and_stale_pins(&url).await;
+}
+
+async fn row_count(store: &Store, table: &str) -> i64 {
+    store
+        .connection()
+        .query_one(
+            Query::select()
+                .expr_as(Expr::val(1).count(), Alias::new("n"))
+                .from(Alias::new(table)),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "n")
+        .unwrap()
+}
+async fn folder(store: &Store, jobs: &JobStore, claim: &JobClaim, key: &str) {
+    jobs.pin_publication(claim, key).await.unwrap();
+    jobs.prepare(claim, key, None).await.unwrap();
+    store.publish_job_target(claim, key).await.unwrap();
+}
+#[tokio::test]
+async fn compact_more_than_one_page_and_resume_compacting_preserves_objects() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("compact.db").display());
+    let store = Store::open(&url).await.unwrap();
+    let jobs = JobStore::new(&store);
+    let r = request(&store).await;
+    jobs.submit(r.clone()).await.unwrap();
+    let claim = jobs
+        .claim(&r.key, &r.target_node, "worker", 60_000)
+        .await
+        .unwrap();
+    let root = jobs
+        .record_root(
+            &claim,
+            SourceTarget {
+                id: "root".into(),
+                name: "root".into(),
+                version: String::new(),
+                size: None,
+                directory: true,
+            },
+        )
+        .await
+        .unwrap();
+    folder(&store, &jobs, &claim, &root.key).await;
+    let children: Vec<_> = (0..128)
+        .map(|i| SourceTarget {
+            id: format!("child-{i:03}"),
+            name: format!("child-{i:03}"),
+            version: String::new(),
+            size: None,
+            directory: true,
+        })
+        .collect();
+    jobs.record_page(&claim, &root.key, &[], Vec::new(), &children)
+        .await
+        .unwrap();
+    for child in &children {
+        folder(&store, &jobs, &claim, &child.key()).await;
+        jobs.record_page(&claim, &child.key(), &[], Vec::new(), &[])
+            .await
+            .unwrap();
+    }
+    jobs.complete(&claim).await.unwrap();
+    assert_eq!(row_count(&store, "weft_ingest_target").await, 129);
+    // Force the final quota transaction to fail after the real 128+1 target
+    // deletion batches commit. No job state or receipt is fabricated.
+    store
+        .connection()
+        .execute(Table::rename().table("weft_ingest_quota", "fixture_ingest_quota"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        jobs.compact_completed(&r.key).await,
+        Err(JobError::Database(_))
+    ));
+    store
+        .connection()
+        .execute(Table::rename().table("fixture_ingest_quota", "weft_ingest_quota"))
+        .await
+        .unwrap();
+    assert_eq!(row_count(&store, "weft_ingest_placement").await, 0);
+    assert_eq!(row_count(&store, "weft_ingest_target").await, 0);
+    drop(jobs);
+    store.close().await.unwrap();
+    let store = Store::open_existing(&url).await.unwrap();
+    let jobs = JobStore::new(&store);
+    assert!(matches!(
+        jobs.query(&r.key).await.unwrap(),
+        JobRecord::Compacting(_)
+    ));
+    assert!(Store::check_offline(store.connection()).await.is_err());
+    Store::check_offline_for_job_recovery(store.connection())
+        .await
+        .unwrap();
+    let page = Store::resume_offline_job_compactions(store.connection(), None, 128)
+        .await
+        .unwrap();
+    assert_eq!(page.jobs, vec![r.key.clone()]);
+    assert_eq!(page.through, Some(r.key.clone()));
+    assert!(page.exhausted);
+    let result = jobs.compact_completed(&r.key).await.unwrap();
+    assert_eq!(result.targets, 129);
+    assert_eq!(row_count(&store, "weft_ingest_target").await, 0);
+    assert_eq!(row_count(&store, "weft_publication_object").await, 129);
+    assert_eq!(row_count(&store, "weft_publication_placement").await, 128);
+    assert_eq!(count(&store, "weft_ingest_quota", "accepted").await, 0);
+    Store::check_offline(store.connection()).await.unwrap();
+    drop(jobs);
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn scope_binding_kind_change_and_different_absent_content_do_not_create_replacements() {
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    let jobs = JobStore::new(&store);
+    let r = request(&store).await;
+    let (a, ta) = prepare(&store, &r, "v1", b"one").await;
+    let (b, tb) = prepare(&store, &next(&r), "v2", b"two").await;
+    let one = store.publish_job_target(&a, &ta.key).await.unwrap();
+    assert!(matches!(
+        store.publish_job_target(&b, &tb.key).await,
+        Err(JobError::Conflict)
+    ));
+    let mut wrong_scope = next(&r);
+    wrong_scope.plugin_id = "other-provider".into();
+    assert!(matches!(
+        jobs.submit(wrong_scope).await,
+        Err(JobError::Conflict)
+    ));
+    let wrong_kind = next(&r);
+    jobs.submit(wrong_kind.clone()).await.unwrap();
+    let claim = jobs
+        .claim(&wrong_kind.key, &wrong_kind.target_node, "worker", 60_000)
+        .await
+        .unwrap();
+    let target = jobs
+        .record_root(
+            &claim,
+            SourceTarget {
+                id: r.source.clone(),
+                name: "folder".into(),
+                version: "v3".into(),
+                size: None,
+                directory: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        jobs.pin_publication(&claim, &target.key).await,
+        Err(JobError::Conflict)
+    ));
+    assert_eq!(
+        jobs.publication_object(&one.object.reference)
+            .await
+            .unwrap(),
+        Some(one.object)
+    );
+    assert_eq!(row_count(&store, "weft_publication_object").await, 1);
+    drop(jobs);
+    store.close().await.unwrap();
+}

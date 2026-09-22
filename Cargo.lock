@@ -4709,6 +4709,7 @@ dependencies = [
  "uuid",
  "weft-core",
  "weft-ingest",
+ "weft-media",
  "weft-plugin-host",
  "weft-plugin-sdk",
  "weft-storage",

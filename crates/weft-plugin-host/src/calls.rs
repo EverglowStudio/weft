@@ -155,30 +155,32 @@ impl Runtime {
                 ),
             )
             .await;
-            let error = match cleanup {
+            cleanup_failure = match cleanup {
                 Ok(Ok(_)) => None,
                 Ok(Err(error)) => Some(Error::from(error)),
                 Err(_) => Some(Error::Timeout),
             };
-            if let Some(error) = error {
-                let error = Error::Cleanup(Arc::new(error));
-                self.fail(error.clone());
-                cleanup_failure = Some(error);
-            }
         }
-        drop(permits);
+        // Retain the complete disposition once. Saving cleanup first would
+        // make the sticky service failure lose the original call error.
+        let result = match (result, cleanup_failure) {
+            (Ok(value), None) => Ok(value),
+            (Err(cause), None) => Err(cause),
+            (Ok(_), Some(cleanup)) => Err(Error::Cleanup(Arc::new(cleanup))),
+            (Err(cause), Some(cleanup)) => Err(Error::CallCleanup {
+                cause: Arc::new(cause),
+                cleanup: Arc::new(cleanup),
+            }),
+        };
         if let Err(error) = &result {
-            let broken = matches!(error, Error::Protocol(_))
+            let broken = error.has_cleanup()
+                || matches!(error, Error::Protocol(_))
                 || matches!(error, Error::Rpc(rpc) if matches!(rpc.code, ErrorCode::DataLoss | ErrorCode::ResourceExhausted));
             if broken {
                 self.fail(error.clone());
             }
         }
-        if let Some(error) = cleanup_failure {
-            // The supervisor joins this tracked worker before reaping. Its
-            // completion must be awaited by the caller, never by this worker.
-            return Err(error);
-        }
+        drop(permits);
         match result {
             Ok(value) => {
                 attempt.ensure_current()?;
@@ -193,9 +195,9 @@ impl Runtime {
     }
 
     async fn finish_call<T>(&self, result: Result<T, Error>) -> Result<T, Error> {
-        if matches!(&result, Err(Error::Cleanup(_))) {
+        if result.as_ref().is_err_and(Error::has_cleanup) {
             // Outside TaskTracker: wait for shutdown/kill, waitpid and socket
-            // cleanup, retaining the original cleanup failure for the caller.
+            // cleanup, retaining both the call and cleanup causes, if present.
             let _ = self.wait().await;
         }
         result
@@ -324,6 +326,55 @@ impl PluginHandle {
                         protocol(ConnectError::data_loss("resolved target missing"))
                     })?)
                     .map_err(protocol)?;
+                    Ok(response)
+                },
+            )?
+            .await
+            .map_err(|_| Error::WorkerStopped)?;
+        self.runtime
+            .finish_call(result.and_then(|response| {
+                self.runtime
+                    .validate_delivery(attempt, response.invocation.as_option())?;
+                Ok(response)
+            }))
+            .await
+    }
+
+    /// Execute one explicit action, using one Open and one Action RPC. No retry
+    /// or replay is automatic. An error does not establish that external work
+    /// was never sent; the caller owns its durable fence and reconciliation.
+    pub async fn action(
+        &self,
+        attempt: &Attempt,
+        mut request: ActionRequest,
+        timeout: Duration,
+    ) -> Result<ActionResponse, Error> {
+        request.invocation = Some(attempt.invocation()).into();
+        check_action_request(&request)?;
+        if !self
+            .manifest()
+            .capabilities
+            .iter()
+            .any(|value| value == "action")
+        {
+            return Err(ConnectError::unimplemented("plugin action unavailable").into());
+        }
+        let guard = CancelOnDrop(CancellationToken::new());
+        let result = self
+            .runtime
+            .launch(
+                attempt.clone(),
+                timeout,
+                guard.0.clone(),
+                move |client, invocation, options| async move {
+                    request.invocation = Some(invocation.clone()).into();
+                    check_action_request(&request)?;
+                    let response = client
+                        .action_with_options(request, options)
+                        .await?
+                        .into_owned();
+                    check_action_response(&response).map_err(protocol)?;
+                    check_echo(response.invocation.as_option(), &invocation).map_err(protocol)?;
                     Ok(response)
                 },
             )?
@@ -498,7 +549,7 @@ impl ReadStream {
         self.cancelled.cancel();
         self.receive.close();
         let result = self.wait_job().await;
-        if self.terminal.is_none() || matches!(&result, Err(Error::Cleanup(_))) {
+        if self.terminal.is_none() || result.as_ref().is_err_and(Error::has_cleanup) {
             self.terminal = Some(Err(result.clone().err().unwrap_or(Error::Cancelled)));
         }
         match result {

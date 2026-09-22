@@ -113,6 +113,20 @@ fn read_request() -> ReadRequest {
     }
 }
 
+fn call_cleanup(error: &Error) -> (&Arc<Error>, &Arc<Error>) {
+    let Error::CallCleanup { cause, cleanup } = error else {
+        panic!("call and cleanup failures must both remain typed: {error:?}");
+    };
+    (cause, cleanup)
+}
+
+fn same_call_cleanup(actual: &Error, expected: &Error) {
+    let (cause, cleanup) = call_cleanup(actual);
+    let (expected_cause, expected_cleanup) = call_cleanup(expected);
+    assert!(Arc::ptr_eq(cause, expected_cause));
+    assert!(Arc::ptr_eq(cleanup, expected_cleanup));
+}
+
 struct SuspendedCaller(tokio::sync::Notify);
 impl Wake for SuspendedCaller {
     fn wake(self: Arc<Self>) {
@@ -201,9 +215,8 @@ async fn cancel_rpc_failures_are_reported_after_process_reaping() {
             .await
             .expect("cleanup must not wait on its own tracked worker")
             .unwrap_err();
-        let Error::Cleanup(source) = error else {
-            panic!("{mode} must retain the Cancel RPC failure: {error:?}");
-        };
+        let (cause, source) = call_cleanup(&error);
+        assert!(matches!(cause.as_ref(), Error::Cancelled));
         match mode {
             "wire-cancel-error" => {
                 assert!(
@@ -219,12 +232,10 @@ async fn cancel_rpc_failures_are_reported_after_process_reaping() {
         assert!(lines.iter().any(|line| line == "cancel"));
         assert!(lines.iter().any(|line| line == "shutdown"));
         assert!(!lines.iter().any(|line| line == "closed"));
-        assert!(matches!(
-            stream.cancel_and_wait().await,
-            Err(Error::Cleanup(_))
-        ));
-        assert!(matches!(stream.message().await, Err(Error::Cleanup(_))));
-        assert!(matches!(host.close().await, Err(Error::Cleanup(_))));
+        same_call_cleanup(&stream.cancel_and_wait().await.unwrap_err(), &error);
+        same_call_cleanup(&stream.message().await.unwrap_err(), &error);
+        same_call_cleanup(&host.close().await.unwrap_err(), &error);
+        same_call_cleanup(&host.close().await.unwrap_err(), &error);
     }
 }
 
@@ -286,12 +297,17 @@ async fn interrupted_cancel_wait_still_joins_process_reaping() {
         _ = wait_for(&marker, |lines| lines.iter().any(|line| line == "shutdown")) => {},
     }
     drop(cleanup);
-    let result = tokio::time::timeout(CALL_TIMEOUT, stream.cancel_and_wait())
+    let error = tokio::time::timeout(CALL_TIMEOUT, stream.cancel_and_wait())
         .await
-        .expect("retry must finish waiting for process reaping");
-    assert!(matches!(result, Err(Error::Cleanup(_))));
+        .expect("retry must finish waiting for process reaping")
+        .unwrap_err();
+    let (cause, cleanup) = call_cleanup(&error);
+    assert!(matches!(cause.as_ref(), Error::Cancelled));
+    assert!(matches!(cleanup.as_ref(), Error::Rpc(rpc) if rpc.code == ErrorCode::Unavailable));
     assert_reaped(&marker);
-    assert!(matches!(host.close().await, Err(Error::Cleanup(_))));
+    same_call_cleanup(&stream.cancel_and_wait().await.unwrap_err(), &error);
+    same_call_cleanup(&host.close().await.unwrap_err(), &error);
+    same_call_cleanup(&host.close().await.unwrap_err(), &error);
 }
 
 #[tokio::test]

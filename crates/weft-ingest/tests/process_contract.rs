@@ -1,4 +1,6 @@
 #![cfg(unix)]
+#[path = "process_contract/context_preparation.rs"]
+mod context_preparation;
 mod support;
 
 use std::{sync::atomic::AtomicUsize, time::Duration};
@@ -39,7 +41,12 @@ async fn failed_completion_notification_does_not_undo_or_retry_completed_job() {
     )
     .await;
     let request = h.request("a").await;
-    h.runtime.submit(request.clone()).await.unwrap();
+    h.runtime
+        .submit(request.clone())
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
     let failure = tokio::time::timeout(
         WAIT,
         h.runtime
@@ -53,7 +60,14 @@ async fn failed_completion_notification_does_not_undo_or_retry_completed_job() {
     .unwrap_err();
     assert!(matches!(failure, weft_ingest::Error::Completion(_)));
     assert_eq!(
-        h.runtime.jobs().query(&request.key).await.unwrap().state,
+        h.runtime
+            .jobs()
+            .query(&request.key)
+            .await
+            .unwrap()
+            .into_full()
+            .unwrap()
+            .state,
         JobState::Completed
     );
     for _ in 0..2 {
@@ -100,6 +114,8 @@ async fn dropped_completion_observers_still_join_notification_after_commit() {
                         .query(&key)
                         .await
                         .unwrap()
+                        .into_full()
+                        .unwrap()
                         .state,
                     JobState::Completed
                 );
@@ -111,7 +127,12 @@ async fn dropped_completion_observers_still_join_notification_after_commit() {
         })
     };
     install_completion(&mut h, callback).await;
-    h.runtime.submit(request.clone()).await.unwrap();
+    h.runtime
+        .submit(request.clone())
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
     drop(
         h.runtime
             .start(&request.key, h.plugin.clone(), Vec::new())
@@ -150,7 +171,12 @@ async fn partial_publication_and_notification_errors_survive_repeated_close() {
     )
     .await;
     let request = h.request("root").await;
-    h.runtime.submit(request.clone()).await.unwrap();
+    h.runtime
+        .submit(request.clone())
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
     let failure = tokio::time::timeout(
         WAIT,
         h.runtime
@@ -166,7 +192,14 @@ async fn partial_publication_and_notification_errors_survive_repeated_close() {
         matches!(&failure, weft_ingest::Error::Cleanup { cleanup, .. }
         if matches!(cleanup.as_ref(), weft_ingest::Error::Completion(_)))
     );
-    let snapshot = h.runtime.jobs().query(&request.key).await.unwrap();
+    let snapshot = h
+        .runtime
+        .jobs()
+        .query(&request.key)
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
     assert_eq!(snapshot.state, JobState::Failed);
     assert!(
         snapshot.published_files > 0,
@@ -239,7 +272,12 @@ async fn owned_withdraw_notifies_after_provider_and_staging_cleanup() {
     };
     install_completion(&mut h, callback).await;
     let request = h.request("a").await;
-    h.runtime.submit(request.clone()).await.unwrap();
+    h.runtime
+        .submit(request.clone())
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
     drop(
         h.runtime
             .start(&request.key, h.plugin.clone(), Vec::new())
@@ -254,7 +292,7 @@ async fn owned_withdraw_notifies_after_provider_and_staging_cleanup() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(cancelled.state, JobState::Cancelled);
+    assert_eq!(cancelled.state(), JobState::Cancelled);
     assert_eq!(
         observed.lock().unwrap().len(),
         2,
@@ -298,8 +336,22 @@ fn plugin_child() {
 async fn process_bytes_reach_cas_item_and_ready_in_non_trove_namespace() {
     let h = Harness::open("normal", WAIT, SIZE * 4).await;
     let request = h.request("a").await;
-    let submitted = h.runtime.submit(request.clone()).await.unwrap();
-    assert_eq!(h.runtime.submit(request.clone()).await.unwrap(), submitted);
+    let submitted = h
+        .runtime
+        .submit(request.clone())
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
+    assert_eq!(
+        h.runtime
+            .submit(request.clone())
+            .await
+            .unwrap()
+            .into_full()
+            .unwrap(),
+        submitted
+    );
     let completed = tokio::time::timeout(
         WAIT,
         h.runtime
@@ -362,7 +414,12 @@ async fn process_bytes_reach_cas_item_and_ready_in_non_trove_namespace() {
 async fn process_pages_deduplicate_targets_and_preserve_multiple_parents() {
     let h = Harness::open("normal", WAIT, SIZE * 4).await;
     let request = h.request("root").await;
-    h.runtime.submit(request.clone()).await.unwrap();
+    h.runtime
+        .submit(request.clone())
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
     let completed = tokio::time::timeout(
         WAIT,
         h.runtime
@@ -426,7 +483,12 @@ async fn process_pages_deduplicate_targets_and_preserve_multiple_parents() {
 async fn cancel_wait_joins_provider_and_writer_after_observer_is_dropped() {
     let h = Harness::open("stall", WAIT, SIZE * 4).await;
     let request = h.request("a").await;
-    h.runtime.submit(request.clone()).await.unwrap();
+    h.runtime
+        .submit(request.clone())
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
     drop(
         h.runtime
             .start(&request.key, h.plugin.clone(), Vec::new())
@@ -438,6 +500,7 @@ async fn cancel_wait_joins_provider_and_writer_after_observer_is_dropped() {
         .await
         .unwrap()
         .unwrap();
+    let state = state.into_full().unwrap();
     assert_eq!(state.state, JobState::Cancelled);
     assert_eq!(state.published_files, 0);
     assert!(
@@ -467,7 +530,12 @@ async fn cancel_wait_joins_provider_and_writer_after_observer_is_dropped() {
 async fn abandoned_cancel_and_close_observers_retain_sql_and_cleanup_joins() {
     let h = Harness::open("stall", WAIT, SIZE * 4).await;
     let request = h.request("a").await;
-    h.runtime.submit(request.clone()).await.unwrap();
+    h.runtime
+        .submit(request.clone())
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
     drop(
         h.runtime
             .start(&request.key, h.plugin.clone(), Vec::new())
@@ -489,7 +557,14 @@ async fn abandoned_cancel_and_close_observers_retain_sql_and_cleanup_joins() {
         .await
         .unwrap()
         .unwrap();
-    let state = h.runtime.jobs().query(&request.key).await.unwrap();
+    let state = h
+        .runtime
+        .jobs()
+        .query(&request.key)
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
     assert_eq!(
         (state.state, state.published_files),
         (JobState::Cancelled, 0)
@@ -511,7 +586,12 @@ async fn abandoned_cancel_and_close_observers_retain_sql_and_cleanup_joins() {
 async fn failed_download_withdrawal_reclaims_budget(reject_first_cleanup: bool) {
     let h = Harness::open("late-error", WAIT, SIZE).await;
     let request = h.request("a").await;
-    h.runtime.submit(request.clone()).await.unwrap();
+    h.runtime
+        .submit(request.clone())
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
     let failed = tokio::time::timeout(
         WAIT,
         h.runtime
@@ -523,7 +603,14 @@ async fn failed_download_withdrawal_reclaims_budget(reject_first_cleanup: bool) 
     .await
     .unwrap()
     .unwrap_err();
-    let before = h.runtime.jobs().query(&request.key).await.unwrap();
+    let before = h
+        .runtime
+        .jobs()
+        .query(&request.key)
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
     assert_eq!(
         (before.state, before.published_files),
         (JobState::Failed, 0)
@@ -578,7 +665,14 @@ async fn failed_download_withdrawal_reclaims_budget(reject_first_cleanup: bool) 
         .unwrap()
         .unwrap_err();
     assert_eq!(format!("{retried:?}"), format!("{cancelled:?}"));
-    let withdrawn = h.runtime.jobs().query(&request.key).await.unwrap();
+    let withdrawn = h
+        .runtime
+        .jobs()
+        .query(&request.key)
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
     assert_eq!(
         (withdrawn.state, withdrawn.published_files),
         (JobState::Cancelled, 0)
@@ -605,7 +699,12 @@ async fn failed_download_withdrawal_reclaims_budget(reject_first_cleanup: bool) 
         .unwrap();
     let plugin = register(&h.host, "normal", &h.marker).await;
     let next = h.request("a").await;
-    h.runtime.submit(next.clone()).await.unwrap();
+    h.runtime
+        .submit(next.clone())
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
     let completed = tokio::time::timeout(
         WAIT,
         h.runtime
@@ -682,7 +781,14 @@ async fn dropped_submit_observer_keeps_close_waiting_for_occupied_connection() {
         .await
         .unwrap()
         .unwrap();
-    let stored = h.runtime.jobs().query(&request.key).await.unwrap();
+    let stored = h
+        .runtime
+        .jobs()
+        .query(&request.key)
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
     assert_eq!(stored.request, request);
     assert_eq!(
         (stored.state, stored.attempt, stored.published_files),
@@ -704,7 +810,13 @@ async fn dropped_submit_failure_survives_external_writer_lock_and_repeated_close
 
     let h = Harness::open("normal", WAIT, SIZE).await;
     let request = h.request("a").await;
-    let original = h.runtime.submit(request.clone()).await.unwrap();
+    let original = h
+        .runtime
+        .submit(request.clone())
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
     let pending = h.request("a").await;
     let blocker = weft_storage::Store::open(&format!(
         "sqlite:{}",
@@ -736,7 +848,13 @@ async fn dropped_submit_failure_survives_external_writer_lock_and_repeated_close
         ));
     }
     assert_eq!(
-        h.runtime.jobs().query(&request.key).await.unwrap(),
+        h.runtime
+            .jobs()
+            .query(&request.key)
+            .await
+            .unwrap()
+            .into_full()
+            .unwrap(),
         original
     );
     assert!(matches!(
@@ -756,7 +874,12 @@ async fn dropped_submit_failure_survives_external_writer_lock_and_repeated_close
 async fn close_pauses_then_reopen_requires_explicit_context_and_attempt() {
     let h = Harness::open("stall", WAIT, SIZE * 4).await;
     let request = h.request("a").await;
-    h.runtime.submit(request.clone()).await.unwrap();
+    h.runtime
+        .submit(request.clone())
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
     drop(
         h.runtime
             .start(&request.key, h.plugin.clone(), b"first-route".to_vec())
@@ -769,7 +892,14 @@ async fn close_pauses_then_reopen_requires_explicit_context_and_attempt() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        h.runtime.jobs().query(&request.key).await.unwrap().state,
+        h.runtime
+            .jobs()
+            .query(&request.key)
+            .await
+            .unwrap()
+            .into_full()
+            .unwrap()
+            .state,
         JobState::Paused
     );
     h.host.remove("ingest-fixture").await.unwrap();
@@ -786,7 +916,17 @@ async fn close_pauses_then_reopen_requires_explicit_context_and_attempt() {
     )
     .await
     .unwrap();
-    assert_eq!(resumed.jobs().query(&request.key).await.unwrap().attempt, 1);
+    assert_eq!(
+        resumed
+            .jobs()
+            .query(&request.key)
+            .await
+            .unwrap()
+            .into_full()
+            .unwrap()
+            .attempt,
+        1
+    );
     let completed = tokio::time::timeout(
         WAIT,
         resumed
@@ -816,7 +956,12 @@ async fn fails_without_publication(
 ) {
     let h = Harness::open(mode, timeout, budget).await;
     let request = h.request("a").await;
-    h.runtime.submit(request.clone()).await.unwrap();
+    h.runtime
+        .submit(request.clone())
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
     let result = tokio::time::timeout(
         WAIT,
         h.runtime
@@ -832,7 +977,14 @@ async fn fails_without_publication(
     .await
     .unwrap();
     assert!(result.is_err());
-    let failed = h.runtime.jobs().query(&request.key).await.unwrap();
+    let failed = h
+        .runtime
+        .jobs()
+        .query(&request.key)
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
     assert_eq!(
         (failed.state, failed.published_files),
         (JobState::Failed, 0)
@@ -902,7 +1054,12 @@ async fn runtime_bounds_active_and_waiting_jobs_and_close_drains_abandoned_handl
     let mut running = Vec::new();
     for _ in 0..weft_plugin_sdk::HOST_SLOTS {
         let request = h.request("a").await;
-        h.runtime.submit(request.clone()).await.unwrap();
+        h.runtime
+            .submit(request.clone())
+            .await
+            .unwrap()
+            .into_full()
+            .unwrap();
         drop(
             h.runtime
                 .start(&request.key, h.plugin.clone(), Vec::new())
@@ -915,8 +1072,16 @@ async fn runtime_bounds_active_and_waiting_jobs_and_close_drains_abandoned_handl
         loop {
             let mut all_running = true;
             for key in &running {
-                all_running &=
-                    h.runtime.jobs().query(key).await.unwrap().state == JobState::Running;
+                all_running &= h
+                    .runtime
+                    .jobs()
+                    .query(key)
+                    .await
+                    .unwrap()
+                    .into_full()
+                    .unwrap()
+                    .state
+                    == JobState::Running;
             }
             if all_running {
                 break;
@@ -929,7 +1094,12 @@ async fn runtime_bounds_active_and_waiting_jobs_and_close_drains_abandoned_handl
     let mut queued = Vec::new();
     for _ in 0..weft_plugin_sdk::MAX_QUEUED {
         let request = h.request("a").await;
-        h.runtime.submit(request.clone()).await.unwrap();
+        h.runtime
+            .submit(request.clone())
+            .await
+            .unwrap()
+            .into_full()
+            .unwrap();
         drop(
             h.runtime
                 .start(&request.key, h.plugin.clone(), Vec::new())
@@ -939,7 +1109,12 @@ async fn runtime_bounds_active_and_waiting_jobs_and_close_drains_abandoned_handl
         queued.push(request.key);
     }
     let extra = h.request("a").await;
-    h.runtime.submit(extra.clone()).await.unwrap();
+    h.runtime
+        .submit(extra.clone())
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
     assert!(matches!(
         h.runtime
             .start(&extra.key, h.plugin.clone(), Vec::new())
@@ -951,11 +1126,25 @@ async fn runtime_bounds_active_and_waiting_jobs_and_close_drains_abandoned_handl
         .unwrap()
         .unwrap();
     for key in running {
-        let state = h.runtime.jobs().query(&key).await.unwrap();
+        let state = h
+            .runtime
+            .jobs()
+            .query(&key)
+            .await
+            .unwrap()
+            .into_full()
+            .unwrap();
         assert_eq!((state.state, state.published_files), (JobState::Paused, 0));
     }
     for key in queued {
-        let state = h.runtime.jobs().query(&key).await.unwrap();
+        let state = h
+            .runtime
+            .jobs()
+            .query(&key)
+            .await
+            .unwrap()
+            .into_full()
+            .unwrap();
         assert_eq!((state.state, state.attempt), (JobState::Pending, 0));
     }
     h.close(false).await;
@@ -998,6 +1187,8 @@ fn ingest_worker_child() {
                     namespace: "abrupt-stop".into(),
                     command_id: "one".into(),
                 },
+                publication_scope: "test-scope".into(),
+                expected_root: None,
                 target_node: store.identity().await.unwrap(),
                 plugin_id: "ingest-fixture".into(),
                 artifact: "v1".into(),
@@ -1010,7 +1201,12 @@ fn ingest_worker_child() {
                 name: "root".into(),
                 max_file_bytes: SIZE * 2,
             };
-            runtime.submit(request.clone()).await.unwrap();
+            runtime
+                .submit(request.clone())
+                .await
+                .unwrap()
+                .into_full()
+                .unwrap();
             runtime
                 .start(&request.key, plugin, Vec::new())
                 .await
@@ -1070,7 +1266,7 @@ async fn killed_ingest_process_reopens_durable_frontier_and_resumes_explicitly()
         namespace: "abrupt-stop".into(),
         command_id: "one".into(),
     };
-    let old = jobs.query(&key).await.unwrap();
+    let old = jobs.query(&key).await.unwrap().into_full().unwrap();
     assert_eq!(
         (old.state, old.attempt, old.published_files),
         (JobState::Running, 1, 0)
@@ -1103,7 +1299,10 @@ async fn killed_ingest_process_reopens_durable_frontier_and_resumes_explicitly()
     .unwrap();
     // Runtime open is passive. This driver explicitly retries admission until
     // the dead process's database-clock lease has naturally expired.
-    assert_eq!(jobs.query(&key).await.unwrap().attempt, 1);
+    assert_eq!(
+        jobs.query(&key).await.unwrap().into_full().unwrap().attempt,
+        1
+    );
     let complete = tokio::time::timeout(WAIT, async {
         loop {
             let result = runtime
@@ -1155,4 +1354,141 @@ async fn killed_ingest_process_reopens_durable_frontier_and_resumes_explicitly()
         .close()
         .await
         .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compact_joins_completion_and_survives_dropped_observer() {
+    use std::sync::{Arc, atomic::Ordering};
+    let mut h = Harness::open("normal", WAIT, SIZE * 4).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(tokio::sync::Semaphore::new(0));
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    install_completion(
+        &mut h,
+        Arc::new({
+            let (calls, entered, release) = (calls.clone(), entered.clone(), release.clone());
+            move || {
+                let (calls, entered, release) = (calls.clone(), entered.clone(), release.clone());
+                Box::pin(async move {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        entered.add_permits(1);
+                        release.acquire().await.unwrap().forget();
+                    }
+                    Ok(())
+                })
+            }
+        }),
+    )
+    .await;
+    let r = h.request("a").await;
+    h.runtime.submit(r.clone()).await.unwrap();
+    drop(
+        h.runtime
+            .start(&r.key, h.plugin.clone(), Vec::new())
+            .await
+            .unwrap(),
+    );
+    tokio::time::timeout(WAIT, entered.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    let proof = h
+        .runtime
+        .jobs()
+        .targets(&r.key, "", 128)
+        .await
+        .unwrap()
+        .remove(0)
+        .publication
+        .unwrap();
+    let mut compact = Box::pin(h.runtime.compact_completed(&r.key));
+    assert!(futures::poll!(compact.as_mut()).is_pending());
+    drop(compact);
+    assert!(matches!(
+        h.runtime.jobs().query(&r.key).await.unwrap(),
+        weft_ingest::JobRecord::Full(_)
+    ));
+    release.add_permits(1);
+    let summary = tokio::time::timeout(WAIT, h.runtime.compact_completed(&r.key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(summary.root_item_id, proof.object.item_id);
+    assert!(
+        h.runtime
+            .jobs()
+            .targets(&r.key, "", 128)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        h.runtime.submit(r.clone()).await.unwrap(),
+        weft_ingest::JobRecord::Compacted(summary)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&h.marker)
+            .unwrap()
+            .lines()
+            .filter(|line| *line == "read")
+            .count(),
+        1
+    );
+    assert_eq!(
+        std::fs::read(
+            h.files
+                .ready_path(&proof.object.file.unwrap().hash)
+                .await
+                .unwrap()
+        )
+        .unwrap(),
+        bytes(0, SIZE as usize)
+    );
+    h.close(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expected_inspection_version_rejects_new_resolve_before_read_or_publication() {
+    let h = Harness::open("changed-root", WAIT, SIZE * 4).await;
+    let mut r = h.request("a").await;
+    r.expected_root = Some(weft_storage::jobs::SourceTarget {
+        id: "a".into(),
+        name: "inspection label".into(),
+        version: "v1".into(),
+        size: Some(SIZE),
+        directory: false,
+    });
+    h.runtime.submit(r.clone()).await.unwrap();
+    let failure = h
+        .runtime
+        .start(&r.key, h.plugin.clone(), Vec::new())
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        failure,
+        weft_ingest::Error::Job(weft_storage::jobs::JobError::SourceChanged)
+    ));
+    assert!(
+        h.runtime
+            .jobs()
+            .targets(&r.key, "", 128)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        h.store
+            .item_children(&r.space, None, "", 128)
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    let marker = std::fs::read_to_string(&h.marker).unwrap_or_default();
+    assert!(!marker.lines().any(|line| line == "read"));
+    h.close(true).await;
 }

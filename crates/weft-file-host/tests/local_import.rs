@@ -1,10 +1,13 @@
 #![cfg(unix)]
 use std::{path::Path, time::Duration};
 use weft_file_host::{Config, FileHost, MAX_READ_BYTES};
-use weft_ingest::{JobKey, JobState, SubmitJob};
+use weft_ingest::{JobKey, JobRecord, JobState, SubmitJob};
 use weft_local_import::{ARTIFACT, LocalMetadata, SidecarStatus};
 use weft_plugin_host::{Attempt, PluginHandle, Registration};
-use weft_storage::items::{ItemSpaceKey, LocalFileStatus};
+use weft_storage::{
+    items::{ItemSpaceKey, LocalFileStatus},
+    jobs::SourceTarget,
+};
 
 const WAIT: Duration = Duration::from_secs(30);
 fn config(root: &Path) -> Config {
@@ -30,20 +33,42 @@ async fn plugin(host: &FileHost) -> PluginHandle {
     .unwrap()
 }
 fn submit(host: &FileHost, target: &weft_plugin_sdk::Target) -> SubmitJob {
+    let namespace = "file-host-contract";
+    let target_node = host.owner().identity().to_owned();
+    let space = ItemSpaceKey {
+        app_id: "file-host-contract".into(),
+        workspace_id: "local".into(),
+    };
+    let publication_scope = blake3::hash(
+        &serde_json::to_vec(&(
+            namespace,
+            weft_file_host::LOCAL_IMPORT_PLUGIN,
+            &target_node,
+            &space,
+        ))
+        .unwrap(),
+    )
+    .to_hex()
+    .to_string();
     SubmitJob {
         key: JobKey {
-            namespace: "file-host-contract".into(),
+            namespace: namespace.into(),
             command_id: uuid::Uuid::new_v4().to_string(),
         },
-        target_node: host.owner().identity().into(),
+        publication_scope,
+        target_node,
         plugin_id: weft_file_host::LOCAL_IMPORT_PLUGIN.into(),
         artifact: ARTIFACT.into(),
-        space: ItemSpaceKey {
-            app_id: "file-host-contract".into(),
-            workspace_id: "local".into(),
-        },
+        space,
         parent_item_id: None,
         source: target.id.clone(),
+        expected_root: Some(SourceTarget {
+            id: target.id.clone(),
+            name: target.display_name.clone(),
+            version: target.version.clone(),
+            size: target.size,
+            directory: target.directory,
+        }),
         name: target.display_name.clone(),
         max_file_bytes: 16 * 1024 * 1024,
     }
@@ -188,7 +213,7 @@ async fn real_provider_nested_sidecars_ready_bounded_reads_refresh_and_reopen() 
     assert_eq!(reopened.owner().identity(), identity);
     assert_eq!(
         reopened.ingest().jobs().query(&request.key).await.unwrap(),
-        completed
+        JobRecord::Full(Box::new(completed))
     );
     assert_eq!(
         reopened
@@ -243,11 +268,14 @@ async fn real_provider_pending_reopens_without_implicit_start_and_withdraw_is_te
         .submit(cancelled_request.clone())
         .await
         .unwrap();
-    let cancelled = host
+    let JobRecord::Full(cancelled) = host
         .ingest()
         .cancel_and_wait(&cancelled_request.key)
         .await
-        .unwrap();
+        .unwrap()
+    else {
+        panic!("cancelled job must retain its full details");
+    };
     assert_eq!(cancelled.state, JobState::Cancelled);
     assert!(
         host.ingest()
@@ -289,6 +317,8 @@ async fn real_provider_failure_is_queryable_and_close_keeps_the_failure() {
             .jobs()
             .query(&request.key)
             .await
+            .unwrap()
+            .into_full()
             .unwrap()
             .state,
         JobState::Failed
@@ -346,6 +376,8 @@ async fn abandoned_host_close_drains_real_ingest_notification_before_owner() {
                 .jobs()
                 .query(&request.key)
                 .await
+                .unwrap()
+                .into_full()
                 .unwrap()
                 .state
                 == JobState::Completed

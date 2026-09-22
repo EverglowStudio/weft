@@ -267,17 +267,27 @@ impl DerivationRequest {
             .map_err(|_| Error::Invalid("publication scope"))?;
         let mut digest = blake3::Hasher::new_derive_key("weft.media.derivation.publication.v1");
         digest.update(&scope);
+        // A recipe has one publication object in this node/space. The command
+        // identity above still distinguishes its placements under each parent.
+        let publication = serde_json::to_vec(&(PLUGIN_ID, &node, &space))
+            .map_err(|_| Error::Invalid("publication scope"))?;
+        let mut publication_scope =
+            blake3::Hasher::new_derive_key("weft.media.derivation.scope.v1");
+        publication_scope.update(&publication);
         let job = SubmitJob {
             key: JobKey {
                 namespace: PLUGIN_ID.into(),
                 command_id: digest.finalize().to_hex().to_string(),
             },
+            publication_scope: publication_scope.finalize().to_hex().to_string(),
             target_node: node,
             plugin_id: PLUGIN_ID.into(),
             artifact: ARTIFACT.into(),
             space,
             parent_item_id: parent,
             source: self.canonical()?,
+            // The output has not been generated yet; Resolve pins its real version/size.
+            expected_root: None,
             name: format!("{key}.{}", self.operation.extension()),
             max_file_bytes: self.operation.output_limit(),
         };

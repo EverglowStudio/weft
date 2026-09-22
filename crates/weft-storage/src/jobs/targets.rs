@@ -1,10 +1,10 @@
 use super::{
     entities::{job, placement, target},
     store::{changed, finish, job_key, target_key},
-    types::{decode, encode, validate_name, validate_uuid},
+    types::{decode, encode, validate_name},
     *,
 };
-use crate::items::ItemMutationResult;
+use crate::items::ItemFile;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
     QuerySelect, Set,
@@ -32,12 +32,22 @@ impl JobStore {
                 command_id: row.command_id,
             })
             .await?;
-        Ok(job.state != JobState::Cancelled)
+        Ok(job.state() != JobState::Cancelled)
     }
 
     pub async fn target(&self, key: &JobKey, source_key: &str) -> JobResult<TargetSnapshot> {
+        Self::target_connection(&self.connection, key, source_key).await
+    }
+
+    /// Read one retained historical target using its stored SourceTarget::key().
+    /// Compaction removes target details; it never substitutes the latest ledger.
+    pub async fn target_connection(
+        connection: &impl ConnectionTrait,
+        key: &JobKey,
+        source_key: &str,
+    ) -> JobResult<TargetSnapshot> {
         key.validate()?;
-        read(&self.connection, key, source_key).await
+        read(connection, key, source_key).await
     }
 
     pub async fn targets(
@@ -58,7 +68,7 @@ impl JobStore {
             .all(&self.connection)
             .await?
             .into_iter()
-            .map(snapshot)
+            .map(super::records::target)
             .collect()
     }
 
@@ -71,7 +81,7 @@ impl JobStore {
             .one(&self.connection)
             .await?;
         if let Some(row) = pending {
-            return Ok(Some(snapshot(row)?));
+            return Ok(Some(super::records::target(row)?));
         }
         E::find()
             .filter(target_key(key))
@@ -80,7 +90,7 @@ impl JobStore {
             .order_by_asc(C::TargetKey)
             .one(&self.connection)
             .await?
-            .map(snapshot)
+            .map(super::records::target)
             .transpose()
     }
 
@@ -94,6 +104,14 @@ impl JobStore {
         let result = async {
             self.guard_in_transaction(&tx, claim).await?;
             let request = &claim.snapshot().request;
+            if request.expected_root.as_ref().is_some_and(|root| {
+                root.id != source.id
+                    || root.version != source.version
+                    || root.directory != source.directory
+                    || root.size != source.size
+            }) {
+                return Err(JobError::SourceChanged);
+            }
             let current = job::Entity::find_by_id((
                 request.key.namespace.clone(),
                 request.key.command_id.clone(),
@@ -173,7 +191,8 @@ impl JobStore {
                     parent_item_id: Set(parent_id.clone()),
                     target_key: Set(child.key.clone()),
                     name: Set(source.name.clone()),
-                    intent: Set(None),
+                    publication: Set(None),
+                    final_plan: Set(None),
                     edge_id: Set(None),
                 })
                 .on_conflict(
@@ -284,6 +303,7 @@ impl JobStore {
                 .col_expr(C::StagedBytes, Expr::val(0_i64))
                 .filter(target_key(&claim.snapshot.request.key))
                 .filter(C::TargetKey.eq(key))
+                .filter(C::PublicationBase.is_not_null())
                 .filter(C::Intent.is_null())
                 .filter(C::ItemId.is_null())
                 .exec(&tx)
@@ -333,14 +353,38 @@ impl JobStore {
         &self,
         claim: &JobClaim,
         key: &str,
-        intent: PublishIntent,
+        file: Option<ItemFile>,
     ) -> JobResult<TargetSnapshot> {
-        intent.validate()?;
         let tx = self.begin().await?;
         let result = async {
             self.guard_in_transaction(&tx, claim).await?;
             let job = &claim.snapshot.request.key;
             let previous = read(&tx, job, key).await?;
+            let raw = E::find_by_id((
+                job.namespace.clone(),
+                job.command_id.clone(),
+                key.to_owned(),
+            ))
+            .one(&tx)
+            .await?
+            .ok_or(JobError::NotFound)?;
+            let base: super::records::PublicationBase =
+                decode(raw.publication_base.as_deref().ok_or(JobError::Invalid(
+                    "publication must be pinned before download",
+                ))?)?;
+            if let Some(file) = &file {
+                crate::items::validate_publication_file(file)?;
+            }
+            let intent = PublishIntent {
+                digest: super::records::intent_digest(
+                    &previous.source,
+                    &previous.parent_item_id,
+                    &previous.name,
+                    &base,
+                    &file,
+                )?,
+                file,
+            };
             if let Some(old) = &previous.intent {
                 return if old == &intent {
                     Ok(previous)
@@ -405,72 +449,6 @@ impl JobStore {
         .await;
         finish(tx, result).await
     }
-
-    /// Call after Item mutation and its Ready fact, on the very same guarded
-    /// transaction. A lost commit response replays the fixed Item command and
-    /// its original mapping; a stale claim cannot perform this post-write.
-    pub async fn finish_target_in_transaction(
-        &self,
-        tx: &DatabaseTransaction,
-        claim: &JobClaim,
-        key: &str,
-        intent_digest: &str,
-        result: &ItemMutationResult,
-    ) -> JobResult<()> {
-        self.guard_in_transaction(tx, claim).await?;
-        let job = &claim.snapshot.request.key;
-        let target = read(tx, job, key).await?;
-        let intent = target.intent.as_ref().ok_or(JobError::Schema)?;
-        if intent.digest != intent_digest
-            || !result.receipt.durable
-            || !result.receipt.applied
-            || (intent.file.is_some() && !target.sealed)
-        {
-            return Err(JobError::Conflict);
-        }
-        let item = result.created_items.get("item").ok_or(JobError::Schema)?;
-        validate_uuid(item)?;
-        let edge = if target.parent_item_id.is_some() {
-            let edge = result.created_edges.get("entry").ok_or(JobError::Schema)?;
-            validate_uuid(edge)?;
-            Some(edge.clone())
-        } else {
-            None
-        };
-        if let Some(previous) = target.item_id {
-            return if previous == *item && target.edge_id == edge {
-                Ok(())
-            } else {
-                Err(JobError::Conflict)
-            };
-        }
-        E::update_many()
-            .col_expr(C::ItemId, Expr::val(item.clone()))
-            .col_expr(C::EdgeId, Expr::val(edge))
-            .filter(target_key(job))
-            .filter(C::TargetKey.eq(key))
-            .exec(tx)
-            .await?;
-        if let Some(file) = &intent.file {
-            let counted = job::Entity::update_many()
-                .col_expr(
-                    job::Column::PublishedFiles,
-                    Expr::col(job::Column::PublishedFiles).add(1),
-                )
-                .col_expr(
-                    job::Column::PublishedBytes,
-                    Expr::col(job::Column::PublishedBytes).add(file.size as i64),
-                )
-                .filter(job_key(job))
-                .filter(job::Column::PublishedBytes.lte(i64::MAX - file.size as i64))
-                .exec(tx)
-                .await?;
-            if counted.rows_affected != 1 {
-                return Err(JobError::Capacity);
-            }
-        }
-        changed(tx, job).await
-    }
 }
 
 pub(super) async fn read(
@@ -486,7 +464,7 @@ pub(super) async fn read(
     .one(connection)
     .await?
     .ok_or(JobError::NotFound)
-    .and_then(snapshot)
+    .and_then(super::records::target)
 }
 
 async fn insert(
@@ -513,6 +491,9 @@ async fn insert(
         stage_name: Set(None),
         staged_bytes: Set(0),
         intent: Set(None),
+        publication: Set(None),
+        final_plan: Set(None),
+        publication_base: Set(None),
         sealed: Set(false),
     })
     .on_conflict(
@@ -549,34 +530,4 @@ fn same_source(previous: &SourceTarget, next: &SourceTarget) -> JobResult<()> {
         return Err(JobError::SourceChanged);
     }
     Ok(())
-}
-
-fn snapshot(row: target::Model) -> JobResult<TargetSnapshot> {
-    let source: SourceTarget = decode(&row.source)?;
-    source.validate()?;
-    if source.key() != row.target_key
-        || source.directory != row.directory
-        || row.staged_bytes < 0
-        || row.cursor.len() > MAX_CONTROL_BYTES
-    {
-        return Err(JobError::Schema);
-    }
-    let intent: Option<PublishIntent> = row.intent.as_deref().map(decode).transpose()?;
-    if let Some(intent) = &intent {
-        intent.validate()?;
-    }
-    Ok(TargetSnapshot {
-        key: row.target_key,
-        source,
-        parent_item_id: row.parent_item_id,
-        name: row.name,
-        cursor: row.cursor,
-        enumerated: row.enumerated,
-        item_id: row.item_id,
-        edge_id: row.edge_id,
-        stage_name: row.stage_name,
-        staged_bytes: row.staged_bytes as u64,
-        intent,
-        sealed: row.sealed,
-    })
 }

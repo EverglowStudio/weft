@@ -17,6 +17,8 @@ async fn request(store: &Store) -> SubmitJob {
             namespace: "durable-contract".into(),
             command_id: id.clone(),
         },
+        publication_scope: id.clone(),
+        expected_root: None,
         target_node: store.identity().await.unwrap(),
         plugin_id: "fixture".into(),
         artifact: "v1".into(),
@@ -52,8 +54,20 @@ async fn immutable_request_and_attempt_survive_reopen_without_credentials() {
     let store = Store::open(&url).await.unwrap();
     let jobs = JobStore::new(&store);
     let request = request(&store).await;
-    let first = jobs.submit(request.clone()).await.unwrap();
-    assert_eq!(jobs.submit(request.clone()).await.unwrap(), first);
+    let first = jobs
+        .submit(request.clone())
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
+    assert_eq!(
+        jobs.submit(request.clone())
+            .await
+            .unwrap()
+            .into_full()
+            .unwrap(),
+        first
+    );
     let mut conflict = request.clone();
     conflict.source = "changed".into();
     assert!(matches!(
@@ -71,7 +85,12 @@ async fn immutable_request_and_attempt_survive_reopen_without_credentials() {
     let store = Store::open(&url).await.unwrap();
     let jobs = JobStore::new(&store);
     assert_eq!(
-        jobs.query(&request.key).await.unwrap().state,
+        jobs.query(&request.key)
+            .await
+            .unwrap()
+            .into_full()
+            .unwrap()
+            .state,
         JobState::Paused
     );
     let next = jobs
@@ -85,7 +104,15 @@ async fn immutable_request_and_attempt_survive_reopen_without_credentials() {
         Err(JobError::LeaseLost)
     ));
     tx.rollback().await.unwrap();
-    assert_eq!(jobs.submit(request).await.unwrap().attempt, 2);
+    assert_eq!(
+        jobs.submit(request)
+            .await
+            .unwrap()
+            .into_full()
+            .unwrap()
+            .attempt,
+        2
+    );
     drop(jobs);
     store.close().await.unwrap();
 }
@@ -94,7 +121,11 @@ async fn expired_and_withdrawn_claims(url: &str) {
     let store = Store::open(url).await.unwrap();
     let jobs = JobStore::new(&store);
     let request = request(&store).await;
-    jobs.submit(request.clone()).await.unwrap();
+    jobs.submit(request.clone())
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
     let old = jobs
         .claim(&request.key, &request.target_node, "worker-old", 10_000)
         .await
@@ -138,7 +169,12 @@ async fn expired_and_withdrawn_claims(url: &str) {
     ));
     jobs.record_root(&current, root.clone()).await.unwrap();
     assert_eq!(
-        jobs.cancel(&request.key).await.unwrap().state,
+        jobs.cancel(&request.key)
+            .await
+            .unwrap()
+            .into_full()
+            .unwrap()
+            .state,
         JobState::Cancelled
     );
     assert!(matches!(
@@ -169,7 +205,11 @@ async fn source_pinning_and_complete_gate_are_durable() {
     let store = Store::open("sqlite::memory:").await.unwrap();
     let jobs = JobStore::new(&store);
     let request = request(&store).await;
-    jobs.submit(request.clone()).await.unwrap();
+    jobs.submit(request.clone())
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
     let claim = jobs
         .claim(&request.key, &request.target_node, "worker", 10_000)
         .await
@@ -205,16 +245,12 @@ async fn source_pinning_and_complete_gate_are_durable() {
         jobs.target(&request.key, &target.key).await.unwrap().source,
         source
     );
-    let intent = PublishIntent::new(
-        "publish".into(),
-        Vec::new(),
-        Some(ItemFile {
-            hash: "a".repeat(64),
-            size: 10,
-            media_type: "application/octet-stream".into(),
-        }),
-    )
-    .unwrap();
+    jobs.pin_publication(&claim, &target.key).await.unwrap();
+    let intent = Some(ItemFile {
+        hash: "a".repeat(64),
+        size: 10,
+        media_type: "application/octet-stream".into(),
+    });
     assert!(matches!(
         jobs.prepare(&claim, &target.key, intent).await,
         Err(JobError::Invalid(_))
@@ -233,7 +269,11 @@ async fn guard_holds_until_transaction_finishes(url: &str) {
     let jobs = JobStore::new(&store);
     let cancelling = JobStore::new(&other);
     let request = request(&store).await;
-    jobs.submit(request.clone()).await.unwrap();
+    jobs.submit(request.clone())
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
     let claim = jobs
         .claim(&request.key, &request.target_node, "publisher", 10_000)
         .await
@@ -250,7 +290,7 @@ async fn guard_holds_until_transaction_finishes(url: &str) {
     // Rollback represents a failed Item publication. It releases the exact
     // claim lock on which the competing durable withdrawal is waiting.
     tx.rollback().await.unwrap();
-    assert_eq!(cancel.await.unwrap().unwrap().state, JobState::Cancelled);
+    assert_eq!(cancel.await.unwrap().unwrap().state(), JobState::Cancelled);
     let tx = jobs.begin().await.unwrap();
     assert!(matches!(
         jobs.guard_in_transaction(&tx, &claim).await,

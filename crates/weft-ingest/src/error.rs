@@ -31,6 +31,8 @@ pub enum Error {
     Worker(#[source] Arc<tokio::task::JoinError>),
     #[error("ingest storage operation failed")]
     Storage(#[from] weft_storage::StoreError),
+    #[error("ingest context preparation failed")]
+    ContextPreparation(#[source] Arc<weft_core::ConnectError>),
     #[error("ingest completion notification failed")]
     Completion(#[source] Arc<weft_core::ConnectError>),
     #[error("ingest failed and cleanup also failed")]
@@ -68,7 +70,8 @@ impl Error {
                 | Self::Provider(
                     weft_plugin_host::Error::Cancelled | weft_plugin_host::Error::StaleAttempt
                 )
-        ) || matches!(self, Self::Cas(error) if matches!(error.as_ref(), ManagedFileError::File(FileError::Cancelled)))
+        ) || matches!(self, Self::ContextPreparation(error) if error.code == weft_core::ErrorCode::Canceled)
+            || matches!(self, Self::Cas(error) if matches!(error.as_ref(), ManagedFileError::File(FileError::Cancelled)))
     }
 
     pub(crate) fn combine(cause: Self, cleanup: Self) -> Self {
@@ -83,6 +86,18 @@ impl Error {
     pub(crate) fn failure(&self) -> JobFailure {
         use weft_plugin_host::Error as HostError;
         let (kind, detail) = match self {
+            Self::ContextPreparation(error) => {
+                let kind = match error.code {
+                    weft_core::ErrorCode::Unauthenticated
+                    | weft_core::ErrorCode::PermissionDenied => FailureKind::Authentication,
+                    weft_core::ErrorCode::Unavailable => FailureKind::Route,
+                    _ => FailureKind::Protocol,
+                };
+                (
+                    kind,
+                    format!("context preparation Connect code: {:?}", error.code),
+                )
+            }
             Self::Provider(HostError::Rpc(error)) => {
                 let kind = match error.code {
                     weft_plugin_sdk::ErrorCode::Unauthenticated
@@ -103,6 +118,16 @@ impl Error {
                     format!("provider cleanup failed: {}", root.detail),
                 )
             }
+            Self::Provider(HostError::CallCleanup { cause, cleanup }) => {
+                let cause = Self::Provider(cause.as_ref().clone()).failure();
+                let cleanup = Self::Provider(cleanup.as_ref().clone()).failure();
+                // Keep both categories ahead of the bounded diagnostic text.
+                let detail = format!(
+                    "provider call failed ({:?}); cleanup failed ({:?}): {}; cleanup: {}",
+                    cause.kind, cleanup.kind, cause.detail, cleanup.detail,
+                );
+                (cause.kind, detail)
+            }
             Self::Provider(error) => (FailureKind::Provider, format!("{error}")),
             Self::SourceChanged | Self::Job(JobError::SourceChanged) => {
                 (FailureKind::SourceChanged, self.to_string())
@@ -116,12 +141,20 @@ impl Error {
                 ),
             ),
             Self::Cas(error) => (FailureKind::Disk, error.to_string()),
-            Self::Item(_) => (FailureKind::Item, self.to_string()),
+            Self::Item(_) | Self::Job(JobError::Item(_)) => (FailureKind::Item, self.to_string()),
             Self::Job(JobError::Database(_)) | Self::Storage(_) => {
                 (FailureKind::Database, self.to_string())
             }
             Self::Capacity | Self::Job(JobError::Capacity) => {
                 (FailureKind::Capacity, self.to_string())
+            }
+            Self::Job(JobError::Cleanup { primary, cleanup }) => {
+                let cause = Self::Job(primary.as_ref().clone()).failure();
+                let cleanup = Self::Job(cleanup.as_ref().clone()).failure();
+                (
+                    cause.kind,
+                    format!("{}; cleanup: {}", cause.detail, cleanup.detail),
+                )
             }
             Self::Cleanup { cause, cleanup } => {
                 let cause = cause.failure();

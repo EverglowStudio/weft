@@ -2,9 +2,9 @@
 use super::*;
 use std::fs;
 use weft_core::items::GetItem;
-use weft_ingest::{JobKey, JobState, SubmitJob};
+use weft_ingest::{JobKey, JobRecord, JobState, SubmitJob};
 use weft_plugin_host::Registration;
-use weft_storage::items::LocalFileStatus;
+use weft_storage::{items::LocalFileStatus, jobs::SourceTarget};
 
 fn cas(f: &Fixture) -> PathBuf {
     fs::canonicalize(f.directory.path().join("external-cas")).unwrap()
@@ -135,16 +135,33 @@ async fn external_cas_real_ingest_then_p15_remain_owner_ready_after_reopen() {
         .await
         .unwrap();
     let (target, context) = f.host.resolve_local_source(&plugin, &source).await.unwrap();
+    let namespace = "external-cas-ingest";
+    let target_node = f.host.owner().identity().to_owned();
+    let space = f.options.catalog.space.clone();
+    let publication_scope = blake3::hash(
+        &serde_json::to_vec(&(namespace, crate::LOCAL_IMPORT_PLUGIN, &target_node, &space))
+            .unwrap(),
+    )
+    .to_hex()
+    .to_string();
     let request = SubmitJob {
         key: JobKey {
-            namespace: "external-cas-ingest".into(),
+            namespace: namespace.into(),
             command_id: id(),
         },
-        target_node: f.host.owner().identity().to_owned(),
+        publication_scope,
+        target_node,
         plugin_id: crate::LOCAL_IMPORT_PLUGIN.into(),
         artifact: weft_local_import::ARTIFACT.into(),
-        space: f.options.catalog.space.clone(),
+        space,
         parent_item_id: Some(f.options.catalog.root_item_id.clone()),
+        expected_root: Some(SourceTarget {
+            id: target.id.clone(),
+            name: target.display_name.clone(),
+            version: target.version.clone(),
+            size: target.size,
+            directory: target.directory,
+        }),
         source: target.id,
         name: target.display_name,
         max_file_bytes: 1024 * 1024,
@@ -231,7 +248,7 @@ async fn external_cas_real_ingest_then_p15_remain_owner_ready_after_reopen() {
     reopened.open_mount(f.options).await.unwrap();
     assert_eq!(
         reopened.ingest().jobs().query(&request.key).await.unwrap(),
-        completed
+        JobRecord::Full(Box::new(completed))
     );
     assert_ready(
         &reopened,

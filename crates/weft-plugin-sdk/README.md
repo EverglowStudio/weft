@@ -16,6 +16,9 @@ async fn discover(&self, call: Call, request: DiscoverRequest)
     -> Result<DiscoverResponse, ConnectError>;
 async fn resolve(&self, call: Call, request: ResolveRequest)
     -> Result<ResolveResponse, ConnectError>;
+// Optional; defaults to Unimplemented. Requires the explicit action capability.
+async fn action(&self, call: Call, request: ActionRequest)
+    -> Result<ActionResponse, ConnectError>;
 async fn read(&self, call: Call, request: ReadRequest)
     -> Result<PluginStream, ConnectError>;
 // Optional when the provider owns no additional asynchronous resources.
@@ -50,7 +53,7 @@ Dropping an RPC waiting for the hook does not drop the SDK-owned cleanup.
 
 Set `Manifest.protocol_version` to `PROTOCOL_VERSION`, a stable `plugin_id`, an
 immutable artifact/build identifier, and the implemented capabilities from
-`discover`, `resolve`, `read`. Unsupported methods can return
+`discover`, `resolve`, `read`, `action`. Unsupported methods can return
 `ConnectError::unimplemented`. `Server::new` fills `Manifest.instance_id` with
 a random UUID; providers should leave that field at its default.
 
@@ -109,6 +112,45 @@ permission denied, not found, failed precondition, canceled, unavailable).
 Returned provider failures remain visible to the caller. A successful read is
 only successful transport: it is not a durable ingest, CAS or SQL receipt.
 
+## Explicit actions
+
+`Action` is a unary RPC with opaque input and output. Its wire fields are
+`ActionRequest { Invocation invocation = 1; string action = 2;
+bytes payload = 3; bytes context = 4; }` and
+`ActionResponse { Invocation invocation = 1; bytes payload = 2; }`.
+The provider implements
+`fn action(&self, call: Call, request: ActionRequest) -> impl Future<Output = Result<ActionResponse, ConnectError>> + Send`.
+Echo all four fields of `call.invocation`; the SDK checks the returned identity.
+
+The action name is 1 through `MAX_ACTION_NAME_BYTES` (128) UTF-8 bytes. The
+complete encoded request and response each fit the existing
+`MAX_CONTROL_BYTES` (1 MiB), including identity and context. Payload and context
+are neither parsed nor logged by SDK/host. Providers own the whitelist,
+versioned action names and any smaller input/result limits. In particular,
+the `synthetic.quote.v1` / `synthetic.start.v1` contracts impose 32 KiB payload and
+result limits; that site policy is not a generic SDK payload limit.
+
+`Manifest.capabilities` must explicitly contain `action`. Missing capability
+or the default trait method returns `Unimplemented`; there is no Resolve
+fallback. This additive capability uses `weft.plugin.v1` and
+`PROTOCOL_VERSION = 1`: existing fields and lifecycle meanings do not change,
+and there is no protocol negotiation or downgrade. Consumers rebuild against
+the same pinned SDK/proto. Action names carry their provider contract version.
+
+Each action uses one ordinary Open lease, one Action RPC and the existing
+Cancel/finish path. The action provider future drops before the exact Call's
+owned `finish_call`; slots and cleanup errors follow the same rules as other
+operations. Dropped observers, timeout, supersede and close do not detach
+accepted cleanup. Host control deadlines and forced kill/reap remain unchanged.
+
+Action has no idempotency annotation, automatic retry, lease reopening or
+process restart/replay. A transport, deadline or cleanup error cannot prove
+that an external request was never sent. A successful cleanup also does not
+undo an external side effect. After a durable start fence, P17 classifies
+outer errors as Unknown and retains that fence for reconciliation; it must
+not resend on the strength of a newer SDK attempt. The SDK provides no
+durable action deduplication or exactly-once receipt.
+
 ## Exact transport lifecycle
 
 The SDK server and `weft-plugin-host` implement the following RPC sequence;
@@ -118,7 +160,7 @@ provider implementations do not need to call these control RPCs themselves.
    the exact protocol, registered plugin ID and artifact. The SDK's random
    `instance_id` changes for each new server instance. The identity comparison
    is a registration contract, not cryptographic executable attestation.
-2. `Open(Invocation)` before each discover, resolve or read. The host supplies
+2. `Open(Invocation)` before each discover, resolve, action or read. The host supplies
    its active request/attempt, the handshake's instance ID and `lease_id = 0`.
    The SDK returns a fresh nonzero process-local lease. Every business RPC
    must present this active lease and may execute it only once. There are at

@@ -33,18 +33,32 @@ pub fn check_manifest(value: &Manifest) -> Result<(), ConnectError> {
         || value.instance_id.is_empty()
         || value.instance_id.len() > 256
         || value.capabilities.is_empty()
-        || value.capabilities.len() > 3
+        || value.capabilities.len() > 4
     {
         return Err(ConnectError::invalid_argument("invalid plugin manifest"));
     }
     for (index, capability) in value.capabilities.iter().enumerate() {
-        if !matches!(capability.as_str(), "discover" | "resolve" | "read")
-            || value.capabilities[..index].contains(capability)
+        if !matches!(
+            capability.as_str(),
+            "discover" | "resolve" | "read" | "action"
+        ) || value.capabilities[..index].contains(capability)
         {
             return Err(ConnectError::invalid_argument("invalid plugin capability"));
         }
     }
     Ok(())
+}
+
+pub fn check_action_request(value: &ActionRequest) -> Result<(), ConnectError> {
+    check_control(value)?;
+    if value.action.is_empty() || value.action.len() > MAX_ACTION_NAME_BYTES {
+        return Err(ConnectError::invalid_argument("invalid plugin action name"));
+    }
+    Ok(())
+}
+
+pub fn check_action_response(value: &ActionResponse) -> Result<(), ConnectError> {
+    check_control(value)
 }
 
 pub fn check_target(value: &Target) -> Result<(), ConnectError> {

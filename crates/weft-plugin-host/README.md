@@ -27,7 +27,7 @@ while let Some(frame) = stream.message().await? {
 host.close().await?;
 ```
 
-`discover`/`resolve` await their result and remote cleanup. `read` enqueues
+`discover`/`resolve`/`action` await their result and remote cleanup. `read` enqueues
 synchronously and returns a `ReadStream`; admission and operation failures
 are observed through `message`. Request invocation fields are filled by the
 host. A deadline starts at enqueue and includes queueing, Open, work and
@@ -35,16 +35,43 @@ consumer backpressure. There is one local queued frame per active read and
 eight unacknowledged wire frames per SDK stream. This is a logical buffer
 budget, not a bound on total child/HTTP/runtime RSS.
 
+`PluginHandle::action(&self, attempt: &Attempt, request: ActionRequest,
+timeout: Duration) -> Result<ActionResponse, Error>` invokes an explicitly
+advertised `action` capability; otherwise it returns Unimplemented. The host
+fills the complete invocation after Open and validates the response echo and
+1 MiB control envelope before delivery. The action name is 1..128 UTF-8 bytes;
+providers enforce their own action whitelist, version and smaller payload
+limits (32 KiB input/result for the P17 site actions). It never routes an
+action through Resolve.
+
+Action reuses the existing owned call worker, queue/slot limits, cancellation,
+finish acknowledgement and timeout handling. There is one Open and one Action
+RPC, with no automatic retry, lease reopening or replay. Even if a connection
+becomes ready again, a failed Action is not sent again. After a durable start
+fence, P17 treats every outer error as Unknown and retains the fence: an SDK
+error or successful resource cleanup cannot establish whether external HTTP
+was sent or a side effect occurred. Reconciliation belongs to the caller.
+
 Drop a call/stream to cancel it; `ReadStream::cancel_and_wait` also joins its
-worker's remote lease cleanup. A failed or timed-out Cancel RPC returns
-`Error::Cleanup(cause)`, including a canceled control RPC reply; it cannot be
-mistaken for successful call cancellation. Before returning this failure,
-`cancel_and_wait` and unary calls wait for supervisor cleanup, including
-shutdown/kill, child reaping and socket removal for owned executables. This
-wait runs outside the tracked call worker so the supervisor can join that
-worker before reaping. Canceling and retrying `cancel_and_wait` retains both
-the failure and the obligation to wait. `Attempt::cancel` cancels all calls
-under that attempt. `attempt.supersede(next)` returns the newer attempt and
+worker's remote lease cleanup. A failed or timed-out Cancel RPC after a
+successful operation returns `Error::Cleanup(cleanup)`. If the operation also
+failed, `Error::CallCleanup { cause, cleanup }` preserves both typed errors;
+`cleanup` is the control RPC error without another `Cleanup` wrapper. This
+includes a cancelled operation or control RPC: only cancellation with successful
+cleanup can become `Ok(())` from `cancel_and_wait`. The standard error source
+chain follows `cause`; consumers must read `cleanup` explicitly to report both.
+An operation error with successful cleanup keeps its original error and the
+existing protocol isolation rules.
+
+The host folds both results before retaining a fatal service failure or
+releasing its call slots. Cleanup-bearing errors stop admission and remain
+visible at close. Before returning them, `cancel_and_wait` and unary calls wait
+for supervisor cleanup, including shutdown/kill, child reaping and socket
+removal for owned executables. This wait runs outside the tracked call worker
+so the supervisor can join that worker before reaping. Canceling and retrying
+`cancel_and_wait` retains both causes and the obligation to wait.
+`Attempt::cancel` cancels all calls under that attempt.
+`attempt.supersede(next)` returns the newer attempt and
 immediately fences the old lineage. Poll a read through `Ok(None)`; the complete frame
 alone does not establish transport success. `ensure_current` can check a
 retained attempt before forwarding staged work; P12 must still enforce its
@@ -54,6 +81,11 @@ durable attempt inside the publication transaction.
 `close` stops admission, joins calls and reaps the owned child; its result is
 sticky and it can be awaited again if the caller cancels a previous close.
 `ExitReport.forced` distinguishes a graceful exit from the grace-period kill.
+The service retains its first fatal result, including both branches of a
+`CallCleanup`; a later shutdown exit cannot replace it. An unexpected process
+exit observed before Shutdown keeps the existing crash precedence, with the
+protocol exception determined only from the primary cause. No completed-call
+error history is kept.
 Process failures remain visible at close. `Host::close` stops all plugins
 before waiting and retains the first failure while still draining the rest.
 Drop initiates asynchronous cleanup; explicit close is required to wait for
@@ -63,7 +95,7 @@ host SIGKILL and runtime destruction cannot guarantee a completed close.
 Use `host.remove(id).await` to wait for/release the old process before
 registering a replacement. Removal still removes an already failed instance
 after reaping it, while returning its failure. The old handle stays closed.
-Buffered discover/resolve responses recheck the current attempt and process
+Buffered discover/resolve/action responses recheck the current attempt and process
 instance at delivery, so resuming an old call after replacement rejects its
 previously buffered success. No retries or restarts are automatic. A
 protocol/output violation detected at the host wire boundary terminates only

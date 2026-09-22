@@ -1,0 +1,425 @@
+use crate::{install_completion, support::*};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+use tokio::sync::Semaphore;
+use weft_core::{
+    ConnectError, ErrorCode,
+    routes::{AcquireRoute, RoutePermit, RouteSelection},
+    service::Owner,
+};
+use weft_ingest::{Config, ContextPreparation, Error, IngestRuntime, JobState, SubmitJob};
+use weft_plugin_sdk::{CancellationToken, MAX_CONTROL_BYTES};
+use weft_storage::jobs::FailureKind;
+
+async fn entered(signal: &Semaphore) {
+    tokio::time::timeout(WAIT, signal.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+}
+
+async fn assert_unresolved(h: &Harness, request: &SubmitJob) {
+    let job = h
+        .runtime
+        .jobs()
+        .query(&request.key)
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
+    assert!(job.root_target.is_none());
+    assert_eq!(
+        (job.targets, job.published_files, job.published_bytes),
+        (0, 0, 0)
+    );
+    assert!(
+        h.runtime
+            .jobs()
+            .targets(&request.key, "", 128)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        h.store
+            .item_children(&request.space, None, "", 128)
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    assert!(
+        !h.marker.exists(),
+        "preparation must finish before the first Resolve"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reopened_claim_prepares_exact_route_attempt_keeps_heartbeat_and_skips_completed() {
+    let mut h = Harness::open("bound-context", WAIT, SIZE * 4).await;
+    let request = h.request("a").await;
+    h.runtime.submit(request.clone()).await.unwrap();
+    let first = h
+        .runtime
+        .jobs()
+        .claim(&request.key, &request.target_node, "previous-worker", 3_000)
+        .await
+        .unwrap();
+    assert_eq!(first.snapshot().attempt, 1);
+    h.runtime.jobs().pause(&first).await.unwrap();
+    h.runtime.close().await.unwrap();
+    h.runtime = IngestRuntime::open(
+        h.store.clone(),
+        h.files.clone(),
+        h.root.path().join("staging"),
+        Config {
+            lease_ms: 3_000,
+            call_timeout: WAIT,
+            max_staging_bytes: SIZE * 4,
+        },
+    )
+    .await
+    .unwrap();
+
+    // A real direct RouteLease is held by this caller through the original run.
+    // The child fixture checks its request/attempt bytes on both Resolve and Read.
+    let owner = Owner::open_existing(&format!(
+        "sqlite:{}",
+        h.root.path().join("jobs.db").display()
+    ))
+    .await
+    .unwrap();
+    let routes = owner.attach_routes(None).await.unwrap();
+    let route: Arc<Mutex<Option<RoutePermit>>> = Arc::new(Mutex::new(None));
+    let prepared = Arc::new(Semaphore::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let request_id = request.key.request_id().unwrap();
+    let prepare: ContextPreparation = {
+        let (route, prepared, release, calls) = (
+            route.clone(),
+            prepared.clone(),
+            release.clone(),
+            calls.clone(),
+        );
+        Arc::new(move |attempt, stop: CancellationToken| {
+            let (routes, route, prepared, release, calls, request_id) = (
+                routes.clone(),
+                route.clone(),
+                prepared.clone(),
+                release.clone(),
+                calls.clone(),
+                request_id.clone(),
+            );
+            Box::pin(async move {
+                let invocation = attempt.invocation();
+                assert_eq!(invocation.request_id, request_id);
+                assert_eq!(invocation.attempt, 2);
+                assert!(!stop.is_cancelled());
+                let permit = routes
+                    .acquire(
+                        AcquireRoute {
+                            plugin_id: "ingest-fixture".into(),
+                            request_id: invocation.request_id.clone(),
+                            attempt: invocation.attempt,
+                            selection: RouteSelection::Direct,
+                        },
+                        stop,
+                    )
+                    .await
+                    .unwrap();
+                let lease = permit.lease();
+                lease.validate().unwrap();
+                assert_eq!(lease.request_id, invocation.request_id);
+                assert_eq!(lease.attempt, invocation.attempt);
+                let context = format!("{}:{}", lease.request_id, lease.attempt).into_bytes();
+                *route.lock().unwrap() = Some(permit);
+                calls.fetch_add(1, Ordering::SeqCst);
+                prepared.add_permits(1);
+                release.acquire().await.unwrap().forget();
+                Ok(context)
+            })
+        })
+    };
+    let run = h
+        .runtime
+        .start_with_context(&request.key, h.plugin.clone(), prepare)
+        .await
+        .unwrap();
+    entered(&prepared).await;
+    let before = h
+        .runtime
+        .jobs()
+        .query(&request.key)
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
+    assert_eq!((before.state, before.attempt), (JobState::Running, 2));
+    // The blocked callback owns no job/space transaction. A real SQL lease must advance.
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let next = h
+                .runtime
+                .jobs()
+                .query(&request.key)
+                .await
+                .unwrap()
+                .into_full()
+                .unwrap();
+            if next.lease_until_ms.unwrap() > before.lease_until_ms.unwrap() {
+                assert_eq!(next.attempt, before.attempt);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_unresolved(&h, &request).await;
+    release.add_permits(1);
+    let completed = tokio::time::timeout(WAIT, run.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            completed.state,
+            completed.attempt,
+            completed.published_files
+        ),
+        (JobState::Completed, 2, 1)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let permit = route.lock().unwrap().take().unwrap();
+    assert!(!permit.cancellation().is_cancelled());
+    permit.release().await.unwrap();
+
+    let replay_calls = Arc::new(AtomicUsize::new(0));
+    let count = replay_calls.clone();
+    let prepare: ContextPreparation = Arc::new(move |_, _| {
+        count.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Err(ConnectError::internal("completed job prepared again")) })
+    });
+    let replay = h
+        .runtime
+        .start_with_context(&request.key, h.plugin.clone(), prepare)
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(WAIT, replay.wait())
+            .await
+            .unwrap()
+            .unwrap(),
+        completed
+    );
+    assert_eq!(replay_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        std::fs::read_to_string(&h.marker)
+            .unwrap()
+            .lines()
+            .filter(|line| *line == "read")
+            .count(),
+        1
+    );
+    owner.close().await.unwrap();
+    h.close(false).await;
+}
+
+async fn preparation_joins_after_abandoned_observers(withdraw: bool) {
+    let h = Harness::open("normal", WAIT, SIZE * 4).await;
+    let request = h.request("a").await;
+    h.runtime.submit(request.clone()).await.unwrap();
+    let prepared = Arc::new(Semaphore::new(0));
+    let cancelled = Arc::new(Semaphore::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let finished = Arc::new(AtomicBool::new(false));
+    let prepare: ContextPreparation = {
+        let (prepared, cancelled, release, finished) = (
+            prepared.clone(),
+            cancelled.clone(),
+            release.clone(),
+            finished.clone(),
+        );
+        Arc::new(move |_, stop: CancellationToken| {
+            let (prepared, cancelled, release, finished) = (
+                prepared.clone(),
+                cancelled.clone(),
+                release.clone(),
+                finished.clone(),
+            );
+            Box::pin(async move {
+                prepared.add_permits(1);
+                stop.cancelled().await;
+                cancelled.add_permits(1);
+                release.acquire().await.unwrap().forget();
+                finished.store(true, Ordering::SeqCst);
+                // Even an Ok callback after cancellation must not call Resolve.
+                Ok(Vec::new())
+            })
+        })
+    };
+    drop(
+        h.runtime
+            .start_with_context(&request.key, h.plugin.clone(), prepare)
+            .await
+            .unwrap(),
+    );
+    entered(&prepared).await;
+    let mut stopping = Box::pin(async {
+        if withdraw {
+            h.runtime.cancel_and_wait(&request.key).await.map(|_| ())
+        } else {
+            h.runtime.close().await
+        }
+    });
+    assert!(futures::poll!(stopping.as_mut()).is_pending());
+    entered(&cancelled).await;
+    assert!(futures::poll!(stopping.as_mut()).is_pending());
+    assert!(!finished.load(Ordering::SeqCst));
+    assert_unresolved(&h, &request).await;
+    drop(stopping);
+    release.add_permits(1);
+    tokio::time::timeout(WAIT, h.runtime.close())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(finished.load(Ordering::SeqCst));
+    assert_eq!(
+        h.runtime.jobs().query(&request.key).await.unwrap().state(),
+        if withdraw {
+            JobState::Cancelled
+        } else {
+            JobState::Paused
+        }
+    );
+    assert_unresolved(&h, &request).await;
+    h.close(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_joins_context_after_run_and_cancel_observers_are_dropped() {
+    preparation_joins_after_abandoned_observers(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn close_joins_context_after_run_and_close_observers_are_dropped() {
+    preparation_joins_after_abandoned_observers(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn context_error_is_typed_redacted_and_preserved_with_notification_cleanup() {
+    let mut h = Harness::open("normal", WAIT, SIZE * 4).await;
+    install_completion(
+        &mut h,
+        Arc::new(|| Box::pin(async { Err(ConnectError::unavailable("notification fixture")) })),
+    )
+    .await;
+    let request = h.request("a").await;
+    h.runtime.submit(request.clone()).await.unwrap();
+    let prepare: ContextPreparation = Arc::new(|_, _| {
+        Box::pin(async {
+            Err(ConnectError::unauthenticated(
+                "secret-route-context-must-not-persist",
+            ))
+        })
+    });
+    let run = h
+        .runtime
+        .start_with_context(&request.key, h.plugin.clone(), prepare)
+        .await
+        .unwrap();
+    let error = tokio::time::timeout(WAIT, run.wait())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(&error, Error::Cleanup { cause, cleanup }
+        if matches!(cause.as_ref(), Error::ContextPreparation(e) if e.code == ErrorCode::Unauthenticated)
+        && matches!(cleanup.as_ref(), Error::Completion(e) if e.code == ErrorCode::Unavailable)));
+    let snapshot = h
+        .runtime
+        .jobs()
+        .query(&request.key)
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
+    assert_eq!(snapshot.state, JobState::Failed);
+    let failure = snapshot.failure.unwrap();
+    assert_eq!(failure.kind, FailureKind::Authentication);
+    assert_eq!(
+        failure.detail,
+        "context preparation Connect code: Unauthenticated"
+    );
+    assert_unresolved(&h, &request).await;
+    for _ in 0..2 {
+        assert_eq!(
+            format!("{:?}", h.runtime.close().await.unwrap_err()),
+            format!("{error:?}")
+        );
+    }
+    h.close(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_prepared_context_fails_before_resolve() {
+    let h = Harness::open("normal", WAIT, SIZE * 4).await;
+    let request = h.request("a").await;
+    h.runtime.submit(request.clone()).await.unwrap();
+    let prepare: ContextPreparation =
+        Arc::new(|_, _| Box::pin(async { Ok(vec![0; MAX_CONTROL_BYTES + 1]) }));
+    let run = h
+        .runtime
+        .start_with_context(&request.key, h.plugin.clone(), prepare)
+        .await
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(WAIT, run.wait()).await.unwrap(),
+        Err(Error::Capacity)
+    ));
+    let snapshot = h
+        .runtime
+        .jobs()
+        .query(&request.key)
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
+    assert_eq!(snapshot.state, JobState::Failed);
+    assert_eq!(snapshot.failure.unwrap().kind, FailureKind::Capacity);
+    assert_unresolved(&h, &request).await;
+    h.close(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_context_code_pauses_without_failed_durable_result() {
+    let h = Harness::open("normal", WAIT, SIZE * 4).await;
+    let request = h.request("a").await;
+    h.runtime.submit(request.clone()).await.unwrap();
+    let prepare: ContextPreparation =
+        Arc::new(|_, _| Box::pin(async { Err(ConnectError::canceled("preparation cancelled")) }));
+    let run = h
+        .runtime
+        .start_with_context(&request.key, h.plugin.clone(), prepare)
+        .await
+        .unwrap();
+    assert!(
+        matches!(tokio::time::timeout(WAIT, run.wait()).await.unwrap(),
+        Err(Error::ContextPreparation(e)) if e.code == ErrorCode::Canceled)
+    );
+    let snapshot = h
+        .runtime
+        .jobs()
+        .query(&request.key)
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
+    assert_eq!(snapshot.state, JobState::Paused);
+    assert!(snapshot.failure.is_none());
+    assert_unresolved(&h, &request).await;
+    h.close(false).await;
+}

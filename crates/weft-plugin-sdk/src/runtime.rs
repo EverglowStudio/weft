@@ -64,6 +64,19 @@ pub trait Plugin: Send + Sync + 'static {
         call: Call,
         request: ResolveRequest,
     ) -> impl Future<Output = Result<ResolveResponse, ConnectError>> + Send;
+    /// Explicit, bounded provider action. Advertise the `action` capability to
+    /// enable it. A transport error cannot prove that an external action was
+    /// not sent; callers own durable fencing and reconciliation. The SDK and
+    /// host never retry or replay an action automatically.
+    fn action(
+        &self,
+        _call: Call,
+        _request: ActionRequest,
+    ) -> impl Future<Output = Result<ActionResponse, ConnectError>> + Send {
+        std::future::ready(Err(ConnectError::unimplemented(
+            "plugin action unavailable",
+        )))
+    }
     fn read(
         &self,
         call: Call,
@@ -501,6 +514,25 @@ impl<P: Plugin> PluginService for Server<P> {
                 .as_option()
                 .ok_or_else(|| ConnectError::data_loss("resolved target missing"))?,
         )?;
+        Ok(Response::new(response))
+    }
+    async fn action(
+        &self,
+        _: RequestContext,
+        request: ServiceRequest<'_, ActionRequest>,
+    ) -> ServiceResult<ActionResponse> {
+        let request = request.to_owned_message();
+        check_action_request(&request)?;
+        let guard = self.begin(request.invocation.as_option(), "action")?;
+        let call = guard.call();
+        let expected = call.invocation.clone();
+        let response = tokio::select! {
+            biased;
+            _ = call.cancelled.cancelled() => return Err(ConnectError::canceled("plugin call cancelled")),
+            result = self.plugin.action(call.clone(), request) => result?
+        };
+        check_action_response(&response)?;
+        check_echo(response.invocation.as_option(), &expected)?;
         Ok(Response::new(response))
     }
     async fn read(

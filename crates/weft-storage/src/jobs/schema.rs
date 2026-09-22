@@ -1,23 +1,49 @@
 use super::{
     MAX_JOBS,
-    entities::{job, placement, quota, target},
+    entities::{job, object, placement, publication_placement, quota, scope, target},
 };
 use crate::{StoreError, repository::db};
 use sea_orm::{
-    ConnectionTrait, EntityTrait, QuerySelect, Schema, Set,
-    sea_query::{Index, OnConflict},
+    ConnectionTrait, DbBackend, EntityTrait, QuerySelect, Schema, Set,
+    sea_query::{Alias, Expr, ExprTrait, Func, Index, OnConflict, Query},
 };
 
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 
 /// Initialize only within the platform's empty-database bootstrap transaction.
 pub async fn create_schema(connection: &impl ConnectionTrait) -> Result<(), StoreError> {
+    let mut existing = Query::select();
+    existing.expr(Expr::val(1)).limit(1);
+    if connection.get_database_backend() == DbBackend::Sqlite {
+        existing
+            .from(Alias::new("sqlite_schema"))
+            .and_where(Expr::col(Alias::new("type")).eq("table"))
+            .and_where(Expr::col(Alias::new("name")).eq("weft_ingest_quota"));
+    } else {
+        existing
+            .from((Alias::new("information_schema"), Alias::new("tables")))
+            .and_where(
+                Expr::col(Alias::new("table_schema")).eq(Func::cust(Alias::new("current_schema"))),
+            )
+            .and_where(Expr::col(Alias::new("table_name")).eq("weft_ingest_quota"));
+    }
+    if db!(connection.query_one(&existing))?.is_some() {
+        let quota = db!(quota::Entity::find_by_id(1).one(connection))
+            .map_err(|_| StoreError::Schema)?
+            .ok_or(StoreError::Schema)?;
+        if quota.schema_version != SCHEMA_VERSION {
+            return Err(StoreError::Schema);
+        }
+    }
     let schema = Schema::new(connection.get_database_backend());
     for mut statement in [
         schema.create_table_from_entity(job::Entity),
         schema.create_table_from_entity(target::Entity),
         schema.create_table_from_entity(placement::Entity),
         schema.create_table_from_entity(quota::Entity),
+        schema.create_table_from_entity(scope::Entity),
+        schema.create_table_from_entity(object::Entity),
+        schema.create_table_from_entity(publication_placement::Entity),
     ] {
         db!(connection.execute(statement.if_not_exists()))?;
     }
@@ -83,5 +109,11 @@ pub async fn validate_schema(connection: &impl ConnectionTrait) -> Result<(), St
     db!(job::Entity::find().limit(1).all(connection)).map_err(|_| StoreError::Schema)?;
     db!(target::Entity::find().limit(1).all(connection)).map_err(|_| StoreError::Schema)?;
     db!(placement::Entity::find().limit(1).all(connection)).map_err(|_| StoreError::Schema)?;
+    db!(scope::Entity::find().limit(1).all(connection)).map_err(|_| StoreError::Schema)?;
+    db!(object::Entity::find().limit(1).all(connection)).map_err(|_| StoreError::Schema)?;
+    db!(publication_placement::Entity::find()
+        .limit(1)
+        .all(connection))
+    .map_err(|_| StoreError::Schema)?;
     Ok(())
 }

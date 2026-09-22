@@ -43,6 +43,18 @@ impl Fixture {
     fn mark(&self, value: &str) {
         mark(&self.marker, value);
     }
+
+    fn check_context(&self, call: &Call, context: &[u8]) -> Result<(), ConnectError> {
+        if self.mode == "bound-context"
+            && context
+                != format!("{}:{}", call.invocation.request_id, call.invocation.attempt).as_bytes()
+        {
+            return Err(ConnectError::permission_denied(
+                "fixture invocation mismatch",
+            ));
+        }
+        Ok(())
+    }
 }
 
 struct Reading(PathBuf);
@@ -80,8 +92,12 @@ impl Plugin for Fixture {
         call: Call,
         request: ResolveRequest,
     ) -> Result<ResolveResponse, ConnectError> {
+        self.mark("resolve");
+        self.check_context(&call, &request.context)?;
         let mut target = target(&request.target);
-        if self.mode == "changed" && self.resolutions.fetch_add(1, Ordering::SeqCst) > 0 {
+        if self.mode == "changed-root"
+            || (self.mode == "changed" && self.resolutions.fetch_add(1, Ordering::SeqCst) > 0)
+        {
             target.version = "v2".into();
         }
         if self.mode == "auth" {
@@ -119,6 +135,7 @@ impl Plugin for Fixture {
 
     async fn read(&self, call: Call, request: ReadRequest) -> Result<PluginStream, ConnectError> {
         self.mark("read");
+        self.check_context(&call, &request.context)?;
         if self.mode == "partial-failure" && request.target.id == "b" {
             return Err(ConnectError::data_loss("second file failed"));
         }
@@ -204,6 +221,8 @@ impl Harness {
                 namespace: "aster-import-contract".into(),
                 command_id: identity.clone(),
             },
+            publication_scope: identity.clone(),
+            expected_root: None,
             target_node: self.store.identity().await.unwrap(),
             plugin_id: "ingest-fixture".into(),
             artifact: "v1".into(),

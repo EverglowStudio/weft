@@ -63,6 +63,15 @@ impl PluginService for Raw {
                 .await?,
         ))
     }
+    async fn action(
+        &self,
+        _: RequestContext,
+        _: ServiceRequest<'_, ActionRequest>,
+    ) -> ServiceResult<ActionResponse> {
+        Err(ConnectError::unimplemented(
+            "fixture has no action capability",
+        ))
+    }
     async fn read(
         &self,
         _: RequestContext,

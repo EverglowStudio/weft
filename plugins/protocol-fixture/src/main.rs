@@ -1,4 +1,5 @@
 //! A real separately built plugin. Synthetic provider bytes only; no fake ingest.
+mod action;
 mod raw;
 
 use std::{io::Write, path::PathBuf, sync::Mutex};
@@ -172,7 +173,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::UnixListener::bind(&socket)?;
     let stop = CancellationToken::new();
     let marker = fixture.clone();
-    if fixture.mode.starts_with("wire-") {
+    if fixture.mode.starts_with("action-") {
+        Server::new(action::ActionFixture::new(fixture, &socket))?
+            .serve(listener, stop)
+            .await?;
+    } else if fixture.mode.starts_with("wire-") {
         raw::serve(listener, fixture, stop).await?;
     } else {
         Server::new(fixture)?.serve(listener, stop).await?;

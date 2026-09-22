@@ -4,9 +4,14 @@
 plugin Host, durable ingest runtime and one P07 Logging owner. Its optional
 mount service composes the existing catalog, file cache, writeback and native
 publisher. It does not provision an OS filesystem mount or account policy.
-This composition supports native Unix (macOS/Linux) and a private local SQLite
-library. Network nodes can continue to use the existing PostgreSQL Store API;
-this directory host does not provision PostgreSQL.
+The ordinary library host is available on native Unix, including iOS, and uses
+a private local SQLite library. The `mount` module, its FileHost methods and
+`Error::{Native, Publisher}` are available only on macOS and Linux, matching
+the bridge and publisher crates. On other Unix targets, `wait_failure` still
+observes reads, Owner workers and logging; `close` drains the same ordinary
+services and preserves typed primary/cleanup errors. Network nodes can continue
+to use the existing PostgreSQL Store API; this directory host does not provision
+PostgreSQL.
 
 ## Public lifetime
 
@@ -26,6 +31,13 @@ private database, logs and ingest staging. This mode neither creates nor
 requires a library-local `cas` directory. Config and the standard entry points
 are unchanged. Supply the external path on every open; FileHost does not persist
 or infer this binding, and an invalid supplied path never falls back locally.
+
+`FileHost::cas_root() -> &Path` returns the selected path passed to this host's
+`FileStore::open`, for either entry point. It adds no normalization or root
+validation; FileStore's existing canonicalization and the caller's binding
+validation are unchanged. The borrowed path remains available during and after
+close. Pass it to CAS consumers such as media derivation;
+`root()` identifies the private library and may differ from the selected CAS.
 
 The generation adapter must validate the selected external root and its normal,
 nonsymlink CAS directories, and retain every required source gate in its owned

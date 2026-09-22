@@ -19,8 +19,13 @@ dirty data. Its persistent lock file is retained; the lock is released after
 `close` has joined all work.
 
 `submit(SubmitJob)` durably records an immutable command. Its fields are `key`
-(namespace + command ID), target node, plugin/artifact identity, Item space,
-optional parent Item UUID, provider source ID, entry name and per-file byte limit.
+(namespace + command ID), a stable opaque `publication_scope`, target node, plugin/artifact identity, Item space,
+optional parent Item UUID, provider source ID, optional `expected_root`, entry name and per-file byte limit.
+A prior inspection uses `Some(SourceTarget)` to bind canonical identity, kind,
+version and size into the command digest. Root Resolve must match before accepting
+a target. Display name is not a version invariant. File roots require a nonempty
+version and known size. An existing command cannot change its expected root.
+Generic resolution can explicitly use None.
 Repeating the exact request returns its existing state; changing any field under
 the same key conflicts. Admission registers an owned SQL task under the same gate
 as closing; dropping the submit observer does not abort that accepted command.
@@ -38,6 +43,24 @@ the queryable diagnostic retains a bounded category and Connect code. Local
 filesystem failures retain their error kind/OS code; typed return errors also
 retain their source chain. No automatic route switch, credential refresh or
 execution retry runs on open.
+
+For context bound to an invocation, use `start_with_context(&JobKey, PluginHandle,
+ContextPreparation)`. `ContextPreparation` is an `Arc<dyn Fn(weft_plugin_host::Attempt,
+weft_plugin_sdk::CancellationToken) -> BoxFuture<'static, Result<Vec<u8>,
+weft_core::ConnectError>> + Send + Sync>`. The token is the SDK's tokio-util token,
+not the Core/UniFFI token. The callback receives the actual durable claim attempt,
+after heartbeat starts and before the first Resolve. It holds no admission or SQL
+lock across its await. Its result is bounded by `MAX_CONTROL_BYTES`.
+
+Preparation shares the same owned attempt as static context. Cancel/close signals
+its token and keeps polling/joining it; the callback must join its own IO before
+returning. A successful callback after cancellation cannot start Resolve. A
+`ContextPreparation(Arc<ConnectError>)` error preserves the typed source and any
+later cleanup error; only a fixed category and Connect code are persisted.
+Canceled uses the normal pause/interruption path. Completed jobs do not call the
+preparer again. If preparation acquires a RoutePermit, the caller must retain it
+until the original RunHandle/owned completion finishes. Returning context bytes
+does not transfer or release route ownership.
 
 `RunHandle::wait` joins the attempt. Dropping the handle detaches the observer,
 not the operation. `jobs()` exposes bounded durable `query`, `list` and target
@@ -68,39 +91,47 @@ Owner/Client storage and transport hooks remain available to consumers.
 
 Claims use a monotonically increasing durable attempt, random private token,
 target node and database-clock expiry. A restart cannot recreate an old claim by
-restarting an in-memory counter. A running lease can only be taken over after
-expiry. The P05 `Attempt` additionally cancels in-flight and buffered transport
+restarting an in-memory counter. Online takeover requires expiry. Explicit offline owner recovery has separate
+admission and host exclusion requirements below. The P05 `Attempt` additionally cancels in-flight and buffered transport
 work; it does not replace SQL authority.
 
-All write paths conditionally UPDATE the job row, checking attempt, random token,
-running state and lease. SQLite uses an Immediate outer transaction; PostgreSQL
-uses ReadCommitted. Publication holds that row lock while acquiring the Item
-space and Item/body locks. Its order is:
+The stable ledger is keyed by namespace + opaque publication scope + provider
+canonical source key. Scope permanently binds the provider, target node and Item
+space. It contains no product, account or site rules. New jobs and provider
+attempts reuse the same Item; changing source version updates its file. Placement
+identity is independent: each scope/parent/object tuple has one Entry. User moves,
+unlinks, renames or other projection edits conflict; missing/deleted/type-changed
+Items never trigger an automatic Restore or replacement Create.
 
-1. Guard the durable job claim in the caller-owned transaction.
-2. Call P10 `Store::item_mutate_in_transaction` with the persisted command ID,
-   `expected_version=None`, and the original complete mutations.
-3. Use `created_items["item"]` from the original receipt, including on duplicate.
-   Record Ready via `item_record_file_fact_in_transaction(..., true)` only for the
-   verified hash/size. `None` aborts the entire transaction; selected/source stay
-   under the existing Item rules.
-4. Write the P12 result mapping/counters and recheck the same claim before commit.
-   Send transaction-scoped invalidation and commit once. Any error rolls back the
-   entire transaction; no uncommitted cache candidate is published.
+Before file Resolve/Read, `JobStore::pin_publication` stores the current object
+revision and last published full Item projection (or Absent). No space version
+is held across IO. Preparing verified bytes binds source, pin, placement and full
+ItemFile into `PublishIntent { file, digest }`. Final authority lives in
+`Store::publish_job_target` and `publish_job_placement`, on the same Store:
 
-Success is the actual receipt, result mapping and local fact, never an edge-count
-change. A durable/applied Item receipt does not require a positive sequence or an
-organization manifest; P10 no-op receipts may have sequence zero. Files commit
-independently; a cancelled or failed directory job can have earlier successfully
-published files. Its snapshot reports those real results.
+1. Guard/lock the job claim, then lock the scope/object/placement ledger.
+2. Lock the Item space and read the current borrowed SQL projection. Compare it
+   to the last published baseline; compare the ledger revision to the saved pin.
+3. Form the final command UUID and mutations with that locked space's **current**
+   applied_version. Mutate without a callback, nested transaction or external IO.
+4. Commit Item, exact Ready fact, baseline, stable mapping, historical target
+   receipt and final command plan together. Preserve primary and rollback errors.
 
-Each source target is pinned by provider identity, version and size. A refreshed
-resolution cannot mix a different revision. Source IDs are deduplicated within a
-job; additional parents link to the same Item. Each parent/source pair has one
-stable entry name. Directories are enumerated once, so repeated/cyclic discovery
-does not recursively reimport the same directory. The Item layer decides graph
-visibility. Opaque cursors advance atomically with the whole page's target and
-placement records, never before its frontier is durable.
+Unrelated changes in the same Item space are allowed. A user edit that leaves a
+changed projection conflicts. There is no per-Item history or fully reverted ABA
+promise. Two jobs that pinned Absent can reuse only the first revision's exact
+identity/version/ItemFile and unchanged live baseline; files require a nonempty
+version. Pure reuse creates no empty mutation or fabricated Item receipt and does
+not increment object revision. A different parent can add its own Entry. A later
+ledger revision cannot satisfy an older download, even if bytes change back.
+
+Target proofs are historical: read `TargetSnapshot.publication`, source and intent
+under the original JobKey. `publication_object` reports the current ledger and
+must not replace a historical proof. Lost SQL acknowledgement reads the original
+result before constructing any new command or looking at a newer space version.
+Files commit independently; failed/cancelled directory jobs can retain earlier
+published results. Directory discovery remains bounded, deduplicated by source ID
+and cursor-atomic, with extra parents pointing to the same Item.
 
 ## Byte path, recovery and bounds
 
@@ -111,8 +142,9 @@ received bytes; they are not Ready facts. Both the complete frame **and clean
 Connect EOF** are required before preparing a publication intent. SDK ACK is
 only backpressure credit, never a persistence acknowledgement.
 
-The immutable intent contains a fixed Item command UUID, all mutations, expected
-hash/size and their full digest. It is persisted before calling P08 CAS import.
+The immutable content intent contains the full ItemFile and a digest of the
+source/ledger pin/placement/content. It is persisted before calling P08 CAS import.
+The final Item command is formed later, inside the final SQL transaction.
 CAS import rereads/verifies and publishes the actual bytes. On recovery, an
 existing CAS object is fully reverified with `ready_path`; otherwise the prepared
 scratch file is imported and checked against the original hash/size. No missing,
@@ -125,8 +157,8 @@ Recovery is explicit:
 | --- | --- |
 | Before the complete frame/EOF, file sync or intent commit | Remove the previous unprepared scratch file and restart that file from offset zero. Saved progress is diagnostic, not a claim of byte-range resume. |
 | Intent committed, CAS absent | Recover the fixed intent and its synced scratch file; verify/import to CAS. Missing scratch fails visibly. |
-| CAS sealed, SQL not committed | Reverify CAS, guard the new claim and publish the same Item command. |
-| SQL committed, acknowledgement lost | Read the durable mapping; replaying the fixed command returns the original UUIDs and repeats the guarded post-writes without counting the file twice. |
+| CAS sealed, SQL not committed | Reverify CAS and publish against the original ledger pin in one guarded transaction. |
+| SQL committed, acknowledgement lost | Read the exact historical result and return its original UUIDs/receipt without another mutation or count. |
 | Old response buffered after cancellation/takeover | The SQL guard rejects its old token/attempt even if all bytes and CAS checks succeeded. |
 
 The runtime admits at most 8 active jobs and 128 waiters. P05 independently keeps
@@ -134,8 +166,11 @@ its 8 host slots, 2 slots per plugin, 128 queued calls and cumulative eight-fram
 credit. Raw data frames are at most 256 KiB. Discovery and durable query pages
 contain at most 128 entries and bounded control records (1 MiB). Each Item
 publication is a small existing command, not a whole directory transaction.
-Persistent retention is explicitly bounded at 4,096 job identities and 1,000,000
-targets plus 1,000,000 additional placements per job; exhaustion reports Capacity.
+Full/Compacting retention is bounded at 4,096 jobs and 1,000,000 targets plus
+1,000,000 additional placements per job; exhaustion reports Capacity. Completed
+commands can explicitly compact details. Compacting still consumes its slot;
+Compacted releases it once, while retaining the original command digest and
+bounded completion receipt. Stable object/placement ledgers outlive job details.
 There is no automatic receipt or CAS garbage collector.
 
 Leases are 100–60,000 ms and renewed every third of that duration by a separate,
@@ -154,62 +189,35 @@ not reported as successful cleanup. If SQL itself is unavailable, the typed run
 and close errors remain available even when the failure record cannot be stored;
 reopening still requires an explicit expired-claim recovery.
 
-## Integration and verification commands
+## Explicit maintenance and compaction
 
-P12 integrates root SQL layout **5**, ingest layout **1**, and rejects old root
-layouts before DDL. P06 reserves root 4. P10 provides **Item SQL6 / body2** while
-its root remains SQL3; Item/body versions are separate from the root version.
-Integration consumes P10's frozen UUID/required Link-name types and both external
-transaction methods while retaining root 5. There is no migration or reset. This
-source worktree does not copy or edit P10 Item/body internals.
-When merging the shared storage persistence test, keep P10's current Item/body
-table assertions and P12's removal of the old jobs cases and demo-table exclusions.
+`JobStore::{submit,query,cancel,list}` and runtime submit/cancel return `JobRecord`:
+Full contains the JobSnapshot; Compacting/Compacted contain only the original
+CompletedJobReceipt. Match explicitly. `into_full` rejects compacted details;
+start never recreates them. Save required per-target proofs before compaction.
 
-The implementation delegate has not built or executed tests. After integrating
-P10 and updating the lock in the coordinator's checkout, run centrally with the
-existing shared target and at most two build jobs:
+`IngestRuntime::compact_completed` is an owned control task. It joins the prior
+attempt including its completion observer, removes only recorded scratch in
+bounded pages, then calls SQL-only `JobStore::compact_completed`. Dropping a wait
+does not drop accepted cleanup, and close joins it. Calling from a completion
+observer is rejected to avoid self-join. SQL deletion is at most 128 rows per
+transaction; final quota release takes quota then job. Retrying Compacting after
+reopen continues deletion. No Item, CAS, stable mapping or writeback receipt is
+retired here.
 
-```sh
-CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked -p weft-storage --test jobs -- --test-threads=1
-CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked -p weft-storage --test persistence -- --test-threads=1
-CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked -p weft-ingest --lib -- --test-threads=1
-CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked -p weft-ingest --test process_contract -- --test-threads=1
-CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo clippy --locked -p weft-ingest -p weft-storage -p weft-core --all-targets -- -D warnings
-CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo check --locked -p weft-ingest -p weft-storage -p weft-core --target wasm32-unknown-unknown
-```
+Offline recovery is separate from normal open/check. A host that holds its real
+writer/source/host exclusion may call the borrowed
+`Store::check_offline_for_job_recovery`, verify Ready CAS in borrowed pages, open
+`Store::open_existing`, and explicitly page `recover_offline_job_claims` (1..=128).
+Only this node's format-valid Running claims are admissible. Recovery sets Paused,
+clears claim/worker/lease, increments revision once and preserves every other
+request/progress/result field. It does not infer owner death from time or start a
+provider/Owner. Await Store.close, then run the ordinary complete offline Check.
+The precheck does not prove exclusion or validate unreferenced CAS. Ordinary
+check_offline continues to reject every active claim and performs no recovery.
 
-The new ingest/storage source contains 26 regular cases, three explicitly
-selected PostgreSQL cases, and two ignored subprocess entry points. These counts
-describe prepared source, not execution results; the existing platform
-persistence cases are additional.
-
-`process_contract` launches its own already-built test artifact as a real P05 SDK
-provider over UDS. No independently installed fixture or test-internal Cargo
-build is needed. The ignored `plugin_child` and `ingest_worker_child` entry points
-are subprocess programs, not standalone ignored acceptance cases. The abrupt
-stop contract kills its own ingest process, stops that process's recorded fixture
-PID, reopens SQLite/CAS, waits for the database lease to expire, then explicitly
-resumes the persisted directory frontier.
-
-Use an isolated fresh PostgreSQL database for the following exact tests; do not
-run the subprocess-only ignored entry points with an unfiltered `--ignored`:
-
-```sh
-CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked -p weft-storage --features postgres --test jobs postgres_expired_and_withdrawn_claims_cannot_write_frontier_or_results -- --exact --ignored
-CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked -p weft-storage --features postgres --test jobs postgres_claim_lock_serializes_withdrawal_through_outer_rollback -- --exact --ignored
-CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked -p weft-ingest --features postgres --lib publication_contracts::postgres_buffered_old_attempt_is_rejected_inside_publication_transaction -- --exact --ignored
-```
-
-Each PG case requires `WEFT_TEST_DATABASE_URL`; compiling the feature is not live
-PG evidence. The process fixture uses synthetic, verifiable provider bytes and
-real disk/SQL/Item publication, not a real cloud account. P05's existing P2 boundary
-still applies: an SDK-rejected bad echo delivered as an ordinary RPC error is not
-claimed here to prove process quarantine. Ingest rejects the failed operation.
-
-The former sleep JobStore/runtime/RPC/proto and their original contracts moved
-to weft-demo (`weft.demo.jobs.v1.JobService` and `weft_demo_job`/quota), not behind a
-production compatibility switch. The unchanged `job_cancel_close` measurement is
-now `weft-demo-core --example demo_job_baseline`; the workspace keeps its scenario
-and mutation targets under demo ownership. Generic `Changes::from_connection`
-and public fixed `diagnostics::{Observation, Operation, Outcome}` allow both real
-ingest and the demo fixture to retain their platform notifications and metrics.
+The layout is root5/items6/body2/jobs2. Unsupported jobs layouts are rejected;
+there is no migration or compatibility fallback. This source-only work has not
+been built or tested. Direct SQL/CAS/process contracts and isolated PostgreSQL
+contracts are supplied for the central queue; platform builds do not substitute
+for those runs. Root dependencies, lockfiles and consumers are integrated centrally.

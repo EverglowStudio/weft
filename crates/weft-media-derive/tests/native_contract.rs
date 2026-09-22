@@ -34,7 +34,7 @@ async fn real_ffmpeg_to_p12_ready_remux_proxy_and_completed_reuse() {
         PathBuf::from(env!("CARGO_BIN_EXE_weft-media-derive")),
     )
     .unwrap();
-    let still_ready = completed.cancel_and_wait().await.unwrap();
+    let still_ready = expect_ready(completed.cancel_and_wait().await.unwrap());
     assert_eq!(still_ready.file, ready.file);
     assert_eq!(still_ready.job.state, weft_ingest::JobState::Completed);
     let mp4 = h
@@ -57,6 +57,177 @@ async fn real_ffmpeg_to_p12_ready_remux_proxy_and_completed_reuse() {
     h.run(&h.request("video-vfr", proxy(640)).await).await;
     h.run(&h.request("video-long-gop", proxy(640)).await).await;
     h.close(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "central queue: real FFmpeg, M02 corpus and SQLite/P12 compact replay"]
+async fn completed_compaction_replays_original_receipt_without_provider() {
+    use weft_ingest::{JobRecord, JobState};
+
+    let h = Harness::open(false).await;
+    let request = h
+        .request(
+            "video-tracks",
+            Operation::Remux {
+                container: Container::Matroska,
+                streams: vec![0, 1, 2, 3],
+            },
+        )
+        .await;
+    let ready = h.run(&request).await;
+    let submitted = h.submit(&request).await;
+    assert!(!ready.reused && ready.report.is_some());
+    assert_eq!(ready.job.request, submitted);
+    assert_eq!(ready.job.state, JobState::Completed);
+    let root = h
+        .runtime
+        .jobs()
+        .target(&submitted.key, ready.job.root_target.as_deref().unwrap())
+        .await
+        .unwrap();
+    let publication = root.publication.unwrap();
+    assert_eq!(publication.object.item_id, ready.item_id);
+    assert_eq!(publication.object.file.as_ref(), Some(&ready.file));
+
+    // No provider or tool is available to replay any terminal result.
+    let executable = h._root.path().join("provider-must-not-start");
+    let config = WorkerConfig {
+        cas_root: h._root.path().join("unavailable-cas"),
+        scratch_root: h._root.path().join("uncreated-scratch"),
+        tools: ToolPaths {
+            ffmpeg: None,
+            ffprobe: None,
+            vips: None,
+            vipsheader: None,
+        },
+    };
+    let full = start(
+        h.runtime.clone(),
+        submitted.clone(),
+        config.clone(),
+        executable.clone(),
+    )
+    .unwrap();
+    let reused = expect_ready(
+        tokio::time::timeout(WAIT, full.wait())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    assert_eq!(reused.job, ready.job);
+    assert_eq!(reused.request, request);
+    assert_eq!(reused.item_id, ready.item_id);
+    assert_eq!(reused.file, ready.file);
+    assert!(reused.reused && reused.report.is_none());
+
+    let receipt = tokio::time::timeout(WAIT, h.runtime.compact_completed(&submitted.key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.key, submitted.key);
+    assert_eq!(receipt.request_digest, submitted.digest().unwrap());
+    assert_eq!(receipt.root, publication.object.reference);
+    assert_eq!(receipt.root_item_id, ready.item_id);
+    assert_eq!(receipt.root_object_revision, publication.object.revision);
+    assert_eq!(receipt.targets, ready.job.targets);
+    assert_eq!(receipt.placements, ready.job.placements);
+    assert_eq!(receipt.published_files, ready.job.published_files);
+    assert_eq!(receipt.published_bytes, ready.job.published_bytes);
+    assert!(
+        h.runtime
+            .jobs()
+            .targets(&submitted.key, "", 2)
+            .await
+            .unwrap()
+            .is_empty(),
+        "SQL compaction must actually remove the original detail"
+    );
+    let compacted = JobRecord::Compacted(receipt.clone());
+    assert_compact_replay(&h, &submitted, &config, &executable, &receipt).await;
+    let mut changed_scope = submitted.clone();
+    changed_scope.publication_scope = "unrelated-publication".into();
+    let mut pinned_output = submitted.clone();
+    pinned_output.expected_root = Some(root.source);
+    let mut changed_request = request.clone();
+    changed_request.source.version.push_str("-changed");
+    let mut changed_source = submitted.clone();
+    changed_source.source = changed_request.canonical().unwrap();
+    for altered in [changed_scope, pinned_output, changed_source] {
+        assert!(matches!(
+            start(
+                h.runtime.clone(),
+                altered,
+                config.clone(),
+                executable.clone(),
+            ),
+            Err(Error::Invalid("derivation publication identity/executable"))
+        ));
+    }
+    assert_eq!(
+        h.runtime.jobs().query(&submitted.key).await.unwrap(),
+        compacted
+    );
+    assert_eq!(
+        tokio::time::timeout(WAIT, h.runtime.compact_completed(&submitted.key))
+            .await
+            .unwrap()
+            .unwrap(),
+        receipt
+    );
+    assert!(!config.cas_root.exists());
+    assert!(!config.scratch_root.exists());
+    assert!(!executable.exists());
+    h.files.ready_path(&ready.file.hash).await.unwrap();
+    h.files.ready_path(&request.source.hash).await.unwrap();
+    h.close(false).await;
+}
+
+async fn assert_compact_replay(
+    h: &Harness,
+    submitted: &weft_ingest::SubmitJob,
+    config: &WorkerConfig,
+    executable: &std::path::Path,
+    receipt: &weft_ingest::CompletedJobReceipt,
+) {
+    let expected = weft_ingest::JobRecord::Compacted(receipt.clone());
+    assert_eq!(
+        tokio::time::timeout(WAIT, h.runtime.submit(submitted.clone()))
+            .await
+            .unwrap()
+            .unwrap(),
+        expected
+    );
+    for cancel in [false, true] {
+        let run = start(
+            h.runtime.clone(),
+            submitted.clone(),
+            config.clone(),
+            executable.to_owned(),
+        )
+        .unwrap();
+        let outcome = if cancel {
+            tokio::time::timeout(WAIT, run.cancel_and_wait()).await
+        } else {
+            tokio::time::timeout(WAIT, run.wait()).await
+        }
+        .unwrap()
+        .unwrap();
+        let DerivationOutcome::Compacted(actual) = outcome else {
+            panic!("expected original compacted receipt, got {outcome:?}");
+        };
+        assert_eq!(&actual, receipt);
+        assert_eq!(
+            h.runtime.jobs().query(&submitted.key).await.unwrap(),
+            expected
+        );
+    }
+    assert_eq!(
+        tokio::time::timeout(WAIT, h.runtime.cancel_and_wait(&submitted.key))
+            .await
+            .unwrap()
+            .unwrap(),
+        expected
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -284,7 +455,14 @@ async fn cancel_real_encoder_joins_children_reclaims_scratch_and_allows_new_iden
         "unexpected cancellation/cleanup error: {error:?}"
     );
     assert_eq!(
-        h.runtime.jobs().query(&submitted.key).await.unwrap().state,
+        h.runtime
+            .jobs()
+            .query(&submitted.key)
+            .await
+            .unwrap()
+            .into_full()
+            .unwrap()
+            .state,
         weft_ingest::JobState::Cancelled
     );
     let output = std::process::Command::new("/bin/ps")
@@ -327,6 +505,8 @@ async fn changed_tools_and_corrupt_media_fail_without_ready() {
             .query(&submitted.key)
             .await
             .unwrap()
+            .into_full()
+            .unwrap()
             .published_files,
         0
     );
@@ -355,7 +535,14 @@ async fn changed_tools_and_corrupt_media_fail_without_ready() {
     )
     .unwrap();
     assert!(run.wait().await.is_err());
-    let failed = h.runtime.jobs().query(&submitted.key).await.unwrap();
+    let failed = h
+        .runtime
+        .jobs()
+        .query(&submitted.key)
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
     assert_eq!(failed.state, weft_ingest::JobState::Failed);
     assert_eq!(failed.published_files, 0);
     assert!(
@@ -529,7 +716,12 @@ async fn abrupt_ingest_stop_requires_explicit_reopen() {
             .await
             .unwrap(),
     );
-    let before = JobStore::new(&store).query(&submitted.key).await.unwrap();
+    let before = JobStore::new(&store)
+        .query(&submitted.key)
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
     assert_eq!(before.state, JobState::Running);
     assert_eq!(before.published_files, 0);
     let files = Arc::new(ManagedFiles::new(
@@ -552,7 +744,14 @@ async fn abrupt_ingest_stop_requires_explicit_reopen() {
     // Opening the runtime must not implicitly restart tools or advance the job.
     tokio::time::sleep(Duration::from_millis(1_100)).await;
     assert_eq!(
-        runtime.jobs().query(&submitted.key).await.unwrap().revision,
+        runtime
+            .jobs()
+            .query(&submitted.key)
+            .await
+            .unwrap()
+            .into_full()
+            .unwrap()
+            .revision,
         before.revision
     );
     let run = start(
@@ -562,10 +761,12 @@ async fn abrupt_ingest_stop_requires_explicit_reopen() {
         PathBuf::from(env!("CARGO_BIN_EXE_weft-media-derive")),
     )
     .unwrap();
-    let ready = tokio::time::timeout(WAIT, run.wait())
-        .await
-        .unwrap()
-        .unwrap();
+    let ready = expect_ready(
+        tokio::time::timeout(WAIT, run.wait())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
     assert_eq!(ready.job.state, JobState::Completed);
     assert!(ready.job.attempt > before.attempt);
     assert_eq!(ready.job.published_files, 1);

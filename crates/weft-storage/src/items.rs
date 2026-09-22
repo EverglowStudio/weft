@@ -8,6 +8,8 @@ mod ordering;
 mod organization_types;
 mod persistence;
 mod projection;
+mod publication;
+pub(crate) use publication::*;
 mod queries;
 mod rebuild;
 mod schema;

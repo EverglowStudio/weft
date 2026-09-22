@@ -403,6 +403,8 @@ async fn stopped_jobs_keep_history_but_running_or_expired_claims_block_offline_a
                 namespace: "offline".into(),
                 command_id: "job".into(),
             },
+            publication_scope: "offline".into(),
+            expected_root: None,
             target_node: store.identity().await.unwrap(),
             plugin_id: "fixture".into(),
             artifact: "v1".into(),

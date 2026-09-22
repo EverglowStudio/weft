@@ -1,4 +1,3 @@
-use crate::{Error, publish};
 use std::sync::Arc;
 use weft_core::{files::FileStore, managed_files::ManagedFiles};
 use weft_storage::{
@@ -36,6 +35,8 @@ impl Prepared {
                 namespace: "publication".into(),
                 command_id: id.clone(),
             },
+            publication_scope: id.clone(),
+            expected_root: None,
             target_node: store.identity().await.unwrap(),
             plugin_id: "fixture".into(),
             artifact: "v1".into(),
@@ -48,7 +49,11 @@ impl Prepared {
             name: "A real file".into(),
             max_file_bytes: 1024,
         };
-        jobs.submit(request.clone()).await.unwrap();
+        jobs.submit(request.clone())
+            .await
+            .unwrap()
+            .into_full()
+            .unwrap();
         let claim = jobs
             .claim(&request.key, &request.target_node, "first", 60_000)
             .await
@@ -62,6 +67,7 @@ impl Prepared {
             directory: false,
         };
         let target = jobs.record_root(&claim, source).await.unwrap();
+        jobs.pin_publication(&claim, &target.key).await.unwrap();
         let name = format!("{}.part", uuid::Uuid::new_v4());
         jobs.start_staging(&claim, &target.key, &name)
             .await
@@ -77,8 +83,7 @@ impl Prepared {
             size: bytes.len() as u64,
             media_type: "application/octet-stream".into(),
         };
-        let intent = publish::create(&target, Some(file)).unwrap();
-        let target = jobs.prepare(&claim, &target.key, intent).await.unwrap();
+        let target = jobs.prepare(&claim, &target.key, Some(file)).await.unwrap();
         Self {
             root,
             store,
@@ -159,7 +164,13 @@ impl Prepared {
                 .is_none()
         );
         assert_eq!(
-            self.jobs.query(&request.key).await.unwrap().published_files,
+            self.jobs
+                .query(&request.key)
+                .await
+                .unwrap()
+                .into_full()
+                .unwrap()
+                .published_files,
             0
         );
     }
@@ -185,11 +196,12 @@ async fn intent_before_cas_never_publishes_ready_and_can_resume() {
     p.claim = p.take_over().await;
     p.seal().await;
     assert!(matches!(
-        publish::target(&p.store, &p.jobs, &old, &p.target).await,
-        Err(Error::Job(JobError::LeaseLost))
+        p.store.publish_job_target(&old, &p.target.key).await,
+        Err(JobError::LeaseLost)
     ));
     p.assert_unpublished().await;
-    publish::target(&p.store, &p.jobs, &p.claim, &p.target)
+    p.store
+        .publish_job_target(&p.claim, &p.target.key)
         .await
         .unwrap();
     assert_eq!(
@@ -207,11 +219,14 @@ async fn buffered_bytes_cannot_publish_after_takeover(url: Option<&str>) {
     // All bytes, a verified CAS object and an old successful stream result may
     // already be buffered. Only the SQL claim guard decides publish authority.
     assert!(matches!(
-        publish::target(&p.store, &p.jobs, &p.claim, &target_buffered_by_old_attempt).await,
-        Err(Error::Job(JobError::LeaseLost))
+        p.store
+            .publish_job_target(&p.claim, &target_buffered_by_old_attempt.key)
+            .await,
+        Err(JobError::LeaseLost)
     ));
     p.assert_unpublished().await;
-    publish::target(&p.store, &p.jobs, &new_claim, &p.target)
+    p.store
+        .publish_job_target(&new_claim, &p.target.key)
         .await
         .unwrap();
     let result = p.jobs.complete(&new_claim).await.unwrap();
@@ -230,15 +245,16 @@ async fn cas_sealed_before_sql_and_lost_commit_reply_replay_one_mapping() {
     p.seal().await;
     p.assert_unpublished().await;
     let request = p.claim.snapshot().request.clone();
-    let intent = p.target.intent.as_ref().unwrap().clone();
     // Treat the first successful return as a lost acknowledgement and replay
     // the same intent, including its post-write mapping and Ready observation.
-    publish::target(&p.store, &p.jobs, &p.claim, &p.target)
+    p.store
+        .publish_job_target(&p.claim, &p.target.key)
         .await
         .unwrap();
     let first = p.jobs.target(&request.key, &p.target.key).await.unwrap();
     let first_state = p.store.item_state(&request.space).await.unwrap();
-    publish::target(&p.store, &p.jobs, &p.claim, &p.target)
+    p.store
+        .publish_job_target(&p.claim, &p.target.key)
         .await
         .unwrap();
     assert_eq!(
@@ -249,7 +265,16 @@ async fn cas_sealed_before_sql_and_lost_commit_reply_replay_one_mapping() {
         p.store.item_state(&request.space).await.unwrap(),
         first_state
     );
-    assert_eq!(p.jobs.query(&request.key).await.unwrap().published_files, 1);
+    assert_eq!(
+        p.jobs
+            .query(&request.key)
+            .await
+            .unwrap()
+            .into_full()
+            .unwrap()
+            .published_files,
+        1
+    );
     let fact = p
         .store
         .item_local_file(&request.space, first.item_id.as_deref().unwrap())
@@ -260,15 +285,29 @@ async fn cas_sealed_before_sql_and_lost_commit_reply_replay_one_mapping() {
         (fact.status, fact.verified_bytes),
         (LocalFileStatus::Ready, p.bytes.len() as u64)
     );
-    let receipt = p
-        .store
-        .item_mutate(&request.space, &intent.command_id, None, &intent.mutations)
-        .await
+    let receipt = first
+        .publication
+        .as_ref()
+        .unwrap()
+        .item_receipt
+        .as_ref()
         .unwrap();
-    assert!(receipt.receipt.duplicate);
+    assert!(receipt.durable && receipt.applied);
+    let operation = p
+        .store
+        .connection()
+        .query_one(
+            Query::select()
+                .column(Alias::new("batch_id"))
+                .from(Alias::new("weft_item_operation"))
+                .and_where(Expr::col(Alias::new("batch_id")).eq(&receipt.batch_id)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(
-        receipt.created_items["item"],
-        *first.item_id.as_ref().unwrap()
+        operation.try_get::<String>("", "batch_id").unwrap(),
+        receipt.batch_id
     );
     p.close().await;
 }
@@ -278,18 +317,20 @@ async fn failed_ready_postwrite_rolls_back_item_and_command_receipt() {
     let mut p = Prepared::new(None).await;
     p.seal().await;
     let request = p.claim.snapshot().request.clone();
-    let intent = p.target.intent.as_ref().unwrap().clone();
+    let file = p.target.intent.as_ref().unwrap().file.clone().unwrap();
+    let command_id = uuid::Uuid::new_v4().to_string();
+    let mutations = vec![ItemMutation::Create {
+        temp_id: "item".into(),
+        kind: ItemKind::File,
+        title: "rollback probe".into(),
+        properties: Default::default(),
+        file: Some(file),
+    }];
     let tx = p.jobs.begin().await.unwrap();
     p.jobs.guard_in_transaction(&tx, &p.claim).await.unwrap();
     let pending = p
         .store
-        .item_mutate_in_transaction(
-            &tx,
-            &request.space,
-            &intent.command_id,
-            None,
-            &intent.mutations,
-        )
+        .item_mutate_in_transaction(&tx, &request.space, &command_id, None, &mutations)
         .await
         .unwrap();
     let wrong = LocalFileFact {
@@ -314,7 +355,8 @@ async fn failed_ready_postwrite_rolls_back_item_and_command_receipt() {
     p.assert_unpublished().await;
     // This must also work after a cold external transaction was rolled back;
     // no uncommitted shard or command receipt may have escaped into the cache.
-    publish::target(&p.store, &p.jobs, &p.claim, &p.target)
+    p.store
+        .publish_job_target(&p.claim, &p.target.key)
         .await
         .unwrap();
     assert_eq!(p.jobs.complete(&p.claim).await.unwrap().published_files, 1);
@@ -328,10 +370,12 @@ async fn durable_withdrawal_between_cas_and_sql_leaves_only_unreferenced_cas() {
     p.jobs
         .cancel(&p.claim.snapshot().request.key)
         .await
+        .unwrap()
+        .into_full()
         .unwrap();
     assert!(matches!(
-        publish::target(&p.store, &p.jobs, &p.claim, &p.target).await,
-        Err(Error::Job(JobError::LeaseLost))
+        p.store.publish_job_target(&p.claim, &p.target.key).await,
+        Err(JobError::LeaseLost)
     ));
     p.assert_unpublished().await;
     let file = p.target.intent.as_ref().unwrap().file.as_ref().unwrap();
@@ -365,7 +409,8 @@ async fn reopened_pool_recovers_sealed_intent_and_original_item_command() {
         std::fs::read(p.files.ready_path(&hash).await.unwrap()).unwrap(),
         p.bytes
     );
-    publish::target(&reopened, &jobs, &claim, &target)
+    reopened
+        .publish_job_target(&claim, &target.key)
         .await
         .unwrap();
     let first = jobs
@@ -374,7 +419,8 @@ async fn reopened_pool_recovers_sealed_intent_and_original_item_command() {
         .unwrap();
     // Replay from another cold SQL pool after the durable commit; result and
     // Ready remain tied to the original command mapping rather than new UUIDs.
-    publish::target(&p.store, &p.jobs, &claim, &target)
+    p.store
+        .publish_job_target(&claim, &target.key)
         .await
         .unwrap();
     assert_eq!(

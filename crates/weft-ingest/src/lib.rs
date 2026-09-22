@@ -5,13 +5,13 @@
 mod disk;
 mod error;
 mod pipeline;
-mod publish;
 mod runtime;
 
 pub use error::{Error, Result};
-pub use runtime::{CompletionObserver, Config, IngestRuntime, RunHandle};
+pub use runtime::{CompletionObserver, Config, ContextPreparation, IngestRuntime, RunHandle};
 pub use weft_storage::jobs::{
-    FailureKind, JobFailure, JobKey, JobSnapshot, JobState, JobStore, SubmitJob,
+    CompletedJobReceipt, FailureKind, JobFailure, JobKey, JobRecord, JobSnapshot, JobState,
+    JobStore, SubmitJob,
 };
 
 #[cfg(test)]

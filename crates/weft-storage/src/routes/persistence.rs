@@ -195,7 +195,16 @@ impl Store {
         if next == 0 || next > i64::MAX as u64 {
             return Err(RouteStoreError::Invalid);
         }
-        let transaction = db!(self.connection.begin())?;
+        // Take SQLite's writer reservation before reading the attempt fence. A deferred
+        // read cannot upgrade while another pool owns a P12 write transaction.
+        let transaction = db!(self
+            .connection
+            .begin_with_options(sea_orm::TransactionOptions {
+                sqlite_transaction_mode: (self.connection.get_database_backend()
+                    == sea_orm::DbBackend::Sqlite)
+                    .then_some(sea_orm::SqliteTransactionMode::Immediate),
+                ..Default::default()
+            }))?;
         let key = (plugin_id.to_owned(), request_id.to_owned());
         match db!(attempt::Entity::find_by_id(key).one(&transaction))? {
             Some(row) => {

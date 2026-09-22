@@ -15,6 +15,7 @@ weft-storage = { path = "../weft-storage" }
 weft-ingest = { path = "../weft-ingest" }
 weft-plugin-sdk = { path = "../weft-plugin-sdk" }
 weft-plugin-host = { path = "../weft-plugin-host" }
+weft-media = { path = "../weft-media" }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "time", "sync"] }
 futures.workspace = true
 serde.workspace = true

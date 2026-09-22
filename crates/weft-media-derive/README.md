@@ -5,7 +5,7 @@ host helper over the existing P12 ingest runtime. It derives PNG previews/region
 copies selected compressed streams into another container, or makes an explicitly
 lossy H.264/AAC playback proxy. The original CAS object is read and verified; tools
 receive a private copy. There is no CAS writer, SQL schema, scheduler, media-session
-replacement, or dependency on the M08/M09 candidates in this crate.
+replacement, or archive-entry source adaptation in this crate.
 
 **Status:** central validation passed on 2026-09-20: three identity contracts,
 seven real-tool contracts, strict crate Clippy and WASM native-exclusion checking.
@@ -13,6 +13,11 @@ The tested tools were FFmpeg/ffprobe 9.0.2 and vips/vipsheader 8.18.6. The sole
 independent review completed with 0 P0, 0 P1 and one nonblocking P2: subtitle-only
 remux is rejected by the final audio/video decode check and remains backlog.
 This does not establish M08 product integration or platform presentation.
+
+The P17I publication/compaction wiring below is a source-only candidate. It has
+not been compiled or executed; the original M10 validation does not validate
+this candidate. Central validation must integrate the matching P17I storage and
+ingest changes first.
 
 The implementation was prepared on `3433a170b91e9840d8e0ad35ecc2ee57b9bd176d`,
 branch `feat/m10-media-derivation`; builds, tool installation, lockfile integration
@@ -43,9 +48,14 @@ Operation::Tile {
 
 // runtime: Arc<weft_ingest::IngestRuntime>; executable: absolute PathBuf.
 let submitted = request.submit(node_id, space, parent_item_id)?;
-runtime.submit(submitted.clone()).await?; // durable Pending; explicit execution
+runtime.submit(submitted.clone()).await?; // durable submission or exact same-key replay
 let run = weft_media_derive::start(runtime, submitted, config, executable)?;
-let ready: ReadyDerivation = run.wait().await?;
+let outcome: DerivationOutcome = run.wait().await?;
+match outcome {
+    DerivationOutcome::Ready(ready) => { /* retained file, request and job details */ }
+    DerivationOutcome::Compacting(receipt) => { /* original bounded completion */ }
+    DerivationOutcome::Compacted(receipt) => { /* original bounded completion */ }
+}
 // Or: run.cancel_and_wait().await. Await before closing shared files/store.
 ```
 
@@ -63,6 +73,16 @@ blocking worker before the request is created.
 authority. It can be absent after Completed reuse or recovery from a prepared
 P12 intent. Never use an estimated output hash as the new source.
 
+Both `DerivationRun::wait` and `cancel_and_wait` return `DerivationOutcome`.
+`Full(Completed)` still yields the original `ReadyDerivation`; the active P12
+`RunHandle::wait` still supplies a real `JobSnapshot`. `Compacting` and `Compacted`
+return only the original `CompletedJobReceipt`, after comparing its key and
+complete request digest with the reconstructed `SubmitJob`. These paths do not
+query deleted targets, read a report, start a provider/tool, or consult the latest
+publication object. The bounded receipt has no file hash or full request; it
+cannot be treated as a Ready file. A host that needs retained file details must
+save the exact historical result before explicitly compacting the job.
+
 `MediaDerive::open`, its actual SDK `Plugin` implementation, and
 `MediaDerive::close` are also available for embedding. An embedding host must stop
 the SDK server, then await provider close. A P05 Cancel acknowledgement alone
@@ -73,7 +93,8 @@ P12 already committed Ready; the durable job remains queryable in that case.
 Dropping a run observer detaches the owned task, as with P12; it does not cancel.
 Dropping a close observer retains the owned cleanup task and its sticky result.
 If publication has already completed when cancellation wins the observer race,
-the returned durable Completed snapshot still produces Ready rather than Cancelled.
+the returned durable result remains successful: retained details produce Ready,
+and compacted details produce the corresponding original bounded receipt.
 
 ## Identity and existing storage
 
@@ -86,8 +107,14 @@ The canonical JSON includes all typed parameters, output operation, recipe 1,
 source identity/version, tool version strings, executable BLAKE3 hashes, and
 hashes of complete bounded version/build-configuration output. Its derivation
 key additionally binds `ARTIFACT`, a build-time hash of this crate's implementation
-sources and manifest. The publication key includes the node, Item space and
-parent, so the same bytes in two publication scopes do not alias one job.
+sources and manifest. The command key includes the node, Item space and parent,
+so distinct placements do not alias one job. `SubmitJob.publication_scope` is a
+domain-separated BLAKE3 digest of the stable plugin namespace, node and Item
+space; it excludes the command, parent, tool paths and credentials. P17I keeps
+one publication object per canonical derivation target in that scope and a
+separate placement under each parent. Another node or Item space gets a distinct
+scope. The canonical recipe still defines the provider target identity, and the
+complete request digest includes the parent, name, scope and all source fields.
 Paths, credentials, routes, UI generation/sequence and M08 explanatory reason are
 not part of this content key. The host retains its original request/reason mapping.
 Executable fingerprints do not inventory every dynamically linked library;
@@ -96,7 +123,10 @@ identity evidence, not a claim of hermetic reproducibility across distributions.
 
 `SubmitJob.source` persists the canonical request. P12 owns stable job identity,
 claim/attempt/lease, targets, staged writes, publication intent, CAS sealing, and
-transactional Item/Ready publication. `resolve` generates and validates the file
+transactional Item/Ready publication. `expected_root` is `None`: before the tools
+run there is no real output version or size to pin. `start` reconstructs and
+compares the entire submitted request, including these two new fields, before
+admission. `resolve` generates and validates the file
 before returning its exact length and `key:output_blake3` version. The second
 P12 resolve revalidates and returns the same retained output. `read` serves that
 pinned file in at most 256 KiB frames, followed by an empty completion frame and
@@ -136,6 +166,49 @@ rectangle** maps only to `Thumbnail { max_edge: 1024 }`, including when the reas
 is `TileReaderRequired`. That rectangle is emitted before orientation is known;
 it is not an oriented ROI. M08's current frame/recipe are 0/1. No current M08
 request produces these explicit Tiles and there is no tile-stitching integration.
+
+The M12-B source slice adds the pure input conversion below. Its module export
+and native `weft-media` dependency are supplied separately in `wiring.patch` for
+central integration; the new contracts have not been compiled or run in this
+worktree. This does not change the historical M10 validation results above.
+
+```rust,ignore
+pub fn image_request(
+    source: CasSource,
+    demand: weft_media::images::ImageDerivativeRequest,
+    tools: ToolIdentity,
+) -> weft_media_derive::Result<DerivationRequest>;
+```
+
+Supply an actual CAS manifest with `source.version == source.hash`, and an image
+identity returned by `inspect_tools`. The function rejects a different original
+hash, any Versioned original, a different CAS version, nonzero frame, recipe
+other than 1 or edge other than 1024. It accepts absent bounds or M08's nonempty
+stored bounds at `(0, 0)` within M10's input-pixel budget. Bounds are only hints
+from the whole-image probe: they never select a crop, and the existing worker
+rechecks the actual image dimensions. Reason and those hints do not enter the
+canonical request. Both the complete stored rectangle and absent bounds produce
+the same `Thumbnail { max_edge: 1024 }`, including `TileReaderRequired`.
+
+The returned request passes M10's existing canonical validation, retaining its
+source-byte, recipe, tool-family, fingerprint and request-size limits. This
+conversion performs no file read or tool execution and cannot establish that a
+supplied manifest or fingerprint matches real bytes. The existing worker still
+verifies both and owns orientation, color, output budgets and publication. Use
+the existing `submit` and `start/wait` APIs; only their real `ReadyDerivation`
+result authorizes consuming the new CAS file. Item metadata provides hash/size,
+not an Item-space version to substitute for the CAS content version.
+
+`tests/image_requests.rs` prepares four central-only contracts using the fixed
+M02 corpus, real CAS imports, `inspect_tools` and the existing M10/P12 runner.
+The large strip/tile case obtains actual M08 demands, checks real SQLite Ready
+and bounded hashing of output/original bytes, probes the output PNG, and checks
+Completed reuse without inventing a Ready result. Rejection cases use real
+imported inputs and inspected tools before mutating individual invalid fields.
+They cover source identity/version/budgets, the current request shape and both
+image-tool fingerprints. All four are ignored by default and require the same
+central M10 environment below. This is source preparation, not evidence of
+Library/FFI, Web/Apple presentation, NAS, remote derivation or renew integration.
 
 For an explicitly selected Ready PNG, the host retains
 `Representation::Preview { original }`, closes/drains the old image session, and
@@ -265,6 +338,22 @@ cargo test --locked -p weft-media-derive --test native_contract cancel_real_enco
 cargo test --locked -p weft-media-derive --test native_contract changed_tools_and_corrupt_media_fail_without_ready -- --ignored --exact --nocapture --test-threads=1
 cargo test --locked -p weft-media-derive --test native_contract abrupt_ingest_stop_requires_explicit_reopen -- --ignored --exact --nocapture --test-threads=1
 ```
+
+The P17I candidate adds this separate central contract (not yet run):
+
+```sh
+cargo test --locked -p weft-media-derive --test native_contract completed_compaction_replays_original_receipt_without_provider -- --ignored --exact --nocapture --test-threads=1
+```
+
+It first derives a real M02 sample through FFmpeg and SQLite/P12, preserves the
+actual Full Ready result, and invokes the public owned `compact_completed`.
+Same-key submit, wait and cancel must return the original Compacted receipt with
+its original object revision and counts after SQL target deletion. The replay
+uses a nonexistent provider executable, absent tool paths and untouched scratch,
+so provider redispatch cannot pass. Scope, source and expected-root tampering
+must still be rejected. Production also explicitly handles `Compacting`; this
+M10 contract does not race the compactor to sample that intermediate state.
+Persistent Compacting recovery belongs to the storage layer's real SQL contract.
 
 Do not blanket-run ignored tests: `ingest_child_entry` is a subprocess entry used
 only by the explicit recovery parent. That parent kills its own real ingest

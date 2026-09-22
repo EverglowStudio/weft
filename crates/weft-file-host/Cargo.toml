@@ -14,8 +14,6 @@ weft-plugin-host = { path = "../weft-plugin-host" }
 weft-plugin-sdk = { path = "../weft-plugin-sdk" }
 weft-host-logging = { path = "../weft-host-logging" }
 weft-mount-catalog = { path = "../weft-mount-catalog" }
-weft-mount-publisher = { path = "../weft-mount-publisher" }
-weft-mount-bridge = { path = "../weft-mount-bridge" }
 weft-file-cache = { path = "../weft-file-cache" }
 weft-writeback = { path = "../weft-writeback" }
 bytes.workspace = true
@@ -28,6 +26,10 @@ serde_json = "1"
 tracing.workspace = true
 url = "2"
 uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+weft-mount-publisher = { path = "../weft-mount-publisher" }
+weft-mount-bridge = { path = "../weft-mount-bridge" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
