@@ -16,7 +16,7 @@ pub use error::{Error, Result};
 pub use image_request::image_request;
 pub use process::{ToolPaths, inspect_tools};
 pub use provider::{MediaDerive, WorkerConfig};
-pub use run::{DerivationOutcome, DerivationRun, ReadyDerivation, start};
+pub use run::{DerivationOutcome, DerivationRun, ReadyDerivation, start, start_image};
 pub use types::*;
 
 pub const PLUGIN_ID: &str = "weft.media-derive";

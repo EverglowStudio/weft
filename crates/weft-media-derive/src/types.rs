@@ -23,6 +23,35 @@ pub struct CasSource {
     pub version: String,
 }
 
+/// Facts from the verified CAS bytes and the real frame-zero image header.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageSourceInfo {
+    /// Content identity; version is the actual CAS hash, not a caller label.
+    pub source: CasSource,
+    pub stored_width: u32,
+    pub stored_height: u32,
+    pub exif_orientation: u32,
+    pub oriented_width: u32,
+    pub oriented_height: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImagePixelSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Per-run observations, independent of transient generation telemetry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageFacts {
+    pub original: ImageSourceInfo,
+    /// Inspected from the actual published PNG, also on Completed reuse.
+    pub output: ImagePixelSize,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolFingerprint {

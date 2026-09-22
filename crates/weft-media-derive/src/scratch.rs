@@ -1,6 +1,6 @@
 use crate::{
-    DerivationReport, DerivationRequest, Error, MAX_CACHE_BYTES, MAX_CANDIDATES, MAX_OUTPUT_BYTES,
-    MAX_SOURCE_BYTES, Result,
+    CasSource, DerivationReport, DerivationRequest, Error, MAX_CACHE_BYTES, MAX_CANDIDATES,
+    MAX_OUTPUT_BYTES, MAX_SOURCE_BYTES, Result,
     process::{self, ToolPaths},
     work::Stop,
 };
@@ -180,6 +180,76 @@ impl Scratch {
         }
     }
 
+    pub fn inspect(
+        &self,
+        request: &crate::image::ImageInfoRequest,
+        stop: &Stop,
+    ) -> Result<crate::image::ImageInfo> {
+        stop.check()?;
+        let encoded = request.canonical()?;
+        process::verify_tools(&self.tools, &request.tools, stop)?;
+        if self.cache_usage()?.0 >= MAX_CANDIDATES {
+            return Err(Error::Capacity);
+        }
+        let mut hash = blake3::Hasher::new_derive_key("weft.media.derive.image-info.v1");
+        hash.update(encoded.as_bytes());
+        let partial = self
+            .root
+            .join(format!("{}.partial", hash.finalize().to_hex()));
+        fs::create_dir(&partial)?;
+        let result = (|| {
+            let input = partial.join("input");
+            self.copy_source(&request.source, &input, stop)?;
+            let lock = self.lock()?;
+            let info = crate::image::inspect(&self.tools, &lock, &partial, request, stop)?;
+            if process::file_hash(&input, MAX_SOURCE_BYTES, stop)? != request.source.hash {
+                return Err(Error::Changed);
+            }
+            process::verify_tools(&self.tools, &request.tools, stop)?;
+            stop.check()?;
+            Ok(info)
+        })();
+        let cleanup = fs::remove_dir_all(&partial)
+            .and_then(|_| File::open(&self.root)?.sync_all())
+            .map_err(Error::from);
+        match (result, cleanup) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+            (Err(error), Err(cleanup)) => Err(Error::combine(error, cleanup)),
+        }
+    }
+
+    fn copy_source(&self, source: &CasSource, input: &Path, stop: &Stop) -> Result<()> {
+        let mut reader = self.cas.open_reader(&source.hash)?;
+        if source.size == 0
+            || source.size > MAX_SOURCE_BYTES
+            || reader.manifest().size != source.size
+        {
+            return Err(Error::Changed);
+        }
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(input)?;
+        let mut hash = blake3::Hasher::new();
+        let mut offset = 0;
+        while offset < source.size {
+            stop.check()?;
+            let bytes = reader.read_at(offset, source.size)?;
+            if bytes.is_empty() {
+                return Err(Error::Changed);
+            }
+            file.write_all(&bytes)?;
+            hash.update(&bytes);
+            offset += bytes.len() as u64;
+        }
+        if offset != source.size || hash.finalize().to_hex().as_str() != source.hash {
+            return Err(Error::Changed);
+        }
+        file.sync_all()?;
+        Ok(())
+    }
+
     fn generate(
         &self,
         request: &DerivationRequest,
@@ -190,32 +260,7 @@ impl Scratch {
         let input = directory.join("input");
         let output_name = format!("output.{}", request.operation.extension());
         let output = directory.join(&output_name);
-        let mut reader = self.cas.open_reader(&request.source.hash)?;
-        if reader.manifest().size != request.source.size {
-            return Err(Error::Changed);
-        }
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&input)?;
-        let mut hash = blake3::Hasher::new();
-        let mut offset = 0;
-        while offset < request.source.size {
-            stop.check()?;
-            let bytes = reader.read_at(offset, request.source.size)?;
-            if bytes.is_empty() {
-                return Err(Error::Changed);
-            }
-            file.write_all(&bytes)?;
-            hash.update(&bytes);
-            offset += bytes.len() as u64;
-        }
-        if hash.finalize().to_hex().as_str() != request.source.hash {
-            return Err(Error::Changed);
-        }
-        file.sync_all()?;
-        drop(file);
-        drop(reader);
+        self.copy_source(&request.source, &input, stop)?;
         let source_copy_ms = millis(started.elapsed());
         let lock = self.lock()?;
         let dimensions = if request.operation.is_image() {

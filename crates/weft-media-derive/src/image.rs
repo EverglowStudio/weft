@@ -1,9 +1,169 @@
 use crate::{
-    DerivationRequest, Error, MAX_INPUT_PIXELS, Operation, Result,
+    CasSource, DerivationRequest, Error, ImagePixelSize, ImageSourceInfo, MAX_IMAGE_EDGE,
+    MAX_IMAGE_OUTPUT_BYTES, MAX_INPUT_PIXELS, MAX_REQUEST_BYTES, Operation, RECIPE_VERSION, Result,
+    ToolIdentity,
     process::{self, Directory, ToolPaths},
     work::Stop,
 };
-use std::{collections::BTreeMap, fs::File, path::Path};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
+
+// Internal to the one media worker, never an SDK or product metadata API.
+pub(crate) const IMAGE_INFO_CONTEXT: &[u8] = b"weft.media-derive.image-info.v1";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ImageInfoKind {
+    OriginalFrame0,
+    PublishedPng,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ImageInfoRequest {
+    pub source: CasSource,
+    pub tools: ToolIdentity,
+    pub kind: ImageInfoKind,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "facts",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub(crate) enum ImageInfo {
+    OriginalFrame0(ImageSourceInfo),
+    PublishedPng(ImagePixelSize),
+}
+
+impl ImageInfoRequest {
+    pub fn canonical(&self) -> Result<String> {
+        DerivationRequest {
+            recipe_version: RECIPE_VERSION,
+            source: self.source.clone(),
+            tools: self.tools.clone(),
+            operation: Operation::Thumbnail { max_edge: 1 },
+        }
+        .validate()?;
+        if self.source.version != self.source.hash {
+            return Err(Error::Invalid("inspection requires content version"));
+        }
+        if self.kind == ImageInfoKind::PublishedPng && self.source.size > MAX_IMAGE_OUTPUT_BYTES {
+            return Err(Error::Capacity);
+        }
+        let value =
+            serde_json::to_string(self).map_err(|_| Error::Invalid("image info encoding"))?;
+        if value.len() > MAX_REQUEST_BYTES {
+            return Err(Error::Capacity);
+        }
+        Ok(value)
+    }
+
+    pub fn parse(text: &str) -> Result<Self> {
+        if text.len() > MAX_REQUEST_BYTES {
+            return Err(Error::Capacity);
+        }
+        let request: Self =
+            serde_json::from_str(text).map_err(|_| Error::Invalid("image info JSON"))?;
+        if request.canonical()? != text {
+            return Err(Error::Invalid("image info must use canonical encoding"));
+        }
+        Ok(request)
+    }
+
+    pub fn target(&self, info: &ImageInfo) -> Result<weft_plugin_sdk::Target> {
+        let metadata =
+            serde_json::to_vec(info).map_err(|_| Error::Invalid("image facts encoding"))?;
+        if metadata.len() > MAX_REQUEST_BYTES {
+            return Err(Error::Capacity);
+        }
+        Ok(weft_plugin_sdk::Target {
+            id: self.canonical()?,
+            display_name: "image-info".into(),
+            version: self.source.hash.clone(),
+            size: Some(self.source.size),
+            metadata,
+            ..Default::default()
+        })
+    }
+
+    pub fn facts(&self, target: weft_plugin_sdk::Target) -> Result<ImageInfo> {
+        if target.id != self.canonical()?
+            || target.version != self.source.hash
+            || target.size != Some(self.source.size)
+            || target.directory
+        {
+            return Err(Error::Changed);
+        }
+        if target.metadata.len() > MAX_REQUEST_BYTES {
+            return Err(Error::Capacity);
+        }
+        let info: ImageInfo = serde_json::from_slice(&target.metadata)
+            .map_err(|_| Error::Media("image facts JSON"))?;
+        match &info {
+            ImageInfo::OriginalFrame0(value) if self.kind == ImageInfoKind::OriginalFrame0 => {
+                let oriented = oriented_size(
+                    value.stored_width,
+                    value.stored_height,
+                    value.exif_orientation,
+                );
+                if value.source != self.source
+                    || value.stored_width == 0
+                    || value.stored_height == 0
+                    || u64::from(value.stored_width) * u64::from(value.stored_height)
+                        > MAX_INPUT_PIXELS
+                    || !(1..=8).contains(&value.exif_orientation)
+                    || oriented != (value.oriented_width, value.oriented_height)
+                {
+                    return Err(Error::Changed);
+                }
+            }
+            ImageInfo::PublishedPng(value) if self.kind == ImageInfoKind::PublishedPng => {
+                if value.width == 0
+                    || value.height == 0
+                    || value.width.max(value.height) > MAX_IMAGE_EDGE
+                {
+                    return Err(Error::Capacity);
+                }
+            }
+            _ => return Err(Error::Changed),
+        }
+        Ok(info)
+    }
+}
+
+fn oriented_size(width: u32, height: u32, orientation: u32) -> (u32, u32) {
+    if orientation >= 5 {
+        (height, width)
+    } else {
+        (width, height)
+    }
+}
+
+pub(crate) fn bounds(operation: &Operation, width: u32, height: u32) -> Result<((u32, u32), u32)> {
+    match operation {
+        Operation::Thumbnail { max_edge } => Ok(((width, height), *max_edge)),
+        Operation::Tile { region, max_edge } => {
+            if region.width == 0
+                || region.height == 0
+                || region
+                    .x
+                    .checked_add(region.width)
+                    .is_none_or(|right| right > width)
+                || region
+                    .y
+                    .checked_add(region.height)
+                    .is_none_or(|bottom| bottom > height)
+            {
+                return Err(Error::Invalid("region lies outside the oriented original"));
+            }
+            Ok(((region.width, region.height), *max_edge))
+        }
+        _ => Err(Error::Invalid("image operation required")),
+    }
+}
 
 struct Header {
     width: u32,
@@ -115,25 +275,11 @@ pub(crate) fn generate(
     stop: &Stop,
 ) -> Result<Option<(u32, u32)>> {
     let source = header(tools, lock, directory, "input", stop)?;
-    let oriented = if source.orientation >= 5 {
-        (source.height, source.width)
-    } else {
-        (source.width, source.height)
-    };
-    let (input, bounds, edge) = match &request.operation {
-        Operation::Thumbnail { max_edge } => ("input", oriented, *max_edge),
-        Operation::Tile { region, max_edge } => {
-            if region
-                .x
-                .checked_add(region.width)
-                .is_none_or(|right| right > oriented.0)
-                || region
-                    .y
-                    .checked_add(region.height)
-                    .is_none_or(|bottom| bottom > oriented.1)
-            {
-                return Err(Error::Invalid("region lies outside the oriented original"));
-            }
+    let oriented = oriented_size(source.width, source.height, source.orientation);
+    let (bounds, edge) = bounds(&request.operation, oriented.0, oriented.1)?;
+    let input = match &request.operation {
+        Operation::Thumbnail { .. } => "input",
+        Operation::Tile { region, .. } => {
             vips(
                 tools,
                 lock,
@@ -160,7 +306,7 @@ pub(crate) fn generate(
                 ],
                 stop,
             )?;
-            ("region.v", (region.width, region.height), *max_edge)
+            "region.v"
         }
         _ => return Err(Error::Invalid("image operation required")),
     };
@@ -241,7 +387,26 @@ pub(crate) fn verify(
     stop: &Stop,
 ) -> Result<()> {
     let output = header(tools, lock, directory, "output.png", stop)?;
-    if (output.width, output.height) != dimensions
+    if (output.width, output.height) != dimensions {
+        return Err(Error::Media("published image dimensions changed"));
+    }
+    if std::fs::metadata(directory.join("output.png"))?.len() > request.operation.output_limit() {
+        return Err(Error::Capacity);
+    }
+    verify_png(tools, lock, directory, "output.png", &output, stop)
+}
+
+fn verify_png(
+    tools: &ToolPaths,
+    lock: &File,
+    directory: &Path,
+    file: &str,
+    output: &Header,
+    stop: &Stop,
+) -> Result<()> {
+    let mut signature = [0; 8];
+    File::open(directory.join(file))?.read_exact(&mut signature)?;
+    if signature != *b"\x89PNG\r\n\x1a\n"
         || output.bands != 4
         || output.orientation != 1
         || output.fields.get("format").map(String::as_str) != Some("uchar")
@@ -250,15 +415,234 @@ pub(crate) fn verify(
     {
         return Err(Error::Media("output is not upright RGBA8 sRGB PNG"));
     }
-    if std::fs::metadata(directory.join("output.png"))?.len() > request.operation.output_limit() {
-        return Err(Error::Capacity);
-    }
     // avg evaluates the entire lazy PNG decode, exposing truncated pixel data.
     vips(
         tools,
         lock,
         directory,
-        vec!["avg".into(), "output.png[fail_on=error]".into()],
+        vec!["avg".into(), format!("{file}[fail_on=error]")],
         stop,
     )
+}
+
+pub(crate) fn inspect(
+    tools: &ToolPaths,
+    lock: &File,
+    directory: &Path,
+    request: &ImageInfoRequest,
+    stop: &Stop,
+) -> Result<ImageInfo> {
+    let actual = header(tools, lock, directory, "input", stop)?;
+    match request.kind {
+        ImageInfoKind::OriginalFrame0 => {
+            let (oriented_width, oriented_height) =
+                oriented_size(actual.width, actual.height, actual.orientation);
+            Ok(ImageInfo::OriginalFrame0(ImageSourceInfo {
+                source: request.source.clone(),
+                stored_width: actual.width,
+                stored_height: actual.height,
+                exif_orientation: actual.orientation,
+                oriented_width,
+                oriented_height,
+            }))
+        }
+        ImageInfoKind::PublishedPng => {
+            if actual.width.max(actual.height) > MAX_IMAGE_EDGE {
+                return Err(Error::Capacity);
+            }
+            verify_png(tools, lock, directory, "input", &actual, stop)?;
+            Ok(ImageInfo::PublishedPng(ImagePixelSize {
+                width: actual.width,
+                height: actual.height,
+            }))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Region, ToolFingerprint};
+
+    fn request(kind: ImageInfoKind) -> ImageInfoRequest {
+        let tool = ToolFingerprint {
+            version: "test-version".into(),
+            executable_blake3: "b".repeat(64),
+            version_output_blake3: "c".repeat(64),
+        };
+        ImageInfoRequest {
+            source: CasSource {
+                hash: "a".repeat(64),
+                size: 128,
+                version: "a".repeat(64),
+            },
+            tools: ToolIdentity::Vips {
+                vips: tool.clone(),
+                vipsheader: tool,
+            },
+            kind,
+        }
+    }
+
+    #[test]
+    fn inspection_requests_are_bounded_canonical_and_content_versioned() {
+        let mut request = request(ImageInfoKind::OriginalFrame0);
+        let canonical = request.canonical().unwrap();
+        assert_eq!(
+            ImageInfoRequest::parse(&canonical)
+                .unwrap()
+                .canonical()
+                .unwrap(),
+            canonical
+        );
+        assert!(ImageInfoRequest::parse(&format!(" {canonical}")).is_err());
+        let mut extra: serde_json::Value = serde_json::from_str(&canonical).unwrap();
+        extra["arbitrary_metadata"] = true.into();
+        assert!(ImageInfoRequest::parse(&extra.to_string()).is_err());
+        assert!(matches!(
+            ImageInfoRequest::parse(&"x".repeat(MAX_REQUEST_BYTES + 1)),
+            Err(Error::Capacity)
+        ));
+        request.source.version = "caller-label".into();
+        assert!(matches!(
+            request.canonical(),
+            Err(Error::Invalid("inspection requires content version"))
+        ));
+        request.source.version = request.source.hash.clone();
+        request.kind = ImageInfoKind::PublishedPng;
+        request.source.size = MAX_IMAGE_OUTPUT_BYTES + 1;
+        assert!(matches!(request.canonical(), Err(Error::Capacity)));
+    }
+
+    #[test]
+    fn original_facts_require_matching_identity_and_valid_exif_geometry() {
+        let request = request(ImageInfoKind::OriginalFrame0);
+        for orientation in 1..=8 {
+            let oriented = if orientation >= 5 {
+                (4000, 6000)
+            } else {
+                (6000, 4000)
+            };
+            let source = ImageSourceInfo {
+                source: request.source.clone(),
+                stored_width: 6000,
+                stored_height: 4000,
+                exif_orientation: orientation,
+                oriented_width: oriented.0,
+                oriented_height: oriented.1,
+            };
+            let target = request
+                .target(&ImageInfo::OriginalFrame0(source.clone()))
+                .unwrap();
+            assert!(
+                matches!(request.facts(target.clone()), Ok(ImageInfo::OriginalFrame0(value)) if value == source)
+            );
+            let mut changed = target.clone();
+            changed.version = "d".repeat(64);
+            assert!(matches!(request.facts(changed), Err(Error::Changed)));
+            let mut changed = target;
+            changed.size = Some(request.source.size + 1);
+            assert!(matches!(request.facts(changed), Err(Error::Changed)));
+            let mut changed = source.clone();
+            changed.oriented_width += 1;
+            assert!(matches!(
+                request.facts(request.target(&ImageInfo::OriginalFrame0(changed)).unwrap()),
+                Err(Error::Changed)
+            ));
+            let mut changed = source;
+            changed.source.hash = "d".repeat(64);
+            assert!(matches!(
+                request.facts(request.target(&ImageInfo::OriginalFrame0(changed)).unwrap()),
+                Err(Error::Changed)
+            ));
+        }
+        for orientation in [0, 9] {
+            let source = ImageSourceInfo {
+                source: request.source.clone(),
+                stored_width: 6000,
+                stored_height: 4000,
+                exif_orientation: orientation,
+                oriented_width: 6000,
+                oriented_height: 4000,
+            };
+            assert!(matches!(
+                request.facts(request.target(&ImageInfo::OriginalFrame0(source)).unwrap()),
+                Err(Error::Changed)
+            ));
+        }
+    }
+
+    #[test]
+    fn output_facts_cannot_substitute_for_original_or_exceed_pixel_limits() {
+        let request = request(ImageInfoKind::PublishedPng);
+        let info = ImageInfo::PublishedPng(ImagePixelSize {
+            width: 2048,
+            height: 1024,
+        });
+        let target = request.target(&info).unwrap();
+        assert!(matches!(
+            request.facts(target.clone()),
+            Ok(ImageInfo::PublishedPng(_))
+        ));
+        let mut overlong = target;
+        overlong.metadata = vec![b' '; MAX_REQUEST_BYTES + 1];
+        assert!(matches!(request.facts(overlong), Err(Error::Capacity)));
+        for (width, height) in [(0, 1), (1, 0), (MAX_IMAGE_EDGE + 1, 1)] {
+            let info = ImageInfo::PublishedPng(ImagePixelSize { width, height });
+            assert!(matches!(
+                request.facts(request.target(&info).unwrap()),
+                Err(Error::Capacity)
+            ));
+        }
+        let mut original_request = request.clone();
+        original_request.kind = ImageInfoKind::OriginalFrame0;
+        assert!(matches!(
+            original_request.facts(original_request.target(&info).unwrap()),
+            Err(Error::Changed)
+        ));
+    }
+
+    #[test]
+    fn tile_bounds_use_the_oriented_half_open_rectangle() {
+        let tile = |region| Operation::Tile {
+            region,
+            max_edge: 128,
+        };
+        let region = Region {
+            x: 280,
+            y: 520,
+            width: 120,
+            height: 80,
+        };
+        assert_eq!(bounds(&tile(region), 400, 600).unwrap(), ((120, 80), 128));
+        assert!(bounds(&tile(region), 600, 400).is_err());
+        for region in [
+            Region {
+                x: 399,
+                y: 0,
+                width: 2,
+                height: 1,
+            },
+            Region {
+                x: 0,
+                y: 599,
+                width: 1,
+                height: 2,
+            },
+            Region {
+                x: u32::MAX,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+            Region {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 1,
+            },
+        ] {
+            assert!(bounds(&tile(region), 400, 600).is_err());
+        }
+    }
 }

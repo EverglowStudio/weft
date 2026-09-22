@@ -403,24 +403,49 @@ async fn two_resolves_pin_one_output_and_cache_capacity_is_reclaimed_on_close() 
     }
     let mut overflow = request.clone();
     overflow.operation = Operation::Thumbnail { max_edge: 300 };
-    assert!(
-        plugin
-            .resolve(
-                &attempt,
-                ResolveRequest {
-                    target: overflow.canonical().unwrap(),
-                    ..Default::default()
-                },
-                WAIT
-            )
-            .await
-            .is_err()
+    let first_cause = match plugin
+        .resolve(
+            &attempt,
+            ResolveRequest {
+                target: overflow.canonical().unwrap(),
+                ..Default::default()
+            },
+            WAIT,
+        )
+        .await
+    {
+        Err(weft_plugin_host::Error::Rpc(cause)) => cause,
+        _ => panic!("cache overflow must return a bare RPC failure"),
+    };
+    assert_eq!(
+        first_cause.code,
+        weft_plugin_sdk::ErrorCode::ResourceExhausted
     );
-    match host.remove(PLUGIN_ID).await {
-        // P05 converts a non-forced unsuccessful exit into Crashed. A forced
-        // reap would instead return ExitReport { forced: true } and fail here.
-        Err(weft_plugin_host::Error::Crashed(status)) => assert_eq!(status.code(), Some(1)),
-        result => panic!("provider must retain its capacity failure on close: {result:?}"),
+    // P17I preserves the earlier fatal RPC cause through a later shutdown exit.
+    // Error results expose no exit status or forced flag; this checks the
+    // retained public error contract, not the former exit classification.
+    let assert_same_cause = |error: weft_plugin_host::Error| {
+        let weft_plugin_host::Error::Rpc(cause) = error else {
+            panic!("close must retain the bare capacity RPC failure");
+        };
+        assert_eq!(cause.code, weft_plugin_sdk::ErrorCode::ResourceExhausted);
+        assert!(
+            std::sync::Arc::ptr_eq(&first_cause, &cause),
+            "close must retain the original RPC cause"
+        );
+    };
+    assert_same_cause(
+        host.remove(PLUGIN_ID)
+            .await
+            .expect_err("remove must retain the capacity failure"),
+    );
+    for _ in 0..2 {
+        assert_same_cause(
+            plugin
+                .wait_exit()
+                .await
+                .expect_err("repeated wait_exit must retain the capacity failure"),
+        );
     }
     host.close().await.unwrap();
     assert_eq!(

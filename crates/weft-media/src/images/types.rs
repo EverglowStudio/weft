@@ -68,6 +68,16 @@ pub struct ImageRegion {
     pub height: u32,
 }
 
+/// Pure planning in oriented source and physical viewport coordinates. This
+/// does not admit a whole-image decode or reserve any pixel resources.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImageDetailGeometry {
+    pub region: ImageRegion,
+    pub source_scale: f64,
+    pub source_origin_x: f64,
+    pub source_origin_y: f64,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ImagePass {
     Fit,

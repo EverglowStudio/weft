@@ -1,5 +1,6 @@
 use crate::{
-    ARTIFACT, DerivationReport, DerivationRequest, Error, PLUGIN_ID, Result, WorkerConfig,
+    ARTIFACT, DerivationReport, DerivationRequest, Error, ImageFacts, PLUGIN_ID, Result,
+    WorkerConfig,
 };
 use futures::{
     FutureExt,
@@ -10,7 +11,7 @@ use tokio::sync::Semaphore;
 use weft_ingest::{
     CompletedJobReceipt, IngestRuntime, JobRecord, JobSnapshot, JobState, SubmitJob,
 };
-use weft_plugin_host::{Endpoint, Executable, Host, Registration};
+use weft_plugin_host::{Attempt, Endpoint, Executable, Host, PluginHandle, Registration};
 use weft_plugin_sdk::CancellationToken;
 use weft_storage::items::ItemFile;
 
@@ -28,6 +29,8 @@ pub struct ReadyDerivation {
     pub file: ItemFile,
     /// None on a durable Completed reuse; first-generation telemetry is not SQL authority.
     pub report: Option<DerivationReport>,
+    /// Required by start_image, including reuse; ordinary start does not inspect images.
+    pub image_facts: Option<ImageFacts>,
     pub reused: bool,
 }
 
@@ -67,7 +70,31 @@ pub fn start(
     config: WorkerConfig,
     executable: PathBuf,
 ) -> Result<DerivationRun> {
+    start_mode(runtime, submitted, config, executable, false)
+}
+
+/// Run Thumbnail/Tile with real source and published-PNG facts, including reuse.
+/// Shares start's one RUNNING permit and owned provider/ingest cleanup barrier.
+pub fn start_image(
+    runtime: Arc<IngestRuntime>,
+    submitted: SubmitJob,
+    config: WorkerConfig,
+    executable: PathBuf,
+) -> Result<DerivationRun> {
+    start_mode(runtime, submitted, config, executable, true)
+}
+
+fn start_mode(
+    runtime: Arc<IngestRuntime>,
+    submitted: SubmitJob,
+    config: WorkerConfig,
+    executable: PathBuf,
+    image: bool,
+) -> Result<DerivationRun> {
     let request = DerivationRequest::parse(&submitted.source)?;
+    if image && !request.operation.is_image() {
+        return Err(Error::Invalid("image operation required"));
+    }
     if request.submit(
         submitted.target_node.clone(),
         submitted.space.clone(),
@@ -87,63 +114,126 @@ pub fn start(
     let stop = cancel.clone();
     let task = tokio::spawn(async move {
         let _permit = permit;
-        let state = runtime.submit(submitted.clone()).await?;
-        if state.state() == JobState::Completed {
-            return completed(&runtime, state, &submitted, request, true).await;
-        }
-        if stop.is_cancelled() {
-            let state = runtime.cancel_and_wait(&submitted.key).await?;
-            return if state.state() == JobState::Completed {
-                completed(&runtime, state, &submitted, request, false).await
-            } else {
-                Err(Error::Cancelled)
-            };
-        }
+        let mut submitted_job = false;
+        let mut cancelled_job = false;
+        // Ordinary start retains its no-worker Completed/compacted fast path.
+        // Image facts instead require one real worker before submit, even on reuse.
+        let initial = if image {
+            None
+        } else {
+            let state = runtime.submit(submitted.clone()).await?;
+            submitted_job = true;
+            if state.state() == JobState::Completed {
+                return completed(&runtime, state, &submitted, request, true).await;
+            }
+            if stop.is_cancelled() {
+                let state = runtime.cancel_and_wait(&submitted.key).await?;
+                return if state.state() == JobState::Completed {
+                    completed(&runtime, state, &submitted, request, false).await
+                } else {
+                    Err(Error::Cancelled)
+                };
+            }
+            Some(state)
+        };
         let host = Host::new();
         let mut program = Executable::new(executable);
         program
             .env
             .insert("WEFT_MEDIA_DERIVE_CONFIG".into(), encoded.into());
         let mut registered = false;
-        let result: Result<DerivationOutcome> = async {
-            let registration = Registration { plugin_id: PLUGIN_ID.into(), artifact: ARTIFACT.into(), endpoint: Endpoint::Executable(program),
-                startup_timeout: Duration::from_secs(60), shutdown_timeout: Duration::from_secs(10) };
+        let mut result: Result<DerivationOutcome> = async {
+            let registration = Registration {
+                plugin_id: PLUGIN_ID.into(), artifact: ARTIFACT.into(),
+                endpoint: Endpoint::Executable(program),
+                startup_timeout: Duration::from_secs(60), shutdown_timeout: Duration::from_secs(10),
+            };
             let plugin = tokio::select! { biased;
                 _ = stop.cancelled() => {
+                    if image { return Err(Error::Cancelled); }
                     let state = runtime.cancel_and_wait(&submitted.key).await?;
-                    return if state.state() == JobState::Completed { completed(&runtime, state, &submitted, request, false).await } else { Err(Error::Cancelled) };
+                    return if state.state() == JobState::Completed {
+                        completed(&runtime, state, &submitted, request.clone(), false).await
+                    } else { Err(Error::Cancelled) };
                 },
                 plugin = host.register(registration) => plugin?,
             };
             registered = true;
-            let run = runtime.start(&submitted.key, plugin, Vec::new()).await?;
-            let job = tokio::select! { biased;
-                _ = stop.cancelled() => {
+            let original = if image {
+                let info = inspect_image(&plugin, &request.source, &request.tools,
+                    crate::image::ImageInfoKind::OriginalFrame0, &stop).await?;
+                let crate::image::ImageInfo::OriginalFrame0(original) = info else {
+                    return Err(Error::Media("original image facts missing"));
+                };
+                crate::image::bounds(&request.operation, original.oriented_width, original.oriented_height)?;
+                Some(original)
+            } else { None };
+            let state = match initial {
+                Some(state) => state,
+                None => {
+                    if stop.is_cancelled() { return Err(Error::Cancelled); }
+                    // Do not race/drop submit: once it succeeds, every later error
+                    // must reach the P12 cancel-and-wait barrier below.
+                    let state = runtime.submit(submitted.clone()).await?;
+                    submitted_job = true;
+                    state
+                }
+            };
+            let mut outcome = if state.state() == JobState::Completed {
+                completed(&runtime, state, &submitted, request.clone(), true).await?
+            } else {
+                let job = if stop.is_cancelled() {
+                    cancelled_job = true;
                     let state = runtime.cancel_and_wait(&submitted.key).await?;
                     if state.state() != JobState::Completed { return Err(Error::Cancelled); }
                     state
-                },
-                result = run.wait() => JobRecord::Full(Box::new(result?)),
-            };
-            let job = match job {
-                JobRecord::Full(job) => *job,
-                receipt => return completed(&runtime, receipt, &submitted, request, false).await,
-            };
-            let path = config.scratch_root.join(request.key()?).join("report.json");
-            let report = tokio::task::spawn_blocking(move || -> Result<Option<DerivationReport>> {
-                use std::io::Read;
-                let mut bytes = Vec::new();
-                match std::fs::File::open(path) {
-                    Ok(file) => { file.take(16 * 1024 + 1).read_to_end(&mut bytes)?; },
-                    // Prepared intent/CAS recovery can complete without running the tools.
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                    Err(error) => return Err(error.into()),
+                } else {
+                    let run = runtime.start(&submitted.key, plugin.clone(), Vec::new()).await?;
+                    tokio::select! { biased;
+                        _ = stop.cancelled() => {
+                            cancelled_job = true;
+                            let state = runtime.cancel_and_wait(&submitted.key).await?;
+                            if state.state() != JobState::Completed { return Err(Error::Cancelled); }
+                            state
+                        },
+                        result = run.wait() => JobRecord::Full(Box::new(result?)),
+                    }
+                };
+                match job {
+                    JobRecord::Full(job) => {
+                        let report = read_report(&config, &request).await?;
+                        DerivationOutcome::Ready(Box::new(ready(&runtime, *job, request.clone(), report, false).await?))
+                    }
+                    receipt => completed(&runtime, receipt, &submitted, request.clone(), false).await?,
                 }
-                if bytes.len() > 16 * 1024 { return Err(Error::Capacity); }
-                Ok(Some(serde_json::from_slice(&bytes).map_err(|_| Error::Media("derivation report"))?))
-            }).await.map_err(|_| Error::Worker)??;
-            ready(&runtime, job, request, report, false).await.map(Box::new).map(DerivationOutcome::Ready)
+            };
+            if let (Some(original), DerivationOutcome::Ready(ready)) = (original, &mut outcome) {
+                let output_source = crate::CasSource {
+                    hash: ready.file.hash.clone(), size: ready.file.size, version: ready.file.hash.clone(),
+                };
+                let info = inspect_image(&plugin, &output_source, &request.tools,
+                    crate::image::ImageInfoKind::PublishedPng, &stop).await?;
+                let crate::image::ImageInfo::PublishedPng(output) = info else {
+                    return Err(Error::Media("published image facts missing"));
+                };
+                let (bounds, edge) = crate::image::bounds(&request.operation,
+                    original.oriented_width, original.oriented_height)?;
+                if output.width > bounds.0 || output.height > bounds.1 || output.width.max(output.height) > edge {
+                    return Err(Error::Media("published PNG exceeded requested fit bounds"));
+                }
+                if stop.is_cancelled() { return Err(Error::Cancelled); }
+                ready.image_facts = Some(ImageFacts { original, output });
+            }
+            Ok(outcome)
         }.await;
+        if image && submitted_job && result.is_err() && !cancelled_job {
+            let settled = runtime
+                .cancel_and_wait(&submitted.key)
+                .await
+                .map(|_| ())
+                .map_err(Error::from);
+            result = combine(result, settled);
+        }
         let reaped = if registered {
             match host.remove(PLUGIN_ID).await {
                 Ok(report)
@@ -158,16 +248,7 @@ pub fn start(
             Ok(())
         };
         let closed = host.close().await.map_err(Error::from);
-        let cleanup = match (reaped, closed) {
-            (Err(error), Err(cleanup)) => Err(Error::combine(error, cleanup)),
-            (Err(error), _) | (_, Err(error)) => Err(error),
-            _ => Ok(()),
-        };
-        match (result, cleanup) {
-            (Ok(value), Ok(())) => Ok(value),
-            (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
-            (Err(error), Err(cleanup)) => Err(Error::combine(error, cleanup)),
-        }
+        combine(result, combine(reaped, closed))
     });
     Ok(DerivationRun {
         cancel,
@@ -175,6 +256,100 @@ pub fn start(
             .boxed()
             .shared(),
     })
+}
+
+fn combine<T>(result: Result<T>, cleanup: Result<()>) -> Result<T> {
+    match (result, cleanup) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+        (Err(error), Err(cleanup)) => Err(Error::combine(error, cleanup)),
+    }
+}
+
+async fn read_report(
+    config: &WorkerConfig,
+    request: &DerivationRequest,
+) -> Result<Option<DerivationReport>> {
+    let path = config.scratch_root.join(request.key()?).join("report.json");
+    tokio::task::spawn_blocking(move || -> Result<Option<DerivationReport>> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        match std::fs::File::open(path) {
+            Ok(file) => {
+                file.take(16 * 1024 + 1).read_to_end(&mut bytes)?;
+            }
+            // Prepared intent/CAS recovery can complete without running the tools.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+        if bytes.len() > 16 * 1024 {
+            return Err(Error::Capacity);
+        }
+        Ok(Some(
+            serde_json::from_slice(&bytes).map_err(|_| Error::Media("derivation report"))?,
+        ))
+    })
+    .await
+    .map_err(|_| Error::Worker)?
+}
+
+async fn inspect_image(
+    plugin: &PluginHandle,
+    source: &crate::CasSource,
+    tools: &crate::ToolIdentity,
+    kind: crate::image::ImageInfoKind,
+    stop: &CancellationToken,
+) -> Result<crate::image::ImageInfo> {
+    if stop.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let request = crate::image::ImageInfoRequest {
+        source: crate::CasSource {
+            hash: source.hash.clone(),
+            size: source.size,
+            version: source.hash.clone(),
+        },
+        tools: tools.clone(),
+        kind,
+    };
+    let attempt = Attempt::new(
+        match kind {
+            crate::image::ImageInfoKind::OriginalFrame0 => "image-info-original",
+            crate::image::ImageInfoKind::PublishedPng => "image-info-published",
+        },
+        1,
+    )?;
+    let resolving = plugin.resolve(
+        &attempt,
+        weft_plugin_sdk::ResolveRequest {
+            target: request.canonical()?,
+            context: crate::image::IMAGE_INFO_CONTEXT.to_vec(),
+            ..Default::default()
+        },
+        Duration::from_secs(180),
+    );
+    tokio::pin!(resolving);
+    let response = tokio::select! { biased;
+        _ = stop.cancelled() => {
+            attempt.cancel();
+            // Retain the SDK call through its Cancel/finish acknowledgment. The
+            // provider close below additionally joins Work and its actual tools.
+            return match resolving.await {
+                Ok(_) | Err(weft_plugin_host::Error::Cancelled) => Err(Error::Cancelled),
+                Err(error) => Err(Error::combine(Error::Cancelled, error.into())),
+            };
+        },
+        response = &mut resolving => response?,
+    };
+    if stop.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    request.facts(
+        response
+            .target
+            .into_option()
+            .ok_or(Error::Media("image facts target missing"))?,
+    )
 }
 
 async fn completed(
@@ -234,6 +409,7 @@ async fn ready(
         item_id,
         file,
         report,
+        image_facts: None,
         reused,
     })
 }

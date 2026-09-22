@@ -4,6 +4,7 @@ mod probe;
 mod types;
 mod work;
 
+pub use geometry::detail_geometry;
 pub use types::*;
 pub use work::ImageWork;
 

@@ -153,6 +153,25 @@ impl Plugin for MediaDerive {
         call: Call,
         input: ResolveRequest,
     ) -> std::result::Result<ResolveResponse, ConnectError> {
+        if input.context.as_slice() == crate::image::IMAGE_INFO_CONTEXT {
+            let request =
+                crate::image::ImageInfoRequest::parse(&input.target).map_err(Error::wire)?;
+            let scratch = self.inner.scratch.clone();
+            let work_request = request.clone();
+            let info = self
+                .inner
+                .work
+                .run(&call.cancelled, move |stop| {
+                    scratch.inspect(&work_request, stop)
+                })
+                .await
+                .map_err(Error::wire)?;
+            return Ok(ResolveResponse {
+                invocation: Some(call.invocation).into(),
+                target: Some(request.target(&info).map_err(Error::wire)?).into(),
+                ..Default::default()
+            });
+        }
         let request = request(&input.target, &input.context).map_err(Error::wire)?;
         let report = self
             .prepare(request, &call.cancelled)
