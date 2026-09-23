@@ -221,19 +221,93 @@ async fn representation_is_explicit_and_invalid_lineage_releases_the_adopted_rea
         );
         source.close().await.unwrap();
     }
-    for original in [
-        SourceIdentity::Cas {
-            hash: derived.hash.clone(),
+    // An idempotent preview is still Preview even when the verified output
+    // bytes have the original CAS identity. Exercise the actual adopted reader
+    // and MediaSession, including its retained-buffer close barrier.
+    let same_identity = SourceIdentity::Cas {
+        hash: derived.hash.clone(),
+    };
+    let representation = Representation::Preview {
+        original: same_identity.clone(),
+    };
+    let source = Arc::new(fixture.local(&cache, representation.clone()).await.unwrap());
+    let descriptor = source.descriptor();
+    assert_eq!(descriptor.identity, same_identity);
+    assert_eq!(descriptor.representation, representation);
+    assert_eq!(descriptor.size, derived.size);
+    assert_eq!(descriptor.channel, ReadChannel::Pinned);
+    let session = MediaSession::open(source.clone()).unwrap();
+    let buffer = tokio::time::timeout(
+        DEADLINE,
+        session
+            .read_at(
+                session.snapshot().generation,
+                0,
+                derived.size as usize,
+                WorkPriority::Visible,
+            )
+            .unwrap()
+            .wait(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        buffer.bytes().unwrap(),
+        b"new independently imported content"
+    );
+    assert_eq!(session.snapshot().source, descriptor);
+    assert_eq!(session.snapshot().budget.compressed_bytes, derived.size);
+    assert_eq!(cache.snapshot().requests, 0);
+    assert_eq!(cache.snapshot().resident_bytes, 0);
+    assert_eq!(cache.snapshot().pins, 1);
+    assert_eq!(fixture.files.pin_count(&derived.hash).unwrap(), 1);
+    session.command(MediaCommand::Close).unwrap();
+    let mut closing = Box::pin(session.close());
+    assert!(poll!(closing.as_mut()).is_pending());
+    assert_eq!(buffer.bytes(), Err(MediaError::Closed));
+    assert_eq!(fixture.files.pin_count(&derived.hash).unwrap(), 1);
+    drop(buffer);
+    tokio::time::timeout(DEADLINE, closing)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.snapshot().phase, MediaPhase::Closed);
+    assert_eq!(session.snapshot().close_result, Some(Ok(())));
+    assert_eq!(session.snapshot().source, descriptor);
+    assert_eq!(session.snapshot().budget.compressed_bytes, 0);
+    assert_eq!(session.snapshot().budget.resources, 0);
+    source.close().await.unwrap();
+    assert!(
+        !cache.snapshot().closing,
+        "the host still owns the shared cache"
+    );
+    assert_eq!(cache.snapshot().requests, 0);
+    assert_eq!(cache.snapshot().resident_bytes, 0);
+    assert_eq!(cache.snapshot().pins, 0);
+    assert_eq!(fixture.files.pin_count(&derived.hash).unwrap(), 0);
+
+    for representation in [
+        Representation::Remux {
+            original: same_identity.clone(),
         },
-        SourceIdentity::Versioned {
-            source_id: String::new(),
-            version: "invalid".into(),
+        Representation::Proxy {
+            original: same_identity,
+        },
+        Representation::Preview {
+            original: SourceIdentity::Cas {
+                hash: "invalid".into(),
+            },
+        },
+        Representation::Preview {
+            original: SourceIdentity::Versioned {
+                source_id: String::new(),
+                version: "invalid".into(),
+            },
         },
     ] {
         assert!(matches!(
-            fixture
-                .local(&cache, Representation::Preview { original })
-                .await,
+            fixture.local(&cache, representation).await,
             Err(MediaError::InvalidInput)
         ));
         assert_eq!(cache.snapshot().pins, 0);

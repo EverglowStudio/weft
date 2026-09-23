@@ -82,6 +82,14 @@ provides the CAS identity and size, while the caller explicitly supplies Origina
 Remux, Proxy or Preview and the original identity for derived content. Invalid
 lineage is rejected. An Item replacement cannot retarget an already-open source.
 
+Preview retains its explicit representation and validated original identity even
+when an idempotent derivation produces the same content identity. In particular,
+re-thumbnailing an already normalized PNG can preserve its verified CAS hash and
+size. This remains Preview; callers do not relabel it Original or invent a new
+hash. Both identities, size and channel are still validated, and this descriptor
+rule does not itself prove that a derivation completed. Remux and Proxy continue
+to reject an output identity equal to their original identity.
+
 ```rust,ignore
 // Open cache readers on a native blocking worker, using a published hash/size snapshot.
 let source = CacheSource::new(reader, representation)?;
@@ -142,10 +150,12 @@ P14 block cache with its own admission, eviction and retention bounds.
 Renewable descriptors bind a stable opaque channel ID and exact source version and
 size. The adapter owns its credentials. Renewal cannot retarget a source or rewrite
 a media element's `src`. A successful transport renewal is not evidence of seamless
-playback; M06/M07 must validate the actual backend. Original, remux, proxy and preview
-have distinct identities. Capability reports separate sample kind, container,
-codecs/profile, platform/backend, output and hardware decode. All platform decoder,
-color, track, presentation and seamless-renewal results remain pending in M01.
+playback; M06/M07 must validate the actual backend. Remux and proxy require an
+identity distinct from their original; preview may preserve that identity while
+retaining its Preview role and lineage. Capability reports separate sample kind,
+container, codecs/profile, platform/backend, output and hardware decode. All
+platform decoder, color, track, presentation and seamless-renewal results remain
+pending in M01.
 
 | Target / path | Source implementation | Decoder / output evidence | Seamless renewal |
 | --- | --- | --- | --- |

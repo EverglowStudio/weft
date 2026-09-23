@@ -38,14 +38,15 @@ impl SourceDescriptor {
         }
         match &self.representation {
             Representation::Original => {}
-            Representation::Remux { original }
-            | Representation::Proxy { original }
-            | Representation::Preview { original } => {
+            Representation::Remux { original } | Representation::Proxy { original } => {
                 original.validate()?;
                 if original == &self.identity {
                     return Err(MediaError::InvalidInput);
                 }
             }
+            // An idempotent preview can preserve the original bytes and identity.
+            // Its presentation role and validated lineage still remain Preview.
+            Representation::Preview { original } => original.validate()?,
         }
         if let ReadChannel::Renewable { channel_id } = &self.channel {
             validate_label(channel_id)?;
@@ -303,3 +304,92 @@ pub enum MediaError {
 }
 
 pub type MediaResult<T> = Result<T, MediaError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn preview(identity: SourceIdentity) -> SourceDescriptor {
+        SourceDescriptor {
+            representation: Representation::Preview {
+                original: identity.clone(),
+            },
+            identity,
+            size: 1,
+            channel: ReadChannel::Pinned,
+        }
+    }
+
+    #[test]
+    fn equal_preview_lineage_is_valid_but_remux_and_proxy_still_require_distinct_identity() {
+        for identity in [
+            SourceIdentity::Cas {
+                hash: "a".repeat(64),
+            },
+            SourceIdentity::Versioned {
+                source_id: "immutable-snapshot".into(),
+                version: "v1".into(),
+            },
+        ] {
+            let mut descriptor = preview(identity.clone());
+            assert_eq!(descriptor.validate(), Ok(()));
+            descriptor.channel = ReadChannel::Renewable {
+                channel_id: "stable-channel".into(),
+            };
+            assert_eq!(descriptor.validate(), Ok(()));
+            for representation in [
+                Representation::Remux {
+                    original: identity.clone(),
+                },
+                Representation::Proxy { original: identity },
+            ] {
+                descriptor.representation = representation;
+                assert_eq!(descriptor.validate(), Err(MediaError::InvalidInput));
+            }
+        }
+    }
+
+    #[test]
+    fn equal_preview_lineage_preserves_identity_size_and_channel_validation() {
+        let valid = preview(SourceIdentity::Cas {
+            hash: "a".repeat(64),
+        });
+        for invalid in [
+            SourceIdentity::Cas {
+                hash: "a".repeat(63),
+            },
+            SourceIdentity::Cas {
+                hash: "g".repeat(64),
+            },
+            SourceIdentity::Versioned {
+                source_id: String::new(),
+                version: "v1".into(),
+            },
+            SourceIdentity::Versioned {
+                source_id: "snapshot".into(),
+                version: String::new(),
+            },
+            SourceIdentity::Versioned {
+                source_id: "snapshot".into(),
+                version: "invalid\nversion".into(),
+            },
+        ] {
+            // Equality must not bypass either source identity validation.
+            assert_eq!(
+                preview(invalid.clone()).validate(),
+                Err(MediaError::InvalidInput)
+            );
+            let mut descriptor = valid.clone();
+            descriptor.representation = Representation::Preview { original: invalid };
+            assert_eq!(descriptor.validate(), Err(MediaError::InvalidInput));
+        }
+        let mut descriptor = valid.clone();
+        descriptor.size = i64::MAX as u64 + 1;
+        assert_eq!(descriptor.validate(), Err(MediaError::InvalidInput));
+        for channel_id in [String::new(), "invalid\nchannel".into(), "x".repeat(513)] {
+            let mut descriptor = valid.clone();
+            descriptor.channel = ReadChannel::Renewable { channel_id };
+            assert_eq!(descriptor.validate(), Err(MediaError::InvalidInput));
+        }
+    }
+}
