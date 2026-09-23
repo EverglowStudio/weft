@@ -148,15 +148,27 @@ fn start_mode(
                 endpoint: Endpoint::Executable(program),
                 startup_timeout: Duration::from_secs(60), shutdown_timeout: Duration::from_secs(10),
             };
+            let cancelled = async {
+                if image { return Err(Error::Cancelled); }
+                let state = runtime.cancel_and_wait(&submitted.key).await?;
+                if state.state() == JobState::Completed {
+                    completed(&runtime, state, &submitted, request.clone(), false).await
+                } else { Err(Error::Cancelled) }
+            };
+            // Avoid starting a worker when cancellation is already observable.
+            if stop.is_cancelled() { return cancelled.await; }
+            let registering = host.register(registration);
+            tokio::pin!(registering);
             let plugin = tokio::select! { biased;
                 _ = stop.cancelled() => {
-                    if image { return Err(Error::Cancelled); }
-                    let state = runtime.cancel_and_wait(&submitted.key).await?;
-                    return if state.state() == JobState::Completed {
-                        completed(&runtime, state, &submitted, request.clone(), false).await
-                    } else { Err(Error::Cancelled) };
+                    // Dropping registration would stop P05 startup and retain
+                    // Closed as a cleanup failure. Join this same registration
+                    // before the ordinary remove/close barrier, preserving errors.
+                    let registration = registering.await.map(|_| { registered = true; })
+                        .map_err(Error::from);
+                    return combine(cancelled.await, registration);
                 },
-                plugin = host.register(registration) => plugin?,
+                plugin = &mut registering => plugin?,
             };
             registered = true;
             let original = if image {

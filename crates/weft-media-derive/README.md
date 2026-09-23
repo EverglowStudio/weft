@@ -96,6 +96,25 @@ If publication has already completed when cancellation wins the observer race,
 the returned durable result remains successful: retained details produce Ready,
 and compacted details produce the corresponding original bounded receipt.
 
+Cancellation during worker registration retains and awaits that same registration
+before applying the existing cancellation outcome and remove/close barrier. A
+successful registration still requires a non-forced, successful owned process
+exit; an actual registration failure is combined with the cancellation result.
+Cancellation observed before starting registration avoids launching a worker.
+The startup/shutdown limits remain 60/10 seconds; cancellation does not restart
+either budget. During registration, image cancellation returns `Cancelled`
+without submitting P12 work, while ordinary `start` retains its durable Completed
+race behavior.
+
+`tests/image_startup_contract.rs` provides two explicit executable contracts: a
+Host-owned executable waits at a gate before exec of the real M10 worker, or
+exits with code 23 before exec. They check cancellation observer drop, retained
+completion, scratch/lock/SQL cleanup and same-root real image derivation. They
+require `WEFT_M10_PYTHON` (with Pillow), `WEFT_M10_VIPS`, and
+`WEFT_M10_VIPSHEADER`, with `--ignored --test-threads=1`. The public error path
+does not expose an independent `ExitReport` or its `forced` flag; the crash
+contract checks the actual `Host(Crashed)` status code without inventing either.
+
 ## Identity and existing storage
 
 `CasSource.hash` is the verified lowercase BLAKE3, `size` is the actual CAS length,
