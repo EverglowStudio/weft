@@ -7,6 +7,7 @@ service ItemService {
   rpc Get(ItemKey) returns (Item);
   rpc Snapshot(ItemKey) returns (ItemSnapshot);
   rpc Children(ListRequest) returns (ItemList);
+  rpc ChildrenWindow(ChildrenWindowRequest) returns (ItemList);
   rpc Parents(ListRequest) returns (ItemList);
   rpc State(ItemSpaceKey) returns (SpaceState);
   rpc Page(PageRequest) returns (RawPage);
@@ -63,6 +64,20 @@ message ItemEdge { string id = 1; string parent = 2; string child = 3; bool aliv
 message ItemEntry { ItemSummary item = 1; ItemEdge edge = 2; }
 message ItemList { repeated ItemEntry entries = 1; string through = 2; bool has_more = 3; }
 message ListRequest { ItemSpaceKey space = 1; string item_id = 2; string after = 3; uint32 limit = 4; }
+
+// Inclusive live point anchor; the response reuses the existing exclusive Children cursor.
+message ChildrenWindowRequest {
+  ItemSpaceKey space = 1;
+  oneof anchor {
+    string root_item_id = 2;
+    ChildrenWindowEntry entry = 3;
+  }
+  uint32 limit = 4;
+}
+message ChildrenWindowEntry {
+  string parent_id = 1;
+  string entry_id = 2;
+}
 
 // The mutation union is the versioned Rust ItemMutation JSON representation.
 // Only metadata commands use JSON; raw CRDT updates remain protobuf bytes.

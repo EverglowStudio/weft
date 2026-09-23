@@ -1,3 +1,5 @@
+mod window;
+
 use super::{
     crdt,
     entities::{item, local_file},
@@ -7,7 +9,10 @@ use crate::{Store, repository::db};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
     QueryResult, QuerySelect, Set,
-    sea_query::{Alias, Cond, Expr, ExprTrait, JoinType, OnConflict, Order, Query, SimpleExpr},
+    sea_query::{
+        Alias, Cond, Expr, ExprTrait, JoinType, OnConflict, Order, Query, SelectStatement,
+        SimpleExpr,
+    },
 };
 
 fn col(table: &str, column: &str) -> Expr {
@@ -132,6 +137,162 @@ fn summary(row: &QueryResult) -> ItemResult<ItemSummary> {
         title,
         file,
         alive: row.try_get("", "alive")?,
+    })
+}
+
+// A root has no alive incoming edge whose canonical parent is alive.
+fn root_visible(alias: &str) -> SimpleExpr {
+    let incoming = Query::select()
+        .expr(Expr::val(1))
+        .from_as(Alias::new("weft_item_edge"), Alias::new("e"))
+        .and_where(eq_col("e", "app_id", alias, "app_id"))
+        .and_where(eq_col("e", "workspace_id", alias, "workspace_id"))
+        .and_where(eq_col("e", "child_id", alias, "item_id"))
+        .and_where(col("e", "alive").eq(true))
+        .join_as(
+            JoinType::InnerJoin,
+            Alias::new("weft_item"),
+            Alias::new("p"),
+            Cond::all()
+                .add(eq_col("p", "app_id", "e", "app_id"))
+                .add(eq_col("p", "workspace_id", "e", "workspace_id"))
+                .add(eq_col("p", "item_id", "e", "parent_id")),
+        )
+        .and_where(col("p", "alive").eq(true))
+        .to_owned();
+    Expr::exists(incoming).not()
+}
+
+// Shared visibility, explicit projection and ordering for ordinary pages and point windows.
+fn list_query(
+    key: &ItemSpaceKey,
+    direction: &str,
+    anchor: Option<&str>,
+    limit: u32,
+) -> SelectStatement {
+    let ordered = direction == "children" && anchor.is_some();
+    let mut query = Query::select();
+    // Explicit columns guarantee that directory reads never fetch body/properties or a CRDT checkpoint.
+    for column in [
+        "item_id",
+        "kind",
+        "title",
+        "file_hash",
+        "file_size",
+        "media_type",
+        "alive",
+    ] {
+        query.expr_as(col("i", column), Alias::new(column));
+    }
+    query
+        .from_as(Alias::new("weft_item"), Alias::new("i"))
+        .and_where(col("i", "app_id").eq(&key.app_id))
+        .and_where(col("i", "workspace_id").eq(&key.workspace_id))
+        .and_where(col("i", "alive").eq(true))
+        .limit(u64::from(limit) + 1);
+    if let Some(anchor) = anchor {
+        let (anchor_column, neighbor_column) = if direction == "parents" {
+            ("child_id", "parent_id")
+        } else {
+            ("parent_id", "child_id")
+        };
+        query
+            .join_as(
+                JoinType::InnerJoin,
+                Alias::new("weft_item_edge"),
+                Alias::new("e"),
+                Cond::all()
+                    .add(eq_col("e", "app_id", "i", "app_id"))
+                    .add(eq_col("e", "workspace_id", "i", "workspace_id"))
+                    .add(eq_col("e", neighbor_column, "i", "item_id")),
+            )
+            .and_where(col("e", anchor_column).eq(anchor))
+            .and_where(col("e", "alive").eq(true))
+            .join_as(
+                JoinType::InnerJoin,
+                Alias::new("weft_item"),
+                Alias::new("a"),
+                Cond::all()
+                    .add(eq_col("a", "app_id", "e", "app_id"))
+                    .add(eq_col("a", "workspace_id", "e", "workspace_id"))
+                    .add(eq_col("a", "item_id", "e", anchor_column)),
+            )
+            .and_where(col("a", "alive").eq(true));
+        if ordered {
+            // Full bounded positions and UUID byte keys share the covering index.
+            for column in ["position", "edge_sort"] {
+                query.order_by((Alias::new("e"), Alias::new(column)), Order::Asc);
+            }
+        } else {
+            query.order_by((Alias::new("e"), Alias::new("edge_id")), Order::Asc);
+        }
+        for column in [
+            "edge_id",
+            "parent_id",
+            "child_id",
+            "name",
+            "properties",
+            "position",
+        ] {
+            query.expr_as(col("e", column), Alias::new(format!("edge_{column}")));
+        }
+    } else {
+        query
+            .and_where(root_visible("i"))
+            .order_by((Alias::new("i"), Alias::new("item_id")), Order::Asc);
+    }
+    query
+}
+
+fn decode_list(
+    mut rows: Vec<QueryResult>,
+    key: &ItemSpaceKey,
+    direction: &str,
+    anchor: Option<&str>,
+    after: &str,
+    limit: u32,
+) -> ItemResult<ItemList> {
+    let ordered = direction == "children" && anchor.is_some();
+    let has_more = rows.len() > limit as usize;
+    rows.truncate(limit as usize);
+    let mut through = after.to_owned();
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in rows {
+        let item = summary(&row)?;
+        let edge = if anchor.is_some() {
+            let id: String = row.try_get("", "edge_edge_id")?;
+            let position = loro::GraphPosition::try_from_bytes(row.try_get("", "edge_position")?)
+                .map_err(|_| ItemError::Schema)?
+                .to_string();
+            through = if ordered {
+                ordered_cursor(key, anchor.ok_or(ItemError::InvalidPage)?, &position, &id)?
+            } else {
+                encode_cursor(key, direction, anchor, &id)?
+            };
+            let properties: ItemProperties =
+                serde_json::from_str(&row.try_get::<String>("", "edge_properties")?)
+                    .map_err(|_| ItemError::Schema)?;
+            crdt::properties_json(&properties)?;
+            Some(ItemEdge {
+                id,
+                parent: row.try_get("", "edge_parent_id")?,
+                child: row.try_get("", "edge_child_id")?,
+                name: row.try_get("", "edge_name")?,
+                position,
+                alive: true,
+                visible: true,
+                properties,
+            })
+        } else {
+            through = encode_cursor(key, direction, anchor, &item.id)?;
+            None
+        };
+        entries.push(ItemEntry { item, edge });
+    }
+    Ok(ItemList {
+        entries,
+        through,
+        has_more,
     })
 }
 
@@ -290,153 +451,28 @@ impl Store {
         } else {
             (decode_cursor(key, direction, anchor, after)?, None)
         };
-        let mut query = Query::select();
-        // Explicit columns guarantee that directory reads never fetch body/properties or a CRDT checkpoint.
-        for column in [
-            "item_id",
-            "kind",
-            "title",
-            "file_hash",
-            "file_size",
-            "media_type",
-            "alive",
-        ] {
-            query.expr_as(col("i", column), Alias::new(column));
-        }
-        query
-            .from_as(Alias::new("weft_item"), Alias::new("i"))
-            .and_where(col("i", "app_id").eq(&key.app_id))
-            .and_where(col("i", "workspace_id").eq(&key.workspace_id))
-            .and_where(col("i", "alive").eq(true))
-            .limit(u64::from(limit) + 1);
-        if let Some(anchor) = anchor {
-            let (anchor_column, neighbor_column) = if direction == "parents" {
-                ("child_id", "parent_id")
-            } else {
-                ("parent_id", "child_id")
-            };
-            query
-                .join_as(
-                    JoinType::InnerJoin,
-                    Alias::new("weft_item_edge"),
-                    Alias::new("e"),
-                    Cond::all()
-                        .add(eq_col("e", "app_id", "i", "app_id"))
-                        .add(eq_col("e", "workspace_id", "i", "workspace_id"))
-                        .add(eq_col("e", neighbor_column, "i", "item_id")),
-                )
-                .and_where(col("e", anchor_column).eq(anchor))
-                .and_where(col("e", "alive").eq(true))
-                .join_as(
-                    JoinType::InnerJoin,
-                    Alias::new("weft_item"),
-                    Alias::new("a"),
-                    Cond::all()
-                        .add(eq_col("a", "app_id", "e", "app_id"))
-                        .add(eq_col("a", "workspace_id", "e", "workspace_id"))
-                        .add(eq_col("a", "item_id", "e", anchor_column)),
-                )
-                .and_where(col("a", "alive").eq(true));
-            if ordered {
-                if let Some((position, edge_sort)) = after_order {
-                    query
-                        .and_where(col("e", "position").gte(position.clone()))
-                        .cond_where(
-                            Cond::any()
-                                .add(col("e", "position").gt(position.clone()))
-                                .add(
-                                    Cond::all()
-                                        .add(col("e", "position").eq(position))
-                                        .add(col("e", "edge_sort").gt(edge_sort)),
-                                ),
-                        );
-                }
-                // Full bounded positions and UUID byte keys share the covering index.
-                for column in ["position", "edge_sort"] {
-                    query.order_by((Alias::new("e"), Alias::new(column)), Order::Asc);
-                }
-            } else {
+        let mut query = list_query(key, direction, anchor, limit);
+        if ordered {
+            if let Some((position, edge_sort)) = after_order {
                 query
-                    .and_where(col("e", "edge_id").gt(after_id))
-                    .order_by((Alias::new("e"), Alias::new("edge_id")), Order::Asc);
+                    .and_where(col("e", "position").gte(position.clone()))
+                    .cond_where(
+                        Cond::any()
+                            .add(col("e", "position").gt(position.clone()))
+                            .add(
+                                Cond::all()
+                                    .add(col("e", "position").eq(position))
+                                    .add(col("e", "edge_sort").gt(edge_sort)),
+                            ),
+                    );
             }
-            for column in [
-                "edge_id",
-                "parent_id",
-                "child_id",
-                "name",
-                "properties",
-                "position",
-            ] {
-                query.expr_as(col("e", column), Alias::new(format!("edge_{column}")));
-            }
+        } else if anchor.is_some() {
+            query.and_where(col("e", "edge_id").gt(after_id));
         } else {
-            let incoming = Query::select()
-                .expr(Expr::val(1))
-                .from_as(Alias::new("weft_item_edge"), Alias::new("e"))
-                .and_where(eq_col("e", "app_id", "i", "app_id"))
-                .and_where(eq_col("e", "workspace_id", "i", "workspace_id"))
-                .and_where(eq_col("e", "child_id", "i", "item_id"))
-                .and_where(col("e", "alive").eq(true))
-                .join_as(
-                    JoinType::InnerJoin,
-                    Alias::new("weft_item"),
-                    Alias::new("p"),
-                    Cond::all()
-                        .add(eq_col("p", "app_id", "e", "app_id"))
-                        .add(eq_col("p", "workspace_id", "e", "workspace_id"))
-                        .add(eq_col("p", "item_id", "e", "parent_id")),
-                )
-                .and_where(col("p", "alive").eq(true))
-                .to_owned();
-            query
-                .and_where(Expr::exists(incoming).not())
-                .and_where(col("i", "item_id").gt(after_id))
-                .order_by((Alias::new("i"), Alias::new("item_id")), Order::Asc);
+            query.and_where(col("i", "item_id").gt(after_id));
         }
-        let mut rows = db!(self.connection.query_all(&query))?;
-        let has_more = rows.len() > limit as usize;
-        rows.truncate(limit as usize);
-        let mut through = after.to_owned();
-        let mut entries = Vec::with_capacity(rows.len());
-        for row in rows {
-            let item = summary(&row)?;
-            let edge = if anchor.is_some() {
-                let id: String = row.try_get("", "edge_edge_id")?;
-                let position =
-                    loro::GraphPosition::try_from_bytes(row.try_get("", "edge_position")?)
-                        .map_err(|_| ItemError::Schema)?
-                        .to_string();
-                through = if ordered {
-                    ordered_cursor(key, anchor.ok_or(ItemError::InvalidPage)?, &position, &id)?
-                } else {
-                    encode_cursor(key, direction, anchor, &id)?
-                };
-                let properties: ItemProperties =
-                    serde_json::from_str(&row.try_get::<String>("", "edge_properties")?)
-                        .map_err(|_| ItemError::Schema)?;
-                crdt::properties_json(&properties)?;
-                Some(ItemEdge {
-                    id,
-                    parent: row.try_get("", "edge_parent_id")?,
-                    child: row.try_get("", "edge_child_id")?,
-                    name: row.try_get("", "edge_name")?,
-                    position,
-                    alive: true,
-                    visible: true,
-                    properties,
-                })
-            } else {
-                through = encode_cursor(key, direction, anchor, &item.id)?;
-                None
-            };
-            entries.push(ItemEntry { item, edge });
-        }
-        Ok(ItemList {
-            entries,
-            through,
-            has_more,
-        })
+        let rows = db!(self.connection.query_all(&query))?;
+        decode_list(rows, key, direction, anchor, after, limit)
     }
 
     pub async fn item_local_file(

@@ -123,6 +123,44 @@ impl TryFrom<pb::ItemKey> for GetItem {
         })
     }
 }
+pub fn children_window(value: ChildrenWindow) -> Result<pb::ChildrenWindowRequest, ConnectError> {
+    use pb::children_window_request::Anchor;
+    let anchor = match value.anchor {
+        ItemChildrenAnchor::Root { item_id } => Anchor::RootItemId(item_id),
+        ItemChildrenAnchor::Entry {
+            parent_id,
+            entry_id,
+        } => Anchor::Entry(Box::new(pb::ChildrenWindowEntry {
+            parent_id,
+            entry_id,
+            ..Default::default()
+        })),
+    };
+    Ok(pb::ChildrenWindowRequest {
+        space: Some(space(value.space)?).into(),
+        anchor: Some(anchor),
+        limit: value.limit,
+        ..Default::default()
+    })
+}
+impl TryFrom<pb::ChildrenWindowRequest> for ChildrenWindow {
+    type Error = ConnectError;
+    fn try_from(value: pb::ChildrenWindowRequest) -> Result<Self, Self::Error> {
+        use pb::children_window_request::Anchor;
+        let anchor = match value.anchor.ok_or_else(missing)? {
+            Anchor::RootItemId(item_id) => ItemChildrenAnchor::Root { item_id },
+            Anchor::Entry(entry) => ItemChildrenAnchor::Entry {
+                parent_id: entry.parent_id,
+                entry_id: entry.entry_id,
+            },
+        };
+        Ok(Self {
+            space: value.space.into_option().ok_or_else(missing)?.try_into()?,
+            anchor,
+            limit: value.limit,
+        })
+    }
+}
 pub fn list(value: ListItems) -> Result<pb::ListRequest, ConnectError> {
     Ok(pb::ListRequest {
         space: Some(space(value.space)?).into(),

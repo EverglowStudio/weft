@@ -1,0 +1,93 @@
+//! Inclusive windows use the anchor's current visibility and position in one SQL read.
+use super::*;
+
+impl Store {
+    /// Read at most `limit` children starting with the exact live anchor, inclusively.
+    /// The anchor and range share one SELECT; no CRDT, transaction or prior anchor read is used.
+    /// `through` resumes the existing exclusive `item_children` query after the last returned row.
+    pub async fn item_children_window(
+        &self,
+        space: &ItemSpaceKey,
+        anchor: &ItemChildrenAnchor,
+        limit: u32,
+    ) -> ItemResult<ItemList> {
+        validate_page(space, limit)?;
+        let parent = match anchor {
+            ItemChildrenAnchor::Root { item_id } => {
+                crdt::node_id(item_id)?;
+                None
+            }
+            ItemChildrenAnchor::Entry {
+                parent_id,
+                entry_id,
+            } => {
+                crdt::node_id(parent_id)?;
+                crdt::edge_id(entry_id)?;
+                Some(parent_id.as_str())
+            }
+        };
+        let mut query = list_query(space, "children", parent, limit);
+        match anchor {
+            ItemChildrenAnchor::Root { item_id } => {
+                query
+                    .join_as(
+                        JoinType::InnerJoin,
+                        Alias::new("weft_item"),
+                        Alias::new("b"),
+                        Cond::all()
+                            .add(eq_col("b", "app_id", "i", "app_id"))
+                            .add(eq_col("b", "workspace_id", "i", "workspace_id"))
+                            .add(col("b", "item_id").eq(item_id)),
+                    )
+                    .and_where(col("b", "alive").eq(true))
+                    .and_where(root_visible("b"))
+                    .and_where(col("i", "item_id").gte(col("b", "item_id")));
+            }
+            ItemChildrenAnchor::Entry {
+                parent_id,
+                entry_id,
+            } => {
+                query
+                    .join_as(
+                        JoinType::InnerJoin,
+                        Alias::new("weft_item_edge"),
+                        Alias::new("b"),
+                        Cond::all()
+                            .add(eq_col("b", "app_id", "e", "app_id"))
+                            .add(eq_col("b", "workspace_id", "e", "workspace_id"))
+                            .add(eq_col("b", "parent_id", "e", "parent_id"))
+                            .add(col("b", "parent_id").eq(parent_id))
+                            .add(col("b", "edge_id").eq(entry_id)),
+                    )
+                    .and_where(col("b", "alive").eq(true))
+                    .join_as(
+                        JoinType::InnerJoin,
+                        Alias::new("weft_item"),
+                        Alias::new("bc"),
+                        Cond::all()
+                            .add(eq_col("bc", "app_id", "b", "app_id"))
+                            .add(eq_col("bc", "workspace_id", "b", "workspace_id"))
+                            .add(eq_col("bc", "item_id", "b", "child_id")),
+                    )
+                    .and_where(col("bc", "alive").eq(true))
+                    .and_where(col("e", "position").gte(col("b", "position")))
+                    .cond_where(
+                        Cond::any()
+                            .add(col("e", "position").gt(col("b", "position")))
+                            .add(
+                                Cond::all()
+                                    .add(eq_col("e", "position", "b", "position"))
+                                    .add(col("e", "edge_sort").gte(col("b", "edge_sort"))),
+                            ),
+                    );
+            }
+        }
+        let rows = db!(self.connection.query_all(&query))?;
+        // Every visible anchor qualifies as the first output row. Only an empty successful
+        // query means it disappeared; execution and projection errors retain their types.
+        if rows.is_empty() {
+            return Err(ItemError::NotFound);
+        }
+        decode_list(rows, space, "children", parent, "", limit)
+    }
+}

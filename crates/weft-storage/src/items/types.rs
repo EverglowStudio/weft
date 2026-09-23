@@ -109,6 +109,13 @@ pub struct ItemEntry {
     pub edge: Option<ItemEdge>,
 }
 
+/// A live identity at the inclusive start of a children window, never a saved position.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ItemChildrenAnchor {
+    Root { item_id: String },
+    Entry { parent_id: String, entry_id: String },
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ItemList {
     pub entries: Vec<ItemEntry>,

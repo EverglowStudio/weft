@@ -57,6 +57,13 @@ pub struct ListItems {
     pub after: String,
     pub limit: u32,
 }
+/// Re-read a window from an exact live root or Entry identity, including that anchor.
+#[derive(Clone, Debug)]
+pub struct ChildrenWindow {
+    pub space: ItemSpaceKey,
+    pub anchor: ItemChildrenAnchor,
+    pub limit: u32,
+}
 #[derive(Clone, Debug)]
 pub struct PageItems {
     pub space: ItemSpaceKey,
@@ -197,6 +204,20 @@ impl ItemAccess {
         })
         .await
     }
+    pub(crate) async fn item_children_window(
+        &self,
+        request: ChildrenWindow,
+    ) -> Result<ItemList, ConnectError> {
+        self.submit(false, move |store| {
+            Box::pin(async move {
+                store
+                    .item_children_window(&request.space, &request.anchor, request.limit)
+                    .await
+                    .map_err(error)
+            })
+        })
+        .await
+    }
     pub(crate) async fn item_parents(&self, request: ListItems) -> Result<ItemList, ConnectError> {
         self.submit(false, move |store| {
             Box::pin(async move {
@@ -289,6 +310,7 @@ impl Owner {
     owner_method!(item_get, GetItem, Item);
     owner_method!(item_snapshot, GetItem, ItemSnapshot);
     owner_method!(item_children, ListItems, ItemList);
+    owner_method!(item_children_window, ChildrenWindow, ItemList);
     owner_method!(item_parents, ListItems, ItemList);
     owner_method!(item_state, ItemSpaceKey, ItemSpaceState);
     owner_method!(item_page, PageItems, ItemRawPage);
@@ -417,6 +439,13 @@ impl Client {
         ItemList,
         children_with_options,
         list
+    );
+    client_method!(
+        item_children_window,
+        ChildrenWindow,
+        ItemList,
+        children_window_with_options,
+        children_window
     );
     client_method!(
         item_parents,
@@ -630,6 +659,12 @@ impl pb::ItemService for Handler {
     handler_method!(get, pb::ItemKey, pb::Item, item_get);
     handler_method!(snapshot, pb::ItemKey, pb::ItemSnapshot, item_snapshot);
     handler_method!(children, pb::ListRequest, pb::ItemList, item_children);
+    handler_method!(
+        children_window,
+        pb::ChildrenWindowRequest,
+        pb::ItemList,
+        item_children_window
+    );
     handler_method!(parents, pb::ListRequest, pb::ItemList, item_parents);
     handler_method!(state, pb::ItemSpaceKey, pb::SpaceState, item_state);
     handler_method!(page, pb::PageRequest, pb::RawPage, item_page);
