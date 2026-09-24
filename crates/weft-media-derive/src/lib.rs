@@ -10,6 +10,7 @@ mod run;
 mod scratch;
 mod types;
 mod video;
+mod video_probe;
 mod work;
 
 pub use error::{Error, Result};
@@ -18,6 +19,7 @@ pub use process::{ToolPaths, inspect_tools};
 pub use provider::{MediaDerive, WorkerConfig};
 pub use run::{DerivationOutcome, DerivationRun, ReadyDerivation, start, start_image};
 pub use types::*;
+pub use video_probe::{VideoProbeRun, start_video_probe};
 
 pub const PLUGIN_ID: &str = "weft.media-derive";
 pub const ARTIFACT: &str = env!("WEFT_MEDIA_DERIVE_ARTIFACT");

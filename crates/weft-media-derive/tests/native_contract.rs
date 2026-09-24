@@ -1,5 +1,6 @@
 #![cfg(unix)]
 mod support;
+mod video_probe;
 use std::{path::PathBuf, time::Duration};
 use support::*;
 use weft_media_derive::*;

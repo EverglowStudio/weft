@@ -250,6 +250,72 @@ impl Scratch {
         Ok(())
     }
 
+    pub fn inspect_video(
+        &self,
+        request: &crate::video_probe::ProbeRequest,
+        stop: &Stop,
+    ) -> Result<crate::VideoSourceInfo> {
+        stop.check()?;
+        let encoded = request.canonical()?;
+        process::verify_tools(&self.tools, &request.tools, stop)?;
+        if self.cache_usage()?.0 >= MAX_CANDIDATES {
+            return Err(Error::Capacity);
+        }
+        let mut hash = blake3::Hasher::new_derive_key("weft.media.derive.video-probe.v1");
+        hash.update(encoded.as_bytes());
+        let partial = self
+            .root
+            .join(format!("{}.partial", hash.finalize().to_hex()));
+        fs::create_dir(&partial)?;
+        let result = (|| {
+            let input = partial.join("input");
+            self.copy_source(&request.source, &input, stop)
+                .map_err(probe_source_error)?;
+            let lock = self.lock()?;
+            let streams = crate::video::inspect(&self.tools, &lock, &partial, stop)?;
+            if process::file_hash(&input, MAX_SOURCE_BYTES, stop)? != request.source.hash {
+                return Err(Error::Changed);
+            }
+            // Re-read the original CAS as well as the copy; a replaced/corrupt
+            // source during probing must not be hidden by the private input.
+            self.verify_probe_source(&request.source, stop)
+                .map_err(probe_source_error)?;
+            process::verify_tools(&self.tools, &request.tools, stop)?;
+            stop.check()?;
+            Ok(crate::VideoSourceInfo {
+                source: request.source.clone(),
+                tools: request.tools.clone(),
+                streams,
+            })
+        })();
+        let cleanup = fs::remove_dir_all(&partial)
+            .and_then(|_| File::open(&self.root)?.sync_all())
+            .map_err(Error::from);
+        crate::run::combine(result, cleanup)
+    }
+
+    fn verify_probe_source(&self, source: &CasSource, stop: &Stop) -> Result<()> {
+        let mut reader = self.cas.open_reader(&source.hash)?;
+        if reader.manifest().size != source.size {
+            return Err(Error::Changed);
+        }
+        let mut hash = blake3::Hasher::new();
+        let mut offset = 0;
+        while offset < source.size {
+            stop.check()?;
+            let bytes = reader.read_at(offset, source.size)?;
+            if bytes.is_empty() {
+                return Err(Error::Changed);
+            }
+            hash.update(&bytes);
+            offset += bytes.len() as u64;
+        }
+        if offset != source.size || hash.finalize().to_hex().as_str() != source.hash {
+            return Err(Error::Changed);
+        }
+        Ok(())
+    }
+
     fn generate(
         &self,
         request: &DerivationRequest,
@@ -371,6 +437,25 @@ impl Scratch {
         File::open(&self.root)?.sync_all()?;
         self.lock.lock().expect("media scratch lock").take();
         Ok(())
+    }
+}
+
+fn probe_source_error(error: Error) -> Error {
+    use weft_core::files::FileError;
+    match &error {
+        Error::Cas(source) => match source.as_ref() {
+            FileError::Invalid(_) | FileError::Integrity(_) => Error::Changed,
+            FileError::Io(io)
+                if matches!(
+                    io.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                Error::Changed
+            }
+            _ => error,
+        },
+        _ => error,
     }
 }
 

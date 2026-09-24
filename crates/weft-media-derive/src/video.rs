@@ -1,5 +1,6 @@
 use crate::{
     Container, DerivationRequest, Error, MAX_INPUT_PIXELS, Operation, Preset, Result,
+    VideoStreamInfo, VideoStreamKind,
     process::{self, Directory, ToolPaths},
     work::Stop,
 };
@@ -102,6 +103,72 @@ fn probe(
         }
     }
     Ok(value)
+}
+
+pub(crate) fn inspect(
+    tools: &ToolPaths,
+    lock: &File,
+    directory: &Path,
+    stop: &Stop,
+) -> Result<Vec<VideoStreamInfo>> {
+    stream_facts(probe(tools, lock, directory, "input", false, stop)?)
+}
+
+fn stream_facts(probe: Probe) -> Result<Vec<VideoStreamInfo>> {
+    let streams = probe
+        .streams
+        .into_iter()
+        .map(|stream| {
+            Ok(VideoStreamInfo {
+                index: stream.index,
+                kind: match stream.codec_type.as_str() {
+                    "video" => VideoStreamKind::Video,
+                    "audio" => VideoStreamKind::Audio,
+                    "subtitle" => VideoStreamKind::Subtitle,
+                    _ => VideoStreamKind::Other,
+                },
+                codec: stream.codec_name,
+                time_base: stream.time_base,
+                width: stream.width,
+                height: stream.height,
+                sample_rate: stream
+                    .sample_rate
+                    .map(|value| {
+                        value
+                            .parse()
+                            .map_err(|_| Error::Media("stream sample rate"))
+                    })
+                    .transpose()?,
+                channels: stream.channels,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    validate_streams(&streams)?;
+    Ok(streams)
+}
+
+pub(crate) fn validate_streams(streams: &[VideoStreamInfo]) -> Result<()> {
+    if streams.is_empty() || streams.len() > 128 {
+        return Err(Error::Capacity);
+    }
+    let mut indices = std::collections::BTreeSet::new();
+    for stream in streams {
+        if !indices.insert(stream.index) || stream.codec.is_empty() || stream.codec.contains('\0') {
+            return Err(Error::Media("stream identity"));
+        }
+        time_base(&stream.time_base)?;
+        if stream.kind == VideoStreamKind::Video {
+            match (stream.width, stream.height) {
+                (Some(width), Some(height)) if width > 0 && height > 0 => {
+                    if u64::from(width) * u64::from(height) > MAX_INPUT_PIXELS {
+                        return Err(Error::Capacity);
+                    }
+                }
+                _ => return Err(Error::Media("missing video dimensions")),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn input_args() -> Vec<String> {
@@ -574,5 +641,65 @@ fn time_with_tolerance(
             }
         }
         _ => Err(Error::Media("packet timestamp availability changed")),
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    #[test]
+    fn facts_keep_actual_sparse_indices_kinds_and_optional_properties() {
+        let probe: Probe = serde_json::from_value(serde_json::json!({"streams": [
+            {"index": 9, "codec_name": "h264", "codec_type": "video", "time_base": "1/90000", "width": 1920, "height": 1080},
+            {"index": 3, "codec_name": "aac", "codec_type": "audio", "time_base": "1/48000", "sample_rate": "48000", "channels": 2},
+            {"index": 17, "codec_name": "subrip", "codec_type": "subtitle", "time_base": "1/1000"},
+            {"index": 4, "codec_name": "bin_data", "codec_type": "data", "time_base": "1/1000"}
+        ]})).unwrap();
+        let facts = stream_facts(probe).unwrap();
+        assert_eq!(
+            facts.iter().map(|stream| stream.index).collect::<Vec<_>>(),
+            [9, 3, 17, 4]
+        );
+        assert_eq!(
+            facts.iter().map(|stream| stream.kind).collect::<Vec<_>>(),
+            [
+                VideoStreamKind::Video,
+                VideoStreamKind::Audio,
+                VideoStreamKind::Subtitle,
+                VideoStreamKind::Other
+            ]
+        );
+        assert_eq!((facts[0].width, facts[0].height), (Some(1920), Some(1080)));
+        assert_eq!(facts[0].codec, "h264");
+        assert_eq!(facts[0].time_base, "1/90000");
+        assert_eq!(facts[0].sample_rate, None);
+        assert_eq!(
+            (facts[1].sample_rate, facts[1].channels),
+            (Some(48000), Some(2))
+        );
+        assert_eq!((facts[1].width, facts[1].height), (None, None));
+        assert_eq!(facts[2].codec, "subrip");
+        assert_eq!(facts[3].channels, None);
+        let mut duplicate = facts.clone();
+        duplicate[1].index = duplicate[0].index;
+        assert!(matches!(
+            validate_streams(&duplicate),
+            Err(Error::Media("stream identity"))
+        ));
+        let mut invalid = facts;
+        invalid[0].time_base = "0/0".into();
+        assert!(validate_streams(&invalid).is_err());
+    }
+
+    #[test]
+    fn invalid_sample_rate_is_rejected_without_inventing_audio_facts() {
+        let probe: Probe = serde_json::from_value(serde_json::json!({"streams": [
+            {"index": 7, "codec_name": "aac", "codec_type": "audio", "time_base": "1/48000", "sample_rate": "unknown"}
+        ]})).unwrap();
+        assert!(matches!(
+            stream_facts(probe),
+            Err(Error::Media("stream sample rate"))
+        ));
     }
 }

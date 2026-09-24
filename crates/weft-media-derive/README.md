@@ -33,6 +33,34 @@ The modules have separate responsibilities: `types` owns canonical parameters;
 SDK trait; `run` owns P12 plus the extra provider cleanup barrier. The executable
 in this crate is the only additional process entry point.
 
+`start_video_probe(source: CasSource, tools: ToolIdentity, config: WorkerConfig,
+executable: PathBuf) -> Result<VideoProbeRun>` is the read-only CAS stream entry
+point. Its `wait(&self)` and `cancel_and_wait(&self)` both return
+`Result<VideoSourceInfo>`. The clonable handle retains one owned completion:
+dropping observers detaches accepted work, and repeated waits retain its result.
+Call cancellation joins the same registration/resolve future, SDK finish,
+provider/Work close, successful unforced worker reap, and Host close. Earlier
+failures survive alongside any cleanup failures.
+
+`VideoSourceInfo { source, tools, streams }` preserves the verified content
+identity (`source.version == source.hash`) and the pinned `ToolIdentity::Ffmpeg`.
+Each `VideoStreamInfo` returns the actual `index`, `kind` (`Video`, `Audio`,
+`Subtitle`, `Other`), `codec`, `time_base`, and optional `width`, `height`,
+`sample_rate`, `channels`. Indices are not list positions; no stream selection
+or sorting is implicit. The independent worker reuses the existing file-only
+FFprobe recipe with packets disabled, verifies tools before/after, and verifies
+the scratch input and original CAS again before returning. The existing 4 KiB
+fact transport ceiling applies to the **complete** result, including identities;
+oversized facts return `Capacity`, never a truncated list.
+
+Probe shares the same single `RUNNING` permit as `start`/`start_image`; it adds
+no queue, P12 submission, generated media, Ready receipt, or CAS writes. Ordinary
+`start` keeps its existing Completed/compacted fast paths and observable behavior.
+This probe addition and its direct contract sources are source-only preparation;
+they have not been compiled or executed. Central validation must run the probe
+unit contracts and the `video_probe` cases in `native_contract` with real tools
+and the existing M02 corpus; historical M10 results do not validate this API.
+
 ```rust,ignore
 DerivationRequest {
     recipe_version: 1,
@@ -242,7 +270,7 @@ PNG's transport format. No M08/M09 source or FFI is changed here.
 
 | Bound | Enforcement |
 | --- | --- |
-| Execution/admission | One `start` helper run per host process, one actual provider disk/tool operation, two admitted SDK callers. Capacity rejects excess callers; durable Pending work remains in P12. No additional waiting scheduler. |
+| Execution/admission | One shared `start`/`start_image`/`start_video_probe` run per host process, one actual provider disk/tool operation, two admitted SDK callers. Capacity rejects excess callers; durable Pending work remains in P12. No additional waiting scheduler. |
 | Source/output | CAS source at most 512 MiB; image input at most 67,108,864 pixels; PNG edge at most 2048 and output at most 8 MiB; video output at most 128 MiB. Final output files also use `RLIMIT_FSIZE`. |
 | Scratch reuse | At most eight complete candidates and 256 MiB total, reserving the request's full output budget plus a bounded report. No LRU eviction while a target is pinned. Per-attempt workspace limit 1792 MiB is checked every 10 ms; intermediate files have a 768 MiB per-file limit. This polling budget is not a hard filesystem quota. Unlinked library scratch and filesystem overhead are not a measured disk maximum. |
 | CPU/deadlines | FFmpeg codec/filter threads and libvips concurrency set to two; tool CPU rlimit 180 seconds; each owned operation's wall deadline 180 seconds, checked between reads and while supervising children. Cancellation joins blocking OS I/O; it cannot promise a deadline for a stalled kernel filesystem call. |

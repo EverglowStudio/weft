@@ -11,6 +11,7 @@ fn main() {
         "src/scratch.rs",
         "src/image.rs",
         "src/video.rs",
+        "src/video_probe.rs",
         "src/provider.rs",
         "src/main.rs",
         "src/run.rs",

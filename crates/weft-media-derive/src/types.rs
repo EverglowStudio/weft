@@ -23,6 +23,39 @@ pub struct CasSource {
     pub version: String,
 }
 
+/// Complete stream facts from one verified CAS source and pinned video tools.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VideoSourceInfo {
+    /// Content identity; version must equal the actual CAS hash.
+    pub source: CasSource,
+    pub tools: ToolIdentity,
+    pub streams: Vec<VideoStreamInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VideoStreamInfo {
+    /// The actual container stream index, never the position in this list.
+    pub index: u32,
+    pub kind: VideoStreamKind,
+    pub codec: String,
+    pub time_base: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub sample_rate: Option<u32>,
+    pub channels: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoStreamKind {
+    Video,
+    Audio,
+    Subtitle,
+    Other,
+}
+
 /// Facts from the verified CAS bytes and the real frame-zero image header.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

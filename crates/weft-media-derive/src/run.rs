@@ -17,7 +17,7 @@ use weft_storage::items::ItemFile;
 
 /// Fixed media-worker concurrency in one native host. Pending work remains in
 /// P12; this helper has no second scheduler, waiting queue or retry policy.
-static RUNNING: Semaphore = Semaphore::const_new(1);
+pub(crate) static RUNNING: Semaphore = Semaphore::const_new(1);
 
 #[derive(Clone, Debug)]
 pub struct ReadyDerivation {
@@ -246,21 +246,7 @@ fn start_mode(
                 .map_err(Error::from);
             result = combine(result, settled);
         }
-        let reaped = if registered {
-            match host.remove(PLUGIN_ID).await {
-                Ok(report)
-                    if !report.forced && report.status.is_some_and(|status| status.success()) =>
-                {
-                    Ok(())
-                }
-                Ok(_) => Err(Error::Media("provider did not confirm successful cleanup")),
-                Err(error) => Err(error.into()),
-            }
-        } else {
-            Ok(())
-        };
-        let closed = host.close().await.map_err(Error::from);
-        combine(result, combine(reaped, closed))
+        combine(result, finish_worker(&host, registered).await)
     });
     Ok(DerivationRun {
         cancel,
@@ -270,7 +256,25 @@ fn start_mode(
     })
 }
 
-fn combine<T>(result: Result<T>, cleanup: Result<()>) -> Result<T> {
+pub(crate) async fn finish_worker(host: &Host, registered: bool) -> Result<()> {
+    let reaped = if registered {
+        match host.remove(PLUGIN_ID).await {
+            Ok(report)
+                if !report.forced && report.status.is_some_and(|status| status.success()) =>
+            {
+                Ok(())
+            }
+            Ok(_) => Err(Error::Media("provider did not confirm successful cleanup")),
+            Err(error) => Err(error.into()),
+        }
+    } else {
+        Ok(())
+    };
+    let closed = host.close().await.map_err(Error::from);
+    combine(reaped, closed)
+}
+
+pub(crate) fn combine<T>(result: Result<T>, cleanup: Result<()>) -> Result<T> {
     match (result, cleanup) {
         (Ok(value), Ok(())) => Ok(value),
         (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
