@@ -14,6 +14,9 @@ use sea_orm::{
 use serde::Serialize;
 use std::{collections::BTreeSet, io::Write};
 
+mod recovery_offsets;
+use recovery_offsets::RecoveryOffsets;
+
 pub(super) fn bounded_json<T: Serialize + ?Sized>(value: &T, max: usize) -> ItemResult<Vec<u8>> {
     struct Bounded {
         bytes: Vec<u8>,
@@ -224,7 +227,7 @@ pub(super) async fn put_chunk(
     key: &ItemSpaceKey,
     row: &mut super::entities::space::Model,
     c: &ItemFragmentChunk,
-) -> ItemResult<bool> {
+) -> ItemResult<(operation::Model, bool)> {
     validate_chunk(c)?;
     let op = ensure_operation(tx, key, row, &c.batch_id).await?;
     if op.manifest.is_some() {
@@ -271,7 +274,7 @@ pub(super) async fn put_chunk(
         if old.raw != c.bytes {
             return Err(ItemError::Conflict);
         }
-        return Ok(true);
+        return Ok((op, true));
     }
     row.raw_bytes = row
         .raw_bytes
@@ -288,7 +291,7 @@ pub(super) async fn put_chunk(
         raw: Set(c.bytes.clone())
     })
     .exec_without_returning(tx))?;
-    Ok(false)
+    Ok((op, false))
 }
 async fn offsets(
     tx: &DatabaseTransaction,
@@ -315,8 +318,20 @@ pub(super) async fn assemble(
     key: &ItemSpaceKey,
     m: &ItemManifest,
 ) -> ItemResult<Option<Vec<Vec<u8>>>> {
+    assemble_with_offsets(tx, key, m, None).await
+}
+async fn assemble_with_offsets(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+    m: &ItemManifest,
+    mut prefetched: Option<&mut RecoveryOffsets>,
+) -> ItemResult<Option<Vec<Vec<u8>>>> {
     for part in &m.parts {
-        if !offsets(tx, key, &m.batch_id, part).await?.is_empty() {
+        let missing = match prefetched.as_deref_mut() {
+            Some(facts) => facts.missing(tx, key, &m.batch_id, part).await?,
+            None => offsets(tx, key, &m.batch_id, part).await?,
+        };
+        if !missing.is_empty() {
             return Ok(None);
         }
     }
@@ -382,17 +397,14 @@ async fn missing_dependencies(
         .collect())
 }
 impl Store {
-    async fn try_item_operation(
+    async fn attempt_item_operation(
         &self,
         tx: &DatabaseTransaction,
         key: &ItemSpaceKey,
         row: &mut super::entities::space::Model,
-        batch: &str,
+        mut op: operation::Model,
+        mut prefetched: Option<&mut RecoveryOffsets>,
     ) -> ItemResult<Vec<Committed>> {
-        let mut op = db!(persistence::operations(key)
-            .filter(operation::Column::BatchId.eq(batch))
-            .one(tx))?
-        .ok_or(ItemError::Schema)?;
         if op.applied || op.manifest.is_none() {
             return Ok(vec![]);
         }
@@ -401,7 +413,8 @@ impl Store {
         // not repeatedly assemble eight MiB parts while an older writer prefix is missing.
         let mut verified = None;
         if !op.durable {
-            let Some(parts) = assemble(tx, key, &m).await? else {
+            let Some(parts) = assemble_with_offsets(tx, key, &m, prefetched.as_deref_mut()).await?
+            else {
                 return Ok(vec![]);
             };
             verified = Some(parts);
@@ -420,7 +433,9 @@ impl Store {
         }
         let parts = match verified {
             Some(parts) => parts,
-            None => assemble(tx, key, &m).await?.ok_or(ItemError::Schema)?,
+            None => assemble_with_offsets(tx, key, &m, prefetched)
+                .await?
+                .ok_or(ItemError::Schema)?,
         };
         let peer = row.peer_id.parse().map_err(|_| ItemError::Schema)?;
         let mut candidates = Candidates::new();
@@ -494,11 +509,43 @@ impl Store {
                 .all(tx))?;
             ids.extend(wrap);
         }
-        for id in ids {
-            let values = self.try_item_operation(tx, key, row, &id).await?;
+        // At most four legal manifests (4 MiB) accompany the selected ID headers.
+        for batch in ids.chunks(4) {
+            let operations = db!(persistence::operations(key)
+                .filter(operation::Column::BatchId.is_in(batch.iter().cloned()))
+                .all(tx))?;
+            self.recovery_batch(tx, key, row, batch, operations).await?;
+        }
+        Ok(())
+    }
+    async fn recovery_batch(
+        &self,
+        tx: &DatabaseTransaction,
+        key: &ItemSpaceKey,
+        row: &mut super::entities::space::Model,
+        batch: &[String],
+        mut operations: Vec<operation::Model>,
+    ) -> ItemResult<()> {
+        let mut prefetched = RecoveryOffsets::new(batch, &operations);
+        // Keep the selected order, including wrap. Each attempt reads current
+        // version, dependencies and shards after the preceding attempt.
+        for id in batch {
+            let index = operations
+                .iter()
+                .position(|op| &op.batch_id == id)
+                .ok_or(ItemError::Schema)?;
+            let values = self
+                .attempt_item_operation(
+                    tx,
+                    key,
+                    row,
+                    operations.swap_remove(index),
+                    Some(&mut prefetched),
+                )
+                .await?;
             // No candidate survives the next attempt. SQL is the recovery checkpoint.
             drop(values);
-            row.recover_after = id;
+            row.recover_after = id.clone();
         }
         Ok(())
     }
@@ -512,8 +559,8 @@ impl Store {
             let mut row = persistence::lock_space(&tx, key).await?;
             if row.pending > 0 {
                 self.recovery_round(&tx, key, &mut row, limit).await?;
+                persistence::save(&tx, &row).await?;
             }
-            persistence::save(&tx, &row).await?;
             Ok((persistence::state(&row)?, vec![]))
         }
         .await;
@@ -528,9 +575,9 @@ impl Store {
         let tx = persistence::begin(self).await?;
         let result = async {
             let mut row = persistence::lock_space(&tx, key).await?;
-            let (_, duplicate) = stage_manifest(&tx, key, &mut row, m).await?;
+            let (op, duplicate) = stage_manifest(&tx, key, &mut row, m).await?;
             let committed = self
-                .try_item_operation(&tx, key, &mut row, &m.batch_id)
+                .attempt_item_operation(&tx, key, &mut row, op, None)
                 .await?;
             drop(committed);
             // One targeted attempt plus a bounded fair pass, independent of journal order.
@@ -562,9 +609,9 @@ impl Store {
         let tx = persistence::begin(self).await?;
         let result = async {
             let mut row = persistence::lock_space(&tx, key).await?;
-            let duplicate = put_chunk(&tx, key, &mut row, c).await?;
+            let (op, duplicate) = put_chunk(&tx, key, &mut row, c).await?;
             let committed = self
-                .try_item_operation(&tx, key, &mut row, &c.batch_id)
+                .attempt_item_operation(&tx, key, &mut row, op, None)
                 .await?;
             drop(committed);
             self.recovery_round(&tx, key, &mut row, MAX_ITEM_RECOVERY_OPERATIONS)

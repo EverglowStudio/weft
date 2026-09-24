@@ -26,3 +26,6 @@ mod tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod transport_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod idle_state_contracts;

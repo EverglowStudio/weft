@@ -1,6 +1,9 @@
 use super::*;
 use crate::{Store, repository::db};
-use sea_orm::{ColumnTrait, QueryFilter, QuerySelect};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder,
+    QuerySelect,
+};
 
 fn key() -> ItemSpaceKey {
     ItemSpaceKey {
@@ -248,4 +251,262 @@ async fn allocation_counts_tombstones_and_local_edits_project_only_changed_ident
     assert!(stats.candidate_peak_docs <= 8);
     assert!(stats.candidate_peak_encoded_bytes <= MAX_ITEM_ASSEMBLY_BYTES);
     store.close().await.unwrap();
+}
+
+async fn stage_from(
+    source: &Store,
+    target: &Store,
+    key: &ItemSpaceKey,
+    manifest: &ItemManifest,
+    source_batch: &str,
+) {
+    let tx = persistence::begin(target).await.unwrap();
+    let mut row = persistence::lock_space(&tx, key).await.unwrap();
+    transport::stage_manifest(&tx, key, &mut row, manifest)
+        .await
+        .unwrap();
+    for part in &manifest.parts {
+        for offset in (0..part.bytes).step_by(MAX_ITEM_FRAGMENT_CHUNK_BYTES) {
+            let mut chunk = source
+                .item_fragment(key, source_batch, &part.doc_id, offset)
+                .await
+                .unwrap()
+                .unwrap();
+            chunk.batch_id = manifest.batch_id.clone();
+            transport::put_chunk(&tx, key, &mut row, &chunk)
+                .await
+                .unwrap();
+        }
+    }
+    persistence::save(&tx, &row).await.unwrap();
+    db!(tx.commit()).unwrap();
+}
+
+async fn stage_title_updates(
+    target: &Store,
+    key: &ItemSpaceKey,
+    ids: &[usize],
+) -> (String, Vec<ItemManifest>) {
+    let source = Store::open("sqlite::memory:").await.unwrap();
+    let seed = manifest(&source, key).await;
+    let item = seed.created_items["one"].clone();
+    stage_from(&source, target, key, &seed, &seed.batch_id).await;
+    assert_eq!(target.item_recover(key, 1).await.unwrap().pending, 0);
+    let mut previous_source = seed.batch_id.clone();
+    let mut previous_target = seed.batch_id.clone();
+    let mut updates = Vec::new();
+    for (index, id) in ids.iter().enumerate() {
+        let title = format!("title-{index}");
+        let made = source
+            .item_mutate(
+                key,
+                &title,
+                None,
+                &[ItemMutation::SetTitle {
+                    item: ItemRef::Id(item.clone()),
+                    title: title.clone(),
+                }],
+            )
+            .await
+            .unwrap();
+        let mut update = source
+            .item_manifest(key, &made.receipt.batch_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(update.created_items.is_empty() && update.created_edges.is_empty());
+        assert_eq!(update.dependencies, [previous_source.clone()]);
+        assert_eq!(update.parts.len(), 1);
+        assert_eq!(update.parts[0].doc_id, seed.parts[0].doc_id);
+        // Title-only updates do not embed their batch ID in the Loro bytes.
+        // Relabel the transport chain to exercise deterministic selected-key order.
+        previous_source = update.batch_id.clone();
+        update.batch_id = format!("00000000-0000-0000-0000-{id:012x}");
+        update.dependencies = vec![previous_target];
+        previous_target = update.batch_id.clone();
+        stage_from(&source, target, key, &update, &previous_source).await;
+        updates.push(update);
+    }
+    source.close().await.unwrap();
+    (item, updates)
+}
+
+async fn stored_space(store: &Store, key: &ItemSpaceKey) -> entities::space::Model {
+    db!(
+        entities::space::Entity::find_by_id((key.app_id.clone(), key.workspace_id.clone()))
+            .one(store.connection())
+    )
+    .unwrap()
+    .unwrap()
+}
+
+#[tokio::test]
+async fn recovery_prefetch_uses_current_dependencies_and_shard_in_selected_order() {
+    let target = Store::open("sqlite::memory:").await.unwrap();
+    let key = key();
+    let (item, updates) = stage_title_updates(&target, &key, &[4, 1]).await;
+    let tx = persistence::begin(&target).await.unwrap();
+    let mut row = persistence::lock_space(&tx, &key).await.unwrap();
+    row.recover_after = updates[1].batch_id.clone();
+    persistence::save(&tx, &row).await.unwrap();
+    db!(tx.commit()).unwrap();
+
+    // One prefetch contains [4, 1], crossing wrap; batch 1 depends on batch 4.
+    let state = target.item_recover(&key, 2).await.unwrap();
+    assert_eq!(state.pending, 0);
+    assert_eq!(state.item_count, 1);
+    assert_eq!(state.change_head, 3);
+    assert_eq!(state.applied_version, [updates[1].writer.clone()]);
+    assert_eq!(
+        target
+            .item_get(&key, &item)
+            .await
+            .unwrap()
+            .unwrap()
+            .summary
+            .title,
+        "title-1"
+    );
+    let changes = target
+        .item_changes(&key, Some(&state.epoch), 1, 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        changes
+            .entries
+            .iter()
+            .map(|entry| &entry.batch_id)
+            .collect::<Vec<_>>(),
+        updates
+            .iter()
+            .map(|update| &update.batch_id)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        stored_space(&target, &key).await.recover_after,
+        updates[1].batch_id
+    );
+    target.close().await.unwrap();
+}
+
+mod offsets_prefetch;
+
+#[tokio::test]
+async fn recovery_prefetch_keeps_slot_limit_across_batches_and_wrap() {
+    let target = Store::open("sqlite::memory:").await.unwrap();
+    let key = key();
+    let (item, updates) = stage_title_updates(&target, &key, &[3, 5, 6, 1, 2]).await;
+    let tx = persistence::begin(&target).await.unwrap();
+    let mut row = persistence::lock_space(&tx, &key).await.unwrap();
+    let blocked = blocked(&key, 4);
+    transport::stage_manifest(&tx, &key, &mut row, &blocked)
+        .await
+        .unwrap();
+    row.recover_after = updates[4].batch_id.clone();
+    persistence::save(&tx, &row).await.unwrap();
+    db!(tx.commit()).unwrap();
+
+    // [3, blocked 4, 5, 6] is one prefetch; wrapped 1 is the fifth slot.
+    let first = target.item_recover(&key, 5).await.unwrap();
+    assert_eq!(first.pending, 2);
+    assert_eq!(first.change_head, 5);
+    assert_eq!(first.applied_version, [updates[3].writer.clone()]);
+    assert_eq!(
+        stored_space(&target, &key).await.recover_after,
+        updates[3].batch_id
+    );
+    assert_eq!(
+        target
+            .item_get(&key, &item)
+            .await
+            .unwrap()
+            .unwrap()
+            .summary
+            .title,
+        "title-3"
+    );
+    let second = target.item_recover(&key, 1).await.unwrap();
+    assert_eq!(second.pending, 1);
+    assert_eq!(second.change_head, 6);
+    assert_eq!(second.applied_version, [updates[4].writer.clone()]);
+    assert_eq!(
+        stored_space(&target, &key).await.recover_after,
+        updates[4].batch_id
+    );
+    assert_eq!(
+        target
+            .item_get(&key, &item)
+            .await
+            .unwrap()
+            .unwrap()
+            .summary
+            .title,
+        "title-4"
+    );
+    assert_eq!(target.item_recover(&key, 1).await.unwrap(), second);
+    assert_eq!(
+        stored_space(&target, &key).await.recover_after,
+        blocked.batch_id
+    );
+    target.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn recovery_prefetch_later_error_rolls_back_the_entire_transaction() {
+    use entities::operation;
+
+    let target = Store::open("sqlite::memory:").await.unwrap();
+    let key = key();
+    let (item, updates) = stage_title_updates(&target, &key, &[1, 2]).await;
+    let tx = persistence::begin(&target).await.unwrap();
+    let mut row = persistence::lock_space(&tx, &key).await.unwrap();
+    row.recover_after.clear();
+    persistence::save(&tx, &row).await.unwrap();
+    let mut op = db!(persistence::operations(&key)
+        .filter(operation::Column::BatchId.eq(&updates[1].batch_id))
+        .one(&tx))
+    .unwrap()
+    .unwrap();
+    let mut invalid = persistence::manifest(&op).unwrap();
+    // The later operation can reach this identity error only after the earlier
+    // operation has satisfied its version/dependency and updated the same shard.
+    invalid
+        .created_items
+        .insert("missing".into(), uuid::Uuid::new_v4().to_string());
+    let bytes = transport::bounded_json(&invalid, MAX_ITEM_MANIFEST_BYTES).unwrap();
+    op.manifest_bytes = bytes.len() as i32;
+    op.manifest = Some(bytes);
+    db!(operation::Entity::update(op.into_active_model().reset_all()).exec_without_returning(&tx))
+        .unwrap();
+    db!(tx.commit()).unwrap();
+
+    let before = stored_space(&target, &key).await;
+    let operations = persistence::operations(&key).order_by_asc(operation::Column::BatchId);
+    let operations_before = db!(operations.clone().all(target.connection())).unwrap();
+    let shards_before = db!(persistence::shards(&key).all(target.connection())).unwrap();
+    let item_before = target.item_get(&key, &item).await.unwrap();
+    assert_eq!(
+        target.item_recover(&key, 2).await,
+        Err(ItemError::InvalidBatch)
+    );
+    assert_eq!(stored_space(&target, &key).await, before);
+    assert_eq!(
+        db!(operations.all(target.connection())).unwrap(),
+        operations_before
+    );
+    assert_eq!(
+        db!(persistence::shards(&key).all(target.connection())).unwrap(),
+        shards_before
+    );
+    assert_eq!(target.item_get(&key, &item).await.unwrap(), item_before);
+    assert_eq!(
+        target
+            .item_changes(&key, None, 0, 3)
+            .await
+            .unwrap()
+            .entries
+            .len(),
+        1
+    );
+    target.close().await.unwrap();
 }

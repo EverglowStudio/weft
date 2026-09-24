@@ -14,6 +14,8 @@ const ROUND_DEPENDENCIES: usize = 16;
 enum SyncClient {
     Local(ItemAccess),
     Remote(Client),
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    Observed(causal_contracts::Observed),
 }
 macro_rules! dispatch {
     ($name:ident, $request:ty, $response:ty) => {
@@ -21,6 +23,8 @@ macro_rules! dispatch {
             match self {
                 Self::Local(v) => v.$name(request).await,
                 Self::Remote(v) => v.$name(request).await,
+                #[cfg(all(test, not(target_arch = "wasm32")))]
+                Self::Observed(v) => v.$name(request).await,
             }
         }
     };
@@ -216,6 +220,13 @@ fn validate_page(
     Ok(())
 }
 
+fn prefix(version: &[ItemPeerVersion], peer_id: u64) -> u32 {
+    version
+        .iter()
+        .find(|v| v.peer_id == peer_id)
+        .map_or(0, |v| v.counter)
+}
+
 async fn copy_manifests(
     source: &SyncClient,
     destination: &SyncClient,
@@ -223,6 +234,7 @@ async fn copy_manifests(
     target: &ItemSpaceState,
     cursor: &mut Cursor,
     publish: &watch::Sender<PeerStatus>,
+    chunks: &mut usize,
 ) -> Result<bool, ConnectError> {
     if cursor.through == state.head {
         return Ok(false);
@@ -236,7 +248,13 @@ async fn copy_manifests(
         })
         .await?;
     validate_page(state, cursor.through, &page)?;
+    let mut early = true;
     for entry in page.entries {
+        // Retain only bounded metadata across the manifest call, never raw parts.
+        let parts = entry.manifest.parts.clone();
+        let writer = entry.manifest.writer.clone();
+        let base = entry.manifest.base_version.clone();
+        let source_applied = prefix(&page.state.applied_version, writer.peer_id) >= writer.counter;
         let ack = destination
             .item_receive_manifest(ReceiveItemManifest {
                 space: state.key.clone(),
@@ -248,6 +266,36 @@ async fn copy_manifests(
         // Only a verified successful SQL acceptance moves this optimization cursor.
         // An absent ACK replays the manifest; block progress lives in the inbox.
         cursor.through = entry.sequence;
+        let receipt = &ack.receipts[0];
+        early &= ack.state.pending <= u32::from(!receipt.applied);
+        if early
+            && !receipt.duplicate
+            && !receipt.durable
+            && !receipt.applied
+            && source_applied
+            && ack.state.pending == 1
+            && prefix(&ack.state.applied_version, writer.peer_id).checked_add(1)
+                == Some(writer.counter)
+            && base
+                .iter()
+                .all(|v| prefix(&ack.state.applied_version, v.peer_id) >= v.counter)
+            && parts
+                .iter()
+                .map(|v| (v.bytes as usize).div_ceil(MAX_ITEM_FRAGMENT_CHUNK_BYTES))
+                .sum::<usize>()
+                <= chunks.saturating_sub(1)
+        {
+            early = copy_manifest_chunks(
+                source,
+                destination,
+                &ack.state,
+                &entry.batch_id,
+                &parts,
+                chunks,
+                publish,
+            )
+            .await?;
+        }
     }
     Ok(true)
 }
@@ -303,11 +351,20 @@ fn verify_chunk(
     offset: u32,
     chunk: &ItemFragmentChunk,
 ) -> Result<(), ConnectError> {
+    verify_part_chunk(&manifest.batch_id, part, offset, chunk)
+}
+
+fn verify_part_chunk(
+    batch_id: &str,
+    part: &ItemFragmentMeta,
+    offset: u32,
+    chunk: &ItemFragmentChunk,
+) -> Result<(), ConnectError> {
     let remaining =
         part.bytes
             .checked_sub(offset)
             .ok_or_else(|| invalid("organization block offset exceeds its part"))? as usize;
-    if chunk.batch_id != manifest.batch_id
+    if chunk.batch_id != batch_id
         || chunk.doc_id != part.doc_id
         || chunk.offset != offset
         || chunk.total_bytes != part.bytes
@@ -323,12 +380,65 @@ fn verify_chunk(
     Ok(())
 }
 
+// False disables early sending for the rest of this direction. The original
+// sweep owns all remaining attempts and is always left at least one.
+async fn copy_manifest_chunks(
+    source: &SyncClient,
+    destination: &SyncClient,
+    target: &ItemSpaceState,
+    batch_id: &str,
+    parts: &[ItemFragmentMeta],
+    chunks: &mut usize,
+    publish: &watch::Sender<PeerStatus>,
+) -> Result<bool, ConnectError> {
+    let mut target = target.clone();
+    for part in parts {
+        for offset in (0..part.bytes).step_by(MAX_ITEM_FRAGMENT_CHUNK_BYTES) {
+            *chunks -= 1;
+            let Some(chunk) = source
+                .item_fragment(GetItemFragment {
+                    space: target.key.clone(),
+                    batch_id: batch_id.into(),
+                    doc_id: part.doc_id.clone(),
+                    offset,
+                })
+                .await?
+            else {
+                return Ok(false);
+            };
+            verify_part_chunk(batch_id, part, offset, &chunk)?;
+            let ack = destination
+                .item_receive_fragment(ReceiveItemFragment {
+                    space: target.key.clone(),
+                    chunk: chunk.clone(),
+                })
+                .await?;
+            fragment_ack(&target, &chunk, &ack)?;
+            let operation = ack
+                .operation
+                .as_ref()
+                .ok_or_else(|| invalid("organization manifest receipt is missing"))?;
+            record_receipt(operation, publish);
+            // An applied operation no longer occupies a pending slot.
+            if ack.state.pending > u32::from(!operation.applied) {
+                return Ok(false);
+            }
+            if operation.durable {
+                return Ok(true);
+            }
+            target = ack.state;
+        }
+    }
+    Ok(true)
+}
+
 async fn repair_pending(
     source: &SyncClient,
     destination: &SyncClient,
     target: &ItemSpaceState,
     cursor: &mut Cursor,
     publish: &watch::Sender<PeerStatus>,
+    chunks: &mut usize,
 ) -> Result<bool, ConnectError> {
     let page = destination
         .item_pending(PendingItems {
@@ -338,7 +448,6 @@ async fn repair_pending(
         })
         .await?;
     validate_pending(&cursor.pending_after, &page)?;
-    let mut chunks = ROUND_CHUNKS;
     let mut dependencies = ROUND_DEPENDENCIES;
     let mut progress = false;
     let count = page.entries.len();
@@ -375,10 +484,10 @@ async fn repair_pending(
                 .find(|v| v.doc_id == missing.doc_id)
                 .ok_or_else(|| invalid("missing block is not in the organization manifest"))?;
             for offset in missing.offsets {
-                if chunks == 0 {
+                if *chunks == 0 {
                     break;
                 }
-                chunks -= 1;
+                *chunks -= 1;
                 let Some(chunk) = source
                     .item_fragment(GetItemFragment {
                         space: target.key.clone(),
@@ -404,7 +513,7 @@ async fn repair_pending(
                 progress |= !ack.duplicate;
             }
         }
-        if chunks == 0 {
+        if *chunks == 0 {
             break;
         }
     }
@@ -421,10 +530,20 @@ async fn direction(
     target: &ItemSpaceState,
     cursor: &mut Cursor,
     publish: &watch::Sender<PeerStatus>,
-) -> Result<bool, ConnectError> {
+) -> Result<(bool, ItemSpaceState), ConnectError> {
     cursor.bind(state, target)?;
-    let mut progress = copy_manifests(source, destination, state, target, cursor, publish).await?;
-    progress |= repair_pending(source, destination, target, cursor, publish).await?;
+    let mut chunks = ROUND_CHUNKS;
+    let mut progress = copy_manifests(
+        source,
+        destination,
+        state,
+        target,
+        cursor,
+        publish,
+        &mut chunks,
+    )
+    .await?;
+    progress |= repair_pending(source, destination, target, cursor, publish, &mut chunks).await?;
     let current = destination
         .item_recover(RecoverItems {
             space: target.key.clone(),
@@ -432,7 +551,59 @@ async fn direction(
         })
         .await?;
     same_database(target, &current)?;
-    Ok(progress || current.change_head != target.change_head)
+    Ok((
+        progress || current.change_head != target.change_head,
+        current,
+    ))
+}
+
+async fn finish_round(
+    local: &SyncClient,
+    source: &SyncClient,
+    key: &ItemSpaceKey,
+    after_pull: &ItemSpaceState,
+    (pull, push): (&Cursor, &Cursor),
+    mut progress: bool,
+    publish: &watch::Sender<PeerStatus>,
+) -> Result<(ItemSpaceState, ItemSpaceState, Duration), ConnectError> {
+    let right = source.item_state(key.clone()).await?;
+    let left = local.item_state(key.clone()).await?;
+    validate_state(key, &left)?;
+    validate_state(key, &right)?;
+    // The final State can apply work after the pull checkpoint without adding
+    // a manifest head. Keep that committed progress on the short-delay path.
+    progress |= left.epoch == after_pull.epoch
+        && left.peer_id == after_pull.peer_id
+        && left.change_head > after_pull.change_head;
+    // A third writer may commit after the last page. Newly observed
+    // heads remain work, even when subsequent watch heartbeats equal them.
+    let behind = pull.through < right.head
+        || push.through < left.head
+        || pull
+            .binding
+            .as_ref()
+            .is_none_or(|v| v.0 != right.epoch || v.2 != left.epoch)
+        || push
+            .binding
+            .as_ref()
+            .is_none_or(|v| v.0 != left.epoch || v.2 != right.epoch);
+    publish.send_modify(|v| {
+        v.phase = if behind {
+            "Connecting"
+        } else if left.pending != 0 || right.pending != 0 {
+            "PendingDependencies"
+        } else {
+            "Ready"
+        }
+        .into();
+        v.error.clear();
+    });
+    let delay = if behind || progress {
+        Duration::from_millis(10)
+    } else {
+        Duration::from_secs(2)
+    };
+    Ok((left, right, delay))
 }
 
 async fn next(
@@ -488,43 +659,21 @@ pub(crate) async fn cycle_client(
             let right = source.item_state(key.clone()).await?;
             validate_state(key, &left)?;
             validate_state(key, &right)?;
-            let mut progress =
+            let (mut progress, left) =
                 direction(&source, &local, &right, &left, &mut pull, publish).await?;
-            let left = local.item_state(key.clone()).await?;
             validate_state(key, &left)?;
-            progress |= direction(&local, &source, &left, &right, &mut push, publish).await?;
-            let right = source.item_state(key.clone()).await?;
-            let left = local.item_state(key.clone()).await?;
-            validate_state(key, &left)?;
-            validate_state(key, &right)?;
-            // A third writer may commit after the last page. Newly observed
-            // heads remain work, even when subsequent watch heartbeats equal them.
-            let behind = pull.through < right.head
-                || push.through < left.head
-                || pull
-                    .binding
-                    .as_ref()
-                    .is_none_or(|v| v.0 != right.epoch || v.2 != left.epoch)
-                || push
-                    .binding
-                    .as_ref()
-                    .is_none_or(|v| v.0 != left.epoch || v.2 != right.epoch);
-            publish.send_modify(|v| {
-                v.phase = if behind {
-                    "Connecting"
-                } else if left.pending != 0 || right.pending != 0 {
-                    "PendingDependencies"
-                } else {
-                    "Ready"
-                }
-                .into();
-                v.error.clear();
-            });
-            let delay = if behind || progress {
-                Duration::from_millis(10)
-            } else {
-                Duration::from_secs(2)
-            };
+            let (pushed, _) = direction(&local, &source, &left, &right, &mut push, publish).await?;
+            progress |= pushed;
+            let (left, right, delay) = finish_round(
+                &local,
+                &source,
+                key,
+                &left,
+                (&pull, &push),
+                progress,
+                publish,
+            )
+            .await?;
             let started = web_time::Instant::now();
             loop {
                 tokio::select! { biased;
@@ -555,6 +704,12 @@ pub(crate) async fn cycle_client(
     drop(outgoing);
     result
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod round_contracts;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod causal_contracts;
 
 #[cfg(test)]
 mod tests {

@@ -3,7 +3,7 @@ use crate::repository::db;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait, QueryFilter,
     QuerySelect, Schema,
-    sea_query::{Alias, Expr, ExprTrait, Func, Index, Query},
+    sea_query::{Alias, ColumnDef, Expr, ExprTrait, Func, Index, Query, Table},
 };
 
 pub(super) const SCHEMA_VERSION: i32 = 6;
@@ -42,6 +42,17 @@ pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
         schema.create_table_from_entity(body_clock::Entity),
     ] {
         db!(tx.execute(&table))?;
+    }
+    if tx.get_database_backend() == DbBackend::Postgres {
+        // New tables only: retain out-of-line TOAST storage without compression.
+        let external = Table::alter()
+            .table(shard::Entity)
+            .modify_column(
+                ColumnDef::new(shard::Column::Snapshot)
+                    .extra("ALTER COLUMN \"snapshot\" SET STORAGE EXTERNAL"),
+            )
+            .to_owned();
+        db!(tx.execute(&external))?;
     }
     for (name, table, columns, unique) in [
         (
