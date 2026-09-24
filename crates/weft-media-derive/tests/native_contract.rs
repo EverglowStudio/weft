@@ -1,4 +1,5 @@
 #![cfg(unix)]
+mod remux_dts;
 mod support;
 mod video_probe;
 use std::{path::PathBuf, time::Duration};

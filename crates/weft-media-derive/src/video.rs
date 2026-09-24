@@ -376,35 +376,7 @@ pub(crate) fn verify(
                     .iter()
                     .filter(|packet| packet.stream_index == target.index)
                     .collect();
-                if before.is_empty() || before.len() != after.len() {
-                    return Err(Error::Media("remux packet count changed"));
-                }
-                for (before, after) in before.iter().zip(after) {
-                    if before.data_hash.is_none() || before.data_hash != after.data_hash {
-                        return Err(Error::Media("remux packet payload changed"));
-                    }
-                    same_time(
-                        before.pts,
-                        &original.time_base,
-                        after.pts,
-                        &target.time_base,
-                    )?;
-                    same_time(
-                        before.dts,
-                        &original.time_base,
-                        after.dts,
-                        &target.time_base,
-                    )?;
-                    // Matroska may omit packet durations; compare whenever both containers expose one.
-                    if before.duration.is_some() && after.duration.is_some() {
-                        same_time(
-                            before.duration,
-                            &original.time_base,
-                            after.duration,
-                            &target.time_base,
-                        )?;
-                    }
-                }
+                remux_packets(original, target, &before, &after)?;
             }
         }
         Operation::H264Proxy {
@@ -536,6 +508,88 @@ pub(crate) fn verify(
     Ok(())
 }
 
+fn remux_packets(
+    original: &Stream,
+    target: &Stream,
+    before: &[&Packet],
+    after: &[&Packet],
+) -> Result<()> {
+    if before.is_empty() || before.len() != after.len() {
+        return Err(Error::Media("remux packet count changed"));
+    }
+    let leading = before
+        .iter()
+        .take_while(|packet| packet.dts.is_none())
+        .count();
+    let generated = original.codec_type == "video"
+        && after[..leading].iter().any(|packet| packet.dts.is_some());
+    for (ordinal, (before, after)) in before.iter().zip(after).enumerate() {
+        if before.data_hash.is_none() || before.data_hash != after.data_hash {
+            return Err(Error::Media("remux packet payload changed"));
+        }
+        same_time(
+            before.pts,
+            &original.time_base,
+            after.pts,
+            &target.time_base,
+        )?;
+        if !generated || ordinal >= leading {
+            same_time(
+                before.dts,
+                &original.time_base,
+                after.dts,
+                &target.time_base,
+            )?;
+        }
+        // Matroska may omit packet durations; compare whenever both containers expose one.
+        if before.duration.is_some() && after.duration.is_some() {
+            same_time(
+                before.duration,
+                &original.time_base,
+                after.duration,
+                &target.time_base,
+            )?;
+        }
+    }
+    if generated {
+        // AVPacket permits absent DTS. Prove only a leading video prefix from
+        // the first known source DTS, never from output timestamps or a rate.
+        let mut expected = before
+            .get(leading)
+            .and_then(|packet| packet.dts)
+            .ok_or(Error::Media("remux leading video DTS has no source anchor"))?;
+        for (before, after) in before[..leading].iter().zip(&after[..leading]).rev() {
+            let duration = before
+                .duration
+                .filter(|value| *value > 0)
+                .ok_or(Error::Media(
+                    "remux leading video DTS requires positive source durations",
+                ))?;
+            let pts = before
+                .pts
+                .ok_or(Error::Media("remux leading video DTS requires source PTS"))?;
+            expected = expected
+                .checked_sub(duration)
+                .ok_or(Error::Media("remux leading video DTS overflow"))?;
+            if expected > pts {
+                return Err(Error::Media("remux leading video DTS exceeds PTS"));
+            }
+            if let Some(dts) = after.dts {
+                same_time(
+                    Some(expected),
+                    &original.time_base,
+                    Some(dts),
+                    &target.time_base,
+                )?;
+                if !after.pts.is_some_and(|pts| dts <= pts) {
+                    return Err(Error::Media("remux leading video DTS exceeds PTS"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn dimensions(stream: &Stream) -> Result<(u32, u32)> {
     match (stream.width, stream.height) {
         (Some(width), Some(height)) if width > 0 && height > 0 => Ok((width, height)),
@@ -643,6 +697,9 @@ fn time_with_tolerance(
         _ => Err(Error::Media("packet timestamp availability changed")),
     }
 }
+
+#[cfg(test)]
+mod remux_tests;
 
 #[cfg(test)]
 mod probe_tests {

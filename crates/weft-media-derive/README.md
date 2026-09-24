@@ -195,6 +195,41 @@ introduced to disguise these limitations.
 | `Remux { container, streams }` | MP4 or Matroska; one to eight sorted, distinct, explicit video/audio/subtitle stream indices. FFmpeg `-c copy`; verify codec/shape/audio properties, packet count, every compressed-payload SHA-256 and PTS/DTS. Allow only one tick per source/output time base for rescaling. Compare packet duration when both containers expose it. No implicit transcoding on failure. |
 | `H264Proxy { video_stream, audio, max_edge, crf, preset }` | Explicitly lossy SDR libx264/yuv420p MP4; edge 64..1920 even, CRF 18..35, preset `Veryfast` or `Medium`, no B frames. Optional `AudioProxy { stream, bitrate_kbps }` requests AAC-LC/twoloop at 64..320 kbps, preserves source sample rate/channel layout (native AAC rates, 1..8 channels), and rejects encoder bitrate clamping. Verify output codec/dimensions/rotation, video packet count/display PTS, audio format and endpoints (at most 2048 samples of AAC padding plus muxer rounding), then decode the complete result. |
 
+### Leading video DTS in remuxes
+
+FFmpeg's `AVPacket` documentation (`libavcodec/packet.h`) permits DTS to be
+`AV_NOPTS_VALUE` when the file does not store it, and requires DTS not to exceed
+PTS. Its Matroska demuxer (`libavformat/matroskadec.c`) assigns non-MS-compatible
+packet timecodes to PTS. A missing source DTS can therefore become known during
+a stream-copy remux without a payload or presentation-time change.
+
+The validator preserves every known source DTS with the existing rescale
+tolerance. It accepts a newly exposed DTS only in a video's leading missing-DTS
+prefix, proved backwards from the first subsequent **known source DTS** using
+each preceding packet's positive source duration and present source PTS. Every
+subtraction is checked; the inferred source DTS and each generated output DTS
+must not exceed their respective PTS. For example, a 44 ms source DTS anchor
+minus the preceding 40 ms duration proves a 4 ms DTS, not that packet's 44 ms
+PTS. Comparison still permits only one source tick plus one output tick.
+
+Lost known DTS, filled internal holes, absent anchors, missing/nonpositive
+source durations or missing prefix PTS remain errors. Unchanged `None`/`None`
+timestamps retain their previous policy; audio and subtitle DTS gain no new
+exception. Packet count and order, every payload hash, all PTS, known DTS and
+durations exposed by both containers are still compared. The final full
+audio/video decode remains mandatory. This changes no recipe, tool arguments,
+public API or resource limit, and performs no timestamp repair or transcoding.
+
+The source-only regression includes typed private counterexamples and
+`remux_dts::real_b_frame_leading_dts_remux_to_p12_ready` in `native_contract`.
+Since M02's videos use `-bf 0`, that central-only contract uses the inspected
+FFmpeg/libx264 to encode a temporary 50-frame Matroska derivative of the fixed
+`video-1080p` sample. It requires real B-frame reordering and a nonempty missing
+DTS prefix with a known anchor before exercising the existing M10/P12 runner,
+whole Ready output and packet comparison. It imports no private video bytes.
+These new contracts have not been run in the source-only worktree; the
+historical results below do not validate this change.
+
 Video input demuxers are explicitly limited to MOV/MP4 and Matroska/WebM and the
 file protocol. Strict remux validation can reject a container/codec combination
 that rewrites packet payloads through a bitstream filter. Proxy validation can
@@ -324,7 +359,8 @@ The fixed input manifest is the existing M02 corpus at
 `.artifacts/media-fixtures/m02-synthetic-v1/manifest.json`, SHA-256
 `13c00a851e0c8b1dbf2787051d0a31098a74d28cd797d5f571c45897e2ac11f7`.
 Contracts verify the manifest and each selected sample before real CAS import.
-No sample generation is required.
+The corpus is not regenerated; the leading-DTS contract creates only the
+temporary derivative described above.
 
 ## Central validation results and repeatable commands
 
