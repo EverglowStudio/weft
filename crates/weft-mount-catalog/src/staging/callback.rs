@@ -446,8 +446,12 @@ pub(super) async fn apply(
     if before.publication.superseded.is_some() || before.publication.abandonment.is_some() {
         return Err(CatalogError::Conflict);
     }
-    let entry = if content::staged(&state) {
-        content::apply(
+    let entry = if state.old_temporary.is_some()
+        || matches!(
+            before.publication.intent.change,
+            PublicationChange::Reproject { .. }
+        ) {
+        reproject::apply(
             tx,
             &mut row,
             &mut state,
@@ -455,11 +459,8 @@ pub(super) async fn apply(
             callback,
         )
         .await?
-    } else if matches!(
-        before.publication.intent.change,
-        PublicationChange::Reproject { .. }
-    ) {
-        reproject::apply(
+    } else if content::staged(&state) {
+        content::apply(
             tx,
             &mut row,
             &mut state,

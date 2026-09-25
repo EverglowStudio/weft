@@ -18,6 +18,21 @@ mod content;
 mod obsolete;
 mod reproject;
 
+pub(crate) async fn pending_slots(
+    tx: &DatabaseTransaction,
+    value: &PublicationIntent,
+) -> CatalogResult<u64> {
+    Ok(
+        if matches!(value.change, PublicationChange::Reproject { .. })
+            || content::mixed(tx, value).await?
+        {
+            2
+        } else {
+            1
+        },
+    )
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct State {
     temporary: Entry,
@@ -457,21 +472,28 @@ pub(crate) async fn prepare_in_transaction(
             .as_ref()
             .zip(desired)
             .is_some_and(|(source, desired)| content::replaces(source, desired));
-    if content_replacement {
+    let mixed_content = content_replacement
+        && source
+            .as_ref()
+            .zip(desired)
+            .is_some_and(|(source, desired)| {
+                source.parent != desired.parent || source.name != desired.name
+            });
+    let two_slots = is_reproject || mixed_content;
+    if mixed_content {
+        publication::reserve_second_slot(tx, value).await?;
+    }
+    if content_replacement && !mixed_content {
         let source = source.as_ref().ok_or(CatalogError::Schema)?;
-        let desired = desired.ok_or(CatalogError::Schema)?;
-        if source.parent != desired.parent || source.name != desired.name {
-            return Err(CatalogError::Conflict);
-        }
         destination = Some(source.clone());
     }
-    let slot = if is_reproject {
+    let slot = if two_slots {
         TemporarySlot::New
     } else {
         TemporarySlot::Single
     };
     let temporary_name = names::temporary_name(&value.operation_id, slot)?;
-    let parent = if is_reproject {
+    let parent = if two_slots {
         desired.ok_or(CatalogError::Schema)?.parent
     } else {
         source
@@ -519,7 +541,7 @@ pub(crate) async fn prepare_in_transaction(
     temporary.parent = parent;
     temporary.name = temporary_name;
     temporary.present = false;
-    let old_temporary = if is_reproject {
+    let old_temporary = if two_slots {
         let source = source.as_ref().ok_or(CatalogError::Schema)?;
         // A tombstoned root has no physical object to park. Refuse a legacy
         // nonempty tombstone rather than pretend its descendants were retired.
@@ -658,19 +680,8 @@ impl CatalogStore {
         value: &PublicationIntent,
     ) -> CatalogResult<StagedPublication> {
         let tx = self.begin().await?;
-        let result = async {
-            publication::prepare_in_transaction(&tx, value).await?;
-            // This unsupported combination remains a durable pending intent;
-            // it cannot disappear or advance the cursor on a prepare error.
-            if !exists(&tx, &value.mount_id, &value.operation_id).await?
-                && content::mixed(&tx, value).await?
-            {
-                return Ok(None);
-            }
-            prepare_in_transaction(&tx, value).await.map(Some)
-        }
-        .await;
-        sql::finish(tx, result).await?.ok_or(CatalogError::Conflict)
+        let result = prepare_in_transaction(&tx, value).await;
+        sql::finish(tx, result).await
     }
 
     pub async fn staging(

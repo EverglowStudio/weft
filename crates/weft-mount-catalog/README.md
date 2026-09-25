@@ -120,13 +120,21 @@ Create/rename-over callbacks. FileId equality alone never selects the hardlink
 unlink shortcut; that also requires equal incarnation. This branch does not use
 Reproject or Installed.
 
-**Content combined with a name or parent change is unimplemented in this delta.**
-`prepare_staged` returns `Conflict` after preserving the exact durable pending
-intent, with no stage, receipt or cursor advance. It never leaves the old name
-behind while claiming success. Pure rename/move and pure content publication
-remain separate supported paths. This explicit boundary prevents claiming full
-P18 acceptance. A configured native mount also rejects unstaged `apply` that
-would publish different bytes without the required native callbacks.
+Content combined with a name or parent change keeps the original Put intent and
+uses the existing two-slot staging phases. Create reserves the new native
+incarnation in the desired parent; Park preserves the exact old occurrence;
+Install switches the canonical generation and binds the new occurrence; only
+the actual old-slot Remove produces the final receipt. Before Install, reverse
+restores the old namespace and discards the new temporary with exact native
+history. After Install, recovery must finish retirement. An already-current
+destination alias consumes the temporary with Remove because same-inode rename
+does not unlink a hard link. Other aliases still need their own content cutover.
+
+Both pending slots are charged atomically. A never-staged original Put can charge
+its second slot only after validating its original payload, operands and capacity.
+Unstaged `apply` cannot bypass this sequence. Same-path content keeps its original
+one-slot behavior. These component contracts do not establish mounted callback
+correlation or full P18 product acceptance.
 
 Rename/RevertRename carry the source `native_incarnation` and
 `over_native_incarnation`, paired strictly with `over_file_id`. Remove/RevertRemove

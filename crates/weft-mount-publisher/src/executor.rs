@@ -150,10 +150,12 @@ impl Executor {
                 Check::Ready | Check::Obsolete => Forward::Advanced(Box::new(stage)),
             });
         }
-        if matches!(
-            stage.publication.intent.change,
-            PublicationChange::Reproject { .. }
-        ) {
+        if stage.old_temporary.is_some()
+            || matches!(
+                stage.publication.intent.change,
+                PublicationChange::Reproject { .. }
+            )
+        {
             return self
                 .reproject(stage)
                 .await
@@ -296,22 +298,37 @@ impl Executor {
             || (stage.phase == PublicationStagePhase::Materialized
                 && stage.source.as_ref().is_some_and(|entry| !entry.present))
         {
-            let PublicationChange::Reproject { desired, .. } = &stage.publication.intent.change
-            else {
-                return Err(Error::ReconciliationRequired);
+            let desired = match &stage.publication.intent.change {
+                PublicationChange::Put { desired, .. }
+                | PublicationChange::Reproject { desired, .. } => desired,
+                PublicationChange::Remove { .. } => return Err(Error::ReconciliationRequired),
             };
             let mut final_entry = stage.temporary.clone();
             final_entry.parent = desired.parent;
             final_entry.name = desired.name.clone();
-            self.rename(
-                &operation,
-                &stage.temporary,
-                &final_entry,
-                stage.destination.clone(),
-                false,
-            )
-            .await?
-            .applied()?;
+            if stage.temporary.kind == EntryKind::File
+                && stage.destination.as_ref().is_some_and(|entry| {
+                    entry.kind == EntryKind::File
+                        && entry.file_id == stage.temporary.file_id
+                        && entry.native_incarnation == stage.temporary.native_incarnation
+                })
+            {
+                self.verify_entry(stage.destination.clone().expect("checked destination"))
+                    .await?;
+                self.remove(&operation, &stage.temporary, false)
+                    .await?
+                    .applied()?;
+            } else {
+                self.rename(
+                    &operation,
+                    &stage.temporary,
+                    &final_entry,
+                    stage.destination.clone(),
+                    false,
+                )
+                .await?
+                .applied()?;
+            }
             stage = self.repository.staging(operation).await?;
         }
         match stage.phase {
@@ -442,10 +459,11 @@ impl Executor {
     /// Installed is irreversible; its old tree must retire forward instead.
     pub(crate) async fn revert(&self, mut stage: StagedPublication) -> Result<StagedPublication> {
         let operation = stage.publication.intent.operation_id.clone();
-        let reproject = matches!(
-            stage.publication.intent.change,
-            PublicationChange::Reproject { .. }
-        );
+        let reproject = stage.old_temporary.is_some()
+            || matches!(
+                stage.publication.intent.change,
+                PublicationChange::Reproject { .. }
+            );
         if stage.phase == PublicationStagePhase::Parked && reproject {
             let old = stage
                 .old_temporary

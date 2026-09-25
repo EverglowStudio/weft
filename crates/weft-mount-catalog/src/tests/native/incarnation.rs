@@ -2,6 +2,8 @@ use super::*;
 use sea_orm::IntoActiveModel;
 use std::io::Read;
 
+mod mixed;
+
 async fn remote(f: &Fixture, file: &ItemFile) {
     f.mutate(&[ItemMutation::SetFile {
         item: reference(&f.items["old"]),
@@ -522,97 +524,6 @@ async fn materialized_content_reopen_reverts_only_the_actual_new_temp_and_keeps_
             1
         );
         f.close().await;
-    })
-    .await
-    .unwrap();
-}
-
-#[tokio::test]
-async fn mixed_content_name_or_parent_changes_are_explicit_conflicts_with_durable_pending() {
-    tokio::time::timeout(WAIT, async {
-        for moved in [false, true] {
-            let f = configured(100).await;
-            let source = f.path(&["P1", "alias.bin"]).await;
-            let dest = f.path(&["P2"]).await;
-            remote(&f, &f.new).await;
-            let mutation = if moved {
-                ItemMutation::MoveEdge {
-                    edge_id: source.entry_id.clone().unwrap(),
-                    parent: reference(&dest.canonical_item_id),
-                    order: ItemOrderTarget::End,
-                }
-            } else {
-                ItemMutation::SetEdgeName {
-                    edge_id: source.entry_id.clone().unwrap(),
-                    name: "new-name.bin".into(),
-                }
-            };
-            f.mutate(&[mutation]).await;
-            let p = plan(
-                &f,
-                &source,
-                if moved {
-                    dest.occurrence_id
-                } else {
-                    source.parent
-                },
-            )
-            .await;
-            assert!(matches!(
-                f.catalog.prepare_staged(&p).await,
-                Err(CatalogError::Conflict)
-            ));
-            let pending = f
-                .catalog
-                .publication(&p.mount_id, &p.operation_id)
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(pending.intent, p);
-            assert!(pending.receipt.is_none());
-            assert!(
-                f.catalog
-                    .staging(&p.mount_id, &p.operation_id)
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
-            assert!(matches!(
-                f.catalog.apply(&p.mount_id, &p.operation_id).await,
-                Err(CatalogError::Conflict)
-            ));
-            assert_eq!(
-                f.catalog
-                    .get(&p.mount_id, source.occurrence_id)
-                    .await
-                    .unwrap(),
-                source
-            );
-            assert!(matches!(
-                f.catalog
-                    .advance_cursor(
-                        &p.mount_id,
-                        &f.catalog.cursor(&p.mount_id).await.unwrap(),
-                        &p.cursor
-                    )
-                    .await,
-                Err(CatalogError::Conflict)
-            ));
-            let f = reopen(f).await;
-            assert_eq!(
-                f.catalog
-                    .publication(&p.mount_id, &p.operation_id)
-                    .await
-                    .unwrap()
-                    .unwrap(),
-                pending
-            );
-            assert!(matches!(
-                f.catalog.prepare_staged(&p).await,
-                Err(CatalogError::Conflict)
-            ));
-            f.close().await;
-        }
     })
     .await
     .unwrap();

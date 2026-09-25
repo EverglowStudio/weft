@@ -13,6 +13,63 @@ use sea_orm::{
     Set, sea_query::Expr,
 };
 
+async fn capacity(tx: &DatabaseTransaction, mount: &str, additional: u64) -> CatalogResult<()> {
+    // Unsettled supersession ancestors still consume admission capacity.
+    let count = intent::Entity::find()
+        .filter(intent::Column::MountId.eq(mount))
+        .filter(intent::Column::Settled.eq(false))
+        .select_only()
+        .column(intent::Column::PendingSlots)
+        .limit(MAX_PENDING)
+        .into_tuple::<i32>()
+        .all(tx)
+        .await?
+        .into_iter()
+        .try_fold(0u64, |sum, slots| {
+            if !(1..=2).contains(&slots) {
+                return Err(CatalogError::Schema);
+            }
+            Ok(sum + slots as u64)
+        })?;
+    if count + additional > MAX_PENDING {
+        return Err(CatalogError::Capacity);
+    }
+    Ok(())
+}
+
+/// A never-staged mixed Put can retain its original immutable intent. The
+/// second namespace slot is charged before it becomes a two-slot operation.
+pub(crate) async fn reserve_second_slot(
+    tx: &DatabaseTransaction,
+    value: &PublicationIntent,
+) -> CatalogResult<()> {
+    let row = intent::Entity::find_by_id((value.mount_id.clone(), value.operation_id.clone()))
+        .one(tx)
+        .await?
+        .ok_or(CatalogError::Schema)?;
+    if row.pending_slots == 2 {
+        return Ok(());
+    }
+    if row.pending_slots != 1
+        || row.receipt.is_some()
+        || row.abandonment.is_some()
+        || row.superseded_by.is_some()
+        || row.settled
+        || row.payload != sql::encode(value)?
+        || staging::exists(tx, &value.mount_id, &value.operation_id).await?
+    {
+        return Err(CatalogError::Conflict);
+    }
+    capacity(tx, &value.mount_id, 1).await?;
+    intent::Entity::update_many()
+        .col_expr(intent::Column::PendingSlots, Expr::val(2))
+        .filter(intent::Column::MountId.eq(&value.mount_id))
+        .filter(intent::Column::OperationId.eq(&value.operation_id))
+        .exec(tx)
+        .await?;
+    Ok(())
+}
+
 pub(crate) async fn checked(
     tx: &DatabaseTransaction,
     mount: &str,
@@ -222,31 +279,8 @@ pub(crate) async fn prepare_in_transaction(
     {
         return Err(CatalogError::Conflict);
     }
-    // Unsettled supersession ancestors still consume admission capacity.
-    let count = intent::Entity::find()
-        .filter(intent::Column::MountId.eq(&value.mount_id))
-        .filter(intent::Column::Settled.eq(false))
-        .select_only()
-        .column(intent::Column::PendingSlots)
-        .limit(MAX_PENDING)
-        .into_tuple::<i32>()
-        .all(tx)
-        .await?
-        .into_iter()
-        .try_fold(0u64, |sum, slots| {
-            if !(1..=2).contains(&slots) {
-                return Err(CatalogError::Schema);
-            }
-            Ok(sum + slots as u64)
-        })?;
-    let slots = if matches!(value.change, PublicationChange::Reproject { .. }) {
-        2
-    } else {
-        1
-    };
-    if count + slots > MAX_PENDING {
-        return Err(CatalogError::Capacity);
-    }
+    let slots = staging::pending_slots(tx, value).await?;
+    capacity(tx, &value.mount_id, slots).await?;
     let model = intent::ActiveModel {
         mount_id: Set(value.mount_id.clone()),
         operation_id: Set(value.operation_id.clone()),
@@ -388,7 +422,7 @@ impl CatalogStore {
             let value: PublicationIntent = sql::decode(&row.payload)?;
             preconditions(&tx, &value).await?;
             overlay_guard(&tx, &value).await?;
-            if matches!(value.change, PublicationChange::Reproject { .. }) {
+            if staging::pending_slots(&tx, &value).await? != 1 {
                 return Err(CatalogError::Conflict);
             }
             staging::graph_current(&tx, &value).await?;

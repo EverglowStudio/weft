@@ -114,6 +114,7 @@ pub(crate) async fn reserve(
     row.occurrence_id = sql::number(id.0)?;
     row.native_incarnation = generation;
     row.bound_entry_id = None;
+    row.parent = sql::number(desired.parent.0)?;
     row.name = name.into();
     row.live_name = None;
     row.file_hash = Some(target.hash.clone());

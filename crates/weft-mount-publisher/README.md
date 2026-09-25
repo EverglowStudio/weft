@@ -448,7 +448,18 @@ prepared. Recovery reuses an existing dependency and re-reads fresh desired and
 canonical current afterwards; a receipt is not permanent proof of currentness.
 No legal current source means pending plus typed failure, not repeated blind ID
 allocation. Existing frame, page, callback, round and durable pending budgets are
-unchanged. Mixed remote content plus parent/name change remains unsupported.
+unchanged. Mixed remote content plus parent/name change now uses the original Put
+with the catalog's two-slot stage: Create, park the old occurrence, install the
+new native incarnation, then retire the old slot. It remains outside ordinary
+Obsolete normalization. Reverse is permitted only before installation; an
+Installed stage resumes forward retirement. Each syscall still requires the
+original exact callback and owned reply drain. The same-incarnation destination
+case uses unlink rather than a same-inode rename that would leave the temporary.
+
+The mixed contracts combine actual descriptor operations, Owner/SQLite callbacks,
+old file descriptors, independent alias publication and stage reopen. Ordinary
+disk inode numbers remain separate from catalog identities; these tests are not
+an FSKit callback emulator or a mounted acceptance claim.
 
 Fourteen additional contracts are provided, unexecuted in this worktree:
 

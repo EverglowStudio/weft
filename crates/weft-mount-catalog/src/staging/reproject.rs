@@ -173,11 +173,14 @@ async fn install(
     value: &PublicationIntent,
     callback: &PublicationCallback,
 ) -> CatalogResult<Entry> {
-    let PublicationChange::Reproject {
-        desired, replace, ..
-    } = &value.change
-    else {
-        return Err(CatalogError::Schema);
+    let (desired, replace) = match &value.change {
+        PublicationChange::Put {
+            desired, replace, ..
+        }
+        | PublicationChange::Reproject {
+            desired, replace, ..
+        } => (desired, replace),
+        PublicationChange::Remove { .. } => return Err(CatalogError::Schema),
     };
     if state.reversal.is_some() {
         return Err(CatalogError::Conflict);
@@ -187,7 +190,24 @@ async fn install(
     final_entry.parent = desired.parent;
     final_entry.name = desired.name.clone();
     let over = state.destination.as_ref();
-    if *callback != rename(&state.temporary, &final_entry, over, false) {
+    let same_native = state.temporary.kind == EntryKind::File
+        && over.is_some_and(|entry| {
+            entry.kind == EntryKind::File
+                && entry.file_id == state.temporary.file_id
+                && entry.native_incarnation == state.temporary.native_incarnation
+        });
+    let expected_callback = if same_native {
+        // rename between hard links would not consume the temporary name.
+        PublicationCallback::Remove {
+            file_id: state.temporary.file_id,
+            native_incarnation: state.temporary.native_incarnation,
+            parent: state.temporary.parent,
+            name: state.temporary.name.clone(),
+        }
+    } else {
+        rename(&state.temporary, &final_entry, over, false)
+    };
+    if *callback != expected_callback {
         return Err(CatalogError::Conflict);
     }
     graph_current(tx, value).await?;
@@ -219,6 +239,9 @@ async fn install(
         }
         callback::removable(tx, &row.mount_id, &target).await?;
         hide(tx, &row.mount_id, target.occurrence_id).await?;
+    }
+    if content::staged(state) {
+        crate::incarnation::install(tx, &row.mount_id, source, &state.temporary).await?;
     }
     // Only this actual install callback switches the logical path binding.
     // Old edge identity, type, FileId and child parent IDs remain unchanged.
@@ -306,7 +329,11 @@ async fn discard_new(
     }
     exact(tx, &row.mount_id, temporary).await?;
     no_children(tx, &row.mount_id, temporary).await?;
-    hide(tx, &row.mount_id, temporary.occurrence_id).await?;
+    if content::staged(state) {
+        crate::incarnation::discard_temporary(tx, &row.mount_id, temporary, true).await?;
+    } else {
+        hide(tx, &row.mount_id, temporary.occurrence_id).await?;
+    }
     let source = state.source.as_ref().ok_or(CatalogError::Schema)?;
     let restored = sql::snapshot(&sql::entry(tx, &row.mount_id, source.occurrence_id).await?)?;
     if restored != *state.restored.as_ref().unwrap_or(source) {
