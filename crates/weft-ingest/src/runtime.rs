@@ -11,6 +11,7 @@ use std::{
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use weft_core::{
+    diagnostics::file_io::{self, Phase, Task, TaskKind, WaitReason},
     diagnostics::{Observation, Operation, Outcome},
     managed_files::ManagedFiles,
 };
@@ -113,6 +114,7 @@ struct Active {
     done: Completion,
     cancelling: bool,
     compacting: bool,
+    observation_task_id: u64,
 }
 
 /// Dropping an observer never drops a provider/disk task. Durable query remains
@@ -120,8 +122,14 @@ struct Active {
 #[derive(Clone)]
 pub struct RunHandle {
     done: Completion,
+    observation_run_id: u64,
 }
 impl RunHandle {
+    /// Process-local numeric correlation, never a durable job identity.
+    pub fn observation_run_id(&self) -> u64 {
+        self.observation_run_id
+    }
+
     pub async fn wait(&self) -> Result<JobSnapshot> {
         Ok(self.done.clone().await?.into_full()?)
     }
@@ -156,7 +164,7 @@ impl IngestRuntime {
     ) -> Result<Self> {
         config.validate()?;
         let jobs = JobStore::new(&store);
-        let staging = Staging::open(staging_root, config.max_staging_bytes).await?;
+        let staging = Staging::open(staging_root, config.max_staging_bytes, files.clone()).await?;
         for name in staging.names() {
             if !jobs.stage_recoverable(&name).await? {
                 staging.remove(&name).await?;
@@ -273,6 +281,10 @@ impl IngestRuntime {
             return Err(Error::Closed);
         }
         let active = &mut admission.active;
+        let previous_task_id = active
+            .get(key)
+            .map(|entry| entry.observation_task_id)
+            .filter(|id| *id != 0);
         self.inner.reap_completed(active, None);
         if active.contains_key(key) {
             return Err(JobError::Conflict.into());
@@ -293,19 +305,33 @@ impl IngestRuntime {
         let inner = self.inner.clone();
         let task_key = key.clone();
         let task_stop = stop.clone();
+        let observation = Task::begin(TaskKind::Ingest, previous_task_id);
+        let observation_task_id = observation.task_id();
+        let observation_run_id = observation.run_id();
+        let observed = observation.context();
+        // Start before spawn so executor scheduling and the actual slot wait
+        // both belong to queue time, even when no subscriber is installed.
+        let queue = observed.phase(Phase::Queue, WaitReason::IngestSlot);
         let task = tokio::spawn(async move {
-            let result = if snapshot.state == JobState::Completed {
-                drop(queued);
-                Ok(snapshot)
-            } else {
-                inner
-                    .clone()
-                    .execute(task_key, plugin, context, task_stop, queued)
-                    .await
-            };
-            inner
-                .completed(result.map(Box::new).map(JobRecord::Full))
-                .await
+            let result = observed
+                .scope(async {
+                    let result = if snapshot.state == JobState::Completed {
+                        queue.finish(Outcome::Succeeded);
+                        drop(queued);
+                        Ok(snapshot)
+                    } else {
+                        inner
+                            .clone()
+                            .execute(task_key, plugin, context, task_stop, queued, queue)
+                            .await
+                    };
+                    inner
+                        .completed(result.map(Box::new).map(JobRecord::Full))
+                        .await
+                })
+                .await;
+            observation.finish(outcome(&result), true);
+            result
         });
         let done = async move { task.await? }.boxed().shared();
         active.insert(
@@ -315,9 +341,13 @@ impl IngestRuntime {
                 done: done.clone(),
                 cancelling: false,
                 compacting: false,
+                observation_task_id,
             },
         );
-        Ok(RunHandle { done })
+        Ok(RunHandle {
+            done,
+            observation_run_id,
+        })
     }
 
     pub async fn cancel_and_wait(&self, key: &JobKey) -> Result<JobRecord> {
@@ -353,9 +383,24 @@ impl IngestRuntime {
                 };
                 let inner = self.inner.clone();
                 let task_key = key.clone();
+                let observation = Task::begin(
+                    TaskKind::Withdraw,
+                    active
+                        .get(key)
+                        .map(|entry| entry.observation_task_id)
+                        .filter(|id| *id != 0),
+                );
+                let observation_task_id = observation.task_id();
+                let observed = observation.context();
                 let task = tokio::spawn(async move {
-                    let result = inner.clone().withdraw(task_key, worker).await;
-                    inner.completed(result).await
+                    let result = observed
+                        .scope(async {
+                            let result = inner.clone().withdraw(task_key, worker).await;
+                            inner.completed(result).await
+                        })
+                        .await;
+                    observation.finish(outcome(&result), true);
+                    result
                 });
                 let done = async move { task.await? }.boxed().shared();
                 active.insert(
@@ -365,6 +410,7 @@ impl IngestRuntime {
                         done: done.clone(),
                         cancelling: true,
                         compacting: false,
+                        observation_task_id,
                     },
                 );
                 done
@@ -401,6 +447,7 @@ impl IngestRuntime {
                     return Err(Error::Capacity);
                 }
                 let previous = active.get(key).map(|e| e.done.clone());
+                let observation_task_id = active.get(key).map_or(0, |e| e.observation_task_id);
                 let inner = self.inner.clone();
                 let task_key = key.clone();
                 let task = tokio::spawn(async move {
@@ -440,6 +487,7 @@ impl IngestRuntime {
                         done: done.clone(),
                         cancelling: false,
                         compacting: true,
+                        observation_task_id,
                     },
                 );
                 done
@@ -461,29 +509,43 @@ impl IngestRuntime {
     /// holding the job lock finishes before pause/withdrawal can return.
     pub async fn close(&self) -> Result<()> {
         self.begin_close();
-        let done: Vec<_> = {
-            let admission = self.inner.admission.lock().expect("ingest admission");
-            admission
-                .active
-                .values()
-                .map(|entry| entry.done.clone())
-                .chain(admission.submissions.iter().cloned())
-                .collect()
-        };
-        for done in done {
-            if let Err(error) = done.await
-                && !error.interrupted()
-            {
-                self.inner.retain_failure(error);
-            }
-        }
-        self.inner.staging.close();
-        // Owned tasks retain their final business/notification error before
-        // completing. Do not replace the first one with HashMap join order.
-        if let Some(error) = self.inner.failure.lock().expect("ingest failure").clone() {
-            return Err(error);
-        }
-        Ok(())
+        let observation = Task::begin(TaskKind::Close, None);
+        let observed = observation.context();
+        let result = observed
+            .scope(
+                observed
+                    .phase(Phase::Close, WaitReason::OwnedDrain)
+                    .observe(async {
+                        let done: Vec<_> = {
+                            let admission = self.inner.admission.lock().expect("ingest admission");
+                            admission
+                                .active
+                                .values()
+                                .map(|entry| entry.done.clone())
+                                .chain(admission.submissions.iter().cloned())
+                                .collect()
+                        };
+                        for done in done {
+                            if let Err(error) = done.await
+                                && !error.interrupted()
+                            {
+                                self.inner.retain_failure(error);
+                            }
+                        }
+                        self.inner.staging.close();
+                        // Owned tasks retain their final business/notification error before
+                        // completing. Do not replace the first one with HashMap join order.
+                        if let Some(error) =
+                            self.inner.failure.lock().expect("ingest failure").clone()
+                        {
+                            return Err(error);
+                        }
+                        Ok(())
+                    }),
+            )
+            .await;
+        observation.finish(outcome(&result), true);
+        result
     }
 }
 
@@ -497,8 +559,8 @@ impl Inner {
     async fn completed(&self, result: Result<JobRecord>) -> Result<JobRecord> {
         // No admission, SQL, or failure lock is held across this external callback.
         let notification = match &self.completion {
-            Some(completion) => IN_COMPLETION_OBSERVER
-                .scope((), completion())
+            Some(completion) => file_io::phase(Phase::CompletionDrain, WaitReason::OwnedDrain)
+                .observe(IN_COMPLETION_OBSERVER.scope((), completion()))
                 .await
                 .map_err(|error| Error::Completion(Arc::new(error))),
             None => Ok(()),
@@ -550,9 +612,15 @@ impl Inner {
         key: JobKey,
         worker: Option<Completion>,
     ) -> Result<JobRecord> {
-        let cancelled = self.jobs.cancel(&key).await.map_err(Error::from);
+        let cancelled = file_io::phase(Phase::Sql, WaitReason::Database)
+            .observe(self.jobs.cancel(&key))
+            .await
+            .map_err(Error::from);
         let joined = match worker {
-            Some(worker) => worker.await.map(|_| ()),
+            Some(worker) => file_io::phase(Phase::Execute, WaitReason::OwnedDrain)
+                .observe(worker)
+                .await
+                .map(|_| ()),
             None => Ok(()),
         };
         // Business failure does not make joined scratch unsafe to reclaim.
@@ -590,7 +658,9 @@ impl Inner {
             }
             for target in &page {
                 if let Some(name) = &target.stage_name {
-                    self.staging.remove(name).await?;
+                    file_io::phase(Phase::Cleanup, WaitReason::BlockingIo)
+                        .observe(self.staging.remove(name))
+                        .await?;
                 }
             }
             after = page.last().expect("nonempty target page").key.clone();
@@ -604,19 +674,32 @@ impl Inner {
         context: ContextInput,
         stop: CancellationToken,
         queued: OwnedSemaphorePermit,
+        queue: file_io::PhaseGuard,
     ) -> Result<JobSnapshot> {
-        let _slot = tokio::select! { biased;
-            _ = self.stop.cancelled() => return Err(Error::Cancelled),
-            _ = stop.cancelled() => return Err(Error::Cancelled),
-            slot = self.slots.acquire() => slot.map_err(|_| Error::Closed)?,
-        };
+        let _slot = queue
+            .observe(async {
+                tokio::select! { biased;
+                    _ = self.stop.cancelled() => Err(Error::Cancelled),
+                    _ = stop.cancelled() => Err(Error::Cancelled),
+                    slot = self.slots.acquire() => slot.map_err(|_| Error::Closed),
+                }
+            })
+            .await?;
         drop(queued);
-        let claim = self
-            .jobs
-            .claim(&key, &self.node, &self.worker, self.config.lease_ms)
+        let claim = file_io::phase(Phase::Claim, WaitReason::Database)
+            .observe(async {
+                let claim = self
+                    .jobs
+                    .claim(&key, &self.node, &self.worker, self.config.lease_ms)
+                    .await?;
+                file_io::current().claimed(claim.snapshot().attempt);
+                Ok::<_, JobError>(claim)
+            })
             .await?;
         let observation = Observation::begin(Operation::JobAttempt);
-        let result = self.run_claim(&claim, &plugin, context, &stop).await;
+        let result = file_io::phase(Phase::Execute, WaitReason::None)
+            .observe(self.run_claim(&claim, &plugin, context, &stop))
+            .await;
         observation.finish(match &result {
             Ok(_) => Outcome::Succeeded,
             Err(error) if error.interrupted() => Outcome::Interrupted,
@@ -641,9 +724,12 @@ impl Inner {
         let work = async {
             let context = match context {
                 ContextInput::Fixed(bytes) => bytes,
-                ContextInput::Prepared(prepare) => prepare(attempt.clone(), writer_stop.clone())
-                    .await
-                    .map_err(|error| Error::ContextPreparation(Arc::new(error)))?,
+                ContextInput::Prepared(prepare) => {
+                    file_io::phase(Phase::ContextPreparation, WaitReason::Provider)
+                        .observe(prepare(attempt.clone(), writer_stop.clone()))
+                        .await
+                        .map_err(|error| Error::ContextPreparation(Arc::new(error)))?
+                }
             };
             if context.len() > weft_plugin_sdk::MAX_CONTROL_BYTES {
                 return Err(Error::Capacity);
@@ -707,13 +793,18 @@ impl Inner {
         // Once cancellation begins, keep polling work through RPC cleanup and
         // all disk/SQL joins. Never drop a transaction or import future here.
         heartbeat_stop.cancel();
-        if let Err(error) = beat_done.await
+        if let Err(error) = file_io::phase(Phase::HeartbeatDrain, WaitReason::OwnedDrain)
+            .observe(beat_done)
+            .await
             && interrupted.is_none()
         {
             interrupted = Some(error);
         }
         let error = match (result, interrupted) {
-            (Ok(()), None) => match self.jobs.complete(claim).await {
+            (Ok(()), None) => match file_io::phase(Phase::Sql, WaitReason::Database)
+                .observe(self.jobs.complete(claim))
+                .await
+            {
                 Ok(snapshot) => return Ok(snapshot),
                 Err(error) => error.into(),
             },
@@ -722,13 +813,25 @@ impl Inner {
             (Err(error), None) => error,
         };
         let persisted = if error.interrupted() {
-            self.jobs.pause(claim).await
+            file_io::phase(Phase::Sql, WaitReason::Database)
+                .observe(self.jobs.pause(claim))
+                .await
         } else {
-            self.jobs.fail(claim, error.failure()).await
+            file_io::phase(Phase::Sql, WaitReason::Database)
+                .observe(self.jobs.fail(claim, error.failure()))
+                .await
         };
         match persisted {
             Ok(_) | Err(JobError::LeaseLost) => Err(error),
             Err(cleanup) => Err(Error::combine(error, cleanup.into())),
         }
+    }
+}
+
+fn outcome<T>(result: &Result<T>) -> Outcome {
+    match result {
+        Ok(_) => Outcome::Succeeded,
+        Err(error) if error.interrupted() => Outcome::Interrupted,
+        Err(_) => Outcome::Failed,
     }
 }

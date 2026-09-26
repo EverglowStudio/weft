@@ -25,6 +25,110 @@ use weft_core::{
 
 const DEADLINE: Duration = Duration::from_secs(5);
 
+#[tokio::test]
+async fn owned_stream_reply_drop_keeps_publication_owned_and_close_rejects_live_writer() {
+    let root = tempfile::tempdir().unwrap();
+    let cas_root = root.path().join("cas");
+    let files = ManagedFiles::new(FileStore::open(&cas_root).unwrap());
+    let stop = CancellationToken::new();
+    let source = root.path().join("owned.part");
+    let mut writer = files.create_owned_file(&source, 7).unwrap();
+    writer.write(b"content", &stop).unwrap();
+    let owned = writer.finish(&stop).unwrap();
+    let expected = owned.manifest().clone();
+    let mut seal = Box::pin(files.seal_owned_stream_cancellable(owned, stop.clone()));
+    assert!(poll!(seal.as_mut()).is_pending());
+    drop(seal);
+    // FIFO query joins the abandoned operation before reading its published bytes.
+    let path = tokio::time::timeout(DEADLINE, files.ready_path(&expected.hash))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fs::read(path).unwrap(), b"content");
+
+    let mut live = files
+        .create_owned_file(root.path().join("live.part"), 1)
+        .unwrap();
+    files.close().await.unwrap();
+    assert!(matches!(live.write(b"x", &stop), Err(FileError::Cancelled)));
+    assert!(matches!(live.finish(&stop), Err(FileError::Cancelled)));
+    assert!(matches!(
+        files.create_owned_file(root.path().join("closed.part"), 0),
+        Err(ManagedFileError::Closed)
+    ));
+    assert!(!root.path().join("closed.part").exists());
+    assert_eq!(
+        FileStore::open(&cas_root)
+            .unwrap()
+            .manifest(&expected.hash)
+            .unwrap(),
+        expected
+    );
+}
+
+#[tokio::test]
+async fn cancelled_owned_seal_retains_raw_recovery_without_a_published_object() {
+    let root = tempfile::tempdir().unwrap();
+    let cas_root = root.path().join("cas");
+    let files = ManagedFiles::new(FileStore::open(&cas_root).unwrap());
+    let source = root.path().join("owned.part");
+    let stop = CancellationToken::new();
+    let mut writer = files.create_owned_file(&source, 7).unwrap();
+    writer.write(b"content", &stop).unwrap();
+    let owned = writer.finish(&stop).unwrap();
+    let hash = owned.manifest().hash.clone();
+    stop.cancel();
+    assert!(matches!(
+        files.seal_owned_stream_cancellable(owned, stop).await,
+        Err(ManagedFileError::File(FileError::Cancelled))
+    ));
+    assert_no_staging(&cas_root);
+    files.close().await.unwrap();
+    assert_eq!(fs::read(source).unwrap(), b"content");
+    assert!(
+        FileStore::open(cas_root)
+            .unwrap()
+            .open_reader(&hash)
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn close_drains_queued_owned_candidate_and_preserves_raw_recovery() {
+    let root = tempfile::tempdir().unwrap();
+    let cas_root = root.path().join("cas");
+    let store = FileStore::open(&cas_root).unwrap();
+    let files = ManagedFiles::new(store.clone());
+    let source = root.path().join("owned.part");
+    let stop = CancellationToken::new();
+    let mut writer = files.create_owned_file(&source, 7).unwrap();
+    writer.write(b"content", &stop).unwrap();
+    let owned = writer.finish(&stop).unwrap();
+    let hash = owned.manifest().hash.clone();
+    let remote = Remote::new(CHUNK_SIZE + 1, Some(0));
+    let transfer = files
+        .download(remote.clone(), &remote.manifest.hash)
+        .unwrap();
+    remote.wait_until_paused().await;
+    let mut seal = Box::pin(files.seal_owned_stream_cancellable(owned, stop));
+    assert!(poll!(seal.as_mut()).is_pending());
+    tokio::time::timeout(DEADLINE, files.close())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        seal.await,
+        Err(ManagedFileError::File(FileError::Cancelled))
+    ));
+    assert!(matches!(
+        transfer.wait().await,
+        Err(ManagedFileError::File(FileError::Cancelled))
+    ));
+    assert_no_staging(&cas_root);
+    assert!(store.open_reader(&hash).is_err());
+    assert_eq!(fs::read(source).unwrap(), b"content");
+}
+
 struct Remote {
     bytes: Vec<u8>,
     manifest: Manifest,

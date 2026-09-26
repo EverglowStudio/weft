@@ -2,11 +2,16 @@ use crate::{Error, Result};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 use tokio::{sync::mpsc, task::JoinHandle};
+use weft_core::{
+    diagnostics::file_io::{self, Phase, WaitReason},
+    files::{FileError, OwnedFile},
+    managed_files::{ManagedFileError, ManagedFiles},
+};
 use weft_plugin_sdk::CancellationToken;
 
 const MAX_STAGE_FILES: usize = weft_storage::jobs::MAX_JOBS as usize * 2;
@@ -18,6 +23,7 @@ pub(crate) struct Staging {
     lock: Mutex<Option<File>>,
     limit: u64,
     reservations: Mutex<BTreeMap<String, u64>>,
+    files: Arc<ManagedFiles>,
 }
 
 pub(crate) struct Writer {
@@ -28,10 +34,11 @@ pub(crate) struct Writer {
 pub(crate) struct Verified {
     pub hash: String,
     pub size: u64,
+    pub owned: OwnedFile,
 }
 
 impl Staging {
-    pub async fn open(root: PathBuf, limit: u64) -> Result<Arc<Self>> {
+    pub async fn open(root: PathBuf, limit: u64, files: Arc<ManagedFiles>) -> Result<Arc<Self>> {
         tokio::task::spawn_blocking(move || {
             fs::create_dir_all(&root)?;
             let root = fs::canonicalize(root)?;
@@ -78,6 +85,7 @@ impl Staging {
                 lock: Mutex::new(Some(lock)),
                 limit,
                 reservations: Mutex::new(reservations),
+                files,
             }))
         })
         .await?
@@ -107,6 +115,12 @@ impl Staging {
         tokio::task::spawn_blocking(move || {
             let path = staging.path(&name)?;
             regular_or_missing(&path)?;
+            // Keep raw bytes and their reservation if private CAS cleanup fails.
+            // No writer/queued seal is still running when this boundary is reached.
+            staging
+                .files
+                .discard_owned_file(&path)
+                .map_err(staging_error)?;
             match fs::remove_file(path) {
                 Ok(()) => File::open(&staging.root)?.sync_all()?,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -157,57 +171,84 @@ impl Staging {
             }
             reservations.insert(name.to_owned(), size);
         }
-        let staging = self.clone();
+        let files = self.files.clone();
         let (send, mut receive) = mpsc::channel::<Vec<u8>>(1);
+        let observation = file_io::phase(Phase::StageWrite, WaitReason::BlockingIo);
         let done = tokio::task::spawn_blocking(move || {
-            let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-            let mut hash = blake3::Hasher::new();
-            let mut written = 0_u64;
-            while let Some(bytes) = receive.blocking_recv() {
+            observation.observe_sync(|| {
+                let mut file = files.create_owned_file(path, size).map_err(staging_error)?;
+                let disk_stop = weft_core::CancellationToken::new();
+                let mut written = 0_u64;
+                file_io::current().waiting(WaitReason::WriterInput);
+                while let Some(bytes) = receive.blocking_recv() {
+                    file_io::current().waiting(WaitReason::BlockingIo);
+                    if stop.is_cancelled() {
+                        return Err(Error::Cancelled);
+                    }
+                    if bytes.len() > weft_plugin_sdk::MAX_CHUNK_BYTES
+                        || written
+                            .checked_add(bytes.len() as u64)
+                            .is_none_or(|end| end > size)
+                    {
+                        return Err(Error::SourceChanged);
+                    }
+                    file.write(&bytes, &disk_stop)
+                        .map_err(|error| staging_error(error.into()))?;
+                    written += bytes.len() as u64;
+                    file_io::current().waiting(WaitReason::WriterInput);
+                }
                 if stop.is_cancelled() {
                     return Err(Error::Cancelled);
                 }
-                if bytes.len() > weft_plugin_sdk::MAX_CHUNK_BYTES
-                    || written
-                        .checked_add(bytes.len() as u64)
-                        .is_none_or(|end| end > size)
-                {
+                if written != size {
                     return Err(Error::SourceChanged);
                 }
-                file.write_all(&bytes)?;
-                hash.update(&bytes);
-                written += bytes.len() as u64;
-            }
-            if stop.is_cancelled() {
-                return Err(Error::Cancelled);
-            }
-            if written != size {
-                return Err(Error::SourceChanged);
-            }
-            file.sync_all()?;
-            File::open(&staging.root)?.sync_all()?;
-            Ok(Verified {
-                hash: hash.finalize().to_hex().to_string(),
-                size: written,
+                file_io::current().waiting(WaitReason::BlockingIo);
+                let owned = file
+                    .finish(&disk_stop)
+                    .map_err(|error| staging_error(error.into()))?;
+                let verified = Verified {
+                    hash: owned.manifest().hash.clone(),
+                    size: written,
+                    owned,
+                };
+                Ok(verified)
             })
         });
         Ok(Writer { send, done })
     }
 }
 
+fn staging_error(error: ManagedFileError) -> Error {
+    // Preserve the existing ingest filesystem cause for the same OS failure.
+    match error {
+        ManagedFileError::File(FileError::Io(error)) => error.into(),
+        other => other.into(),
+    }
+}
+
 impl Writer {
     pub async fn write(&self, bytes: Vec<u8>) -> Result<()> {
-        self.send
+        let observed = file_io::current();
+        observed.waiting(WaitReason::WriterCapacity);
+        let result = self
+            .send
             .send(bytes)
             .await
-            .map_err(|_| Error::Invalid("staging worker ended"))
+            .map_err(|_| Error::Invalid("staging worker ended"));
+        observed.waiting(WaitReason::Provider);
+        result
     }
 
     /// Always awaited, also after stream/DB/cancellation errors. Closing the
     /// one-frame channel ends the blocking writer; its I/O is never detached.
     pub async fn finish(self) -> Result<Verified> {
-        drop(self.send);
-        self.done.await?
+        file_io::phase(Phase::DiskDrain, WaitReason::OwnedDrain)
+            .observe(async {
+                drop(self.send);
+                self.done.await?
+            })
+            .await
     }
 }
 
@@ -238,7 +279,13 @@ mod tests {
     #[tokio::test]
     async fn writer_io_failure_is_joined_and_cannot_be_verified() {
         let root = tempfile::tempdir().unwrap();
-        let staging = Staging::open(root.path().to_owned(), 1024).await.unwrap();
+        let cas = tempfile::tempdir().unwrap();
+        let files = Arc::new(ManagedFiles::new(
+            weft_core::files::FileStore::open(cas.path()).unwrap(),
+        ));
+        let staging = Staging::open(root.path().to_owned(), 1024, files.clone())
+            .await
+            .unwrap();
         let name = format!("{}.part", uuid::Uuid::new_v4());
         // A deterministic real filesystem failure without exhausting the host
         // disk or relying on permission denial when the test runs as root.
@@ -248,9 +295,10 @@ mod tests {
         std::fs::remove_dir(staging.path(&name).unwrap()).unwrap();
         staging.remove(&name).await.unwrap();
         staging.close();
-        Staging::open(root.path().to_owned(), 1024)
+        Staging::open(root.path().to_owned(), 1024, files.clone())
             .await
             .unwrap()
             .close();
+        files.close().await.unwrap();
     }
 }

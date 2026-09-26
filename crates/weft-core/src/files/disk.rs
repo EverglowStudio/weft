@@ -2,10 +2,11 @@ use super::{
     CHUNK_SIZE, FileError, FileReader, FileResult, MAX_FILE_SIZE, Manifest, ManifestPage,
     check_cancelled, chunk_offset,
     layout::{ensure_directory, regular_or_missing, sync_parent},
-    manifest::{HEADER_SIZE, ManifestFile, write_header},
+    manifest::{ManifestFile, ManifestWriter, write_header},
     reader::{Pins, ReadPin},
     validate_hash,
 };
+use crate::diagnostics::file_io::{self, Counter, Io, IoKind, Phase, WaitReason};
 use std::{
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom, Write},
@@ -213,7 +214,7 @@ impl FileStore {
 
     /// Existing object names are immutable, even when their bytes are corrupt. Never replace
     /// one to make an import succeed; explicit offline repair is outside this store's contract.
-    fn verify_existing_object(
+    pub(super) fn verify_existing_object(
         &self,
         summary: &Manifest,
         candidate: &mut ManifestFile,
@@ -235,25 +236,28 @@ impl FileStore {
         summary: &Manifest,
         stop: &CancellationToken,
     ) -> FileResult<PathBuf> {
-        let destination = self.object_path(&summary.hash)?;
-        self.prepare_parent(&destination)?;
-        check_cancelled(stop)?;
-        match fs::hard_link(source, &destination) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                // A raced-in target is not evidence of success: revalidate its bytes and root.
-                let mut reader = self.open_reader(&summary.hash)?;
-                if reader.manifest != *summary {
-                    return Err(FileError::Integrity("immutable object changed"));
+        file_io::phase(Phase::ObjectPublish, WaitReason::BlockingIo).observe_sync(|| {
+            let destination = self.object_path(&summary.hash)?;
+            self.prepare_parent(&destination)?;
+            check_cancelled(stop)?;
+            match fs::hard_link(source, &destination) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    // A raced-in target is not evidence of success: revalidate its bytes and root.
+                    let mut reader = self.open_reader(&summary.hash)?;
+                    if reader.manifest != *summary {
+                        return Err(FileError::Integrity("immutable object changed"));
+                    }
+                    verify_file(&mut reader.file, &mut reader.table, stop)?;
+                    file_io::record(Counter::DedupHits, 1);
+                    reader.file.sync_all()?;
                 }
-                verify_file(&mut reader.file, &mut reader.table, stop)?;
-                reader.file.sync_all()?;
+                Err(error) => return Err(error.into()),
             }
-            Err(error) => return Err(error.into()),
-        }
-        // Publication has committed. Finish durability even if cancellation now races it.
-        sync_parent(&destination)?;
-        Ok(destination)
+            // Publication has committed. Finish durability even if cancellation now races it.
+            sync_parent(&destination)?;
+            Ok(destination)
+        })
     }
 
     /// Publish an already-verified table without replacing a table retained by live readers.
@@ -264,43 +268,45 @@ impl FileStore {
         summary: &Manifest,
         stop: &CancellationToken,
     ) -> FileResult<()> {
-        check_cancelled(stop)?;
-        let mut candidate = ManifestFile::open(staged, &summary.hash)?;
-        if candidate.summary != *summary {
-            return Err(FileError::Integrity("staged manifest identity"));
-        }
-        File::open(staged)?.sync_all()?;
-        let destination = self.manifest_path(&summary.hash)?;
-        self.prepare_parent(&destination)?;
-        check_cancelled(stop)?;
-        match fs::hard_link(staged, &destination) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                let mut existing = self.load_manifest(&summary.hash)?;
-                if existing.summary != *summary {
-                    return Err(FileError::Integrity("immutable manifest changed"));
-                }
-                let mut start = 0;
-                while start < summary.chunk_count() {
-                    check_cancelled(stop)?;
-                    let page = candidate.page(start)?;
-                    if page != existing.page(start)? {
+        file_io::phase(Phase::ManifestPublish, WaitReason::BlockingIo).observe_sync(|| {
+            check_cancelled(stop)?;
+            let mut candidate = ManifestFile::open(staged, &summary.hash)?;
+            if candidate.summary != *summary {
+                return Err(FileError::Integrity("staged manifest identity"));
+            }
+            File::open(staged)?.sync_all()?;
+            let destination = self.manifest_path(&summary.hash)?;
+            self.prepare_parent(&destination)?;
+            check_cancelled(stop)?;
+            match fs::hard_link(staged, &destination) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    let mut existing = self.load_manifest(&summary.hash)?;
+                    if existing.summary != *summary {
                         return Err(FileError::Integrity("immutable manifest changed"));
                     }
-                    start = start
-                        .checked_add(page.chunk_hashes.len() as u64)
-                        .ok_or(FileError::Invalid("manifest page offset overflow"))?;
+                    let mut start = 0;
+                    while start < summary.chunk_count() {
+                        check_cancelled(stop)?;
+                        let page = candidate.page(start)?;
+                        if page != existing.page(start)? {
+                            return Err(FileError::Integrity("immutable manifest changed"));
+                        }
+                        start = start
+                            .checked_add(page.chunk_hashes.len() as u64)
+                            .ok_or(FileError::Invalid("manifest page offset overflow"))?;
+                    }
                 }
+                Err(error) => return Err(error.into()),
             }
-            Err(error) => return Err(error.into()),
-        }
-        File::open(&destination)?.sync_all()?;
-        sync_parent(&destination)?;
-        check_cancelled(stop)
+            File::open(&destination)?.sync_all()?;
+            sync_parent(&destination)?;
+            check_cancelled(stop)
+        })
     }
 }
 
-fn check_source(path: &Path, input: &File, before: &fs::Metadata) -> FileResult<()> {
+pub(super) fn check_source(path: &Path, input: &File, before: &fs::Metadata) -> FileResult<()> {
     if !same_source(before, &input.metadata()?)?
         || !same_source(before, &fs::symlink_metadata(path)?)?
     {
@@ -335,29 +341,29 @@ pub(super) fn copy_source(
     stop: &CancellationToken,
     mut progress: impl FnMut(u64, u64),
 ) -> FileResult<Manifest> {
-    progress(0, size);
-    check_cancelled(stop)?;
-    table.write_all(&[0; HEADER_SIZE as usize])?;
-    let mut whole = blake3::Hasher::new();
-    let mut buffer = vec![0; CHUNK_SIZE];
-    let mut remaining = size;
-    while remaining > 0 {
+    file_io::phase(Phase::Copy, WaitReason::BlockingIo).observe_sync(|| {
+        progress(0, size);
         check_cancelled(stop)?;
-        let length = remaining.min(CHUNK_SIZE as u64) as usize;
-        input.read_exact(&mut buffer[..length])?;
-        whole.update(&buffer[..length]);
-        table.write_all(blake3::hash(&buffer[..length]).as_bytes())?;
-        output.write_all(&buffer[..length])?;
-        remaining -= length as u64;
-        progress(size - remaining, size);
-    }
-    check_cancelled(stop)?;
-    if input.read(&mut buffer[..1])? != 0 || input.metadata()?.len() != size {
-        return Err(FileError::Integrity("source length changed during import"));
-    }
-    Ok(Manifest {
-        hash: whole.finalize().to_hex().to_string(),
-        size,
+        let mut hashes = ManifestWriter::new(table, size)?;
+        file_io::record(Counter::CopyPasses, 1);
+        let mut buffer = vec![0; CHUNK_SIZE];
+        let mut remaining = size;
+        while remaining > 0 {
+            check_cancelled(stop)?;
+            let length = remaining.min(CHUNK_SIZE as u64) as usize;
+            Io::new(input, IoKind::Content).read_exact(&mut buffer[..length])?;
+            hashes.update(table, &buffer[..length])?;
+            Io::new(output, IoKind::Content).write_all(&buffer[..length])?;
+            remaining -= length as u64;
+            progress(size - remaining, size);
+        }
+        check_cancelled(stop)?;
+        if Io::new(input, IoKind::Content).read(&mut buffer[..1])? != 0
+            || input.metadata()?.len() != size
+        {
+            return Err(FileError::Integrity("source length changed during import"));
+        }
+        hashes.finish()
     })
 }
 
@@ -368,28 +374,37 @@ pub(super) fn verify_file(
     manifest: &mut ManifestFile<impl std::borrow::BorrowMut<File>>,
     stop: &CancellationToken,
 ) -> FileResult<()> {
-    check_cancelled(stop)?;
-    if file.metadata()?.len() != manifest.summary.size {
-        return Err(FileError::Integrity("whole file length"));
-    }
-    file.seek(SeekFrom::Start(0))?;
-    let mut whole = blake3::Hasher::new();
-    let mut buffer = vec![0; CHUNK_SIZE];
-    for index in 0..manifest.summary.chunk_count() {
+    file_io::phase(Phase::Verify, WaitReason::BlockingIo).observe_sync(|| {
         check_cancelled(stop)?;
-        let length = manifest.summary.chunk_len(index)?;
-        file.read_exact(&mut buffer[..length])?;
-        manifest.verify_chunk(index, &buffer[..length])?;
-        whole.update(&buffer[..length]);
-    }
-    check_cancelled(stop)?;
-    if file.read(&mut buffer[..1])? != 0
-        || file.metadata()?.len() != manifest.summary.size
-        || whole.finalize().to_hex().as_str() != manifest.summary.hash
-    {
-        return Err(FileError::Integrity("whole file hash or length"));
-    }
-    Ok(())
+        if file.metadata()?.len() != manifest.summary.size {
+            return Err(FileError::Integrity("whole file length"));
+        }
+        file.seek(SeekFrom::Start(0))?;
+        let mut whole = blake3::Hasher::new();
+        file_io::record(Counter::WholeHashPasses, 1);
+        file_io::record(Counter::ChunkHashPasses, 1);
+        let mut buffer = vec![0; CHUNK_SIZE];
+        for index in 0..manifest.summary.chunk_count() {
+            check_cancelled(stop)?;
+            let length = manifest.summary.chunk_len(index)?;
+            Io::new(file, IoKind::Content).read_exact(&mut buffer[..length])?;
+            manifest.verify_chunk(index, &buffer[..length])?;
+            whole.update(&buffer[..length]);
+            file_io::record(Counter::WholeHashBytes, length as u64);
+        }
+        file_io::record(Counter::ChunkHashCompleted, 1);
+        check_cancelled(stop)?;
+        if Io::new(file, IoKind::Content).read(&mut buffer[..1])? != 0
+            || file.metadata()?.len() != manifest.summary.size
+            || {
+                file_io::record(Counter::WholeHashCompleted, 1);
+                whole.finalize().to_hex().as_str() != manifest.summary.hash
+            }
+        {
+            return Err(FileError::Integrity("whole file hash or length"));
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]

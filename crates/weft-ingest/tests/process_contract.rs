@@ -1,6 +1,8 @@
 #![cfg(unix)]
 #[path = "process_contract/context_preparation.rs"]
 mod context_preparation;
+#[path = "process_contract/file_io.rs"]
+mod file_io;
 mod support;
 
 use std::{sync::atomic::AtomicUsize, time::Duration};
@@ -133,17 +135,30 @@ async fn dropped_completion_observers_still_join_notification_after_commit() {
         .unwrap()
         .into_full()
         .unwrap();
-    drop(
-        h.runtime
-            .start(&request.key, h.plugin.clone(), Vec::new())
-            .await
-            .unwrap(),
-    );
+    let run = h
+        .runtime
+        .start(&request.key, h.plugin.clone(), Vec::new())
+        .await
+        .unwrap();
+    let observation_run = run.observation_run_id();
+    drop(run);
     tokio::time::timeout(WAIT, entered.acquire())
         .await
         .unwrap()
         .unwrap()
         .forget();
+    let active = weft_core::diagnostics::file_io::snapshot()
+        .active
+        .into_iter()
+        .find(|value| value.run_id == observation_run)
+        .unwrap();
+    assert!(active.outcome.is_none() && !active.drained);
+    assert!(
+        active
+            .active
+            .iter()
+            .any(|phase| phase.phase == weft_core::diagnostics::file_io::Phase::CompletionDrain)
+    );
     let mut close = Box::pin(h.runtime.close());
     assert!(futures::poll!(close.as_mut()).is_pending());
     drop(close);
@@ -153,6 +168,16 @@ async fn dropped_completion_observers_still_join_notification_after_commit() {
         .unwrap()
         .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let complete = weft_core::diagnostics::file_io::snapshot()
+        .completed
+        .into_iter()
+        .find(|value| value.run_id == observation_run)
+        .unwrap();
+    assert!(complete.drained && complete.active.is_empty());
+    assert_eq!(
+        complete.outcome,
+        Some(weft_core::diagnostics::Outcome::Succeeded)
+    );
     h.close(false).await;
 }
 
@@ -489,18 +514,49 @@ async fn cancel_wait_joins_provider_and_writer_after_observer_is_dropped() {
         .unwrap()
         .into_full()
         .unwrap();
-    drop(
-        h.runtime
-            .start(&request.key, h.plugin.clone(), Vec::new())
-            .await
-            .unwrap(),
-    );
+    let run = h
+        .runtime
+        .start(&request.key, h.plugin.clone(), Vec::new())
+        .await
+        .unwrap();
+    let observation_run = run.observation_run_id();
+    drop(run);
     until_event(&h.marker, "stalled").await;
+    let active = weft_core::diagnostics::file_io::snapshot()
+        .active
+        .into_iter()
+        .find(|value| value.run_id == observation_run)
+        .unwrap();
+    assert!(active.outcome.is_none() && !active.drained);
+    assert!(
+        active
+            .active
+            .iter()
+            .any(|phase| phase.phase == weft_core::diagnostics::file_io::Phase::Download)
+    );
     let state = tokio::time::timeout(WAIT, h.runtime.cancel_and_wait(&request.key))
         .await
         .unwrap()
         .unwrap();
     let state = state.into_full().unwrap();
+    let stopped = weft_core::diagnostics::file_io::snapshot()
+        .completed
+        .into_iter()
+        .find(|value| value.run_id == observation_run)
+        .unwrap();
+    assert!(stopped.drained && stopped.active.is_empty());
+    assert_eq!(
+        stopped.outcome,
+        Some(weft_core::diagnostics::Outcome::Interrupted)
+    );
+    assert_eq!(
+        stopped.phases[weft_core::diagnostics::file_io::Phase::DiskDrain as usize].started,
+        1
+    );
+    assert_eq!(
+        stopped.phases[weft_core::diagnostics::file_io::Phase::RpcDrain as usize].started,
+        1
+    );
     assert_eq!(state.state, JobState::Cancelled);
     assert_eq!(state.published_files, 0);
     assert!(
@@ -1248,8 +1304,33 @@ async fn killed_ingest_process_reopens_durable_frontier_and_resumes_explicitly()
         .spawn()
         .unwrap();
     until_event(&root.path().join("events"), "stalled").await;
+    // Kill only after the real blocking writer has created partial CAS bytes.
+    // Neither the writer nor StagedFile destructors can clean these names on SIGKILL.
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let started = std::fs::read_dir(root.path().join("cas/staging"))
+                .unwrap()
+                .any(|entry| {
+                    let entry = entry.unwrap();
+                    entry.file_name().to_string_lossy().ends_with("-data.tmp")
+                        && entry.metadata().is_ok_and(|metadata| metadata.len() > 0)
+                });
+            if started {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     child.kill().await.unwrap();
     assert!(!child.wait().await.unwrap().success());
+    assert_eq!(
+        std::fs::read_dir(root.path().join("cas/staging"))
+            .unwrap()
+            .count(),
+        2
+    );
     // The parent fixture reaps the supervised worker; the OS reaps its orphan
     // provider after this exact recorded PID is terminated.
     drop(orphan);
@@ -1325,6 +1406,12 @@ async fn killed_ingest_process_reopens_durable_frontier_and_resumes_explicitly()
     assert_eq!(
         (complete.state, complete.attempt, complete.published_files),
         (JobState::Completed, 2, 2)
+    );
+    assert!(
+        std::fs::read_dir(root.path().join("cas/staging"))
+            .unwrap()
+            .next()
+            .is_none()
     );
     let target = jobs
         .targets(&key, "", 128)

@@ -1,15 +1,21 @@
 //! Owner-scoped native CAS work, independent of the database actor.
 //!
-//! One operation runs at a time, with at most sixteen queued operations. All filesystem work
+//! One queued operation runs at a time, with at most sixteen queued operations. Filesystem work
 //! runs on blocking workers; downloads retain the existing Transfer protocol and writer lock.
+//! Exclusive stream writers, like readers, are handed to a caller-owned blocking worker;
+//! only their stopped candidates enter this runtime's publication queue.
 //! Dropping a request handle only detaches its observer. Explicit cancellation or runtime close
 //! stops downloads and scans at chunk boundaries; started I/O is drained before close returns.
 
 #![cfg(not(target_arch = "wasm32"))]
 
+use crate::diagnostics::{
+    Outcome,
+    file_io::{self, Context, Phase, PhaseGuard, WaitReason},
+};
 use crate::files::{
-    FileError, FileReader, FileRemote, FileResult, FileStore, Manifest, Transfer, TransferPhase,
-    TransferState, validate_hash,
+    FileError, FileReader, FileRemote, FileResult, FileStore, Manifest, OwnedFile, OwnedFileWriter,
+    Transfer, TransferPhase, TransferState, validate_hash,
 };
 use futures::{
     FutureExt,
@@ -46,6 +52,7 @@ pub struct ManagedFiles {
     tx: Mutex<mpsc::Sender<Command>>,
     stop: CancellationToken,
     done: Shared<BoxFuture<'static, Result<(), TaskError>>>,
+    writer_store: FileStore,
 }
 
 impl ManagedFiles {
@@ -53,13 +60,14 @@ impl ManagedFiles {
     pub fn new(store: FileStore) -> Self {
         let (tx, rx) = mpsc::channel(MANAGED_FILE_QUEUE_CAPACITY);
         let stop = CancellationToken::new();
-        let task = crate::spawn(run(store, rx, stop.clone()));
+        let task = crate::spawn(run(store.clone(), rx, stop.clone()));
         Self {
             tx: Mutex::new(tx),
             stop,
             // Shared preserves the join even when a close caller drops its future; the worker runs
             // independently and subsequent close calls receive the same terminal result.
             done: async move { task.wait().await? }.boxed().shared(),
+            writer_store: store,
         }
     }
 
@@ -83,6 +91,53 @@ impl ManagedFiles {
             source: source.as_ref().to_owned(),
             stop,
             reply,
+            observation: file_io::phase(Phase::CasQueue, WaitReason::FileQueue),
+        })?;
+        receive_result(receive).await
+    }
+
+    /// Construct an exclusive CAS writer on the caller's blocking worker. As with
+    /// open_reader, ownership leaves the actor: the caller must stop/join writing
+    /// before closing this runtime. Ingest already supplies that shutdown order.
+    /// Runtime close also rejects subsequent writes/finish on this writer.
+    pub fn create_owned_file(
+        &self,
+        path: impl AsRef<Path>,
+        size: u64,
+    ) -> ManagedFileResult<OwnedFileWriter> {
+        if self.stop.is_cancelled() {
+            return Err(ManagedFileError::Closed);
+        }
+        let writer = self.writer_store.create_owned_file(path, size)?;
+        let _admission = self.tx.lock().unwrap();
+        if self.stop.is_cancelled() {
+            return Err(ManagedFileError::Closed);
+        }
+        Ok(writer.with_lifetime(self.stop.clone()))
+    }
+
+    /// Targeted recovery cleanup on the caller's blocking worker, after all
+    /// writers/sealing requests for this name have joined. It remains available
+    /// during shutdown so cleanup never depends on renewed queue admission.
+    pub fn discard_owned_file(&self, recovery: impl AsRef<Path>) -> ManagedFileResult<()> {
+        self.writer_store
+            .discard_owned_file(recovery)
+            .map_err(Into::into)
+    }
+
+    /// Queue an opaque stopped candidate, after the caller's durable intent.
+    /// The actor owns and joins publication even if its reply observer is dropped.
+    pub async fn seal_owned_stream_cancellable(
+        &self,
+        owned: OwnedFile,
+        stop: CancellationToken,
+    ) -> ManagedFileResult<Manifest> {
+        let (reply, receive) = oneshot::channel();
+        self.submit(Command::SealOwned {
+            owned: Box::new(owned),
+            stop,
+            reply,
+            observation: file_io::phase(Phase::CasQueue, WaitReason::FileQueue),
         })?;
         receive_result(receive).await
     }
@@ -95,6 +150,7 @@ impl ManagedFiles {
         self.submit(Command::ReadyPath {
             hash: hash.to_owned(),
             reply,
+            observation: file_io::phase(Phase::CasQueue, WaitReason::FileQueue),
         })?;
         receive_result(receive).await
     }
@@ -215,14 +271,22 @@ async fn receive_result<T>(receive: oneshot::Receiver<FileResult<T>>) -> Managed
 }
 
 enum Command {
+    SealOwned {
+        owned: Box<OwnedFile>,
+        stop: CancellationToken,
+        reply: oneshot::Sender<FileResult<Manifest>>,
+        observation: PhaseGuard,
+    },
     Import {
         source: PathBuf,
         stop: CancellationToken,
         reply: oneshot::Sender<FileResult<Manifest>>,
+        observation: PhaseGuard,
     },
     ReadyPath {
         hash: String,
         reply: oneshot::Sender<FileResult<PathBuf>>,
+        observation: PhaseGuard,
     },
     OpenReader {
         hash: String,
@@ -234,10 +298,27 @@ enum Command {
 impl Command {
     fn cancel(self) {
         match self {
-            Self::Import { reply, .. } => {
+            Self::SealOwned {
+                owned,
+                reply,
+                observation,
+                ..
+            } => {
+                // Private scratch must be released before the observer wakes.
+                drop(owned);
+                observation.finish(Outcome::Interrupted);
                 let _ = reply.send(Err(FileError::Cancelled));
             }
-            Self::ReadyPath { reply, .. } => {
+            Self::Import {
+                reply, observation, ..
+            } => {
+                observation.finish(Outcome::Interrupted);
+                let _ = reply.send(Err(FileError::Cancelled));
+            }
+            Self::ReadyPath {
+                reply, observation, ..
+            } => {
+                observation.finish(Outcome::Interrupted);
                 let _ = reply.send(Err(FileError::Cancelled));
             }
             Self::OpenReader { reply, .. } => {
@@ -265,22 +346,55 @@ async fn run(
             },
         };
         let failure = match command {
+            Command::SealOwned {
+                owned,
+                stop: external,
+                reply,
+                observation,
+            } => {
+                let context = observation.context();
+                observation.finish(Outcome::Succeeded);
+                blocking(
+                    store.clone(),
+                    &stop,
+                    external,
+                    reply,
+                    context.phase(Phase::CasImport, WaitReason::BlockingIo),
+                    move |store, stop| store.seal_owned_stream_cancellable(*owned, &stop),
+                )
+                .await
+            }
             Command::Import {
                 source,
                 stop: external,
                 reply,
+                observation,
             } => {
-                blocking(store.clone(), &stop, external, reply, move |store, stop| {
-                    store.import_file_cancellable(source, &stop)
-                })
+                let context = observation.context();
+                observation.finish(Outcome::Succeeded);
+                blocking(
+                    store.clone(),
+                    &stop,
+                    external,
+                    reply,
+                    context.phase(Phase::CasImport, WaitReason::BlockingIo),
+                    move |store, stop| store.import_file_cancellable(source, &stop),
+                )
                 .await
             }
-            Command::ReadyPath { hash, reply } => {
+            Command::ReadyPath {
+                hash,
+                reply,
+                observation,
+            } => {
+                let context = observation.context();
+                observation.finish(Outcome::Succeeded);
                 blocking(
                     store.clone(),
                     &stop,
                     CancellationToken::new(),
                     reply,
+                    context.phase(Phase::CasReady, WaitReason::BlockingIo),
                     move |store, stop| store.ready_path_cancellable(&hash, &stop),
                 )
                 .await
@@ -291,6 +405,7 @@ async fn run(
                     &stop,
                     CancellationToken::new(),
                     reply,
+                    Context::default().phase(Phase::CasReady, WaitReason::BlockingIo),
                     move |store, _stop| store.open_reader(&hash),
                 )
                 .await
@@ -315,9 +430,13 @@ async fn blocking<T: Send + 'static>(
     stop: &CancellationToken,
     external: CancellationToken,
     reply: oneshot::Sender<FileResult<T>>,
+    observation: PhaseGuard,
     operation: impl FnOnce(FileStore, CancellationToken) -> FileResult<T> + Send + 'static,
 ) -> Option<TaskError> {
     if stop.is_cancelled() || external.is_cancelled() {
+        // A stopped owned candidate may be captured by this closure.
+        drop(operation);
+        observation.finish(Outcome::Interrupted);
         let _ = reply.send(Err(FileError::Cancelled));
         return None;
     }
@@ -325,7 +444,9 @@ async fn blocking<T: Send + 'static>(
     // cancellation cause into the scanner while the actor retains ownership of the worker join.
     let cancellation = CancellationToken::new();
     let worker_stop = cancellation.clone();
-    let mut worker = tokio::task::spawn_blocking(move || operation(store, worker_stop));
+    let observed = observation.context();
+    let mut worker =
+        tokio::task::spawn_blocking(move || observed.scope_sync(|| operation(store, worker_stop)));
     let joined = tokio::select! { biased;
         _ = stop.cancelled() => {
             cancellation.cancel();
@@ -344,6 +465,11 @@ async fn blocking<T: Send + 'static>(
     if result.is_ok() && (stop.is_cancelled() || external.is_cancelled()) {
         result = Err(FileError::Cancelled);
     }
+    observation.finish(match &result {
+        Ok(_) => Outcome::Succeeded,
+        Err(FileError::Cancelled) => Outcome::Interrupted,
+        Err(_) => Outcome::Failed,
+    });
     let _ = reply.send(result);
     failure
 }

@@ -1,5 +1,7 @@
 use crate::{Error, Result, disk::Verified, runtime::Inner};
 use std::sync::Arc;
+use weft_core::diagnostics::file_io::{self, Counter, Phase, WaitReason};
+use weft_core::files::OwnedFile;
 use weft_plugin_host::{Attempt, PluginHandle};
 use weft_plugin_sdk::{CancellationToken, DiscoverRequest, ReadRequest, ResolveRequest, Target};
 use weft_storage::{
@@ -26,34 +28,45 @@ pub(crate) async fn run(
             &claim.snapshot().request.source,
         )
         .await?;
-        inner.jobs.record_root(claim, source(&target)).await?;
+        sql(inner.jobs.record_root(claim, source(&target))).await?;
     }
-    while let Some(mut target) = inner.jobs.next_target(key).await? {
+    while let Some(mut target) = sql(inner.jobs.next_target(key)).await? {
         attempt.ensure_current()?;
         if target.item_id.is_none() {
+            let mut owned = None;
             if target.intent.is_none() {
-                inner.jobs.pin_publication(claim, &target.key).await?;
+                sql(inner.jobs.pin_publication(claim, &target.key)).await?;
                 target = if target.source.directory {
-                    inner.jobs.prepare(claim, &target.key, None).await?
+                    file_io::phase(Phase::Prepare, WaitReason::Database)
+                        .observe(inner.jobs.prepare(claim, &target.key, None))
+                        .await?
                 } else {
-                    download(inner, claim, plugin, context, attempt, writer_stop, &target).await?
+                    let (downloaded, candidate) =
+                        download(inner, claim, plugin, context, attempt, writer_stop, &target)
+                            .await?;
+                    owned = Some(candidate);
+                    downloaded
                 };
             }
             if !target.source.directory {
-                seal(inner, claim, &target, disk_stop).await?;
-                target = inner.jobs.target(key, &target.key).await?;
+                seal(inner, claim, &target, disk_stop, owned).await?;
+                target = sql(inner.jobs.target(key, &target.key)).await?;
             }
             attempt.ensure_current()?;
-            inner.store.publish_job_target(claim, &target.key).await?;
+            file_io::phase(Phase::Publish, WaitReason::Database)
+                .observe(inner.store.publish_job_target(claim, &target.key))
+                .await?;
             if let Some(name) = &target.stage_name {
-                inner.staging.remove(name).await?;
+                file_io::phase(Phase::Cleanup, WaitReason::BlockingIo)
+                    .observe(inner.staging.remove(name))
+                    .await?;
             }
-            target = inner.jobs.target(key, &target.key).await?;
+            target = sql(inner.jobs.target(key, &target.key)).await?;
         }
         if target.source.directory && !target.enumerated {
             attempt.ensure_current()?;
-            let page = plugin
-                .discover(
+            let page = file_io::phase(Phase::Discover, WaitReason::Provider)
+                .observe(plugin.discover(
                     attempt,
                     DiscoverRequest {
                         target: target.source.id.clone(),
@@ -63,26 +76,27 @@ pub(crate) async fn run(
                         ..Default::default()
                     },
                     inner.config.call_timeout,
-                )
+                ))
                 .await?;
             let entries: Vec<_> = page.targets.iter().map(source).collect();
-            inner
-                .jobs
-                .record_page(
-                    claim,
-                    &target.key,
-                    &target.cursor,
-                    page.next_cursor,
-                    &entries,
-                )
-                .await?;
+            sql(inner.jobs.record_page(
+                claim,
+                &target.key,
+                &target.cursor,
+                page.next_cursor,
+                &entries,
+            ))
+            .await?;
         }
     }
-    while let Some(placement) = inner.jobs.next_placement(key).await? {
+    while let Some(placement) = sql(inner.jobs.next_placement(key)).await? {
         attempt.ensure_current()?;
-        inner
-            .store
-            .publish_job_placement(claim, &placement.parent_item_id, &placement.target_key)
+        file_io::phase(Phase::Publish, WaitReason::Database)
+            .observe(inner.store.publish_job_placement(
+                claim,
+                &placement.parent_item_id,
+                &placement.target_key,
+            ))
             .await?;
     }
     Ok(())
@@ -95,21 +109,25 @@ async fn resolve(
     attempt: &Attempt,
     id: &str,
 ) -> Result<Target> {
-    let response = plugin
-        .resolve(
-            attempt,
-            ResolveRequest {
-                target: id.to_owned(),
-                context: context.to_vec(),
-                ..Default::default()
-            },
-            inner.config.call_timeout,
-        )
-        .await?;
-    response
-        .target
-        .into_option()
-        .ok_or(Error::Invalid("provider omitted resolved target"))
+    file_io::phase(Phase::Resolve, WaitReason::Provider)
+        .observe(async {
+            let response = plugin
+                .resolve(
+                    attempt,
+                    ResolveRequest {
+                        target: id.to_owned(),
+                        context: context.to_vec(),
+                        ..Default::default()
+                    },
+                    inner.config.call_timeout,
+                )
+                .await?;
+            response
+                .target
+                .into_option()
+                .ok_or(Error::Invalid("provider omitted resolved target"))
+        })
+        .await
 }
 
 fn source(target: &Target) -> SourceTarget {
@@ -130,102 +148,109 @@ async fn download(
     attempt: &Attempt,
     writer_stop: &CancellationToken,
     previous: &TargetSnapshot,
-) -> Result<TargetSnapshot> {
-    let resolved = resolve(inner, plugin, context, attempt, &previous.source.id).await?;
-    let target = inner
-        .jobs
-        .resolved(claim, &previous.key, source(&resolved))
-        .await?;
-    if let Some(name) = &target.stage_name {
-        inner.staging.remove(name).await?;
-    }
-    let name = format!("{}.part", uuid::Uuid::new_v4());
-    // Persist the staging identity first. A crash can leave a missing scratch
-    // file, but cannot create an unidentifiable file outside the durable job.
-    inner.jobs.start_staging(claim, &target.key, &name).await?;
-    let size = resolved
-        .size
-        .ok_or(Error::Invalid("resolved file has no size"))?;
-    let writer = inner.staging.writer(&name, size, writer_stop.clone())?;
-    let mut stream = match plugin.read(
-        attempt,
-        ReadRequest {
-            target: Some(resolved).into(),
-            offset: 0,
-            length: Some(size),
-            context: context.to_vec(),
-            ..Default::default()
-        },
-        inner.config.call_timeout,
-    ) {
-        Ok(stream) => stream,
-        Err(error) => {
-            writer_stop.cancel();
-            let drained = writer.finish().await;
-            return Err(with_cleanup(error.into(), drained.err()));
-        }
-    };
-    let received: Result<()> = async {
-        let mut bytes = 0_u64;
-        let mut checkpoint = 0_u64;
-        let mut complete = false;
-        while let Some(frame) = stream.message().await? {
-            attempt.ensure_current()?;
-            if !frame.data.is_empty() {
-                bytes = bytes
-                    .checked_add(frame.data.len() as u64)
-                    .ok_or(Error::SourceChanged)?;
-                if bytes > size {
+) -> Result<(TargetSnapshot, OwnedFile)> {
+    file_io::phase(Phase::Download, WaitReason::Provider)
+        .observe(async {
+            let resolved = resolve(inner, plugin, context, attempt, &previous.source.id).await?;
+            let target = sql(inner.jobs.resolved(claim, &previous.key, source(&resolved))).await?;
+            if let Some(name) = &target.stage_name {
+                file_io::phase(Phase::Cleanup, WaitReason::BlockingIo)
+                    .observe(inner.staging.remove(name))
+                    .await?;
+            }
+            let name = format!("{}.part", uuid::Uuid::new_v4());
+            // Persist the staging identity first. A crash can leave a missing scratch
+            // file, but cannot create an unidentifiable file outside the durable job.
+            sql(inner.jobs.start_staging(claim, &target.key, &name)).await?;
+            let size = resolved
+                .size
+                .ok_or(Error::Invalid("resolved file has no size"))?;
+            let writer = inner.staging.writer(&name, size, writer_stop.clone())?;
+            let mut stream = match plugin.read(
+                attempt,
+                ReadRequest {
+                    target: Some(resolved).into(),
+                    offset: 0,
+                    length: Some(size),
+                    context: context.to_vec(),
+                    ..Default::default()
+                },
+                inner.config.call_timeout,
+            ) {
+                Ok(stream) => stream,
+                Err(error) => {
+                    writer_stop.cancel();
+                    let drained = writer.finish().await;
+                    return Err(with_cleanup(error.into(), drained.err()));
+                }
+            };
+            let received: Result<()> = async {
+                let mut bytes = 0_u64;
+                let mut checkpoint = 0_u64;
+                let mut complete = false;
+                while let Some(frame) = stream.message().await? {
+                    file_io::record(Counter::ReceivedBytes, frame.data.len() as u64);
+                    attempt.ensure_current()?;
+                    if !frame.data.is_empty() {
+                        bytes = bytes
+                            .checked_add(frame.data.len() as u64)
+                            .ok_or(Error::SourceChanged)?;
+                        if bytes > size {
+                            return Err(Error::SourceChanged);
+                        }
+                        writer.write(frame.data).await?;
+                        if bytes - checkpoint >= weft_core::files::CHECKPOINT_BYTES {
+                            // This is received progress, not durable availability. The
+                            // final intent requires the writer's sync_all and full EOS.
+                            sql(inner.jobs.progress(claim, &target.key, &name, bytes)).await?;
+                            checkpoint = bytes;
+                        }
+                    }
+                    complete |= frame.complete;
+                }
+                if !complete || bytes != size {
                     return Err(Error::SourceChanged);
                 }
-                writer.write(frame.data).await?;
-                if bytes - checkpoint >= weft_core::files::CHECKPOINT_BYTES {
-                    // This is received progress, not durable availability. The
-                    // final intent requires the writer's sync_all and full EOS.
-                    inner
-                        .jobs
-                        .progress(claim, &target.key, &name, bytes)
-                        .await?;
-                    checkpoint = bytes;
-                }
+                Ok(())
             }
-            complete |= frame.complete;
-        }
-        if !complete || bytes != size {
-            return Err(Error::SourceChanged);
-        }
-        Ok(())
-    }
-    .await;
-    if received.is_err() {
-        writer_stop.cancel();
-    }
-    // Even after EOF, retain the cleanup result: failed Cancel RPCs include
-    // process reap and must not be converted into a successful cancellation.
-    let cleanup = stream.cancel_and_wait().await.map_err(Error::from);
-    let verified = writer.finish().await;
-    let verified = match (received, cleanup, verified) {
-        (Ok(()), Ok(()), Ok(value)) => value,
-        (Err(Error::Invalid("staging worker ended")), cleanup, Err(disk)) => {
-            return Err(with_cleanup(disk, cleanup.err()));
-        }
-        (Err(error), cleanup, disk) => {
-            return Err(with_cleanup(with_cleanup(error, cleanup.err()), disk.err()));
-        }
-        (Ok(()), Err(error), disk) => return Err(with_cleanup(error, disk.err())),
-        (Ok(()), Ok(()), Err(error)) => return Err(error),
-    };
-    attempt.ensure_current()?;
-    let Verified { hash, size } = verified;
-    inner.jobs.progress(claim, &target.key, &name, size).await?;
-    let file = Some(ItemFile {
-        hash,
-        size,
-        media_type: "application/octet-stream".into(),
-    });
-    // This durable intent precedes any CAS sealing. A commit with a lost reply
-    // is recovered from SQL; the raw file is retained on every failure path.
-    Ok(inner.jobs.prepare(claim, &target.key, file).await?)
+            .await;
+            if received.is_err() {
+                writer_stop.cancel();
+            }
+            // Even after EOF, retain the cleanup result: failed Cancel RPCs include
+            // process reap and must not be converted into a successful cancellation.
+            let cleanup = file_io::phase(Phase::RpcDrain, WaitReason::OwnedDrain)
+                .observe(stream.cancel_and_wait())
+                .await
+                .map_err(Error::from);
+            let verified = writer.finish().await;
+            let verified = match (received, cleanup, verified) {
+                (Ok(()), Ok(()), Ok(value)) => value,
+                (Err(Error::Invalid("staging worker ended")), cleanup, Err(disk)) => {
+                    return Err(with_cleanup(disk, cleanup.err()));
+                }
+                (Err(error), cleanup, disk) => {
+                    return Err(with_cleanup(with_cleanup(error, cleanup.err()), disk.err()));
+                }
+                (Ok(()), Err(error), disk) => return Err(with_cleanup(error, disk.err())),
+                (Ok(()), Ok(()), Err(error)) => return Err(error),
+            };
+            attempt.ensure_current()?;
+            let Verified { hash, size, owned } = verified;
+            sql(inner.jobs.progress(claim, &target.key, &name, size)).await?;
+            let file = Some(ItemFile {
+                hash,
+                size,
+                media_type: "application/octet-stream".into(),
+            });
+            // This durable intent precedes any CAS sealing. A commit with a lost reply
+            // is recovered from SQL; the raw file is retained on every failure path.
+            let prepared = file_io::phase(Phase::Prepare, WaitReason::Database)
+                .observe(inner.jobs.prepare(claim, &target.key, file))
+                .await?;
+            Ok((prepared, owned))
+        })
+        .await
 }
 
 async fn seal(
@@ -233,6 +258,7 @@ async fn seal(
     claim: &JobClaim,
     target: &TargetSnapshot,
     stop: &weft_core::CancellationToken,
+    owned: Option<OwnedFile>,
 ) -> Result<()> {
     let file = target
         .intent
@@ -247,30 +273,48 @@ async fn seal(
             if size != file.size {
                 return Err(Error::SourceChanged);
             }
+            file_io::record(Counter::DedupHits, 1);
         }
         Err(weft_core::managed_files::ManagedFileError::File(weft_core::files::FileError::Io(
             error,
         ))) if error.kind() == std::io::ErrorKind::NotFound => {
-            let path = inner
-                .staging
-                .path(target.stage_name.as_deref().ok_or(JobError::Schema)?)?;
             // The P08 future is not dropped on cancellation: its supplied token
             // interrupts scans, and awaiting it joins the actual blocking work.
-            let manifest = inner
-                .files
-                .import_file_cancellable(path, stop.clone())
-                .await?;
+            let manifest = if let Some(owned) = owned {
+                if owned.manifest().hash != file.hash || owned.manifest().size != file.size {
+                    return Err(Error::SourceChanged);
+                }
+                inner
+                    .files
+                    .seal_owned_stream_cancellable(owned, stop.clone())
+                    .await?
+            } else {
+                // After restart there is no live ownership capability. Reverify
+                // the durable raw scratch with the original mutable-source import.
+                let path = inner
+                    .staging
+                    .path(target.stage_name.as_deref().ok_or(JobError::Schema)?)?;
+                inner
+                    .files
+                    .import_file_cancellable(path, stop.clone())
+                    .await?
+            };
             if manifest.hash != file.hash || manifest.size != file.size {
                 return Err(Error::SourceChanged);
             }
         }
         Err(error) => return Err(error.into()),
     }
-    inner
-        .jobs
-        .sealed(claim, &target.key, &file.hash, file.size)
-        .await?;
+    sql(inner.jobs.sealed(claim, &target.key, &file.hash, file.size)).await?;
     Ok(())
+}
+
+async fn sql<T, E>(
+    future: impl Future<Output = std::result::Result<T, E>>,
+) -> std::result::Result<T, E> {
+    file_io::phase(Phase::Sql, WaitReason::Database)
+        .observe(future)
+        .await
 }
 
 fn with_cleanup(error: Error, cleanup: Option<Error>) -> Error {

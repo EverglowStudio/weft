@@ -4,6 +4,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::Instrument;
 
+pub mod file_io;
+
 /// Non-cumulative elapsed-time buckets; the final bucket includes all larger durations.
 pub const LATENCY_BOUNDS_MS: [u64; 8] = [1, 5, 20, 100, 500, 2_000, 10_000, u64::MAX];
 
@@ -36,6 +38,8 @@ impl Operation {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Outcome {
     Succeeded,
     Failed,
@@ -100,6 +104,7 @@ pub fn snapshot() -> Vec<OperationSnapshot> {
 
 /// Emit a bounded aggregate when requested by a host; this installs no subscriber or timer.
 pub fn emit_snapshot() {
+    file_io::emit_snapshot();
     for value in snapshot().into_iter().filter(|value| value.started != 0) {
         tracing::info!(
             event = "metrics.operation",

@@ -136,16 +136,29 @@ and cursor-atomic, with extra parents pointing to the same Item.
 ## Byte path, recovery and bounds
 
 Read frames stream through the existing host/SDK validator into a one-frame disk
-queue. A dedicated blocking writer hashes bytes, enforces the pinned size and
-syncs the completed scratch file and parent directory. Progress checkpoints mean
+queue. A dedicated blocking worker uses Core's exclusive `OwnedFileWriter` to
+compute the whole hash and fixed 256 KiB chunk table as bytes are written. It
+enforces the pinned size, stops writing and syncs the scratch file, directory
+and manifest before returning an opaque candidate. Progress checkpoints mean
 received bytes; they are not Ready facts. Both the complete frame **and clean
 Connect EOF** are required before preparing a publication intent. SDK ACK is
 only backpressure credit, never a persistence acknowledgement.
 
 The immutable content intent contains the full ItemFile and a digest of the
-source/ledger pin/placement/content. It is persisted before calling P08 CAS import.
+source/ledger pin/placement/content. It is persisted before calling P08 CAS sealing.
 The final Item command is formed later, inside the final SQL transaction.
-CAS import rereads/verifies and publishes the actual bytes. On recovery, an
+For a live owned candidate, sealing publishes its private CAS inode with
+the existing manifest-first, no-clobber and directory-fsync protocol, without a
+second copy or content scan. The original UUID scratch name is a same-device hard
+link and is retained until
+SQL publication/withdrawal cleanup, preserving recovery and reservation accounting.
+Private work names are deterministically bound to that recovery path. The existing
+stage cleanup removes both private names after writer/seal join, before removing
+the raw name or releasing its reservation. This also handles abrupt-process
+leftovers; cleanup IO failures retain the original raw reservation for retry.
+An independently configured staging device receives a concurrently written raw
+recovery mirror; both actual writes are counted, with no repeated hash pass.
+Neither path accepts a caller-supplied hash as a trusted candidate. On recovery, an
 existing CAS object is fully reverified with `ready_path`; otherwise the prepared
 scratch file is imported and checked against the original hash/size. No missing,
 partial or corrupt bytes can produce Ready. A sealed CAS object without an Item
@@ -180,8 +193,9 @@ and consumer backpressure, and may be configured for long videos; no 60-second
 total job limit remains. Raw staging reservations include retained scratch files
 after reopen. Existing scratch is catalogued with a bounded file count (8,192).
 Published/withdrawn import scratch can be reclaimed after exclusive ownership is
-established; CAS objects and upload/dirty data are never collected here. P08 CAS
-copies require additional real disk space and surface filesystem failures.
+established; CAS objects and upload/dirty data are never collected here. Cross-device
+recovery mirrors and recovery imports require additional real disk space and
+surface filesystem failures.
 
 Cancellation keeps polling provider cleanup, the blocking writer, CAS import and
 any started SQL operation until completion. A failed Cancel RPC/process reap is
@@ -221,3 +235,14 @@ there is no migration or compatibility fallback. This source-only work has not
 been built or tested. Direct SQL/CAS/process contracts and isolated PostgreSQL
 contracts are supplied for the central queue; platform builds do not substitute
 for those runs. Root dependencies, lockfiles and consumers are integrated centrally.
+
+P21 first froze bounded observations and sampled the original business path.
+The subsequent owned-stream source candidate preserves that observation API and
+changes only the live new-object byte path described above. Same-device source
+contracts expect one whole/chunk pass, zero copy/read passes and one content write;
+dedup, external sources and recovery retain their actual validation work.
+See the [file observation contract](../weft-core/src/diagnostics/file_io/README.md)
+for numeric correlation, live snapshots and host export, bounds/degradation,
+counter definitions, deliberately unwired scope and the real P09/UDS baseline
+driver. This optimization has not been built or measured by this worker; central
+before/after reports identify the actual source and binary for each sample.

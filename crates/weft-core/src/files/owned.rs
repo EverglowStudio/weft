@@ -1,0 +1,278 @@
+use super::{
+    CHUNK_SIZE, FileError, FileResult, FileStore, MAX_FILE_SIZE, Manifest, check_cancelled,
+    disk::check_source,
+    layout::{StagedFile, ensure_directory, regular_or_missing, sync_parent},
+    manifest::{ManifestFile, ManifestWriter, write_header},
+};
+use crate::diagnostics::file_io::{Io, IoKind};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use uniffi_core::async_runtime::CancellationToken;
+
+/// An exclusive sequential CAS writer. The caller owns its blocking worker and
+/// staging-directory exclusion until publication/cleanup, just as for P15 sealing.
+/// No descriptor, mutable path or caller-supplied digest can be extracted.
+/// Drop retains raw scratch for the caller's durable recovery and budget catalog.
+pub struct OwnedFileWriter {
+    root: Arc<PathBuf>,
+    recovery: PathBuf,
+    blob: StagedFile,
+    mirror: Option<File>,
+    table: StagedFile,
+    hashes: ManifestWriter,
+    size: u64,
+    written: u64,
+    failed: bool,
+    lifetime: CancellationToken,
+}
+
+/// A stopped, synced candidate made only by OwnedFileWriter. This is neither
+/// published CAS nor SQL Ready. Its raw scratch remains caller-owned on every
+/// outcome; private CAS working names and the temporary hash table are reclaimed
+/// on drop. The recovery name is retained until the caller explicitly removes it.
+pub struct OwnedFile {
+    root: Arc<PathBuf>,
+    recovery: PathBuf,
+    blob: StagedFile,
+    mirror: Option<(File, fs::Metadata)>,
+    before: fs::Metadata,
+    table: StagedFile,
+    summary: Manifest,
+    lifetime: CancellationToken,
+}
+
+impl OwnedFile {
+    pub fn manifest(&self) -> &Manifest {
+        &self.summary
+    }
+
+    fn check_sources(&self) -> FileResult<()> {
+        check_source(&self.blob.path, &self.blob.file, &self.before)?;
+        match &self.mirror {
+            Some((file, before)) => check_source(&self.recovery, file, before),
+            None => check_source(&self.recovery, &self.blob.file, &self.before),
+        }
+    }
+}
+
+impl OwnedFileWriter {
+    pub(crate) fn with_lifetime(mut self, lifetime: CancellationToken) -> Self {
+        self.lifetime = lifetime;
+        self
+    }
+
+    /// Any failed write poisons this candidate, even if its caller ignores the error.
+    pub fn write(&mut self, bytes: &[u8], stop: &CancellationToken) -> FileResult<()> {
+        if self.failed {
+            return Err(FileError::Invalid("owned writer previously failed"));
+        }
+        self.failed = true;
+        check_cancelled(stop)?;
+        check_cancelled(&self.lifetime)?;
+        self.written
+            .checked_add(bytes.len() as u64)
+            .filter(|end| *end <= self.size)
+            .ok_or(FileError::Integrity("owned file exceeds declared length"))?;
+        for chunk in bytes.chunks(CHUNK_SIZE) {
+            check_cancelled(stop)?;
+            check_cancelled(&self.lifetime)?;
+            Io::new(&mut self.blob.file, IoKind::Content).write_all(chunk)?;
+            if let Some(mirror) = &mut self.mirror {
+                Io::new(mirror, IoKind::Content).write_all(chunk)?;
+            }
+            self.hashes.update(&mut self.table.file, chunk)?;
+            self.written += chunk.len() as u64;
+        }
+        self.failed = false;
+        Ok(())
+    }
+
+    /// Consume the only writer before returning a candidate; the retained data
+    /// descriptor is reopened read-only. No publication occurs here.
+    pub fn finish(mut self, stop: &CancellationToken) -> FileResult<OwnedFile> {
+        check_cancelled(stop)?;
+        check_cancelled(&self.lifetime)?;
+        if self.failed || self.written != self.size || self.blob.file.metadata()?.len() != self.size
+        {
+            return Err(FileError::Integrity("owned file incomplete or failed"));
+        }
+        let summary = self.hashes.finish()?;
+        write_header(&mut self.table.file, &summary)?;
+        self.blob.file.sync_all()?;
+        if let Some(mirror) = &self.mirror {
+            if mirror.metadata()?.len() != self.size {
+                return Err(FileError::Integrity("owned recovery length"));
+            }
+            mirror.sync_all()?;
+        }
+        sync_parent(&self.recovery)?;
+        self.table.file.sync_all()?;
+        let before = self.blob.file.metadata()?;
+        let file = File::open(&self.blob.path)?;
+        check_source(&self.blob.path, &file, &before)?;
+        drop(std::mem::replace(&mut self.blob.file, file));
+        let mirror = match self.mirror {
+            Some(writer) => {
+                let before = writer.metadata()?;
+                let file = File::open(&self.recovery)?;
+                check_source(&self.recovery, &file, &before)?;
+                drop(writer);
+                Some((file, before))
+            }
+            None => {
+                check_source(&self.recovery, &self.blob.file, &before)?;
+                None
+            }
+        };
+        check_cancelled(stop)?;
+        check_cancelled(&self.lifetime)?;
+        Ok(OwnedFile {
+            root: self.root,
+            recovery: self.recovery,
+            blob: self.blob,
+            mirror,
+            before,
+            table: self.table,
+            summary,
+            lifetime: self.lifetime,
+        })
+    }
+}
+
+impl FileStore {
+    /// Create a private CAS inode with a new recovery name in the caller's
+    /// exclusively owned staging directory. Same-device recovery is a hard link;
+    /// across devices, a streamed mirror preserves the original raw byte budget
+    /// and crash recovery. Existing paths are never adopted or replaced.
+    /// All methods on the returned writer belong on the caller's joined blocking worker.
+    pub fn create_owned_file(
+        &self,
+        path: impl AsRef<Path>,
+        size: u64,
+    ) -> FileResult<OwnedFileWriter> {
+        if size > MAX_FILE_SIZE {
+            return Err(FileError::Invalid("source type or size out of bounds"));
+        }
+        let path = recovery_path(path.as_ref())?;
+        if path.starts_with(self.root.as_ref())
+            && path.parent() != Some(self.root.join("staging").as_path())
+        {
+            return Err(FileError::Invalid(
+                "owned scratch cannot create a published CAS path",
+            ));
+        }
+        ensure_directory(&self.root.join("staging"))?;
+        let blob = create_private(self.owned_path(&path, "data"))?;
+        let mirror = match fs::hard_link(&blob.path, &path) {
+            Ok(()) => None,
+            Err(error) if error.kind() == io::ErrorKind::CrossesDevices => Some(
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)?,
+            ),
+            Err(error) => return Err(error.into()),
+        };
+        let mut table = create_private(self.owned_path(&path, "manifest"))?;
+        let hashes = ManifestWriter::new(&mut table.file, size)?;
+        Ok(OwnedFileWriter {
+            root: self.root.clone(),
+            recovery: path,
+            blob,
+            mirror,
+            table,
+            hashes,
+            size,
+            written: 0,
+            failed: false,
+            lifetime: CancellationToken::new(),
+        })
+    }
+
+    /// Remove only this recovery name's private work files after its writer and
+    /// any queued seal have joined. The caller then removes its raw recovery name
+    /// and releases its reservation. This is targeted scratch cleanup, not CAS GC.
+    pub fn discard_owned_file(&self, recovery: impl AsRef<Path>) -> FileResult<()> {
+        let recovery = recovery_path(recovery.as_ref())?;
+        let mut removed = false;
+        for kind in ["data", "manifest"] {
+            let path = self.owned_path(&recovery, kind);
+            regular_or_missing(&path)?;
+            match fs::remove_file(&path) {
+                Ok(()) => removed = true,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if removed {
+            File::open(self.root.join("staging"))?.sync_all()?;
+        }
+        Ok(())
+    }
+
+    fn owned_path(&self, recovery: &Path, kind: &str) -> PathBuf {
+        // A fixed-width key makes both names recoverable without persisting
+        // paths, manifests or trust in SQL. It is never a diagnostic label.
+        let key = blake3::hash(recovery.as_os_str().as_encoded_bytes());
+        self.root
+            .join("staging")
+            .join(format!("owned-{}-{kind}.tmp", key.to_hex()))
+    }
+
+    /// Publish a live owned stream after the caller's durable intent. Recovery
+    /// without this capability must use the ordinary import/readiness checks.
+    /// Existing/raced objects and manifests keep the P15 no-clobber validation.
+    pub fn seal_owned_stream_cancellable(
+        &self,
+        owned: OwnedFile,
+        stop: &CancellationToken,
+    ) -> FileResult<Manifest> {
+        check_cancelled(stop)?;
+        check_cancelled(&owned.lifetime)?;
+        if self.root != owned.root {
+            return Err(FileError::Invalid(
+                "owned candidate belongs to another file store",
+            ));
+        }
+        owned.check_sources()?;
+        let _writer = self.writer()?;
+        let mut manifest = ManifestFile::open(&owned.table.path, &owned.summary.hash)?;
+        if manifest.summary != owned.summary {
+            return Err(FileError::Integrity("owned manifest identity"));
+        }
+        self.verify_existing_object(&owned.summary, &mut manifest, stop)?;
+        owned.check_sources()?;
+        check_cancelled(stop)?;
+        check_cancelled(&owned.lifetime)?;
+        self.publish_manifest(&owned.table.path, &owned.summary, stop)?;
+        owned.check_sources()?;
+        check_cancelled(stop)?;
+        check_cancelled(&owned.lifetime)?;
+        self.publish_object(&owned.blob.path, &owned.summary, stop)?;
+        Ok(owned.summary.clone())
+    }
+}
+
+fn recovery_path(source: &Path) -> FileResult<PathBuf> {
+    let parent = source
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = source
+        .file_name()
+        .ok_or(FileError::Invalid("staging path has no name"))?;
+    Ok(fs::canonicalize(parent)?.join(name))
+}
+
+fn create_private(path: PathBuf) -> FileResult<StagedFile> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    Ok(StagedFile { file, path })
+}

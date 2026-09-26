@@ -12,6 +12,7 @@ mod layout;
 mod manifest;
 mod network;
 mod offline;
+mod owned;
 mod reader;
 mod transfer;
 
@@ -23,6 +24,7 @@ pub use network::{
 pub use offline::check_ready_read_only;
 #[cfg(unix)]
 pub use offline::{check_manifest_read_only, write_manifest_from_object};
+pub use owned::{OwnedFile, OwnedFileWriter};
 pub use reader::FileReader;
 pub use transfer::{Transfer, TransferPhase, TransferState};
 

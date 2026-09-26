@@ -332,6 +332,7 @@ async fn context_error_is_typed_redacted_and_preserved_with_notification_cleanup
         .start_with_context(&request.key, h.plugin.clone(), prepare)
         .await
         .unwrap();
+    let observation_run = run.observation_run_id();
     let error = tokio::time::timeout(WAIT, run.wait())
         .await
         .unwrap()
@@ -339,6 +340,24 @@ async fn context_error_is_typed_redacted_and_preserved_with_notification_cleanup
     assert!(matches!(&error, Error::Cleanup { cause, cleanup }
         if matches!(cause.as_ref(), Error::ContextPreparation(e) if e.code == ErrorCode::Unauthenticated)
         && matches!(cleanup.as_ref(), Error::Completion(e) if e.code == ErrorCode::Unavailable)));
+    // Diagnostics must not format these errors or change the full typed return.
+    assert!(format!("{error:?}").contains("secret-route-context-must-not-persist"));
+    assert!(format!("{error:?}").contains("notification fixture"));
+    let observed = weft_core::diagnostics::file_io::snapshot()
+        .completed
+        .into_iter()
+        .find(|value| value.run_id == observation_run)
+        .unwrap();
+    assert!(observed.drained && observed.active.is_empty());
+    assert_eq!(
+        observed.outcome,
+        Some(weft_core::diagnostics::Outcome::Failed)
+    );
+    assert!(!format!("{observed:?}").contains("secret-route-context"));
+    assert_eq!(
+        observed.phases[weft_core::diagnostics::file_io::Phase::CompletionDrain as usize].failed,
+        1
+    );
     let snapshot = h
         .runtime
         .jobs()
