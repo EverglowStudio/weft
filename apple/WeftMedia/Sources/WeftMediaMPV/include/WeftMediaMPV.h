@@ -69,6 +69,10 @@ NS_ASSUME_NONNULL_BEGIN
                   observation:(void (^)(WFTMPVSnapshot *snapshot))observation
     NS_SWIFT_NAME(init(layer:provider:observation:));
 - (void)startWithCompletion:(void (^)(int status))completion NS_SWIFT_NAME(start(completion:));
+/// Stop only the matching load before releasing an invalidated stream read.
+/// Runs on native control, never from a stream callback or with its lock held.
+- (void)stopGeneration:(uint64_t)generation
+            completion:(void (^)(int status))completion NS_SWIFT_NAME(stop(generation:completion:));
 - (void)applyToken:(NSString *)token
         generation:(uint64_t)generation
           sequence:(uint64_t)sequence

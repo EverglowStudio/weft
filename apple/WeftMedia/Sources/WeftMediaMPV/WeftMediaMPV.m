@@ -158,7 +158,8 @@ static char WFTLayerObservation;
     mpv_handle *_mpv;
     NSString *_token;
     uint64_t _generation, _sequence;
-    BOOL _loaded, _restarted, _ended, _closing, _observingLayer;
+    BOOL _loaded, _restarted, _ended, _closing, _observingLayer, _stopped;
+    double _stoppedPosition;
     int _failure;
     WFTMPVCloseReport *_closeReport;
     WFTMPVNative *_registrationOwner;
@@ -482,6 +483,31 @@ static char WFTLayerObservation;
         [track rangeOfCharacterFromSet:[[NSCharacterSet decimalDigitCharacterSet] invertedSet]].location == NSNotFound;
 }
 
+- (void)stopGeneration:(uint64_t)generation completion:(void (^)(int))completion {
+    dispatch_async(_control, ^{
+      if (!self->_mpv || self->_closing || self->_generation != generation || self->_stopped) {
+          completion(0);
+          return;
+      }
+      // Preserve errors already emitted by this load. A typed Rust
+      // invalidation is not evidence that an earlier END_FILE shared its cause.
+      [self pollEvents];
+      self->_stoppedPosition = [self doubleProperty:"time-pos" defaultValue:0];
+      atomic_store(&self->_renderGeneration, 0);
+      const char *stop[] = {"stop", NULL};
+      int status = mpv_command(self->_mpv, stop);
+      if (status < 0)
+          self->_failure = status;
+      else
+          self->_stopped = YES;
+      self->_loaded = self->_restarted = NO;
+      // The command has set mpv's stop intent before the waiting read may
+      // return an error. mpv's own cancel callback can wake that read meanwhile.
+      completion(status);
+      [self pollEvents];
+    });
+}
+
 - (void)applyToken:(NSString *)token
         generation:(uint64_t)generation
           sequence:(uint64_t)sequence
@@ -499,8 +525,8 @@ static char WFTLayerObservation;
       }
       int status = 0;
       BOOL reload = ![self->_token isEqualToString:token];
-      double start =
-          position ? position.unsignedLongLongValue / 1000000.0 : [self doubleProperty:"time-pos" defaultValue:0];
+      double start = position ? position.unsignedLongLongValue / 1000000.0 :
+          (self->_stopped ? self->_stoppedPosition : [self doubleProperty:"time-pos" defaultValue:0]);
       if (reload) {
           atomic_store(&self->_renderGeneration, 0);
           const char *stop[] = {"stop", NULL};
@@ -511,6 +537,7 @@ static char WFTLayerObservation;
           }
           self->_loaded = self->_restarted = self->_ended = NO;
           self->_failure = 0;
+          self->_stopped = NO;
           self->_token = token;
       }
       self->_generation = generation;

@@ -196,16 +196,22 @@ final class MPVStreamRegistry: NSObject, WFTMPVStreamProvider, @unchecked Sendab
         condition.lock()
         if !isCurrentLocked(slot) { copied = -1 }
         if copied > 0 { cookie.cursor = slot.offset + UInt64(copied) }
-        slot.callbackFinished = true
         // Keep this same slot charged until MainActor has classified the current
-        // check failure. Repeated failures cannot spawn an unbounded error queue.
+        // check failure and stopped its native load if it was invalidated.
+        // The borrowed buffer remains only on this blocked callback stack.
         if copyFailure != nil { slot.taskFinished = false }
+        condition.unlock()
+        if let copyFailure { onCopyFailure(copyFailure, slot, self) }
+        condition.lock()
+        if copyFailure != nil {
+            while !slot.taskFinished && isCurrentLocked(slot) { condition.wait() }
+        }
+        slot.callbackFinished = true
         let released = pruneLocked(slot)
         leaveCallbackLocked(cookie)
         let waiters = takeTaskWaiters()
         condition.broadcast()
         condition.unlock()
-        if let copyFailure { onCopyFailure(copyFailure, slot, self) }
         withExtendedLifetime((result, released)) {}
         for waiter in waiters { waiter.resume() }
         return copied
@@ -320,6 +326,7 @@ final class MPVReadCoordinator {
     private let bridge: any VideoBridge
     private var reads: [UUID: any VideoRead] = [:]
     var localFailure: ((VideoFailure, UInt64) -> Void)?
+    var stopInvalidatedGeneration: ((UInt64) async -> Void)?
 
     init(bridge: any VideoBridge) { self.bridge = bridge }
 
@@ -348,6 +355,9 @@ final class MPVReadCoordinator {
                 // The bridge retains its source failure; normal invalidation
                 // is not a local platform failure. Neither is evidence of the
                 // cause of an independent native END_FILE error.
+                if [.cancelled, .stale, .closed].contains(failure), registry.isCurrent(slot) {
+                    await stopInvalidatedGeneration?(slot.cookie.generation)
+                }
                 registry.finish(slot, result: .failure(failure))
                 return
             }
@@ -359,8 +369,11 @@ final class MPVReadCoordinator {
         for id in ids { reads[id]?.cancel() }
     }
 
-    func copyFailed(_ error: any Error, slot: MPVReadSlot, registry: MPVStreamRegistry) {
+    func copyFailed(_ error: any Error, slot: MPVReadSlot, registry: MPVStreamRegistry) async {
         let failure = bridge.classify(error)
+        if [.cancelled, .stale, .closed].contains(failure), registry.isCurrent(slot) {
+            await stopInvalidatedGeneration?(slot.cookie.generation)
+        }
         if ![.cancelled, .stale, .closed, .busy].contains(failure) {
             localFailure?(failure, slot.cookie.generation)
         }

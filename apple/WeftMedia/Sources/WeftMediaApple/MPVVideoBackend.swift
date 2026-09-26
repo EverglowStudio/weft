@@ -114,6 +114,7 @@ public final class MPVVideoBackend {
     private var started = false
     private var startAttempted = false
     private var closing = false
+    private var terminalFailureReported = false
     private var opened = false
     private var openedDurationMicroseconds: UInt64?
     private var resourcesReported = false
@@ -142,7 +143,7 @@ public final class MPVVideoBackend {
                 registry.cancellationDelivered()
             }
         }, onCopyFailure: { error, slot, registry in
-            Task { @MainActor in reader.copyFailed(error, slot: slot, registry: registry) }
+            Task { @MainActor in await reader.copyFailed(error, slot: slot, registry: registry) }
         })
         self.registry = registry
         let observations = MPVObservationMailbox()
@@ -151,6 +152,10 @@ public final class MPVVideoBackend {
                              observation: MPVNativeCallbacks.observation(to: observations))
         observations.wake = { [weak self] in
             Task { @MainActor [weak self] in self?.receiveObservations() }
+        }
+        reader.stopInvalidatedGeneration = { [weak self] generation in
+            guard let self else { return }
+            await self.stopNative(generation: generation)
         }
         reader.localFailure = { [weak self] failure, generation in
             guard let self, let request = self.latest else { return }
@@ -163,14 +168,12 @@ public final class MPVVideoBackend {
     /// Consumes only the original Rust request stream, including its Close.
     public func apply(_ request: VideoRequest) {
         guard closeResult == nil, !closing || request.intent == .closed else { return }
+        guard !terminalFailureReported || request.intent == .closed else { return }
         if let latest, request.sequence < latest.sequence { return }
         if latest == request { return }
         lifetimeOwner = self
         if request.intent == .closed {
             closing = true
-            registry.stopAdmission()
-        } else if latest?.generation != request.generation {
-            token = registry.prepare(generation: request.generation)
         }
         latest = request
         needsApply = true
@@ -192,6 +195,7 @@ public final class MPVVideoBackend {
         while needsApply, let request = latest, closeResult == nil {
             needsApply = false
             if request.intent == .closed { await close(for: request); return }
+            guard !terminalFailureReported else { continue }
             guard bridge.size > 0, bridge.size <= UInt64(Int64.max) else {
                 reportFailure(.unsupported, for: request)
                 continue
@@ -207,10 +211,14 @@ public final class MPVVideoBackend {
                     else if let latest { reportFailure(.backend, for: latest) }
                 }
             }
-            guard started, !closing, latest?.generation == request.generation else { continue }
+            guard started, !closing, !terminalFailureReported, latest?.generation == request.generation else { continue }
             if appliedGeneration != request.generation {
-                // C waits were already woken by apply(). Join old accepted tasks
-                // and Rust I/O without waiting for demux to initiate its own seek.
+                // Give mpv the stop intent before retiring its cookie. Waking a
+                // blocked old read first would turn normal Rust invalidation
+                // into a native load error before mpv learns about replacement.
+                if let appliedGeneration { await stopNative(generation: appliedGeneration) }
+                guard !closing, !terminalFailureReported, latest?.generation == request.generation else { continue }
+                token = registry.prepare(generation: request.generation)
                 await registry.joinTasks()
                 let report = await bridge.drain(includeResident: false)
                 guard consumeGenerationDrain(report, bridge: bridge, request: request, pending: &pendingCleanup) else {
@@ -218,7 +226,7 @@ public final class MPVVideoBackend {
                     continue
                 }
             }
-            guard !closing, latest?.sequence == request.sequence, let token else { continue }
+            guard !closing, !terminalFailureReported, latest?.sequence == request.sequence, let token else { continue }
             let status: Int32 = await withCheckedContinuation { continuation in
                 native.apply(token: token, generation: request.generation, sequence: request.sequence,
                              playing: request.intent == .playing,
@@ -227,7 +235,7 @@ public final class MPVVideoBackend {
                              completion: MPVNativeCallbacks.status(resuming: continuation))
             }
             appliedGeneration = request.generation
-            guard !closing, latest?.sequence == request.sequence else { continue }
+            guard !closing, !terminalFailureReported, latest?.sequence == request.sequence else { continue }
             if status < 0, recordedNativeFailureGeneration != request.generation {
                 recordedNativeFailureGeneration = request.generation
                 reportFailure(.backend, for: request)
@@ -237,7 +245,7 @@ public final class MPVVideoBackend {
 
     private func receiveObservations() {
         while let snapshot = observations.take()?.value {
-            guard !closing, let request = latest, snapshot.generation == request.generation,
+            guard !closing, !terminalFailureReported, let request = latest, snapshot.generation == request.generation,
                   snapshot.sequence == request.sequence else { continue }
             if snapshot.failure < 0, recordedNativeFailureGeneration != request.generation {
                 // END_FILE supplies only an approximate native reason. A read
@@ -245,6 +253,7 @@ public final class MPVVideoBackend {
                 recordedNativeFailureGeneration = request.generation
                 reportFailure(.backend, for: request)
             }
+            guard !terminalFailureReported else { continue }
             guard snapshot.loaded else { continue }
             if !opened {
                 let capabilities = VideoCapabilities(
@@ -297,10 +306,16 @@ public final class MPVVideoBackend {
     }
 
     private func reportFailure(_ failure: VideoFailure, for request: VideoRequest) {
-        guard latest?.generation == request.generation, !closing,
+        guard latest?.generation == request.generation, !closing, !terminalFailureReported,
               ![.cancelled, .stale, .closed, .busy].contains(failure) else { return }
         // Accepted Failed is already in Rust and is excluded from final Closed.
-        do { try bridge.report(failure == .unsupported ? .unsupported : .failed(failure), for: request) }
+        do {
+            try bridge.report(failure == .unsupported ? .unsupported : .failed(failure), for: request)
+            // Rust invalidates the generation and emits its paused target when
+            // accepting Failed. It is a terminal error, not a request to reload
+            // the same failed media. Only the authoritative Close remains work.
+            terminalFailureReported = true
+        }
         catch {
             // Preserve the undelivered platform cause too. ACK/delivery errors
             // are separate occurrences and never deduplicated by enum equality.
@@ -310,10 +325,18 @@ public final class MPVVideoBackend {
         }
     }
 
+    private func stopNative(generation: UInt64) async {
+        let status: Int32 = await withCheckedContinuation { continuation in
+            native.stop(generation: generation, completion: MPVNativeCallbacks.status(resuming: continuation))
+        }
+        if status < 0 { pendingCleanup.append(.backend) }
+    }
+
     private func close(for request: VideoRequest) async {
         closing = true
-        registry.stopAdmission()
         observations.close()
+        if let appliedGeneration { await stopNative(generation: appliedGeneration) }
+        registry.stopAdmission()
         let nativeReport: MPVNativeCallbacks.CloseValue = await withCheckedContinuation { continuation in
             native.close(completion: MPVNativeCallbacks.close(resuming: continuation))
         }

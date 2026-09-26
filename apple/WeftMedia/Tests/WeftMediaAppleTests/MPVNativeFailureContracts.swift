@@ -99,7 +99,7 @@ private func failureRegistry(_ bridge: FailureContractBridge) -> MPVStreamRegist
     }, onCancel: { ids, registry in
         Task { @MainActor in reader.cancel(ids); registry.cancellationDelivered() }
     }, onCopyFailure: { error, slot, registry in
-        Task { @MainActor in reader.copyFailed(error, slot: slot, registry: registry) }
+        Task { @MainActor in await reader.copyFailed(error, slot: slot, registry: registry) }
     })
 }
 

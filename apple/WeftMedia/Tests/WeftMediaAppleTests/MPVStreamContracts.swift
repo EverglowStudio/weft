@@ -33,6 +33,7 @@ private final class ContractRead: VideoRead {
     let valueByte: UInt8
     var suspended: Bool
     var cancelled = false
+    var copyLifetime: ByteLifetime?
     var completion: CheckedContinuation<VideoBytes, any Error>?
 
     init(length: Int, value: UInt8, suspended: Bool) {
@@ -41,7 +42,7 @@ private final class ContractRead: VideoRead {
         self.suspended = suspended
     }
     func value() async throws -> VideoBytes {
-        if !suspended { return testBytes(length, value: valueByte) }
+        if !suspended { return testBytes(length, value: valueByte, lifetime: copyLifetime ?? ByteLifetime()) }
         return try await withCheckedThrowingContinuation { completion = $0 }
     }
     // Deliberately does not finish the underlying I/O. Tests deliver late bytes.
@@ -60,10 +61,12 @@ private final class ContractBridge: VideoBridge {
     var closedReports: [VideoCloseResult] = []
     var failedReports: [VideoFailure] = []
     var drainCalls = 0
+    var copyLifetime: ByteLifetime?
 
     init(size: UInt64 = 1024 * 1024) { self.size = size }
     func read(generation: UInt64, offset: UInt64, length: UInt32) throws -> any VideoRead {
         let read = ContractRead(length: Int(length), value: UInt8(truncatingIfNeeded: generation), suspended: suspended)
+        read.copyLifetime = copyLifetime
         reads.append((generation, offset, length, read))
         if !readWaiters.isEmpty { readWaiters.removeFirst().resume(returning: read) }
         return read
@@ -89,7 +92,7 @@ private func registry(_ bridge: ContractBridge) -> MPVStreamRegistry {
     }, onCancel: { ids, registry in
         Task { @MainActor in reader.cancel(ids); registry.cancellationDelivered() }
     }, onCopyFailure: { error, slot, registry in
-        Task { @MainActor in reader.copyFailed(error, slot: slot, registry: registry) }
+        Task { @MainActor in await reader.copyFailed(error, slot: slot, registry: registry) }
     })
 }
 
@@ -116,6 +119,47 @@ private func readCallback(_ cookie: MPVStreamCookie, capacity: UInt64 = 4) async
 
 @MainActor
 final class MPVStreamContracts: XCTestCase {
+    func testCopyInvalidationKeepsCallbackOwnedUntilStopAdmissionCompletes() async throws {
+        let lifetime = ByteLifetime()
+        lifetime.invalidate()
+        let bridge = ContractBridge(size: 8)
+        bridge.copyLifetime = lifetime
+        let reader = MPVReadCoordinator(bridge: bridge)
+        var stopEntered = false
+        var stopCompletion: CheckedContinuation<Void, Never>?
+        reader.stopInvalidatedGeneration = { generation in
+            XCTAssertEqual(generation, 1)
+            stopEntered = true
+            await withCheckedContinuation { stopCompletion = $0 }
+        }
+        let streams = MPVStreamRegistry(size: bridge.size, onRead: { slot, registry in
+            Task { @MainActor in await reader.serve(slot, registry: registry) }
+        }, onCancel: { ids, registry in
+            Task { @MainActor in reader.cancel(ids); registry.cancellationDelivered() }
+        }, onCopyFailure: { error, slot, registry in
+            Task { @MainActor in await reader.copyFailed(error, slot: slot, registry: registry) }
+        })
+        let cookie = try XCTUnwrap(streams.open(token: streams.prepare(generation: 1)) as? MPVStreamCookie)
+        var returned = false
+        let callback = Task { let value = await readCallback(cookie); returned = true; return value }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while !stopEntered && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(2)) }
+        XCTAssertTrue(stopEntered)
+        XCTAssertFalse(returned)
+        XCTAssertEqual(lifetime.releaseCount, 0)
+        stopCompletion?.resume()
+        let value = await callback.value
+        XCTAssertEqual(value.count, -1)
+        XCTAssertTrue(value.bytes.isEmpty)
+        XCTAssertEqual(lifetime.releaseCount, 1)
+        cookie.close()
+        streams.stopAdmission()
+        await streams.joinTasks()
+        await streams.finishWakeups()
+        XCTAssertTrue(streams.fullyDrained)
+        XCTAssertTrue(bridge.failedReports.isEmpty)
+    }
+
     func testBoundedCopyRetainsTinyOriginalOwnerAndRejectsStale() throws {
         let lifetime = ByteLifetime()
         var bytes: VideoBytes? = testBytes(7, lifetime: lifetime)

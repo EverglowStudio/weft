@@ -65,8 +65,10 @@ epoch gate determine whether the callback may return a positive byte count.
   the original `VideoRead.cancel()`. A reader checking just before cancellation
   cannot miss this wake. Slots and cookies remain owned until late tasks drain.
 - Generation replacement retires old cookies permanently. The sole control
-  owner actively stops and reloads the same pinned source using a new opaque
-  token, after old reader/Rust work drains. It does not wait for demux to seek
+  owner first submits the stop command for the exact old generation, then
+  retires its cookies and joins reader/Rust work before reloading the same
+  pinned source with a new opaque token. Track replacement without an explicit
+  seek retains the position sampled before stop. It does not wait for demux to seek
   itself and never exposes a file path/URL. A command reply or byte seek cannot
   acknowledge a time seek: actual PLAYBACK_RESTART and position are required.
 - Native control/events use one serial GCD queue; rendering uses another. Every
@@ -90,7 +92,8 @@ epoch gate determine whether the callback may return a positive byte count.
   software decoder (including High10). It never automatically transcodes. The option does not establish
   hardware decoding, physical-device behavior, A/V synchronization or physical
   speaker output. MPV-01 digital audio observations have their own evidence scope.
-- Close stops admission, wakes/cancels reads, frees the render context under its
+- Close first submits stop for the current load, then stops admission,
+  wakes/cancels reads, frees the render context under its
   EGL context, finishes submitted GL work, then calls `mpv_terminate_destroy` off
   MainActor. EGL teardown and dispatch-source cancellation handlers are joined;
   registration/provider, cookies, late tasks, observations and resident byte
@@ -109,8 +112,17 @@ particular stream callback failed or that Rust already retained the same cause.
 A cancelled, stale, closed or failed read in the same generation cannot suppress
 it. The adapter preserves an unreported native error independently and assembles
 its final receipt after accepted read/classification tasks join. Known normal
-read cancellation does not itself emit Failed or add a cleanup error; mpv's
+read invalidation submits an exact-generation stop from the owned MainActor
+reader before its blocking native read returns. A stale copy check also keeps
+the callback and its borrowed buffer on the original C stack until that stop is
+accepted or mpv cancels the cookie. No callback invokes an mpv API. This prevents
+a normal invalidation from first becoming a native load error; it does not
+reclassify or hide an ERROR that mpv actually emitted. Read cancellation does
+not itself emit Failed or add a cleanup error; mpv's
 STOP/QUIT reasons remain non-errors. An ambiguous actual native ERROR is retained.
+After Rust accepts Failed, the adapter accepts only its authoritative Close;
+the paused target emitted by Rust's terminal invalidation cannot reload the
+failed media or produce a duplicate failure delivery.
 No equality-based deduplication combines separate native, delivery or cleanup
 occurrences. A native cause already sent as Failed or retained after rejected
 delivery is not copied again from its final native receipt.
