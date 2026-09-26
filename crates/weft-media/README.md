@@ -14,7 +14,7 @@ playback from synthetic backend events.
   `ReadTask::wait().await -> MediaResult<ReadBuffer>`; `ReadTask::cancel()`
 - `reserve_resource(generation, ResourceKind, bytes, WorkPriority) -> MediaResult<ResourceLease>`;
   `ResourceLease::finish() -> MediaResult<()>`; drop only after actual disposal.
-- `renew_source().await -> MediaResult<()>`; `close().await -> MediaResult<()>`.
+- `renew_source().await -> MediaResult<()>`; `close().await -> MediaResult<MediaCloseResult>`.
 
 `open` pins one descriptor. `MediaCommand` is play/pause/seek/rate/track/close;
 open is the constructor. Desired requests are coalescing full snapshots. The
@@ -41,7 +41,11 @@ let bytes = session.read_at(generation, 0, 256 * 1024, WorkPriority::Visible)?
     .wait().await?;
 consume_bytes(bytes.bytes()?);
 drop(bytes);
-session.close().await?;
+let report = session.close().await?;
+// This caller projects a scalar error; the session retains the full report.
+if let Some(error) = report.first_error {
+    return Err(error);
+}
 ```
 
 Only one backend may attach. Attachment commits it to reporting `Closed` after
@@ -51,6 +55,26 @@ then closes the byte source and preserves the result. A stalled backend or retai
 resource deliberately keeps close pending. Close without an attached backend needs
 no backend acknowledgment. Dropping the session starts the same cleanup; explicit
 close is required to observe completion or errors.
+
+`Ok(report)` means the retained report was delivered, including any media or
+cleanup failure. The outer `Err` is reserved for an observer that could not obtain
+it. `MediaState.close_result` holds the same `MediaCloseResult`: `first_error`,
+`cleanup_errors` (at most `MAX_MEDIA_CLEANUP_ERRORS = 16`, in collection order),
+and `omitted_cleanup_errors` (a saturating `u32`). With no first error, cleanup
+and omission must also be empty/zero. Overflow never stops cleanup; a nonzero
+omission count means diagnostic details are incomplete, and `u32::MAX` is a lower
+bound, not an exact total. Equal enum values from distinct boundaries are retained.
+`MediaState.error` remains the live first-error projection.
+
+`BackendEvent::Closed { result: MediaCloseResult }` carries only failures not
+already delivered to Rust (for example through `Failed` or a Rust read/renewal).
+The session validates the whole shape and bound before accepting the backend ACK.
+Repeating an already accepted `Closed` while draining does not merge it again;
+after terminal close, reports still return `MediaError::Closed`. Repeated or
+concurrent close observers receive the same report without closing the source
+again. Image and archive close APIs remain explicit scalar projections and inspect
+`first_error`; their underlying media session retains the complete bounded report.
+
 Keep an attached backend's session handle alive through its `Closed` report;
 abandoning that handle without cleanup cannot establish that native surfaces were
 released. Executor termination/panic-abort does not guarantee asynchronous cleanup.
@@ -95,7 +119,11 @@ to reject an output identity equal to their original identity.
 let source = CacheSource::new(reader, representation)?;
 let session = MediaSession::open(Arc::new(source))?;
 // Consume bounded MediaSession reads and release their buffers before closing.
-session.close().await?;
+let report = session.close().await?;
+// This caller projects a scalar error; the session retains the full report.
+if let Some(error) = report.first_error {
+    return Err(error);
+}
 // Other consumers may still own readers. The host closes the shared cache last.
 ```
 
@@ -163,6 +191,12 @@ pending in M01.
 | Unix ordinary file | Open descriptor + dev/inode/size/mtime/ctime version checks | No decoder in M01 | Not needed for local handle |
 | Web/WASM | Byte adapter trait and realm-local compile contract; browser adapter belongs to M05/M07 | Pending real browser samples | Pending M07 stable-channel playback test |
 | Catalyst / iOS | Shared Rust native source/control; platform bridge belongs to M04/M06 | Pending real AVFoundation/selected backend samples | Pending M06 resource-loader playback test |
+
+This table records the original M01 boundary. The current Apple adapter is
+libmpv/ANGLE; its fixed dependency closure, bounded Rust read bridge and actual
+Catalyst/Simulator validation scope are documented in
+[`apple/WeftMedia`](../../apple/WeftMedia/README.md). Those platform results do
+not establish physical-device execution or every format in the original matrix.
 
 The Unix version checks detect replacements and ordinary in-place edits; they are
 not a cryptographic content identity or a snapshot against arbitrary concurrent

@@ -1,0 +1,19 @@
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -769 +769 @@
+-    if (is_mac || angle_enable_cgl) {
++    if (is_mac || angle_enable_cgl || (is_ios && target_environment == "catalyst")) {
+@@ -773 +773 @@
+-    if (is_ios && !angle_enable_cgl) {
++    if (is_ios && !angle_enable_cgl && target_environment != "catalyst") {
+--- a/src/gpu_info_util/SystemInfo_internal.h
++++ b/src/gpu_info_util/SystemInfo_internal.h
+@@ -46 +46 @@
+-#if defined(ANGLE_PLATFORM_MACOS) && ANGLE_ENABLE_METAL
++#if (defined(ANGLE_PLATFORM_MACOS) || defined(ANGLE_PLATFORM_MACCATALYST)) && ANGLE_ENABLE_METAL
+--- a/src/gpu_info_util/SystemInfo_macos.mm
++++ b/src/gpu_info_util/SystemInfo_macos.mm
+@@ -15 +15,2 @@
+-#import <Cocoa/Cocoa.h>
++#import <CoreGraphics/CoreGraphics.h>
++#import <Foundation/Foundation.h>

@@ -119,7 +119,7 @@ async fn read_cancel_does_not_refund_before_real_io_returns() {
     source.gate.add_permits(1);
     assert!(matches!(request.wait().await, Err(MediaError::Cancelled)));
     assert_eq!(session.snapshot().budget.resources, 0);
-    session.close().await.unwrap();
+    assert_eq!(session.close().await, Ok(MediaCloseResult::default()));
 }
 
 #[tokio::test]
@@ -133,7 +133,7 @@ async fn dropping_wait_and_closing_keeps_source_alive_until_io_drains() {
     assert_eq!(session.snapshot().budget.in_flight, 1);
     assert_eq!(source.closes.load(Ordering::SeqCst), 0);
     source.gate.add_permits(1);
-    session.close().await.unwrap();
+    assert_eq!(session.close().await, Ok(MediaCloseResult::default()));
     assert_eq!(source.closes.load(Ordering::SeqCst), 1);
     assert_eq!(session.snapshot().budget.resources, 0);
 }
@@ -161,7 +161,7 @@ async fn latest_generation_rejects_delayed_bytes_and_retained_buffers() {
     assert!(matches!(request.wait().await, Err(MediaError::Stale)));
     assert_eq!(session.snapshot().budget.compressed_bytes, 3);
     drop(retained);
-    session.close().await.unwrap();
+    assert_eq!(session.close().await, Ok(MediaCloseResult::default()));
 }
 
 #[tokio::test]
@@ -196,7 +196,7 @@ async fn budgets_include_candidates_after_cancel_and_resident_resources_after_fi
     );
     assert!(session.close().now_or_never().is_none());
     drop(decoded);
-    session.close().await.unwrap();
+    assert_eq!(session.close().await, Ok(MediaCloseResult::default()));
     assert_eq!(session.snapshot().budget.decoded_bytes, 0);
 }
 
@@ -268,7 +268,7 @@ async fn prefetch_has_two_slots_and_half_budget_with_visible_capacity_reserved()
     drop(replacement);
     drop(second);
     drop(visible);
-    session.close().await.unwrap();
+    assert_eq!(session.close().await, Ok(MediaCloseResult::default()));
 }
 
 #[tokio::test]
@@ -281,7 +281,13 @@ async fn close_waits_for_real_backend_release_and_preserves_its_error() {
     let closing = backend.next().await.unwrap();
     assert_ne!(closing.generation, opening.generation);
     assert_eq!(
-        report(&session, &opening, BackendEvent::Closed { result: Ok(()) }),
+        report(
+            &session,
+            &opening,
+            BackendEvent::Closed {
+                result: MediaCloseResult::default()
+            }
+        ),
         Err(MediaError::Stale)
     );
     assert_eq!(source.closes.load(Ordering::SeqCst), 0);
@@ -289,12 +295,27 @@ async fn close_waits_for_real_backend_release_and_preserves_its_error() {
         &session,
         &closing,
         BackendEvent::Closed {
-            result: Err(MediaError::Backend),
+            result: MediaCloseResult {
+                first_error: Some(MediaError::Backend),
+                ..MediaCloseResult::default()
+            },
         },
     )
     .unwrap();
-    assert_eq!(session.close().await, Err(MediaError::Backend));
-    assert_eq!(session.close().await, Err(MediaError::Backend));
+    assert_eq!(
+        session.close().await,
+        Ok(MediaCloseResult {
+            first_error: Some(MediaError::Backend),
+            ..MediaCloseResult::default()
+        })
+    );
+    assert_eq!(
+        session.close().await,
+        Ok(MediaCloseResult {
+            first_error: Some(MediaError::Backend),
+            ..MediaCloseResult::default()
+        })
+    );
     assert_eq!(source.closes.load(Ordering::SeqCst), 1);
 }
 
@@ -309,7 +330,13 @@ async fn an_io_failure_during_close_is_not_lost_to_the_drain_race() {
     assert!(session.close().now_or_never().is_none());
     source.gate.add_permits(1);
     assert!(matches!(request.wait().await, Err(MediaError::Io)));
-    assert_eq!(session.close().await, Err(MediaError::Io));
+    assert_eq!(
+        session.close().await,
+        Ok(MediaCloseResult {
+            first_error: Some(MediaError::Io),
+            ..MediaCloseResult::default()
+        })
+    );
 }
 
 #[tokio::test]
@@ -344,7 +371,7 @@ async fn superseded_read_failure_does_not_fail_the_current_generation() {
     let play = session.command(MediaCommand::Play).unwrap();
     assert_eq!(play.generation, seek.generation);
     assert_eq!(play.sequence, seek.sequence + 1);
-    session.close().await.unwrap();
+    assert_eq!(session.close().await, Ok(MediaCloseResult::default()));
 }
 
 #[tokio::test]
@@ -369,8 +396,20 @@ async fn superseded_read_failure_during_close_is_retained() {
     source.gate.add_permits(1);
     assert!(matches!(request.wait().await, Err(MediaError::Io)));
     assert!(source.read_cancelled.load(Ordering::SeqCst));
-    assert_eq!(session.close().await, Err(MediaError::Io));
-    assert_eq!(session.close().await, Err(MediaError::Io));
+    assert_eq!(
+        session.close().await,
+        Ok(MediaCloseResult {
+            first_error: Some(MediaError::Io),
+            ..MediaCloseResult::default()
+        })
+    );
+    assert_eq!(
+        session.close().await,
+        Ok(MediaCloseResult {
+            first_error: Some(MediaError::Io),
+            ..MediaCloseResult::default()
+        })
+    );
     assert_eq!(session.snapshot().budget.resources, 0);
     assert_eq!(source.closes.load(Ordering::SeqCst), 1);
 }
@@ -408,7 +447,7 @@ async fn superseded_renewal_failure_does_not_fail_the_current_generation() {
     let play = session.command(MediaCommand::Play).unwrap();
     assert_eq!(play.generation, seek.generation);
     assert_eq!(play.sequence, seek.sequence + 1);
-    session.close().await.unwrap();
+    assert_eq!(session.close().await, Ok(MediaCloseResult::default()));
 }
 
 #[tokio::test]
@@ -433,8 +472,20 @@ async fn renewal_failure_during_close_is_retained() {
     source.renew_gate.as_ref().unwrap().add_permits(1);
     assert_eq!(renewal.await.unwrap(), Err(MediaError::Io));
     assert!(source.renew_cancelled.load(Ordering::SeqCst));
-    assert_eq!(session.close().await, Err(MediaError::Io));
-    assert_eq!(session.close().await, Err(MediaError::Io));
+    assert_eq!(
+        session.close().await,
+        Ok(MediaCloseResult {
+            first_error: Some(MediaError::Io),
+            ..MediaCloseResult::default()
+        })
+    );
+    assert_eq!(
+        session.close().await,
+        Ok(MediaCloseResult {
+            first_error: Some(MediaError::Io),
+            ..MediaCloseResult::default()
+        })
+    );
     assert_eq!(session.snapshot().budget.resources, 0);
     assert_eq!(source.closes.load(Ordering::SeqCst), 1);
 }
@@ -452,7 +503,13 @@ async fn mismatched_source_and_unbounded_adapter_response_are_rejected() {
             .await,
         Err(MediaError::SourceChanged)
     ));
-    assert_eq!(session.close().await, Err(MediaError::SourceChanged));
+    assert_eq!(
+        session.close().await,
+        Ok(MediaCloseResult {
+            first_error: Some(MediaError::SourceChanged),
+            ..MediaCloseResult::default()
+        })
+    );
     let mut fixture = TestSource::new(1);
     fixture.bad_length = true;
     let session = Arc::new(fixture).session();
@@ -464,7 +521,13 @@ async fn mismatched_source_and_unbounded_adapter_response_are_rejected() {
             .await,
         Err(MediaError::Integrity)
     ));
-    assert_eq!(session.close().await, Err(MediaError::Integrity));
+    assert_eq!(
+        session.close().await,
+        Ok(MediaCloseResult {
+            first_error: Some(MediaError::Integrity),
+            ..MediaCloseResult::default()
+        })
+    );
 }
 
 #[tokio::test]
@@ -482,7 +545,13 @@ async fn renewal_preserves_source_and_channel_and_does_not_claim_seamless_playba
     assert!(renewed.capabilities.is_none());
     source.changed.store(true, Ordering::SeqCst);
     assert_eq!(session.renew_source().await, Err(MediaError::SourceChanged));
-    assert_eq!(session.close().await, Err(MediaError::SourceChanged));
+    assert_eq!(
+        session.close().await,
+        Ok(MediaCloseResult {
+            first_error: Some(MediaError::SourceChanged),
+            ..MediaCloseResult::default()
+        })
+    );
 }
 
 #[tokio::test]
@@ -542,8 +611,21 @@ async fn rates_tracks_and_source_cleanup_errors_are_typed() {
         Some("audio-1")
     );
     let closing = session.command(MediaCommand::Close).unwrap();
-    report(&session, &closing, BackendEvent::Closed { result: Ok(()) }).unwrap();
-    assert_eq!(session.close().await, Err(MediaError::Io));
+    report(
+        &session,
+        &closing,
+        BackendEvent::Closed {
+            result: MediaCloseResult::default(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        session.close().await,
+        Ok(MediaCloseResult {
+            first_error: Some(MediaError::Io),
+            ..MediaCloseResult::default()
+        })
+    );
 }
 
 #[tokio::test]
@@ -562,7 +644,7 @@ async fn retained_handle_count_is_bounded_even_for_tiny_buffers() {
         Err(MediaError::Busy)
     ));
     drop(leases);
-    session.close().await.unwrap();
+    assert_eq!(session.close().await, Ok(MediaCloseResult::default()));
 }
 
 #[tokio::test]
@@ -591,7 +673,7 @@ async fn stale_candidate_completion_releases_slot_but_keeps_allocation_charged()
     drop(candidate);
     assert_eq!(session.snapshot().budget.decoded_bytes, 1024);
     drop(current);
-    session.close().await.unwrap();
+    assert_eq!(session.close().await, Ok(MediaCloseResult::default()));
 }
 
 #[tokio::test]
@@ -604,7 +686,7 @@ async fn state_observers_do_not_keep_an_unattached_session_open() {
     loop {
         let state = states.next().await.unwrap();
         if state.phase == MediaPhase::Closed {
-            assert_eq!(state.close_result, Some(Ok(())));
+            assert_eq!(state.close_result, Some(MediaCloseResult::default()));
             break;
         }
     }
@@ -647,4 +729,344 @@ async fn track_change_during_seek_preserves_the_latest_target() {
     report(&session, &track, BackendEvent::Seeked { position_us: 1234 }).unwrap();
     assert_eq!(session.snapshot().phase, MediaPhase::Ready);
     close_backend(&session).await;
+}
+
+#[tokio::test]
+async fn close_retains_read_backend_and_source_failures_in_collection_order() {
+    let mut fixture = TestSource::new(1);
+    fixture.read_error = Some(MediaError::Io);
+    fixture.close_error = Some(MediaError::Integrity);
+    let source = Arc::new(fixture);
+    let session = source.session();
+    let mut states = session.states();
+    let _backend = session.attach_backend().unwrap();
+    let read = session.read_at(1, 0, 4, WorkPriority::Visible).unwrap();
+    assert!(matches!(read.wait().await, Err(MediaError::Io)));
+    assert_eq!(session.snapshot().error, Some(MediaError::Io));
+    assert_eq!(session.snapshot().phase, MediaPhase::Failed);
+
+    let closing = session.command(MediaCommand::Close).unwrap();
+    assert_eq!(session.snapshot().close_result, None);
+    assert_eq!(source.closes.load(Ordering::SeqCst), 0);
+    report(
+        &session,
+        &closing,
+        BackendEvent::Closed {
+            result: MediaCloseResult {
+                first_error: Some(MediaError::Backend),
+                cleanup_errors: vec![MediaError::Worker],
+                omitted_cleanup_errors: 0,
+            },
+        },
+    )
+    .unwrap();
+    let expected = MediaCloseResult {
+        first_error: Some(MediaError::Io),
+        cleanup_errors: vec![
+            MediaError::Backend,
+            MediaError::Worker,
+            MediaError::Integrity,
+        ],
+        omitted_cleanup_errors: 0,
+    };
+    let (first, second) = futures::join!(session.close(), session.close());
+    assert_eq!(first, Ok(expected.clone()));
+    assert_eq!(second, Ok(expected.clone()));
+    assert_eq!(session.close().await, Ok(expected.clone()));
+    assert_eq!(session.snapshot().close_result, Some(expected.clone()));
+    assert_eq!(session.snapshot().error, expected.first_error);
+    assert_eq!(session.snapshot().budget, BudgetUsage::default());
+    loop {
+        let state = states.next().await.unwrap();
+        if state.phase == MediaPhase::Closed {
+            assert_eq!(state.close_result, Some(expected));
+            break;
+        }
+    }
+    assert!(states.next().await.is_none());
+    assert_eq!(source.closes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn backend_primary_and_source_cleanup_preserve_equal_error_values() {
+    let mut fixture = TestSource::new(0);
+    fixture.close_error = Some(MediaError::Io);
+    let source = Arc::new(fixture);
+    let session = source.session();
+    let mut backend = session.attach_backend().unwrap();
+    let opening = backend.next().await.unwrap();
+    report(
+        &session,
+        &opening,
+        BackendEvent::Failed {
+            error: MediaError::Io,
+        },
+    )
+    .unwrap();
+    let closing = session.command(MediaCommand::Close).unwrap();
+    // Failed was already accepted; Closed must not replay that primary error.
+    report(
+        &session,
+        &closing,
+        BackendEvent::Closed {
+            result: MediaCloseResult::default(),
+        },
+    )
+    .unwrap();
+    let expected = MediaCloseResult {
+        first_error: Some(MediaError::Io),
+        cleanup_errors: vec![MediaError::Io],
+        omitted_cleanup_errors: 0,
+    };
+    assert_eq!(session.close().await, Ok(expected.clone()));
+    assert_eq!(session.close().await, Ok(expected.clone()));
+    assert_eq!(session.snapshot().close_result, Some(expected));
+    assert_eq!(source.closes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn close_bounds_cleanup_errors_and_saturates_explicit_omissions() {
+    assert_eq!(MAX_MEDIA_CLEANUP_ERRORS, 16);
+    for (early_failure, source_error, upstream_omitted) in [
+        (false, None, 0),
+        (false, Some(MediaError::Integrity), 0),
+        (true, Some(MediaError::Integrity), 7),
+        (true, Some(MediaError::Integrity), u32::MAX),
+    ] {
+        let mut fixture = TestSource::new(0);
+        fixture.close_error = source_error.clone();
+        let source = Arc::new(fixture);
+        let session = source.session();
+        let mut backend = session.attach_backend().unwrap();
+        let opening = backend.next().await.unwrap();
+        if early_failure {
+            report(
+                &session,
+                &opening,
+                BackendEvent::Failed {
+                    error: MediaError::Io,
+                },
+            )
+            .unwrap();
+        }
+        let closing = session.command(MediaCommand::Close).unwrap();
+        report(
+            &session,
+            &closing,
+            BackendEvent::Closed {
+                result: MediaCloseResult {
+                    first_error: Some(MediaError::Backend),
+                    cleanup_errors: vec![MediaError::Worker; 16],
+                    omitted_cleanup_errors: upstream_omitted,
+                },
+            },
+        )
+        .unwrap();
+        let mut cleanup_errors = vec![MediaError::Worker; 16];
+        if early_failure {
+            cleanup_errors[0] = MediaError::Backend;
+        }
+        let expected = MediaCloseResult {
+            first_error: Some(if early_failure {
+                MediaError::Io
+            } else {
+                MediaError::Backend
+            }),
+            cleanup_errors,
+            omitted_cleanup_errors: upstream_omitted
+                .saturating_add(u32::from(early_failure))
+                .saturating_add(u32::from(source_error.is_some())),
+        };
+        assert_eq!(session.close().await, Ok(expected.clone()));
+        assert_eq!(session.close().await, Ok(expected.clone()));
+        assert_eq!(session.snapshot().close_result, Some(expected));
+        assert_eq!(session.snapshot().budget, BudgetUsage::default());
+        // The source still ran once, even when no more diagnostics could fit.
+        assert_eq!(source.closes.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn closed_ack_validates_shape_and_identity_before_releasing_and_merges_once() {
+    let source = Arc::new(TestSource::new(0));
+    let session = source.session();
+    let mut backend = session.attach_backend().unwrap();
+    let opening = backend.next().await.unwrap();
+    report(
+        &session,
+        &opening,
+        BackendEvent::Resources {
+            decoder_scratch_bytes: Some(20),
+            gpu_bytes: Some(30),
+        },
+    )
+    .unwrap();
+    let read = session.read_at(1, 0, 4, WorkPriority::Visible).unwrap();
+    source.entered.notified().await;
+    assert!(session.close().now_or_never().is_none());
+    let closing = backend.next().await.unwrap();
+    let pending = session.snapshot();
+    assert_eq!(pending.close_result, None);
+    let mut old_sequence = closing.clone();
+    old_sequence.sequence -= 1;
+    let mut old_generation = closing.clone();
+    old_generation.generation -= 1;
+    for stale in [&opening, &old_sequence, &old_generation] {
+        assert_eq!(
+            report(
+                &session,
+                stale,
+                BackendEvent::Closed {
+                    result: MediaCloseResult::default()
+                }
+            ),
+            Err(MediaError::Stale)
+        );
+        assert_eq!(session.snapshot(), pending);
+    }
+    for malformed in [
+        MediaCloseResult {
+            first_error: None,
+            cleanup_errors: vec![MediaError::Io],
+            omitted_cleanup_errors: 0,
+        },
+        MediaCloseResult {
+            first_error: None,
+            cleanup_errors: vec![],
+            omitted_cleanup_errors: 1,
+        },
+        MediaCloseResult {
+            first_error: Some(MediaError::Backend),
+            cleanup_errors: vec![MediaError::Io; 17],
+            omitted_cleanup_errors: 0,
+        },
+    ] {
+        assert_eq!(
+            report(
+                &session,
+                &closing,
+                BackendEvent::Closed { result: malformed }
+            ),
+            Err(MediaError::InvalidInput)
+        );
+        assert_eq!(session.snapshot(), pending);
+        assert_eq!(source.closes.load(Ordering::SeqCst), 0);
+    }
+    let accepted = MediaCloseResult {
+        first_error: Some(MediaError::Backend),
+        cleanup_errors: vec![MediaError::Worker],
+        omitted_cleanup_errors: 3,
+    };
+    report(
+        &session,
+        &closing,
+        BackendEvent::Closed {
+            result: accepted.clone(),
+        },
+    )
+    .unwrap();
+    let acknowledged = session.snapshot();
+    assert_eq!(acknowledged.budget.decoder_scratch_bytes, Some(0));
+    assert_eq!(acknowledged.budget.gpu_bytes, Some(0));
+    assert_eq!(acknowledged.budget.in_flight, 1);
+    assert_eq!(
+        acknowledged.budget.compressed_bytes,
+        READ_BLOCK_BYTES as u64 + 4
+    );
+    assert_eq!(acknowledged.close_result, None);
+    for duplicate in [
+        accepted.clone(),
+        MediaCloseResult {
+            first_error: Some(MediaError::Integrity),
+            cleanup_errors: vec![MediaError::Io],
+            omitted_cleanup_errors: u32::MAX,
+        },
+    ] {
+        report(
+            &session,
+            &closing,
+            BackendEvent::Closed { result: duplicate },
+        )
+        .unwrap();
+        assert_eq!(session.snapshot(), acknowledged);
+    }
+    assert!(session.close().now_or_never().is_none());
+    assert_eq!(source.closes.load(Ordering::SeqCst), 0);
+    source.gate.add_permits(1);
+    assert!(matches!(read.wait().await, Err(MediaError::Closed)));
+    assert!(source.read_cancelled.load(Ordering::SeqCst));
+    assert_eq!(session.close().await, Ok(accepted.clone()));
+    assert_eq!(session.snapshot().close_result, Some(accepted.clone()));
+    assert_eq!(source.closes.load(Ordering::SeqCst), 1);
+    assert_eq!(session.snapshot().budget.resources, 0);
+    assert_eq!(session.snapshot().budget.compressed_bytes, 0);
+    assert_eq!(
+        report(
+            &session,
+            &closing,
+            BackendEvent::Closed {
+                result: accepted.clone()
+            }
+        ),
+        Err(MediaError::Closed)
+    );
+    assert_eq!(session.close().await, Ok(accepted));
+}
+
+#[tokio::test]
+async fn dropped_close_and_read_observers_do_not_abandon_cleanup_or_its_report() {
+    let mut fixture = TestSource::new(0);
+    fixture.read_error = Some(MediaError::Io);
+    fixture.close_error = Some(MediaError::Integrity);
+    let source = Arc::new(fixture);
+    let session = source.session();
+    let read = session.read_at(1, 0, 4, WorkPriority::Visible).unwrap();
+    source.entered.notified().await;
+    let seek = session
+        .command(MediaCommand::Seek { position_us: 10 })
+        .unwrap();
+    assert!(seek.generation > 1);
+    assert!(session.close().now_or_never().is_none());
+    assert!(session.snapshot().generation > seek.generation);
+    drop(read);
+    assert_eq!(session.snapshot().budget.in_flight, 1);
+    assert_eq!(session.snapshot().close_result, None);
+    assert_eq!(source.closes.load(Ordering::SeqCst), 0);
+    source.gate.add_permits(1);
+    let expected = MediaCloseResult {
+        first_error: Some(MediaError::Io),
+        cleanup_errors: vec![MediaError::Integrity],
+        omitted_cleanup_errors: 0,
+    };
+    assert_eq!(session.close().await, Ok(expected.clone()));
+    assert_eq!(session.close().await, Ok(expected.clone()));
+    assert_eq!(session.snapshot().close_result, Some(expected));
+    assert_eq!(session.snapshot().budget, BudgetUsage::default());
+    assert_eq!(source.closes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn normal_read_cancellation_does_not_replace_a_source_cleanup_error() {
+    for close_error in [MediaError::Io, MediaError::Cancelled] {
+        let mut fixture = TestSource::new(0);
+        fixture.read_error = Some(MediaError::Cancelled);
+        fixture.close_error = Some(close_error.clone());
+        let source = Arc::new(fixture);
+        let session = source.session();
+        let read = session.read_at(1, 0, 4, WorkPriority::Visible).unwrap();
+        source.entered.notified().await;
+        assert!(session.close().now_or_never().is_none());
+        assert_eq!(session.snapshot().error, None);
+        source.gate.add_permits(1);
+        assert!(matches!(read.wait().await, Err(MediaError::Cancelled)));
+        assert!(source.read_cancelled.load(Ordering::SeqCst));
+        let expected = MediaCloseResult {
+            first_error: Some(close_error),
+            ..MediaCloseResult::default()
+        };
+        assert_eq!(session.close().await, Ok(expected.clone()));
+        assert_eq!(session.snapshot().close_result, Some(expected));
+        assert_eq!(session.snapshot().budget, BudgetUsage::default());
+        assert_eq!(source.closes.load(Ordering::SeqCst), 1);
+    }
 }

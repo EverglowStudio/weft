@@ -51,7 +51,9 @@ async fn realm_local_cbz_page_can_enter_the_same_m01_image_input_contract() -> A
         .wait()
         .await?;
     let page_media = MediaSession::open(page.into_source()?)?;
-    page_media.close().await?;
+    if let Some(error) = page_media.close().await?.first_error {
+        return Err(error.into());
+    }
     archive.close().await
 }
 

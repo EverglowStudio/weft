@@ -285,7 +285,10 @@ async fn no_image_entries_and_disabled_native_formats_are_honest_rejections() {
             ArchiveSession::open(media.clone(), ArchiveFormat::SevenZip),
             Err(ArchiveError::Unsupported)
         ));
-        bounded(media.close()).await.unwrap();
+        assert_eq!(
+            bounded(media.close()).await,
+            Ok(MediaCloseResult::default())
+        );
     }
 }
 
@@ -414,7 +417,10 @@ async fn page_source_retains_original_lease_and_close_waits_for_consumers() {
     assert!(!closing.is_finished());
     assert_eq!(source.closes.load(Ordering::SeqCst), 0);
     drop(bytes);
-    bounded(image_media.close()).await.unwrap();
+    assert_eq!(
+        bounded(image_media.close()).await,
+        Ok(MediaCloseResult::default())
+    );
     bounded(closing).await.unwrap().unwrap();
     assert_eq!(media.snapshot().budget, BudgetUsage::default());
     assert_eq!(source.closes.load(Ordering::SeqCst), 1);
@@ -464,7 +470,10 @@ async fn open_and_page_tasks_are_cancelled_on_drop_and_close_errors_are_preserve
     drop(task);
     assert!(media.snapshot().budget.compressed_bytes > 0);
     source.resume();
-    bounded(media.close()).await.unwrap();
+    assert_eq!(
+        bounded(media.close()).await,
+        Ok(MediaCloseResult::default())
+    );
     assert_eq!(source.closes.load(Ordering::SeqCst), 1);
 
     let mut source = TestSource::new(pages(2, 80_000));
@@ -487,6 +496,13 @@ async fn open_and_page_tasks_are_cancelled_on_drop_and_close_errors_are_preserve
         bounded(session.close()).await,
         Err(ArchiveError::Media(MediaError::Io))
     );
+    let media_report = MediaCloseResult {
+        first_error: Some(MediaError::Io),
+        ..MediaCloseResult::default()
+    };
+    assert_eq!(bounded(media.close()).await, Ok(media_report.clone()));
+    assert_eq!(media.snapshot().close_result, Some(media_report));
+    assert_eq!(source.closes.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

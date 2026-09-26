@@ -433,14 +433,18 @@ impl Shared {
         let _ = self.media.command(MediaCommand::Close);
         let shared = self.clone();
         weft_core::spawn(async move {
-            let result = shared.media.close().await;
+            // Image close remains a scalar projection; media retains the full report.
+            let media_error = match shared.media.close().await {
+                Ok(report) => report.first_error,
+                Err(error) => Some(error),
+            };
             let mut core = shared.lock();
             core.state.close_error = core
                 .state
                 .error
                 .clone()
                 .filter(|e| *e != MediaError::Unsupported)
-                .or_else(|| result.err());
+                .or(media_error);
             core.state.close_complete = true;
             core.state.phase = ImagePhase::Closed;
             shared.publish(&mut core);

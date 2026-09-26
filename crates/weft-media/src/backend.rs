@@ -40,10 +40,12 @@ impl MediaSession {
         if core.close_started {
             match report.event {
                 BackendEvent::Closed { result } => {
-                    core.backend_released = true;
-                    if let Err(error) = result {
-                        core.record_error(error);
+                    result.validate()?;
+                    if core.backend_released {
+                        return Ok(());
                     }
+                    core.record_close_result(result);
+                    core.backend_released = true;
                     core.state.budget.decoder_scratch_bytes =
                         core.state.budget.decoder_scratch_bytes.map(|_| 0);
                     core.state.budget.gpu_bytes = core.state.budget.gpu_bytes.map(|_| 0);

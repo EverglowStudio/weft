@@ -1,0 +1,1690 @@
+{
+  "schema": 1,
+  "distribution": {
+    "input": "fixed release archive or verified local bundle; explicit acquisition, no fallback",
+    "release_repository": "EverglowStudio/weft",
+    "release_tag": "media-native-20260927-r1",
+    "archive_name": "weft-media-mpvkit-1.0.0-angle-c053bf85-r2.tar.gz",
+    "remote_bundle_url": "https://github.com/EverglowStudio/weft/releases/download/media-native-20260927-r1/weft-media-mpvkit-1.0.0-angle-c053bf85-r2.tar.gz",
+    "archive_sha256": "a8efe2f092c3615cbbd565cf11c9af4b5757494796cd2d8f6becda8c8752f30f",
+    "archive_bytes": 101813062,
+    "status": "Fixed bundle bytes are pinned independently of the acquisition path. Fresh-machine source rebuild and cross-SDK bit-for-bit reproducibility remain unverified."
+  },
+  "mpvkit": {
+    "repository": "https://github.com/mpvkit/MPVKit.git",
+    "tag": "1.0.0",
+    "revision": "288527dffbc6d3e63cce147fc7b520c64a791603",
+    "package_sha256": "36f629e68ec8ed0d8c7963e726b40edb6beffc261b196cfba86789cf399f130c",
+    "archives": [
+      {
+        "name": "Libcrypto",
+        "url": "https://github.com/mpvkit/openssl-build/releases/download/3.3.5/Libcrypto.xcframework.zip",
+        "sha256": "593283be2a90f7fd66f6e6ed331b2f099cf403e0926fe3b4ac09a7062b793965",
+        "archive_bytes": 40086699
+      },
+      {
+        "name": "Libssl",
+        "url": "https://github.com/mpvkit/openssl-build/releases/download/3.3.5/Libssl.xcframework.zip",
+        "sha256": "ff5ffd43d015d7285fd37e4a3145b25cbd8d2842740bd629a711c299a20e226a",
+        "archive_bytes": 11094420
+      },
+      {
+        "name": "gmp",
+        "url": "https://github.com/mpvkit/gnutls-build/releases/download/3.8.11/gmp.xcframework.zip",
+        "sha256": "ad33c7a08f4cdcb9924c8f0e6d9a054dad33d7794b97667bf8b6fb2b236ae585",
+        "archive_bytes": 4710938
+      },
+      {
+        "name": "nettle",
+        "url": "https://github.com/mpvkit/gnutls-build/releases/download/3.8.11/nettle.xcframework.zip",
+        "sha256": "0fdf3ebf8bd7b8bc8eee837cf27261cb4c52ae520b6576a2f468656aa1691e02",
+        "archive_bytes": 4974407
+      },
+      {
+        "name": "hogweed",
+        "url": "https://github.com/mpvkit/gnutls-build/releases/download/3.8.11/hogweed.xcframework.zip",
+        "sha256": "25727c9fa67287fa0a4f4722f88bb8be669b23cd7e837e2d00870eb8a25d3f27",
+        "archive_bytes": 5186076
+      },
+      {
+        "name": "gnutls",
+        "url": "https://github.com/mpvkit/gnutls-build/releases/download/3.8.11/gnutls.xcframework.zip",
+        "sha256": "3dbec5809339189bf9679e218c6cff387ebf8fb72745927835afc2678f5c9f4d",
+        "archive_bytes": 19332880
+      },
+      {
+        "name": "Libunibreak",
+        "url": "https://github.com/mpvkit/libass-build/releases/download/0.17.5/Libunibreak.xcframework.zip",
+        "sha256": "940d9833cf4477d0a260d9f2b4066125bc0ff7bbc111ac3c90e774765b77a559",
+        "archive_bytes": 470232
+      },
+      {
+        "name": "Libfreetype",
+        "url": "https://github.com/mpvkit/libass-build/releases/download/0.17.5/Libfreetype.xcframework.zip",
+        "sha256": "496ca62488530e14b1e4624d20ee2b237c0bd675cd70c19da578a5768302d02d",
+        "archive_bytes": 7551740
+      },
+      {
+        "name": "Libfribidi",
+        "url": "https://github.com/mpvkit/libass-build/releases/download/0.17.5/Libfribidi.xcframework.zip",
+        "sha256": "bc15e097b892f2f90424e4a27ba287070cc2f98a74a4da10e6d2481d15cf5ff9",
+        "archive_bytes": 653635
+      },
+      {
+        "name": "Libharfbuzz",
+        "url": "https://github.com/mpvkit/libass-build/releases/download/0.17.5/Libharfbuzz.xcframework.zip",
+        "sha256": "aa8e0b9ca0387dac74e3e93c86e34d11982bb013b28022d0e6966a8427a35b2e",
+        "archive_bytes": 11161356
+      },
+      {
+        "name": "Libass",
+        "url": "https://github.com/mpvkit/libass-build/releases/download/0.17.5/Libass.xcframework.zip",
+        "sha256": "3f4c576d2818ceb4544aa2a20e1f55846511c5e706fd19adc3ea9fd842270498",
+        "archive_bytes": 1888338
+      },
+      {
+        "name": "Libbluray",
+        "url": "https://github.com/mpvkit/libbluray-build/releases/download/1.4.0/Libbluray.xcframework.zip",
+        "sha256": "bc037d34e2b0b5ab7f202fb371f5fb298136cc66fdf406c2172185d06f53f18d",
+        "archive_bytes": 2804042
+      },
+      {
+        "name": "Libuavs3d",
+        "url": "https://github.com/mpvkit/libuavs3d-build/releases/download/1.2.1-fix/Libuavs3d.xcframework.zip",
+        "sha256": "bd5256081486d16c51c868d755bf70266c424b54c895269580de44ec6707f789",
+        "archive_bytes": 4603492
+      },
+      {
+        "name": "Libdovi",
+        "url": "https://github.com/mpvkit/libdovi-build/releases/download/3.3.2/Libdovi.xcframework.zip",
+        "sha256": "e693e239808350868e79c5448ef9f02e2716bc822dd8632a41a368a1eae5ca7d",
+        "archive_bytes": 11443744
+      },
+      {
+        "name": "MoltenVK",
+        "url": "https://github.com/mpvkit/moltenvk-build/releases/download/1.4.2/MoltenVK.xcframework.zip",
+        "sha256": "aee189c54ad7c62bf734a3dc51eb4cfad5685d1d63b0ec519ecd1b437c332418",
+        "archive_bytes": 27062830
+      },
+      {
+        "name": "Libshaderc_combined",
+        "url": "https://github.com/mpvkit/libshaderc-build/releases/download/2025.5.0/Libshaderc_combined.xcframework.zip",
+        "sha256": "758047b615708575b580eb960a2d083f760a29dc462d6eaa360416c946ce433b",
+        "archive_bytes": 60556126
+      },
+      {
+        "name": "lcms2",
+        "url": "https://github.com/mpvkit/lcms2-build/releases/download/2.17.0/lcms2.xcframework.zip",
+        "sha256": "dc0dce0606f6ab6841a8ec5a6bd4448e2f3ef00661a050460f806c9393dc6982",
+        "archive_bytes": 3205713
+      },
+      {
+        "name": "Libplacebo",
+        "url": "https://github.com/mpvkit/libplacebo-build/releases/download/7.360.1/Libplacebo.xcframework.zip",
+        "sha256": "2fa3d54cb81f302d6f11c7b2f509af30944381c3b11ee9d35096eb4637a6e2dd",
+        "archive_bytes": 9904454
+      },
+      {
+        "name": "Libdav1d",
+        "url": "https://github.com/mpvkit/libdav1d-build/releases/download/1.5.3/Libdav1d.xcframework.zip",
+        "sha256": "d1a32ae6a1f0193e9f05c44c9176844af7f6d2a58cb33843f6f1b8dfd9224083",
+        "archive_bytes": 5322442
+      },
+      {
+        "name": "Libavcodec",
+        "url": "https://github.com/mpvkit/MPVKit/releases/download/1.0.0/Libavcodec.xcframework.zip",
+        "sha256": "136e432919a8a7b5b80155c68e9dc91b0ef3ae6623970b87bb8bd96a452543cf",
+        "archive_bytes": 55701317
+      },
+      {
+        "name": "Libavdevice",
+        "url": "https://github.com/mpvkit/MPVKit/releases/download/1.0.0/Libavdevice.xcframework.zip",
+        "sha256": "65713615f53352b37baffb38c5b88d88bab647d050d999bcc4684344ab636bdf",
+        "archive_bytes": 112746
+      },
+      {
+        "name": "Libavformat",
+        "url": "https://github.com/mpvkit/MPVKit/releases/download/1.0.0/Libavformat.xcframework.zip",
+        "sha256": "2afb601375929640e743e7bdaa6c4a88e2b582a07e1c5f2dc95cc7f5b26a0810",
+        "archive_bytes": 13695240
+      },
+      {
+        "name": "Libavfilter",
+        "url": "https://github.com/mpvkit/MPVKit/releases/download/1.0.0/Libavfilter.xcframework.zip",
+        "sha256": "3e71af8633d99d365f14b88064bceafd57acb23fc64db90e55b715a9c0dca328",
+        "archive_bytes": 5824368
+      },
+      {
+        "name": "Libavutil",
+        "url": "https://github.com/mpvkit/MPVKit/releases/download/1.0.0/Libavutil.xcframework.zip",
+        "sha256": "5dc251c8807c501982edfb0bc9bddfee4148733142d6ebb947738c60fb3bf8d8",
+        "archive_bytes": 8049817
+      },
+      {
+        "name": "Libswresample",
+        "url": "https://github.com/mpvkit/MPVKit/releases/download/1.0.0/Libswresample.xcframework.zip",
+        "sha256": "d5c36acf2ff944e15706f4b7bfbf18bb1993ffc5b446c9f67f1aa79de5441f15",
+        "archive_bytes": 819211
+      },
+      {
+        "name": "Libswscale",
+        "url": "https://github.com/mpvkit/MPVKit/releases/download/1.0.0/Libswscale.xcframework.zip",
+        "sha256": "4fc00de6a7a8cddcdfe0eeb73b4f919cfaf9a0fd5a442f42a43e0f56e157d7c5",
+        "archive_bytes": 6855223
+      },
+      {
+        "name": "Libuchardet",
+        "url": "https://github.com/mpvkit/libuchardet-build/releases/download/0.0.8/Libuchardet.xcframework.zip",
+        "sha256": "ea4f548a230a755e059144657cc9e2ff563c1cdeae03974c38f8b6e1a40303fb",
+        "archive_bytes": 1253254
+      },
+      {
+        "name": "Libmpv",
+        "url": "https://github.com/mpvkit/MPVKit/releases/download/1.0.0/Libmpv.xcframework.zip",
+        "sha256": "c381ceb4c1504efac12da95293e56585bbeb691634aa64e3a729f517169933ba",
+        "archive_bytes": 19184048
+      }
+    ]
+  },
+  "angle": {
+    "repository": "https://github.com/google/angle.git",
+    "revision": "c053bf85793bbb83016b1196d04e5df3594b9bcc",
+    "depot_tools_revision": "b2042c50e4d8a0ecc69ebc60983024a5b477c4ca",
+    "gclient_config": "solutions = [{'name': 'angle', 'url': 'https://github.com/google/angle.git', 'managed': False, 'custom_deps': {}, 'custom_vars': {'checkout_angle_cl_deps': False, 'checkout_angle_dawn_deps': False, 'checkout_angle_restricted_traces': False, 'checkout_angle_perfetto': False}}]\ntarget_os = [\"ios\", \"mac\"]\n",
+    "gclient_entries": {
+      "angle": "https://github.com/google/angle.git",
+      "angle/build": "https://chromium.googlesource.com/chromium/src/build.git@ba1add1a1805362093509c804accf6ca9ee2676e",
+      "angle/buildtools": "https://chromium.googlesource.com/chromium/src/buildtools.git@0d39be5a3f129cf1f35e7812108a2184e2193315",
+      "angle/buildtools/mac:gn/gn/mac-${arch}": "https://chrome-infra-packages.appspot.com/gn/gn/mac-${arch}@git_revision:f47f5396728771f1509dad386c7e7886743314b9",
+      "angle/buildtools/reclient:infra/rbe/client/${platform}": "https://chrome-infra-packages.appspot.com/infra/rbe/client/${platform}@re_client_version:0.185.0.db415f21-gomaip",
+      "angle/testing": "https://chromium.googlesource.com/chromium/src/testing@af71dad1f7c53c639aa6b3b599f4a7c08afeb6db",
+      "angle/third_party/EGL-Registry/src": "https://chromium.googlesource.com/external/github.com/KhronosGroup/EGL-Registry@7dea2ed79187cd13f76183c4b9100159b9e3e071",
+      "angle/third_party/OpenCL-Docs/src": "https://chromium.googlesource.com/external/github.com/KhronosGroup/OpenCL-Docs@5b4ca15f0e5a5be87b56b99f652f728e05cab587",
+      "angle/third_party/OpenGL-Registry/src": "https://chromium.googlesource.com/external/github.com/KhronosGroup/OpenGL-Registry@9cb90ca4902d588bef3c830fbb1da484893bd5fb",
+      "angle/third_party/Python-Markdown": "https://chromium.googlesource.com/chromium/src/third_party/Python-Markdown@0f4473546172a64636f5d841410c564c0edad625",
+      "angle/third_party/SwiftShader": "https://swiftshader.googlesource.com/SwiftShader@7868bf37d5b22345a6039fe03803243a8cff77e9",
+      "angle/third_party/VK-GL-CTS/src": "https://chromium.googlesource.com/external/github.com/KhronosGroup/VK-GL-CTS@720ad8c06472b9e408408072fac641676dceb5e7",
+      "angle/third_party/abseil-cpp": "https://chromium.googlesource.com/chromium/src/third_party/abseil-cpp@d8e483edd8b44da1845874ee84b42489589bb90f",
+      "angle/third_party/astc-encoder/src": "https://chromium.googlesource.com/external/github.com/ARM-software/astc-encoder@2319d9c4d4af53a7fc7c52985e264ce6e8a02a9b",
+      "angle/third_party/catapult": "https://chromium.googlesource.com/catapult.git@6146421e05bbedf9d9f0fe94f16afdbfb6b8fef1",
+      "angle/third_party/cherry": "https://android.googlesource.com/platform/external/cherry@4f8fb08d33ca5ff05a1c638f04c85bbb8d8b52cc",
+      "angle/third_party/clang-format/script": "https://chromium.googlesource.com/external/github.com/llvm/llvm-project/clang/tools/clang-format.git@6eddfb5ec5f92127a531eda66c568d3a11e7ec11",
+      "angle/third_party/depot_tools": "https://chromium.googlesource.com/chromium/tools/depot_tools.git@94e89b10b92cc9d6e58fc8d1b6474b7d29e8a114",
+      "angle/third_party/glmark2/src": "https://chromium.googlesource.com/external/github.com/glmark2/glmark2@6edcf02205fd1e8979dc3f3964257a81959b80c8",
+      "angle/third_party/glslang/src": "https://chromium.googlesource.com/external/github.com/KhronosGroup/glslang@62825d0fad62e4d0e7f66b435d46465587b53298",
+      "angle/third_party/googletest/src": "https://chromium.googlesource.com/external/github.com/google/googletest.git@4fe3307fb2d9f86d19777c7eb0e4809e9694dde7",
+      "angle/third_party/jinja2": "https://chromium.googlesource.com/chromium/src/third_party/jinja2@c3027d884967773057bf74b957e3fea87e5df4d7",
+      "angle/third_party/jsoncpp": "https://chromium.googlesource.com/chromium/src/third_party/jsoncpp@f62d44704b4da6014aa231cfc116e7fd29617d2a",
+      "angle/third_party/libc++/src": "https://chromium.googlesource.com/external/github.com/llvm/llvm-project/libcxx.git@5abc7f839700f0f17338434e1c1c6a8c87c00c11",
+      "angle/third_party/libc++abi/src": "https://chromium.googlesource.com/external/github.com/llvm/llvm-project/libcxxabi.git@8f11bb1d4438d0239d0dfc1bd9456a9f31629dda",
+      "angle/third_party/libdrm/src": "https://chromium.googlesource.com/chromiumos/third_party/libdrm.git@369990d9660a387f618d0eedc341eb285016243b",
+      "angle/third_party/libjpeg_turbo": "https://chromium.googlesource.com/chromium/deps/libjpeg_turbo.git@640f254ad0fa03f6b1f29f89b7dd9366f2f6e533",
+      "angle/third_party/libpng/src": "https://android.googlesource.com/platform/external/libpng@8cc222cd3e79fa5190f3aa039a03a4cbea6cfbe7",
+      "angle/third_party/libunwind/src": "https://chromium.googlesource.com/external/github.com/llvm/llvm-project/libunwind.git@557780c9ee8e13652d7c98cda183f12a0f3186cf",
+      "angle/third_party/llvm-build/Release+Asserts:Mac_arm64/clang-llvmorg-23-init-19482-g53d18800-1.tar.xz": "gs://chromium-browser-clang/Mac_arm64/clang-llvmorg-23-init-19482-g53d18800-1.tar.xz",
+      "angle/third_party/llvm-build/Release+Asserts:Mac_arm64/clangd-llvmorg-23-init-19482-g53d18800-1.tar.xz": "gs://chromium-browser-clang/Mac_arm64/clangd-llvmorg-23-init-19482-g53d18800-1.tar.xz",
+      "angle/third_party/llvm-build/Release+Asserts:Mac_arm64/llvmobjdump-llvmorg-23-init-19482-g53d18800-1.tar.xz": "gs://chromium-browser-clang/Mac_arm64/llvmobjdump-llvmorg-23-init-19482-g53d18800-1.tar.xz",
+      "angle/third_party/llvm-libc/src": "https://chromium.googlesource.com/external/github.com/llvm/llvm-project/libc.git@5261bd3476629d9e314b7dc139e29c799702c9ba",
+      "angle/third_party/lunarg-vulkantools/src": "https://chromium.googlesource.com/external/github.com/LunarG/VulkanTools@be9744eb74f522c6829c5e8d842cc29dce8259bd",
+      "angle/third_party/markupsafe": "https://chromium.googlesource.com/chromium/src/third_party/markupsafe@4256084ae14175d38a3ff7d739dca83ae49ccec6",
+      "angle/third_party/nasm": "https://chromium.googlesource.com/chromium/deps/nasm.git@525a09a813be0f75b646ee93fc2a31c27b87d722",
+      "angle/third_party/ninja:infra/3pp/tools/ninja/${platform}": "https://chrome-infra-packages.appspot.com/infra/3pp/tools/ninja/${platform}@version:3@1.12.1.chromium.4",
+      "angle/third_party/protobuf": "https://chromium.googlesource.com/chromium/src/third_party/protobuf@20c5c5a9f850af0936d00fd39faee1a32686c143",
+      "angle/third_party/rapidjson/src": "https://chromium.googlesource.com/external/github.com/Tencent/rapidjson@24b5e7a8b27f42fa16b96fc70aade9106cf7102f",
+      "angle/third_party/re2/src": "https://chromium.googlesource.com/external/github.com/google/re2.git@972a15cedd008d846f1a39b2e88ce48d7f166cbd",
+      "angle/third_party/rust": "https://chromium.googlesource.com/chromium/src/third_party/rust@2eeb4055f56ddf230e20850cdd0539e3f8d92995",
+      "angle/third_party/siso/cipd:build/siso/${platform}": "https://chrome-infra-packages.appspot.com/build/siso/${platform}@git_revision:24b80aff540b202a88417f9f93b0dc86229eca7a",
+      "angle/third_party/spirv-cross/src": "https://chromium.googlesource.com/external/github.com/KhronosGroup/SPIRV-Cross@b8fcf307f1f347089e3c46eb4451d27f32ebc8d3",
+      "angle/third_party/spirv-headers/src": "https://chromium.googlesource.com/external/github.com/KhronosGroup/SPIRV-Headers@daa093dd29aab8cbb6562b808370562f56e399fb",
+      "angle/third_party/spirv-tools/src": "https://chromium.googlesource.com/external/github.com/KhronosGroup/SPIRV-Tools@cbcd15add9bac4c652203f05f159a13cb7cd652d",
+      "angle/third_party/vulkan-deps": "https://chromium.googlesource.com/vulkan-deps@be1dae5413d9193765e5ca1c0232eb1f96a056c5",
+      "angle/third_party/vulkan-headers/src": "https://chromium.googlesource.com/external/github.com/KhronosGroup/Vulkan-Headers@8c2683390a4b10c0483e3b531555dfb841e2cd84",
+      "angle/third_party/vulkan-loader/src": "https://chromium.googlesource.com/external/github.com/KhronosGroup/Vulkan-Loader@b56f8711b379aabf5e8f7f72086c63ee6aad4940",
+      "angle/third_party/vulkan-tools/src": "https://chromium.googlesource.com/external/github.com/KhronosGroup/Vulkan-Tools@a3431de1d1d6259369ab8739fcbb870da11d153d",
+      "angle/third_party/vulkan-utility-libraries/src": "https://chromium.googlesource.com/external/github.com/KhronosGroup/Vulkan-Utility-Libraries@ba450228e2ebb4059f8a7d4bb36610464e2f0741",
+      "angle/third_party/vulkan-validation-layers/src": "https://chromium.googlesource.com/external/github.com/KhronosGroup/Vulkan-ValidationLayers@5d997aa2b75e384f0f064630144df5d196034ea5",
+      "angle/third_party/vulkan_memory_allocator": "https://chromium.googlesource.com/external/github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator@7e55b011e16182fc349149abbd3aaf3b1db46421",
+      "angle/third_party/zlib": "https://chromium.googlesource.com/chromium/src/third_party/zlib@8b3aa8a1cd7585c0c4c67351481227b046a662a0",
+      "angle/tools/clang": "https://chromium.googlesource.com/chromium/src/tools/clang.git@6274fc670e22b848c562a185edb3ec2fbe5697b5",
+      "angle/tools/luci-go:infra/tools/luci/cas/${platform}": "https://chrome-infra-packages.appspot.com/infra/tools/luci/cas/${platform}@git_revision:288f56893bcbd07c840fc47f8dce8b551d4f37ee",
+      "angle/tools/luci-go:infra/tools/luci/isolate/${platform}": "https://chrome-infra-packages.appspot.com/infra/tools/luci/isolate/${platform}@git_revision:288f56893bcbd07c840fc47f8dce8b551d4f37ee",
+      "angle/tools/luci-go:infra/tools/luci/swarming/${platform}": "https://chrome-infra-packages.appspot.com/infra/tools/luci/swarming/${platform}@git_revision:288f56893bcbd07c840fc47f8dce8b551d4f37ee",
+      "angle/tools/mb": "https://chromium.googlesource.com/chromium/src/tools/mb@f3daf5ac4d880d4188bb2ecd9a5bb34810610de9",
+      "angle/tools/md_browser": "https://chromium.googlesource.com/chromium/src/tools/md_browser@b7cfebc8143108734248df4e855a1bff01173f77",
+      "angle/tools/memory": "https://chromium.googlesource.com/chromium/src/tools/memory@a7e928b8bb8d79aa2feb809c1bd4752eecc68802",
+      "angle/tools/perf": "https://chromium.googlesource.com/chromium/src/tools/perf@11b426dc1df8ce3db486127694fb4dfc35081d2f",
+      "angle/tools/protoc_wrapper": "https://chromium.googlesource.com/chromium/src/tools/protoc_wrapper@418c65786fdf6fc5f10cb008c252c2b12c4713a6",
+      "angle/tools/rust": "https://chromium.googlesource.com/chromium/src/tools/rust.git@1607679eb7fa1df8841b90b911b11315cd4e31dd",
+      "angle/tools/skia_goldctl/mac_amd64:skia/tools/goldctl/mac-amd64": "https://chrome-infra-packages.appspot.com/skia/tools/goldctl/mac-amd64@JyaNEw87QmMadWlw0cIfI5_mwyygplY8mIBXMqWbNuoC",
+      "angle/tools/skia_goldctl/mac_arm64:skia/tools/goldctl/mac-arm64": "https://chrome-infra-packages.appspot.com/skia/tools/goldctl/mac-arm64@lYP3PQgB7aAQ0CIsKtDKP3yVkR9ZxUD4NBeNwoYEGh4C",
+      "angle/tools/valgrind": "https://chromium.googlesource.com/chromium/src/tools/valgrind@da34b95fdbf2032df6cda5f3828c2ba421592644",
+      "angle/buildtools/mac_arm64-format:945e45cbcb5443c3e569d5e0783fd012154fc4a7": "gs://chromium-clang-format/945e45cbcb5443c3e569d5e0783fd012154fc4a7",
+      "angle/third_party/jsoncpp/source": "https://chromium.googlesource.com/external/github.com/open-source-parsers/jsoncpp.git@42e892d96e47b1f6e29844cc705e148ec4856448"
+    },
+    "synced_revisions": {
+      "angle": "c053bf85793bbb83016b1196d04e5df3594b9bcc",
+      "angle/buildtools": "0d39be5a3f129cf1f35e7812108a2184e2193315",
+      "angle/testing": "af71dad1f7c53c639aa6b3b599f4a7c08afeb6db",
+      "angle/build": "ba1add1a1805362093509c804accf6ca9ee2676e",
+      "angle/third_party/EGL-Registry/src": "7dea2ed79187cd13f76183c4b9100159b9e3e071",
+      "angle/third_party/OpenCL-Docs/src": "5b4ca15f0e5a5be87b56b99f652f728e05cab587",
+      "angle/third_party/Python-Markdown": "0f4473546172a64636f5d841410c564c0edad625",
+      "angle/third_party/OpenGL-Registry/src": "9cb90ca4902d588bef3c830fbb1da484893bd5fb",
+      "angle/third_party/VK-GL-CTS/src": "720ad8c06472b9e408408072fac641676dceb5e7",
+      "angle/third_party/abseil-cpp": "d8e483edd8b44da1845874ee84b42489589bb90f",
+      "angle/third_party/astc-encoder/src": "2319d9c4d4af53a7fc7c52985e264ce6e8a02a9b",
+      "angle/third_party/SwiftShader": "7868bf37d5b22345a6039fe03803243a8cff77e9",
+      "angle/third_party/cherry": "4f8fb08d33ca5ff05a1c638f04c85bbb8d8b52cc",
+      "angle/third_party/clang-format/script": "6eddfb5ec5f92127a531eda66c568d3a11e7ec11",
+      "angle/third_party/depot_tools": "94e89b10b92cc9d6e58fc8d1b6474b7d29e8a114",
+      "angle/third_party/glmark2/src": "6edcf02205fd1e8979dc3f3964257a81959b80c8",
+      "angle/third_party/catapult": "6146421e05bbedf9d9f0fe94f16afdbfb6b8fef1",
+      "angle/third_party/googletest/src": "4fe3307fb2d9f86d19777c7eb0e4809e9694dde7",
+      "angle/third_party/jinja2": "c3027d884967773057bf74b957e3fea87e5df4d7",
+      "angle/third_party/glslang/src": "62825d0fad62e4d0e7f66b435d46465587b53298",
+      "angle/third_party/jsoncpp": "f62d44704b4da6014aa231cfc116e7fd29617d2a",
+      "angle/third_party/libc++abi/src": "8f11bb1d4438d0239d0dfc1bd9456a9f31629dda",
+      "angle/third_party/libdrm/src": "369990d9660a387f618d0eedc341eb285016243b",
+      "angle/third_party/libc++/src": "5abc7f839700f0f17338434e1c1c6a8c87c00c11",
+      "angle/third_party/libjpeg_turbo": "640f254ad0fa03f6b1f29f89b7dd9366f2f6e533",
+      "angle/third_party/libpng/src": "8cc222cd3e79fa5190f3aa039a03a4cbea6cfbe7",
+      "angle/third_party/libunwind/src": "557780c9ee8e13652d7c98cda183f12a0f3186cf",
+      "angle/third_party/llvm-libc/src": "5261bd3476629d9e314b7dc139e29c799702c9ba",
+      "angle/third_party/markupsafe": "4256084ae14175d38a3ff7d739dca83ae49ccec6",
+      "angle/third_party/lunarg-vulkantools/src": "be9744eb74f522c6829c5e8d842cc29dce8259bd",
+      "angle/third_party/nasm": "525a09a813be0f75b646ee93fc2a31c27b87d722",
+      "angle/third_party/rapidjson/src": "24b5e7a8b27f42fa16b96fc70aade9106cf7102f",
+      "angle/third_party/re2/src": "972a15cedd008d846f1a39b2e88ce48d7f166cbd",
+      "angle/third_party/protobuf": "20c5c5a9f850af0936d00fd39faee1a32686c143",
+      "angle/third_party/spirv-cross/src": "b8fcf307f1f347089e3c46eb4451d27f32ebc8d3",
+      "angle/third_party/spirv-headers/src": "daa093dd29aab8cbb6562b808370562f56e399fb",
+      "angle/third_party/rust": "2eeb4055f56ddf230e20850cdd0539e3f8d92995",
+      "angle/third_party/spirv-tools/src": "cbcd15add9bac4c652203f05f159a13cb7cd652d",
+      "angle/third_party/vulkan-deps": "be1dae5413d9193765e5ca1c0232eb1f96a056c5",
+      "angle/third_party/vulkan-headers/src": "8c2683390a4b10c0483e3b531555dfb841e2cd84",
+      "angle/third_party/vulkan-loader/src": "b56f8711b379aabf5e8f7f72086c63ee6aad4940",
+      "angle/third_party/vulkan-tools/src": "a3431de1d1d6259369ab8739fcbb870da11d153d",
+      "angle/third_party/vulkan-utility-libraries/src": "ba450228e2ebb4059f8a7d4bb36610464e2f0741",
+      "angle/third_party/vulkan_memory_allocator": "7e55b011e16182fc349149abbd3aaf3b1db46421",
+      "angle/third_party/vulkan-validation-layers/src": "5d997aa2b75e384f0f064630144df5d196034ea5",
+      "angle/third_party/zlib": "8b3aa8a1cd7585c0c4c67351481227b046a662a0",
+      "angle/tools/clang": "6274fc670e22b848c562a185edb3ec2fbe5697b5",
+      "angle/tools/mb": "f3daf5ac4d880d4188bb2ecd9a5bb34810610de9",
+      "angle/tools/md_browser": "b7cfebc8143108734248df4e855a1bff01173f77",
+      "angle/tools/memory": "a7e928b8bb8d79aa2feb809c1bd4752eecc68802",
+      "angle/tools/protoc_wrapper": "418c65786fdf6fc5f10cb008c252c2b12c4713a6",
+      "angle/tools/rust": "1607679eb7fa1df8841b90b911b11315cd4e31dd",
+      "angle/tools/perf": "11b426dc1df8ce3db486127694fb4dfc35081d2f",
+      "angle/tools/valgrind": "da34b95fdbf2032df6cda5f3828c2ba421592644",
+      "angle/third_party/jsoncpp/source": "42e892d96e47b1f6e29844cc705e148ec4856448"
+    },
+    "tools": {
+      "angle/buildtools/mac/gn": {
+        "sha256": "2822c43cad6dac2b6da8ee7bbb694d63a82996d829f1f11968757d706a348781"
+      },
+      "angle/third_party/llvm-build/Release+Asserts/bin/clang": {
+        "sha256": "75228e26b09e1045e9f8b2cfcb5ad5b689c3ee3d74cdfab58e705260f70baf73"
+      }
+    },
+    "xcode": "Xcode 27.0\nBuild version 27A266a",
+    "patched_source_sha256": {
+      "BUILD.gn": "8bda458445070ccb75237547e445bfc35cea50c490995cdba6061a03b525e366",
+      "src/gpu_info_util/SystemInfo_internal.h": "4c065d14e2635333cf1225966b87d6cd95a35d24ca770634f61ffe3c02526ae5",
+      "src/gpu_info_util/SystemInfo_macos.mm": "8a1032e9b0010ce0e2d15b299fdb5ba19b11f49016a7f6c634b29ddd388ce1cd"
+    },
+    "cumulative_patch_sha256": "2eaff1e3558335d9e8c8080c66181d0d5fde16d5142fc08074813f3683b17f71",
+    "recipe_sha256": {
+      "angle/catalyst.gnargs": "377ec4180f22cd8dee86c37d63a5075d07ad1c70035db3453279a953b804ccd1",
+      "angle/catalyst.patch": "55e7e50d49ee640c42502d456644340c619ca127b612cc6324b9aa489e38aace",
+      "angle/framework-loader.patch": "b730129911af71e676f135a5596094f71db2ca6dd830eecac6a19f064fdff63e",
+      "angle/simulator.gnargs": "4812ee571dc1dba68f29c19d9905faeb8b2dbbcb0791832f73acdc3fabda8118"
+    }
+  },
+  "evidence": {
+    "minimum-loop-gate-01/receipt.json": "ebaa974828caa89df5a826810d35a7f9eb6bd0883bea7bffe9ab254a312fa122",
+    "dependency-probe-01/mpv-closure.json": "57dbb87e380ad1a1a24ba32f128aaa93e51a381b3eec49c82839e86daca9a606",
+    "dependency-probe-01/angle-preparation-01.json": "ca9582194a4d0e50228b3ba8a5e6dec584730ef623a24ffc7eb9086a55449eb3",
+    "dependency-probe-01/angle-catalyst-build-4.json": "c61f4e2fb340c00d0d85af5a2403b68fc115add901a138f595ba02de8ffcabc0",
+    "dependency-probe-01/angle-simulator-build-4.json": "c535a0795680688f175a24616812568863d583b66febfec7f101ecf78626533b",
+    "static-library-packaging-03/receipt.json": "c2db80e55bfa863c62e7ab72abce15b8a5f4dd839c3a9bd2547cb8d17c7e7792",
+    "angle-framework-loader-fix-01/packaging-receipt.json": "796f42010f3e8696acf364544d31d806ee787e8d926dd4cd55d79dccdf9ca808"
+  },
+  "targets": [
+    {
+      "name": "Libcrypto",
+      "libraries": [
+        {
+          "BinaryPath": "libLibcrypto.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-simulator",
+          "LibraryPath": "libLibcrypto.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "simulator"
+        },
+        {
+          "BinaryPath": "libLibcrypto.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-maccatalyst",
+          "LibraryPath": "libLibcrypto.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "maccatalyst"
+        }
+      ]
+    },
+    {
+      "name": "Libssl",
+      "libraries": [
+        {
+          "BinaryPath": "libLibssl.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-maccatalyst",
+          "LibraryPath": "libLibssl.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "maccatalyst"
+        },
+        {
+          "BinaryPath": "libLibssl.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-simulator",
+          "LibraryPath": "libLibssl.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "simulator"
+        }
+      ]
+    },
+    {
+      "name": "gmp",
+      "libraries": [
+        {
+          "BinaryPath": "libgmp.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-simulator",
+          "LibraryPath": "libgmp.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "simulator"
+        },
+        {
+          "BinaryPath": "libgmp.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-maccatalyst",
+          "LibraryPath": "libgmp.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "maccatalyst"
+        }
+      ]
+    },
+    {
+      "name": "nettle",
+      "libraries": [
+        {
+          "BinaryPath": "libnettle.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-simulator",
+          "LibraryPath": "libnettle.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "simulator"
+        },
+        {
+          "BinaryPath": "libnettle.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-maccatalyst",
+          "LibraryPath": "libnettle.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "maccatalyst"
+        }
+      ]
+    },
+    {
+      "name": "hogweed",
+      "libraries": [
+        {
+          "BinaryPath": "libhogweed.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-simulator",
+          "LibraryPath": "libhogweed.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "simulator"
+        },
+        {
+          "BinaryPath": "libhogweed.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-maccatalyst",
+          "LibraryPath": "libhogweed.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "maccatalyst"
+        }
+      ]
+    },
+    {
+      "name": "gnutls",
+      "libraries": [
+        {
+          "BinaryPath": "libgnutls.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-maccatalyst",
+          "LibraryPath": "libgnutls.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "maccatalyst"
+        },
+        {
+          "BinaryPath": "libgnutls.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-simulator",
+          "LibraryPath": "libgnutls.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "simulator"
+        }
+      ]
+    },
+    {
+      "name": "Libunibreak",
+      "libraries": [
+        {
+          "BinaryPath": "libLibunibreak.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-maccatalyst",
+          "LibraryPath": "libLibunibreak.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "maccatalyst"
+        },
+        {
+          "BinaryPath": "libLibunibreak.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-simulator",
+          "LibraryPath": "libLibunibreak.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "simulator"
+        }
+      ]
+    },
+    {
+      "name": "Libfreetype",
+      "libraries": [
+        {
+          "BinaryPath": "libLibfreetype.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-maccatalyst",
+          "LibraryPath": "libLibfreetype.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "maccatalyst"
+        },
+        {
+          "BinaryPath": "libLibfreetype.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-simulator",
+          "LibraryPath": "libLibfreetype.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "simulator"
+        }
+      ]
+    },
+    {
+      "name": "Libfribidi",
+      "libraries": [
+        {
+          "BinaryPath": "libLibfribidi.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-maccatalyst",
+          "LibraryPath": "libLibfribidi.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "maccatalyst"
+        },
+        {
+          "BinaryPath": "libLibfribidi.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-simulator",
+          "LibraryPath": "libLibfribidi.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "simulator"
+        }
+      ]
+    },
+    {
+      "name": "Libharfbuzz",
+      "libraries": [
+        {
+          "BinaryPath": "libLibharfbuzz.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-maccatalyst",
+          "LibraryPath": "libLibharfbuzz.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "maccatalyst"
+        },
+        {
+          "BinaryPath": "libLibharfbuzz.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-simulator",
+          "LibraryPath": "libLibharfbuzz.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "simulator"
+        }
+      ]
+    },
+    {
+      "name": "Libass",
+      "libraries": [
+        {
+          "BinaryPath": "libLibass.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-maccatalyst",
+          "LibraryPath": "libLibass.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "maccatalyst"
+        },
+        {
+          "BinaryPath": "libLibass.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-simulator",
+          "LibraryPath": "libLibass.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "simulator"
+        }
+      ]
+    },
+    {
+      "name": "Libbluray",
+      "libraries": [
+        {
+          "BinaryPath": "libLibbluray.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-simulator",
+          "LibraryPath": "libLibbluray.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "simulator"
+        },
+        {
+          "BinaryPath": "libLibbluray.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-maccatalyst",
+          "LibraryPath": "libLibbluray.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "maccatalyst"
+        }
+      ]
+    },
+    {
+      "name": "Libuavs3d",
+      "libraries": [
+        {
+          "BinaryPath": "libLibuavs3d.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-simulator",
+          "LibraryPath": "libLibuavs3d.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "simulator"
+        },
+        {
+          "BinaryPath": "libLibuavs3d.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-maccatalyst",
+          "LibraryPath": "libLibuavs3d.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "maccatalyst"
+        }
+      ]
+    },
+    {
+      "name": "Libdovi",
+      "libraries": [
+        {
+          "BinaryPath": "libLibdovi.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-maccatalyst",
+          "LibraryPath": "libLibdovi.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "maccatalyst"
+        },
+        {
+          "BinaryPath": "libLibdovi.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-simulator",
+          "LibraryPath": "libLibdovi.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "simulator"
+        }
+      ]
+    },
+    {
+      "name": "MoltenVK",
+      "libraries": [
+        {
+          "BinaryPath": "libMoltenVK.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-maccatalyst",
+          "LibraryPath": "libMoltenVK.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "maccatalyst"
+        },
+        {
+          "BinaryPath": "libMoltenVK.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-simulator",
+          "LibraryPath": "libMoltenVK.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "simulator"
+        }
+      ]
+    },
+    {
+      "name": "Libshaderc_combined",
+      "libraries": [
+        {
+          "BinaryPath": "libLibshaderc_combined.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-simulator",
+          "LibraryPath": "libLibshaderc_combined.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "simulator"
+        },
+        {
+          "BinaryPath": "libLibshaderc_combined.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-maccatalyst",
+          "LibraryPath": "libLibshaderc_combined.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "maccatalyst"
+        }
+      ]
+    },
+    {
+      "name": "lcms2",
+      "libraries": [
+        {
+          "BinaryPath": "liblcms2.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-simulator",
+          "LibraryPath": "liblcms2.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "simulator"
+        },
+        {
+          "BinaryPath": "liblcms2.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-maccatalyst",
+          "LibraryPath": "liblcms2.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "maccatalyst"
+        }
+      ]
+    },
+    {
+      "name": "Libplacebo",
+      "libraries": [
+        {
+          "BinaryPath": "libLibplacebo.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-maccatalyst",
+          "LibraryPath": "libLibplacebo.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "maccatalyst"
+        },
+        {
+          "BinaryPath": "libLibplacebo.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-simulator",
+          "LibraryPath": "libLibplacebo.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "simulator"
+        }
+      ]
+    },
+    {
+      "name": "Libdav1d",
+      "libraries": [
+        {
+          "BinaryPath": "libLibdav1d.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-maccatalyst",
+          "LibraryPath": "libLibdav1d.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "maccatalyst"
+        },
+        {
+          "BinaryPath": "libLibdav1d.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-simulator",
+          "LibraryPath": "libLibdav1d.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "simulator"
+        }
+      ]
+    },
+    {
+      "name": "Libavcodec",
+      "libraries": [
+        {
+          "BinaryPath": "libLibavcodec.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-maccatalyst",
+          "LibraryPath": "libLibavcodec.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "maccatalyst"
+        },
+        {
+          "BinaryPath": "libLibavcodec.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-simulator",
+          "LibraryPath": "libLibavcodec.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "simulator"
+        }
+      ]
+    },
+    {
+      "name": "Libavdevice",
+      "libraries": [
+        {
+          "BinaryPath": "libLibavdevice.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-simulator",
+          "LibraryPath": "libLibavdevice.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "simulator"
+        },
+        {
+          "BinaryPath": "libLibavdevice.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-maccatalyst",
+          "LibraryPath": "libLibavdevice.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "maccatalyst"
+        }
+      ]
+    },
+    {
+      "name": "Libavformat",
+      "libraries": [
+        {
+          "BinaryPath": "libLibavformat.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-maccatalyst",
+          "LibraryPath": "libLibavformat.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "maccatalyst"
+        },
+        {
+          "BinaryPath": "libLibavformat.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-simulator",
+          "LibraryPath": "libLibavformat.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "simulator"
+        }
+      ]
+    },
+    {
+      "name": "Libavfilter",
+      "libraries": [
+        {
+          "BinaryPath": "libLibavfilter.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-simulator",
+          "LibraryPath": "libLibavfilter.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "simulator"
+        },
+        {
+          "BinaryPath": "libLibavfilter.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-maccatalyst",
+          "LibraryPath": "libLibavfilter.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "maccatalyst"
+        }
+      ]
+    },
+    {
+      "name": "Libavutil",
+      "libraries": [
+        {
+          "BinaryPath": "libLibavutil.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-simulator",
+          "LibraryPath": "libLibavutil.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "simulator"
+        },
+        {
+          "BinaryPath": "libLibavutil.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-maccatalyst",
+          "LibraryPath": "libLibavutil.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "maccatalyst"
+        }
+      ]
+    },
+    {
+      "name": "Libswresample",
+      "libraries": [
+        {
+          "BinaryPath": "libLibswresample.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-simulator",
+          "LibraryPath": "libLibswresample.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "simulator"
+        },
+        {
+          "BinaryPath": "libLibswresample.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-maccatalyst",
+          "LibraryPath": "libLibswresample.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "maccatalyst"
+        }
+      ]
+    },
+    {
+      "name": "Libswscale",
+      "libraries": [
+        {
+          "BinaryPath": "libLibswscale.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-simulator",
+          "LibraryPath": "libLibswscale.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "simulator"
+        },
+        {
+          "BinaryPath": "libLibswscale.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-maccatalyst",
+          "LibraryPath": "libLibswscale.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "maccatalyst"
+        }
+      ]
+    },
+    {
+      "name": "Libuchardet",
+      "libraries": [
+        {
+          "BinaryPath": "libLibuchardet.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-maccatalyst",
+          "LibraryPath": "libLibuchardet.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "maccatalyst"
+        },
+        {
+          "BinaryPath": "libLibuchardet.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-simulator",
+          "LibraryPath": "libLibuchardet.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "simulator"
+        }
+      ]
+    },
+    {
+      "name": "Libmpv",
+      "libraries": [
+        {
+          "BinaryPath": "libLibmpv.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-simulator",
+          "LibraryPath": "libLibmpv.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "simulator"
+        },
+        {
+          "BinaryPath": "libLibmpv.a",
+          "LibraryIdentifier": "ios-arm64_x86_64-maccatalyst",
+          "LibraryPath": "libLibmpv.a",
+          "SupportedArchitectures": [
+            "arm64",
+            "x86_64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "maccatalyst"
+        }
+      ]
+    },
+    {
+      "name": "libEGL",
+      "libraries": [
+        {
+          "BinaryPath": "libEGL.framework/Versions/A/libEGL",
+          "LibraryIdentifier": "ios-arm64-maccatalyst",
+          "LibraryPath": "libEGL.framework",
+          "SupportedArchitectures": [
+            "arm64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "maccatalyst"
+        },
+        {
+          "BinaryPath": "libEGL.framework/libEGL",
+          "LibraryIdentifier": "ios-arm64-simulator",
+          "LibraryPath": "libEGL.framework",
+          "SupportedArchitectures": [
+            "arm64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "simulator"
+        }
+      ]
+    },
+    {
+      "name": "libGLESv2",
+      "libraries": [
+        {
+          "BinaryPath": "libGLESv2.framework/libGLESv2",
+          "LibraryIdentifier": "ios-arm64-simulator",
+          "LibraryPath": "libGLESv2.framework",
+          "SupportedArchitectures": [
+            "arm64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "simulator"
+        },
+        {
+          "BinaryPath": "libGLESv2.framework/Versions/A/libGLESv2",
+          "LibraryIdentifier": "ios-arm64-maccatalyst",
+          "LibraryPath": "libGLESv2.framework",
+          "SupportedArchitectures": [
+            "arm64"
+          ],
+          "SupportedPlatform": "ios",
+          "SupportedPlatformVariant": "maccatalyst"
+        }
+      ]
+    }
+  ],
+  "files": {
+    "Headers/EGL/.clang-format": {
+      "sha256": "f8405bf75d1ab2ed2e69b525a538b409b801812a7c71225da7bb46434f7dcc18",
+      "angle_path": "include/EGL/.clang-format"
+    },
+    "Headers/EGL/egl.h": {
+      "sha256": "b9669499729432653659b99ec9e92f3defed9207c480ec7926024f424e693f9a",
+      "angle_path": "include/EGL/egl.h"
+    },
+    "Headers/EGL/eglext.h": {
+      "sha256": "92fe2e491f9374afb88e9c8d96be7288f33f27db97d06610ba5671ea732f8aae",
+      "angle_path": "include/EGL/eglext.h"
+    },
+    "Headers/EGL/eglext_angle.h": {
+      "sha256": "85c92699d39526c9157c939e46e1a49c5016495713182d21ebd78fc1ef5292e4",
+      "angle_path": "include/EGL/eglext_angle.h"
+    },
+    "Headers/EGL/eglplatform.h": {
+      "sha256": "b748729767798d85ecf8e1923552879328a76d572327b641ce737549b391cc9c",
+      "angle_path": "include/EGL/eglplatform.h"
+    },
+    "Headers/GLES2/.clang-format": {
+      "sha256": "f8405bf75d1ab2ed2e69b525a538b409b801812a7c71225da7bb46434f7dcc18",
+      "angle_path": "include/GLES2/.clang-format"
+    },
+    "Headers/GLES2/gl2.h": {
+      "sha256": "822ced52b4cb67bb36446c82b3ca049dc1df5b3f7a011c7d77085a05efb9194e",
+      "angle_path": "include/GLES2/gl2.h"
+    },
+    "Headers/GLES2/gl2ext.h": {
+      "sha256": "53c564985d35b7ca4b744a0a8b81f120aa0c114c319b3b98d3223bf599bc815b",
+      "angle_path": "include/GLES2/gl2ext.h"
+    },
+    "Headers/GLES2/gl2ext_angle.h": {
+      "sha256": "fc79db5efea28282b30d7686215bc951140d24a89307dc7ead438c9d0d21de98",
+      "angle_path": "include/GLES2/gl2ext_angle.h"
+    },
+    "Headers/GLES2/gl2platform.h": {
+      "sha256": "f5da0747540a50be5f44aad264aae45bdf157a192c40f17487dd9a2f99c71b6c",
+      "angle_path": "include/GLES2/gl2platform.h"
+    },
+    "Headers/GLES3/.clang-format": {
+      "sha256": "f8405bf75d1ab2ed2e69b525a538b409b801812a7c71225da7bb46434f7dcc18",
+      "angle_path": "include/GLES3/.clang-format"
+    },
+    "Headers/GLES3/gl3.h": {
+      "sha256": "b56feb7c5a1de8ed0be161fa5205900f24d15d16fe72005ef68d236c3c39982d",
+      "angle_path": "include/GLES3/gl3.h"
+    },
+    "Headers/GLES3/gl31.h": {
+      "sha256": "1c48ee870ab94b0e7a02fe69ccbe0f83123215c9a9577f5c2a52f070664cddcc",
+      "angle_path": "include/GLES3/gl31.h"
+    },
+    "Headers/GLES3/gl32.h": {
+      "sha256": "5524d3a5965084585da4111d98751c7e534e80ec679c9d4d1a1323be2a0ea0f5",
+      "angle_path": "include/GLES3/gl32.h"
+    },
+    "Headers/GLES3/gl3platform.h": {
+      "sha256": "a9e060dae5a2b11c5a889b679692b7089a10a7e03ebfbb6cf28217f6e322fb08",
+      "angle_path": "include/GLES3/gl3platform.h"
+    },
+    "Headers/KHR/.clang-format": {
+      "sha256": "f8405bf75d1ab2ed2e69b525a538b409b801812a7c71225da7bb46434f7dcc18",
+      "angle_path": "include/KHR/.clang-format"
+    },
+    "Headers/KHR/khrplatform.h": {
+      "sha256": "e206a6931f98ffe1c5c7ece69c4f94bbe1c9279243f40cbe7782848a0d3fa2de",
+      "angle_path": "include/KHR/khrplatform.h"
+    },
+    "Headers/mpv/client.h": {
+      "sha256": "3c073236a09cb456c6e80587d5523c8771c32fb22ca014e0f99cc3d43905b75c",
+      "archive": "Libmpv.xcframework.zip",
+      "member": "Libmpv.xcframework/ios-arm64_x86_64-maccatalyst/Libmpv.framework/Headers/mpv/client.h"
+    },
+    "Headers/mpv/render.h": {
+      "sha256": "192691941602052f00df0587f126246c48785a1cf21de68d22a92ea1908d1c55",
+      "archive": "Libmpv.xcframework.zip",
+      "member": "Libmpv.xcframework/ios-arm64_x86_64-maccatalyst/Libmpv.framework/Headers/mpv/render.h"
+    },
+    "Headers/mpv/render_gl.h": {
+      "sha256": "48662c0ed9872a14dd9e1684105c97f69f94a0414709c254c5d372adc41d2e69",
+      "archive": "Libmpv.xcframework.zip",
+      "member": "Libmpv.xcframework/ios-arm64_x86_64-maccatalyst/Libmpv.framework/Headers/mpv/render_gl.h"
+    },
+    "Headers/mpv/stream_cb.h": {
+      "sha256": "188e58b6d14383e15a5dffdc4ecebbdfbf2e412b9c099ff21b571f747a8ce32d",
+      "archive": "Libmpv.xcframework.zip",
+      "member": "Libmpv.xcframework/ios-arm64_x86_64-maccatalyst/Libmpv.framework/Headers/mpv/stream_cb.h"
+    },
+    "Libass.xcframework/Info.plist": {
+      "sha256": "648b0125c81269c6cfc64917cdab15894baa65f76955712937e450fcbbc87586",
+      "metadata_base64": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPCFET0NUWVBFIHBsaXN0IFBVQkxJQyAiLS8vQXBwbGUvL0RURCBQTElTVCAxLjAvL0VOIiAiaHR0cDovL3d3dy5hcHBsZS5jb20vRFREcy9Qcm9wZXJ0eUxpc3QtMS4wLmR0ZCI+CjxwbGlzdCB2ZXJzaW9uPSIxLjAiPgo8ZGljdD4KCTxrZXk+QXZhaWxhYmxlTGlicmFyaWVzPC9rZXk+Cgk8YXJyYXk+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYmFzcy5hPC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeUlkZW50aWZpZXI8L2tleT4KCQkJPHN0cmluZz5pb3MtYXJtNjRfeDg2XzY0LW1hY2NhdGFseXN0PC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeVBhdGg8L2tleT4KCQkJPHN0cmluZz5saWJMaWJhc3MuYTwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZEFyY2hpdGVjdHVyZXM8L2tleT4KCQkJPGFycmF5PgoJCQkJPHN0cmluZz5hcm02NDwvc3RyaW5nPgoJCQkJPHN0cmluZz54ODZfNjQ8L3N0cmluZz4KCQkJPC9hcnJheT4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybTwva2V5PgoJCQk8c3RyaW5nPmlvczwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZFBsYXRmb3JtVmFyaWFudDwva2V5PgoJCQk8c3RyaW5nPm1hY2NhdGFseXN0PC9zdHJpbmc+CgkJPC9kaWN0PgoJCTxkaWN0PgoJCQk8a2V5PkJpbmFyeVBhdGg8L2tleT4KCQkJPHN0cmluZz5saWJMaWJhc3MuYTwvc3RyaW5nPgoJCQk8a2V5PkxpYnJhcnlJZGVudGlmaWVyPC9rZXk+CgkJCTxzdHJpbmc+aW9zLWFybTY0X3g4Nl82NC1zaW11bGF0b3I8L3N0cmluZz4KCQkJPGtleT5MaWJyYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYmFzcy5hPC9zdHJpbmc+CgkJCTxrZXk+U3VwcG9ydGVkQXJjaGl0ZWN0dXJlczwva2V5PgoJCQk8YXJyYXk+CgkJCQk8c3RyaW5nPmFybTY0PC9zdHJpbmc+CgkJCQk8c3RyaW5nPng4Nl82NDwvc3RyaW5nPgoJCQk8L2FycmF5PgoJCQk8a2V5PlN1cHBvcnRlZFBsYXRmb3JtPC9rZXk+CgkJCTxzdHJpbmc+aW9zPC9zdHJpbmc+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm1WYXJpYW50PC9rZXk+CgkJCTxzdHJpbmc+c2ltdWxhdG9yPC9zdHJpbmc+CgkJPC9kaWN0PgoJPC9hcnJheT4KCTxrZXk+Q0ZCdW5kbGVQYWNrYWdlVHlwZTwva2V5PgoJPHN0cmluZz5YRldLPC9zdHJpbmc+Cgk8a2V5PlhDRnJhbWV3b3JrRm9ybWF0VmVyc2lvbjwva2V5PgoJPHN0cmluZz4xLjA8L3N0cmluZz4KPC9kaWN0Pgo8L3BsaXN0Pgo="
+    },
+    "Libass.xcframework/ios-arm64_x86_64-maccatalyst/libLibass.a": {
+      "sha256": "22d8358f207d27cc61558ec89d4e9f52bb7e33b211e145725ce4b04ecbff24d6",
+      "archive": "Libass.xcframework.zip",
+      "member": "Libass.xcframework/ios-arm64_x86_64-maccatalyst/Libass.framework/Libass"
+    },
+    "Libass.xcframework/ios-arm64_x86_64-simulator/libLibass.a": {
+      "sha256": "5ff3dc38ddfc7c0b4364a2b65ee979dd7e2d50bd4fb5276cefd0c5c9b926a82e",
+      "archive": "Libass.xcframework.zip",
+      "member": "Libass.xcframework/ios-arm64_x86_64-simulator/Libass.framework/Libass"
+    },
+    "Libavcodec.xcframework/Info.plist": {
+      "sha256": "adee5e1f47e84d4097768a4803bd2fd34ead8c6d8a2793d45f05a74a92e7a70c",
+      "metadata_base64": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPCFET0NUWVBFIHBsaXN0IFBVQkxJQyAiLS8vQXBwbGUvL0RURCBQTElTVCAxLjAvL0VOIiAiaHR0cDovL3d3dy5hcHBsZS5jb20vRFREcy9Qcm9wZXJ0eUxpc3QtMS4wLmR0ZCI+CjxwbGlzdCB2ZXJzaW9uPSIxLjAiPgo8ZGljdD4KCTxrZXk+QXZhaWxhYmxlTGlicmFyaWVzPC9rZXk+Cgk8YXJyYXk+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYmF2Y29kZWMuYTwvc3RyaW5nPgoJCQk8a2V5PkxpYnJhcnlJZGVudGlmaWVyPC9rZXk+CgkJCTxzdHJpbmc+aW9zLWFybTY0X3g4Nl82NC1tYWNjYXRhbHlzdDwvc3RyaW5nPgoJCQk8a2V5PkxpYnJhcnlQYXRoPC9rZXk+CgkJCTxzdHJpbmc+bGliTGliYXZjb2RlYy5hPC9zdHJpbmc+CgkJCTxrZXk+U3VwcG9ydGVkQXJjaGl0ZWN0dXJlczwva2V5PgoJCQk8YXJyYXk+CgkJCQk8c3RyaW5nPmFybTY0PC9zdHJpbmc+CgkJCQk8c3RyaW5nPng4Nl82NDwvc3RyaW5nPgoJCQk8L2FycmF5PgoJCQk8a2V5PlN1cHBvcnRlZFBsYXRmb3JtPC9rZXk+CgkJCTxzdHJpbmc+aW9zPC9zdHJpbmc+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm1WYXJpYW50PC9rZXk+CgkJCTxzdHJpbmc+bWFjY2F0YWx5c3Q8L3N0cmluZz4KCQk8L2RpY3Q+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYmF2Y29kZWMuYTwvc3RyaW5nPgoJCQk8a2V5PkxpYnJhcnlJZGVudGlmaWVyPC9rZXk+CgkJCTxzdHJpbmc+aW9zLWFybTY0X3g4Nl82NC1zaW11bGF0b3I8L3N0cmluZz4KCQkJPGtleT5MaWJyYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYmF2Y29kZWMuYTwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZEFyY2hpdGVjdHVyZXM8L2tleT4KCQkJPGFycmF5PgoJCQkJPHN0cmluZz5hcm02NDwvc3RyaW5nPgoJCQkJPHN0cmluZz54ODZfNjQ8L3N0cmluZz4KCQkJPC9hcnJheT4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybTwva2V5PgoJCQk8c3RyaW5nPmlvczwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZFBsYXRmb3JtVmFyaWFudDwva2V5PgoJCQk8c3RyaW5nPnNpbXVsYXRvcjwvc3RyaW5nPgoJCTwvZGljdD4KCTwvYXJyYXk+Cgk8a2V5PkNGQnVuZGxlUGFja2FnZVR5cGU8L2tleT4KCTxzdHJpbmc+WEZXSzwvc3RyaW5nPgoJPGtleT5YQ0ZyYW1ld29ya0Zvcm1hdFZlcnNpb248L2tleT4KCTxzdHJpbmc+MS4wPC9zdHJpbmc+CjwvZGljdD4KPC9wbGlzdD4K"
+    },
+    "Libavcodec.xcframework/ios-arm64_x86_64-maccatalyst/libLibavcodec.a": {
+      "sha256": "b6d2f30c76b7e080363978c30dfd9df61d4408316f2c1d99f7cc5df15ff53885",
+      "archive": "Libavcodec.xcframework.zip",
+      "member": "Libavcodec.xcframework/ios-arm64_x86_64-maccatalyst/Libavcodec.framework/Libavcodec"
+    },
+    "Libavcodec.xcframework/ios-arm64_x86_64-simulator/libLibavcodec.a": {
+      "sha256": "b5805a27eef0b7081f3b787d69b447abf69e39d5c8eb072a5bd929edfebb8285",
+      "archive": "Libavcodec.xcframework.zip",
+      "member": "Libavcodec.xcframework/ios-arm64_x86_64-simulator/Libavcodec.framework/Libavcodec"
+    },
+    "Libavdevice.xcframework/Info.plist": {
+      "sha256": "f7ebf8b940b1a1a6a747e509b16f4286d18601d95dd49729f89b83c8383a6579",
+      "metadata_base64": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPCFET0NUWVBFIHBsaXN0IFBVQkxJQyAiLS8vQXBwbGUvL0RURCBQTElTVCAxLjAvL0VOIiAiaHR0cDovL3d3dy5hcHBsZS5jb20vRFREcy9Qcm9wZXJ0eUxpc3QtMS4wLmR0ZCI+CjxwbGlzdCB2ZXJzaW9uPSIxLjAiPgo8ZGljdD4KCTxrZXk+QXZhaWxhYmxlTGlicmFyaWVzPC9rZXk+Cgk8YXJyYXk+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYmF2ZGV2aWNlLmE8L3N0cmluZz4KCQkJPGtleT5MaWJyYXJ5SWRlbnRpZmllcjwva2V5PgoJCQk8c3RyaW5nPmlvcy1hcm02NF94ODZfNjQtc2ltdWxhdG9yPC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeVBhdGg8L2tleT4KCQkJPHN0cmluZz5saWJMaWJhdmRldmljZS5hPC9zdHJpbmc+CgkJCTxrZXk+U3VwcG9ydGVkQXJjaGl0ZWN0dXJlczwva2V5PgoJCQk8YXJyYXk+CgkJCQk8c3RyaW5nPmFybTY0PC9zdHJpbmc+CgkJCQk8c3RyaW5nPng4Nl82NDwvc3RyaW5nPgoJCQk8L2FycmF5PgoJCQk8a2V5PlN1cHBvcnRlZFBsYXRmb3JtPC9rZXk+CgkJCTxzdHJpbmc+aW9zPC9zdHJpbmc+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm1WYXJpYW50PC9rZXk+CgkJCTxzdHJpbmc+c2ltdWxhdG9yPC9zdHJpbmc+CgkJPC9kaWN0PgoJCTxkaWN0PgoJCQk8a2V5PkJpbmFyeVBhdGg8L2tleT4KCQkJPHN0cmluZz5saWJMaWJhdmRldmljZS5hPC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeUlkZW50aWZpZXI8L2tleT4KCQkJPHN0cmluZz5pb3MtYXJtNjRfeDg2XzY0LW1hY2NhdGFseXN0PC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeVBhdGg8L2tleT4KCQkJPHN0cmluZz5saWJMaWJhdmRldmljZS5hPC9zdHJpbmc+CgkJCTxrZXk+U3VwcG9ydGVkQXJjaGl0ZWN0dXJlczwva2V5PgoJCQk8YXJyYXk+CgkJCQk8c3RyaW5nPmFybTY0PC9zdHJpbmc+CgkJCQk8c3RyaW5nPng4Nl82NDwvc3RyaW5nPgoJCQk8L2FycmF5PgoJCQk8a2V5PlN1cHBvcnRlZFBsYXRmb3JtPC9rZXk+CgkJCTxzdHJpbmc+aW9zPC9zdHJpbmc+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm1WYXJpYW50PC9rZXk+CgkJCTxzdHJpbmc+bWFjY2F0YWx5c3Q8L3N0cmluZz4KCQk8L2RpY3Q+Cgk8L2FycmF5PgoJPGtleT5DRkJ1bmRsZVBhY2thZ2VUeXBlPC9rZXk+Cgk8c3RyaW5nPlhGV0s8L3N0cmluZz4KCTxrZXk+WENGcmFtZXdvcmtGb3JtYXRWZXJzaW9uPC9rZXk+Cgk8c3RyaW5nPjEuMDwvc3RyaW5nPgo8L2RpY3Q+CjwvcGxpc3Q+Cg=="
+    },
+    "Libavdevice.xcframework/ios-arm64_x86_64-maccatalyst/libLibavdevice.a": {
+      "sha256": "b61a59ae56b13b6698c7898094d6bad408aa8e1bad92b248bb22f6f1f99fb43d",
+      "archive": "Libavdevice.xcframework.zip",
+      "member": "Libavdevice.xcframework/ios-arm64_x86_64-maccatalyst/Libavdevice.framework/Libavdevice"
+    },
+    "Libavdevice.xcframework/ios-arm64_x86_64-simulator/libLibavdevice.a": {
+      "sha256": "55f350de47ae94c08b112e20dab9e458abafd62d8a6dedad382425d652def14e",
+      "archive": "Libavdevice.xcframework.zip",
+      "member": "Libavdevice.xcframework/ios-arm64_x86_64-simulator/Libavdevice.framework/Libavdevice"
+    },
+    "Libavfilter.xcframework/Info.plist": {
+      "sha256": "e62c16262b2fb945e9e837ca30019ace37726f8d946d30c602da6cbd6206a06e",
+      "metadata_base64": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPCFET0NUWVBFIHBsaXN0IFBVQkxJQyAiLS8vQXBwbGUvL0RURCBQTElTVCAxLjAvL0VOIiAiaHR0cDovL3d3dy5hcHBsZS5jb20vRFREcy9Qcm9wZXJ0eUxpc3QtMS4wLmR0ZCI+CjxwbGlzdCB2ZXJzaW9uPSIxLjAiPgo8ZGljdD4KCTxrZXk+QXZhaWxhYmxlTGlicmFyaWVzPC9rZXk+Cgk8YXJyYXk+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYmF2ZmlsdGVyLmE8L3N0cmluZz4KCQkJPGtleT5MaWJyYXJ5SWRlbnRpZmllcjwva2V5PgoJCQk8c3RyaW5nPmlvcy1hcm02NF94ODZfNjQtc2ltdWxhdG9yPC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeVBhdGg8L2tleT4KCQkJPHN0cmluZz5saWJMaWJhdmZpbHRlci5hPC9zdHJpbmc+CgkJCTxrZXk+U3VwcG9ydGVkQXJjaGl0ZWN0dXJlczwva2V5PgoJCQk8YXJyYXk+CgkJCQk8c3RyaW5nPmFybTY0PC9zdHJpbmc+CgkJCQk8c3RyaW5nPng4Nl82NDwvc3RyaW5nPgoJCQk8L2FycmF5PgoJCQk8a2V5PlN1cHBvcnRlZFBsYXRmb3JtPC9rZXk+CgkJCTxzdHJpbmc+aW9zPC9zdHJpbmc+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm1WYXJpYW50PC9rZXk+CgkJCTxzdHJpbmc+c2ltdWxhdG9yPC9zdHJpbmc+CgkJPC9kaWN0PgoJCTxkaWN0PgoJCQk8a2V5PkJpbmFyeVBhdGg8L2tleT4KCQkJPHN0cmluZz5saWJMaWJhdmZpbHRlci5hPC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeUlkZW50aWZpZXI8L2tleT4KCQkJPHN0cmluZz5pb3MtYXJtNjRfeDg2XzY0LW1hY2NhdGFseXN0PC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeVBhdGg8L2tleT4KCQkJPHN0cmluZz5saWJMaWJhdmZpbHRlci5hPC9zdHJpbmc+CgkJCTxrZXk+U3VwcG9ydGVkQXJjaGl0ZWN0dXJlczwva2V5PgoJCQk8YXJyYXk+CgkJCQk8c3RyaW5nPmFybTY0PC9zdHJpbmc+CgkJCQk8c3RyaW5nPng4Nl82NDwvc3RyaW5nPgoJCQk8L2FycmF5PgoJCQk8a2V5PlN1cHBvcnRlZFBsYXRmb3JtPC9rZXk+CgkJCTxzdHJpbmc+aW9zPC9zdHJpbmc+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm1WYXJpYW50PC9rZXk+CgkJCTxzdHJpbmc+bWFjY2F0YWx5c3Q8L3N0cmluZz4KCQk8L2RpY3Q+Cgk8L2FycmF5PgoJPGtleT5DRkJ1bmRsZVBhY2thZ2VUeXBlPC9rZXk+Cgk8c3RyaW5nPlhGV0s8L3N0cmluZz4KCTxrZXk+WENGcmFtZXdvcmtGb3JtYXRWZXJzaW9uPC9rZXk+Cgk8c3RyaW5nPjEuMDwvc3RyaW5nPgo8L2RpY3Q+CjwvcGxpc3Q+Cg=="
+    },
+    "Libavfilter.xcframework/ios-arm64_x86_64-maccatalyst/libLibavfilter.a": {
+      "sha256": "c535e6c4482c24185662c8b29baa991b46a37198262523f0098be968a3db1566",
+      "archive": "Libavfilter.xcframework.zip",
+      "member": "Libavfilter.xcframework/ios-arm64_x86_64-maccatalyst/Libavfilter.framework/Libavfilter"
+    },
+    "Libavfilter.xcframework/ios-arm64_x86_64-simulator/libLibavfilter.a": {
+      "sha256": "1e0cea5e2f2ae421a1ee364bd310c3c2f2255f2a4f0630f204eaf5a2b5e7c844",
+      "archive": "Libavfilter.xcframework.zip",
+      "member": "Libavfilter.xcframework/ios-arm64_x86_64-simulator/Libavfilter.framework/Libavfilter"
+    },
+    "Libavformat.xcframework/Info.plist": {
+      "sha256": "2a7134e891ef8bfa02ad2d34f3ac0037a345ff7509d9f1ae3a99b8794445cada",
+      "metadata_base64": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPCFET0NUWVBFIHBsaXN0IFBVQkxJQyAiLS8vQXBwbGUvL0RURCBQTElTVCAxLjAvL0VOIiAiaHR0cDovL3d3dy5hcHBsZS5jb20vRFREcy9Qcm9wZXJ0eUxpc3QtMS4wLmR0ZCI+CjxwbGlzdCB2ZXJzaW9uPSIxLjAiPgo8ZGljdD4KCTxrZXk+QXZhaWxhYmxlTGlicmFyaWVzPC9rZXk+Cgk8YXJyYXk+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYmF2Zm9ybWF0LmE8L3N0cmluZz4KCQkJPGtleT5MaWJyYXJ5SWRlbnRpZmllcjwva2V5PgoJCQk8c3RyaW5nPmlvcy1hcm02NF94ODZfNjQtbWFjY2F0YWx5c3Q8L3N0cmluZz4KCQkJPGtleT5MaWJyYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYmF2Zm9ybWF0LmE8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRBcmNoaXRlY3R1cmVzPC9rZXk+CgkJCTxhcnJheT4KCQkJCTxzdHJpbmc+YXJtNjQ8L3N0cmluZz4KCQkJCTxzdHJpbmc+eDg2XzY0PC9zdHJpbmc+CgkJCTwvYXJyYXk+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm08L2tleT4KCQkJPHN0cmluZz5pb3M8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybVZhcmlhbnQ8L2tleT4KCQkJPHN0cmluZz5tYWNjYXRhbHlzdDwvc3RyaW5nPgoJCTwvZGljdD4KCQk8ZGljdD4KCQkJPGtleT5CaW5hcnlQYXRoPC9rZXk+CgkJCTxzdHJpbmc+bGliTGliYXZmb3JtYXQuYTwvc3RyaW5nPgoJCQk8a2V5PkxpYnJhcnlJZGVudGlmaWVyPC9rZXk+CgkJCTxzdHJpbmc+aW9zLWFybTY0X3g4Nl82NC1zaW11bGF0b3I8L3N0cmluZz4KCQkJPGtleT5MaWJyYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYmF2Zm9ybWF0LmE8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRBcmNoaXRlY3R1cmVzPC9rZXk+CgkJCTxhcnJheT4KCQkJCTxzdHJpbmc+YXJtNjQ8L3N0cmluZz4KCQkJCTxzdHJpbmc+eDg2XzY0PC9zdHJpbmc+CgkJCTwvYXJyYXk+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm08L2tleT4KCQkJPHN0cmluZz5pb3M8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybVZhcmlhbnQ8L2tleT4KCQkJPHN0cmluZz5zaW11bGF0b3I8L3N0cmluZz4KCQk8L2RpY3Q+Cgk8L2FycmF5PgoJPGtleT5DRkJ1bmRsZVBhY2thZ2VUeXBlPC9rZXk+Cgk8c3RyaW5nPlhGV0s8L3N0cmluZz4KCTxrZXk+WENGcmFtZXdvcmtGb3JtYXRWZXJzaW9uPC9rZXk+Cgk8c3RyaW5nPjEuMDwvc3RyaW5nPgo8L2RpY3Q+CjwvcGxpc3Q+Cg=="
+    },
+    "Libavformat.xcframework/ios-arm64_x86_64-maccatalyst/libLibavformat.a": {
+      "sha256": "8ef5050e0a47fd7488d3cc92ddd7b920f16f59e029dd0da8532122626a9ac959",
+      "archive": "Libavformat.xcframework.zip",
+      "member": "Libavformat.xcframework/ios-arm64_x86_64-maccatalyst/Libavformat.framework/Libavformat"
+    },
+    "Libavformat.xcframework/ios-arm64_x86_64-simulator/libLibavformat.a": {
+      "sha256": "db3aaf80f56f21584071d51c2c0fc42340328d723687e33614354f84a2ba7e5e",
+      "archive": "Libavformat.xcframework.zip",
+      "member": "Libavformat.xcframework/ios-arm64_x86_64-simulator/Libavformat.framework/Libavformat"
+    },
+    "Libavutil.xcframework/Info.plist": {
+      "sha256": "119fc997ce36465b53e13376325dd0f42f2497112d5903beda9998ff449b814a",
+      "metadata_base64": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPCFET0NUWVBFIHBsaXN0IFBVQkxJQyAiLS8vQXBwbGUvL0RURCBQTElTVCAxLjAvL0VOIiAiaHR0cDovL3d3dy5hcHBsZS5jb20vRFREcy9Qcm9wZXJ0eUxpc3QtMS4wLmR0ZCI+CjxwbGlzdCB2ZXJzaW9uPSIxLjAiPgo8ZGljdD4KCTxrZXk+QXZhaWxhYmxlTGlicmFyaWVzPC9rZXk+Cgk8YXJyYXk+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYmF2dXRpbC5hPC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeUlkZW50aWZpZXI8L2tleT4KCQkJPHN0cmluZz5pb3MtYXJtNjRfeDg2XzY0LXNpbXVsYXRvcjwvc3RyaW5nPgoJCQk8a2V5PkxpYnJhcnlQYXRoPC9rZXk+CgkJCTxzdHJpbmc+bGliTGliYXZ1dGlsLmE8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRBcmNoaXRlY3R1cmVzPC9rZXk+CgkJCTxhcnJheT4KCQkJCTxzdHJpbmc+YXJtNjQ8L3N0cmluZz4KCQkJCTxzdHJpbmc+eDg2XzY0PC9zdHJpbmc+CgkJCTwvYXJyYXk+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm08L2tleT4KCQkJPHN0cmluZz5pb3M8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybVZhcmlhbnQ8L2tleT4KCQkJPHN0cmluZz5zaW11bGF0b3I8L3N0cmluZz4KCQk8L2RpY3Q+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYmF2dXRpbC5hPC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeUlkZW50aWZpZXI8L2tleT4KCQkJPHN0cmluZz5pb3MtYXJtNjRfeDg2XzY0LW1hY2NhdGFseXN0PC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeVBhdGg8L2tleT4KCQkJPHN0cmluZz5saWJMaWJhdnV0aWwuYTwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZEFyY2hpdGVjdHVyZXM8L2tleT4KCQkJPGFycmF5PgoJCQkJPHN0cmluZz5hcm02NDwvc3RyaW5nPgoJCQkJPHN0cmluZz54ODZfNjQ8L3N0cmluZz4KCQkJPC9hcnJheT4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybTwva2V5PgoJCQk8c3RyaW5nPmlvczwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZFBsYXRmb3JtVmFyaWFudDwva2V5PgoJCQk8c3RyaW5nPm1hY2NhdGFseXN0PC9zdHJpbmc+CgkJPC9kaWN0PgoJPC9hcnJheT4KCTxrZXk+Q0ZCdW5kbGVQYWNrYWdlVHlwZTwva2V5PgoJPHN0cmluZz5YRldLPC9zdHJpbmc+Cgk8a2V5PlhDRnJhbWV3b3JrRm9ybWF0VmVyc2lvbjwva2V5PgoJPHN0cmluZz4xLjA8L3N0cmluZz4KPC9kaWN0Pgo8L3BsaXN0Pgo="
+    },
+    "Libavutil.xcframework/ios-arm64_x86_64-maccatalyst/libLibavutil.a": {
+      "sha256": "29ae58889867e0c2953a2839ddd436bcf1a316a57dc7fa19fd04af01866e1375",
+      "archive": "Libavutil.xcframework.zip",
+      "member": "Libavutil.xcframework/ios-arm64_x86_64-maccatalyst/Libavutil.framework/Libavutil"
+    },
+    "Libavutil.xcframework/ios-arm64_x86_64-simulator/libLibavutil.a": {
+      "sha256": "de078482b82975b953178fc42a628f4768995487e2152a6afe4f545b05816a30",
+      "archive": "Libavutil.xcframework.zip",
+      "member": "Libavutil.xcframework/ios-arm64_x86_64-simulator/Libavutil.framework/Libavutil"
+    },
+    "Libbluray.xcframework/Info.plist": {
+      "sha256": "dfadbc3ec1ef5f104893e88ab172e174b6654db46e607d375eb7219cc5908d35",
+      "metadata_base64": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPCFET0NUWVBFIHBsaXN0IFBVQkxJQyAiLS8vQXBwbGUvL0RURCBQTElTVCAxLjAvL0VOIiAiaHR0cDovL3d3dy5hcHBsZS5jb20vRFREcy9Qcm9wZXJ0eUxpc3QtMS4wLmR0ZCI+CjxwbGlzdCB2ZXJzaW9uPSIxLjAiPgo8ZGljdD4KCTxrZXk+QXZhaWxhYmxlTGlicmFyaWVzPC9rZXk+Cgk8YXJyYXk+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYmJsdXJheS5hPC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeUlkZW50aWZpZXI8L2tleT4KCQkJPHN0cmluZz5pb3MtYXJtNjRfeDg2XzY0LXNpbXVsYXRvcjwvc3RyaW5nPgoJCQk8a2V5PkxpYnJhcnlQYXRoPC9rZXk+CgkJCTxzdHJpbmc+bGliTGliYmx1cmF5LmE8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRBcmNoaXRlY3R1cmVzPC9rZXk+CgkJCTxhcnJheT4KCQkJCTxzdHJpbmc+YXJtNjQ8L3N0cmluZz4KCQkJCTxzdHJpbmc+eDg2XzY0PC9zdHJpbmc+CgkJCTwvYXJyYXk+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm08L2tleT4KCQkJPHN0cmluZz5pb3M8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybVZhcmlhbnQ8L2tleT4KCQkJPHN0cmluZz5zaW11bGF0b3I8L3N0cmluZz4KCQk8L2RpY3Q+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYmJsdXJheS5hPC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeUlkZW50aWZpZXI8L2tleT4KCQkJPHN0cmluZz5pb3MtYXJtNjRfeDg2XzY0LW1hY2NhdGFseXN0PC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeVBhdGg8L2tleT4KCQkJPHN0cmluZz5saWJMaWJibHVyYXkuYTwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZEFyY2hpdGVjdHVyZXM8L2tleT4KCQkJPGFycmF5PgoJCQkJPHN0cmluZz5hcm02NDwvc3RyaW5nPgoJCQkJPHN0cmluZz54ODZfNjQ8L3N0cmluZz4KCQkJPC9hcnJheT4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybTwva2V5PgoJCQk8c3RyaW5nPmlvczwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZFBsYXRmb3JtVmFyaWFudDwva2V5PgoJCQk8c3RyaW5nPm1hY2NhdGFseXN0PC9zdHJpbmc+CgkJPC9kaWN0PgoJPC9hcnJheT4KCTxrZXk+Q0ZCdW5kbGVQYWNrYWdlVHlwZTwva2V5PgoJPHN0cmluZz5YRldLPC9zdHJpbmc+Cgk8a2V5PlhDRnJhbWV3b3JrRm9ybWF0VmVyc2lvbjwva2V5PgoJPHN0cmluZz4xLjA8L3N0cmluZz4KPC9kaWN0Pgo8L3BsaXN0Pgo="
+    },
+    "Libbluray.xcframework/ios-arm64_x86_64-maccatalyst/libLibbluray.a": {
+      "sha256": "2b9f7cbb3ad22085f92ef5376baf0f411665829969e3f0572557a8cb95d5b5c4",
+      "archive": "Libbluray.xcframework.zip",
+      "member": "Libbluray.xcframework/ios-arm64_x86_64-maccatalyst/Libbluray.framework/Libbluray"
+    },
+    "Libbluray.xcframework/ios-arm64_x86_64-simulator/libLibbluray.a": {
+      "sha256": "c03dd901b3a5025b28c26e6b54e784a1ec359282f9cd04a0ad3768252b7e43f1",
+      "archive": "Libbluray.xcframework.zip",
+      "member": "Libbluray.xcframework/ios-arm64_x86_64-simulator/Libbluray.framework/Libbluray"
+    },
+    "Libcrypto.xcframework/Info.plist": {
+      "sha256": "dbb3cbb18bcf8cba093da6153360d382ca3450bf3f4ac714a854b6e6d0616b69",
+      "metadata_base64": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPCFET0NUWVBFIHBsaXN0IFBVQkxJQyAiLS8vQXBwbGUvL0RURCBQTElTVCAxLjAvL0VOIiAiaHR0cDovL3d3dy5hcHBsZS5jb20vRFREcy9Qcm9wZXJ0eUxpc3QtMS4wLmR0ZCI+CjxwbGlzdCB2ZXJzaW9uPSIxLjAiPgo8ZGljdD4KCTxrZXk+QXZhaWxhYmxlTGlicmFyaWVzPC9rZXk+Cgk8YXJyYXk+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYmNyeXB0by5hPC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeUlkZW50aWZpZXI8L2tleT4KCQkJPHN0cmluZz5pb3MtYXJtNjRfeDg2XzY0LXNpbXVsYXRvcjwvc3RyaW5nPgoJCQk8a2V5PkxpYnJhcnlQYXRoPC9rZXk+CgkJCTxzdHJpbmc+bGliTGliY3J5cHRvLmE8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRBcmNoaXRlY3R1cmVzPC9rZXk+CgkJCTxhcnJheT4KCQkJCTxzdHJpbmc+YXJtNjQ8L3N0cmluZz4KCQkJCTxzdHJpbmc+eDg2XzY0PC9zdHJpbmc+CgkJCTwvYXJyYXk+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm08L2tleT4KCQkJPHN0cmluZz5pb3M8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybVZhcmlhbnQ8L2tleT4KCQkJPHN0cmluZz5zaW11bGF0b3I8L3N0cmluZz4KCQk8L2RpY3Q+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYmNyeXB0by5hPC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeUlkZW50aWZpZXI8L2tleT4KCQkJPHN0cmluZz5pb3MtYXJtNjRfeDg2XzY0LW1hY2NhdGFseXN0PC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeVBhdGg8L2tleT4KCQkJPHN0cmluZz5saWJMaWJjcnlwdG8uYTwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZEFyY2hpdGVjdHVyZXM8L2tleT4KCQkJPGFycmF5PgoJCQkJPHN0cmluZz5hcm02NDwvc3RyaW5nPgoJCQkJPHN0cmluZz54ODZfNjQ8L3N0cmluZz4KCQkJPC9hcnJheT4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybTwva2V5PgoJCQk8c3RyaW5nPmlvczwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZFBsYXRmb3JtVmFyaWFudDwva2V5PgoJCQk8c3RyaW5nPm1hY2NhdGFseXN0PC9zdHJpbmc+CgkJPC9kaWN0PgoJPC9hcnJheT4KCTxrZXk+Q0ZCdW5kbGVQYWNrYWdlVHlwZTwva2V5PgoJPHN0cmluZz5YRldLPC9zdHJpbmc+Cgk8a2V5PlhDRnJhbWV3b3JrRm9ybWF0VmVyc2lvbjwva2V5PgoJPHN0cmluZz4xLjA8L3N0cmluZz4KPC9kaWN0Pgo8L3BsaXN0Pgo="
+    },
+    "Libcrypto.xcframework/ios-arm64_x86_64-maccatalyst/libLibcrypto.a": {
+      "sha256": "6bf3af8e692f4f0c5d59e32dab2da7e24135ab929f063a586d31b5163c27343c",
+      "archive": "Libcrypto.xcframework.zip",
+      "member": "Libcrypto.xcframework/ios-arm64_x86_64-maccatalyst/Libcrypto.framework/Libcrypto"
+    },
+    "Libcrypto.xcframework/ios-arm64_x86_64-simulator/libLibcrypto.a": {
+      "sha256": "413ae9da4e4dfd778f450bf4878e4b653f2386f7ed145b145b7e75ecae42b0ce",
+      "archive": "Libcrypto.xcframework.zip",
+      "member": "Libcrypto.xcframework/ios-arm64_x86_64-simulator/Libcrypto.framework/Libcrypto"
+    },
+    "Libdav1d.xcframework/Info.plist": {
+      "sha256": "42d7ab47b61afda95bbaf7f2b103aa03c259deedaa705e480821e4f57b47be28",
+      "metadata_base64": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPCFET0NUWVBFIHBsaXN0IFBVQkxJQyAiLS8vQXBwbGUvL0RURCBQTElTVCAxLjAvL0VOIiAiaHR0cDovL3d3dy5hcHBsZS5jb20vRFREcy9Qcm9wZXJ0eUxpc3QtMS4wLmR0ZCI+CjxwbGlzdCB2ZXJzaW9uPSIxLjAiPgo8ZGljdD4KCTxrZXk+QXZhaWxhYmxlTGlicmFyaWVzPC9rZXk+Cgk8YXJyYXk+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYmRhdjFkLmE8L3N0cmluZz4KCQkJPGtleT5MaWJyYXJ5SWRlbnRpZmllcjwva2V5PgoJCQk8c3RyaW5nPmlvcy1hcm02NF94ODZfNjQtbWFjY2F0YWx5c3Q8L3N0cmluZz4KCQkJPGtleT5MaWJyYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYmRhdjFkLmE8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRBcmNoaXRlY3R1cmVzPC9rZXk+CgkJCTxhcnJheT4KCQkJCTxzdHJpbmc+YXJtNjQ8L3N0cmluZz4KCQkJCTxzdHJpbmc+eDg2XzY0PC9zdHJpbmc+CgkJCTwvYXJyYXk+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm08L2tleT4KCQkJPHN0cmluZz5pb3M8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybVZhcmlhbnQ8L2tleT4KCQkJPHN0cmluZz5tYWNjYXRhbHlzdDwvc3RyaW5nPgoJCTwvZGljdD4KCQk8ZGljdD4KCQkJPGtleT5CaW5hcnlQYXRoPC9rZXk+CgkJCTxzdHJpbmc+bGliTGliZGF2MWQuYTwvc3RyaW5nPgoJCQk8a2V5PkxpYnJhcnlJZGVudGlmaWVyPC9rZXk+CgkJCTxzdHJpbmc+aW9zLWFybTY0X3g4Nl82NC1zaW11bGF0b3I8L3N0cmluZz4KCQkJPGtleT5MaWJyYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYmRhdjFkLmE8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRBcmNoaXRlY3R1cmVzPC9rZXk+CgkJCTxhcnJheT4KCQkJCTxzdHJpbmc+YXJtNjQ8L3N0cmluZz4KCQkJCTxzdHJpbmc+eDg2XzY0PC9zdHJpbmc+CgkJCTwvYXJyYXk+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm08L2tleT4KCQkJPHN0cmluZz5pb3M8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybVZhcmlhbnQ8L2tleT4KCQkJPHN0cmluZz5zaW11bGF0b3I8L3N0cmluZz4KCQk8L2RpY3Q+Cgk8L2FycmF5PgoJPGtleT5DRkJ1bmRsZVBhY2thZ2VUeXBlPC9rZXk+Cgk8c3RyaW5nPlhGV0s8L3N0cmluZz4KCTxrZXk+WENGcmFtZXdvcmtGb3JtYXRWZXJzaW9uPC9rZXk+Cgk8c3RyaW5nPjEuMDwvc3RyaW5nPgo8L2RpY3Q+CjwvcGxpc3Q+Cg=="
+    },
+    "Libdav1d.xcframework/ios-arm64_x86_64-maccatalyst/libLibdav1d.a": {
+      "sha256": "aea5bbf28e853a2be79ac8724222560fa4556904d8dc1a1d6c9c76bd24278d7e",
+      "archive": "Libdav1d.xcframework.zip",
+      "member": "Libdav1d.xcframework/ios-arm64_x86_64-maccatalyst/Libdav1d.framework/Libdav1d"
+    },
+    "Libdav1d.xcframework/ios-arm64_x86_64-simulator/libLibdav1d.a": {
+      "sha256": "8ffe2a88ed1b5b48dd5c52ef3f93af2a17b62079d1fd6aea9dc275779b8176e3",
+      "archive": "Libdav1d.xcframework.zip",
+      "member": "Libdav1d.xcframework/ios-arm64_x86_64-simulator/Libdav1d.framework/Libdav1d"
+    },
+    "Libdovi.xcframework/Info.plist": {
+      "sha256": "95cc581cbeb95d2b4f4951dfcce01ad54a6b19ba8f37f675a90cabdc5602f59d",
+      "metadata_base64": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPCFET0NUWVBFIHBsaXN0IFBVQkxJQyAiLS8vQXBwbGUvL0RURCBQTElTVCAxLjAvL0VOIiAiaHR0cDovL3d3dy5hcHBsZS5jb20vRFREcy9Qcm9wZXJ0eUxpc3QtMS4wLmR0ZCI+CjxwbGlzdCB2ZXJzaW9uPSIxLjAiPgo8ZGljdD4KCTxrZXk+QXZhaWxhYmxlTGlicmFyaWVzPC9rZXk+Cgk8YXJyYXk+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYmRvdmkuYTwvc3RyaW5nPgoJCQk8a2V5PkxpYnJhcnlJZGVudGlmaWVyPC9rZXk+CgkJCTxzdHJpbmc+aW9zLWFybTY0X3g4Nl82NC1tYWNjYXRhbHlzdDwvc3RyaW5nPgoJCQk8a2V5PkxpYnJhcnlQYXRoPC9rZXk+CgkJCTxzdHJpbmc+bGliTGliZG92aS5hPC9zdHJpbmc+CgkJCTxrZXk+U3VwcG9ydGVkQXJjaGl0ZWN0dXJlczwva2V5PgoJCQk8YXJyYXk+CgkJCQk8c3RyaW5nPmFybTY0PC9zdHJpbmc+CgkJCQk8c3RyaW5nPng4Nl82NDwvc3RyaW5nPgoJCQk8L2FycmF5PgoJCQk8a2V5PlN1cHBvcnRlZFBsYXRmb3JtPC9rZXk+CgkJCTxzdHJpbmc+aW9zPC9zdHJpbmc+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm1WYXJpYW50PC9rZXk+CgkJCTxzdHJpbmc+bWFjY2F0YWx5c3Q8L3N0cmluZz4KCQk8L2RpY3Q+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYmRvdmkuYTwvc3RyaW5nPgoJCQk8a2V5PkxpYnJhcnlJZGVudGlmaWVyPC9rZXk+CgkJCTxzdHJpbmc+aW9zLWFybTY0X3g4Nl82NC1zaW11bGF0b3I8L3N0cmluZz4KCQkJPGtleT5MaWJyYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYmRvdmkuYTwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZEFyY2hpdGVjdHVyZXM8L2tleT4KCQkJPGFycmF5PgoJCQkJPHN0cmluZz5hcm02NDwvc3RyaW5nPgoJCQkJPHN0cmluZz54ODZfNjQ8L3N0cmluZz4KCQkJPC9hcnJheT4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybTwva2V5PgoJCQk8c3RyaW5nPmlvczwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZFBsYXRmb3JtVmFyaWFudDwva2V5PgoJCQk8c3RyaW5nPnNpbXVsYXRvcjwvc3RyaW5nPgoJCTwvZGljdD4KCTwvYXJyYXk+Cgk8a2V5PkNGQnVuZGxlUGFja2FnZVR5cGU8L2tleT4KCTxzdHJpbmc+WEZXSzwvc3RyaW5nPgoJPGtleT5YQ0ZyYW1ld29ya0Zvcm1hdFZlcnNpb248L2tleT4KCTxzdHJpbmc+MS4wPC9zdHJpbmc+CjwvZGljdD4KPC9wbGlzdD4K"
+    },
+    "Libdovi.xcframework/ios-arm64_x86_64-maccatalyst/libLibdovi.a": {
+      "sha256": "ad78f67f65da98fd20ba51d73793ccecc08a2b05d7552cc3e6f7011513a36dd4",
+      "archive": "Libdovi.xcframework.zip",
+      "member": "Libdovi.xcframework/ios-arm64_x86_64-maccatalyst/Libdovi.framework/Libdovi"
+    },
+    "Libdovi.xcframework/ios-arm64_x86_64-simulator/libLibdovi.a": {
+      "sha256": "6789a31fde412964284a15042ad1a9b0b826a7170de7b1b051cd84e52fa0b173",
+      "archive": "Libdovi.xcframework.zip",
+      "member": "Libdovi.xcframework/ios-arm64_x86_64-simulator/Libdovi.framework/Libdovi"
+    },
+    "Libfreetype.xcframework/Info.plist": {
+      "sha256": "8267afa5e2851f00bf1e013891dc2fc4a49a21177800069287af8fca8b1b65d8",
+      "metadata_base64": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPCFET0NUWVBFIHBsaXN0IFBVQkxJQyAiLS8vQXBwbGUvL0RURCBQTElTVCAxLjAvL0VOIiAiaHR0cDovL3d3dy5hcHBsZS5jb20vRFREcy9Qcm9wZXJ0eUxpc3QtMS4wLmR0ZCI+CjxwbGlzdCB2ZXJzaW9uPSIxLjAiPgo8ZGljdD4KCTxrZXk+QXZhaWxhYmxlTGlicmFyaWVzPC9rZXk+Cgk8YXJyYXk+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYmZyZWV0eXBlLmE8L3N0cmluZz4KCQkJPGtleT5MaWJyYXJ5SWRlbnRpZmllcjwva2V5PgoJCQk8c3RyaW5nPmlvcy1hcm02NF94ODZfNjQtbWFjY2F0YWx5c3Q8L3N0cmluZz4KCQkJPGtleT5MaWJyYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYmZyZWV0eXBlLmE8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRBcmNoaXRlY3R1cmVzPC9rZXk+CgkJCTxhcnJheT4KCQkJCTxzdHJpbmc+YXJtNjQ8L3N0cmluZz4KCQkJCTxzdHJpbmc+eDg2XzY0PC9zdHJpbmc+CgkJCTwvYXJyYXk+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm08L2tleT4KCQkJPHN0cmluZz5pb3M8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybVZhcmlhbnQ8L2tleT4KCQkJPHN0cmluZz5tYWNjYXRhbHlzdDwvc3RyaW5nPgoJCTwvZGljdD4KCQk8ZGljdD4KCQkJPGtleT5CaW5hcnlQYXRoPC9rZXk+CgkJCTxzdHJpbmc+bGliTGliZnJlZXR5cGUuYTwvc3RyaW5nPgoJCQk8a2V5PkxpYnJhcnlJZGVudGlmaWVyPC9rZXk+CgkJCTxzdHJpbmc+aW9zLWFybTY0X3g4Nl82NC1zaW11bGF0b3I8L3N0cmluZz4KCQkJPGtleT5MaWJyYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYmZyZWV0eXBlLmE8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRBcmNoaXRlY3R1cmVzPC9rZXk+CgkJCTxhcnJheT4KCQkJCTxzdHJpbmc+YXJtNjQ8L3N0cmluZz4KCQkJCTxzdHJpbmc+eDg2XzY0PC9zdHJpbmc+CgkJCTwvYXJyYXk+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm08L2tleT4KCQkJPHN0cmluZz5pb3M8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybVZhcmlhbnQ8L2tleT4KCQkJPHN0cmluZz5zaW11bGF0b3I8L3N0cmluZz4KCQk8L2RpY3Q+Cgk8L2FycmF5PgoJPGtleT5DRkJ1bmRsZVBhY2thZ2VUeXBlPC9rZXk+Cgk8c3RyaW5nPlhGV0s8L3N0cmluZz4KCTxrZXk+WENGcmFtZXdvcmtGb3JtYXRWZXJzaW9uPC9rZXk+Cgk8c3RyaW5nPjEuMDwvc3RyaW5nPgo8L2RpY3Q+CjwvcGxpc3Q+Cg=="
+    },
+    "Libfreetype.xcframework/ios-arm64_x86_64-maccatalyst/libLibfreetype.a": {
+      "sha256": "5a574b23fc182b1ddff18cff44e6bde5ef845ae9c240870f7834f0df6f4c1b87",
+      "archive": "Libfreetype.xcframework.zip",
+      "member": "Libfreetype.xcframework/ios-arm64_x86_64-maccatalyst/Libfreetype.framework/Libfreetype"
+    },
+    "Libfreetype.xcframework/ios-arm64_x86_64-simulator/libLibfreetype.a": {
+      "sha256": "db7ca79d5f6a5bf068ce1c65ee92701c8ff1fbb14609e89c415d9bc802e4116e",
+      "archive": "Libfreetype.xcframework.zip",
+      "member": "Libfreetype.xcframework/ios-arm64_x86_64-simulator/Libfreetype.framework/Libfreetype"
+    },
+    "Libfribidi.xcframework/Info.plist": {
+      "sha256": "bdcf4344f2bc2aabde634fef2945825758ef7ea5aa8e8b29920cb337cf5d4daa",
+      "metadata_base64": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPCFET0NUWVBFIHBsaXN0IFBVQkxJQyAiLS8vQXBwbGUvL0RURCBQTElTVCAxLjAvL0VOIiAiaHR0cDovL3d3dy5hcHBsZS5jb20vRFREcy9Qcm9wZXJ0eUxpc3QtMS4wLmR0ZCI+CjxwbGlzdCB2ZXJzaW9uPSIxLjAiPgo8ZGljdD4KCTxrZXk+QXZhaWxhYmxlTGlicmFyaWVzPC9rZXk+Cgk8YXJyYXk+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYmZyaWJpZGkuYTwvc3RyaW5nPgoJCQk8a2V5PkxpYnJhcnlJZGVudGlmaWVyPC9rZXk+CgkJCTxzdHJpbmc+aW9zLWFybTY0X3g4Nl82NC1tYWNjYXRhbHlzdDwvc3RyaW5nPgoJCQk8a2V5PkxpYnJhcnlQYXRoPC9rZXk+CgkJCTxzdHJpbmc+bGliTGliZnJpYmlkaS5hPC9zdHJpbmc+CgkJCTxrZXk+U3VwcG9ydGVkQXJjaGl0ZWN0dXJlczwva2V5PgoJCQk8YXJyYXk+CgkJCQk8c3RyaW5nPmFybTY0PC9zdHJpbmc+CgkJCQk8c3RyaW5nPng4Nl82NDwvc3RyaW5nPgoJCQk8L2FycmF5PgoJCQk8a2V5PlN1cHBvcnRlZFBsYXRmb3JtPC9rZXk+CgkJCTxzdHJpbmc+aW9zPC9zdHJpbmc+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm1WYXJpYW50PC9rZXk+CgkJCTxzdHJpbmc+bWFjY2F0YWx5c3Q8L3N0cmluZz4KCQk8L2RpY3Q+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYmZyaWJpZGkuYTwvc3RyaW5nPgoJCQk8a2V5PkxpYnJhcnlJZGVudGlmaWVyPC9rZXk+CgkJCTxzdHJpbmc+aW9zLWFybTY0X3g4Nl82NC1zaW11bGF0b3I8L3N0cmluZz4KCQkJPGtleT5MaWJyYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYmZyaWJpZGkuYTwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZEFyY2hpdGVjdHVyZXM8L2tleT4KCQkJPGFycmF5PgoJCQkJPHN0cmluZz5hcm02NDwvc3RyaW5nPgoJCQkJPHN0cmluZz54ODZfNjQ8L3N0cmluZz4KCQkJPC9hcnJheT4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybTwva2V5PgoJCQk8c3RyaW5nPmlvczwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZFBsYXRmb3JtVmFyaWFudDwva2V5PgoJCQk8c3RyaW5nPnNpbXVsYXRvcjwvc3RyaW5nPgoJCTwvZGljdD4KCTwvYXJyYXk+Cgk8a2V5PkNGQnVuZGxlUGFja2FnZVR5cGU8L2tleT4KCTxzdHJpbmc+WEZXSzwvc3RyaW5nPgoJPGtleT5YQ0ZyYW1ld29ya0Zvcm1hdFZlcnNpb248L2tleT4KCTxzdHJpbmc+MS4wPC9zdHJpbmc+CjwvZGljdD4KPC9wbGlzdD4K"
+    },
+    "Libfribidi.xcframework/ios-arm64_x86_64-maccatalyst/libLibfribidi.a": {
+      "sha256": "94cf50bf409d614786e421d20ea1be2d4c901c38c8afd9b47a3a9f883eae9e44",
+      "archive": "Libfribidi.xcframework.zip",
+      "member": "Libfribidi.xcframework/ios-arm64_x86_64-maccatalyst/Libfribidi.framework/Libfribidi"
+    },
+    "Libfribidi.xcframework/ios-arm64_x86_64-simulator/libLibfribidi.a": {
+      "sha256": "0eb5bcf7049cde641ab3f561768f3402e14d7c9515be1f44540ff8b4cab84b05",
+      "archive": "Libfribidi.xcframework.zip",
+      "member": "Libfribidi.xcframework/ios-arm64_x86_64-simulator/Libfribidi.framework/Libfribidi"
+    },
+    "Libharfbuzz.xcframework/Info.plist": {
+      "sha256": "db2bc9470d647d4a3f47087b47cdb387c0333519bf606bf619f541b4b6f99828",
+      "metadata_base64": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPCFET0NUWVBFIHBsaXN0IFBVQkxJQyAiLS8vQXBwbGUvL0RURCBQTElTVCAxLjAvL0VOIiAiaHR0cDovL3d3dy5hcHBsZS5jb20vRFREcy9Qcm9wZXJ0eUxpc3QtMS4wLmR0ZCI+CjxwbGlzdCB2ZXJzaW9uPSIxLjAiPgo8ZGljdD4KCTxrZXk+QXZhaWxhYmxlTGlicmFyaWVzPC9rZXk+Cgk8YXJyYXk+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYmhhcmZidXp6LmE8L3N0cmluZz4KCQkJPGtleT5MaWJyYXJ5SWRlbnRpZmllcjwva2V5PgoJCQk8c3RyaW5nPmlvcy1hcm02NF94ODZfNjQtbWFjY2F0YWx5c3Q8L3N0cmluZz4KCQkJPGtleT5MaWJyYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYmhhcmZidXp6LmE8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRBcmNoaXRlY3R1cmVzPC9rZXk+CgkJCTxhcnJheT4KCQkJCTxzdHJpbmc+YXJtNjQ8L3N0cmluZz4KCQkJCTxzdHJpbmc+eDg2XzY0PC9zdHJpbmc+CgkJCTwvYXJyYXk+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm08L2tleT4KCQkJPHN0cmluZz5pb3M8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybVZhcmlhbnQ8L2tleT4KCQkJPHN0cmluZz5tYWNjYXRhbHlzdDwvc3RyaW5nPgoJCTwvZGljdD4KCQk8ZGljdD4KCQkJPGtleT5CaW5hcnlQYXRoPC9rZXk+CgkJCTxzdHJpbmc+bGliTGliaGFyZmJ1enouYTwvc3RyaW5nPgoJCQk8a2V5PkxpYnJhcnlJZGVudGlmaWVyPC9rZXk+CgkJCTxzdHJpbmc+aW9zLWFybTY0X3g4Nl82NC1zaW11bGF0b3I8L3N0cmluZz4KCQkJPGtleT5MaWJyYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYmhhcmZidXp6LmE8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRBcmNoaXRlY3R1cmVzPC9rZXk+CgkJCTxhcnJheT4KCQkJCTxzdHJpbmc+YXJtNjQ8L3N0cmluZz4KCQkJCTxzdHJpbmc+eDg2XzY0PC9zdHJpbmc+CgkJCTwvYXJyYXk+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm08L2tleT4KCQkJPHN0cmluZz5pb3M8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybVZhcmlhbnQ8L2tleT4KCQkJPHN0cmluZz5zaW11bGF0b3I8L3N0cmluZz4KCQk8L2RpY3Q+Cgk8L2FycmF5PgoJPGtleT5DRkJ1bmRsZVBhY2thZ2VUeXBlPC9rZXk+Cgk8c3RyaW5nPlhGV0s8L3N0cmluZz4KCTxrZXk+WENGcmFtZXdvcmtGb3JtYXRWZXJzaW9uPC9rZXk+Cgk8c3RyaW5nPjEuMDwvc3RyaW5nPgo8L2RpY3Q+CjwvcGxpc3Q+Cg=="
+    },
+    "Libharfbuzz.xcframework/ios-arm64_x86_64-maccatalyst/libLibharfbuzz.a": {
+      "sha256": "dec8de37fbe347bf5617f46f7a8aba8f6c57057f8e2d1c0e21d5519d2e87d7ac",
+      "archive": "Libharfbuzz.xcframework.zip",
+      "member": "Libharfbuzz.xcframework/ios-arm64_x86_64-maccatalyst/Libharfbuzz.framework/Libharfbuzz"
+    },
+    "Libharfbuzz.xcframework/ios-arm64_x86_64-simulator/libLibharfbuzz.a": {
+      "sha256": "b501a2c942e28e64b205564d8e4656cdd0c721f9221a487cf50f30e1fa1ed996",
+      "archive": "Libharfbuzz.xcframework.zip",
+      "member": "Libharfbuzz.xcframework/ios-arm64_x86_64-simulator/Libharfbuzz.framework/Libharfbuzz"
+    },
+    "Libmpv.xcframework/Info.plist": {
+      "sha256": "e385d3ed5b391380a2c21fe2d5c68b24dee745237774a31f7df6cf4da2713dd0",
+      "metadata_base64": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPCFET0NUWVBFIHBsaXN0IFBVQkxJQyAiLS8vQXBwbGUvL0RURCBQTElTVCAxLjAvL0VOIiAiaHR0cDovL3d3dy5hcHBsZS5jb20vRFREcy9Qcm9wZXJ0eUxpc3QtMS4wLmR0ZCI+CjxwbGlzdCB2ZXJzaW9uPSIxLjAiPgo8ZGljdD4KCTxrZXk+QXZhaWxhYmxlTGlicmFyaWVzPC9rZXk+Cgk8YXJyYXk+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYm1wdi5hPC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeUlkZW50aWZpZXI8L2tleT4KCQkJPHN0cmluZz5pb3MtYXJtNjRfeDg2XzY0LXNpbXVsYXRvcjwvc3RyaW5nPgoJCQk8a2V5PkxpYnJhcnlQYXRoPC9rZXk+CgkJCTxzdHJpbmc+bGliTGlibXB2LmE8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRBcmNoaXRlY3R1cmVzPC9rZXk+CgkJCTxhcnJheT4KCQkJCTxzdHJpbmc+YXJtNjQ8L3N0cmluZz4KCQkJCTxzdHJpbmc+eDg2XzY0PC9zdHJpbmc+CgkJCTwvYXJyYXk+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm08L2tleT4KCQkJPHN0cmluZz5pb3M8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybVZhcmlhbnQ8L2tleT4KCQkJPHN0cmluZz5zaW11bGF0b3I8L3N0cmluZz4KCQk8L2RpY3Q+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYm1wdi5hPC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeUlkZW50aWZpZXI8L2tleT4KCQkJPHN0cmluZz5pb3MtYXJtNjRfeDg2XzY0LW1hY2NhdGFseXN0PC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeVBhdGg8L2tleT4KCQkJPHN0cmluZz5saWJMaWJtcHYuYTwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZEFyY2hpdGVjdHVyZXM8L2tleT4KCQkJPGFycmF5PgoJCQkJPHN0cmluZz5hcm02NDwvc3RyaW5nPgoJCQkJPHN0cmluZz54ODZfNjQ8L3N0cmluZz4KCQkJPC9hcnJheT4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybTwva2V5PgoJCQk8c3RyaW5nPmlvczwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZFBsYXRmb3JtVmFyaWFudDwva2V5PgoJCQk8c3RyaW5nPm1hY2NhdGFseXN0PC9zdHJpbmc+CgkJPC9kaWN0PgoJPC9hcnJheT4KCTxrZXk+Q0ZCdW5kbGVQYWNrYWdlVHlwZTwva2V5PgoJPHN0cmluZz5YRldLPC9zdHJpbmc+Cgk8a2V5PlhDRnJhbWV3b3JrRm9ybWF0VmVyc2lvbjwva2V5PgoJPHN0cmluZz4xLjA8L3N0cmluZz4KPC9kaWN0Pgo8L3BsaXN0Pgo="
+    },
+    "Libmpv.xcframework/ios-arm64_x86_64-maccatalyst/libLibmpv.a": {
+      "sha256": "9d26e5bb2dadc513678fae440935ad41f73e4ea25fcb44dffb597acdce168226",
+      "archive": "Libmpv.xcframework.zip",
+      "member": "Libmpv.xcframework/ios-arm64_x86_64-maccatalyst/Libmpv.framework/Libmpv"
+    },
+    "Libmpv.xcframework/ios-arm64_x86_64-simulator/libLibmpv.a": {
+      "sha256": "f0ce258d13b606ae4a31a15d1d94b3b0b1bfdb56e3ff593f1a87dd43fbeaf07c",
+      "archive": "Libmpv.xcframework.zip",
+      "member": "Libmpv.xcframework/ios-arm64_x86_64-simulator/Libmpv.framework/Libmpv"
+    },
+    "Libplacebo.xcframework/Info.plist": {
+      "sha256": "922d0fc81a863f1d955fd80f56dc0149394d8a4b21337b7f3667fad5d80ce4d7",
+      "metadata_base64": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPCFET0NUWVBFIHBsaXN0IFBVQkxJQyAiLS8vQXBwbGUvL0RURCBQTElTVCAxLjAvL0VOIiAiaHR0cDovL3d3dy5hcHBsZS5jb20vRFREcy9Qcm9wZXJ0eUxpc3QtMS4wLmR0ZCI+CjxwbGlzdCB2ZXJzaW9uPSIxLjAiPgo8ZGljdD4KCTxrZXk+QXZhaWxhYmxlTGlicmFyaWVzPC9rZXk+Cgk8YXJyYXk+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYnBsYWNlYm8uYTwvc3RyaW5nPgoJCQk8a2V5PkxpYnJhcnlJZGVudGlmaWVyPC9rZXk+CgkJCTxzdHJpbmc+aW9zLWFybTY0X3g4Nl82NC1tYWNjYXRhbHlzdDwvc3RyaW5nPgoJCQk8a2V5PkxpYnJhcnlQYXRoPC9rZXk+CgkJCTxzdHJpbmc+bGliTGlicGxhY2Viby5hPC9zdHJpbmc+CgkJCTxrZXk+U3VwcG9ydGVkQXJjaGl0ZWN0dXJlczwva2V5PgoJCQk8YXJyYXk+CgkJCQk8c3RyaW5nPmFybTY0PC9zdHJpbmc+CgkJCQk8c3RyaW5nPng4Nl82NDwvc3RyaW5nPgoJCQk8L2FycmF5PgoJCQk8a2V5PlN1cHBvcnRlZFBsYXRmb3JtPC9rZXk+CgkJCTxzdHJpbmc+aW9zPC9zdHJpbmc+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm1WYXJpYW50PC9rZXk+CgkJCTxzdHJpbmc+bWFjY2F0YWx5c3Q8L3N0cmluZz4KCQk8L2RpY3Q+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYnBsYWNlYm8uYTwvc3RyaW5nPgoJCQk8a2V5PkxpYnJhcnlJZGVudGlmaWVyPC9rZXk+CgkJCTxzdHJpbmc+aW9zLWFybTY0X3g4Nl82NC1zaW11bGF0b3I8L3N0cmluZz4KCQkJPGtleT5MaWJyYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYnBsYWNlYm8uYTwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZEFyY2hpdGVjdHVyZXM8L2tleT4KCQkJPGFycmF5PgoJCQkJPHN0cmluZz5hcm02NDwvc3RyaW5nPgoJCQkJPHN0cmluZz54ODZfNjQ8L3N0cmluZz4KCQkJPC9hcnJheT4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybTwva2V5PgoJCQk8c3RyaW5nPmlvczwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZFBsYXRmb3JtVmFyaWFudDwva2V5PgoJCQk8c3RyaW5nPnNpbXVsYXRvcjwvc3RyaW5nPgoJCTwvZGljdD4KCTwvYXJyYXk+Cgk8a2V5PkNGQnVuZGxlUGFja2FnZVR5cGU8L2tleT4KCTxzdHJpbmc+WEZXSzwvc3RyaW5nPgoJPGtleT5YQ0ZyYW1ld29ya0Zvcm1hdFZlcnNpb248L2tleT4KCTxzdHJpbmc+MS4wPC9zdHJpbmc+CjwvZGljdD4KPC9wbGlzdD4K"
+    },
+    "Libplacebo.xcframework/ios-arm64_x86_64-maccatalyst/libLibplacebo.a": {
+      "sha256": "92b467bbfd8ee5d03c5c59e607d163b11e26c88f9760f7e404b1c9efef05063a",
+      "archive": "Libplacebo.xcframework.zip",
+      "member": "Libplacebo.xcframework/ios-arm64_x86_64-maccatalyst/Libplacebo.framework/Libplacebo"
+    },
+    "Libplacebo.xcframework/ios-arm64_x86_64-simulator/libLibplacebo.a": {
+      "sha256": "884b0eded875a396f03d9c7bd84f9a52e8688726050e520783d58dffca910343",
+      "archive": "Libplacebo.xcframework.zip",
+      "member": "Libplacebo.xcframework/ios-arm64_x86_64-simulator/Libplacebo.framework/Libplacebo"
+    },
+    "Libshaderc_combined.xcframework/Info.plist": {
+      "sha256": "997520dd2a96ecd0a380fd606181712539f1cf39b8bbd1bef94e5bd38c41ec91",
+      "metadata_base64": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPCFET0NUWVBFIHBsaXN0IFBVQkxJQyAiLS8vQXBwbGUvL0RURCBQTElTVCAxLjAvL0VOIiAiaHR0cDovL3d3dy5hcHBsZS5jb20vRFREcy9Qcm9wZXJ0eUxpc3QtMS4wLmR0ZCI+CjxwbGlzdCB2ZXJzaW9uPSIxLjAiPgo8ZGljdD4KCTxrZXk+QXZhaWxhYmxlTGlicmFyaWVzPC9rZXk+Cgk8YXJyYXk+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYnNoYWRlcmNfY29tYmluZWQuYTwvc3RyaW5nPgoJCQk8a2V5PkxpYnJhcnlJZGVudGlmaWVyPC9rZXk+CgkJCTxzdHJpbmc+aW9zLWFybTY0X3g4Nl82NC1zaW11bGF0b3I8L3N0cmluZz4KCQkJPGtleT5MaWJyYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYnNoYWRlcmNfY29tYmluZWQuYTwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZEFyY2hpdGVjdHVyZXM8L2tleT4KCQkJPGFycmF5PgoJCQkJPHN0cmluZz5hcm02NDwvc3RyaW5nPgoJCQkJPHN0cmluZz54ODZfNjQ8L3N0cmluZz4KCQkJPC9hcnJheT4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybTwva2V5PgoJCQk8c3RyaW5nPmlvczwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZFBsYXRmb3JtVmFyaWFudDwva2V5PgoJCQk8c3RyaW5nPnNpbXVsYXRvcjwvc3RyaW5nPgoJCTwvZGljdD4KCQk8ZGljdD4KCQkJPGtleT5CaW5hcnlQYXRoPC9rZXk+CgkJCTxzdHJpbmc+bGliTGlic2hhZGVyY19jb21iaW5lZC5hPC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeUlkZW50aWZpZXI8L2tleT4KCQkJPHN0cmluZz5pb3MtYXJtNjRfeDg2XzY0LW1hY2NhdGFseXN0PC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeVBhdGg8L2tleT4KCQkJPHN0cmluZz5saWJMaWJzaGFkZXJjX2NvbWJpbmVkLmE8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRBcmNoaXRlY3R1cmVzPC9rZXk+CgkJCTxhcnJheT4KCQkJCTxzdHJpbmc+YXJtNjQ8L3N0cmluZz4KCQkJCTxzdHJpbmc+eDg2XzY0PC9zdHJpbmc+CgkJCTwvYXJyYXk+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm08L2tleT4KCQkJPHN0cmluZz5pb3M8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybVZhcmlhbnQ8L2tleT4KCQkJPHN0cmluZz5tYWNjYXRhbHlzdDwvc3RyaW5nPgoJCTwvZGljdD4KCTwvYXJyYXk+Cgk8a2V5PkNGQnVuZGxlUGFja2FnZVR5cGU8L2tleT4KCTxzdHJpbmc+WEZXSzwvc3RyaW5nPgoJPGtleT5YQ0ZyYW1ld29ya0Zvcm1hdFZlcnNpb248L2tleT4KCTxzdHJpbmc+MS4wPC9zdHJpbmc+CjwvZGljdD4KPC9wbGlzdD4K"
+    },
+    "Libshaderc_combined.xcframework/ios-arm64_x86_64-maccatalyst/libLibshaderc_combined.a": {
+      "sha256": "6aa4df14cd7fee997ec8cd67515ff6f6e1d320fa19aa4ee66f3cd6b4078b7bae",
+      "archive": "Libshaderc_combined.xcframework.zip",
+      "member": "Libshaderc_combined.xcframework/ios-arm64_x86_64-maccatalyst/Libshaderc_combined.framework/Libshaderc_combined"
+    },
+    "Libshaderc_combined.xcframework/ios-arm64_x86_64-simulator/libLibshaderc_combined.a": {
+      "sha256": "aa90501580f24c1da36aecc351134456c12c11d77615c28584aee24ed6e84b52",
+      "archive": "Libshaderc_combined.xcframework.zip",
+      "member": "Libshaderc_combined.xcframework/ios-arm64_x86_64-simulator/Libshaderc_combined.framework/Libshaderc_combined"
+    },
+    "Libssl.xcframework/Info.plist": {
+      "sha256": "837acfe58ccf86c4d97589f8e497fc91b7ddf760b73dff630b03d0c2c6d6084b",
+      "metadata_base64": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPCFET0NUWVBFIHBsaXN0IFBVQkxJQyAiLS8vQXBwbGUvL0RURCBQTElTVCAxLjAvL0VOIiAiaHR0cDovL3d3dy5hcHBsZS5jb20vRFREcy9Qcm9wZXJ0eUxpc3QtMS4wLmR0ZCI+CjxwbGlzdCB2ZXJzaW9uPSIxLjAiPgo8ZGljdD4KCTxrZXk+QXZhaWxhYmxlTGlicmFyaWVzPC9rZXk+Cgk8YXJyYXk+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYnNzbC5hPC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeUlkZW50aWZpZXI8L2tleT4KCQkJPHN0cmluZz5pb3MtYXJtNjRfeDg2XzY0LW1hY2NhdGFseXN0PC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeVBhdGg8L2tleT4KCQkJPHN0cmluZz5saWJMaWJzc2wuYTwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZEFyY2hpdGVjdHVyZXM8L2tleT4KCQkJPGFycmF5PgoJCQkJPHN0cmluZz5hcm02NDwvc3RyaW5nPgoJCQkJPHN0cmluZz54ODZfNjQ8L3N0cmluZz4KCQkJPC9hcnJheT4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybTwva2V5PgoJCQk8c3RyaW5nPmlvczwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZFBsYXRmb3JtVmFyaWFudDwva2V5PgoJCQk8c3RyaW5nPm1hY2NhdGFseXN0PC9zdHJpbmc+CgkJPC9kaWN0PgoJCTxkaWN0PgoJCQk8a2V5PkJpbmFyeVBhdGg8L2tleT4KCQkJPHN0cmluZz5saWJMaWJzc2wuYTwvc3RyaW5nPgoJCQk8a2V5PkxpYnJhcnlJZGVudGlmaWVyPC9rZXk+CgkJCTxzdHJpbmc+aW9zLWFybTY0X3g4Nl82NC1zaW11bGF0b3I8L3N0cmluZz4KCQkJPGtleT5MaWJyYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYnNzbC5hPC9zdHJpbmc+CgkJCTxrZXk+U3VwcG9ydGVkQXJjaGl0ZWN0dXJlczwva2V5PgoJCQk8YXJyYXk+CgkJCQk8c3RyaW5nPmFybTY0PC9zdHJpbmc+CgkJCQk8c3RyaW5nPng4Nl82NDwvc3RyaW5nPgoJCQk8L2FycmF5PgoJCQk8a2V5PlN1cHBvcnRlZFBsYXRmb3JtPC9rZXk+CgkJCTxzdHJpbmc+aW9zPC9zdHJpbmc+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm1WYXJpYW50PC9rZXk+CgkJCTxzdHJpbmc+c2ltdWxhdG9yPC9zdHJpbmc+CgkJPC9kaWN0PgoJPC9hcnJheT4KCTxrZXk+Q0ZCdW5kbGVQYWNrYWdlVHlwZTwva2V5PgoJPHN0cmluZz5YRldLPC9zdHJpbmc+Cgk8a2V5PlhDRnJhbWV3b3JrRm9ybWF0VmVyc2lvbjwva2V5PgoJPHN0cmluZz4xLjA8L3N0cmluZz4KPC9kaWN0Pgo8L3BsaXN0Pgo="
+    },
+    "Libssl.xcframework/ios-arm64_x86_64-maccatalyst/libLibssl.a": {
+      "sha256": "251442d7c1459c563df67f44fe5079e4e3be6df9bfa70989fb94840b284613c6",
+      "archive": "Libssl.xcframework.zip",
+      "member": "Libssl.xcframework/ios-arm64_x86_64-maccatalyst/Libssl.framework/Libssl"
+    },
+    "Libssl.xcframework/ios-arm64_x86_64-simulator/libLibssl.a": {
+      "sha256": "9072fe836d3511a8ec647b226ea1d67218caea9310858ee83d9d503d888d9683",
+      "archive": "Libssl.xcframework.zip",
+      "member": "Libssl.xcframework/ios-arm64_x86_64-simulator/Libssl.framework/Libssl"
+    },
+    "Libswresample.xcframework/Info.plist": {
+      "sha256": "5a06427dee288764d92ceeb4061b7acc43aa3ab633bcf914ed430daecb942921",
+      "metadata_base64": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPCFET0NUWVBFIHBsaXN0IFBVQkxJQyAiLS8vQXBwbGUvL0RURCBQTElTVCAxLjAvL0VOIiAiaHR0cDovL3d3dy5hcHBsZS5jb20vRFREcy9Qcm9wZXJ0eUxpc3QtMS4wLmR0ZCI+CjxwbGlzdCB2ZXJzaW9uPSIxLjAiPgo8ZGljdD4KCTxrZXk+QXZhaWxhYmxlTGlicmFyaWVzPC9rZXk+Cgk8YXJyYXk+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYnN3cmVzYW1wbGUuYTwvc3RyaW5nPgoJCQk8a2V5PkxpYnJhcnlJZGVudGlmaWVyPC9rZXk+CgkJCTxzdHJpbmc+aW9zLWFybTY0X3g4Nl82NC1zaW11bGF0b3I8L3N0cmluZz4KCQkJPGtleT5MaWJyYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYnN3cmVzYW1wbGUuYTwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZEFyY2hpdGVjdHVyZXM8L2tleT4KCQkJPGFycmF5PgoJCQkJPHN0cmluZz5hcm02NDwvc3RyaW5nPgoJCQkJPHN0cmluZz54ODZfNjQ8L3N0cmluZz4KCQkJPC9hcnJheT4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybTwva2V5PgoJCQk8c3RyaW5nPmlvczwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZFBsYXRmb3JtVmFyaWFudDwva2V5PgoJCQk8c3RyaW5nPnNpbXVsYXRvcjwvc3RyaW5nPgoJCTwvZGljdD4KCQk8ZGljdD4KCQkJPGtleT5CaW5hcnlQYXRoPC9rZXk+CgkJCTxzdHJpbmc+bGliTGlic3dyZXNhbXBsZS5hPC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeUlkZW50aWZpZXI8L2tleT4KCQkJPHN0cmluZz5pb3MtYXJtNjRfeDg2XzY0LW1hY2NhdGFseXN0PC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeVBhdGg8L2tleT4KCQkJPHN0cmluZz5saWJMaWJzd3Jlc2FtcGxlLmE8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRBcmNoaXRlY3R1cmVzPC9rZXk+CgkJCTxhcnJheT4KCQkJCTxzdHJpbmc+YXJtNjQ8L3N0cmluZz4KCQkJCTxzdHJpbmc+eDg2XzY0PC9zdHJpbmc+CgkJCTwvYXJyYXk+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm08L2tleT4KCQkJPHN0cmluZz5pb3M8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybVZhcmlhbnQ8L2tleT4KCQkJPHN0cmluZz5tYWNjYXRhbHlzdDwvc3RyaW5nPgoJCTwvZGljdD4KCTwvYXJyYXk+Cgk8a2V5PkNGQnVuZGxlUGFja2FnZVR5cGU8L2tleT4KCTxzdHJpbmc+WEZXSzwvc3RyaW5nPgoJPGtleT5YQ0ZyYW1ld29ya0Zvcm1hdFZlcnNpb248L2tleT4KCTxzdHJpbmc+MS4wPC9zdHJpbmc+CjwvZGljdD4KPC9wbGlzdD4K"
+    },
+    "Libswresample.xcframework/ios-arm64_x86_64-maccatalyst/libLibswresample.a": {
+      "sha256": "3758bd245dc5cb558002c2997871e4d98817916ae341f01b3d8b25ef4822e484",
+      "archive": "Libswresample.xcframework.zip",
+      "member": "Libswresample.xcframework/ios-arm64_x86_64-maccatalyst/Libswresample.framework/Libswresample"
+    },
+    "Libswresample.xcframework/ios-arm64_x86_64-simulator/libLibswresample.a": {
+      "sha256": "d7d2cff77fa45bf0f1a092f33ab028ce9cd8649bd398ba5ef332f71cfa122874",
+      "archive": "Libswresample.xcframework.zip",
+      "member": "Libswresample.xcframework/ios-arm64_x86_64-simulator/Libswresample.framework/Libswresample"
+    },
+    "Libswscale.xcframework/Info.plist": {
+      "sha256": "2118e7172bb8992c6f62353cbf7fc606980d5a24830d245810f717b644e2ac5a",
+      "metadata_base64": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPCFET0NUWVBFIHBsaXN0IFBVQkxJQyAiLS8vQXBwbGUvL0RURCBQTElTVCAxLjAvL0VOIiAiaHR0cDovL3d3dy5hcHBsZS5jb20vRFREcy9Qcm9wZXJ0eUxpc3QtMS4wLmR0ZCI+CjxwbGlzdCB2ZXJzaW9uPSIxLjAiPgo8ZGljdD4KCTxrZXk+QXZhaWxhYmxlTGlicmFyaWVzPC9rZXk+Cgk8YXJyYXk+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYnN3c2NhbGUuYTwvc3RyaW5nPgoJCQk8a2V5PkxpYnJhcnlJZGVudGlmaWVyPC9rZXk+CgkJCTxzdHJpbmc+aW9zLWFybTY0X3g4Nl82NC1zaW11bGF0b3I8L3N0cmluZz4KCQkJPGtleT5MaWJyYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYnN3c2NhbGUuYTwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZEFyY2hpdGVjdHVyZXM8L2tleT4KCQkJPGFycmF5PgoJCQkJPHN0cmluZz5hcm02NDwvc3RyaW5nPgoJCQkJPHN0cmluZz54ODZfNjQ8L3N0cmluZz4KCQkJPC9hcnJheT4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybTwva2V5PgoJCQk8c3RyaW5nPmlvczwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZFBsYXRmb3JtVmFyaWFudDwva2V5PgoJCQk8c3RyaW5nPnNpbXVsYXRvcjwvc3RyaW5nPgoJCTwvZGljdD4KCQk8ZGljdD4KCQkJPGtleT5CaW5hcnlQYXRoPC9rZXk+CgkJCTxzdHJpbmc+bGliTGlic3dzY2FsZS5hPC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeUlkZW50aWZpZXI8L2tleT4KCQkJPHN0cmluZz5pb3MtYXJtNjRfeDg2XzY0LW1hY2NhdGFseXN0PC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeVBhdGg8L2tleT4KCQkJPHN0cmluZz5saWJMaWJzd3NjYWxlLmE8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRBcmNoaXRlY3R1cmVzPC9rZXk+CgkJCTxhcnJheT4KCQkJCTxzdHJpbmc+YXJtNjQ8L3N0cmluZz4KCQkJCTxzdHJpbmc+eDg2XzY0PC9zdHJpbmc+CgkJCTwvYXJyYXk+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm08L2tleT4KCQkJPHN0cmluZz5pb3M8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybVZhcmlhbnQ8L2tleT4KCQkJPHN0cmluZz5tYWNjYXRhbHlzdDwvc3RyaW5nPgoJCTwvZGljdD4KCTwvYXJyYXk+Cgk8a2V5PkNGQnVuZGxlUGFja2FnZVR5cGU8L2tleT4KCTxzdHJpbmc+WEZXSzwvc3RyaW5nPgoJPGtleT5YQ0ZyYW1ld29ya0Zvcm1hdFZlcnNpb248L2tleT4KCTxzdHJpbmc+MS4wPC9zdHJpbmc+CjwvZGljdD4KPC9wbGlzdD4K"
+    },
+    "Libswscale.xcframework/ios-arm64_x86_64-maccatalyst/libLibswscale.a": {
+      "sha256": "97a2bfa77777009453b93a23c324d60190026cc3fa80ca692c29510daa25b943",
+      "archive": "Libswscale.xcframework.zip",
+      "member": "Libswscale.xcframework/ios-arm64_x86_64-maccatalyst/Libswscale.framework/Libswscale"
+    },
+    "Libswscale.xcframework/ios-arm64_x86_64-simulator/libLibswscale.a": {
+      "sha256": "d1b34d1a5da8eff2838c1352e06a622557b19a5f77e1777536da037ab40ebc3a",
+      "archive": "Libswscale.xcframework.zip",
+      "member": "Libswscale.xcframework/ios-arm64_x86_64-simulator/Libswscale.framework/Libswscale"
+    },
+    "Libuavs3d.xcframework/Info.plist": {
+      "sha256": "41173429b5ad65d07c285fc2a6bd5e0a2881d6dcb1db8fc90fde9f8b0948f1b4",
+      "metadata_base64": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPCFET0NUWVBFIHBsaXN0IFBVQkxJQyAiLS8vQXBwbGUvL0RURCBQTElTVCAxLjAvL0VOIiAiaHR0cDovL3d3dy5hcHBsZS5jb20vRFREcy9Qcm9wZXJ0eUxpc3QtMS4wLmR0ZCI+CjxwbGlzdCB2ZXJzaW9uPSIxLjAiPgo8ZGljdD4KCTxrZXk+QXZhaWxhYmxlTGlicmFyaWVzPC9rZXk+Cgk8YXJyYXk+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYnVhdnMzZC5hPC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeUlkZW50aWZpZXI8L2tleT4KCQkJPHN0cmluZz5pb3MtYXJtNjRfeDg2XzY0LXNpbXVsYXRvcjwvc3RyaW5nPgoJCQk8a2V5PkxpYnJhcnlQYXRoPC9rZXk+CgkJCTxzdHJpbmc+bGliTGlidWF2czNkLmE8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRBcmNoaXRlY3R1cmVzPC9rZXk+CgkJCTxhcnJheT4KCQkJCTxzdHJpbmc+YXJtNjQ8L3N0cmluZz4KCQkJCTxzdHJpbmc+eDg2XzY0PC9zdHJpbmc+CgkJCTwvYXJyYXk+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm08L2tleT4KCQkJPHN0cmluZz5pb3M8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybVZhcmlhbnQ8L2tleT4KCQkJPHN0cmluZz5zaW11bGF0b3I8L3N0cmluZz4KCQk8L2RpY3Q+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYnVhdnMzZC5hPC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeUlkZW50aWZpZXI8L2tleT4KCQkJPHN0cmluZz5pb3MtYXJtNjRfeDg2XzY0LW1hY2NhdGFseXN0PC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeVBhdGg8L2tleT4KCQkJPHN0cmluZz5saWJMaWJ1YXZzM2QuYTwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZEFyY2hpdGVjdHVyZXM8L2tleT4KCQkJPGFycmF5PgoJCQkJPHN0cmluZz5hcm02NDwvc3RyaW5nPgoJCQkJPHN0cmluZz54ODZfNjQ8L3N0cmluZz4KCQkJPC9hcnJheT4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybTwva2V5PgoJCQk8c3RyaW5nPmlvczwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZFBsYXRmb3JtVmFyaWFudDwva2V5PgoJCQk8c3RyaW5nPm1hY2NhdGFseXN0PC9zdHJpbmc+CgkJPC9kaWN0PgoJPC9hcnJheT4KCTxrZXk+Q0ZCdW5kbGVQYWNrYWdlVHlwZTwva2V5PgoJPHN0cmluZz5YRldLPC9zdHJpbmc+Cgk8a2V5PlhDRnJhbWV3b3JrRm9ybWF0VmVyc2lvbjwva2V5PgoJPHN0cmluZz4xLjA8L3N0cmluZz4KPC9kaWN0Pgo8L3BsaXN0Pgo="
+    },
+    "Libuavs3d.xcframework/ios-arm64_x86_64-maccatalyst/libLibuavs3d.a": {
+      "sha256": "4968d9b5c36e385da7dd6c125a389b9f4bfd06728818df867fc9f38e4c1309b9",
+      "archive": "Libuavs3d.xcframework.zip",
+      "member": "Libuavs3d.xcframework/ios-arm64_x86_64-maccatalyst/Libuavs3d.framework/Libuavs3d"
+    },
+    "Libuavs3d.xcframework/ios-arm64_x86_64-simulator/libLibuavs3d.a": {
+      "sha256": "5a11fa5d7982e966d92e070e4e7735cec6c75604780edb09648407762e0f3776",
+      "archive": "Libuavs3d.xcframework.zip",
+      "member": "Libuavs3d.xcframework/ios-arm64_x86_64-simulator/Libuavs3d.framework/Libuavs3d"
+    },
+    "Libuchardet.xcframework/Info.plist": {
+      "sha256": "3e42ba6c45cf0650949945b6cb67fa1b0549e9d5cbc1e467c73b19d0a80a5b44",
+      "metadata_base64": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPCFET0NUWVBFIHBsaXN0IFBVQkxJQyAiLS8vQXBwbGUvL0RURCBQTElTVCAxLjAvL0VOIiAiaHR0cDovL3d3dy5hcHBsZS5jb20vRFREcy9Qcm9wZXJ0eUxpc3QtMS4wLmR0ZCI+CjxwbGlzdCB2ZXJzaW9uPSIxLjAiPgo8ZGljdD4KCTxrZXk+QXZhaWxhYmxlTGlicmFyaWVzPC9rZXk+Cgk8YXJyYXk+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYnVjaGFyZGV0LmE8L3N0cmluZz4KCQkJPGtleT5MaWJyYXJ5SWRlbnRpZmllcjwva2V5PgoJCQk8c3RyaW5nPmlvcy1hcm02NF94ODZfNjQtbWFjY2F0YWx5c3Q8L3N0cmluZz4KCQkJPGtleT5MaWJyYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYnVjaGFyZGV0LmE8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRBcmNoaXRlY3R1cmVzPC9rZXk+CgkJCTxhcnJheT4KCQkJCTxzdHJpbmc+YXJtNjQ8L3N0cmluZz4KCQkJCTxzdHJpbmc+eDg2XzY0PC9zdHJpbmc+CgkJCTwvYXJyYXk+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm08L2tleT4KCQkJPHN0cmluZz5pb3M8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybVZhcmlhbnQ8L2tleT4KCQkJPHN0cmluZz5tYWNjYXRhbHlzdDwvc3RyaW5nPgoJCTwvZGljdD4KCQk8ZGljdD4KCQkJPGtleT5CaW5hcnlQYXRoPC9rZXk+CgkJCTxzdHJpbmc+bGliTGlidWNoYXJkZXQuYTwvc3RyaW5nPgoJCQk8a2V5PkxpYnJhcnlJZGVudGlmaWVyPC9rZXk+CgkJCTxzdHJpbmc+aW9zLWFybTY0X3g4Nl82NC1zaW11bGF0b3I8L3N0cmluZz4KCQkJPGtleT5MaWJyYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYnVjaGFyZGV0LmE8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRBcmNoaXRlY3R1cmVzPC9rZXk+CgkJCTxhcnJheT4KCQkJCTxzdHJpbmc+YXJtNjQ8L3N0cmluZz4KCQkJCTxzdHJpbmc+eDg2XzY0PC9zdHJpbmc+CgkJCTwvYXJyYXk+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm08L2tleT4KCQkJPHN0cmluZz5pb3M8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybVZhcmlhbnQ8L2tleT4KCQkJPHN0cmluZz5zaW11bGF0b3I8L3N0cmluZz4KCQk8L2RpY3Q+Cgk8L2FycmF5PgoJPGtleT5DRkJ1bmRsZVBhY2thZ2VUeXBlPC9rZXk+Cgk8c3RyaW5nPlhGV0s8L3N0cmluZz4KCTxrZXk+WENGcmFtZXdvcmtGb3JtYXRWZXJzaW9uPC9rZXk+Cgk8c3RyaW5nPjEuMDwvc3RyaW5nPgo8L2RpY3Q+CjwvcGxpc3Q+Cg=="
+    },
+    "Libuchardet.xcframework/ios-arm64_x86_64-maccatalyst/libLibuchardet.a": {
+      "sha256": "e1281690c40cc618acee4bb0009651878007dc1a3c80c5a33a0872d727e8b49c",
+      "archive": "Libuchardet.xcframework.zip",
+      "member": "Libuchardet.xcframework/ios-arm64_x86_64-maccatalyst/Libuchardet.framework/Libuchardet"
+    },
+    "Libuchardet.xcframework/ios-arm64_x86_64-simulator/libLibuchardet.a": {
+      "sha256": "4ff80d00567a79c9c9d72ecdcfac47996211f6b8df497980f8ec01fb8a56c5d2",
+      "archive": "Libuchardet.xcframework.zip",
+      "member": "Libuchardet.xcframework/ios-arm64_x86_64-simulator/Libuchardet.framework/Libuchardet"
+    },
+    "Libunibreak.xcframework/Info.plist": {
+      "sha256": "a99ddcababe281e6ac9a75d0ebeb9aad144ef47576832898f1de93fc10f35a11",
+      "metadata_base64": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPCFET0NUWVBFIHBsaXN0IFBVQkxJQyAiLS8vQXBwbGUvL0RURCBQTElTVCAxLjAvL0VOIiAiaHR0cDovL3d3dy5hcHBsZS5jb20vRFREcy9Qcm9wZXJ0eUxpc3QtMS4wLmR0ZCI+CjxwbGlzdCB2ZXJzaW9uPSIxLjAiPgo8ZGljdD4KCTxrZXk+QXZhaWxhYmxlTGlicmFyaWVzPC9rZXk+Cgk8YXJyYXk+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYnVuaWJyZWFrLmE8L3N0cmluZz4KCQkJPGtleT5MaWJyYXJ5SWRlbnRpZmllcjwva2V5PgoJCQk8c3RyaW5nPmlvcy1hcm02NF94ODZfNjQtbWFjY2F0YWx5c3Q8L3N0cmluZz4KCQkJPGtleT5MaWJyYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYnVuaWJyZWFrLmE8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRBcmNoaXRlY3R1cmVzPC9rZXk+CgkJCTxhcnJheT4KCQkJCTxzdHJpbmc+YXJtNjQ8L3N0cmluZz4KCQkJCTxzdHJpbmc+eDg2XzY0PC9zdHJpbmc+CgkJCTwvYXJyYXk+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm08L2tleT4KCQkJPHN0cmluZz5pb3M8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybVZhcmlhbnQ8L2tleT4KCQkJPHN0cmluZz5tYWNjYXRhbHlzdDwvc3RyaW5nPgoJCTwvZGljdD4KCQk8ZGljdD4KCQkJPGtleT5CaW5hcnlQYXRoPC9rZXk+CgkJCTxzdHJpbmc+bGliTGlidW5pYnJlYWsuYTwvc3RyaW5nPgoJCQk8a2V5PkxpYnJhcnlJZGVudGlmaWVyPC9rZXk+CgkJCTxzdHJpbmc+aW9zLWFybTY0X3g4Nl82NC1zaW11bGF0b3I8L3N0cmluZz4KCQkJPGtleT5MaWJyYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkxpYnVuaWJyZWFrLmE8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRBcmNoaXRlY3R1cmVzPC9rZXk+CgkJCTxhcnJheT4KCQkJCTxzdHJpbmc+YXJtNjQ8L3N0cmluZz4KCQkJCTxzdHJpbmc+eDg2XzY0PC9zdHJpbmc+CgkJCTwvYXJyYXk+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm08L2tleT4KCQkJPHN0cmluZz5pb3M8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybVZhcmlhbnQ8L2tleT4KCQkJPHN0cmluZz5zaW11bGF0b3I8L3N0cmluZz4KCQk8L2RpY3Q+Cgk8L2FycmF5PgoJPGtleT5DRkJ1bmRsZVBhY2thZ2VUeXBlPC9rZXk+Cgk8c3RyaW5nPlhGV0s8L3N0cmluZz4KCTxrZXk+WENGcmFtZXdvcmtGb3JtYXRWZXJzaW9uPC9rZXk+Cgk8c3RyaW5nPjEuMDwvc3RyaW5nPgo8L2RpY3Q+CjwvcGxpc3Q+Cg=="
+    },
+    "Libunibreak.xcframework/ios-arm64_x86_64-maccatalyst/libLibunibreak.a": {
+      "sha256": "2e02f84efb70abf72619adb7c7b503df41ad04cc10f4628aec6fc7ab1bcf4c82",
+      "archive": "Libunibreak.xcframework.zip",
+      "member": "Libunibreak.xcframework/ios-arm64_x86_64-maccatalyst/Libunibreak.framework/Libunibreak"
+    },
+    "Libunibreak.xcframework/ios-arm64_x86_64-simulator/libLibunibreak.a": {
+      "sha256": "d3819207a7db33a63a4bea6312d21c12725a21c6df603031d33baea0ebc54ac7",
+      "archive": "Libunibreak.xcframework.zip",
+      "member": "Libunibreak.xcframework/ios-arm64_x86_64-simulator/Libunibreak.framework/Libunibreak"
+    },
+    "MoltenVK.xcframework/Info.plist": {
+      "sha256": "7e54dd293c55039dc7c353179f517c317a4e99ece4f1747b8924fd154628a8df",
+      "metadata_base64": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPCFET0NUWVBFIHBsaXN0IFBVQkxJQyAiLS8vQXBwbGUvL0RURCBQTElTVCAxLjAvL0VOIiAiaHR0cDovL3d3dy5hcHBsZS5jb20vRFREcy9Qcm9wZXJ0eUxpc3QtMS4wLmR0ZCI+CjxwbGlzdCB2ZXJzaW9uPSIxLjAiPgo8ZGljdD4KCTxrZXk+QXZhaWxhYmxlTGlicmFyaWVzPC9rZXk+Cgk8YXJyYXk+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYk1vbHRlblZLLmE8L3N0cmluZz4KCQkJPGtleT5MaWJyYXJ5SWRlbnRpZmllcjwva2V5PgoJCQk8c3RyaW5nPmlvcy1hcm02NF94ODZfNjQtbWFjY2F0YWx5c3Q8L3N0cmluZz4KCQkJPGtleT5MaWJyYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYk1vbHRlblZLLmE8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRBcmNoaXRlY3R1cmVzPC9rZXk+CgkJCTxhcnJheT4KCQkJCTxzdHJpbmc+YXJtNjQ8L3N0cmluZz4KCQkJCTxzdHJpbmc+eDg2XzY0PC9zdHJpbmc+CgkJCTwvYXJyYXk+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm08L2tleT4KCQkJPHN0cmluZz5pb3M8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybVZhcmlhbnQ8L2tleT4KCQkJPHN0cmluZz5tYWNjYXRhbHlzdDwvc3RyaW5nPgoJCTwvZGljdD4KCQk8ZGljdD4KCQkJPGtleT5CaW5hcnlQYXRoPC9rZXk+CgkJCTxzdHJpbmc+bGliTW9sdGVuVksuYTwvc3RyaW5nPgoJCQk8a2V5PkxpYnJhcnlJZGVudGlmaWVyPC9rZXk+CgkJCTxzdHJpbmc+aW9zLWFybTY0X3g4Nl82NC1zaW11bGF0b3I8L3N0cmluZz4KCQkJPGtleT5MaWJyYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYk1vbHRlblZLLmE8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRBcmNoaXRlY3R1cmVzPC9rZXk+CgkJCTxhcnJheT4KCQkJCTxzdHJpbmc+YXJtNjQ8L3N0cmluZz4KCQkJCTxzdHJpbmc+eDg2XzY0PC9zdHJpbmc+CgkJCTwvYXJyYXk+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm08L2tleT4KCQkJPHN0cmluZz5pb3M8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybVZhcmlhbnQ8L2tleT4KCQkJPHN0cmluZz5zaW11bGF0b3I8L3N0cmluZz4KCQk8L2RpY3Q+Cgk8L2FycmF5PgoJPGtleT5DRkJ1bmRsZVBhY2thZ2VUeXBlPC9rZXk+Cgk8c3RyaW5nPlhGV0s8L3N0cmluZz4KCTxrZXk+WENGcmFtZXdvcmtGb3JtYXRWZXJzaW9uPC9rZXk+Cgk8c3RyaW5nPjEuMDwvc3RyaW5nPgo8L2RpY3Q+CjwvcGxpc3Q+Cg=="
+    },
+    "MoltenVK.xcframework/ios-arm64_x86_64-maccatalyst/libMoltenVK.a": {
+      "sha256": "9fe53f7ed22e3db73aedabc3bff09ed6702d3c01b39e2ad461e155723f89c96e",
+      "archive": "MoltenVK.xcframework.zip",
+      "member": "MoltenVK.xcframework/ios-arm64_x86_64-maccatalyst/libMoltenVK.a"
+    },
+    "MoltenVK.xcframework/ios-arm64_x86_64-simulator/libMoltenVK.a": {
+      "sha256": "e66e03d2bdf1ff8b60658d40d8510ac5bd77e6b0e79a06908f04da7ce9959fe0",
+      "archive": "MoltenVK.xcframework.zip",
+      "member": "MoltenVK.xcframework/ios-arm64_x86_64-simulator/libMoltenVK.a"
+    },
+    "gmp.xcframework/Info.plist": {
+      "sha256": "edfc8d92a5637c473d891e7fc3a8de57456aa34be94cf1e475870c55c029cc4f",
+      "metadata_base64": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPCFET0NUWVBFIHBsaXN0IFBVQkxJQyAiLS8vQXBwbGUvL0RURCBQTElTVCAxLjAvL0VOIiAiaHR0cDovL3d3dy5hcHBsZS5jb20vRFREcy9Qcm9wZXJ0eUxpc3QtMS4wLmR0ZCI+CjxwbGlzdCB2ZXJzaW9uPSIxLjAiPgo8ZGljdD4KCTxrZXk+QXZhaWxhYmxlTGlicmFyaWVzPC9rZXk+Cgk8YXJyYXk+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYmdtcC5hPC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeUlkZW50aWZpZXI8L2tleT4KCQkJPHN0cmluZz5pb3MtYXJtNjRfeDg2XzY0LXNpbXVsYXRvcjwvc3RyaW5nPgoJCQk8a2V5PkxpYnJhcnlQYXRoPC9rZXk+CgkJCTxzdHJpbmc+bGliZ21wLmE8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRBcmNoaXRlY3R1cmVzPC9rZXk+CgkJCTxhcnJheT4KCQkJCTxzdHJpbmc+YXJtNjQ8L3N0cmluZz4KCQkJCTxzdHJpbmc+eDg2XzY0PC9zdHJpbmc+CgkJCTwvYXJyYXk+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm08L2tleT4KCQkJPHN0cmluZz5pb3M8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybVZhcmlhbnQ8L2tleT4KCQkJPHN0cmluZz5zaW11bGF0b3I8L3N0cmluZz4KCQk8L2RpY3Q+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYmdtcC5hPC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeUlkZW50aWZpZXI8L2tleT4KCQkJPHN0cmluZz5pb3MtYXJtNjRfeDg2XzY0LW1hY2NhdGFseXN0PC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeVBhdGg8L2tleT4KCQkJPHN0cmluZz5saWJnbXAuYTwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZEFyY2hpdGVjdHVyZXM8L2tleT4KCQkJPGFycmF5PgoJCQkJPHN0cmluZz5hcm02NDwvc3RyaW5nPgoJCQkJPHN0cmluZz54ODZfNjQ8L3N0cmluZz4KCQkJPC9hcnJheT4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybTwva2V5PgoJCQk8c3RyaW5nPmlvczwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZFBsYXRmb3JtVmFyaWFudDwva2V5PgoJCQk8c3RyaW5nPm1hY2NhdGFseXN0PC9zdHJpbmc+CgkJPC9kaWN0PgoJPC9hcnJheT4KCTxrZXk+Q0ZCdW5kbGVQYWNrYWdlVHlwZTwva2V5PgoJPHN0cmluZz5YRldLPC9zdHJpbmc+Cgk8a2V5PlhDRnJhbWV3b3JrRm9ybWF0VmVyc2lvbjwva2V5PgoJPHN0cmluZz4xLjA8L3N0cmluZz4KPC9kaWN0Pgo8L3BsaXN0Pgo="
+    },
+    "gmp.xcframework/ios-arm64_x86_64-maccatalyst/libgmp.a": {
+      "sha256": "257f02c795f7aa45753186eb5a3c99b2bcf7b071143a2d0a8c9708a0c763a59d",
+      "archive": "gmp.xcframework.zip",
+      "member": "gmp.xcframework/ios-arm64_x86_64-maccatalyst/gmp.framework/gmp"
+    },
+    "gmp.xcframework/ios-arm64_x86_64-simulator/libgmp.a": {
+      "sha256": "10d2280470a7e3a523fd605a7e3e3eae8669ebc528403db4262db5d3cca8da6d",
+      "archive": "gmp.xcframework.zip",
+      "member": "gmp.xcframework/ios-arm64_x86_64-simulator/gmp.framework/gmp"
+    },
+    "gnutls.xcframework/Info.plist": {
+      "sha256": "0096e5f308a8028963c3ae7b6aa40895247ad2fe0025de541edd9255bcee4562",
+      "metadata_base64": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPCFET0NUWVBFIHBsaXN0IFBVQkxJQyAiLS8vQXBwbGUvL0RURCBQTElTVCAxLjAvL0VOIiAiaHR0cDovL3d3dy5hcHBsZS5jb20vRFREcy9Qcm9wZXJ0eUxpc3QtMS4wLmR0ZCI+CjxwbGlzdCB2ZXJzaW9uPSIxLjAiPgo8ZGljdD4KCTxrZXk+QXZhaWxhYmxlTGlicmFyaWVzPC9rZXk+Cgk8YXJyYXk+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYmdudXRscy5hPC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeUlkZW50aWZpZXI8L2tleT4KCQkJPHN0cmluZz5pb3MtYXJtNjRfeDg2XzY0LW1hY2NhdGFseXN0PC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeVBhdGg8L2tleT4KCQkJPHN0cmluZz5saWJnbnV0bHMuYTwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZEFyY2hpdGVjdHVyZXM8L2tleT4KCQkJPGFycmF5PgoJCQkJPHN0cmluZz5hcm02NDwvc3RyaW5nPgoJCQkJPHN0cmluZz54ODZfNjQ8L3N0cmluZz4KCQkJPC9hcnJheT4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybTwva2V5PgoJCQk8c3RyaW5nPmlvczwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZFBsYXRmb3JtVmFyaWFudDwva2V5PgoJCQk8c3RyaW5nPm1hY2NhdGFseXN0PC9zdHJpbmc+CgkJPC9kaWN0PgoJCTxkaWN0PgoJCQk8a2V5PkJpbmFyeVBhdGg8L2tleT4KCQkJPHN0cmluZz5saWJnbnV0bHMuYTwvc3RyaW5nPgoJCQk8a2V5PkxpYnJhcnlJZGVudGlmaWVyPC9rZXk+CgkJCTxzdHJpbmc+aW9zLWFybTY0X3g4Nl82NC1zaW11bGF0b3I8L3N0cmluZz4KCQkJPGtleT5MaWJyYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYmdudXRscy5hPC9zdHJpbmc+CgkJCTxrZXk+U3VwcG9ydGVkQXJjaGl0ZWN0dXJlczwva2V5PgoJCQk8YXJyYXk+CgkJCQk8c3RyaW5nPmFybTY0PC9zdHJpbmc+CgkJCQk8c3RyaW5nPng4Nl82NDwvc3RyaW5nPgoJCQk8L2FycmF5PgoJCQk8a2V5PlN1cHBvcnRlZFBsYXRmb3JtPC9rZXk+CgkJCTxzdHJpbmc+aW9zPC9zdHJpbmc+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm1WYXJpYW50PC9rZXk+CgkJCTxzdHJpbmc+c2ltdWxhdG9yPC9zdHJpbmc+CgkJPC9kaWN0PgoJPC9hcnJheT4KCTxrZXk+Q0ZCdW5kbGVQYWNrYWdlVHlwZTwva2V5PgoJPHN0cmluZz5YRldLPC9zdHJpbmc+Cgk8a2V5PlhDRnJhbWV3b3JrRm9ybWF0VmVyc2lvbjwva2V5PgoJPHN0cmluZz4xLjA8L3N0cmluZz4KPC9kaWN0Pgo8L3BsaXN0Pgo="
+    },
+    "gnutls.xcframework/ios-arm64_x86_64-maccatalyst/libgnutls.a": {
+      "sha256": "beff4ebc9408b61321e6e1c939001eb94e355f76d8dfcc3c9e152129d5c3c68e",
+      "archive": "gnutls.xcframework.zip",
+      "member": "gnutls.xcframework/ios-arm64_x86_64-maccatalyst/gnutls.framework/gnutls"
+    },
+    "gnutls.xcframework/ios-arm64_x86_64-simulator/libgnutls.a": {
+      "sha256": "dfff515ff7ae7c6ad99825c1dc91c2c7648e32f4d3a3b005521d5dbe1bdea7ea",
+      "archive": "gnutls.xcframework.zip",
+      "member": "gnutls.xcframework/ios-arm64_x86_64-simulator/gnutls.framework/gnutls"
+    },
+    "hogweed.xcframework/Info.plist": {
+      "sha256": "5c1a3050bfbeaf7f3e63350ca12ec572d86131c339463d8d4964a0b0e91e8ed5",
+      "metadata_base64": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPCFET0NUWVBFIHBsaXN0IFBVQkxJQyAiLS8vQXBwbGUvL0RURCBQTElTVCAxLjAvL0VOIiAiaHR0cDovL3d3dy5hcHBsZS5jb20vRFREcy9Qcm9wZXJ0eUxpc3QtMS4wLmR0ZCI+CjxwbGlzdCB2ZXJzaW9uPSIxLjAiPgo8ZGljdD4KCTxrZXk+QXZhaWxhYmxlTGlicmFyaWVzPC9rZXk+Cgk8YXJyYXk+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYmhvZ3dlZWQuYTwvc3RyaW5nPgoJCQk8a2V5PkxpYnJhcnlJZGVudGlmaWVyPC9rZXk+CgkJCTxzdHJpbmc+aW9zLWFybTY0X3g4Nl82NC1zaW11bGF0b3I8L3N0cmluZz4KCQkJPGtleT5MaWJyYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYmhvZ3dlZWQuYTwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZEFyY2hpdGVjdHVyZXM8L2tleT4KCQkJPGFycmF5PgoJCQkJPHN0cmluZz5hcm02NDwvc3RyaW5nPgoJCQkJPHN0cmluZz54ODZfNjQ8L3N0cmluZz4KCQkJPC9hcnJheT4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybTwva2V5PgoJCQk8c3RyaW5nPmlvczwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZFBsYXRmb3JtVmFyaWFudDwva2V5PgoJCQk8c3RyaW5nPnNpbXVsYXRvcjwvc3RyaW5nPgoJCTwvZGljdD4KCQk8ZGljdD4KCQkJPGtleT5CaW5hcnlQYXRoPC9rZXk+CgkJCTxzdHJpbmc+bGliaG9nd2VlZC5hPC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeUlkZW50aWZpZXI8L2tleT4KCQkJPHN0cmluZz5pb3MtYXJtNjRfeDg2XzY0LW1hY2NhdGFseXN0PC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeVBhdGg8L2tleT4KCQkJPHN0cmluZz5saWJob2d3ZWVkLmE8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRBcmNoaXRlY3R1cmVzPC9rZXk+CgkJCTxhcnJheT4KCQkJCTxzdHJpbmc+YXJtNjQ8L3N0cmluZz4KCQkJCTxzdHJpbmc+eDg2XzY0PC9zdHJpbmc+CgkJCTwvYXJyYXk+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm08L2tleT4KCQkJPHN0cmluZz5pb3M8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybVZhcmlhbnQ8L2tleT4KCQkJPHN0cmluZz5tYWNjYXRhbHlzdDwvc3RyaW5nPgoJCTwvZGljdD4KCTwvYXJyYXk+Cgk8a2V5PkNGQnVuZGxlUGFja2FnZVR5cGU8L2tleT4KCTxzdHJpbmc+WEZXSzwvc3RyaW5nPgoJPGtleT5YQ0ZyYW1ld29ya0Zvcm1hdFZlcnNpb248L2tleT4KCTxzdHJpbmc+MS4wPC9zdHJpbmc+CjwvZGljdD4KPC9wbGlzdD4K"
+    },
+    "hogweed.xcframework/ios-arm64_x86_64-maccatalyst/libhogweed.a": {
+      "sha256": "24f0b050462ae10c40bfe583beebf2da2d360117366b4cebe364df601d045d01",
+      "archive": "hogweed.xcframework.zip",
+      "member": "hogweed.xcframework/ios-arm64_x86_64-maccatalyst/hogweed.framework/hogweed"
+    },
+    "hogweed.xcframework/ios-arm64_x86_64-simulator/libhogweed.a": {
+      "sha256": "fda8b566f0ca1d64c96a0e2d0c76540fca2b21fddd23e10382700033cf92ad56",
+      "archive": "hogweed.xcframework.zip",
+      "member": "hogweed.xcframework/ios-arm64_x86_64-simulator/hogweed.framework/hogweed"
+    },
+    "lcms2.xcframework/Info.plist": {
+      "sha256": "d1077f704dd2af1219e264568853474f10249bb37ab2817075eb2642c67c30b8",
+      "metadata_base64": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPCFET0NUWVBFIHBsaXN0IFBVQkxJQyAiLS8vQXBwbGUvL0RURCBQTElTVCAxLjAvL0VOIiAiaHR0cDovL3d3dy5hcHBsZS5jb20vRFREcy9Qcm9wZXJ0eUxpc3QtMS4wLmR0ZCI+CjxwbGlzdCB2ZXJzaW9uPSIxLjAiPgo8ZGljdD4KCTxrZXk+QXZhaWxhYmxlTGlicmFyaWVzPC9rZXk+Cgk8YXJyYXk+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYmxjbXMyLmE8L3N0cmluZz4KCQkJPGtleT5MaWJyYXJ5SWRlbnRpZmllcjwva2V5PgoJCQk8c3RyaW5nPmlvcy1hcm02NF94ODZfNjQtc2ltdWxhdG9yPC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeVBhdGg8L2tleT4KCQkJPHN0cmluZz5saWJsY21zMi5hPC9zdHJpbmc+CgkJCTxrZXk+U3VwcG9ydGVkQXJjaGl0ZWN0dXJlczwva2V5PgoJCQk8YXJyYXk+CgkJCQk8c3RyaW5nPmFybTY0PC9zdHJpbmc+CgkJCQk8c3RyaW5nPng4Nl82NDwvc3RyaW5nPgoJCQk8L2FycmF5PgoJCQk8a2V5PlN1cHBvcnRlZFBsYXRmb3JtPC9rZXk+CgkJCTxzdHJpbmc+aW9zPC9zdHJpbmc+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm1WYXJpYW50PC9rZXk+CgkJCTxzdHJpbmc+c2ltdWxhdG9yPC9zdHJpbmc+CgkJPC9kaWN0PgoJCTxkaWN0PgoJCQk8a2V5PkJpbmFyeVBhdGg8L2tleT4KCQkJPHN0cmluZz5saWJsY21zMi5hPC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeUlkZW50aWZpZXI8L2tleT4KCQkJPHN0cmluZz5pb3MtYXJtNjRfeDg2XzY0LW1hY2NhdGFseXN0PC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeVBhdGg8L2tleT4KCQkJPHN0cmluZz5saWJsY21zMi5hPC9zdHJpbmc+CgkJCTxrZXk+U3VwcG9ydGVkQXJjaGl0ZWN0dXJlczwva2V5PgoJCQk8YXJyYXk+CgkJCQk8c3RyaW5nPmFybTY0PC9zdHJpbmc+CgkJCQk8c3RyaW5nPng4Nl82NDwvc3RyaW5nPgoJCQk8L2FycmF5PgoJCQk8a2V5PlN1cHBvcnRlZFBsYXRmb3JtPC9rZXk+CgkJCTxzdHJpbmc+aW9zPC9zdHJpbmc+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm1WYXJpYW50PC9rZXk+CgkJCTxzdHJpbmc+bWFjY2F0YWx5c3Q8L3N0cmluZz4KCQk8L2RpY3Q+Cgk8L2FycmF5PgoJPGtleT5DRkJ1bmRsZVBhY2thZ2VUeXBlPC9rZXk+Cgk8c3RyaW5nPlhGV0s8L3N0cmluZz4KCTxrZXk+WENGcmFtZXdvcmtGb3JtYXRWZXJzaW9uPC9rZXk+Cgk8c3RyaW5nPjEuMDwvc3RyaW5nPgo8L2RpY3Q+CjwvcGxpc3Q+Cg=="
+    },
+    "lcms2.xcframework/ios-arm64_x86_64-maccatalyst/liblcms2.a": {
+      "sha256": "d8fd293143320d0ac6bdbcb92467045c02103721daacaf90e49e0af677241880",
+      "archive": "lcms2.xcframework.zip",
+      "member": "lcms2.xcframework/ios-arm64_x86_64-maccatalyst/lcms2.framework/lcms2"
+    },
+    "lcms2.xcframework/ios-arm64_x86_64-simulator/liblcms2.a": {
+      "sha256": "42282af787ca79f0ef0ea125a01d79a9cd91ba901707f6dda583e3b4be774d95",
+      "archive": "lcms2.xcframework.zip",
+      "member": "lcms2.xcframework/ios-arm64_x86_64-simulator/lcms2.framework/lcms2"
+    },
+    "libEGL.xcframework/Info.plist": {
+      "sha256": "cfb8942c6c0059a010ed42d5c8c304cfd14f7a12103d331bb9239436df88325f",
+      "metadata_base64": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPCFET0NUWVBFIHBsaXN0IFBVQkxJQyAiLS8vQXBwbGUvL0RURCBQTElTVCAxLjAvL0VOIiAiaHR0cDovL3d3dy5hcHBsZS5jb20vRFREcy9Qcm9wZXJ0eUxpc3QtMS4wLmR0ZCI+CjxwbGlzdCB2ZXJzaW9uPSIxLjAiPgo8ZGljdD4KCTxrZXk+QXZhaWxhYmxlTGlicmFyaWVzPC9rZXk+Cgk8YXJyYXk+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkVHTC5mcmFtZXdvcmsvVmVyc2lvbnMvQS9saWJFR0w8L3N0cmluZz4KCQkJPGtleT5MaWJyYXJ5SWRlbnRpZmllcjwva2V5PgoJCQk8c3RyaW5nPmlvcy1hcm02NC1tYWNjYXRhbHlzdDwvc3RyaW5nPgoJCQk8a2V5PkxpYnJhcnlQYXRoPC9rZXk+CgkJCTxzdHJpbmc+bGliRUdMLmZyYW1ld29yazwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZEFyY2hpdGVjdHVyZXM8L2tleT4KCQkJPGFycmF5PgoJCQkJPHN0cmluZz5hcm02NDwvc3RyaW5nPgoJCQk8L2FycmF5PgoJCQk8a2V5PlN1cHBvcnRlZFBsYXRmb3JtPC9rZXk+CgkJCTxzdHJpbmc+aW9zPC9zdHJpbmc+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm1WYXJpYW50PC9rZXk+CgkJCTxzdHJpbmc+bWFjY2F0YWx5c3Q8L3N0cmluZz4KCQk8L2RpY3Q+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkVHTC5mcmFtZXdvcmsvbGliRUdMPC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeUlkZW50aWZpZXI8L2tleT4KCQkJPHN0cmluZz5pb3MtYXJtNjQtc2ltdWxhdG9yPC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeVBhdGg8L2tleT4KCQkJPHN0cmluZz5saWJFR0wuZnJhbWV3b3JrPC9zdHJpbmc+CgkJCTxrZXk+U3VwcG9ydGVkQXJjaGl0ZWN0dXJlczwva2V5PgoJCQk8YXJyYXk+CgkJCQk8c3RyaW5nPmFybTY0PC9zdHJpbmc+CgkJCTwvYXJyYXk+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm08L2tleT4KCQkJPHN0cmluZz5pb3M8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybVZhcmlhbnQ8L2tleT4KCQkJPHN0cmluZz5zaW11bGF0b3I8L3N0cmluZz4KCQk8L2RpY3Q+Cgk8L2FycmF5PgoJPGtleT5DRkJ1bmRsZVBhY2thZ2VUeXBlPC9rZXk+Cgk8c3RyaW5nPlhGV0s8L3N0cmluZz4KCTxrZXk+WENGcmFtZXdvcmtGb3JtYXRWZXJzaW9uPC9rZXk+Cgk8c3RyaW5nPjEuMDwvc3RyaW5nPgo8L2RpY3Q+CjwvcGxpc3Q+Cg=="
+    },
+    "libEGL.xcframework/ios-arm64-maccatalyst/libEGL.framework/Versions/A/Resources/Info.plist": {
+      "sha256": "604bccdeaea5084c2fcfdae6b5d927ce5fe4068b75566fac69b628c30d2dae26",
+      "metadata_base64": "YnBsaXN0MDDfEBMBAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhsdHh8gIR8iIyQlJl8QE0J1aWxkTWFjaGluZU9TQnVpbGRfEBlDRkJ1bmRsZURldmVsb3BtZW50UmVnaW9uXxASQ0ZCdW5kbGVFeGVjdXRhYmxlXxASQ0ZCdW5kbGVJZGVudGlmaWVyXxAdQ0ZCdW5kbGVJbmZvRGljdGlvbmFyeVZlcnNpb25fEBNDRkJ1bmRsZVBhY2thZ2VUeXBlXxARQ0ZCdW5kbGVTaWduYXR1cmVfEBpDRkJ1bmRsZVN1cHBvcnRlZFBsYXRmb3Jtc18QD0NGQnVuZGxlVmVyc2lvblpEVENvbXBpbGVyXxAPRFRQbGF0Zm9ybUJ1aWxkXkRUUGxhdGZvcm1OYW1lXxARRFRQbGF0Zm9ybVZlcnNpb25aRFRTREtCdWlsZFlEVFNES05hbWVXRFRYY29kZVxEVFhjb2RlQnVpbGRfEBBNaW5pbXVtT1NWZXJzaW9uXlVJRGV2aWNlRmFtaWx5VjI2QTQyOFdFbmdsaXNoVmxpYkVHTF8QGW9yZy53ZWZ0Lm1wdi5hbmdsZS5saWJFR0xTNi4wVEZNV0tUPz8/P6EcVk1hY09TWFMxLjBfECJjb20uYXBwbGUuY29tcGlsZXJzLmxsdm0uY2xhbmcuMV8wVjI2QTQyNVZtYWNvc3hUMjcuMFptYWNvc3gyNy4wVDI3MDBXMjdBMjY2YVQxNi4woicoEAEQAgAIADEARwBjAHgAjQCtAMMA1wD0AQYBEQEjATIBRgFRAVsBYwFwAYMBkgGZAaEBqAHEAcgBzQHSAdQB2wHfAgQCCwISAhcCIgInAi8CNAI3AjkAAAAAAAACAQAAAAAAAAApAAAAAAAAAAAAAAAAAAACOw=="
+    },
+    "libEGL.xcframework/ios-arm64-maccatalyst/libEGL.framework/Versions/A/libEGL": {
+      "sha256": "d09f0f62ba56776c1ed77fad735c02b884262929d3d4df0cd3d92e150a82806f",
+      "angle_path": "out/weft-catalyst/libEGL.framework/Versions/A/libEGL"
+    },
+    "libEGL.xcframework/ios-arm64-simulator/libEGL.framework/Info.plist": {
+      "sha256": "ce0a14994f03578a29570c547baa71e2b1414c10cd33faec1dd751656e12a505",
+      "metadata_base64": "YnBsaXN0MDDfEBMBAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhsdHh8gISIjJCUmJ18QE0J1aWxkTWFjaGluZU9TQnVpbGRfEBlDRkJ1bmRsZURldmVsb3BtZW50UmVnaW9uXxASQ0ZCdW5kbGVFeGVjdXRhYmxlXxASQ0ZCdW5kbGVJZGVudGlmaWVyXxAdQ0ZCdW5kbGVJbmZvRGljdGlvbmFyeVZlcnNpb25fEBNDRkJ1bmRsZVBhY2thZ2VUeXBlXxARQ0ZCdW5kbGVTaWduYXR1cmVfEBpDRkJ1bmRsZVN1cHBvcnRlZFBsYXRmb3Jtc18QD0NGQnVuZGxlVmVyc2lvblpEVENvbXBpbGVyXxAPRFRQbGF0Zm9ybUJ1aWxkXkRUUGxhdGZvcm1OYW1lXxARRFRQbGF0Zm9ybVZlcnNpb25aRFRTREtCdWlsZFlEVFNES05hbWVXRFRYY29kZVxEVFhjb2RlQnVpbGRfEBBNaW5pbXVtT1NWZXJzaW9uXlVJRGV2aWNlRmFtaWx5VjI2QTQyOFdFbmdsaXNoVmxpYkVHTF8QGW9yZy53ZWZ0Lm1wdi5hbmdsZS5saWJFR0xTNi4wVEZNV0tUPz8/P6EcXxAPaVBob25lU2ltdWxhdG9yUzEuMF8QImNvbS5hcHBsZS5jb21waWxlcnMubGx2bS5jbGFuZy4xXzBQXxAPaXBob25lc2ltdWxhdG9yVDI3LjBWMjRBNDMwXxATaXBob25lc2ltdWxhdG9yMjcuMFQyNzAwVzI3QTI2NmFUMTYuMKIoKRABEAIACAAxAEcAYwB4AI0ArQDDANcA9AEGAREBIwEyAUYBUQFbAWMBcAGDAZIBmQGhAagBxAHIAc0B0gHUAeYB6gIPAhACIgInAi4CRAJJAlECVgJZAlsAAAAAAAACAQAAAAAAAAAqAAAAAAAAAAAAAAAAAAACXQ=="
+    },
+    "libEGL.xcframework/ios-arm64-simulator/libEGL.framework/libEGL": {
+      "sha256": "5e51777a7e133cdc85eeaf45a239cd76454be32032f124f49b294a3e05f5971a",
+      "angle_path": "out/weft-simulator/libEGL.framework/libEGL"
+    },
+    "libGLESv2.xcframework/Info.plist": {
+      "sha256": "71744151072f410f1c295d41aa400958d7265f52c7d2be814108140bcb9c87f6",
+      "metadata_base64": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPCFET0NUWVBFIHBsaXN0IFBVQkxJQyAiLS8vQXBwbGUvL0RURCBQTElTVCAxLjAvL0VOIiAiaHR0cDovL3d3dy5hcHBsZS5jb20vRFREcy9Qcm9wZXJ0eUxpc3QtMS4wLmR0ZCI+CjxwbGlzdCB2ZXJzaW9uPSIxLjAiPgo8ZGljdD4KCTxrZXk+QXZhaWxhYmxlTGlicmFyaWVzPC9rZXk+Cgk8YXJyYXk+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkdMRVN2Mi5mcmFtZXdvcmsvbGliR0xFU3YyPC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeUlkZW50aWZpZXI8L2tleT4KCQkJPHN0cmluZz5pb3MtYXJtNjQtc2ltdWxhdG9yPC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeVBhdGg8L2tleT4KCQkJPHN0cmluZz5saWJHTEVTdjIuZnJhbWV3b3JrPC9zdHJpbmc+CgkJCTxrZXk+U3VwcG9ydGVkQXJjaGl0ZWN0dXJlczwva2V5PgoJCQk8YXJyYXk+CgkJCQk8c3RyaW5nPmFybTY0PC9zdHJpbmc+CgkJCTwvYXJyYXk+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm08L2tleT4KCQkJPHN0cmluZz5pb3M8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybVZhcmlhbnQ8L2tleT4KCQkJPHN0cmluZz5zaW11bGF0b3I8L3N0cmluZz4KCQk8L2RpY3Q+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYkdMRVN2Mi5mcmFtZXdvcmsvVmVyc2lvbnMvQS9saWJHTEVTdjI8L3N0cmluZz4KCQkJPGtleT5MaWJyYXJ5SWRlbnRpZmllcjwva2V5PgoJCQk8c3RyaW5nPmlvcy1hcm02NC1tYWNjYXRhbHlzdDwvc3RyaW5nPgoJCQk8a2V5PkxpYnJhcnlQYXRoPC9rZXk+CgkJCTxzdHJpbmc+bGliR0xFU3YyLmZyYW1ld29yazwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZEFyY2hpdGVjdHVyZXM8L2tleT4KCQkJPGFycmF5PgoJCQkJPHN0cmluZz5hcm02NDwvc3RyaW5nPgoJCQk8L2FycmF5PgoJCQk8a2V5PlN1cHBvcnRlZFBsYXRmb3JtPC9rZXk+CgkJCTxzdHJpbmc+aW9zPC9zdHJpbmc+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm1WYXJpYW50PC9rZXk+CgkJCTxzdHJpbmc+bWFjY2F0YWx5c3Q8L3N0cmluZz4KCQk8L2RpY3Q+Cgk8L2FycmF5PgoJPGtleT5DRkJ1bmRsZVBhY2thZ2VUeXBlPC9rZXk+Cgk8c3RyaW5nPlhGV0s8L3N0cmluZz4KCTxrZXk+WENGcmFtZXdvcmtGb3JtYXRWZXJzaW9uPC9rZXk+Cgk8c3RyaW5nPjEuMDwvc3RyaW5nPgo8L2RpY3Q+CjwvcGxpc3Q+Cg=="
+    },
+    "libGLESv2.xcframework/ios-arm64-maccatalyst/libGLESv2.framework/Versions/A/Resources/Info.plist": {
+      "sha256": "efc8aaa1f6224c71ac59250ad05797ae1e7a081deb3d2902c71bbba6f6da7066",
+      "metadata_base64": "YnBsaXN0MDDfEBMBAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhsdHh8gIR8iIyQlJl8QE0J1aWxkTWFjaGluZU9TQnVpbGRfEBlDRkJ1bmRsZURldmVsb3BtZW50UmVnaW9uXxASQ0ZCdW5kbGVFeGVjdXRhYmxlXxASQ0ZCdW5kbGVJZGVudGlmaWVyXxAdQ0ZCdW5kbGVJbmZvRGljdGlvbmFyeVZlcnNpb25fEBNDRkJ1bmRsZVBhY2thZ2VUeXBlXxARQ0ZCdW5kbGVTaWduYXR1cmVfEBpDRkJ1bmRsZVN1cHBvcnRlZFBsYXRmb3Jtc18QD0NGQnVuZGxlVmVyc2lvblpEVENvbXBpbGVyXxAPRFRQbGF0Zm9ybUJ1aWxkXkRUUGxhdGZvcm1OYW1lXxARRFRQbGF0Zm9ybVZlcnNpb25aRFRTREtCdWlsZFlEVFNES05hbWVXRFRYY29kZVxEVFhjb2RlQnVpbGRfEBBNaW5pbXVtT1NWZXJzaW9uXlVJRGV2aWNlRmFtaWx5VjI2QTQyOFdFbmdsaXNoWWxpYkdMRVN2Ml8QHG9yZy53ZWZ0Lm1wdi5hbmdsZS5saWJHTEVTdjJTNi4wVEZNV0tUPz8/P6EcVk1hY09TWFMxLjBfECJjb20uYXBwbGUuY29tcGlsZXJzLmxsdm0uY2xhbmcuMV8wVjI2QTQyNVZtYWNvc3hUMjcuMFptYWNvc3gyNy4wVDI3MDBXMjdBMjY2YVQxNi4woicoEAEQAgAIADEARwBjAHgAjQCtAMMA1wD0AQYBEQEjATIBRgFRAVsBYwFwAYMBkgGZAaEBqwHKAc4B0wHYAdoB4QHlAgoCEQIYAh0CKAItAjUCOgI9Aj8AAAAAAAACAQAAAAAAAAApAAAAAAAAAAAAAAAAAAACQQ=="
+    },
+    "libGLESv2.xcframework/ios-arm64-maccatalyst/libGLESv2.framework/Versions/A/libGLESv2": {
+      "sha256": "b2dbccff83d78db2d32b939c89537b30955032512cf6facbe7027a236a846c8d",
+      "angle_path": "out/weft-catalyst/libGLESv2.framework/Versions/A/libGLESv2"
+    },
+    "libGLESv2.xcframework/ios-arm64-simulator/libGLESv2.framework/Info.plist": {
+      "sha256": "147a79ae87fa4e6ac52f715dc5a8826e186f68b214feea296b07ff319291109c",
+      "metadata_base64": "YnBsaXN0MDDfEBMBAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhsdHh8gISIjJCUmJ18QE0J1aWxkTWFjaGluZU9TQnVpbGRfEBlDRkJ1bmRsZURldmVsb3BtZW50UmVnaW9uXxASQ0ZCdW5kbGVFeGVjdXRhYmxlXxASQ0ZCdW5kbGVJZGVudGlmaWVyXxAdQ0ZCdW5kbGVJbmZvRGljdGlvbmFyeVZlcnNpb25fEBNDRkJ1bmRsZVBhY2thZ2VUeXBlXxARQ0ZCdW5kbGVTaWduYXR1cmVfEBpDRkJ1bmRsZVN1cHBvcnRlZFBsYXRmb3Jtc18QD0NGQnVuZGxlVmVyc2lvblpEVENvbXBpbGVyXxAPRFRQbGF0Zm9ybUJ1aWxkXkRUUGxhdGZvcm1OYW1lXxARRFRQbGF0Zm9ybVZlcnNpb25aRFRTREtCdWlsZFlEVFNES05hbWVXRFRYY29kZVxEVFhjb2RlQnVpbGRfEBBNaW5pbXVtT1NWZXJzaW9uXlVJRGV2aWNlRmFtaWx5VjI2QTQyOFdFbmdsaXNoWWxpYkdMRVN2Ml8QHG9yZy53ZWZ0Lm1wdi5hbmdsZS5saWJHTEVTdjJTNi4wVEZNV0tUPz8/P6EcXxAPaVBob25lU2ltdWxhdG9yUzEuMF8QImNvbS5hcHBsZS5jb21waWxlcnMubGx2bS5jbGFuZy4xXzBQXxAPaXBob25lc2ltdWxhdG9yVDI3LjBWMjRBNDMwXxATaXBob25lc2ltdWxhdG9yMjcuMFQyNzAwVzI3QTI2NmFUMTYuMKIoKRABEAIACAAxAEcAYwB4AI0ArQDDANcA9AEGAREBIwEyAUYBUQFbAWMBcAGDAZIBmQGhAasBygHOAdMB2AHaAewB8AIVAhYCKAItAjQCSgJPAlcCXAJfAmEAAAAAAAACAQAAAAAAAAAqAAAAAAAAAAAAAAAAAAACYw=="
+    },
+    "libGLESv2.xcframework/ios-arm64-simulator/libGLESv2.framework/libGLESv2": {
+      "sha256": "c8ad748d18eba45d48d2fb45ca77432ffef0086830935a8f796b736a6d2a3301",
+      "angle_path": "out/weft-simulator/libGLESv2.framework/libGLESv2"
+    },
+    "nettle.xcframework/Info.plist": {
+      "sha256": "5168c657d22e293da6302764d41caf24ea8578843c5e2180f4efe4a8ff9c4900",
+      "metadata_base64": "PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz4KPCFET0NUWVBFIHBsaXN0IFBVQkxJQyAiLS8vQXBwbGUvL0RURCBQTElTVCAxLjAvL0VOIiAiaHR0cDovL3d3dy5hcHBsZS5jb20vRFREcy9Qcm9wZXJ0eUxpc3QtMS4wLmR0ZCI+CjxwbGlzdCB2ZXJzaW9uPSIxLjAiPgo8ZGljdD4KCTxrZXk+QXZhaWxhYmxlTGlicmFyaWVzPC9rZXk+Cgk8YXJyYXk+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYm5ldHRsZS5hPC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeUlkZW50aWZpZXI8L2tleT4KCQkJPHN0cmluZz5pb3MtYXJtNjRfeDg2XzY0LXNpbXVsYXRvcjwvc3RyaW5nPgoJCQk8a2V5PkxpYnJhcnlQYXRoPC9rZXk+CgkJCTxzdHJpbmc+bGlibmV0dGxlLmE8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRBcmNoaXRlY3R1cmVzPC9rZXk+CgkJCTxhcnJheT4KCQkJCTxzdHJpbmc+YXJtNjQ8L3N0cmluZz4KCQkJCTxzdHJpbmc+eDg2XzY0PC9zdHJpbmc+CgkJCTwvYXJyYXk+CgkJCTxrZXk+U3VwcG9ydGVkUGxhdGZvcm08L2tleT4KCQkJPHN0cmluZz5pb3M8L3N0cmluZz4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybVZhcmlhbnQ8L2tleT4KCQkJPHN0cmluZz5zaW11bGF0b3I8L3N0cmluZz4KCQk8L2RpY3Q+CgkJPGRpY3Q+CgkJCTxrZXk+QmluYXJ5UGF0aDwva2V5PgoJCQk8c3RyaW5nPmxpYm5ldHRsZS5hPC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeUlkZW50aWZpZXI8L2tleT4KCQkJPHN0cmluZz5pb3MtYXJtNjRfeDg2XzY0LW1hY2NhdGFseXN0PC9zdHJpbmc+CgkJCTxrZXk+TGlicmFyeVBhdGg8L2tleT4KCQkJPHN0cmluZz5saWJuZXR0bGUuYTwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZEFyY2hpdGVjdHVyZXM8L2tleT4KCQkJPGFycmF5PgoJCQkJPHN0cmluZz5hcm02NDwvc3RyaW5nPgoJCQkJPHN0cmluZz54ODZfNjQ8L3N0cmluZz4KCQkJPC9hcnJheT4KCQkJPGtleT5TdXBwb3J0ZWRQbGF0Zm9ybTwva2V5PgoJCQk8c3RyaW5nPmlvczwvc3RyaW5nPgoJCQk8a2V5PlN1cHBvcnRlZFBsYXRmb3JtVmFyaWFudDwva2V5PgoJCQk8c3RyaW5nPm1hY2NhdGFseXN0PC9zdHJpbmc+CgkJPC9kaWN0PgoJPC9hcnJheT4KCTxrZXk+Q0ZCdW5kbGVQYWNrYWdlVHlwZTwva2V5PgoJPHN0cmluZz5YRldLPC9zdHJpbmc+Cgk8a2V5PlhDRnJhbWV3b3JrRm9ybWF0VmVyc2lvbjwva2V5PgoJPHN0cmluZz4xLjA8L3N0cmluZz4KPC9kaWN0Pgo8L3BsaXN0Pgo="
+    },
+    "nettle.xcframework/ios-arm64_x86_64-maccatalyst/libnettle.a": {
+      "sha256": "490fae154c0107457b07a3b2f571a99eba5f0202be99aa0d129db42f5a559c9e",
+      "archive": "nettle.xcframework.zip",
+      "member": "nettle.xcframework/ios-arm64_x86_64-maccatalyst/nettle.framework/nettle"
+    },
+    "nettle.xcframework/ios-arm64_x86_64-simulator/libnettle.a": {
+      "sha256": "8fa6b89a312d6ace480353f74f008464bf44ce38964f43ea591b70783a42fe9e",
+      "archive": "nettle.xcframework.zip",
+      "member": "nettle.xcframework/ios-arm64_x86_64-simulator/nettle.framework/nettle"
+    }
+  },
+  "symlinks": {
+    "libEGL.xcframework/ios-arm64-maccatalyst/libEGL.framework/Resources": "Versions/Current/Resources",
+    "libEGL.xcframework/ios-arm64-maccatalyst/libEGL.framework/Versions/Current": "A",
+    "libEGL.xcframework/ios-arm64-maccatalyst/libEGL.framework/libEGL": "Versions/Current/libEGL",
+    "libGLESv2.xcframework/ios-arm64-maccatalyst/libGLESv2.framework/Resources": "Versions/Current/Resources",
+    "libGLESv2.xcframework/ios-arm64-maccatalyst/libGLESv2.framework/Versions/Current": "A",
+    "libGLESv2.xcframework/ios-arm64-maccatalyst/libGLESv2.framework/libGLESv2": "Versions/Current/libGLESv2"
+  }
+}

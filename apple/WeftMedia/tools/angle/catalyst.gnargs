@@ -1,0 +1,29 @@
+target_os = "ios"
+target_cpu = "arm64"
+target_environment = "catalyst"
+ios_enable_code_signing = false
+ios_deployment_target = "16.0"
+ios_app_bundle_id_prefix = "org.weft.mpv.angle"
+is_debug = false
+is_component_build = false
+symbol_level = 1
+use_remoteexec = false
+use_siso = false
+use_system_xcode = true
+enable_rust = false
+enable_rust_cxx = false
+angle_enable_metal = true
+angle_enable_vulkan = false
+angle_enable_gl_desktop_backend = false
+angle_enable_gl = false
+angle_enable_wgpu = false
+angle_enable_cl = false
+angle_enable_null = false
+angle_enable_swiftshader = false
+angle_has_frame_capture = false
+angle_build_tests = false
+build_angle_deqp_tests = false
+treat_warnings_as_errors = false
+
+# Match the installed Xcode 27 SDK TAPI target vocabulary.
+use_lld = false

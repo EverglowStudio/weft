@@ -118,7 +118,9 @@ mod native {
                 // This is exactly M08's MediaSession input contract. Opening it
                 // is not an image probe, platform decoder, or presentation test.
                 let page_media = MediaSession::open(source)?;
-                page_media.close().await?;
+                if let Some(error) = page_media.close().await?.first_error {
+                    return Err(error.into());
+                }
                 let hit = session.read_page(page.id.clone(), WorkPriority::Visible)?.wait().await?;
                 pages.push(json!({"rank": rank, "entry": page.id.entry, "name": page.name,
                     "encoded_bytes": encoded_bytes, "sha256": digest, "page_source": format!("{page_identity:?}"),

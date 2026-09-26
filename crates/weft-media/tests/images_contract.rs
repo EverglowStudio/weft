@@ -1,5 +1,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 //! Planning/lifetime contracts. No synthetic receipt is image decode/paint evidence.
+mod support;
+
 use std::sync::Arc;
 use weft_media::{images::*, *};
 
@@ -375,4 +377,37 @@ async fn input_and_probe_allocations_remain_charged_until_disposal() {
     close.await.unwrap();
     assert_eq!(media.snapshot().budget.compressed_bytes, 0);
     assert_eq!(media.snapshot().budget.decoded_bytes, 0);
+}
+
+#[tokio::test]
+async fn image_close_projects_media_report_failure_and_keeps_the_full_report() {
+    for read_error in [None, Some(MediaError::Io)] {
+        let mut fixture = support::TestSource::new(1);
+        fixture.read_error = read_error.clone();
+        fixture.close_error = Some(MediaError::Integrity);
+        let source = Arc::new(fixture);
+        let media = source.session();
+        let image = ImageSession::open(media.clone()).unwrap();
+        if let Some(error) = &read_error {
+            let read = media.read_at(1, 0, 4, WorkPriority::Visible).unwrap();
+            assert_eq!(read.wait().await.err(), Some(error.clone()));
+        }
+        let expected = MediaCloseResult {
+            first_error: Some(read_error.clone().unwrap_or(MediaError::Integrity)),
+            cleanup_errors: if read_error.is_some() {
+                vec![MediaError::Integrity]
+            } else {
+                vec![]
+            },
+            omitted_cleanup_errors: 0,
+        };
+        let scalar = Err(expected.first_error.clone().unwrap());
+        assert_eq!(image.close().await, scalar);
+        assert_eq!(image.close().await, scalar);
+        assert_eq!(image.snapshot().close_error, expected.first_error);
+        assert!(image.snapshot().close_complete);
+        assert_eq!(media.close().await, Ok(expected.clone()));
+        assert_eq!(media.snapshot().close_result, Some(expected));
+        assert_eq!(source.closes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 }

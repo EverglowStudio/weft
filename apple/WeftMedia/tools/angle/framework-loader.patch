@@ -1,0 +1,15 @@
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -1605,4 +1605,8 @@
+-    deps = [
+-      ":angle_common",
+-      ":libEGL_egl_loader",
+-    ]
++    deps = [ ":angle_common" ]
++    if (is_ios) {
++      # App frameworks use the already-linked GLES entry points. The generic
++      # dlopen loader assumes a flat executable-relative library layout.
++      deps += [ ":${invoker.gles_library}" ]
++    } else {
++      deps += [ ":libEGL_egl_loader" ]
++    }

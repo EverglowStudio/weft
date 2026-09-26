@@ -316,8 +316,14 @@ async fn native_directory_payloads_preserve_ordinals_cost_and_close() {
         member.size + PAGE_SCRATCH
     );
     drop(retained);
-    bounded(closing).await.unwrap().unwrap();
-    bounded(shared.media.close()).await.unwrap();
+    assert_eq!(
+        bounded(closing).await.unwrap(),
+        Ok(MediaCloseResult::default())
+    );
+    assert_eq!(
+        bounded(shared.media.close()).await,
+        Ok(MediaCloseResult::default())
+    );
     assert_eq!(source.closes.load(Ordering::SeqCst), 1);
     assert_eq!(shared.media.snapshot().phase, MediaPhase::Closed);
     assert_eq!(shared.media.snapshot().budget, BudgetUsage::default());
@@ -369,8 +375,14 @@ async fn native_directory_cancellation_retains_real_input_until_drain() {
     );
     assert_eq!(source.closes.load(Ordering::SeqCst), 0);
     source.resume.add_permits(1);
-    bounded(closing).await.unwrap().unwrap();
-    bounded(shared.media.close()).await.unwrap();
+    assert_eq!(
+        bounded(closing).await.unwrap(),
+        Ok(MediaCloseResult::default())
+    );
+    assert_eq!(
+        bounded(shared.media.close()).await,
+        Ok(MediaCloseResult::default())
+    );
     assert_eq!(source.closes.load(Ordering::SeqCst), 1);
     assert_eq!(source.paused_bytes.load(Ordering::SeqCst), 0);
     assert_eq!(shared.media.snapshot().phase, MediaPhase::Closed);

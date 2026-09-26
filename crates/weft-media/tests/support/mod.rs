@@ -159,6 +159,13 @@ pub fn report(
 
 pub async fn close_backend(session: &MediaSession) {
     let request = session.command(MediaCommand::Close).unwrap();
-    report(session, &request, BackendEvent::Closed { result: Ok(()) }).unwrap();
-    session.close().await.unwrap();
+    report(
+        session,
+        &request,
+        BackendEvent::Closed {
+            result: MediaCloseResult::default(),
+        },
+    )
+    .unwrap();
+    assert_eq!(session.close().await, Ok(MediaCloseResult::default()));
 }

@@ -1,0 +1,85 @@
+#import <Foundation/Foundation.h>
+#import <QuartzCore/CAMetalLayer.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+/// Internal native transport. These callbacks never call an mpv API.
+@protocol WFTMPVStream <NSObject>
+- (int64_t)readInto:(void *)buffer capacity:(uint64_t)capacity NS_SWIFT_NAME(read(into:capacity:));
+- (int64_t)seekTo:(int64_t)offset NS_SWIFT_NAME(seek(to:));
+- (int64_t)streamSize;
+- (void)cancel;
+- (void)close;
+@end
+
+@protocol WFTMPVStreamProvider <NSObject>
+- (nullable id<WFTMPVStream>)openToken:(NSString *)token NS_SWIFT_NAME(open(token:));
+@end
+
+/// Atomic sticky cancellation; cancel returns YES only for the first transition.
+@interface WFTMPVCancelFlag : NSObject
+@property(nonatomic, readonly) BOOL cancelled;
+- (BOOL)cancel;
+@end
+
+@interface WFTMPVTrack : NSObject
+@property(nonatomic, readonly, copy) NSString *identifier;
+@property(nonatomic, readonly, copy) NSString *kind;
+@property(nonatomic, readonly, copy) NSString *label;
+@end
+
+/// Immutable, copied values; no mpv event/node storage escapes its owning queue.
+@interface WFTMPVSnapshot : NSObject
+@property(nonatomic, readonly) uint64_t generation;
+@property(nonatomic, readonly) uint64_t sequence;
+@property(nonatomic, readonly) BOOL loaded;
+@property(nonatomic, readonly) BOOL restarted;
+@property(nonatomic, readonly) BOOL paused;
+@property(nonatomic, readonly) BOOL buffering;
+@property(nonatomic, readonly) BOOL ended;
+@property(nonatomic, readonly) uint64_t positionMicroseconds;
+@property(nonatomic, readonly, strong, nullable) NSNumber *durationMicroseconds;
+@property(nonatomic, readonly) double rate;
+@property(nonatomic, readonly) uint64_t renderedFrames;
+@property(nonatomic, readonly) int failure;
+@property(nonatomic, readonly) BOOL streamFailure;
+@property(nonatomic, readonly, copy) NSString *container;
+@property(nonatomic, readonly, copy, nullable) NSString *videoCodec;
+@property(nonatomic, readonly, copy, nullable) NSString *audioCodec;
+@property(nonatomic, readonly, copy) NSArray<WFTMPVTrack *> *tracks;
+@property(nonatomic, readonly, copy, nullable) NSString *audioTrack;
+@property(nonatomic, readonly, copy, nullable) NSString *subtitleTrack;
+@end
+
+@interface WFTMPVCloseReport : NSObject
+@property(nonatomic, readonly) BOOL drained;
+@property(nonatomic, readonly) BOOL terminated;
+@property(nonatomic, readonly) int failure;
+@property(nonatomic, readonly) uint64_t failureGeneration;
+@property(nonatomic, readonly) BOOL streamFailure;
+/// Fixed native cleanup steps, in execution order. Values are native error codes.
+@property(nonatomic, readonly, copy) NSArray<NSNumber *> *errors;
+@end
+
+/// One mpv core. Control/events and rendering use independent serial queues.
+/// Completion/observation blocks run off MainActor and must only enqueue work.
+@interface WFTMPVNative : NSObject
+- (instancetype)initWithLayer:(CAMetalLayer *)layer
+                     provider:(id<WFTMPVStreamProvider>)provider
+                  observation:(void (^)(WFTMPVSnapshot *snapshot))observation
+    NS_SWIFT_NAME(init(layer:provider:observation:));
+- (void)startWithCompletion:(void (^)(int status))completion NS_SWIFT_NAME(start(completion:));
+- (void)applyToken:(NSString *)token
+        generation:(uint64_t)generation
+          sequence:(uint64_t)sequence
+           playing:(BOOL)playing
+          position:(nullable NSNumber *)position
+              rate:(double)rate
+             audio:(nullable NSString *)audio
+          subtitle:(nullable NSString *)subtitle
+        completion:(void (^)(int status))completion
+    NS_SWIFT_NAME(apply(token:generation:sequence:playing:position:rate:audio:subtitle:completion:));
+- (void)closeWithCompletion:(void (^)(WFTMPVCloseReport *report))completion NS_SWIFT_NAME(close(completion:));
+@end
+
+NS_ASSUME_NONNULL_END

@@ -268,12 +268,15 @@ async fn representation_is_explicit_and_invalid_lineage_releases_the_adopted_rea
     assert_eq!(buffer.bytes(), Err(MediaError::Closed));
     assert_eq!(fixture.files.pin_count(&derived.hash).unwrap(), 1);
     drop(buffer);
-    tokio::time::timeout(DEADLINE, closing)
-        .await
-        .unwrap()
-        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(DEADLINE, closing).await.unwrap(),
+        Ok(MediaCloseResult::default())
+    );
     assert_eq!(session.snapshot().phase, MediaPhase::Closed);
-    assert_eq!(session.snapshot().close_result, Some(Ok(())));
+    assert_eq!(
+        session.snapshot().close_result,
+        Some(MediaCloseResult::default())
+    );
     assert_eq!(session.snapshot().source, descriptor);
     assert_eq!(session.snapshot().budget.compressed_bytes, 0);
     assert_eq!(session.snapshot().budget.resources, 0);
@@ -447,10 +450,10 @@ async fn authenticated_remote_ranges_stay_pinned_and_media_buffers_hold_the_sess
     assert!(poll!(closing.as_mut()).is_pending());
     assert_eq!(buffer.bytes(), Err(MediaError::Closed));
     drop(buffer);
-    tokio::time::timeout(DEADLINE, closing)
-        .await
-        .unwrap()
-        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(DEADLINE, closing).await.unwrap(),
+        Ok(MediaCloseResult::default())
+    );
     assert_eq!(session.snapshot().budget.compressed_bytes, 0);
     assert_eq!(session.snapshot().budget.resources, 0);
     close(source.as_ref(), &cache).await;

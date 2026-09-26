@@ -16,12 +16,12 @@
 
 - (NSUInteger)count { return _data.length; }
 
-- (NSData *)prefix:(NSUInteger)maximumCount {
-    return [_data subdataWithRange:NSMakeRange(0, MIN(maximumCount, _data.length))];
-}
-
-- (void)respondTo:(AVAssetResourceLoadingDataRequest *)request {
-    [request respondWithData:_data];
+- (BOOL)copyTo:(void *)destination capacity:(NSUInteger)capacity count:(NSUInteger)count {
+    if (!destination || count == 0 || count > 256 * 1024 || count > capacity || count > _data.length) {
+        return NO;
+    }
+    [_data getBytes:destination length:count];
+    return YES;
 }
 
 @end

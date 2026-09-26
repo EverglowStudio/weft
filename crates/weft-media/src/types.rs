@@ -245,8 +245,9 @@ pub enum BackendEvent {
         error: MediaError,
     },
     /// Report only after decoder, audio, surfaces and callbacks have drained.
+    /// Include only failures not already reported to this session.
     Closed {
-        result: MediaResult<()>,
+        result: MediaCloseResult,
     },
 }
 
@@ -274,7 +275,32 @@ pub struct MediaState {
     pub source_renewals: u64,
     pub budget: BudgetUsage,
     pub error: Option<MediaError>,
-    pub close_result: Option<MediaResult<()>>,
+    pub close_result: Option<MediaCloseResult>,
+}
+
+pub const MAX_MEDIA_CLEANUP_ERRORS: usize = 16;
+
+/// Retained failures in this owner's collection order. Equal error values from
+/// distinct operations are preserved. Omission never stops actual cleanup.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MediaCloseResult {
+    pub first_error: Option<MediaError>,
+    /// At most MAX_MEDIA_CLEANUP_ERRORS subsequent failures, in collection order.
+    pub cleanup_errors: Vec<MediaError>,
+    /// Saturating count of omitted subsequent failures; u32::MAX is a lower bound.
+    pub omitted_cleanup_errors: u32,
+}
+
+impl MediaCloseResult {
+    pub(crate) fn validate(&self) -> MediaResult<()> {
+        if self.cleanup_errors.len() > MAX_MEDIA_CLEANUP_ERRORS
+            || (self.first_error.is_none()
+                && (!self.cleanup_errors.is_empty() || self.omitted_cleanup_errors != 0))
+        {
+            return Err(MediaError::InvalidInput);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]

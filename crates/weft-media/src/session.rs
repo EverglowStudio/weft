@@ -28,7 +28,7 @@ pub(crate) struct Core {
     pub(crate) backend_attached: bool,
     pub(crate) backend_released: bool,
     pub(crate) close_started: bool,
-    pub(crate) failure: Option<MediaError>,
+    pub(crate) close_report: MediaCloseResult,
 }
 
 pub(crate) struct ActiveWork {
@@ -87,7 +87,7 @@ impl MediaSession {
                     backend_attached: false,
                     backend_released: true,
                     close_started: false,
-                    failure: None,
+                    close_report: MediaCloseResult::default(),
                 }),
                 states,
                 requests,
@@ -168,12 +168,14 @@ impl MediaSession {
 
     /// Cancel and drain; calling this again returns the same retained close result.
     /// Dropping this wait does not abandon cleanup or refund outstanding resources.
-    pub async fn close(&self) -> MediaResult<()> {
+    /// Ok delivers the report, including media and cleanup failures. Err only
+    /// means this observer could not receive the retained report.
+    pub async fn close(&self) -> MediaResult<MediaCloseResult> {
         self.start_close();
         let mut states = self.shared.states.subscribe();
         loop {
             if let Some(result) = states.borrow_and_update().close_result.clone() {
-                return result;
+                return Ok(result);
             }
             states.changed().await.map_err(|_| MediaError::Worker)?;
         }
@@ -221,7 +223,7 @@ impl MediaSession {
             if let Err(error) = result {
                 core.record_error(error);
             }
-            core.state.close_result = Some(core.failure.clone().map_or(Ok(()), Err));
+            core.state.close_result = Some(core.close_report.clone());
             core.state.phase = MediaPhase::Closed;
             shared.publish(&mut core);
         });
@@ -298,7 +300,7 @@ impl Core {
         if self.close_started {
             return Err(MediaError::Closed);
         }
-        if let Some(error) = &self.failure {
+        if let Some(error) = &self.close_report.first_error {
             return Err(error.clone());
         }
         if self.state.phase == MediaPhase::Unsupported {
@@ -323,10 +325,26 @@ impl Core {
     }
 
     pub(crate) fn record_error(&mut self, error: MediaError) {
-        if self.failure.is_none() {
+        if self.close_report.first_error.is_none() {
             self.state.error = Some(error.clone());
-            self.failure = Some(error);
+            self.close_report.first_error = Some(error);
+        } else if self.close_report.cleanup_errors.len() < MAX_MEDIA_CLEANUP_ERRORS {
+            self.close_report.cleanup_errors.push(error);
+        } else {
+            self.close_report.omitted_cleanup_errors =
+                self.close_report.omitted_cleanup_errors.saturating_add(1);
         }
+    }
+
+    /// The backend report has been validated before entering the accumulator.
+    pub(crate) fn record_close_result(&mut self, result: MediaCloseResult) {
+        for error in result.first_error.into_iter().chain(result.cleanup_errors) {
+            self.record_error(error);
+        }
+        self.close_report.omitted_cleanup_errors = self
+            .close_report
+            .omitted_cleanup_errors
+            .saturating_add(result.omitted_cleanup_errors);
     }
 }
 

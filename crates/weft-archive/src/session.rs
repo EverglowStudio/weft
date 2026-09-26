@@ -371,7 +371,11 @@ impl ArchiveSession {
     /// page sources/buffers. Close image sessions and release those handles first.
     pub async fn close(&self) -> ArchiveResult<()> {
         self.shared.begin_close();
-        self.shared.media.close().await?;
+        // Archive close remains a scalar projection; media retains the full report.
+        let report = self.shared.media.close().await?;
+        if let Some(error) = report.first_error {
+            return Err(error.into());
+        }
         match self.shared.lock().cleanup_error.clone() {
             Some(error) => Err(error),
             None => Ok(()),
@@ -480,7 +484,12 @@ impl Shared {
             .read_at(self.source_generation, offset, count, priority)?;
         let result = tokio::select! {
             result = task.wait() => result?,
-            _ = cancel.cancelled() => return Err(MediaError::Cancelled.into()),
+            _ = cancel.cancelled() => {
+                // A source failure cancels this page lease before delivering its read result.
+                // Preserve the recorded first error; ordinary cancellation stays Cancelled.
+                let error = self.media.snapshot().error.unwrap_or(MediaError::Cancelled);
+                return Err(error.into());
+            },
         };
         self.check(generation, cancel)?;
         Ok(result)

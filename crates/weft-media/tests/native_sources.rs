@@ -61,11 +61,11 @@ async fn real_cas_multiblock_read_retains_pin_and_budget_until_close_drains() {
     assert!(matches!(buffer.bytes(), Err(MediaError::Closed)));
     assert_eq!(store.pin_count(&manifest.hash).unwrap(), 1);
     drop(buffer);
-    session.close().await.unwrap();
+    assert_eq!(session.close().await, Ok(MediaCloseResult::default()));
     assert_eq!(store.pin_count(&manifest.hash).unwrap(), 0);
     assert_eq!(session.snapshot().budget.compressed_bytes, 0);
     assert_eq!(session.snapshot().budget.resources, 0);
-    session.close().await.unwrap();
+    assert_eq!(session.close().await, Ok(MediaCloseResult::default()));
 }
 
 #[tokio::test]
@@ -95,7 +95,7 @@ async fn cas_descriptor_stays_pinned_when_the_path_is_replaced() {
         .unwrap();
     assert_eq!(bytes.bytes().unwrap(), b"original pinned bytes");
     drop(bytes);
-    session.close().await.unwrap();
+    assert_eq!(session.close().await, Ok(MediaCloseResult::default()));
 }
 
 #[tokio::test]
@@ -136,7 +136,13 @@ async fn real_cas_corruption_fails_the_requested_chunk_and_close_retains_error()
         Err(MediaError::Integrity)
     ));
     assert_eq!(session.snapshot().error, Some(MediaError::Integrity));
-    assert_eq!(session.close().await, Err(MediaError::Integrity));
+    assert_eq!(
+        session.close().await,
+        Ok(MediaCloseResult {
+            first_error: Some(MediaError::Integrity),
+            ..MediaCloseResult::default()
+        })
+    );
     assert_eq!(store.pin_count(&manifest.hash).unwrap(), 0);
 }
 
@@ -171,7 +177,13 @@ async fn ordinary_local_source_has_a_version_and_replacement_invalidates_it() {
     ));
     assert_eq!(old.bytes(), Err(MediaError::SourceChanged));
     drop(old);
-    assert_eq!(session.close().await, Err(MediaError::SourceChanged));
+    assert_eq!(
+        session.close().await,
+        Ok(MediaCloseResult {
+            first_error: Some(MediaError::SourceChanged),
+            ..MediaCloseResult::default()
+        })
+    );
 }
 
 #[cfg(unix)]
@@ -190,5 +202,11 @@ async fn local_in_place_size_change_is_not_served_under_the_old_version() {
             .await,
         Err(MediaError::SourceChanged)
     ));
-    assert_eq!(session.close().await, Err(MediaError::SourceChanged));
+    assert_eq!(
+        session.close().await,
+        Ok(MediaCloseResult {
+            first_error: Some(MediaError::SourceChanged),
+            ..MediaCloseResult::default()
+        })
+    );
 }

@@ -104,7 +104,10 @@ async fn m02_real_cbz_exact_members_including_invalid_image_payload() {
             *hash
         );
         drop(read);
-        bounded(page_media.close()).await.unwrap();
+        assert_eq!(
+            bounded(page_media.close()).await,
+            Ok(MediaCloseResult::default())
+        );
     }
     bounded(session.close()).await.unwrap();
 }
