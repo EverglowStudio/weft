@@ -442,3 +442,105 @@ async fn cancelled_context_code_pauses_without_failed_durable_result() {
     assert_unresolved(&h, &request).await;
     h.close(false).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pause_handle_joins_preparation_and_completion_then_resumes_exact_key() {
+    let mut h = Harness::open("normal", WAIT, SIZE * 4).await;
+    let armed = Arc::new(AtomicBool::new(false));
+    let notifying = Arc::new(Semaphore::new(0));
+    let notification_release = Arc::new(Semaphore::new(0));
+    install_completion(&mut h, {
+        let (armed, notifying, release) = (
+            armed.clone(),
+            notifying.clone(),
+            notification_release.clone(),
+        );
+        Arc::new(move || {
+            let (armed, notifying, release) = (armed.clone(), notifying.clone(), release.clone());
+            Box::pin(async move {
+                if armed.load(Ordering::SeqCst) {
+                    notifying.add_permits(1);
+                    release.acquire().await.unwrap().forget();
+                }
+                Ok(())
+            })
+        })
+    })
+    .await;
+    let request = h.request("a").await;
+    h.runtime.submit(request.clone()).await.unwrap();
+    armed.store(true, Ordering::SeqCst);
+    let prepared = Arc::new(Semaphore::new(0));
+    let cancelled = Arc::new(Semaphore::new(0));
+    let cleanup_release = Arc::new(Semaphore::new(0));
+    let prepare: ContextPreparation = {
+        let (prepared, cancelled, release) =
+            (prepared.clone(), cancelled.clone(), cleanup_release.clone());
+        Arc::new(move |_, stop| {
+            let (prepared, cancelled, release) =
+                (prepared.clone(), cancelled.clone(), release.clone());
+            Box::pin(async move {
+                prepared.add_permits(1);
+                stop.cancelled().await;
+                cancelled.add_permits(1);
+                release.acquire().await.unwrap().forget();
+                Ok(Vec::new())
+            })
+        })
+    };
+    let run = h
+        .runtime
+        .start_with_context(&request.key, h.plugin.clone(), prepare)
+        .await
+        .unwrap();
+    entered(&prepared).await;
+    let mut pause = Box::pin(run.pause_and_wait());
+    assert!(futures::poll!(&mut pause).is_pending());
+    entered(&cancelled).await;
+    assert!(futures::poll!(&mut pause).is_pending());
+    assert_unresolved(&h, &request).await;
+    drop(pause);
+    cleanup_release.add_permits(1);
+    entered(&notifying).await;
+    let paused = h
+        .runtime
+        .jobs()
+        .query(&request.key)
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
+    assert_eq!((paused.state, paused.attempt), (JobState::Paused, 1));
+    assert_eq!(paused.request, request);
+    assert!(paused.failure.is_none());
+    let mut wait = Box::pin(run.wait());
+    assert!(futures::poll!(&mut wait).is_pending());
+    drop(wait);
+    notification_release.add_permits(1);
+    assert!(matches!(
+        tokio::time::timeout(WAIT, run.wait()).await.unwrap(),
+        Err(Error::Cancelled)
+    ));
+    armed.store(false, Ordering::SeqCst);
+    let next = h
+        .runtime
+        .start(&request.key, h.plugin.clone(), Vec::new())
+        .await
+        .unwrap();
+    assert!(matches!(run.pause_and_wait().await, Err(Error::Cancelled)));
+    let completed = tokio::time::timeout(WAIT, next.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(completed.request, request);
+    assert_eq!(
+        (
+            completed.state,
+            completed.attempt,
+            completed.published_files
+        ),
+        (JobState::Completed, 2, 1)
+    );
+    assert_eq!(next.pause_and_wait().await.unwrap(), completed);
+    h.close(false).await;
+}

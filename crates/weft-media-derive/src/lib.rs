@@ -17,7 +17,9 @@ pub use error::{Error, Result};
 pub use image_request::image_request;
 pub use process::{ToolPaths, inspect_tools};
 pub use provider::{MediaDerive, WorkerConfig};
-pub use run::{DerivationOutcome, DerivationRun, ReadyDerivation, start, start_image};
+pub use run::{
+    DerivationOutcome, DerivationRun, ReadyDerivation, start, start_image, start_image_attempt,
+};
 pub use types::*;
 pub use video_probe::{VideoProbeRun, start_video_probe};
 

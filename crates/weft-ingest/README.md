@@ -246,3 +246,11 @@ for numeric correlation, live snapshots and host export, bounds/degradation,
 counter definitions, deliberately unwired scope and the real P09/UDS baseline
 driver. This optimization has not been built or measured by this worker; central
 before/after reports identify the actual source and binary for each sample.
+
+`RunHandle::pause_and_wait` signals only that exact owned attempt and waits for
+its existing completion, including provider/disk/SQL and completion observers.
+Claimed work follows the normal Paused path, queued work may remain Pending, and
+Completed publication is not reversed. A dropped pause observer never drops the
+work. A later start can resume the same durable key, while an old handle cannot
+stop the new attempt. `IngestRuntime::cancel_and_wait` remains the separate
+permanent job cancellation operation. Real cleanup failures remain errors.

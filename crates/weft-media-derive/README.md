@@ -487,3 +487,12 @@ three exact PostgreSQL contracts. This crate adds the real tool-to-Ready
 composition and explicit media/ingest stop cases; it does not duplicate that SQL
 pipeline or claim new PostgreSQL evidence. Product integration, NAS execution,
 mobile decoders and three-platform presentation remain outside this candidate.
+
+Interactive image callers use `start_image_attempt` when leaving a viewport or
+changing an image should stop only the current work. Its `cancel_and_wait` joins
+the same P12 attempt through provider, disk, SQL and completion-observer cleanup;
+a claimed job becomes Paused and a later explicit call resumes the same recipe
+and publication identity. Pending work can remain Pending; Completed receipts
+remain unchanged. Paused staging retains the existing bounded P12 recovery
+semantics. It does not restart automatically or revive a permanently Cancelled
+job. `start` and `start_image` keep their permanent cancellation contract.

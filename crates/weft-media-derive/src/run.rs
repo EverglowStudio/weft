@@ -70,7 +70,7 @@ pub fn start(
     config: WorkerConfig,
     executable: PathBuf,
 ) -> Result<DerivationRun> {
-    start_mode(runtime, submitted, config, executable, false)
+    start_mode(runtime, submitted, config, executable, false, false)
 }
 
 /// Run Thumbnail/Tile with real source and published-PNG facts, including reuse.
@@ -81,7 +81,20 @@ pub fn start_image(
     config: WorkerConfig,
     executable: PathBuf,
 ) -> Result<DerivationRun> {
-    start_mode(runtime, submitted, config, executable, true)
+    start_mode(runtime, submitted, config, executable, true, false)
+}
+
+/// Interactive image work: cancellation drains and pauses its exact P12 attempt
+/// instead of permanently cancelling the deterministic publication JobKey.
+/// A later explicit start may resume that same job. This does not revive an
+/// already Cancelled job, retry automatically or discard real cleanup failures.
+pub fn start_image_attempt(
+    runtime: Arc<IngestRuntime>,
+    submitted: SubmitJob,
+    config: WorkerConfig,
+    executable: PathBuf,
+) -> Result<DerivationRun> {
+    start_mode(runtime, submitted, config, executable, true, true)
 }
 
 fn start_mode(
@@ -90,6 +103,7 @@ fn start_mode(
     config: WorkerConfig,
     executable: PathBuf,
     image: bool,
+    pause_attempt: bool,
 ) -> Result<DerivationRun> {
     let request = DerivationRequest::parse(&submitted.source)?;
     if image && !request.operation.is_image() {
@@ -195,6 +209,7 @@ fn start_mode(
                 completed(&runtime, state, &submitted, request.clone(), true).await?
             } else {
                 let job = if stop.is_cancelled() {
+                    if pause_attempt { return Err(Error::Cancelled); }
                     cancelled_job = true;
                     let state = runtime.cancel_and_wait(&submitted.key).await?;
                     if state.state() != JobState::Completed { return Err(Error::Cancelled); }
@@ -203,10 +218,20 @@ fn start_mode(
                     let run = runtime.start(&submitted.key, plugin.clone(), Vec::new()).await?;
                     tokio::select! { biased;
                         _ = stop.cancelled() => {
-                            cancelled_job = true;
-                            let state = runtime.cancel_and_wait(&submitted.key).await?;
-                            if state.state() != JobState::Completed { return Err(Error::Cancelled); }
-                            state
+                            if pause_attempt {
+                                // Keep polling the same owned completion through
+                                // the existing pause transaction and all cleanup.
+                                match run.pause_and_wait().await {
+                                    Ok(job) if job.state == JobState::Completed => JobRecord::Full(Box::new(job)),
+                                    Ok(_) | Err(weft_ingest::Error::Cancelled) => return Err(Error::Cancelled),
+                                    Err(error) => return Err(error.into()),
+                                }
+                            } else {
+                                cancelled_job = true;
+                                let state = runtime.cancel_and_wait(&submitted.key).await?;
+                                if state.state() != JobState::Completed { return Err(Error::Cancelled); }
+                                state
+                            }
                         },
                         result = run.wait() => JobRecord::Full(Box::new(result?)),
                     }
@@ -238,7 +263,7 @@ fn start_mode(
             }
             Ok(outcome)
         }.await;
-        if image && submitted_job && result.is_err() && !cancelled_job {
+        if image && !pause_attempt && submitted_job && result.is_err() && !cancelled_job {
             let settled = runtime
                 .cancel_and_wait(&submitted.key)
                 .await

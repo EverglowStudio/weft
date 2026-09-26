@@ -324,6 +324,183 @@ fn assert_reaped(pid: u32) {
     );
 }
 
+async fn start_attempt(h: &Harness, request: &DerivationRequest) -> DerivationRun {
+    start_image_attempt(
+        h.runtime.clone(),
+        h.submitted(request).await,
+        h.config.clone(),
+        PathBuf::from(env!("CARGO_BIN_EXE_weft-media-derive")),
+    )
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "central queue: actual generation cancellation, reopen and same-key resume"]
+async fn interactive_attempt_cancel_reopens_and_resumes_same_recipe() {
+    let h = Harness::open().await;
+    let request = h.request(6, Operation::Thumbnail { max_edge: 256 }).await;
+    let submitted = h.submitted(&request).await;
+    h.hold_header(2);
+    let run = start_attempt(&h, &request).await;
+    let pid = h.held_pid().await;
+    // Cancelling the observer cannot abandon the already requested owned drain.
+    let mut observer = Box::pin(run.cancel_and_wait());
+    assert!(futures::poll!(&mut observer).is_pending());
+    drop(observer);
+    assert!(matches!(
+        tokio::time::timeout(WAIT, run.wait()).await.unwrap(),
+        Err(Error::Cancelled)
+    ));
+    let paused = h
+        .runtime
+        .jobs()
+        .query(&submitted.key)
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
+    assert_eq!(paused.state, JobState::Paused);
+    assert_eq!(paused.attempt, 1);
+    assert_eq!(paused.request, submitted);
+    assert!(paused.failure.is_none());
+    h.assert_drained();
+    assert_reaped(pid);
+    fs::remove_file(h.root.path().join("gate")).unwrap();
+    h.runtime.close().await.unwrap();
+    h.files.close().await.unwrap();
+    let Harness {
+        root,
+        runtime,
+        store,
+        files,
+        config,
+        tools,
+        space,
+    } = h;
+    drop(runtime);
+    drop(files);
+    Arc::try_unwrap(store).ok().unwrap().close().await.unwrap();
+    let store = Arc::new(
+        Store::open_existing(&format!("sqlite:{}", root.path().join("jobs.db").display()))
+            .await
+            .unwrap(),
+    );
+    let files = Arc::new(ManagedFiles::new(
+        FileStore::open(&config.cas_root).unwrap(),
+    ));
+    let runtime = Arc::new(
+        IngestRuntime::open(
+            store.clone(),
+            files.clone(),
+            root.path().join("ingest"),
+            weft_ingest::Config {
+                lease_ms: 1_000,
+                call_timeout: WAIT,
+                max_staging_bytes: MAX_SOURCE_BYTES,
+            },
+        )
+        .await
+        .unwrap(),
+    );
+    let h = Harness {
+        root,
+        runtime,
+        store,
+        files,
+        config,
+        tools,
+        space,
+    };
+    let resumed = start_attempt(&h, &request).await;
+    // The old handle remains attached to its original attempt only.
+    assert!(matches!(run.cancel_and_wait().await, Err(Error::Cancelled)));
+    let DerivationOutcome::Ready(ready) = tokio::time::timeout(WAIT, resumed.wait())
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected actual Ready");
+    };
+    assert_eq!(ready.job.request, submitted);
+    assert_eq!(ready.job.state, JobState::Completed);
+    assert_eq!(ready.job.attempt, 2);
+    assert_eq!(ready.job.published_files, 1);
+    assert!(ready.image_facts.is_some());
+    h.assert_output(&request, &ready).await;
+    h.assert_drained();
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "central queue: actual Completed output inspection cancellation"]
+async fn interactive_attempt_cancel_keeps_completed_receipt_and_reuse() {
+    let h = Harness::open().await;
+    let request = h.request(6, Operation::Thumbnail { max_edge: 256 }).await;
+    let first = h.ready(&request).await;
+    h.hold_header(h.count() + 2);
+    let run = start_attempt(&h, &request).await;
+    let pid = h.held_pid().await;
+    assert!(matches!(
+        tokio::time::timeout(WAIT, run.cancel_and_wait())
+            .await
+            .unwrap(),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(
+        h.runtime
+            .jobs()
+            .query(&first.job.request.key)
+            .await
+            .unwrap()
+            .into_full()
+            .unwrap(),
+        first.job
+    );
+    h.assert_drained();
+    assert_reaped(pid);
+    fs::remove_file(h.root.path().join("gate")).unwrap();
+    let run = start_attempt(&h, &request).await;
+    let DerivationOutcome::Ready(ready) = tokio::time::timeout(WAIT, run.wait())
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected Ready reuse");
+    };
+    assert!(ready.reused);
+    assert!(ready.report.is_none());
+    assert!(ready.image_facts.is_some());
+    assert_eq!(ready.job, first.job);
+    assert_eq!(ready.file, first.file);
+    h.assert_drained();
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "central queue: real scratch cleanup failure remains typed"]
+async fn interactive_attempt_preserves_cleanup_failure() {
+    let h = Harness::open().await;
+    let request = h.request(6, Operation::Thumbnail { max_edge: 256 }).await;
+    h.hold_header(1);
+    let run = start_attempt(&h, &request).await;
+    let pid = h.held_pid().await;
+    let foreign = h.config.scratch_root.join("foreign-owned-by-test");
+    fs::write(&foreign, b"do not sweep").unwrap();
+    let error = tokio::time::timeout(WAIT, run.cancel_and_wait())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(&error, Error::Cleanup { primary, .. } if matches!(primary.as_ref(), Error::Cancelled))
+    );
+    assert!(matches!(run.wait().await, Err(Error::Cleanup { .. })));
+    assert_eq!(fs::read(&foreign).unwrap(), b"do not sweep");
+    assert_reaped(pid);
+    fs::remove_file(foreign).unwrap();
+    h.assert_drained();
+    h.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "central queue: real libvips/Pillow and fresh SQLite; run with --test-threads=1"]
 async fn facts_and_report_none_reuse_read_both_real_headers() {

@@ -122,6 +122,7 @@ struct Active {
 #[derive(Clone)]
 pub struct RunHandle {
     done: Completion,
+    stop: CancellationToken,
     observation_run_id: u64,
 }
 impl RunHandle {
@@ -132,6 +133,16 @@ impl RunHandle {
 
     pub async fn wait(&self) -> Result<JobSnapshot> {
         Ok(self.done.clone().await?.into_full()?)
+    }
+
+    /// Stop only this owned attempt and await its complete provider, disk, SQL
+    /// and completion-observer drain. A claimed job becomes Paused through the
+    /// existing interrupt path; queued work stays Pending and Completed stays
+    /// Completed. Dropping this observer never drops the underlying attempt.
+    /// Use IngestRuntime::cancel_and_wait for permanent job cancellation.
+    pub async fn pause_and_wait(&self) -> Result<JobSnapshot> {
+        self.stop.cancel();
+        self.wait().await
     }
 }
 
@@ -337,7 +348,7 @@ impl IngestRuntime {
         active.insert(
             key.clone(),
             Active {
-                stop,
+                stop: stop.clone(),
                 done: done.clone(),
                 cancelling: false,
                 compacting: false,
@@ -346,6 +357,7 @@ impl IngestRuntime {
         );
         Ok(RunHandle {
             done,
+            stop,
             observation_run_id,
         })
     }
