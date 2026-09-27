@@ -21,6 +21,7 @@ pub(crate) enum Operation {
 
 pub struct Owner {
     pub(crate) body_activities: Arc<crate::items::BodyActivities>,
+    pub(crate) body_sync_queues: Arc<crate::item_body_sync::observation::BodySyncQueues>,
     #[cfg(not(target_arch = "wasm32"))]
     managed_files: Mutex<Option<Arc<crate::managed_files::ManagedFiles>>>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -42,6 +43,12 @@ pub struct Owner {
     pub stats: Arc<Stats>,
 }
 impl Owner {
+    /// Observe this Owner's body schedulers without retaining the Owner or tasks.
+    /// A retained observer remains readable after close/drop. Drained only covers
+    /// body entries; externally owned RouteSessions must finish their own close.
+    pub fn body_sync_queue_observer(&self) -> crate::BodySyncQueueObserver {
+        self.body_sync_queues.observer()
+    }
     pub fn lifetime(&self) -> CancellationToken {
         self.stop.clone()
     }
@@ -135,6 +142,7 @@ impl Owner {
         });
         let owner = Arc::new(Self {
             body_activities: Arc::new(Default::default()),
+            body_sync_queues: Arc::new(Default::default()),
             #[cfg(not(target_arch = "wasm32"))]
             managed_files: Mutex::new(None),
             #[cfg(not(target_arch = "wasm32"))]
@@ -246,6 +254,7 @@ impl Owner {
             Some(files) => files.close().await.err(),
             None => None,
         };
+        self.body_sync_queues.begin_close();
         self.stop.cancel();
         self.close_item_peers().await;
         let mut done = self.done.clone();
@@ -288,6 +297,7 @@ impl Drop for Owner {
         if let Some(files) = self.managed_files.get_mut().unwrap().as_ref() {
             files.begin_close();
         }
+        self.body_sync_queues.begin_close();
         self.stop.cancel();
     }
 }

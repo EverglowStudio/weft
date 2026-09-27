@@ -2,11 +2,15 @@
 use crate::{ConnectError, client::Client, items::*, proto::weft::items::v1::PeerStatus};
 use std::{
     collections::{BTreeSet, VecDeque},
+    sync::Arc,
     time::Duration,
 };
 use tokio::sync::watch;
 use uniffi_core::async_runtime::CancellationToken;
 use weft_storage::pairings::PairingRecord;
+
+pub(crate) mod observation;
+use observation::BodySyncQueues;
 
 const MAX_DIRTY: usize = 256;
 const POLL: Duration = Duration::from_secs(2);
@@ -30,8 +34,8 @@ struct Dirty {
     remote: Option<ItemBodyState>,
     progress: Progress,
 }
-#[derive(Default)]
 struct Scheduler {
+    queues: Arc<BodySyncQueues>,
     dirty: VecDeque<Dirty>,
     // Eviction only costs replay: raw receipt deduplication is durable.
     completed: VecDeque<(ItemBodyState, Progress)>,
@@ -40,83 +44,133 @@ struct Scheduler {
     seeded: BTreeSet<ItemBodyKey>,
 }
 impl Scheduler {
+    fn new(queues: Arc<BodySyncQueues>) -> Option<Self> {
+        if !queues.register() {
+            return None;
+        }
+        Some(Self {
+            queues,
+            dirty: VecDeque::new(),
+            completed: VecDeque::new(),
+            local_after: None,
+            remote_after: None,
+            seeded: BTreeSet::new(),
+        })
+    }
+    // Real queue mutations and all Owner totals share this short, synchronous lock.
+    fn transition<T>(&mut self, change: impl FnOnce(&mut Self, &mut observation::State) -> T) -> T {
+        let queues = self.queues.clone();
+        let mut state = queues.lock();
+        let before = (self.dirty.len(), self.completed.len());
+        let result = change(self, &mut state);
+        let resident = &mut state.snapshot.resident;
+        resident.dirty = resident.dirty - before.0 + self.dirty.len();
+        resident.completed = resident.completed - before.1 + self.completed.len();
+        state.changed();
+        result
+    }
     fn room(&self) -> u32 {
         (MAX_DIRTY - self.dirty.len()).min(MAX_ITEM_BODY_HEADS as usize) as u32
     }
     fn admit(&mut self, local: ItemBodyState, remote: Option<ItemBodyState>) {
-        let existing = self.dirty.iter().position(|d| d.local.key == local.key);
-        if !local.selected {
-            // A remote head can be observed and skipped while deselected. Do not
-            // reuse that old baseline when this body is selected again.
-            self.completed.retain(|(state, _)| state.key != local.key);
+        self.transition(|scheduler, _| {
+            let existing = scheduler
+                .dirty
+                .iter()
+                .position(|d| d.local.key == local.key);
+            if !local.selected {
+                // A remote head can be observed and skipped while deselected. Do not
+                // reuse that old baseline when this body is selected again.
+                scheduler
+                    .completed
+                    .retain(|(state, _)| state.key != local.key);
+                if let Some(i) = existing {
+                    scheduler.dirty.remove(i);
+                }
+                return;
+            }
             if let Some(i) = existing {
-                self.dirty.remove(i);
+                let entry = &mut scheduler.dirty[i];
+                entry.local = local;
+                if remote.is_some() {
+                    entry.remote = remote;
+                }
+                return;
             }
-            return;
-        }
-        if let Some(i) = existing {
-            let entry = &mut self.dirty[i];
-            entry.local = local;
-            if remote.is_some() {
-                entry.remote = remote;
-            }
-            return;
-        }
-        assert!(self.dirty.len() < MAX_DIRTY);
-        let cached = self
-            .completed
-            .iter()
-            .position(|(state, _)| state.key == local.key)
-            .and_then(|i| self.completed.remove(i));
-        let (remote, progress) = match cached {
-            Some((state, progress)) => (remote.or(Some(state)), progress),
-            None => (remote, Progress::default()),
-        };
-        self.dirty.push_back(Dirty {
-            local,
-            remote,
-            progress,
+            assert!(scheduler.dirty.len() < MAX_DIRTY);
+            let cached = scheduler
+                .completed
+                .iter()
+                .position(|(state, _)| state.key == local.key)
+                .and_then(|i| scheduler.completed.remove(i));
+            let (remote, progress) = match cached {
+                Some((state, progress)) => (remote.or(Some(state)), progress),
+                None => (remote, Progress::default()),
+            };
+            scheduler.dirty.push_back(Dirty {
+                local,
+                remote,
+                progress,
+            });
         });
     }
     fn reset(&mut self) {
-        self.completed.clear();
-        for entry in &mut self.dirty {
-            entry.progress = Progress::default();
-            entry.remote = None;
-        }
-    }
-    fn take(&mut self, active: &BTreeSet<ItemBodyKey>, foreground: bool) -> Option<Dirty> {
-        let index = self
-            .dirty
-            .iter()
-            .position(|d| active.contains(&d.local.key) == foreground)
-            .unwrap_or(0);
-        self.dirty.remove(index)
-    }
-    fn finish(&mut self, entry: Dirty, active: &BTreeSet<ItemBodyKey>) {
-        if !entry.local.selected {
-            return;
-        }
-        if entry
-            .remote
-            .as_ref()
-            .is_some_and(|remote| entry.progress.caught_up(&entry.local, remote))
-        {
-            self.completed
-                .retain(|(state, _)| state.key != entry.local.key);
-            if self.completed.len() == MAX_DIRTY {
-                let index = self
-                    .completed
-                    .iter()
-                    .position(|(state, _)| !active.contains(&state.key))
-                    .unwrap_or(0);
-                self.completed.remove(index);
+        self.transition(|scheduler, _| {
+            scheduler.completed.clear();
+            for entry in &mut scheduler.dirty {
+                entry.progress = Progress::default();
+                entry.remote = None;
             }
-            self.completed
-                .push_back((entry.remote.unwrap(), entry.progress));
-        } else {
-            self.dirty.push_back(entry);
-        }
+        });
+    }
+    fn take(&mut self, active: &BTreeSet<ItemBodyKey>, foreground: bool) -> Option<TakenEntry> {
+        self.transition(|scheduler, state| {
+            let index = scheduler
+                .dirty
+                .iter()
+                .position(|d| active.contains(&d.local.key) == foreground)
+                .unwrap_or(0);
+            scheduler.dirty.remove(index).map(|entry| {
+                state.snapshot.resident.owned_active += 1;
+                TakenEntry {
+                    entry: Some(entry),
+                    queues: scheduler.queues.clone(),
+                }
+            })
+        })
+    }
+    fn finish(&mut self, mut taken: TakenEntry, active: &BTreeSet<ItemBodyKey>) {
+        assert!(Arc::ptr_eq(&self.queues, &taken.queues));
+        self.transition(|scheduler, state| {
+            // Taking the payload disarms Drop while the ownership transfer is locked.
+            let entry = taken.entry.take().expect("taken entry");
+            state.snapshot.resident.owned_active -= 1;
+            if !entry.local.selected {
+                return;
+            }
+            if entry
+                .remote
+                .as_ref()
+                .is_some_and(|remote| entry.progress.caught_up(&entry.local, remote))
+            {
+                scheduler
+                    .completed
+                    .retain(|(state, _)| state.key != entry.local.key);
+                if scheduler.completed.len() == MAX_DIRTY {
+                    let index = scheduler
+                        .completed
+                        .iter()
+                        .position(|(state, _)| !active.contains(&state.key))
+                        .unwrap_or(0);
+                    scheduler.completed.remove(index);
+                }
+                scheduler
+                    .completed
+                    .push_back((entry.remote.unwrap(), entry.progress));
+            } else {
+                scheduler.dirty.push_back(entry);
+            }
+        });
     }
     async fn discover(
         &mut self,
@@ -236,6 +290,33 @@ impl Scheduler {
     }
 }
 
+impl Drop for Scheduler {
+    fn drop(&mut self) {
+        self.transition(|scheduler, state| {
+            scheduler.dirty.clear();
+            scheduler.completed.clear();
+            state.schedulers -= 1;
+        });
+    }
+}
+
+// The payload and its active lease are one owned value, including inside a join
+// result. None means finish already transferred/released it under the same lock.
+struct TakenEntry {
+    entry: Option<Dirty>,
+    queues: Arc<BodySyncQueues>,
+}
+impl Drop for TakenEntry {
+    fn drop(&mut self) {
+        if self.entry.is_some() {
+            let mut state = self.queues.lock();
+            drop(self.entry.take());
+            state.snapshot.resident.owned_active -= 1;
+            state.changed();
+        }
+    }
+}
+
 pub(crate) async fn cycle(
     access: ItemAccess,
     record: &PairingRecord,
@@ -277,7 +358,9 @@ async fn run(
     space: &ItemSpaceKey,
     publish: &watch::Sender<PeerStatus>,
 ) -> Result<(), ConnectError> {
-    let mut scheduler = Scheduler::default();
+    let Some(mut scheduler) = Scheduler::new(access.body_sync_queues.clone()) else {
+        return Ok(());
+    };
     let mut changes = access.changed.clone();
     let mut local_more = true;
     let mut remote_more = true;
@@ -309,7 +392,7 @@ async fn run(
         }
         let first = scheduler.take(&active, true);
         let second = scheduler.take(&active, false);
-        let step = async |entry| -> Result<Option<Dirty>, ConnectError> {
+        let step = async |entry| -> Result<Option<TakenEntry>, ConnectError> {
             match entry {
                 Some(entry) => Ok(Some(
                     crate::diagnostics::observe(
@@ -355,60 +438,61 @@ async fn run(
 async fn exchange_page(
     access: &ItemAccess,
     remote: &Client,
-    mut entry: Dirty,
+    mut taken: TakenEntry,
     publish: &watch::Sender<PeerStatus>,
-) -> Result<Dirty, ConnectError> {
+) -> Result<TakenEntry, ConnectError> {
+    let entry = taken.entry.as_mut().expect("taken entry");
     entry.local = access.item_body_state(entry.local.key.clone()).await?;
     if !entry.local.selected {
-        return Ok(entry);
+        return Ok(taken);
     }
-    let target = entry
+    let mut target = entry
         .remote
         .take()
         .ok_or_else(|| ConnectError::data_loss("missing remote header"))?;
-    let (target, local) = copy_page(
+    copy_page(
         access,
         remote,
-        target,
-        entry.local,
+        &mut target,
+        &mut entry.local,
         true,
         &mut entry.progress,
         publish,
     )
     .await?;
-    entry.local = access.item_body_state(local.key.clone()).await?;
+    entry.local = access.item_body_state(entry.local.key.clone()).await?;
     if !entry.local.selected {
         entry.remote = Some(target);
-        return Ok(entry);
+        return Ok(taken);
     }
-    let (local, target) = copy_page(
+    copy_page(
         access,
         remote,
-        entry.local,
-        target,
+        &mut entry.local,
+        &mut target,
         false,
         &mut entry.progress,
         publish,
     )
     .await?;
-    entry.local = local;
     entry.remote = Some(target);
-    Ok(entry)
+    Ok(taken)
 }
 
 async fn copy_page(
     access: &ItemAccess,
     remote: &Client,
-    mut source: ItemBodyState,
-    mut destination: ItemBodyState,
+    source: &mut ItemBodyState,
+    destination: &mut ItemBodyState,
     pull: bool,
     progress: &mut Progress,
     publish: &watch::Sender<PeerStatus>,
-) -> Result<(ItemBodyState, ItemBodyState), ConnectError> {
+) -> Result<(), ConnectError> {
+    // Borrow the headers so the taken entry keeps ownership across every await.
     let Some(peer) = source.peer_id else {
-        return Ok((source, destination));
+        return Ok(());
     };
-    let after = progress.through(&source, pull);
+    let after = progress.through(source, pull);
     if after > source.head {
         return Err(ConnectError::data_loss("body journal moved backwards"));
     }
@@ -423,7 +507,7 @@ async fn copy_page(
         } else {
             access.item_body_page(request).await?
         };
-        validate_page(&source, after, &page)?;
+        validate_page(source, after, &page)?;
         let request = ImportItemBody {
             key: source.key.clone(),
             entries: page
@@ -442,9 +526,9 @@ async fn copy_page(
         } else {
             remote.item_body_import_many(request).await?
         };
-        verify_receipts(&destination, &page.entries, &response)?;
-        source = page.state;
-        destination = response.state;
+        verify_receipts(destination, &page.entries, &response)?;
+        *source = page.state;
+        *destination = response.state;
         let cursor = Some((peer, page.through));
         if pull {
             progress.pull = cursor;
@@ -457,7 +541,7 @@ async fn copy_page(
                 .saturating_add(response.receipts.len() as u64)
         });
     }
-    Ok((source, destination))
+    Ok(())
 }
 
 fn validate_changes(
@@ -697,7 +781,7 @@ mod tests {
             ),
             0
         );
-        let mut scheduler = Scheduler::default();
+        let mut scheduler = Scheduler::new(Arc::default()).unwrap();
         for n in 0..=MAX_DIRTY {
             let local = ItemBodyState {
                 key: ItemBodyKey {
@@ -706,17 +790,13 @@ mod tests {
                 },
                 ..state.clone()
             };
-            scheduler.finish(
-                Dirty {
-                    remote: Some(local.clone()),
-                    local,
-                    progress: Progress {
-                        pull: Some((7, 2)),
-                        push: Some((7, 2)),
-                    },
-                },
-                &BTreeSet::new(),
-            );
+            scheduler.admit(local.clone(), Some(local));
+            let mut taken = scheduler.take(&BTreeSet::new(), false).unwrap();
+            taken.entry.as_mut().unwrap().progress = Progress {
+                pull: Some((7, 2)),
+                push: Some((7, 2)),
+            };
+            scheduler.finish(taken, &BTreeSet::new());
         }
         assert_eq!(scheduler.completed.len(), MAX_DIRTY);
         assert!(
@@ -732,3 +812,6 @@ mod tests {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod http_tests;
+
+#[cfg(test)]
+mod observation_tests;

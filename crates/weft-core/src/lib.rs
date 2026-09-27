@@ -77,6 +77,10 @@ where
     }
 }
 pub use connectrpc::{ConnectError, ErrorCode};
+pub use item_body_sync::observation::{
+    BodySyncQueueLifecycle, BodySyncQueueObserver, BodySyncQueueSnapshot, BodySyncQueueWindow,
+    BodySyncResident, BodySyncWindowSnapshot, BodySyncWindowState,
+};
 pub use uniffi_core::async_runtime::CancellationToken;
 
 pub mod peer;

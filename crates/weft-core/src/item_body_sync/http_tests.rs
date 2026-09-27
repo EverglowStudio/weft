@@ -521,7 +521,10 @@ async fn http_lost_and_reordered_ack_replays_after_reopen_and_cancellation_drain
     let dir = tempfile::tempdir().unwrap();
     let database = format!("sqlite:{}", dir.path().join("source.db").display());
     let local = Owner::open(&database).await.unwrap();
+    let observer = local.body_sync_queue_observer();
+    let window = observer.begin_window().unwrap();
     let remote = Node::open("sqlite::memory:").await;
+    let passive = remote.owner.body_sync_queue_observer();
     let space = space();
     let keys = create(&local, &space, 2).await;
     local
@@ -544,8 +547,21 @@ async fn http_lost_and_reordered_ack_replays_after_reopen_and_cancellation_drain
     );
     let durable = remote.owner.item_body_state(keys[0].clone()).await.unwrap();
     assert!(durable.head >= 2);
+    assert_eq!(observer.snapshot().resident.total(), 0);
+    assert!(observer.snapshot().total_high_water > 0);
     local.close().await.unwrap();
+    assert_eq!(
+        observer.snapshot().lifecycle,
+        crate::BodySyncQueueLifecycle::Drained
+    );
+    assert_eq!(
+        window.snapshot().state,
+        crate::BodySyncWindowState::OwnerDrained
+    );
+    assert_eq!(window.snapshot().resident.total(), 0);
     let local = Owner::open(&database).await.unwrap();
+    let observer = local.body_sync_queue_observer();
+    let window = observer.begin_window().unwrap();
     remote.trace.reorder_ack.store(true, Ordering::SeqCst);
     let run = Running::start(&local, &remote, &space);
     let error = tokio::time::timeout(WAIT, run.task)
@@ -594,9 +610,15 @@ async fn http_lost_and_reordered_ack_replays_after_reopen_and_cancellation_drain
     tokio::time::timeout(WAIT, remote.trace.page_entered.notified())
         .await
         .unwrap();
+    assert!(observer.snapshot().resident.owned_active > 0);
     tokio::time::timeout(Duration::from_secs(5), running.close())
         .await
         .unwrap();
+    assert_eq!(observer.snapshot().resident.total(), 0);
+    assert_eq!(
+        observer.snapshot().lifecycle,
+        crate::BodySyncQueueLifecycle::Open
+    );
     remote.trace.release_page.notify_one();
     let mut running = Running::start(&local, &remote, &space);
     running.ready().await;
@@ -610,8 +632,24 @@ async fn http_lost_and_reordered_ack_replays_after_reopen_and_cancellation_drain
         Some("latest 中文🦀")
     );
     running.close().await;
+    assert_eq!(observer.snapshot().resident.total(), 0);
+    assert!(observer.snapshot().total_high_water > 0);
     local.close().await.unwrap();
+    assert_eq!(
+        observer.snapshot().lifecycle,
+        crate::BodySyncQueueLifecycle::Drained
+    );
+    assert_eq!(
+        window.snapshot().state,
+        crate::BodySyncWindowState::OwnerDrained
+    );
+    assert_eq!(window.snapshot().resident.total(), 0);
+    assert_eq!(passive.snapshot().total_high_water, 0);
     remote.close().await;
+    assert_eq!(
+        passive.snapshot().lifecycle,
+        crate::BodySyncQueueLifecycle::Drained
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

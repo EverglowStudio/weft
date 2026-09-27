@@ -101,6 +101,7 @@ pub(crate) struct ItemAccess {
     pub(crate) stop: CancellationToken,
     stats: Arc<crate::stats::Stats>,
     pub(crate) activities: Arc<BodyActivities>,
+    pub(crate) body_sync_queues: Arc<crate::item_body_sync::observation::BodySyncQueues>,
 }
 impl Owner {
     pub(crate) fn item_access(&self) -> ItemAccess {
@@ -110,6 +111,7 @@ impl Owner {
             stop: self.stop.clone(),
             stats: self.stats.clone(),
             activities: self.body_activities.clone(),
+            body_sync_queues: self.body_sync_queues.clone(),
         }
     }
 }
