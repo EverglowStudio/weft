@@ -304,6 +304,108 @@ async fn direct_stop_rejects_new_leases_and_revokes_existing() {
 }
 
 #[tokio::test]
+async fn direct_disable_waits_for_other_sqlite_pool_writer_and_persists() {
+    use sea_orm::{SqliteTransactionMode, TransactionOptions, TransactionTrait};
+    use weft_storage::Store;
+
+    let directory = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite:{}",
+        directory.path().join("routes.sqlite").display()
+    );
+    let writer = Store::open(&url).await.unwrap();
+    // Owner opens a second pool against the same existing file, as the product
+    // Harness does for Route and P12. This is not a separate in-memory database.
+    let owner = Owner::open_existing(&url).await.unwrap();
+    let runtime = owner.attach_routes(None).await.unwrap();
+    let permit = runtime
+        .acquire(
+            request("provider", "held-writer", 1, RouteSelection::Direct),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let revoked = permit.cancellation();
+    let before = writer.route_catalog().await.unwrap();
+    assert!(before.active.direct_enabled);
+    let mut expected = before.clone();
+    expected.active.direct_enabled = false;
+
+    // The other pool already owns SQLite's real writer reservation. Keep this
+    // transaction alive until after the command's blocked observation window.
+    let held = writer
+        .connection()
+        .begin_with_options(TransactionOptions {
+            sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let disabling_runtime = runtime.clone();
+    let mut disabling =
+        tokio::spawn(async move { disabling_runtime.set_enabled("direct".into(), false).await });
+    // Original Runtime ordering cancels the actual permit before persistence.
+    // This is the dispatch barrier; no production hook or scheduler sleep.
+    let revoked_while_held = tokio::time::timeout(Duration::from_secs(2), revoked.cancelled())
+        .await
+        .is_ok();
+    let early = tokio::time::timeout(Duration::from_millis(100), &mut disabling)
+        .await
+        .ok();
+    let waited_for_release = early.is_none();
+
+    // Do not panic on an early error while retaining the writer transaction or
+    // an owned task. Release for real, then join and drain before assertions.
+    let committed = held.commit().await;
+    let disabled = match early {
+        Some(result) => result,
+        None => disabling.await,
+    };
+    let persisted = writer.route_catalog().await;
+    let mut admission_error = None;
+    let mut unexpected_release = Ok(());
+    if matches!(&disabled, Ok(Ok(()))) {
+        match runtime
+            .acquire(
+                request("provider", "after-disable", 1, RouteSelection::Direct),
+                CancellationToken::new(),
+            )
+            .await
+        {
+            Err(error) => admission_error = Some(error),
+            Ok(unexpected) => unexpected_release = unexpected.release().await,
+        }
+    }
+    let released = permit.release().await;
+    let route_closed = runtime.close().await;
+    let owner_closed = owner.close().await;
+    let writer_closed = writer.close().await;
+
+    assert!(
+        revoked_while_held,
+        "disable must revoke before its SQL commit"
+    );
+    assert!(
+        waited_for_release,
+        "disable completed before the other pool released its writer transaction: {disabled:?}"
+    );
+    committed.unwrap();
+    disabled.unwrap().unwrap();
+    assert!(persisted.unwrap() == expected);
+    assert_eq!(admission_error, Some(RouteError::Unavailable));
+    unexpected_release.unwrap();
+    released.unwrap();
+    route_closed.unwrap();
+    owner_closed.unwrap();
+    writer_closed.unwrap();
+
+    let reopened = Store::open_existing(&url).await.unwrap();
+    let durable = reopened.route_catalog().await;
+    reopened.close().await.unwrap();
+    assert!(durable.unwrap() == expected);
+}
+
+#[tokio::test]
 async fn untrusted_engine_archive_is_rejected_before_execution() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("bad.gz");

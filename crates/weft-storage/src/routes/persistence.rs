@@ -152,7 +152,16 @@ impl Store {
         node_id: &str,
         enabled: bool,
     ) -> Result<RouteCatalogState, RouteStoreError> {
-        let transaction = db!(self.connection.begin())?;
+        // Reserve SQLite's writer before reading; revocation can concurrently
+        // wake a P12 writer on another pool for this same database file.
+        let transaction = db!(self
+            .connection
+            .begin_with_options(sea_orm::TransactionOptions {
+                sqlite_transaction_mode: (self.connection.get_database_backend()
+                    == sea_orm::DbBackend::Sqlite)
+                    .then_some(sea_orm::SqliteTransactionMode::Immediate),
+                ..Default::default()
+            }))?;
         let row = db!(catalog::Entity::find_by_id(1).one(&transaction))?
             .ok_or(RouteStoreError::Schema)?;
         let mut state = decode(row.clone())?;
