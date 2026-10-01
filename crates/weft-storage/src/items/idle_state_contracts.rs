@@ -11,8 +11,10 @@ fn key() -> ItemSpaceKey {
 }
 
 async fn stored(store: &Store, key: &ItemSpaceKey) -> Option<space::Model> {
-    db!(space::Entity::find_by_id((key.app_id.clone(), key.workspace_id.clone()))
-        .one(store.connection()))
+    db!(
+        space::Entity::find_by_id((key.app_id.clone(), key.workspace_id.clone()))
+            .one(store.connection())
+    )
     .unwrap()
 }
 
@@ -107,22 +109,32 @@ async fn errors_contract(store: &Store) {
     let initial = stored(store, &key).await.unwrap();
     let mut corrupt = initial.clone();
     corrupt.head = -1;
-    db!(space::Entity::update(corrupt.clone().into_active_model().reset_all())
-        .exec_without_returning(store.connection()))
+    db!(
+        space::Entity::update(corrupt.clone().into_active_model().reset_all())
+            .exec_without_returning(store.connection())
+    )
     .unwrap();
     assert_eq!(store.item_recover(&key, 1).await, Err(ItemError::Schema));
     assert_eq!(store.item_state(&key).await, Err(ItemError::Schema));
     assert_eq!(stored(store, &key).await.unwrap(), corrupt);
-    db!(space::Entity::update(initial.into_active_model().reset_all())
-        .exec_without_returning(store.connection()))
+    db!(
+        space::Entity::update(initial.into_active_model().reset_all())
+            .exec_without_returning(store.connection())
+    )
     .unwrap();
     assert_eq!(store.item_state(&key).await.unwrap(), empty);
 
     // Real SQL failure in this test's dedicated database, not a mock response.
-    db!(store.connection().execute(&Table::drop().table(space::Entity).to_owned())).unwrap();
+    db!(store
+        .connection()
+        .execute(&Table::drop().table(space::Entity).to_owned()))
+    .unwrap();
     assert_eq!(store.item_recover(&key, 1).await, Err(ItemError::Database));
     assert_eq!(store.item_state(&key).await, Err(ItemError::Database));
-    assert_eq!(store.item_recover(&key, 0).await, Err(ItemError::InvalidPage));
+    assert_eq!(
+        store.item_recover(&key, 0).await,
+        Err(ItemError::InvalidPage)
+    );
     let mut invalid = key.clone();
     invalid.app_id.clear();
     assert_eq!(
