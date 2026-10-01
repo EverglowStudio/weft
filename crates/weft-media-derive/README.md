@@ -496,3 +496,55 @@ and publication identity. Pending work can remain Pending; Completed receipts
 remain unchanged. Paused staging retains the existing bounded P12 recovery
 semantics. It does not restart automatically or revive a permanently Cancelled
 job. `start` and `start_image` keep their permanent cancellation contract.
+
+## MP4 movie-timescale regression fixture
+
+The `synthetic_mp4_movie_timescale_to_p12_ready` contract uses an
+existing synthetic **MP4** through the original `start` worker and P12 Ready
+publication. Set `WEFT_M10_TIMESCALE_FIXTURE` to its explicit absolute path;
+`WEFT_M10_FFMPEG` and `WEFT_M10_FFPROBE` select the installed, inspected tools.
+It needs no M02 corpus, Python, TS input, or private diagnostic input.
+
+The fixed input is 5,158 bytes with SHA-256
+`5542b95ce3acdf6fac913e17f96d83c3b74ac2704c328a22ec092c2cb4146178`.
+Its workspace evidence path is
+`.artifacts/p23-central/timeline-quantization-facts-17/linux-direct-02/media/movie90000.mp4`.
+The recorded synthetic source is 64x64 H.264, 12 packets, no audio or B frames;
+PTS and DTS start at 16000 in time base 1/90000 and advance by 3000 per packet.
+The test pins the complete MP4 hash/size and selects stream `[0]`. Import derives
+the actual BLAKE3 CAS identity; the existing worker verifies every packet's
+payload, PTS, DTS and duration and decodes the result before publication. It
+does not synthesize media or add a second timestamp comparator.
+
+Only Remux to MP4 adds `-movie_timescale`, using the maximum validated time-base
+denominator among the selected streams, including audio/subtitle selections.
+Matroska and H264Proxy recipes, packet tolerances, resource limits and public
+request fields stay unchanged. The artifact-bound derivation key changes with
+this implementation. This does not add codec/container support or
+resolve the existing subtitle-only final decode limitation.
+
+The new contract retains the original typed run result, joins that same owned
+run even after an assertion or observer timeout, then attempts runtime, Files,
+Store and temporary-root close before reporting failure. Source/CAS equality,
+scratch entries and the released inherited lock are checked on both outcomes.
+No additional process owner or independently observed exit report is invented.
+
+Central command (requires the explicit fixture and inspected tools):
+
+```sh
+cargo test --locked --offline -p weft-media-derive --test native_contract \
+  synthetic_mp4_movie_timescale_to_p12_ready \
+  -- --exact --ignored --nocapture --test-threads=1
+```
+
+Central validation used the same pinned Linux 5.1.9 tools and input for both
+versions: the original worker failed the existing packet timestamp check; the
+candidate reached real P12 Ready and completed all owned close barriers. A
+separate 7,119,547-byte two-track input also passed the unchanged verifier with
+the candidate. On Mac 9.0.2, the synthetic contract, the original remux/proxy and
+completed-reuse contract, and the B-frame DTS contract passed. The final library
+suite passed 24 tests with one existing ignored test, and all-targets strict
+Clippy passed. The private diagnostic was removed from the published tests.
+
+These local results retain their own source and tool receipts. They do not
+establish NAS deployment, GUI playback or the cause of an uncorrelated GUI job.

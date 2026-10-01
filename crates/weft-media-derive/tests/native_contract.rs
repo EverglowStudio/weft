@@ -810,3 +810,178 @@ async fn abrupt_ingest_stop_requires_explicit_reopen() {
         .await
         .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "central queue: fixed synthetic MP4, pinned FFmpeg/FFprobe and SQLite/P12; --test-threads=1"]
+async fn synthetic_mp4_movie_timescale_to_p12_ready() -> Result<()> {
+    use futures::FutureExt;
+    use std::{fs, os::unix::fs::MetadataExt, panic::AssertUnwindSafe, sync::Arc};
+
+    const INPUT_SHA256: &str = "5542b95ce3acdf6fac913e17f96d83c3b74ac2704c328a22ec092c2cb4146178";
+    let input = env_path("WEFT_M10_TIMESCALE_FIXTURE");
+    assert!(
+        input.is_absolute(),
+        "fixture path must be explicit and absolute"
+    );
+    let identity = |meta: &fs::Metadata| {
+        (
+            meta.dev(),
+            meta.ino(),
+            meta.mode(),
+            meta.len(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+        )
+    };
+    let before = fs::symlink_metadata(&input)?;
+    assert!(
+        before.is_file(),
+        "fixture must be a regular, non-symlink file"
+    );
+    assert_eq!(before.len(), 5_158);
+    assert_eq!(sha256(&input), INPUT_SHA256);
+    assert_eq!(identity(&before), identity(&fs::symlink_metadata(&input)?));
+
+    let h = Harness::open(false).await;
+    let mut owned = None;
+    let mut imported = None;
+    // Retain the real run outside assertions so a failure or observer timeout
+    // still reaches its existing P12/provider/Host completion barrier.
+    let result = AssertUnwindSafe(async {
+        let manifest = h.files.import_file(&input).await.unwrap();
+        assert_eq!(manifest.size, 5_158);
+        let request = DerivationRequest {
+            recipe_version: RECIPE_VERSION,
+            source: CasSource {
+                version: manifest.hash.clone(),
+                hash: manifest.hash,
+                size: manifest.size,
+            },
+            tools: h
+                .identities
+                .video
+                .clone()
+                .ok_or(Error::Invalid("video tools absent"))?,
+            operation: Operation::Remux {
+                container: Container::Mp4,
+                streams: vec![0],
+            },
+        };
+        imported = Some(request.source.clone());
+        println!(
+            "{}",
+            serde_json::json!({"case": "synthetic-mp4-movie-timescale", "request": request})
+        );
+        let submitted = h.submit(&request).await;
+        let run = owned.insert(start(
+            h.runtime.clone(),
+            submitted,
+            h.config.clone(),
+            PathBuf::from(env!("CARGO_BIN_EXE_weft-media-derive")),
+        )?);
+        let outcome = tokio::time::timeout(WAIT, run.wait())
+            .await
+            .map_err(|_| Error::Timeout)??;
+        let ready = expect_ready(outcome);
+        assert_eq!(ready.request, request);
+        assert_eq!(ready.job.state, weft_ingest::JobState::Completed);
+        assert_eq!(ready.job.published_files, 1);
+        assert_eq!(ready.job.published_bytes, ready.file.size);
+        assert!(!ready.reused);
+        let report = ready.report.as_ref().expect("first-generation report");
+        assert_eq!(report.output_hash, ready.file.hash);
+        assert_eq!(report.output_size, ready.file.size);
+        let output = h.files.ready_path(&ready.file.hash).await.unwrap();
+        assert_eq!(output.metadata()?.len(), ready.file.size);
+        let fact = h
+            .store
+            .item_local_file(&h.space, &ready.item_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fact.status, weft_storage::items::LocalFileStatus::Ready);
+        assert_eq!(fact.verified_bytes, ready.file.size);
+        assert!(!fact.selected && fact.source_pairing_id.is_none());
+        assert_eq!(ready.file.media_type, "application/octet-stream");
+        // The original worker verify checks all packet payloads/PTS/DTS/durations
+        // and decodes the output before this real P12 Ready publication.
+        println!(
+            "{}",
+            serde_json::json!({"case": "synthetic-mp4-movie-timescale-ready", "ready": {
+                "hash": ready.file.hash, "size": ready.file.size, "report": report
+            }})
+        );
+        Ok::<(), Error>(())
+    })
+    .catch_unwind()
+    .await;
+    let drained = match owned {
+        Some(run) => Some(run.cancel_and_wait().await),
+        None => None,
+    };
+    let postchecks = AssertUnwindSafe(async {
+        assert_eq!(sha256(&input), INPUT_SHA256);
+        assert_eq!(
+            identity(&before),
+            identity(&fs::symlink_metadata(&input).unwrap())
+        );
+        if let Some(source) = imported {
+            let original = h.files.ready_path(&source.hash).await.unwrap();
+            assert_eq!(original.metadata().unwrap().len(), source.size);
+            assert_eq!(sha256(&original), INPUT_SHA256);
+        }
+        if h.config.scratch_root.exists() {
+            let entries = fs::read_dir(&h.config.scratch_root)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<Vec<_>>();
+            assert_eq!(entries, [std::ffi::OsString::from("worker.lock")]);
+            let lock = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(h.config.scratch_root.join("worker.lock"))
+                .unwrap();
+            lock.try_lock()
+                .expect("worker/tool still holds the scratch lock");
+        }
+    })
+    .catch_unwind()
+    .await;
+
+    // Harness::close asserts its first result. Capture all original close calls
+    // first instead, so even a failing baseline drains Files and Store.
+    let runtime_close = h.runtime.close().await;
+    let files_close = h.files.close().await;
+    let Harness {
+        _root,
+        runtime,
+        files,
+        store,
+        ..
+    } = h;
+    drop(runtime);
+    drop(files);
+    let store_close = match Arc::try_unwrap(store) {
+        Ok(store) => Some(store.close().await),
+        Err(_) => None,
+    };
+    let root_path = _root.path().to_owned();
+    let scratch_close = _root.close();
+    eprintln!(
+        "original_result={result:?}; owned_drain={drained:?}; postchecks={postchecks:?}; runtime_close={runtime_close:?}; files_close={files_close:?}; store_close={store_close:?}; scratch_close={scratch_close:?}"
+    );
+    let result = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    postchecks.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    assert!(files_close.is_ok(), "{files_close:?}");
+    assert!(
+        store_close.as_ref().is_some_and(|result| result.is_ok()),
+        "{store_close:?}"
+    );
+    assert!(scratch_close.is_ok(), "{scratch_close:?}");
+    assert!(!root_path.exists(), "temporary root survived close");
+    if result.is_ok() {
+        assert!(runtime_close.is_ok(), "{runtime_close:?}");
+        assert!(matches!(drained, Some(Ok(DerivationOutcome::Ready(_)))));
+    }
+    result
+}

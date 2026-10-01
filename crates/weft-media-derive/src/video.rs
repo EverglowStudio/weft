@@ -208,6 +208,17 @@ fn stream(probe: &Probe, index: u32) -> Result<&Stream> {
         .ok_or(Error::Media("selected stream is absent"))
 }
 
+fn movie_timescale(source: &Probe, streams: &[u32]) -> Result<i128> {
+    let (first, rest) = streams.split_first().ok_or(Error::Invalid(
+        "select one to eight sorted distinct stream indices",
+    ))?;
+    let mut maximum = time_base(&stream(source, *first)?.time_base)?.1;
+    for index in rest {
+        maximum = maximum.max(time_base(&stream(source, *index)?.time_base)?.1);
+    }
+    Ok(maximum)
+}
+
 pub(crate) fn generate(
     tools: &ToolPaths,
     lock: &File,
@@ -255,6 +266,13 @@ pub(crate) fn generate(
                 }
                 .into(),
             );
+            if *container == Container::Mp4 {
+                // Keep MP4 edit-list rounding within the selected streams' tick precision.
+                args.extend([
+                    "-movie_timescale".into(),
+                    movie_timescale(&source, streams)?.to_string(),
+                ]);
+            }
         }
         Operation::H264Proxy {
             video_stream,

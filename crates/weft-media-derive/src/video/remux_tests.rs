@@ -222,3 +222,82 @@ fn audio_and_subtitle_dts_availability_remain_strict() {
         value.verify().unwrap();
     }
 }
+
+mod movie_timescale_tests {
+    use super::super::{Error, Probe, movie_timescale};
+
+    fn source() -> Probe {
+        serde_json::from_value(serde_json::json!({"streams": [
+            {"index": 9, "codec_name": "h264", "codec_type": "video", "time_base": "1/90000"},
+            {"index": 3, "codec_name": "aac", "codec_type": "audio", "time_base": "1/44100"},
+            {"index": 17, "codec_name": "mov_text", "codec_type": "subtitle", "time_base": "1/1000"},
+            {"index": 4, "codec_name": "h264", "codec_type": "video", "time_base": "1/1000000000"}
+        ]})).unwrap()
+    }
+
+    #[test]
+    fn only_selected_sparse_indices_determine_movie_precision() {
+        let source = source();
+        assert_eq!(movie_timescale(&source, &[3, 9]).unwrap(), 90_000);
+        assert_eq!(movie_timescale(&source, &[4, 9]).unwrap(), 1_000_000_000);
+    }
+
+    #[test]
+    fn audio_and_subtitle_selections_do_not_require_video() {
+        let source = source();
+        assert_eq!(movie_timescale(&source, &[3]).unwrap(), 44_100);
+        assert_eq!(movie_timescale(&source, &[17]).unwrap(), 1_000);
+        assert_eq!(movie_timescale(&source, &[3, 17]).unwrap(), 44_100);
+    }
+
+    #[test]
+    fn non_unit_unreduced_and_boundary_time_bases_keep_their_denominators() {
+        let mut source = source();
+        for (base, expected) in [
+            ("2/180000", 180_000),
+            ("3/44100", 44_100),
+            ("1/1", 1),
+            ("1000000000/1", 1),
+            ("1/1000000000", 1_000_000_000),
+        ] {
+            source.streams[0].time_base = base.into();
+            assert_eq!(movie_timescale(&source, &[9]).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn missing_selection_and_invalid_time_bases_keep_original_errors() {
+        let mut source = source();
+        assert!(matches!(
+            movie_timescale(&source, &[]),
+            Err(Error::Invalid(
+                "select one to eight sorted distinct stream indices"
+            ))
+        ));
+        assert!(matches!(
+            movie_timescale(&source, &[8]),
+            Err(Error::Media("selected stream is absent"))
+        ));
+        for base in ["1", "one/90000", "1/no"] {
+            source.streams[0].time_base = base.into();
+            assert!(matches!(
+                movie_timescale(&source, &[3, 9]),
+                Err(Error::Media("stream time base"))
+            ));
+        }
+        for base in [
+            "0/90000",
+            "-1/90000",
+            "1/0",
+            "1/-1",
+            "1000000001/1",
+            "1/1000000001",
+        ] {
+            source.streams[0].time_base = base.into();
+            assert!(matches!(
+                movie_timescale(&source, &[3, 9]),
+                Err(Error::Media("stream time base bounds"))
+            ));
+        }
+    }
+}
