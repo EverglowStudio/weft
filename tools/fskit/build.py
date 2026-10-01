@@ -85,7 +85,7 @@ def environment(args):
     require(platform.system() == "Darwin", "生产 FSKit 制品需要 macOS")
     target = Path(args.target_dir).expanduser().resolve()
     require(target.is_dir(), "--target-dir 必须是主 agent 指定的已有共享缓存目录")
-    require(shutil.disk_usage(target).free >= 2 * 1024**3, "磁盘剩余不足 2 GiB；将构建留在中央队列")
+    require(shutil.disk_usage(target).free >= 30 * 1024**3, "磁盘剩余不足 30 GiB；将构建留在中央队列")
     return dict(os.environ, CARGO_TARGET_DIR=str(target), CARGO_BUILD_JOBS="2", CARGO_INCREMENTAL="0")
 
 
@@ -127,8 +127,10 @@ def bundle(args, env):
     sdk = command(["xcrun", "--sdk", "macosx", "--show-sdk-path"])
     sdk_version = command(["xcrun", "--sdk", "macosx", "--show-sdk-version"])
     require(sdk_version.split(".")[0] == "27", "此生产源码使用 macOS 27 FSKit Handler 合同")
+    module_cache = Path(env["CARGO_TARGET_DIR"]) / "fskit-module-cache"
+    module_cache.mkdir(exist_ok=True)
     shared = ["xcrun", "swiftc", "-parse-as-library", "-j", "2", "-swift-version", "5", "-sdk", sdk,
-              "-target", f"{platform.machine()}-apple-macos27.0", "-module-cache-path", output / "module-cache"]
+              "-target", f"{platform.machine()}-apple-macos27.0", "-module-cache-path", module_cache]
     imported = ["-I", bindings_dir, "-Xcc", f"-fmodule-map-file={bindings_dir / (MODULE + 'FFI.modulemap')}"]
     command(shared + imported + ["-module-name", MODULE, "-emit-module", "-emit-object", "-whole-module-optimization",
                                   "-emit-module-path", module / (MODULE + ".swiftmodule"),

@@ -15,6 +15,15 @@ deletes a prior result. Both Cargo and Swift use at most two jobs; Cargo
 incremental compilation is disabled. The generator, runtime and macros must
 resolve to the same clean UniFFI fork checkout at Weft's committed gitlink.
 
+Run both stages serially through the main agent's central queue. Each stage
+requires at least 30 GiB of free space on the target volume before it starts.
+The explicit `--target-dir` sets `CARGO_TARGET_DIR`; Swift uses
+`CARGO_TARGET_DIR/fskit-module-cache`, created on demand, for its rebuildable
+module cache. Generated bindings, the App, compiled module objects and receipts
+remain in the fixed `.artifacts` output directories, separate from this cache.
+Existing caches are not moved. The main agent may retire the module cache once
+the workset is complete and no active or queued consumer needs it.
+
 From the integrated Weft repository root, with `WEFT_TARGET` set to the existing
 central target directory:
 
