@@ -38,15 +38,17 @@ impl SourceDescriptor {
         }
         match &self.representation {
             Representation::Original => {}
-            Representation::Remux { original } | Representation::Proxy { original } => {
+            Representation::Proxy { original } => {
                 original.validate()?;
                 if original == &self.identity {
                     return Err(MediaError::InvalidInput);
                 }
             }
-            // An idempotent preview can preserve the original bytes and identity.
-            // Its presentation role and validated lineage still remain Preview.
-            Representation::Preview { original } => original.validate()?,
+            // Idempotent remux and preview operations can preserve the original bytes.
+            // Their explicit presentation role and validated lineage still remain distinct.
+            Representation::Remux { original } | Representation::Preview { original } => {
+                original.validate()?;
+            }
         }
         if let ReadChannel::Renewable { channel_id } = &self.channel {
             validate_label(channel_id)?;
@@ -347,7 +349,7 @@ mod tests {
     }
 
     #[test]
-    fn equal_preview_lineage_is_valid_but_remux_and_proxy_still_require_distinct_identity() {
+    fn equal_preview_and_remux_lineage_is_valid_but_proxy_requires_distinct_identity() {
         for identity in [
             SourceIdentity::Cas {
                 hash: "a".repeat(64),
@@ -363,15 +365,12 @@ mod tests {
                 channel_id: "stable-channel".into(),
             };
             assert_eq!(descriptor.validate(), Ok(()));
-            for representation in [
-                Representation::Remux {
-                    original: identity.clone(),
-                },
-                Representation::Proxy { original: identity },
-            ] {
-                descriptor.representation = representation;
-                assert_eq!(descriptor.validate(), Err(MediaError::InvalidInput));
-            }
+            descriptor.representation = Representation::Remux {
+                original: identity.clone(),
+            };
+            assert_eq!(descriptor.validate(), Ok(()));
+            descriptor.representation = Representation::Proxy { original: identity };
+            assert_eq!(descriptor.validate(), Err(MediaError::InvalidInput));
         }
     }
 
@@ -407,6 +406,58 @@ mod tests {
             );
             let mut descriptor = valid.clone();
             descriptor.representation = Representation::Preview { original: invalid };
+            assert_eq!(descriptor.validate(), Err(MediaError::InvalidInput));
+        }
+        let mut descriptor = valid.clone();
+        descriptor.size = i64::MAX as u64 + 1;
+        assert_eq!(descriptor.validate(), Err(MediaError::InvalidInput));
+        for channel_id in [String::new(), "invalid\nchannel".into(), "x".repeat(513)] {
+            let mut descriptor = valid.clone();
+            descriptor.channel = ReadChannel::Renewable { channel_id };
+            assert_eq!(descriptor.validate(), Err(MediaError::InvalidInput));
+        }
+    }
+
+    #[test]
+    fn equal_remux_lineage_preserves_identity_size_and_channel_validation() {
+        let identity = SourceIdentity::Cas {
+            hash: "a".repeat(64),
+        };
+        let valid = SourceDescriptor {
+            representation: Representation::Remux {
+                original: identity.clone(),
+            },
+            identity,
+            size: 1,
+            channel: ReadChannel::Pinned,
+        };
+        for invalid in [
+            SourceIdentity::Cas {
+                hash: "a".repeat(63),
+            },
+            SourceIdentity::Cas {
+                hash: "g".repeat(64),
+            },
+            SourceIdentity::Versioned {
+                source_id: String::new(),
+                version: "v1".into(),
+            },
+            SourceIdentity::Versioned {
+                source_id: "snapshot".into(),
+                version: String::new(),
+            },
+            SourceIdentity::Versioned {
+                source_id: "snapshot".into(),
+                version: "invalid\nversion".into(),
+            },
+        ] {
+            let mut descriptor = valid.clone();
+            descriptor.identity = invalid.clone();
+            descriptor.representation = Representation::Remux {
+                original: invalid.clone(),
+            };
+            assert_eq!(descriptor.validate(), Err(MediaError::InvalidInput));
+            descriptor.identity = valid.identity.clone();
             assert_eq!(descriptor.validate(), Err(MediaError::InvalidInput));
         }
         let mut descriptor = valid.clone();
