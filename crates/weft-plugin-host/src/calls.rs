@@ -1,6 +1,7 @@
 use crate::{
     Attempt, Error, PluginHandle,
     process::{CONTROL_TIMEOUT, Runtime},
+    progress::ObserveValidator,
     protocol,
 };
 use connectrpc::client::CallOptions;
@@ -102,7 +103,11 @@ impl Runtime {
             .instance_id
             .clone();
         let mut opened = false;
-        let result = self
+        let mut observer = None;
+        let mut observation = ObserveValidator::default();
+        let mut observation_failure = None;
+        let mut bound = false;
+        let mut result = self
             .select(&attempt, &cancelled, deadline, async {
                 attempt.ensure_current()?;
                 opened = true;
@@ -139,28 +144,165 @@ impl Runtime {
                     )));
                 }
                 invocation = admitted;
-                attempt.ensure_current()?;
-                operation(client.clone(), invocation.clone(), options(deadline)).await
+                attempt.publish_progress(|sink| {
+                    sink.pending(&invocation);
+                    Ok(())
+                })?;
+                let mut stream = client
+                    .observe_progress_with_options(
+                        invocation.clone(),
+                        options(deadline)
+                            .with_max_message_size(MAX_PROGRESS_BYTES)
+                            .with_element_memory_limit(MAX_PROGRESS_BYTES * 2),
+                    )
+                    .await
+                    .map_err(observation_error)?;
+                let binding = stream
+                    .message()
+                    .await
+                    .map_err(observation_error)?
+                    .ok_or_else(|| protocol(ConnectError::data_loss("progress binding missing")))?
+                    .to_owned_message();
+                check_progress_frame(&binding, &invocation).map_err(protocol)?;
+                if binding.sequence != 0 || binding.progress.is_set() || binding.finished {
+                    return Err(protocol(ConnectError::data_loss(
+                        "progress binding must precede operation",
+                    )));
+                }
+                attempt.publish_progress(|sink| {
+                    sink.bind(&invocation);
+                    Ok(())
+                })?;
+                observer = Some(stream);
+                bound = true;
+                let operation = operation(client.clone(), invocation.clone(), options(deadline));
+                tokio::pin!(operation);
+                loop {
+                    tokio::select! {
+                        // Always poll the original operation even during a malicious
+                        // observation flood. Its original deadline remains in force.
+                        biased;
+                        result = &mut operation => break result,
+                        frame = async { observer.as_mut().expect("active progress reader").message().await }, if observer.is_some() => {
+                            match frame {
+                                Ok(Some(frame)) => {
+                                    if let Err(error) = attempt.observe_progress(&mut observation, &invocation, &frame.to_owned_message()) {
+                                        attempt.finish_progress(&invocation, Some(error.clone()));
+                                        return Err(error);
+                                    }
+                                }
+                                Ok(None) if observation.finished() => { observer = None; },
+                                result => {
+                                    let error = match result {
+                                        Err(error) => observation_error(error),
+                                        _ => Error::from(ConnectError::unavailable("progress observation ended before call drain")),
+                                    };
+                                    attempt.finish_progress(&invocation, Some(error.clone()));
+                                    if error.is_protocol() { return Err(error); }
+                                    observation_failure = Some(error);
+                                    observer = None;
+                                }
+                            }
+                        }
+                    }
+                }
             })
             .await;
+        if !bound && invocation.lease_id != 0 {
+            attempt.finish_progress(
+                &invocation,
+                Some(
+                    result
+                        .as_ref()
+                        .err()
+                        .cloned()
+                        .unwrap_or(Error::WorkerStopped),
+                ),
+            );
+        }
         // A cancelled Open may already have executed remotely: lease zero
         // cancels exactly this request/attempt in the current process instance.
-        let mut cleanup_failure = None;
-        if opened {
-            let cleanup = tokio::time::timeout(
-                CONTROL_TIMEOUT,
+        let control_deadline = Instant::now() + CONTROL_TIMEOUT;
+        let cleanup = async {
+            if !opened {
+                return None;
+            }
+            match tokio::time::timeout_at(
+                control_deadline,
                 client.cancel_with_options(
-                    invocation,
+                    invocation.clone(),
                     CallOptions::default().with_timeout(CONTROL_TIMEOUT),
                 ),
             )
-            .await;
-            cleanup_failure = match cleanup {
+            .await
+            {
                 Ok(Ok(_)) => None,
                 Ok(Err(error)) => Some(Error::from(error)),
                 Err(_) => Some(Error::Timeout),
+            }
+        };
+        tokio::pin!(cleanup);
+        let mut cleanup_pending = true;
+        let mut cleanup_failure = None;
+        let mut drain_deadline = deadline;
+        // Poll the original Cancel first, then drain Observe in this same worker.
+        // Waiting for Observe before starting Cancel would deadlock on Active.finished.
+        // A failed Cancel shares its existing control window with the tail; it
+        // never leaves tracker/permits waiting for the longer business deadline.
+        while cleanup_pending || observer.is_some() {
+            tokio::select! {
+                biased;
+                failure = &mut cleanup, if cleanup_pending => {
+                    cleanup_pending = false;
+                    cleanup_failure = failure;
+                    if cleanup_failure.is_some() {
+                        drain_deadline = deadline.min(control_deadline);
+                    }
+                }
+                frame = async {
+                    // Check before polling too: an always-ready invalid peer
+                    // cannot extend the deadline by keeping message() ready.
+                    if Instant::now() >= drain_deadline {
+                        return Err(Error::Timeout);
+                    }
+                    tokio::time::timeout_at(
+                        drain_deadline,
+                        observer.as_mut().expect("active progress reader").message(),
+                    ).await.map_err(|_| Error::Timeout)?
+                        .map(|frame| frame.map(|frame| frame.to_owned_message()))
+                        .map_err(observation_error)
+                }, if observer.is_some() => {
+                    let failure = match frame {
+                        Ok(Some(frame)) => match attempt.observe_progress(&mut observation, &invocation, &frame) {
+                            Ok(()) => continue,
+                            Err(error) => Some(error),
+                        },
+                        Ok(None) if observation.finished() => None,
+                        Ok(None) => Some(Error::from(ConnectError::unavailable("progress terminal missing"))),
+                        Err(error) => Some(error),
+                    };
+                    if let Some(error) = &failure {
+                        attempt.finish_progress(&invocation, Some(error.clone()));
+                    }
+                    observation_failure = failure;
+                    observer = None;
+                }
+            }
+        }
+        // Observation loss alone remains advisory. If cleanup also failed,
+        // keep that loss beside the business and cleanup causes as well.
+        if let Some(error) = observation_failure
+            && (error.is_protocol() || cleanup_failure.is_some())
+        {
+            result = match result {
+                Ok(_) => Err(error),
+                Err(cause) => Err(Error::CallObservation {
+                    cause: Arc::new(cause),
+                    observation: Arc::new(error),
+                }),
             };
         }
+        attempt.finish_progress(&invocation, None);
         // Retain the complete disposition once. Saving cleanup first would
         // make the sticky service failure lose the original call error.
         let result = match (result, cleanup_failure) {
@@ -174,7 +316,7 @@ impl Runtime {
         };
         if let Err(error) = &result {
             let broken = error.has_cleanup()
-                || matches!(error, Error::Protocol(_))
+                || error.is_protocol()
                 || matches!(error, Error::Rpc(rpc) if matches!(rpc.code, ErrorCode::DataLoss | ErrorCode::ResourceExhausted));
             if broken {
                 self.fail(error.clone());
@@ -245,6 +387,17 @@ impl Runtime {
         }
     }
 }
+fn observation_error(error: ConnectError) -> Error {
+    if matches!(
+        error.code,
+        ErrorCode::DataLoss | ErrorCode::ResourceExhausted | ErrorCode::InvalidArgument
+    ) {
+        protocol(error)
+    } else {
+        Error::from(error)
+    }
+}
+
 fn options(deadline: Instant) -> CallOptions {
     CallOptions::default().with_timeout(deadline.saturating_duration_since(Instant::now()))
 }
@@ -403,6 +556,7 @@ impl PluginHandle {
         let cancelled = CancellationToken::new();
         let (send, receive) = mpsc::channel(1);
         let (lease_tx, lease) = tokio::sync::watch::channel(None);
+        let progress_attempt = attempt.clone();
         let completion = self.runtime.launch(
             attempt.clone(),
             timeout,
@@ -410,7 +564,7 @@ impl PluginHandle {
             move |client, invocation, options| async move {
                 request.invocation = Some(invocation.clone()).into();
                 let mut validator = ReadValidator::new(&request)?;
-                lease_tx.send_replace(Some(invocation));
+                lease_tx.send_replace(Some(invocation.clone()));
                 let mut stream = client.read_with_options(request, options).await?;
                 loop {
                     // Reserve before reading: at most one frame is queued locally.
@@ -420,6 +574,11 @@ impl PluginHandle {
                         Some(frame) => {
                             let frame = frame.to_owned_message();
                             validator.accept(&frame).map_err(protocol)?;
+                            if let Some(value) = frame.progress.as_option() {
+                                progress_attempt.publish_progress(|sink| {
+                                    sink.accept(&invocation, value, true)
+                                })?;
+                            }
                             permit.send(frame);
                         }
                         None => {

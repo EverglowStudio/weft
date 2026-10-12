@@ -26,6 +26,8 @@ pub enum Error {
     },
     #[error("media worker stopped unexpectedly")]
     Worker,
+    #[error("media progress failed: {0}")]
+    Progress(#[from] crate::ffmpeg_progress::Error),
     #[error("media filesystem operation failed")]
     Io(#[source] Arc<std::io::Error>),
     #[error("CAS operation failed")]
@@ -60,6 +62,7 @@ impl Error {
             Self::Timeout => ConnectError::deadline_exceeded("media derivation timed out"),
             Self::Closed => ConnectError::unavailable("media worker closed"),
             Self::Media(message) => ConnectError::data_loss(message),
+            Self::Progress(_) => ConnectError::data_loss("invalid media progress"),
             _ => ConnectError::internal("media worker or cleanup failed"),
         }
     }

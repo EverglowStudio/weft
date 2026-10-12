@@ -5,8 +5,9 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo},
     service::TowerToHyperService,
 };
+use std::collections::HashMap;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicU64, Ordering},
 };
 use weft_plugin_sdk::*;
@@ -15,7 +16,27 @@ struct Raw {
     fixture: Fixture,
     stop: CancellationToken,
     leases: AtomicU64,
+    observations: Mutex<HashMap<u64, RawObservation>>,
 }
+#[derive(Clone, Default)]
+struct RawObservation {
+    finished: CancellationToken,
+    acknowledged: CancellationToken,
+}
+
+fn progress(stage_instance: u64, completed: u64) -> Progress {
+    Progress {
+        stage_instance,
+        phase: ProgressPhase::Resolve.into(),
+        unit: ProgressUnit::Items.into(),
+        completed,
+        total: Some(3),
+        total_kind: ProgressTotalKind::Exact.into(),
+        stage_state: ProgressStageState::Running.into(),
+        ..Default::default()
+    }
+}
+
 #[allow(refining_impl_trait)]
 impl PluginService for Raw {
     async fn handshake(
@@ -37,7 +58,113 @@ impl PluginService for Raw {
     ) -> ServiceResult<Invocation> {
         let mut invocation = request.to_owned_message();
         invocation.lease_id = self.leases.fetch_add(1, Ordering::Relaxed);
+        self.observations
+            .lock()
+            .unwrap()
+            .insert(invocation.lease_id, RawObservation::default());
         Ok(Response::new(invocation))
+    }
+    async fn observe_progress(
+        &self,
+        _: RequestContext,
+        request: ServiceRequest<'_, Invocation>,
+    ) -> ServiceResult<connectrpc::ServiceStream<ProgressFrame>> {
+        let invocation = request.to_owned_message();
+        let observation = self
+            .observations
+            .lock()
+            .unwrap()
+            .get(&invocation.lease_id)
+            .cloned()
+            .unwrap();
+        let finished = observation.finished;
+        let mode = self.fixture.mode.clone();
+        let stream: connectrpc::ServiceStream<ProgressFrame> = Box::pin(
+            async_stream::try_stream! {
+                let mut binding = invocation.clone();
+                if mode == "progress-binding" { binding.lease_id += 1; }
+                if mode == "progress-oversize" { binding.request_id = "x".repeat(MAX_PROGRESS_BYTES + 1); }
+                yield ProgressFrame { invocation: Some(binding).into(), ..Default::default() };
+                if mode == "progress-loss" { return; }
+                if mode == "progress-stall" { std::future::pending::<()>().await; }
+                if mode.starts_with("progress-cancel-") {
+                    yield ProgressFrame { invocation: Some(invocation.clone()).into(), sequence: 1,
+                        progress: Some(progress(1, 1)).into(), ..Default::default() };
+                    finished.cancelled().await;
+                    let sequence = if mode == "progress-cancel-tail-error" { 2 } else {
+                        // This ordinary tail must be checked without publishing count 2
+                        // after the test cancels the very same Attempt.
+                        yield ProgressFrame { invocation: Some(invocation.clone()).into(), sequence: 2,
+                            progress: Some(progress(1, 2)).into(), ..Default::default() };
+                        3
+                    };
+                    if mode == "progress-cancel-missing" { return; }
+                    let mut terminal = ProgressFrame { invocation: Some(invocation.clone()).into(),
+                        sequence, finished: true, ..Default::default() };
+                    match mode.as_str() {
+                        "progress-cancel-invalid" | "progress-cancel-tail-error" => {
+                            let mut invalid = progress(1, 3);
+                            invalid.phase = 999.into();
+                            yield ProgressFrame { invocation: Some(invocation.clone()).into(), sequence,
+                                progress: Some(invalid).into(), ..Default::default() };
+                            terminal.sequence = sequence + 1;
+                        },
+                        "progress-cancel-stale" => terminal.invocation.as_option_mut().unwrap().lease_id += 1,
+                        _ => {},
+                    }
+                    yield terminal.clone();
+                    if mode == "progress-cancel-duplicate-terminal" { yield terminal; }
+                    if mode == "progress-cancel-after-terminal" {
+                        yield ProgressFrame { invocation: Some(invocation).into(), sequence: 4,
+                            progress: Some(progress(1, 3)).into(), ..Default::default() };
+                    }
+                    return;
+                }
+                if mode == "progress-stage-regression" {
+                    for (sequence, stage) in [(1, 2), (2, 1)] {
+                        yield ProgressFrame { invocation: Some(invocation.clone()).into(), sequence,
+                            progress: Some(progress(stage, 1)).into(), ..Default::default() };
+                    }
+                    finished.cancelled().await;
+                    yield ProgressFrame { invocation: Some(invocation).into(), sequence: 3,
+                        finished: true, ..Default::default() };
+                    return;
+                }
+                if matches!(mode.as_str(), "progress-late-observe" | "progress-late-read") {
+                    let stage = if mode == "progress-late-observe" {
+                        // A real Read ACK proves the Host accepted its newer stage.
+                        observation.acknowledged.cancelled().await;
+                        1
+                    } else { 2 };
+                    yield ProgressFrame { invocation: Some(invocation.clone()).into(), sequence: 1,
+                        progress: Some(progress(stage, 1)).into(), ..Default::default() };
+                    finished.cancelled().await;
+                    yield ProgressFrame { invocation: Some(invocation).into(), sequence: 2,
+                        finished: true, ..Default::default() };
+                    return;
+                }
+                // Make the malformed tail occur only after the business result and
+                // original Cancel, so neither of those errors may be overwritten.
+                if mode == "progress-tail-error" { finished.cancelled().await; }
+                if matches!(mode.as_str(), "progress-invalid" | "progress-stale" | "progress-order" | "progress-dual-error" | "progress-tail-error") {
+                    let mut identity = invocation.clone();
+                    if mode == "progress-stale" { identity.attempt += 1; }
+                    let value = Progress {
+                        stage_instance: 1, phase: ProgressPhase::Resolve.into(), unit: ProgressUnit::Items.into(),
+                        completed: 1, total: Some(2), total_kind: ProgressTotalKind::Exact.into(),
+                        stage_state: ProgressStageState::Running.into(), ..Default::default()
+                    };
+                    let mut frame = ProgressFrame { invocation: Some(identity).into(), sequence: 1,
+                        progress: Some(value).into(), ..Default::default() };
+                    if matches!(mode.as_str(), "progress-invalid" | "progress-dual-error" | "progress-tail-error") { frame.progress.as_option_mut().unwrap().phase = 999.into(); }
+                    yield frame.clone();
+                    if mode == "progress-order" { yield frame; }
+                }
+                finished.cancelled().await;
+                yield ProgressFrame { invocation: Some(invocation).into(), sequence: 2, finished: true, ..Default::default() };
+            },
+        );
+        Ok(Response::new(stream))
     }
     async fn discover(
         &self,
@@ -57,6 +184,10 @@ impl PluginService for Raw {
         request: ServiceRequest<'_, ResolveRequest>,
     ) -> ServiceResult<ResolveResponse> {
         let request = request.to_owned_message();
+        if self.fixture.mode.starts_with("progress-cancel-") {
+            self.fixture.mark("resolve");
+            std::future::pending::<()>().await;
+        }
         Ok(Response::new(
             self.fixture
                 .resolve(self.call(&request.invocation), request)
@@ -78,6 +209,39 @@ impl PluginService for Raw {
         request: ServiceRequest<'_, ReadRequest>,
     ) -> ServiceResult<PluginStream> {
         let request = request.to_owned_message();
+        if matches!(
+            self.fixture.mode.as_str(),
+            "progress-late-observe" | "progress-late-read"
+        ) {
+            self.fixture.mark("read");
+            let invocation = request.invocation.as_option().unwrap().clone();
+            let observation = self
+                .observations
+                .lock()
+                .unwrap()
+                .get(&invocation.lease_id)
+                .cloned()
+                .unwrap();
+            let late_read = self.fixture.mode == "progress-late-read";
+            let stream: PluginStream = Box::pin(async_stream::try_stream! {
+                if late_read {
+                    yield ReadFrame { invocation: Some(invocation.clone()).into(), sequence: 1,
+                        offset: 0, data: vec![0], ..Default::default() };
+                    // The reader only ACKs after its test saw Observe stage 2.
+                    observation.acknowledged.cancelled().await;
+                    yield ReadFrame { invocation: Some(invocation.clone()).into(), sequence: 2,
+                        offset: 1, progress: Some(progress(1, 1)).into(), ..Default::default() };
+                } else {
+                    yield ReadFrame { invocation: Some(invocation.clone()).into(), sequence: 1,
+                        offset: 0, progress: Some(progress(2, 1)).into(), ..Default::default() };
+                    yield ReadFrame { invocation: Some(invocation.clone()).into(), sequence: 2,
+                        offset: 0, data: vec![0], ..Default::default() };
+                }
+                yield ReadFrame { invocation: Some(invocation).into(), sequence: 3,
+                    offset: 1, complete: true, ..Default::default() };
+            });
+            return Ok(Response::new(stream));
+        }
         Ok(Response::new(
             self.fixture
                 .read(self.call(&request.invocation), request)
@@ -87,18 +251,46 @@ impl PluginService for Raw {
     async fn acknowledge(
         &self,
         _: RequestContext,
-        _: ServiceRequest<'_, AcknowledgeRequest>,
+        request: ServiceRequest<'_, AcknowledgeRequest>,
     ) -> ServiceResult<Empty> {
+        if request.sequence == 1
+            && let Some(observation) = self
+                .observations
+                .lock()
+                .unwrap()
+                .get(&request.invocation.lease_id)
+        {
+            observation.acknowledged.cancel();
+        }
         Ok(Response::new(Empty::default()))
     }
     async fn cancel(
         &self,
         _: RequestContext,
-        _: ServiceRequest<'_, Invocation>,
+        request: ServiceRequest<'_, Invocation>,
     ) -> ServiceResult<Empty> {
         self.fixture.mark("cancel");
+        // These failures deliberately leave Observe waiting for a finish that
+        // never happens, unlike the original cancel-error/timeout fixtures.
         match self.fixture.mode.as_str() {
-            "cancel-error" => Err(ConnectError::unavailable("fixture cancellation failed")),
+            "progress-cancel-no-finish-error" => {
+                return Err(ConnectError::unavailable(
+                    "fixture cancellation failed before finish",
+                ));
+            }
+            "progress-cancel-no-finish-timeout" => return std::future::pending().await,
+            _ => {}
+        }
+        if let Some(observation) = self.observations.lock().unwrap().remove(&request.lease_id) {
+            observation.finished.cancel();
+        }
+        match self.fixture.mode.as_str() {
+            "cancel-error"
+            | "progress-dual-error"
+            | "progress-tail-error"
+            | "progress-cancel-tail-error" => {
+                Err(ConnectError::unavailable("fixture cancellation failed"))
+            }
             "cancel-canceled" => Err(ConnectError::canceled("fixture cancellation refused")),
             "cancel-timeout" => std::future::pending().await,
             _ => Ok(Response::new(Empty::default())),
@@ -114,7 +306,12 @@ impl PluginService for Raw {
         // period and reap this child, not merely return after the control RPC.
         if !matches!(
             self.fixture.mode.as_str(),
-            "stubborn" | "cancel-error" | "cancel-canceled" | "cancel-timeout"
+            "stubborn"
+                | "cancel-error"
+                | "cancel-canceled"
+                | "cancel-timeout"
+                | "progress-cancel-no-finish-error"
+                | "progress-cancel-no-finish-timeout"
         ) {
             self.stop.cancel();
         }
@@ -126,6 +323,7 @@ impl Raw {
         Call {
             invocation: invocation.clone(),
             cancelled: self.stop.child_token(),
+            progress: ProgressReporter::new(invocation.clone()).unwrap(),
         }
     }
 }
@@ -139,6 +337,7 @@ pub async fn serve(
         fixture,
         stop: stop.clone(),
         leases: AtomicU64::new(1),
+        observations: Mutex::new(HashMap::new()),
     };
     let service =
         connectrpc::ConnectRpcService::new(Arc::new(raw).register(connectrpc::Router::new()));

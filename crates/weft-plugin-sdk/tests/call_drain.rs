@@ -89,6 +89,152 @@ fn options() -> CallOptions {
     CallOptions::default().with_timeout(DEADLINE)
 }
 
+#[tokio::test]
+async fn progress_binds_once_before_unary_reply_and_does_not_own_child_cleanup() {
+    for read_future in [false, true] {
+        let mut h = Harness::new(Finish::Ok).await;
+        let lease = h.open("progress", 1).await;
+        let wrong_instance = Invocation {
+            instance_id: "old-process".into(),
+            ..lease.clone()
+        };
+        let error = h
+            .client
+            .observe_progress_with_options(wrong_instance, options())
+            .await
+            .unwrap()
+            .message()
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code, ErrorCode::Aborted);
+        let mut observer = h
+            .client
+            .observe_progress_with_options(lease.clone(), options())
+            .await
+            .unwrap();
+        let binding = observer
+            .message()
+            .await
+            .unwrap()
+            .unwrap()
+            .to_owned_message();
+        assert_eq!(binding.sequence, 0);
+        assert!(!binding.progress.is_set());
+        check_echo(binding.invocation.as_option(), &lease).unwrap();
+        // Observe did not consume started or another business slot.
+        let error = h
+            .client
+            .observe_progress_with_options(lease.clone(), options())
+            .await
+            .unwrap()
+            .message()
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code, ErrorCode::AlreadyExists);
+        let spare = h.open("spare", 1).await;
+        assert_eq!(
+            h.client
+                .open_with_options(h.invocation("full", 1), options())
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::ResourceExhausted
+        );
+        let client = h.client.clone();
+        let invocation = lease.clone();
+        let call = tokio::spawn(async move {
+            if read_future {
+                let mut response = client
+                    .read_with_options(read(&invocation, "future-pending"), options())
+                    .await?;
+                response.message().await.map(|_| ())
+            } else {
+                client
+                    .resolve_with_options(
+                        ResolveRequest {
+                            invocation: Some(invocation).into(),
+                            target: "progress-pending".into(),
+                            ..Default::default()
+                        },
+                        options(),
+                    )
+                    .await
+                    .map(|_| ())
+            }
+        });
+        let mut tool = started(&mut h.observers).await;
+        let frame = tokio::time::timeout(DEADLINE, observer.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .to_owned_message();
+        check_progress_frame(&frame, &lease).unwrap();
+        assert_eq!(frame.progress.completed, 1);
+        assert_eq!(frame.progress.total, Some(2));
+        assert!(
+            !call.is_finished(),
+            "progress must precede unary/Read future response"
+        );
+        // A slow consumer cannot backpressure a synchronous reporter.
+        for _ in 0..1_000 {
+            tool.progress
+                .report(tool.progress.latest().unwrap())
+                .unwrap();
+        }
+        drop(observer);
+        let error = h
+            .client
+            .observe_progress_with_options(lease.clone(), options())
+            .await
+            .unwrap()
+            .message()
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.code,
+            ErrorCode::AlreadyExists,
+            "drop cannot admit another observer"
+        );
+        assert_live(&tool);
+        assert!(!call.is_finished());
+        let cancelled = cancel(&h.client, &lease);
+        assert_eq!(receive(&mut h.observers.finishing).await, lease);
+        assert_live(&tool);
+        release(&mut tool).await;
+        cancelled.await.unwrap().unwrap();
+        assert_eq!(call.await.unwrap().unwrap_err().code, ErrorCode::Canceled);
+        assert_reaped(&mut h.observers, &tool).await;
+        let error = h
+            .client
+            .observe_progress_with_options(lease.clone(), options())
+            .await
+            .unwrap()
+            .message()
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.code,
+            ErrorCode::Aborted,
+            "retired leases cannot be observed"
+        );
+        assert_eq!(
+            tool.progress
+                .report(tool.progress.latest().unwrap())
+                .unwrap_err()
+                .code,
+            ErrorCode::Aborted
+        );
+        cancel(&h.client, &spare).await.unwrap().unwrap();
+        h.plugin.assert_hooks(1);
+        h.close().await.unwrap();
+    }
+}
+
 fn discover(invocation: &Invocation, target: &str) -> DiscoverRequest {
     DiscoverRequest {
         invocation: Some(invocation.clone()).into(),

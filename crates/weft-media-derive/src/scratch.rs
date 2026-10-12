@@ -12,6 +12,8 @@ use std::{
     time::Instant,
 };
 use weft_core::files::FileStore;
+use crate::ffmpeg_progress::Stage;
+use weft_plugin_sdk::{ProgressPhase, ProgressTotalKind, ProgressUnit};
 
 pub(crate) struct Scratch {
     pub root: PathBuf,
@@ -140,11 +142,20 @@ impl Scratch {
     pub fn prepare(&self, request: &DerivationRequest, stop: &Stop) -> Result<DerivationReport> {
         stop.check()?;
         request.validate()?;
+        let mut probing = Stage::unknown(stop.progress.as_ref(), ProgressPhase::Probe)?;
         process::verify_tools(&self.tools, &request.tools, stop)?;
+        probing.finish()?;
         let key = request.key()?;
         let candidate = self.root.join(&key);
         if candidate.try_exists()? {
-            return self.report(request, stop);
+            let report = self.report(request, stop)?;
+            let phase = if matches!(request.operation, crate::Operation::Remux { .. }) {
+                ProgressPhase::Remux
+            } else {
+                ProgressPhase::Transcode
+            };
+            Stage::unknown(stop.progress.as_ref(), phase)?.reused()?;
+            return Ok(report);
         }
         let (count, bytes) = self.cache_usage()?;
         // Reserve a full result plus its report, rather than admitting optimistic
@@ -159,6 +170,7 @@ impl Scratch {
         let result = self.generate(request, &partial, stop);
         match result {
             Ok(report) => {
+                let mut progress = Stage::unknown(stop.progress.as_ref(), ProgressPhase::Publish)?;
                 let published = stop
                     .check()
                     .and_then(|_| fs::rename(&partial, &candidate).map_err(Error::from))
@@ -171,6 +183,7 @@ impl Scratch {
                     }
                     return Err(error);
                 }
+                progress.finish()?;
                 Ok(report)
             }
             Err(error) => match fs::remove_dir_all(&partial) {
@@ -201,12 +214,14 @@ impl Scratch {
             let input = partial.join("input");
             self.copy_source(&request.source, &input, stop)?;
             let lock = self.lock()?;
+            let mut progress = Stage::unknown(stop.progress.as_ref(), ProgressPhase::Probe)?;
             let info = crate::image::inspect(&self.tools, &lock, &partial, request, stop)?;
             if process::file_hash(&input, MAX_SOURCE_BYTES, stop)? != request.source.hash {
                 return Err(Error::Changed);
             }
             process::verify_tools(&self.tools, &request.tools, stop)?;
             stop.check()?;
+            progress.finish()?;
             Ok(info)
         })();
         let cleanup = fs::remove_dir_all(&partial)
@@ -231,6 +246,13 @@ impl Scratch {
             .write(true)
             .create_new(true)
             .open(input)?;
+        let mut progress = Stage::begin(
+            stop.progress.as_ref(),
+            ProgressPhase::Transfer,
+            ProgressUnit::Bytes,
+            Some(source.size),
+            ProgressTotalKind::Exact,
+        )?;
         let mut hash = blake3::Hasher::new();
         let mut offset = 0;
         while offset < source.size {
@@ -242,11 +264,13 @@ impl Scratch {
             file.write_all(&bytes)?;
             hash.update(&bytes);
             offset += bytes.len() as u64;
+            progress.set(offset)?;
         }
         if offset != source.size || hash.finalize().to_hex().as_str() != source.hash {
             return Err(Error::Changed);
         }
         file.sync_all()?;
+        progress.finish()?;
         Ok(())
     }
 
@@ -272,6 +296,7 @@ impl Scratch {
             self.copy_source(&request.source, &input, stop)
                 .map_err(probe_source_error)?;
             let lock = self.lock()?;
+            let mut progress = Stage::unknown(stop.progress.as_ref(), ProgressPhase::Probe)?;
             let streams = crate::video::inspect(&self.tools, &lock, &partial, stop)?;
             if process::file_hash(&input, MAX_SOURCE_BYTES, stop)? != request.source.hash {
                 return Err(Error::Changed);
@@ -282,6 +307,7 @@ impl Scratch {
                 .map_err(probe_source_error)?;
             process::verify_tools(&self.tools, &request.tools, stop)?;
             stop.check()?;
+            progress.finish()?;
             Ok(crate::VideoSourceInfo {
                 source: request.source.clone(),
                 tools: request.tools.clone(),
@@ -330,12 +356,16 @@ impl Scratch {
         let source_copy_ms = millis(started.elapsed());
         let lock = self.lock()?;
         let dimensions = if request.operation.is_image() {
-            crate::image::generate(&self.tools, &lock, directory, request, stop)?
+            let mut progress = Stage::unknown(stop.progress.as_ref(), ProgressPhase::Transcode)?;
+            let dimensions = crate::image::generate(&self.tools, &lock, directory, request, stop)?;
+            progress.finish()?;
+            dimensions
         } else {
             crate::video::generate(&self.tools, &lock, directory, request, stop)?;
             None
         };
         let validate = Instant::now();
+        let mut progress = Stage::unknown(stop.progress.as_ref(), ProgressPhase::Verify)?;
         if request.operation.is_image() {
             crate::image::verify(
                 &self.tools,
@@ -358,6 +388,7 @@ impl Scratch {
             return Err(Error::Changed);
         }
         process::verify_tools(&self.tools, &request.tools, stop)?;
+        progress.finish()?;
         let report = DerivationReport {
             request: request.clone(),
             key: request.key()?,

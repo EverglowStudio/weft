@@ -7,6 +7,8 @@ service PluginService {
   // Host-only admission. Request lease_id must be zero; response assigns a
   // nonzero, process-local lease. SDK/host perform this before each operation.
   rpc Open(Invocation) returns (Invocation);
+  // One observer of the existing lease; never admits or starts an operation.
+  rpc ObserveProgress(Invocation) returns (stream ProgressFrame);
   rpc Discover(DiscoverRequest) returns (DiscoverResponse);
   rpc Resolve(ResolveRequest) returns (ResolveResponse);
   // Explicit opaque action. No idempotency guarantee or automatic replay.
@@ -89,10 +91,59 @@ message ReadRequest {
   optional uint64 length = 4;
   bytes context = 5;
 }
+enum ProgressPhase {
+  PROGRESS_PHASE_UNSPECIFIED = 0;
+  PROGRESS_PHASE_QUEUED = 1;
+  PROGRESS_PHASE_DISCOVER = 2;
+  PROGRESS_PHASE_RESOLVE = 3;
+  PROGRESS_PHASE_PROBE = 4;
+  PROGRESS_PHASE_SOURCE_DOWNLOAD = 5;
+  PROGRESS_PHASE_REMUX = 6;
+  PROGRESS_PHASE_TRANSCODE = 7;
+  PROGRESS_PHASE_TRANSFER = 8;
+  PROGRESS_PHASE_VERIFY = 9;
+  PROGRESS_PHASE_SEAL = 10;
+  PROGRESS_PHASE_PUBLISH = 11;
+  PROGRESS_PHASE_CLEANUP = 12;
+}
+enum ProgressUnit {
+  PROGRESS_UNIT_UNSPECIFIED = 0;
+  PROGRESS_UNIT_NONE = 1;
+  PROGRESS_UNIT_BYTES = 2;
+  PROGRESS_UNIT_ITEMS = 3;
+  PROGRESS_UNIT_MEDIA_MICROSECONDS = 4;
+}
+enum ProgressTotalKind {
+  PROGRESS_TOTAL_KIND_UNSPECIFIED = 0;
+  PROGRESS_TOTAL_KIND_UNKNOWN = 1;
+  PROGRESS_TOTAL_KIND_EXACT = 2;
+  PROGRESS_TOTAL_KIND_ESTIMATED = 3;
+}
+enum ProgressStageState {
+  PROGRESS_STAGE_STATE_UNSPECIFIED = 0;
+  PROGRESS_STAGE_STATE_RUNNING = 1;
+  PROGRESS_STAGE_STATE_FINISHED = 2;
+  PROGRESS_STAGE_STATE_REUSED = 3;
+}
 message Progress {
   uint64 completed = 1;
   optional uint64 total = 2;
-  string phase = 3;
+  ProgressPhase phase = 3;
+  ProgressUnit unit = 4;
+  ProgressTotalKind total_kind = 5;
+  ProgressStageState stage_state = 6;
+  // 1..256 within one Invocation; changes when phase/unit/denominator resets.
+  uint64 stage_instance = 7;
+}
+message ProgressFrame {
+  Invocation invocation = 1;
+  // First frame: zero and no progress, confirming the exact lease binding.
+  // Subsequent frames increase strictly; coalescing may leave gaps.
+  uint64 sequence = 2;
+  Progress progress = 3;
+  // No payload: the original Active.finished barrier has completed. This is
+  // not operation success. A clean EOF must follow this terminal frame.
+  bool finished = 4;
 }
 message ReadFrame {
   Invocation invocation = 1;

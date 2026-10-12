@@ -39,8 +39,8 @@ future and any returned stream, then calls this hook **exactly once** in an
 SDK-owned task. This includes success, business error, cancellation, observer
 loss, an unpolled returned stream, and server close. A begun but unpolled
 provider future also gets the hook; an Open reservation that never begins a
-business method does not. `Call`, invocation identity and the wire protocol
-are unchanged.
+business method does not. `Call.progress` shares the same invocation and finalizer;
+only the original business call owns cancellation.
 
 Use the full `(instance_id, request_id, attempt, lease_id)` to identify owned
 resources. Register child/worker ownership before yielding, let cancellation
@@ -96,7 +96,7 @@ size or requested length must be satisfied exactly. Every frame has sequence
 1, 2, 3, ... and the current absolute byte offset. Exactly one payload is set:
 
 * Nonempty `data`, at most 256 KiB, advances the offset by its byte length.
-* `progress`, with completed/optional total/phase, does not advance the offset.
+* `progress`, with typed stage/unit/counters, does not advance the offset.
 * `complete = true`, with no data or progress, is the final application frame.
 
 Return a clean Connect end-of-stream after the completion frame. Empty files
@@ -132,10 +132,10 @@ result limits; that site policy is not a generic SDK payload limit.
 
 `Manifest.capabilities` must explicitly contain `action`. Missing capability
 or the default trait method returns `Unimplemented`; there is no Resolve
-fallback. This additive capability uses `weft.plugin.v1` and
-`PROTOCOL_VERSION = 1`: existing fields and lifecycle meanings do not change,
-and there is no protocol negotiation or downgrade. Consumers rebuild against
-the same pinned SDK/proto. Action names carry their provider contract version.
+fallback. The protocol package is `weft.plugin.v1`, with numeric
+`PROTOCOL_VERSION = 2`; version 1 is rejected without negotiation or downgrade.
+Consumers rebuild against the same pinned SDK/proto. Action names carry their
+provider contract version.
 
 Each action uses one ordinary Open lease, one Action RPC and the existing
 Cancel/finish path. The action provider future drops before the exact Call's
@@ -156,7 +156,7 @@ durable action deduplication or exactly-once receipt.
 The SDK server and `weft-plugin-host` implement the following RPC sequence;
 provider implementations do not need to call these control RPCs themselves.
 
-1. `Handshake(Hello { protocol_version: 1 }) -> Manifest`. The host requires
+1. `Handshake(Hello { protocol_version: 2 }) -> Manifest`. The host requires
    the exact protocol, registered plugin ID and artifact. The SDK's random
    `instance_id` changes for each new server instance. The identity comparison
    is a registration contract, not cryptographic executable attestation.
@@ -169,7 +169,14 @@ provider implementations do not need to call these control RPCs themselves.
    a duplicate/older in-flight attempt is rejected without cancelling a newer
    call. If the same request is already finishing, that refusal waits for its
    cleanup too. A finalizing lease still occupies one of the two slots.
-3. For reads, `Acknowledge(AcknowledgeRequest)` is a **separate unary Connect
+3. `ObserveProgress(Invocation)` attaches once to that same Active lease,
+   without another Open, started bit, slot or task owner. Its first frame echoes
+   the exact invocation with sequence zero, no payload and `finished = false`.
+   The host waits for this binding before sending the original business RPC.
+   Counter frames have increasing, possibly coalesced sequences. The terminal
+   frame has `finished = true`, a higher sequence and no payload; clean EOF must
+   follow. This terminal proves Active.finished, never business success.
+4. For reads, `Acknowledge(AcknowledgeRequest)` is a **separate unary Connect
    RPC**, carrying the complete invocation and the last consumed sequence.
    It is cumulative, can repeat the current value, cannot decrease or exceed
    the emitted sequence, and frees that many frame credits. The host sends
@@ -179,7 +186,7 @@ provider implementations do not need to call these control RPCs themselves.
    buffering cannot bypass this application window. A late ACK for an
    already retired lease is a harmless no-op; it cannot revive the lease or
    grant credit to another invocation.
-4. `Cancel(Invocation)` is idempotent and retires that exact lease, canceling
+5. `Cancel(Invocation)` is idempotent and retires that exact lease, canceling
    and waiting for its provider future/stream to drop **and its finish hook to
    succeed** before acknowledging cleanup. The host sends it after completion and on errors, deadline,
    cancellation or a dropped call. If the Open reply was lost, lease zero
@@ -189,7 +196,7 @@ provider implementations do not need to call these control RPCs themselves.
    cleanup. An ordinary business response or a completion frame alone is not
    a cleanup acknowledgement. A retired lease cannot execute again; no growing
    tombstone catalog is required.
-5. Owned process close stops new admission, cancels and waits for all host
+6. Owned process close stops new admission, cancels and waits for all host
    calls, sends `Shutdown`, waits for the process, then kills and reaps it if
    the grace period expires. The socket directory is removed afterward.
    An explicitly registered development socket is externally owned: host
@@ -252,3 +259,43 @@ CARGO_INCREMENTAL=0 cargo clippy -p weft-plugin-sdk --all-targets --locked -j 2 
 Use the integration owner's existing shared target and pinned fork checkouts.
 Existing host/process contracts remain a separate integration check; this
 source-only handoff does not rebuild their independent fixture workspace.
+
+## Same-call progress
+
+Clone `call.progress` into existing owned work. `begin(ProgressPhase,
+ProgressUnit, Option<u64>, ProgressTotalKind)` atomically reports a new Running
+stage and returns its `stage_instance`. `report(Progress)` validates and replaces
+one latest value synchronously, without IO, callbacks or observer backpressure.
+`latest()` returns that bounded value. `ProgressReporter::new(Invocation)` exists
+for direct contracts; production providers use the reporter created by Open.
+The server rejects reporting after the original finish barrier.
+
+Each invocation has at most 256 monotonically increasing stage instances.
+Changing phase, unit or denominator requires a new stage; counters within a
+stage cannot regress. Unknown totals require `None`; Exact and Estimated totals
+require a value. Neither can be exceeded: withdraw an exceeded estimate using a
+new Unknown stage. Units are None, Bytes, Items and MediaMicroseconds. None is
+status-only with zero completed and no total. Finished/Reused describe only
+that stage, and never promise a successful child exit, publication or outer close.
+The phase enum covers queue, discovery, resolution, probe, source download,
+remux, transcode, transfer, verify, seal, publish and cleanup.
+
+The one Observe reader receives at most four frames per second after binding,
+with a 4 KiB encoded-frame limit and one coalescing latest value per lease.
+The terminal frame follows the same rate bound. It can outlive slot retirement
+but cannot extend the host's original absolute deadline. Dropping this reader
+has no cancellation side effect. Cancel/finish_call runs before the host drains
+Observe; waiting for Observe EOF first would wait on its own cleanup trigger.
+
+`ReadFrame.progress` uses the same payload and validator; it preserves the
+continuous Read sequence, absolute offset, data bound and eight-frame credit.
+A stage chooses either the reporter or Read frames, never both. Read progress
+is limited to four reports per second; excessive provider output is rejected,
+not buffered. Prefer the reporter for frequent counters so intermediate values
+can coalesce without occupying the byte credit window.
+
+`tests/progress_limits.rs`, the progress cases in `tests/call_drain.rs`, and the
+separate protocol fixture cover typed limits, pre-response observations, real
+UDS/child cleanup, stale reports and malformed wire. These source changes still
+require centralized generation, compilation and execution; source inspection
+is not a runtime result.

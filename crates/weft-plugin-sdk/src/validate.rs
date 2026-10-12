@@ -92,6 +92,7 @@ pub struct ReadValidator {
     offset: u64,
     end: Option<u64>,
     complete: bool,
+    progress: ProgressValidator,
 }
 
 impl ReadValidator {
@@ -133,6 +134,7 @@ impl ReadValidator {
             offset: request.offset,
             end,
             complete: false,
+            progress: ProgressValidator::default(),
         })
     }
 
@@ -167,12 +169,17 @@ impl ReadValidator {
                 "plugin returned an incomplete or excessive range",
             ));
         }
-        if let Some(progress) = frame.progress.as_option()
-            && progress
-                .total
-                .is_some_and(|total| progress.completed > total)
-        {
-            return Err(ConnectError::data_loss("invalid plugin progress"));
+        if let Some(progress) = frame.progress.as_option() {
+            self.progress.accept(progress)?;
+            check_progress_frame(
+                &ProgressFrame {
+                    invocation: frame.invocation.clone(),
+                    sequence: frame.sequence,
+                    progress: frame.progress.clone(),
+                    ..Default::default()
+                },
+                &self.invocation,
+            )?;
         }
         self.sequence = frame.sequence;
         self.offset = next;

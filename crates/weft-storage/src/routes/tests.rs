@@ -291,3 +291,248 @@ async fn root_three_is_rejected_without_migration() {
     store.close().await.unwrap();
     assert!(matches!(Store::open(&url).await, Err(StoreError::Schema)));
 }
+
+use sea_orm::{
+    ActiveModelTrait as _, DatabaseTransaction, DbErr, EntityTrait as _, IntoActiveModel as _,
+    RuntimeErr, Set, SqliteTransactionMode, SqlxError, SqlxSqliteError, TransactionOptions,
+    TransactionTrait as _,
+};
+use std::{cell::RefCell, future::Future, task::Poll};
+use tokio::sync::oneshot;
+
+struct CatalogReadGate {
+    reached: oneshot::Sender<()>,
+    resume: oneshot::Receiver<()>,
+}
+
+tokio::task_local! {
+    // Scoped to one real operation future, never shared between parallel tests.
+    static CATALOG_READ_GATE: RefCell<Option<CatalogReadGate>>;
+}
+
+// The production module calls this only in native unit-test builds, after the
+// real SELECT and before decode/update. No row, error, transaction or SQL is replaced.
+pub(super) async fn catalog_read_checkpoint() {
+    if let Some(gate) = CATALOG_READ_GATE.try_with(RefCell::take).ok().flatten() {
+        gate.reached.send(()).expect("catalog read receiver");
+        gate.resume.await.expect("catalog read release");
+    }
+}
+
+async fn sqlite_writer(store: &Store) -> Result<DatabaseTransaction, DbErr> {
+    store
+        .connection()
+        .begin_with_options(TransactionOptions {
+            sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+            ..Default::default()
+        })
+        .await
+}
+
+fn sqlite_writer_busy(error: &DbErr) -> bool {
+    match error {
+        DbErr::Query(RuntimeErr::SqlxError(error)) => match error.as_ref() {
+            SqlxError::Database(database)
+                if database.try_downcast_ref::<SqlxSqliteError>().is_some() =>
+            {
+                database
+                    .code()
+                    .and_then(|code| code.parse::<u32>().ok())
+                    .is_some_and(|code| code & 0xff == 5)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+async fn after_competing_writer(
+    other: &Store,
+    writer: DatabaseTransaction,
+    operation: impl Future<Output = Result<RouteCatalogState, RouteStoreError>>,
+) -> Result<RouteCatalogState, RouteStoreError> {
+    let (reached, observed) = oneshot::channel();
+    let (resume, released) = oneshot::channel();
+    let mut operation = std::pin::pin!(CATALOG_READ_GATE.scope(
+        RefCell::new(Some(CatalogReadGate {
+            reached,
+            resume: released,
+        })),
+        operation,
+    ));
+
+    // The other pool has actually begun and updated a row. Start polling the
+    // route operation before that writer commits; Pending alone is not proof
+    // of a SQLite lock, so the separate probe below tests the actual reservation.
+    std::future::poll_fn(|cx| {
+        assert!(operation.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    writer.commit().await.unwrap();
+    tokio::select! {
+        result = observed => result.expect("real catalog read was not reached"),
+        _ = &mut operation => panic!("operation completed before its catalog read checkpoint"),
+    }
+
+    // Use the library's unchanged busy timeout. With the old deferred begin,
+    // this independent pool can acquire a writer while the route is still a
+    // reader. With immediate admission it must report a real SQLite busy error.
+    let reserved = match sqlite_writer(other).await {
+        Ok(unexpected) => {
+            unexpected.rollback().await.unwrap();
+            false
+        }
+        Err(error) => sqlite_writer_busy(&error),
+    };
+    resume.send(()).expect("catalog operation retained");
+    let result = operation.await;
+
+    // Prove admission is released after either commit or a rejected snapshot.
+    // This is a new transaction on the independent pool, not a clone checkout.
+    sqlite_writer(other).await.unwrap().commit().await.unwrap();
+    assert!(
+        reserved,
+        "route did not own SQLite's writer at its catalog read"
+    );
+    result
+}
+
+#[tokio::test]
+async fn sqlite_generation_writer_admission_preserves_successor_and_reopen() {
+    use super::entities::catalog as rows;
+
+    let directory = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite:{}",
+        directory.path().join("generation-writers.sqlite").display()
+    );
+    let store = Store::open(&url).await.unwrap();
+    let other = Store::open(&url).await.unwrap();
+    store.route_stage_catalog(catalog()).await.unwrap();
+    let before = store.route_reserve_generation().await.unwrap();
+    assert_eq!(before.generation, 1);
+
+    let writer = sqlite_writer(&other).await.unwrap();
+    let mut row = rows::Entity::find_by_id(1)
+        .one(&writer)
+        .await
+        .unwrap()
+        .unwrap()
+        .into_active_model();
+    row.generation = Set((before.generation + 1) as i64);
+    row.update(&writer).await.unwrap();
+    let reserved = after_competing_writer(&other, writer, store.route_reserve_generation())
+        .await
+        .unwrap();
+    assert_eq!(reserved.generation, before.generation + 2);
+    assert!(reserved.active == before.active);
+    assert!(reserved.candidate == before.candidate);
+    assert!(other.route_catalog().await.unwrap() == reserved);
+
+    let next = other.route_reserve_generation().await.unwrap();
+    assert_eq!(next.generation, reserved.generation + 1);
+    assert!(next.active == before.active);
+    assert!(next.candidate == before.candidate);
+    store.close().await.unwrap();
+    other.close().await.unwrap();
+    let reopened = Store::open(&url).await.unwrap();
+    assert!(reopened.route_catalog().await.unwrap() == next);
+    reopened.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_activation_writer_admission_rejects_replacement_and_releases() {
+    use super::entities::catalog as rows;
+
+    let directory = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite:{}",
+        directory.path().join("activation-writers.sqlite").display()
+    );
+    let store = Store::open(&url).await.unwrap();
+    let other = Store::open(&url).await.unwrap();
+    store.route_stage_catalog(catalog()).await.unwrap();
+    let first = store.route_reserve_generation().await.unwrap();
+    let good = store.route_activate_catalog(&first).await.unwrap();
+    let mut candidate = catalog();
+    candidate.nodes[0].revision = "candidate-before-writer".into();
+    store.route_stage_catalog(candidate.clone()).await.unwrap();
+    let ready = store.route_reserve_generation().await.unwrap();
+    assert_eq!(ready.generation, good.generation + 1);
+
+    let writer = sqlite_writer(&other).await.unwrap();
+    candidate.nodes[0].revision = "candidate-from-writer".into();
+    let mut row = rows::Entity::find_by_id(1)
+        .one(&writer)
+        .await
+        .unwrap()
+        .unwrap()
+        .into_active_model();
+    row.candidate_json = Set(Some(serde_json::to_string(&candidate).unwrap()));
+    row.update(&writer).await.unwrap();
+    assert!(matches!(
+        after_competing_writer(&other, writer, store.route_activate_catalog(&ready)).await,
+        Err(RouteStoreError::Invalid)
+    ));
+    let unchanged = other.route_catalog().await.unwrap();
+    assert!(unchanged.active == good.active);
+    assert!(unchanged.candidate == Some(candidate.clone()));
+    assert_eq!(unchanged.generation, ready.generation);
+
+    // The rejected transaction must release its writer so a real subsequent
+    // reserve and readiness commit on the other pool can make progress.
+    let fresh = other.route_reserve_generation().await.unwrap();
+    assert_eq!(fresh.generation, ready.generation + 1);
+    let promoted = other.route_activate_catalog(&fresh).await.unwrap();
+    assert!(promoted.active == candidate);
+    assert!(promoted.candidate.is_none());
+    assert_eq!(promoted.generation, fresh.generation);
+    store.close().await.unwrap();
+    other.close().await.unwrap();
+    let reopened = Store::open(&url).await.unwrap();
+    assert!(reopened.route_catalog().await.unwrap() == promoted);
+    reopened.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_generation_capacity_failure_releases_writer_without_partial_changes() {
+    use super::entities::catalog as rows;
+
+    let directory = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite:{}",
+        directory
+            .path()
+            .join("generation-capacity.sqlite")
+            .display()
+    );
+    let store = Store::open(&url).await.unwrap();
+    let other = Store::open(&url).await.unwrap();
+    store.route_stage_catalog(catalog()).await.unwrap();
+    let writer = sqlite_writer(&other).await.unwrap();
+    let mut row = rows::Entity::find_by_id(1)
+        .one(&writer)
+        .await
+        .unwrap()
+        .unwrap()
+        .into_active_model();
+    row.generation = Set(i64::MAX);
+    row.update(&writer).await.unwrap();
+    writer.commit().await.unwrap();
+    let before = other.route_catalog().await.unwrap();
+    assert!(matches!(
+        store.route_reserve_generation().await,
+        Err(RouteStoreError::Capacity)
+    ));
+    assert!(other.route_catalog().await.unwrap() == before);
+    let released = other.route_set_enabled("direct", false).await.unwrap();
+    assert_eq!(released.generation, i64::MAX as u64);
+    assert!(!released.active.direct_enabled);
+    assert!(!released.candidate.as_ref().unwrap().direct_enabled);
+    store.close().await.unwrap();
+    other.close().await.unwrap();
+    let reopened = Store::open(&url).await.unwrap();
+    assert!(reopened.route_catalog().await.unwrap() == released);
+    reopened.close().await.unwrap();
+}

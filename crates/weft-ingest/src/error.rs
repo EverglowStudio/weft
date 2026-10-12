@@ -128,6 +128,15 @@ impl Error {
                 );
                 (cause.kind, detail)
             }
+            Self::Provider(HostError::CallObservation { cause, observation }) => {
+                let cause = Self::Provider(cause.as_ref().clone()).failure();
+                let observation = Self::Provider(observation.as_ref().clone()).failure();
+                let detail = format!(
+                    "provider call failed ({:?}); observation failed ({:?}): {}; observation: {}",
+                    cause.kind, observation.kind, cause.detail, observation.detail,
+                );
+                (cause.kind, detail)
+            }
             Self::Provider(error) => (FailureKind::Provider, format!("{error}")),
             Self::SourceChanged | Self::Job(JobError::SourceChanged) => {
                 (FailureKind::SourceChanged, self.to_string())

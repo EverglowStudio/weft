@@ -65,6 +65,7 @@ where
     #[cfg(not(target_arch = "wasm32"))]
     {
         use futures::FutureExt;
+        let future = Box::pin(future);
         uniffi_core::deps::async_compat::Compat::new(async move {
             uniffi_core::async_runtime::spawn(future)
         })

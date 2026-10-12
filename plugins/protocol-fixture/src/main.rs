@@ -104,6 +104,25 @@ impl Plugin for Fixture {
         call: Call,
         request: ResolveRequest,
     ) -> Result<ResolveResponse, ConnectError> {
+        self.mark("resolve");
+        if matches!(
+            self.mode.as_str(),
+            "progress-resolve" | "progress-finish-stall"
+        ) {
+            let stage = call.progress.begin(
+                ProgressPhase::Resolve,
+                ProgressUnit::Items,
+                Some(2),
+                ProgressTotalKind::Exact,
+            )?;
+            call.progress.report(Progress {
+                stage_instance: stage,
+                completed: 1,
+                ..call.progress.latest().expect("started stage")
+            })?;
+            self.mark("progress-resolve");
+            std::future::pending::<()>().await;
+        }
         let index = request
             .target
             .strip_prefix("file-")
@@ -116,8 +135,39 @@ impl Plugin for Fixture {
             ..Default::default()
         })
     }
+    async fn finish_call(&self, _call: Call) -> Result<(), ConnectError> {
+        if self.mode == "progress-finish-stall" {
+            self.mark("finish-start");
+            // The real SDK keeps Active.finished unset and Cancel/Shutdown
+            // pending until the existing Host supervisor forcibly reaps us.
+            std::future::pending::<()>().await;
+        }
+        Ok(())
+    }
     async fn read(&self, call: Call, request: ReadRequest) -> Result<PluginStream, ConnectError> {
         self.mark("read");
+        if self.mode == "progress-read-future" {
+            let stage = call.progress.begin(
+                ProgressPhase::Probe,
+                ProgressUnit::Items,
+                Some(2),
+                ProgressTotalKind::Exact,
+            )?;
+            call.progress.report(Progress {
+                stage_instance: stage,
+                completed: 1,
+                ..call.progress.latest().expect("started stage")
+            })?;
+            std::future::pending::<()>().await;
+        }
+        if self.mode == "progress-reporter" {
+            call.progress.begin(
+                ProgressPhase::SourceDownload,
+                ProgressUnit::Bytes,
+                request.length.or(Some(SIZE - request.offset)),
+                ProgressTotalKind::Exact,
+            )?;
+        }
         if request.target.version != "synthetic-v1" {
             return Err(ConnectError::failed_precondition("fixture version changed"));
         }
@@ -141,11 +191,14 @@ impl Plugin for Fixture {
                 let mut invocation = call.invocation.clone();
                 if fixture.mode == "stale" { invocation.attempt += 1; }
                 fixture.mark(&format!("frame:{sequence}"));
+                if fixture.mode == "progress-reporter" {
+                    call.progress.report(Progress { completed: offset + size as u64 - request.offset, ..call.progress.latest().expect("started stage") })?;
+                }
                 yield ReadFrame { invocation: Some(invocation).into(), sequence: if fixture.mode == "sequence" { sequence + 1 } else { sequence }, offset, data, ..Default::default() };
                 offset += size as u64;
                 sequence += 1;
             }
-            yield ReadFrame { invocation: Some(call.invocation.clone()).into(), sequence, offset, progress: Some(Progress { completed: end - request.offset, total: Some(end - request.offset), phase: "read".into(), ..Default::default() }).into(), ..Default::default() };
+            yield ReadFrame { invocation: Some(call.invocation.clone()).into(), sequence, offset, progress: Some(Progress { completed: end - request.offset, total: Some(end - request.offset), phase: ProgressPhase::SourceDownload.into(), unit: ProgressUnit::Bytes.into(), total_kind: ProgressTotalKind::Exact.into(), stage_state: ProgressStageState::Finished.into(), stage_instance: if fixture.mode == "progress-reporter" { 2 } else { 1 }, ..Default::default() }).into(), ..Default::default() };
             fixture.mark("complete");
             yield ReadFrame { invocation: Some(call.invocation).into(), sequence: sequence + 1, offset, complete: true, ..Default::default() };
         });

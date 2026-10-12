@@ -1,4 +1,7 @@
-use crate::{Error, Result, disk::Staging, pipeline};
+use crate::{
+    Error, ProgressSnapshot, ProgressStream, Result, disk::Staging, pipeline,
+    progress::ProgressState,
+};
 use futures::{
     FutureExt,
     future::{BoxFuture, Shared},
@@ -115,6 +118,7 @@ struct Active {
     cancelling: bool,
     compacting: bool,
     observation_task_id: u64,
+    progress: ProgressState,
 }
 
 /// Dropping an observer never drops a provider/disk task. Durable query remains
@@ -124,8 +128,13 @@ pub struct RunHandle {
     done: Completion,
     stop: CancellationToken,
     observation_run_id: u64,
+    progress: ProgressState,
 }
 impl RunHandle {
+    pub fn progress(&self) -> ProgressStream {
+        self.progress.subscribe()
+    }
+
     /// Process-local numeric correlation, never a durable job identity.
     pub fn observation_run_id(&self) -> u64 {
         self.observation_run_id
@@ -141,6 +150,7 @@ impl RunHandle {
     /// Completed. Dropping this observer never drops the underlying attempt.
     /// Use IngestRuntime::cancel_and_wait for permanent job cancellation.
     pub async fn pause_and_wait(&self) -> Result<JobSnapshot> {
+        self.progress.draining();
         self.stop.cancel();
         self.wait().await
     }
@@ -200,6 +210,29 @@ impl IngestRuntime {
                 failure: Mutex::new(None),
             }),
         })
+    }
+
+    /// Current admitted run only. Durable query remains authoritative; after
+    /// reap/restart the fine-grained projection is explicitly Unobserved.
+    pub fn progress(&self, key: &JobKey) -> Result<ProgressSnapshot> {
+        Ok(self.progress_state(key)?.latest())
+    }
+
+    pub fn watch_progress(&self, key: &JobKey) -> Result<ProgressStream> {
+        Ok(self.progress_state(key)?.subscribe())
+    }
+
+    fn progress_state(&self, key: &JobKey) -> Result<ProgressState> {
+        key.validate()?;
+        Ok(self
+            .inner
+            .admission
+            .lock()
+            .expect("ingest admission")
+            .active
+            .get(key)
+            .map(|entry| entry.progress.clone())
+            .unwrap_or_else(|| ProgressState::new(key.clone(), self.inner.node.clone(), false)))
     }
 
     pub fn jobs(&self) -> &JobStore {
@@ -316,6 +349,13 @@ impl IngestRuntime {
         let inner = self.inner.clone();
         let task_key = key.clone();
         let task_stop = stop.clone();
+        let progress = ProgressState::new(key.clone(), self.inner.node.clone(), true);
+        progress.durable(snapshot.state);
+        progress.phase(
+            weft_plugin_sdk::ProgressPhase::Queued,
+            weft_plugin_sdk::ProgressStageState::Running,
+        );
+        let task_progress = progress.clone();
         let observation = Task::begin(TaskKind::Ingest, previous_task_id);
         let observation_task_id = observation.task_id();
         let observation_run_id = observation.run_id();
@@ -327,24 +367,41 @@ impl IngestRuntime {
             let result = observed
                 .scope(async {
                     let result = if snapshot.state == JobState::Completed {
+                        task_progress.phase(
+                            weft_plugin_sdk::ProgressPhase::Publish,
+                            weft_plugin_sdk::ProgressStageState::Reused,
+                        );
                         queue.finish(Outcome::Succeeded);
                         drop(queued);
                         Ok(snapshot)
                     } else {
                         inner
                             .clone()
-                            .execute(task_key, plugin, context, task_stop, queued, queue)
+                            .execute(
+                                task_key,
+                                plugin,
+                                context,
+                                task_stop,
+                                (queued, queue),
+                                &task_progress,
+                            )
                             .await
                     };
-                    inner
+                    if let Ok(snapshot) = &result {
+                        task_progress.durable(snapshot.state);
+                    }
+                    task_progress.draining();
+                    let result = inner
                         .completed(result.map(Box::new).map(JobRecord::Full))
-                        .await
+                        .await;
+                    task_progress.finish(&result);
+                    result
                 })
                 .await;
             observation.finish(outcome(&result), true);
             result
         });
-        let done = async move { task.await? }.boxed().shared();
+        let done = tracked_completion(task, progress.clone());
         active.insert(
             key.clone(),
             Active {
@@ -353,12 +410,14 @@ impl IngestRuntime {
                 cancelling: false,
                 compacting: false,
                 observation_task_id,
+                progress: progress.clone(),
             },
         );
         Ok(RunHandle {
             done,
             stop,
             observation_run_id,
+            progress,
         })
     }
 
@@ -386,6 +445,14 @@ impl IngestRuntime {
                 if !active.contains_key(key) && active.len() >= HOST_SLOTS + MAX_QUEUED {
                     return Err(Error::Capacity);
                 }
+                let progress = active
+                    .get(key)
+                    .map(|entry| entry.progress.control())
+                    .unwrap_or_else(|| {
+                        ProgressState::new(key.clone(), self.inner.node.clone(), true)
+                    });
+                progress.draining();
+                let task_progress = progress.clone();
                 let (stop, worker) = match active.get(key) {
                     Some(entry) => {
                         entry.stop.cancel();
@@ -407,14 +474,19 @@ impl IngestRuntime {
                 let task = tokio::spawn(async move {
                     let result = observed
                         .scope(async {
-                            let result = inner.clone().withdraw(task_key, worker).await;
-                            inner.completed(result).await
+                            let result = inner
+                                .clone()
+                                .withdraw(task_key, worker, &task_progress)
+                                .await;
+                            let result = inner.completed(result).await;
+                            task_progress.finish(&result);
+                            result
                         })
                         .await;
                     observation.finish(outcome(&result), true);
                     result
                 });
-                let done = async move { task.await? }.boxed().shared();
+                let done = tracked_completion(task, progress.clone());
                 active.insert(
                     key.clone(),
                     Active {
@@ -423,6 +495,7 @@ impl IngestRuntime {
                         cancelling: true,
                         compacting: false,
                         observation_task_id,
+                        progress,
                     },
                 );
                 done
@@ -458,6 +531,9 @@ impl IngestRuntime {
                 if !active.contains_key(key) && active.len() >= HOST_SLOTS + MAX_QUEUED {
                     return Err(Error::Capacity);
                 }
+                let progress = ProgressState::new(key.clone(), self.inner.node.clone(), true);
+                progress.draining();
+                let task_progress = progress.clone();
                 let previous = active.get(key).map(|e| e.done.clone());
                 let observation_task_id = active.get(key).map_or(0, |e| e.observation_task_id);
                 let inner = self.inner.clone();
@@ -472,7 +548,9 @@ impl IngestRuntime {
                         // actual completion; never replace/drop the executing owner.
                         match inner.jobs.query(&task_key).await? {
                             JobRecord::Full(v) if v.state == JobState::Completed => {
-                                inner.remove_withdrawn_stages(&task_key).await?
+                                inner
+                                    .remove_withdrawn_stages(&task_key, &task_progress)
+                                    .await?
                             }
                             JobRecord::Compacting(_) | JobRecord::Compacted(_) => {}
                             _ => {
@@ -489,9 +567,11 @@ impl IngestRuntime {
                         (Err(primary), Ok(_)) => Err(primary),
                         (Err(primary), Err(cleanup)) => Err(Error::combine(primary, cleanup)),
                     };
-                    inner.completed(result).await
+                    let result = inner.completed(result).await;
+                    task_progress.finish(&result);
+                    result
                 });
-                let done = async move { task.await? }.boxed().shared();
+                let done = tracked_completion(task, progress.clone());
                 active.insert(
                     key.clone(),
                     Active {
@@ -500,6 +580,7 @@ impl IngestRuntime {
                         cancelling: false,
                         compacting: true,
                         observation_task_id,
+                        progress,
                     },
                 );
                 done
@@ -512,7 +593,12 @@ impl IngestRuntime {
     }
 
     pub fn begin_close(&self) {
-        let _admission = self.inner.admission.lock().expect("ingest admission");
+        let admission = self.inner.admission.lock().expect("ingest admission");
+        for entry in admission.active.values() {
+            if entry.done.clone().now_or_never().is_none() {
+                entry.progress.draining();
+            }
+        }
         self.inner.stop.cancel();
     }
 
@@ -623,11 +709,15 @@ impl Inner {
         self: Arc<Self>,
         key: JobKey,
         worker: Option<Completion>,
+        progress: &ProgressState,
     ) -> Result<JobRecord> {
         let cancelled = file_io::phase(Phase::Sql, WaitReason::Database)
             .observe(self.jobs.cancel(&key))
             .await
             .map_err(Error::from);
+        if let Ok(record) = &cancelled {
+            progress.durable(record.state());
+        }
         let joined = match worker {
             Some(worker) => file_io::phase(Phase::Execute, WaitReason::OwnedDrain)
                 .observe(worker)
@@ -639,7 +729,7 @@ impl Inner {
         // Withdrawal must be durable first; preserve every cleanup failure.
         let cleanup = if matches!(&cancelled, Ok(snapshot) if snapshot.state() == JobState::Cancelled)
         {
-            self.remove_withdrawn_stages(&key).await
+            self.remove_withdrawn_stages(&key, progress).await
         } else {
             Ok(())
         };
@@ -658,7 +748,7 @@ impl Inner {
         }
     }
 
-    async fn remove_withdrawn_stages(&self, key: &JobKey) -> Result<()> {
+    async fn remove_withdrawn_stages(&self, key: &JobKey, progress: &ProgressState) -> Result<()> {
         let mut after = String::new();
         loop {
             let page = self
@@ -670,9 +760,18 @@ impl Inner {
             }
             for target in &page {
                 if let Some(name) = &target.stage_name {
+                    progress.target(Some(&target.key));
+                    progress.phase(
+                        weft_plugin_sdk::ProgressPhase::Cleanup,
+                        weft_plugin_sdk::ProgressStageState::Running,
+                    );
                     file_io::phase(Phase::Cleanup, WaitReason::BlockingIo)
                         .observe(self.staging.remove(name))
                         .await?;
+                    progress.phase(
+                        weft_plugin_sdk::ProgressPhase::Cleanup,
+                        weft_plugin_sdk::ProgressStageState::Finished,
+                    );
                 }
             }
             after = page.last().expect("nonempty target page").key.clone();
@@ -685,9 +784,10 @@ impl Inner {
         plugin: PluginHandle,
         context: ContextInput,
         stop: CancellationToken,
-        queued: OwnedSemaphorePermit,
-        queue: file_io::PhaseGuard,
+        admission: (OwnedSemaphorePermit, file_io::PhaseGuard),
+        progress: &ProgressState,
     ) -> Result<JobSnapshot> {
+        let (queued, queue) = admission;
         let _slot = queue
             .observe(async {
                 tokio::select! { biased;
@@ -708,9 +808,10 @@ impl Inner {
                 Ok::<_, JobError>(claim)
             })
             .await?;
+        progress.claimed(claim.snapshot().attempt);
         let observation = Observation::begin(Operation::JobAttempt);
         let result = file_io::phase(Phase::Execute, WaitReason::None)
-            .observe(self.run_claim(&claim, &plugin, context, &stop))
+            .observe(self.run_claim(&claim, &plugin, context, &stop, progress))
             .await;
         observation.finish(match &result {
             Ok(_) => Outcome::Succeeded,
@@ -726,6 +827,7 @@ impl Inner {
         plugin: &PluginHandle,
         context: ContextInput,
         stop: &CancellationToken,
+        progress: &ProgressState,
     ) -> Result<JobSnapshot> {
         let attempt = Attempt::new(
             claim.snapshot().request.key.request_id()?,
@@ -754,7 +856,7 @@ impl Inner {
                 claim,
                 plugin,
                 &context,
-                &attempt,
+                (&attempt, progress),
                 &disk_stop,
                 &writer_stop,
             )
@@ -796,6 +898,7 @@ impl Inner {
                 result = &mut work => break result,
             }
             if interrupted.is_some() {
+                progress.draining();
                 attempt.cancel();
                 disk_stop.cancel();
                 writer_stop.cancel();
@@ -834,7 +937,11 @@ impl Inner {
                 .await
         };
         match persisted {
-            Ok(_) | Err(JobError::LeaseLost) => Err(error),
+            Ok(snapshot) => {
+                progress.durable(snapshot.state);
+                Err(error)
+            }
+            Err(JobError::LeaseLost) => Err(error),
             Err(cleanup) => Err(Error::combine(error, cleanup.into())),
         }
     }
@@ -846,4 +953,22 @@ fn outcome<T>(result: &Result<T>) -> Outcome {
         Err(error) if error.interrupted() => Outcome::Interrupted,
         Err(_) => Outcome::Failed,
     }
+}
+
+fn tracked_completion(
+    task: tokio::task::JoinHandle<Result<JobRecord>>,
+    progress: ProgressState,
+) -> Completion {
+    async move {
+        match task.await {
+            Ok(result) => result,
+            Err(error) => {
+                let result = Err(Error::from(error));
+                progress.finish(&result);
+                result
+            }
+        }
+    }
+    .boxed()
+    .shared()
 }

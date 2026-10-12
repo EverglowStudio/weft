@@ -5,10 +5,12 @@
 mod attempt;
 mod calls;
 mod process;
+mod progress;
 
 pub use attempt::Attempt;
 pub use calls::ReadStream;
 pub use process::{Endpoint, Executable, ExitReport, Host, PluginHandle, Registration};
+pub use progress::{ProgressAvailability, ProgressReceiver, ProgressSink, ProgressUpdate};
 
 use std::sync::Arc;
 use weft_plugin_sdk::ConnectError;
@@ -43,6 +45,12 @@ pub enum Error {
         cause: Arc<Error>,
         cleanup: Arc<Error>,
     },
+    #[error("plugin call failed and progress observation also failed")]
+    CallObservation {
+        #[source]
+        cause: Arc<Error>,
+        observation: Arc<Error>,
+    },
     #[error("plugin process I/O failed: {0}")]
     Io(#[source] Arc<std::io::Error>),
     #[error("plugin supervisor task stopped unexpectedly")]
@@ -50,15 +58,24 @@ pub enum Error {
 }
 impl Error {
     pub(crate) fn has_cleanup(&self) -> bool {
-        matches!(self, Self::Cleanup(_) | Self::CallCleanup { .. })
+        match self {
+            Self::Cleanup(_) | Self::CallCleanup { .. } => true,
+            Self::CallObservation { cause, observation } => {
+                cause.has_cleanup() || observation.has_cleanup()
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn is_protocol(&self) -> bool {
-        let mut cause = self;
-        while let Self::CallCleanup { cause: primary, .. } = cause {
-            cause = primary.as_ref();
+        match self {
+            Self::Protocol(_) => true,
+            Self::CallCleanup { cause, .. } => cause.is_protocol(),
+            Self::CallObservation { cause, observation } => {
+                cause.is_protocol() || observation.is_protocol()
+            }
+            _ => false,
         }
-        matches!(cause, Self::Protocol(_))
     }
 }
 impl From<ConnectError> for Error {

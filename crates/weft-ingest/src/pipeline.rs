@@ -1,9 +1,12 @@
-use crate::{Error, Result, disk::Verified, runtime::Inner};
+use crate::{Error, Result, disk::Verified, progress::ProgressState, runtime::Inner};
 use std::sync::Arc;
 use weft_core::diagnostics::file_io::{self, Counter, Phase, WaitReason};
 use weft_core::files::OwnedFile;
 use weft_plugin_host::{Attempt, PluginHandle};
-use weft_plugin_sdk::{CancellationToken, DiscoverRequest, ReadRequest, ResolveRequest, Target};
+use weft_plugin_sdk::{
+    CancellationToken, DiscoverRequest, ProgressPhase, ProgressStageState, ReadRequest,
+    ResolveRequest, Target,
+};
 use weft_storage::{
     items::ItemFile,
     jobs::{JobClaim, JobError, MAX_PAGE, SourceTarget, TargetSnapshot},
@@ -14,24 +17,28 @@ pub(crate) async fn run(
     claim: &JobClaim,
     plugin: &PluginHandle,
     context: &[u8],
-    attempt: &Attempt,
+    observed: (&Attempt, &ProgressState),
     disk_stop: &weft_core::CancellationToken,
     writer_stop: &CancellationToken,
 ) -> Result<()> {
+    let (attempt, progress) = observed;
     let key = &claim.snapshot().request.key;
     if claim.snapshot().root_target.is_none() {
+        progress.target(None);
         let target = resolve(
             inner,
             plugin,
             context,
             attempt,
             &claim.snapshot().request.source,
+            progress,
         )
         .await?;
         sql(inner.jobs.record_root(claim, source(&target))).await?;
     }
     while let Some(mut target) = sql(inner.jobs.next_target(key)).await? {
         attempt.ensure_current()?;
+        progress.target(Some(&target.key));
         if target.item_id.is_none() {
             let mut owned = None;
             if target.intent.is_none() {
@@ -41,43 +48,60 @@ pub(crate) async fn run(
                         .observe(inner.jobs.prepare(claim, &target.key, None))
                         .await?
                 } else {
-                    let (downloaded, candidate) =
-                        download(inner, claim, plugin, context, attempt, writer_stop, &target)
-                            .await?;
+                    let (downloaded, candidate) = download(
+                        inner,
+                        claim,
+                        plugin,
+                        context,
+                        observed,
+                        writer_stop,
+                        &target,
+                    )
+                    .await?;
                     owned = Some(candidate);
                     downloaded
                 };
             }
             if !target.source.directory {
-                seal(inner, claim, &target, disk_stop, owned).await?;
+                seal(inner, claim, &target, disk_stop, owned, progress).await?;
                 target = sql(inner.jobs.target(key, &target.key)).await?;
             }
             attempt.ensure_current()?;
+            progress.phase(ProgressPhase::Publish, ProgressStageState::Running);
             file_io::phase(Phase::Publish, WaitReason::Database)
                 .observe(inner.store.publish_job_target(claim, &target.key))
                 .await?;
+            progress.phase(ProgressPhase::Publish, ProgressStageState::Finished);
             if let Some(name) = &target.stage_name {
+                progress.phase(ProgressPhase::Cleanup, ProgressStageState::Running);
                 file_io::phase(Phase::Cleanup, WaitReason::BlockingIo)
                     .observe(inner.staging.remove(name))
                     .await?;
+                progress.phase(ProgressPhase::Cleanup, ProgressStageState::Finished);
             }
             target = sql(inner.jobs.target(key, &target.key)).await?;
         }
         if target.source.directory && !target.enumerated {
             attempt.ensure_current()?;
+            progress.phase(ProgressPhase::Discover, ProgressStageState::Running);
+            let (provider_attempt, receiver) = progress.provider_attempt(attempt);
             let page = file_io::phase(Phase::Discover, WaitReason::Provider)
-                .observe(plugin.discover(
-                    attempt,
-                    DiscoverRequest {
-                        target: target.source.id.clone(),
-                        cursor: target.cursor.clone(),
-                        page_size: MAX_PAGE,
-                        context: context.to_vec(),
-                        ..Default::default()
-                    },
-                    inner.config.call_timeout,
+                .observe(progress.observe(
+                    receiver,
+                    plugin.discover(
+                        &provider_attempt,
+                        DiscoverRequest {
+                            target: target.source.id.clone(),
+                            cursor: target.cursor.clone(),
+                            page_size: MAX_PAGE,
+                            context: context.to_vec(),
+                            ..Default::default()
+                        },
+                        inner.config.call_timeout,
+                    ),
                 ))
                 .await?;
+            progress.phase(ProgressPhase::Discover, ProgressStageState::Finished);
             let entries: Vec<_> = page.targets.iter().map(source).collect();
             sql(inner.jobs.record_page(
                 claim,
@@ -91,6 +115,8 @@ pub(crate) async fn run(
     }
     while let Some(placement) = sql(inner.jobs.next_placement(key)).await? {
         attempt.ensure_current()?;
+        progress.target(Some(&placement.target_key));
+        progress.phase(ProgressPhase::Publish, ProgressStageState::Running);
         file_io::phase(Phase::Publish, WaitReason::Database)
             .observe(inner.store.publish_job_placement(
                 claim,
@@ -98,6 +124,7 @@ pub(crate) async fn run(
                 &placement.target_key,
             ))
             .await?;
+        progress.phase(ProgressPhase::Publish, ProgressStageState::Finished);
     }
     Ok(())
 }
@@ -108,26 +135,36 @@ async fn resolve(
     context: &[u8],
     attempt: &Attempt,
     id: &str,
+    progress: &ProgressState,
 ) -> Result<Target> {
-    file_io::phase(Phase::Resolve, WaitReason::Provider)
-        .observe(async {
-            let response = plugin
-                .resolve(
-                    attempt,
-                    ResolveRequest {
-                        target: id.to_owned(),
-                        context: context.to_vec(),
-                        ..Default::default()
-                    },
-                    inner.config.call_timeout,
-                )
-                .await?;
-            response
-                .target
-                .into_option()
-                .ok_or(Error::Invalid("provider omitted resolved target"))
-        })
-        .await
+    progress.phase(ProgressPhase::Resolve, ProgressStageState::Running);
+    let (provider_attempt, receiver) = progress.provider_attempt(attempt);
+    let result = progress
+        .observe(
+            receiver,
+            file_io::phase(Phase::Resolve, WaitReason::Provider).observe(async {
+                let response = plugin
+                    .resolve(
+                        &provider_attempt,
+                        ResolveRequest {
+                            target: id.to_owned(),
+                            context: context.to_vec(),
+                            ..Default::default()
+                        },
+                        inner.config.call_timeout,
+                    )
+                    .await?;
+                response
+                    .target
+                    .into_option()
+                    .ok_or(Error::Invalid("provider omitted resolved target"))
+            }),
+        )
+        .await;
+    if result.is_ok() {
+        progress.phase(ProgressPhase::Resolve, ProgressStageState::Finished);
+    }
+    result
 }
 
 fn source(target: &Target) -> SourceTarget {
@@ -145,18 +182,29 @@ async fn download(
     claim: &JobClaim,
     plugin: &PluginHandle,
     context: &[u8],
-    attempt: &Attempt,
+    observed: (&Attempt, &ProgressState),
     writer_stop: &CancellationToken,
     previous: &TargetSnapshot,
 ) -> Result<(TargetSnapshot, OwnedFile)> {
+    let (attempt, progress) = observed;
     file_io::phase(Phase::Download, WaitReason::Provider)
         .observe(async {
-            let resolved = resolve(inner, plugin, context, attempt, &previous.source.id).await?;
+            let resolved = resolve(
+                inner,
+                plugin,
+                context,
+                attempt,
+                &previous.source.id,
+                progress,
+            )
+            .await?;
             let target = sql(inner.jobs.resolved(claim, &previous.key, source(&resolved))).await?;
             if let Some(name) = &target.stage_name {
+                progress.phase(ProgressPhase::Cleanup, ProgressStageState::Running);
                 file_io::phase(Phase::Cleanup, WaitReason::BlockingIo)
                     .observe(inner.staging.remove(name))
                     .await?;
+                progress.phase(ProgressPhase::Cleanup, ProgressStageState::Finished);
             }
             let name = format!("{}.part", uuid::Uuid::new_v4());
             // Persist the staging identity first. A crash can leave a missing scratch
@@ -166,8 +214,10 @@ async fn download(
                 .size
                 .ok_or(Error::Invalid("resolved file has no size"))?;
             let writer = inner.staging.writer(&name, size, writer_stop.clone())?;
+            let (provider_attempt, receiver) = progress.provider_attempt(attempt);
+            progress.transfer(0, size);
             let mut stream = match plugin.read(
-                attempt,
+                &provider_attempt,
                 ReadRequest {
                     target: Some(resolved).into(),
                     offset: 0,
@@ -184,36 +234,38 @@ async fn download(
                     return Err(with_cleanup(error.into(), drained.err()));
                 }
             };
-            let received: Result<()> = async {
-                let mut bytes = 0_u64;
-                let mut checkpoint = 0_u64;
-                let mut complete = false;
-                while let Some(frame) = stream.message().await? {
-                    file_io::record(Counter::ReceivedBytes, frame.data.len() as u64);
-                    attempt.ensure_current()?;
-                    if !frame.data.is_empty() {
-                        bytes = bytes
-                            .checked_add(frame.data.len() as u64)
-                            .ok_or(Error::SourceChanged)?;
-                        if bytes > size {
-                            return Err(Error::SourceChanged);
+            let received: Result<()> = progress
+                .observe(receiver, async {
+                    let mut bytes = 0_u64;
+                    let mut checkpoint = 0_u64;
+                    let mut complete = false;
+                    while let Some(frame) = stream.message().await? {
+                        file_io::record(Counter::ReceivedBytes, frame.data.len() as u64);
+                        attempt.ensure_current()?;
+                        if !frame.data.is_empty() {
+                            bytes = bytes
+                                .checked_add(frame.data.len() as u64)
+                                .ok_or(Error::SourceChanged)?;
+                            if bytes > size {
+                                return Err(Error::SourceChanged);
+                            }
+                            writer.write(frame.data).await?;
+                            progress.transfer(bytes, size);
+                            if bytes - checkpoint >= weft_core::files::CHECKPOINT_BYTES {
+                                // This is received progress, not durable availability. The
+                                // final intent requires the writer's sync_all and full EOS.
+                                sql(inner.jobs.progress(claim, &target.key, &name, bytes)).await?;
+                                checkpoint = bytes;
+                            }
                         }
-                        writer.write(frame.data).await?;
-                        if bytes - checkpoint >= weft_core::files::CHECKPOINT_BYTES {
-                            // This is received progress, not durable availability. The
-                            // final intent requires the writer's sync_all and full EOS.
-                            sql(inner.jobs.progress(claim, &target.key, &name, bytes)).await?;
-                            checkpoint = bytes;
-                        }
+                        complete |= frame.complete;
                     }
-                    complete |= frame.complete;
-                }
-                if !complete || bytes != size {
-                    return Err(Error::SourceChanged);
-                }
-                Ok(())
-            }
-            .await;
+                    if !complete || bytes != size {
+                        return Err(Error::SourceChanged);
+                    }
+                    Ok(())
+                })
+                .await;
             if received.is_err() {
                 writer_stop.cancel();
             }
@@ -223,6 +275,7 @@ async fn download(
                 .observe(stream.cancel_and_wait())
                 .await
                 .map_err(Error::from);
+            progress.phase(ProgressPhase::Verify, ProgressStageState::Running);
             let verified = writer.finish().await;
             let verified = match (received, cleanup, verified) {
                 (Ok(()), Ok(()), Ok(value)) => value,
@@ -235,6 +288,7 @@ async fn download(
                 (Ok(()), Err(error), disk) => return Err(with_cleanup(error, disk.err())),
                 (Ok(()), Ok(()), Err(error)) => return Err(error),
             };
+            progress.phase(ProgressPhase::Verify, ProgressStageState::Finished);
             attempt.ensure_current()?;
             let Verified { hash, size, owned } = verified;
             sql(inner.jobs.progress(claim, &target.key, &name, size)).await?;
@@ -259,12 +313,15 @@ async fn seal(
     target: &TargetSnapshot,
     stop: &weft_core::CancellationToken,
     owned: Option<OwnedFile>,
+    progress: &ProgressState,
 ) -> Result<()> {
     let file = target
         .intent
         .as_ref()
         .and_then(|intent| intent.file.as_ref())
         .ok_or(JobError::Schema)?;
+    progress.phase(ProgressPhase::Seal, ProgressStageState::Running);
+    let mut reused = false;
     match inner.files.ready_path(&file.hash).await {
         Ok(path) => {
             let size =
@@ -274,6 +331,7 @@ async fn seal(
                 return Err(Error::SourceChanged);
             }
             file_io::record(Counter::DedupHits, 1);
+            reused = true;
         }
         Err(weft_core::managed_files::ManagedFileError::File(weft_core::files::FileError::Io(
             error,
@@ -306,6 +364,14 @@ async fn seal(
         Err(error) => return Err(error.into()),
     }
     sql(inner.jobs.sealed(claim, &target.key, &file.hash, file.size)).await?;
+    progress.phase(
+        ProgressPhase::Seal,
+        if reused {
+            ProgressStageState::Reused
+        } else {
+            ProgressStageState::Finished
+        },
+    );
     Ok(())
 }
 

@@ -6,7 +6,7 @@ use std::{
     io::{Read, Write},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, ChildStdout, Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -170,6 +170,67 @@ pub(crate) fn run(
     stop: &Stop,
     capture_limit: usize,
 ) -> Result<Vec<u8>> {
+    run_with(paths, name, args, directory, stop, |pipe, failed| {
+        capture(pipe, capture_limit, failed)
+    })
+}
+
+/// FFmpeg progress shares the existing child, scoped readers and wait barrier.
+pub(crate) fn run_progress(
+    paths: &ToolPaths,
+    args: &[String],
+    directory: Directory<'_>,
+    stop: &Stop,
+    phase: weft_plugin_sdk::ProgressPhase,
+) -> Result<()> {
+    use crate::ffmpeg_progress::{Parser, Stage};
+    use weft_plugin_sdk::{ProgressTotalKind, ProgressUnit};
+    let mut stage = Stage::begin(
+        stop.progress.as_ref(),
+        phase,
+        ProgressUnit::MediaMicroseconds,
+        None,
+        ProgressTotalKind::Unknown,
+    )?;
+    run_with(
+        paths,
+        "ffmpeg",
+        args,
+        Some(directory),
+        stop,
+        |mut pipe, failed| {
+            let mut parser = Parser::new();
+            let mut block = [0; 4096];
+            let mut failure = None;
+            loop {
+                let count = pipe.read(&mut block)?;
+                if count == 0 {
+                    break;
+                }
+                if failure.is_none()
+                    && let Err(error) = parser.push(&block[..count], |batch| stage.ffmpeg(batch))
+                {
+                    failure = Some(error);
+                    failed.store(true, Ordering::Release);
+                }
+            }
+            failure
+                .map_or_else(|| parser.finish(), Err)
+                .map_err(Error::from)
+        },
+    )?;
+    stage.finish()?;
+    Ok(())
+}
+
+fn run_with<T: Send>(
+    paths: &ToolPaths,
+    name: &'static str,
+    args: &[String],
+    directory: Option<Directory<'_>>,
+    stop: &Stop,
+    stdout_reader: impl FnOnce(ChildStdout, &AtomicBool) -> Result<T> + Send,
+) -> Result<T> {
     stop.check()?;
     let mut command = Command::new(paths.path(name)?);
     command
@@ -237,11 +298,28 @@ pub(crate) fn run(
     let overflow = Arc::new(AtomicBool::new(false));
     let started = Instant::now();
     let result = std::thread::scope(|scope| {
-        let out = scope.spawn(|| capture(stdout, capture_limit, &overflow));
-        let err = scope.spawn(|| capture(stderr, STDERR_BYTES, &overflow));
+        let out = scope.spawn(|| {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                stdout_reader(stdout, &overflow)
+            }))
+            .unwrap_or(Err(Error::Worker));
+            if result.is_err() {
+                overflow.store(true, Ordering::Release);
+            }
+            result
+        });
+        let err = scope.spawn(|| {
+            let result = capture(stderr, STDERR_BYTES, &overflow);
+            if result.is_err() {
+                overflow.store(true, Ordering::Release);
+            }
+            result
+        });
+        let mut reader_terminated = false;
         let result = loop {
             let check = stop.check().and_then(|_| {
-                if overflow.load(Ordering::Acquire) {
+                if overflow.load(Ordering::Acquire) && !matches!(child.0.try_wait(), Ok(Some(_))) {
+                    reader_terminated = true;
                     Err(Error::Capacity)
                 } else if started.elapsed() > Duration::from_secs(180) {
                     Err(Error::Timeout)
@@ -305,14 +383,26 @@ pub(crate) fn run(
             .join()
             .map_err(|_| Error::Worker)
             .and_then(|value| value);
-        let mut failure = result.err();
-        for error in [stdout.as_ref().err(), stderr.as_ref().err()]
-            .into_iter()
-            .flatten()
+        let interrupted_output = (result.is_err() && !reader_terminated) || stderr.is_err();
+        let mut failure = result
+            .err()
+            .filter(|error| !(reader_terminated && matches!(error, Error::Capacity)));
+        for error in [
+            stdout.as_ref().err().cloned().filter(|error| {
+                !(interrupted_output
+                    && matches!(
+                        error,
+                        Error::Progress(crate::ffmpeg_progress::Error::Incomplete)
+                    ))
+            }),
+            stderr.err(),
+        ]
+        .into_iter()
+        .flatten()
         {
             failure = Some(match failure {
-                Some(primary) => Error::combine(primary, error.clone()),
-                None => error.clone(),
+                Some(primary) => Error::combine(primary, error),
+                None => error,
             });
         }
         if let Some(error) = failure {
@@ -339,24 +429,99 @@ pub(crate) fn run(
 fn capture(mut input: impl Read, limit: usize, overflow: &AtomicBool) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut block = [0; 16 * 1024];
+    let mut exceeded = false;
     loop {
         let count = input.read(&mut block)?;
         if count == 0 {
             break;
         }
-        if bytes.len().saturating_add(count) > limit {
+        if exceeded || bytes.len().saturating_add(count) > limit {
+            exceeded = true;
             overflow.store(true, Ordering::Release);
         } else if !overflow.load(Ordering::Acquire) {
             bytes.extend_from_slice(&block[..count]);
         }
     }
-    Ok(bytes)
+    if exceeded {
+        Err(Error::Capacity)
+    } else {
+        Ok(bytes)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
+
+    #[test]
+    #[ignore = "central queue: controlled child progress, status, double failure and inherited lock"]
+    fn shared_progress_parser_keeps_tool_and_cleanup_failures_and_joins_pipes() {
+        use weft_plugin_sdk::{Invocation, ProgressPhase, ProgressReporter, ProgressStageState};
+        let paths = ToolPaths {
+            ffmpeg: Some(
+                std::env::var_os("WEFT_MEDIA_TEST_PYTHON")
+                    .expect("central inspected absolute Python interpreter")
+                    .into(),
+            ),
+            ffprobe: None,
+            vips: None,
+            vipsheader: None,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let lock_path = root.path().join("worker.lock");
+        let lock = File::create(&lock_path).unwrap();
+        lock.try_lock().unwrap();
+        let reporter = ProgressReporter::new(Invocation {
+            instance_id: "derive-progress".into(),
+            request_id: "process".into(),
+            attempt: 1,
+            lease_id: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut stop = Stop::standalone(Duration::from_secs(30));
+        stop.progress = Some(reporter.clone());
+        let source = "import os,sys\nos.write(1,b'out_time_us=1000000\\nprogress=end\\n')\nos.write(2,b'x'*4096)\nsys.exit(19)\n";
+        let result = run_progress(
+            &paths,
+            &["-c".into(), source.into()],
+            Directory {
+                path: root.path(),
+                lock: &lock,
+            },
+            &stop,
+            ProgressPhase::Transcode,
+        );
+        assert!(
+            matches!(result, Err(Error::Tool { code: Some(19), .. })),
+            "{result:?}"
+        );
+        assert_eq!(
+            reporter.latest().unwrap().stage_state,
+            ProgressStageState::Running
+        );
+        assert!(!root.path().join("tool.pid").exists());
+        let source = "import os\nwhile not os.path.exists('tool.pid'): pass\nos.unlink('tool.pid')\nos.write(1,b'out_time_us=1\\nout_time_us=2\\n')\nos.write(2,b'x'*4096)\nwhile True: pass\n";
+        let result = run_progress(
+            &paths,
+            &["-c".into(), source.into()],
+            Directory {
+                path: root.path(),
+                lock: &lock,
+            },
+            &stop,
+            ProgressPhase::Transcode,
+        );
+        assert!(
+            matches!(result, Err(Error::Cleanup { ref primary, ref cleanup })
+            if matches!(**primary, Error::Progress(crate::ffmpeg_progress::Error::Duplicate))
+            && matches!(**cleanup, Error::Io(_))),
+            "{result:?}"
+        );
+        drop(lock);
+        File::open(&lock_path).unwrap().try_lock().unwrap();
+    }
 
     #[test]
     #[ignore = "central queue: real FFprobe capture and FFmpeg file-size limits"]

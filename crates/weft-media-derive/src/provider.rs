@@ -95,15 +95,11 @@ impl MediaDerive {
         done.await
     }
 
-    async fn prepare(
-        &self,
-        request: DerivationRequest,
-        cancel: &CancellationToken,
-    ) -> Result<DerivationReport> {
+    async fn prepare(&self, request: DerivationRequest, call: &Call) -> Result<DerivationReport> {
         let scratch = self.inner.scratch.clone();
         self.inner
             .work
-            .run(cancel, move |stop| scratch.prepare(&request, stop))
+            .run(call, move |stop| scratch.prepare(&request, stop))
             .await
     }
 }
@@ -128,6 +124,10 @@ fn target(report: &DerivationReport) -> Result<Target> {
 }
 
 impl Plugin for MediaDerive {
+    async fn finish_call(&self, call: Call) -> std::result::Result<(), ConnectError> {
+        self.inner.work.finish(&call).await.map_err(Error::wire)
+    }
+
     fn manifest(&self) -> Manifest {
         Manifest {
             protocol_version: PROTOCOL_VERSION,
@@ -161,7 +161,7 @@ impl Plugin for MediaDerive {
             let info = self
                 .inner
                 .work
-                .run(&call.cancelled, move |stop| {
+                .run(&call, move |stop| {
                     scratch.inspect_video(&work_request, stop)
                 })
                 .await
@@ -180,9 +180,7 @@ impl Plugin for MediaDerive {
             let info = self
                 .inner
                 .work
-                .run(&call.cancelled, move |stop| {
-                    scratch.inspect(&work_request, stop)
-                })
+                .run(&call, move |stop| scratch.inspect(&work_request, stop))
                 .await
                 .map_err(Error::wire)?;
             return Ok(ResolveResponse {
@@ -192,10 +190,7 @@ impl Plugin for MediaDerive {
             });
         }
         let request = request(&input.target, &input.context).map_err(Error::wire)?;
-        let report = self
-            .prepare(request, &call.cancelled)
-            .await
-            .map_err(Error::wire)?;
+        let report = self.prepare(request, &call).await.map_err(Error::wire)?;
         Ok(ResolveResponse {
             invocation: Some(call.invocation).into(),
             target: Some(target(&report).map_err(Error::wire)?).into(),
@@ -217,7 +212,7 @@ impl Plugin for MediaDerive {
         let mut state = self
             .inner
             .work
-            .run(&call.cancelled, move |stop| {
+            .run(&call, move |stop| {
                 let report = scratch.report(&request, stop)?;
                 let expected = target(&report)?;
                 if pinned.id != expected.id
@@ -243,7 +238,7 @@ impl Plugin for MediaDerive {
             let mut sequence = 1;
             loop {
                 let offset = state.offset;
-                let (next, bytes, complete) = provider.inner.work.run(&call.cancelled, move |stop| {
+                let (next, bytes, complete) = provider.inner.work.run(&call, move |stop| {
                     stop.check()?;
                     let remaining = state.report.output_size.checked_sub(state.offset).ok_or(Error::Changed)?;
                     let mut bytes = vec![0; remaining.min(MAX_CHUNK_BYTES as u64) as usize];

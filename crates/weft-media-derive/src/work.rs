@@ -1,13 +1,18 @@
 use crate::{Error, Result};
+use futures::{
+    FutureExt,
+    future::{BoxFuture, Shared},
+};
 use std::{
-    sync::{Arc, Mutex},
+    collections::BTreeMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
-use tokio::{
-    sync::{Semaphore, oneshot},
-    task::JoinSet,
-};
-use weft_plugin_sdk::CancellationToken;
+use tokio::sync::{Semaphore, oneshot};
+use weft_plugin_sdk::{Call, CancellationToken, ProgressReporter};
 
 #[derive(Clone)]
 pub(crate) struct Stop {
@@ -15,6 +20,7 @@ pub(crate) struct Stop {
     call: CancellationToken,
     abandoned: CancellationToken,
     deadline: Instant,
+    pub progress: Option<ProgressReporter>,
 }
 
 impl Stop {
@@ -24,6 +30,7 @@ impl Stop {
             call: CancellationToken::new(),
             abandoned: CancellationToken::new(),
             deadline: Instant::now() + timeout,
+            progress: None,
         }
     }
 
@@ -46,10 +53,49 @@ impl Drop for CancelOnDrop {
     }
 }
 
+type Key = (String, String, u64, u64);
+type Done = Shared<BoxFuture<'static, Result<Option<Error>>>>;
+#[derive(Clone)]
+struct Job {
+    abandoned: CancellationToken,
+    done: Done,
+    delivered: Arc<AtomicBool>,
+}
+
+impl Job {
+    async fn finish(&self) -> Result<()> {
+        let failure = self.done.clone().await?;
+        if self.delivered.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            failure.map_or(Ok(()), Err)
+        }
+    }
+}
+
+fn key(call: &Call) -> Result<Key> {
+    let value = &call.invocation;
+    if value.instance_id.is_empty()
+        || value.instance_id.len() > 256
+        || value.request_id.is_empty()
+        || value.request_id.len() > 256
+        || value.attempt == 0
+        || value.lease_id == 0
+    {
+        return Err(Error::Invalid("complete SDK invocation required"));
+    }
+    Ok((
+        value.instance_id.clone(),
+        value.request_id.clone(),
+        value.attempt,
+        value.lease_id,
+    ))
+}
+
 /// One actual disk/tool operation and two admitted callers. Cancelled SDK calls
 /// keep their worker's permit until its children, readers and cleanup have joined.
 pub(crate) struct Work {
-    jobs: Mutex<JoinSet<()>>,
+    jobs: Mutex<BTreeMap<Key, Job>>,
     failure: Arc<Mutex<Option<Error>>>,
     slots: Arc<Semaphore>,
     callers: Semaphore,
@@ -60,7 +106,7 @@ pub(crate) struct Work {
 impl Work {
     pub fn new() -> Self {
         Self {
-            jobs: Mutex::new(JoinSet::new()),
+            jobs: Mutex::new(BTreeMap::new()),
             failure: Arc::new(Mutex::new(None)),
             slots: Arc::new(Semaphore::new(1)),
             callers: Semaphore::new(2),
@@ -71,13 +117,15 @@ impl Work {
 
     pub async fn run<T: Send + 'static>(
         &self,
-        call: &CancellationToken,
+        call: &Call,
         operation: impl FnOnce(&Stop) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let _caller = self.callers.try_acquire().map_err(|_| Error::Capacity)?;
+        let key = key(call)?;
         let stop = Stop {
             lifetime: self.stop.clone(),
-            call: call.clone(),
+            call: call.cancelled.clone(),
+            progress: Some(call.progress.clone()),
             abandoned: CancellationToken::new(),
             deadline: Instant::now() + Duration::from_secs(180),
         };
@@ -85,34 +133,45 @@ impl Work {
         stop.check()?;
         let permit = tokio::select! { biased;
             _ = self.stop.cancelled() => return Err(Error::Closed),
-            _ = call.cancelled() => return Err(Error::Cancelled),
+            _ = call.cancelled.cancelled() => return Err(Error::Cancelled),
             value = tokio::time::timeout_at(tokio::time::Instant::from_std(stop.deadline), self.slots.clone().acquire_owned()) =>
                 value.map_err(|_| Error::Timeout)?.map_err(|_| Error::Closed)?,
         };
+        // The same lease may perform many bounded Read chunks. Join the prior
+        // operation before replacing its one retained completion, never a history.
+        let previous = self
+            .jobs
+            .lock()
+            .expect("media jobs lock")
+            .get(&key)
+            .cloned();
+        if let Some(previous) = previous {
+            previous.finish().await?;
+        }
         let (send, receive) = oneshot::channel();
-        {
+        let delivered = Arc::new(AtomicBool::new(false));
+        let done = {
             let mut jobs = self.jobs.lock().expect("media jobs lock");
             stop.check()?;
-            while let Some(result) = jobs.try_join_next() {
-                if result.is_err() {
-                    self.failure
-                        .lock()
-                        .expect("media failure lock")
-                        .get_or_insert(Error::Worker);
-                }
+            if !jobs.contains_key(&key) && jobs.len() >= weft_plugin_sdk::PLUGIN_SLOTS {
+                return Err(Error::Capacity);
             }
             let failure = self.failure.clone();
-            jobs.spawn_blocking(move || {
-                let result = stop
-                    .check()
-                    .and_then(|_| operation(&stop))
-                    .and_then(|value| {
-                        stop.check()?;
-                        Ok(value)
-                    });
-                if let Err(error) = &result
-                    && !matches!(error, Error::Cancelled)
-                {
+            let abandoned = stop.abandoned.clone();
+            let task = tokio::task::spawn_blocking(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    stop.check()?;
+                    let value = operation(&stop)?;
+                    stop.check()?;
+                    Ok(value)
+                }))
+                .unwrap_or(Err(Error::Worker));
+                let completion = result
+                    .as_ref()
+                    .err()
+                    .filter(|error| !matches!(error, Error::Cancelled))
+                    .cloned();
+                if let Some(error) = &completion {
                     failure
                         .lock()
                         .expect("media failure lock")
@@ -120,32 +179,70 @@ impl Work {
                 }
                 drop(permit);
                 let _ = send.send(result);
+                completion
             });
+            let failure = self.failure.clone();
+            let done = async move {
+                task.await.map_err(|_| {
+                    failure
+                        .lock()
+                        .expect("media failure lock")
+                        .get_or_insert(Error::Worker);
+                    Error::Worker
+                })
+            }
+            .boxed()
+            .shared();
+            jobs.insert(
+                key,
+                Job {
+                    abandoned,
+                    done: done.clone(),
+                    delivered: delivered.clone(),
+                },
+            );
+            done
+        };
+        let result = receive.await.map_err(|_| Error::Worker)?;
+        let result = crate::run::combine(result, done.await.map(|_| ()));
+        // Sending alone is not delivery: this future may be dropped before
+        // receiving the value or while awaiting the actual worker join.
+        delivered.store(true, Ordering::Release);
+        result
+    }
+
+    /// SDK finalization joins this lease's worker and returns undelivered failures.
+    /// Progress observers never enter this cancellation/drain path.
+    pub async fn finish(&self, call: &Call) -> Result<()> {
+        let key = key(call)?;
+        let job = {
+            let jobs = self.jobs.lock().expect("media jobs lock");
+            jobs.get(&key).map(|job| {
+                job.abandoned.cancel();
+                job.clone()
+            })
+        };
+        if let Some(job) = job {
+            let result = job.finish().await;
+            self.jobs.lock().expect("media jobs lock").remove(&key);
+            result?;
         }
-        receive.await.map_err(|_| Error::Worker)?
+        Ok(())
     }
 
     pub async fn close(&self) -> Result<()> {
         let _close = self.close.lock().await;
-        {
-            let _admission = self.jobs.lock().expect("media jobs lock");
+        let jobs = {
+            let jobs = self.jobs.lock().expect("media jobs lock");
             self.stop.cancel();
+            jobs.values()
+                .map(|job| job.done.clone())
+                .collect::<Vec<_>>()
+        };
+        for done in jobs {
+            let _ = done.await;
         }
-        while let Some(joined) = futures::future::poll_fn(|cx| {
-            self.jobs
-                .lock()
-                .expect("media jobs lock")
-                .poll_join_next(cx)
-        })
-        .await
-        {
-            if joined.is_err() {
-                self.failure
-                    .lock()
-                    .expect("media failure lock")
-                    .get_or_insert(Error::Worker);
-            }
-        }
+        self.jobs.lock().expect("media jobs lock").clear();
         self.failure
             .lock()
             .expect("media failure lock")
@@ -159,3 +256,6 @@ impl Drop for Work {
         self.stop.cancel();
     }
 }
+
+#[cfg(test)]
+mod tests;

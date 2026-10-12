@@ -103,9 +103,19 @@ impl Store {
     /// Reserve an identity before a supervisor starts a new process or direct epoch.
     /// Failed starts consume the identity but cannot replace either configuration.
     pub async fn route_reserve_generation(&self) -> Result<RouteCatalogState, RouteStoreError> {
-        let transaction = db!(self.connection.begin())?;
+        // Reserve SQLite's writer before reading; other pools may write this database.
+        let transaction = db!(self
+            .connection
+            .begin_with_options(sea_orm::TransactionOptions {
+                sqlite_transaction_mode: (self.connection.get_database_backend()
+                    == sea_orm::DbBackend::Sqlite)
+                    .then_some(sea_orm::SqliteTransactionMode::Immediate),
+                ..Default::default()
+            }))?;
         let row = db!(catalog::Entity::find_by_id(1).one(&transaction))?
             .ok_or(RouteStoreError::Schema)?;
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        super::tests::catalog_read_checkpoint().await;
         let mut state = decode(row.clone())?;
         state.generation = state
             .generation
@@ -124,9 +134,19 @@ impl Store {
         &self,
         ready: &RouteCatalogState,
     ) -> Result<RouteCatalogState, RouteStoreError> {
-        let transaction = db!(self.connection.begin())?;
+        // Readiness is checked under the same SQLite writer reservation as its commit.
+        let transaction = db!(self
+            .connection
+            .begin_with_options(sea_orm::TransactionOptions {
+                sqlite_transaction_mode: (self.connection.get_database_backend()
+                    == sea_orm::DbBackend::Sqlite)
+                    .then_some(sea_orm::SqliteTransactionMode::Immediate),
+                ..Default::default()
+            }))?;
         let row = db!(catalog::Entity::find_by_id(1).one(&transaction))?
             .ok_or(RouteStoreError::Schema)?;
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        super::tests::catalog_read_checkpoint().await;
         let mut state = decode(row.clone())?;
         if state != *ready {
             return Err(RouteStoreError::Invalid);

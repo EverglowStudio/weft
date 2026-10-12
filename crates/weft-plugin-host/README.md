@@ -121,3 +121,34 @@ temporary directory owns the socket and is removed only after process close.
 checks but leaves the external process alive at close. See the SDK
 [protocol lifecycle](../weft-plugin-sdk/README.md) for Open/ACK/Cancel and
 instance-bound lease details.
+
+## Read-only progress views
+
+Create `(sink, receiver) = ProgressSink::channel()` and pass
+`attempt.with_progress(sink)` to the existing operation. This clones the exact
+current/cancel lineage; it does not create another attempt. `receiver.latest()`
+returns one `ProgressUpdate`; `changed().await` coalesces updates. Drop/slow
+consumption cannot cancel work or block slot release. Share the sink within a
+single attempt lineage; it is not a multi-job event bus.
+
+Every original worker performs Open, Observe binding, then its business RPC
+under the same absolute deadline. Observe is polled inside that worker; there
+is no monitor task or extra admission. Both Observe and Read progress validate
+full invocation identity and stage invariants, then allocate one aggregate
+sequence. A late, coalesced stage cannot overwrite a newer Read stage.
+Supersede fences publishing under the original current lock.
+
+After business completion or interruption, the worker sends the original
+Cancel before draining Observe. A `finished` terminal plus clean EOF proves
+the remote Active.finished barrier; it says nothing about the business result.
+An absent terminal or lost/stuck transport becomes
+`ProgressAvailability::Unavailable(Error)` with no stale percentage and no
+business replay. The original deadline closes a stuck reader's own HTTP stream.
+Invalid identity, payload, sequence or terminal framing remains typed Protocol.
+If an observation violation arrives after a separate business failure,
+`CallObservation { cause, observation }` retains both; any Cancel failure still
+wraps the complete primary disposition in the original `CallCleanup`.
+
+`ProgressUpdate.finished` denotes only the drained invocation. Products must
+still await the original operation and their route/storage/media owners. No
+progress value, terminal marker or reader EOF is a durable receipt.

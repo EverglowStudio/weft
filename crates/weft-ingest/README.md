@@ -254,3 +254,42 @@ Completed publication is not reversed. A dropped pause observer never drops the
 work. A later start can resume the same durable key, while an old handle cannot
 stop the new attempt. `IngestRuntime::cancel_and_wait` remains the separate
 permanent job cancellation operation. Real cleanup failures remain errors.
+
+## Current run progress
+
+`IngestRuntime::progress(&JobKey)` synchronously returns a `ProgressSnapshot`;
+`watch_progress(&JobKey)` and `RunHandle::progress()` return a read-only
+`ProgressStream`. `latest()` reads the current value; `message().await` returns
+an initial snapshot and coalesces subsequent updates to at most 4 Hz, then ends
+after the terminal owned outcome. Readers never hold admission or cancellation
+rights. Each reader is attached to that admitted run; a replacement start or
+control operation requires a fresh runtime lookup. There is no historical
+cache or subscription to future runs. After reap/reopen the result is
+Unobserved and durable `jobs().query` remains available separately.
+
+The projection lives on the original Active/RunHandle, within the existing
+8-running/128-queued admission. It identifies the real JobKey, Store node,
+optional durable claim attempt and current stored target key. Initial root
+Resolve has no target key. No context, provider metadata, URL, private claim
+token or completed-target history is retained. Provider snapshots keep the
+complete invocation and observation availability; a fresh bounded Host sink is
+attached for each sequential provider call and polled in the original pipeline
+future. No second start, claim, owner or monitor task is created.
+
+`received_bytes/received_total` count the actual staging writer's accepted bytes.
+They are separate from SourceDownload and are never added to it. A provider
+processing stage remains selected through its invocation while writer receipts
+continue updating separately, avoiding a stage change on every chunk. Actual
+writer finish, CAS verification/seal, publication and scratch cleanup awaits
+supply status-only stages when there is no measurable denominator. Provider
+stage instances are bounded per invocation; local P12 stages use the live
+projection sequence and have no plugin invocation authority.
+
+`durable_state` and `ProgressOutcome` are separate facts. A job can have committed
+Completed while its completion observer is still Draining or has Failed.
+Succeeded applies only after the original P12 completion observer joins; outer
+RoutePermit or media-worker close must still succeed before a product can
+announce success. Cancel/pause/close keep the original drain and both typed
+failure branches. Controlled UDS/process/storage source contracts cover root
+identity, both Read reporting paths, reader loss, reopen, commit-before-drain,
+and completion/dual errors. They await centralized execution.

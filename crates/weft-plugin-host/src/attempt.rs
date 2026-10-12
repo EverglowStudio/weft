@@ -1,6 +1,6 @@
-use crate::Error;
+use crate::{Error, ProgressSink, progress::ObserveValidator};
 use std::sync::{Arc, Mutex};
-use weft_plugin_sdk::{CancellationToken, Invocation, check_invocation};
+use weft_plugin_sdk::{CancellationToken, Invocation, ProgressFrame, check_invocation};
 
 struct Current {
     number: u64,
@@ -16,6 +16,7 @@ pub struct Attempt {
     number: u64,
     current: Arc<Mutex<Current>>,
     pub(crate) cancelled: CancellationToken,
+    pub(crate) progress: ProgressSink,
 }
 impl Attempt {
     pub fn new(request_id: impl Into<String>, number: u64) -> Result<Self, Error> {
@@ -34,6 +35,7 @@ impl Attempt {
                 cancelled: cancelled.clone(),
             })),
             cancelled,
+            progress: ProgressSink::channel().0,
         })
     }
     /// Atomically fences all old queued, in-flight and already-buffered results.
@@ -56,9 +58,63 @@ impl Attempt {
             number,
             current: self.current.clone(),
             cancelled,
+            progress: self.progress.clone(),
         })
     }
+    /// Attach a bounded observer while retaining this exact current/cancel lineage.
+    pub fn with_progress(&self, sink: ProgressSink) -> Self {
+        Self {
+            progress: sink,
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn publish_progress<T>(
+        &self,
+        publish: impl FnOnce(&ProgressSink) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let current = self.current.lock().expect("plugin attempt lock");
+        if current.number != self.number {
+            return Err(Error::StaleAttempt);
+        }
+        if self.cancelled.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        publish(&self.progress)
+    }
+
+    pub(crate) fn finish_progress(&self, invocation: &Invocation, error: Option<Error>) {
+        let current = self.current.lock().expect("plugin attempt lock");
+        if current.number != self.number {
+            return;
+        }
+        // Keep this invocation's final availability/closure after cancellation,
+        // without publishing counters. The sink also fences the exact lease.
+        if let Some(error) = error {
+            self.progress.unavailable(invocation, error);
+        } else {
+            self.progress.finish(invocation);
+        }
+    }
+
+    pub(crate) fn observe_progress(
+        &self,
+        validator: &mut ObserveValidator,
+        invocation: &Invocation,
+        frame: &ProgressFrame,
+    ) -> Result<(), Error> {
+        validator.accept(invocation, frame)?;
+        if let Some(value) = frame.progress.as_option() {
+            match self.publish_progress(|sink| sink.accept(invocation, value, false)) {
+                // Cancellation fences counters, never this lease's wire checks.
+                Err(Error::Cancelled | Error::StaleAttempt) => {}
+                result => result?,
+            }
+        }
+        Ok(())
+    }
     pub fn cancel(&self) {
+        let _current = self.current.lock().expect("plugin attempt lock");
         self.cancelled.cancel();
     }
     pub fn ensure_current(&self) -> Result<(), Error> {

@@ -94,6 +94,20 @@ impl Plugin for Fixture {
     ) -> Result<ResolveResponse, ConnectError> {
         self.mark("resolve");
         self.check_context(&call, &request.context)?;
+        if self.mode == "progress-resolve" {
+            call.progress.begin(
+                ProgressPhase::Resolve,
+                ProgressUnit::Items,
+                Some(2),
+                ProgressTotalKind::Exact,
+            )?;
+            call.progress.report(Progress {
+                completed: 1,
+                ..call.progress.latest().unwrap()
+            })?;
+            call.cancelled.cancelled().await;
+            return Err(ConnectError::canceled("controlled resolve cancelled"));
+        }
         let mut target = target(&request.target);
         if self.mode == "changed-root"
             || (self.mode == "changed" && self.resolutions.fetch_add(1, Ordering::SeqCst) > 0)
@@ -142,6 +156,14 @@ impl Plugin for Fixture {
         if self.mode == "crash" {
             std::process::exit(73);
         }
+        if self.mode == "progress-transfer" {
+            call.progress.begin(
+                ProgressPhase::SourceDownload,
+                ProgressUnit::Bytes,
+                Some(SIZE),
+                ProgressTotalKind::Exact,
+            )?;
+        }
         let mode = self.mode.clone();
         let marker = self.marker.clone();
         Ok(Box::pin(async_stream::try_stream! {
@@ -150,11 +172,23 @@ impl Plugin for Fixture {
             let mut sequence = 1;
             while offset < SIZE {
                 let length = (SIZE - offset).min(MAX_CHUNK_BYTES as u64) as usize;
+                if mode == "progress-transfer" {
+                    call.progress.report(Progress { completed: offset + length as u64, ..call.progress.latest().unwrap() })?;
+                }
                 yield ReadFrame { invocation: Some(call.invocation.clone()).into(), sequence, offset,
                     data: bytes(offset, length), ..Default::default() };
                 offset += length as u64;
                 sequence += 1;
-                if mode == "stall" {
+                if mode == "progress-read-frame" {
+                    yield ReadFrame { invocation: Some(call.invocation.clone()).into(), sequence, offset,
+                        progress: Some(Progress {
+                            stage_instance: 1, phase: ProgressPhase::SourceDownload.into(), unit: ProgressUnit::Bytes.into(),
+                            completed: offset, total: Some(SIZE), total_kind: ProgressTotalKind::Exact.into(),
+                            stage_state: ProgressStageState::Running.into(), ..Default::default()
+                        }).into(), ..Default::default() };
+                    sequence += 1;
+                }
+                if matches!(mode.as_str(), "stall" | "progress-transfer" | "progress-read-frame") {
                     mark(&marker, "stalled");
                     call.cancelled.cancelled().await;
                     Err(ConnectError::canceled("fixture cancelled"))?;

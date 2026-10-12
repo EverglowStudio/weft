@@ -1,4 +1,5 @@
 #![cfg(unix)]
+mod progress;
 mod remux_dts;
 mod support;
 mod video_probe;
@@ -472,6 +473,7 @@ async fn cancel_real_encoder_joins_children_reclaims_scratch_and_allows_new_iden
         PathBuf::from(env!("CARGO_BIN_EXE_weft-media-derive")),
     )
     .unwrap();
+    drop(run.watch_progress());
     let pid = until_ffmpeg(&h.config.scratch_root).await;
     let error = tokio::time::timeout(Duration::from_secs(30), run.cancel_and_wait())
         .await
@@ -481,6 +483,10 @@ async fn cancel_real_encoder_joins_children_reclaims_scratch_and_allows_new_iden
         matches!(error, Error::Cancelled),
         "unexpected cancellation/cleanup error: {error:?}"
     );
+    assert!(matches!(
+        run.progress().outcome,
+        DerivationProgressOutcome::Interrupted
+    ));
     assert_eq!(
         h.runtime
             .jobs()

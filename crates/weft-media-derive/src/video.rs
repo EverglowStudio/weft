@@ -6,6 +6,8 @@ use crate::{
 };
 use serde::Deserialize;
 use std::{fs::File, path::Path};
+use crate::ffmpeg_progress::{FFMPEG_ARGS, Stage};
+use weft_plugin_sdk::ProgressPhase;
 
 const MAX_PACKETS: usize = 16_384;
 
@@ -226,8 +228,11 @@ pub(crate) fn generate(
     request: &DerivationRequest,
     stop: &Stop,
 ) -> Result<()> {
+    let mut probing = Stage::unknown(stop.progress.as_ref(), ProgressPhase::Probe)?;
     let source = probe(tools, lock, directory, "input", false, stop)?;
+    probing.finish()?;
     let mut args = input_args();
+    args.splice(0..0, FFMPEG_ARGS.into_iter().map(Into::into));
     match &request.operation {
         Operation::Remux { container, streams } => {
             for index in streams {
@@ -336,16 +341,22 @@ pub(crate) fn generate(
         "1048576".into(),
         format!("output.{}", request.operation.extension()),
     ]);
-    process::run(
+    // copyts uses a tool-specific report baseline. Until the pinned tool's
+    // normalization is proven, report raw microseconds with an unknown total.
+    let phase = if matches!(request.operation, Operation::Remux { .. }) {
+        ProgressPhase::Remux
+    } else {
+        ProgressPhase::Transcode
+    };
+    process::run_progress(
         tools,
-        "ffmpeg",
         &args,
-        Some(Directory {
+        Directory {
             path: directory,
             lock,
-        }),
+        },
         stop,
-        64 * 1024,
+        phase,
     )?;
     Ok(())
 }
@@ -480,7 +491,7 @@ pub(crate) fn verify(
         }
         _ => return Err(Error::Invalid("video verification operation")),
     }
-    let args = [
+    let mut args = [
         "-nostdin",
         "-v",
         "error",
@@ -505,13 +516,28 @@ pub(crate) fn verify(
         "0:a?",
         "-threads",
         "2",
-        "-f",
-        "null",
-        "-",
+        // Preserve every decoded video frame in the demuxer time base.
+        // A frame-rate time base can merge distinct VFR timestamps in the null sink.
+        "-fps_mode:v",
+        "passthrough",
     ]
     .into_iter()
     .map(Into::into)
     .collect::<Vec<_>>();
+    let mut videos: Vec<_> = output
+        .streams
+        .iter()
+        .filter(|stream| stream.codec_type == "video")
+        .collect();
+    // Match the video-only order selected by -map 0:v?.
+    videos.sort_by_key(|stream| stream.index);
+    for (ordinal, stream) in videos.into_iter().enumerate() {
+        args.extend([
+            format!("-enc_time_base:v:{ordinal}"),
+            stream.time_base.clone(),
+        ]);
+    }
+    args.extend(["-f".into(), "null".into(), "-".into()]);
     process::run(
         tools,
         "ffmpeg",

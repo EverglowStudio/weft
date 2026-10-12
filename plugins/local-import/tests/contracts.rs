@@ -21,14 +21,16 @@ fn context(root: &Path) -> Vec<u8> {
 }
 
 fn call() -> Call {
+    let invocation = Invocation {
+        request_id: "from-call".into(),
+        attempt: 3,
+        lease_id: 29,
+        instance_id: "call-instance".into(),
+        ..Default::default()
+    };
     Call {
-        invocation: Invocation {
-            request_id: "from-call".into(),
-            attempt: 3,
-            lease_id: 29,
-            instance_id: "call-instance".into(),
-            ..Default::default()
-        },
+        progress: ProgressReporter::new(invocation.clone()).unwrap(),
+        invocation,
         cancelled: CancellationToken::new(),
     }
 }

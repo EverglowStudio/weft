@@ -2,9 +2,11 @@
 #![cfg(unix)]
 
 mod error;
+pub mod ffmpeg_progress;
 mod image;
 mod image_request;
 mod process;
+mod progress;
 mod provider;
 mod run;
 mod scratch;
@@ -16,6 +18,7 @@ mod work;
 pub use error::{Error, Result};
 pub use image_request::image_request;
 pub use process::{ToolPaths, inspect_tools};
+pub use progress::{DerivationProgress, DerivationProgressOutcome, DerivationProgressStream};
 pub use provider::{MediaDerive, WorkerConfig};
 pub use run::{
     DerivationOutcome, DerivationRun, ReadyDerivation, start, start_image, start_image_attempt,

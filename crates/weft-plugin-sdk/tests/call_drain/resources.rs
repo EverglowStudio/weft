@@ -53,6 +53,7 @@ struct Job {
 
 pub struct Started {
     pub invocation: Invocation,
+    pub progress: ProgressReporter,
     pub pid: u32,
     pub scratch: PathBuf,
     pub release: UnixStream,
@@ -110,6 +111,22 @@ impl ToolPlugin {
     }
 
     fn start(&self, call: &Call) -> StdUnixStream {
+        let stage = call
+            .progress
+            .begin(
+                ProgressPhase::SourceDownload,
+                ProgressUnit::Bytes,
+                Some(2),
+                ProgressTotalKind::Exact,
+            )
+            .unwrap();
+        call.progress
+            .report(Progress {
+                stage_instance: stage,
+                completed: 1,
+                ..call.progress.latest().unwrap()
+            })
+            .unwrap();
         let scratch = self
             .0
             .root
@@ -176,6 +193,7 @@ impl ToolPlugin {
             .started
             .try_send(Started {
                 invocation: call.invocation.clone(),
+                progress: call.progress.clone(),
                 pid,
                 scratch,
                 release: observer_release,
@@ -296,9 +314,12 @@ impl Plugin for ToolPlugin {
     async fn resolve(
         &self,
         call: Call,
-        _: ResolveRequest,
+        request: ResolveRequest,
     ) -> Result<ResolveResponse, ConnectError> {
         let _provider = self.start(&call);
+        if request.target == "progress-pending" {
+            std::future::pending::<()>().await;
+        }
         Ok(ResolveResponse {
             invocation: Some(call.invocation).into(),
             target: Some(target()).into(),

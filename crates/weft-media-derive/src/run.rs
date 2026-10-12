@@ -43,19 +43,32 @@ pub enum DerivationOutcome {
     Compacted(CompletedJobReceipt),
 }
 
+pub(crate) type Completion = Shared<BoxFuture<'static, Result<DerivationOutcome>>>;
+
 #[derive(Clone)]
 pub struct DerivationRun {
+    progress: crate::progress::State,
     cancel: CancellationToken,
-    done: Shared<BoxFuture<'static, Result<DerivationOutcome>>>,
+    done: Completion,
 }
 
 impl DerivationRun {
+    pub fn progress(&self) -> crate::DerivationProgress {
+        let _ = self.done.clone().now_or_never();
+        self.progress.latest()
+    }
+
+    pub fn watch_progress(&self) -> crate::DerivationProgressStream {
+        self.progress.subscribe(self.done.clone())
+    }
+
     pub async fn wait(&self) -> Result<DerivationOutcome> {
         self.done.clone().await
     }
     /// P12 withdrawal/join, then provider shutdown and successful process reap.
     /// Cancelling the wait observer retains the owned completion and cleanup.
     pub async fn cancel_and_wait(&self) -> Result<DerivationOutcome> {
+        self.progress.draining();
         self.cancel.cancel();
         self.wait().await
     }
@@ -126,6 +139,8 @@ fn start_mode(
     let permit = RUNNING.try_acquire().map_err(|_| Error::Capacity)?;
     let cancel = CancellationToken::new();
     let stop = cancel.clone();
+    let progress = crate::progress::State::new(submitted.key.clone());
+    let observed = progress.clone();
     let task = tokio::spawn(async move {
         let _permit = permit;
         let mut submitted_job = false;
@@ -187,7 +202,7 @@ fn start_mode(
             registered = true;
             let original = if image {
                 let info = inspect_image(&plugin, &request.source, &request.tools,
-                    crate::image::ImageInfoKind::OriginalFrame0, &stop).await?;
+                    crate::image::ImageInfoKind::OriginalFrame0, &stop, &observed).await?;
                 let crate::image::ImageInfo::OriginalFrame0(original) = info else {
                     return Err(Error::Media("original image facts missing"));
                 };
@@ -216,8 +231,10 @@ fn start_mode(
                     state
                 } else {
                     let run = runtime.start(&submitted.key, plugin.clone(), Vec::new()).await?;
-                    tokio::select! { biased;
+                    observed.ingest(run.progress(), async {
+                    Ok::<_, Error>(tokio::select! { biased;
                         _ = stop.cancelled() => {
+                            observed.draining();
                             if pause_attempt {
                                 // Keep polling the same owned completion through
                                 // the existing pause transaction and all cleanup.
@@ -234,7 +251,8 @@ fn start_mode(
                             }
                         },
                         result = run.wait() => JobRecord::Full(Box::new(result?)),
-                    }
+                    })
+                    }).await?
                 };
                 match job {
                     JobRecord::Full(job) => {
@@ -249,7 +267,7 @@ fn start_mode(
                     hash: ready.file.hash.clone(), size: ready.file.size, version: ready.file.hash.clone(),
                 };
                 let info = inspect_image(&plugin, &output_source, &request.tools,
-                    crate::image::ImageInfoKind::PublishedPng, &stop).await?;
+                    crate::image::ImageInfoKind::PublishedPng, &stop, &observed).await?;
                 let crate::image::ImageInfo::PublishedPng(output) = info else {
                     return Err(Error::Media("published image facts missing"));
                 };
@@ -273,11 +291,21 @@ fn start_mode(
         }
         combine(result, finish_worker(&host, registered).await)
     });
+    let finished = progress.clone();
+    let done = async move {
+        let result = match task.await {
+            Ok(result) => result,
+            Err(_) => Err(Error::Worker),
+        };
+        finished.finish(&result);
+        result
+    }
+    .boxed()
+    .shared();
     Ok(DerivationRun {
+        progress,
         cancel,
-        done: async move { task.await.map_err(|_| Error::Worker)? }
-            .boxed()
-            .shared(),
+        done,
     })
 }
 
@@ -340,6 +368,7 @@ async fn inspect_image(
     tools: &crate::ToolIdentity,
     kind: crate::image::ImageInfoKind,
     stop: &CancellationToken,
+    progress: &crate::progress::State,
 ) -> Result<crate::image::ImageInfo> {
     if stop.is_cancelled() {
         return Err(Error::Cancelled);
@@ -353,13 +382,15 @@ async fn inspect_image(
         tools: tools.clone(),
         kind,
     };
+    let (sink, receiver) = weft_plugin_host::ProgressSink::channel();
     let attempt = Attempt::new(
         match kind {
             crate::image::ImageInfoKind::OriginalFrame0 => "image-info-original",
             crate::image::ImageInfoKind::PublishedPng => "image-info-published",
         },
         1,
-    )?;
+    )?
+    .with_progress(sink);
     let resolving = plugin.resolve(
         &attempt,
         weft_plugin_sdk::ResolveRequest {
@@ -370,18 +401,22 @@ async fn inspect_image(
         Duration::from_secs(180),
     );
     tokio::pin!(resolving);
-    let response = tokio::select! { biased;
-        _ = stop.cancelled() => {
-            attempt.cancel();
-            // Retain the SDK call through its Cancel/finish acknowledgment. The
-            // provider close below additionally joins Work and its actual tools.
-            return match resolving.await {
-                Ok(_) | Err(weft_plugin_host::Error::Cancelled) => Err(Error::Cancelled),
-                Err(error) => Err(Error::combine(Error::Cancelled, error.into())),
-            };
-        },
-        response = &mut resolving => response?,
-    };
+    let response = progress
+        .inspection(receiver, async {
+            tokio::select! { biased;
+                _ = stop.cancelled() => {
+                    attempt.cancel();
+                    // Retain the SDK call through its Cancel/finish acknowledgment. The
+                    // provider close below additionally joins Work and its actual tools.
+                    match resolving.await {
+                        Ok(_) | Err(weft_plugin_host::Error::Cancelled) => Err(Error::Cancelled),
+                        Err(error) => Err(Error::combine(Error::Cancelled, error.into())),
+                    }
+                },
+                response = &mut resolving => response.map_err(Error::from),
+            }
+        })
+        .await?;
     if stop.is_cancelled() {
         return Err(Error::Cancelled);
     }

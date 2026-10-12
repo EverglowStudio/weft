@@ -1,4 +1,6 @@
 #![cfg(unix)]
+#[path = "process_contract/progress.rs"]
+mod progress;
 use std::{
     collections::HashSet,
     future::Future,
@@ -414,7 +416,7 @@ async fn sdk_rejects_versions_retired_leases_and_old_in_flight_attempts() {
     let client = connect(socket(&marker)).await.unwrap();
     let error = client
         .handshake(Hello {
-            protocol_version: 2,
+            protocol_version: 1,
             ..Default::default()
         })
         .await

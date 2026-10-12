@@ -548,3 +548,48 @@ Clippy passed. The private diagnostic was removed from the published tests.
 
 These local results retain their own source and tool receipts. They do not
 establish NAS deployment, GUI playback or the cause of an uncorrelated GUI job.
+
+## Invocation and owned-run progress (P26 source candidate)
+
+`DerivationRun::progress()` returns the current `DerivationProgress`;
+`watch_progress()` returns a read-only `DerivationProgressStream` with `latest()`
+and asynchronous `message()`. Each stream has one latest value, coalesces at
+4 Hz, and returns EOF after the outer terminal value. Dropping or retaining a
+slow observer has no cancellation effect. `cancel_and_wait()` continues to use
+the original cancellation token and owned completion, exposing Draining first.
+
+The projection retains the real `JobKey`, the original optional P12
+`ProgressSnapshot` in `ingest`, and the original optional Host `ProgressUpdate`
+in `inspection` for image-facts calls. These values are consumed inside the
+original run future, without a monitor task or another scheduler. The outer
+`DerivationProgressOutcome` is Running, Draining, Succeeded, Interrupted or
+Failed with the complete media `Error`. P12's nested Succeeded describes P12;
+the outer Succeeded additionally requires report/Ready validation,
+`finish_worker`, permit release and the original JoinHandle completion. Both
+`wait` and progress observers poll that same Shared completion. Completed reuse
+sets `reused` without generating synthetic processing counters. Host
+CallObservation, CallCleanup and Cleanup causes remain inside the typed error.
+
+The provider clones the original `Call.progress` through its existing `Work`.
+That owner now retains one last join per bounded active invocation so the SDK
+`finish_call(Call)` hook drains just that call, including abandoned blocking
+work. Repeated Read chunks replace the preceding joined handle. The original
+single worker, two admitted callers, deadlines, scratch lock and sticky close
+result remain. A finish does not cancel another invocation.
+
+Private CAS copy reports Transfer bytes; probe, generation, verification and
+candidate publication have distinct stages. Cache reuse emits Reused. Video
+FFmpeg stdout is parsed incrementally using `weft-media-derive::ffmpeg_progress`, with
+that module's line/batch/stream limits and typed errors, in the original child
+and scoped pipe readers. FFprobe JSON and libvips capture paths retain their
+existing limits. Video processing uses raw `out_time_us` with Unknown total
+until the pinned copyts report baseline is proven; end is followed by the
+original child/EOF, packet, decode, hash/size, P12 and owner-close checks.
+
+The P26 source contracts add original-worker per-call joining, parser/child and
+cleanup failure retention, actual long-input progress before completion,
+observer drop, and durable reuse. The existing real cancellation contract also
+checks the outer Interrupted state after its owned wait. Only static rustfmt
+has run for this candidate. Central dependency wiring, compilation, strict and
+real FFmpeg/UDS/P12 contracts remain required; historical results above do not
+validate this new source.

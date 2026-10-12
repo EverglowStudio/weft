@@ -79,3 +79,11 @@ CARGO_INCREMENTAL=0 cargo test -j 2 --locked --manifest-path plugins/protocol-fi
 These contracts do not make an HTTP payment or prove external exactly-once
 execution. P17's durable fence and 32 KiB site request/result contract are
 validated in its independent workstream.
+
+The fixture now speaks numeric protocol 2. Its raw service explicitly implements
+ObserveProgress binding and the Active-finished terminal; it never relies on a
+protocol-1 fallback. The progress process contracts add pre-response Resolve and
+Read-future counters, both Read reporting paths, dropped/slow readers, supersede,
+malformed binding/payload/sequence, lost/stuck observation and a simultaneous
+protocol/Cancel failure. They preserve original byte/credit/owned-reap checks.
+These additions are source-only until the central queue builds and runs them.

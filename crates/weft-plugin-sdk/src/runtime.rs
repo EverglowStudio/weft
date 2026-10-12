@@ -46,6 +46,7 @@ pub async fn connect(path: impl AsRef<Path>) -> Result<UnixClient, ConnectError>
 pub struct Call {
     pub invocation: Invocation,
     pub cancelled: CancellationToken,
+    pub progress: ProgressReporter,
 }
 
 /// Providers own their external I/O. Return lazy streams and stop any owned
@@ -105,6 +106,8 @@ struct Active {
     credit: Mutex<Credit>,
     changed: Notify,
     started: AtomicBool,
+    progress: ProgressReporter,
+    observed: AtomicBool,
 }
 type Key = (String, u64, u64);
 #[derive(Default)]
@@ -176,6 +179,7 @@ impl<P: Plugin> Drop for CallGuard<P> {
                     calls.failure.get_or_insert(error);
                 }
                 calls.active.remove(&key);
+                active.progress.close();
                 active.finished.cancel();
             },
             &self.runtime,
@@ -193,6 +197,7 @@ impl<P: Plugin> CallGuard<P> {
                 ..Default::default()
             },
             cancelled: self.active.cancelled.clone(),
+            progress: self.active.progress.clone(),
         }
     }
     async fn credit(&self) -> Result<(), ConnectError> {
@@ -449,6 +454,8 @@ impl<P: Plugin> PluginService for Server<P> {
                             credit: Mutex::new(Credit::default()),
                             changed: Notify::new(),
                             started: AtomicBool::new(false),
+                            progress: ProgressReporter::new(invocation.clone())?,
+                            observed: AtomicBool::new(false),
                         }),
                     );
                     return Ok(Response::new(invocation));
@@ -465,6 +472,66 @@ impl<P: Plugin> PluginService for Server<P> {
                 return Err(ConnectError::aborted("duplicate or stale plugin attempt"));
             }
         }
+    }
+    async fn observe_progress(
+        &self,
+        _: RequestContext,
+        request: ServiceRequest<'_, Invocation>,
+    ) -> ServiceResult<connectrpc::ServiceStream<ProgressFrame>> {
+        let invocation = request.to_owned_message();
+        check_invocation(&invocation)?;
+        if invocation.lease_id == 0 || invocation.instance_id != self.state.instance_id {
+            return Err(ConnectError::aborted("progress invocation is not bound"));
+        }
+        let active = {
+            let calls = self.state.calls.lock().expect("plugin calls lock");
+            calls.cleanup_result()?;
+            let active = calls
+                .active
+                .get(&(
+                    invocation.request_id.clone(),
+                    invocation.attempt,
+                    invocation.lease_id,
+                ))
+                .cloned()
+                .ok_or_else(|| ConnectError::aborted("progress lease is not active"))?;
+            if active.cancelled.is_cancelled() {
+                return Err(ConnectError::aborted("progress lease is retiring"));
+            }
+            if active.observed.swap(true, Ordering::AcqRel) {
+                return Err(ConnectError::already_exists(
+                    "progress lease already observed",
+                ));
+            }
+            active
+        };
+        let mut latest = active.progress.subscribe();
+        let stream: connectrpc::ServiceStream<ProgressFrame> =
+            Box::pin(async_stream::try_stream! {
+                // The stream owns no cancellation guard, admission slot or task.
+                yield ProgressFrame { invocation: Some(invocation).into(), ..Default::default() };
+                let mut next = tokio::time::Instant::now();
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = active.finished.cancelled() => break,
+                        _ = tokio::time::sleep_until(next) => {},
+                    }
+                    let frame = latest.borrow_and_update().clone();
+                    if let Some(frame) = frame {
+                        yield frame;
+                        next = tokio::time::Instant::now() + PROGRESS_INTERVAL;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = active.finished.cancelled() => break,
+                        changed = latest.changed() => { if changed.is_err() { break; } },
+                    }
+                }
+                tokio::time::sleep_until(next).await;
+                yield active.progress.finished_frame()?;
+            });
+        Ok(Response::new(stream))
     }
     async fn discover(
         &self,
@@ -544,10 +611,21 @@ impl<P: Plugin> PluginService for Server<P> {
         let mut validator = ReadValidator::new(&request)?;
         let guard = self.begin(request.invocation.as_option(), "read")?;
         let call = guard.call();
-        let stream = tokio::select! {
-            biased;
-            _ = call.cancelled.cancelled() => return Err(ConnectError::canceled("plugin call cancelled")),
-            result = self.plugin.read(call.clone(), request) => result?
+        let stream = {
+            let provider = self.plugin.read(call.clone(), request);
+            tokio::pin!(provider);
+            // Select only borrows the future. Declared after its pinned owner,
+            // this guard cancels before provider drop, including RPC drop.
+            let cancel_before_drop = call.cancelled.clone().drop_guard();
+            let stream = tokio::select! {
+                biased;
+                _ = call.cancelled.cancelled() => return Err(ConnectError::canceled("plugin call cancelled")),
+                result = &mut provider => result?
+            };
+            // A live stream transfers to the original ReadLease without
+            // cancellation or another suspension point in between.
+            drop(cancel_before_drop.disarm());
+            stream
         };
         // Own both values before constructing the lazy output, so dropping an
         // output that has never been polled follows the same cleanup order.
@@ -558,6 +636,7 @@ impl<P: Plugin> PluginService for Server<P> {
         let output: PluginStream = Box::pin(async_stream::try_stream! {
             let mut lease = lease;
             let mut complete = false;
+            let mut progress_at: Option<tokio::time::Instant> = None;
             loop {
                 if !complete { lease.call.credit().await?; }
                 let frame = tokio::select! {
@@ -568,6 +647,13 @@ impl<P: Plugin> PluginService for Server<P> {
                 let Some(frame) = frame else { validator.finish()?; break; };
                 let frame = frame?;
                 validator.accept(&frame)?;
+                if let Some(value) = frame.progress.as_option() {
+                    if progress_at.is_some_and(|at| at.elapsed() < PROGRESS_INTERVAL) {
+                        Err(ConnectError::resource_exhausted("read progress exceeds 4 Hz"))?;
+                    }
+                    lease.call.active.progress.read(value.clone())?;
+                    progress_at = Some(tokio::time::Instant::now());
+                }
                 complete = frame.complete;
                 lease.call.active.credit.lock().expect("plugin credit lock").sent = frame.sequence;
                 yield frame;
@@ -666,6 +752,7 @@ fn retire(
             pending.push(entry.clone());
             true
         } else {
+            entry.progress.close();
             entry.finished.cancel();
             false
         }

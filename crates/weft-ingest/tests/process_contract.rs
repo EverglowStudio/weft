@@ -3,6 +3,8 @@
 mod context_preparation;
 #[path = "process_contract/file_io.rs"]
 mod file_io;
+#[path = "process_contract/progress.rs"]
+mod progress;
 mod support;
 
 use std::{sync::atomic::AtomicUsize, time::Duration};
@@ -49,17 +51,22 @@ async fn failed_completion_notification_does_not_undo_or_retry_completed_job() {
         .unwrap()
         .into_full()
         .unwrap();
-    let failure = tokio::time::timeout(
-        WAIT,
-        h.runtime
-            .start(&request.key, h.plugin.clone(), Vec::new())
-            .await
-            .unwrap()
-            .wait(),
-    )
-    .await
-    .unwrap()
-    .unwrap_err();
+    let run = h
+        .runtime
+        .start(&request.key, h.plugin.clone(), Vec::new())
+        .await
+        .unwrap();
+    let progress = run.progress();
+    let failure = tokio::time::timeout(WAIT, run.wait())
+        .await
+        .unwrap()
+        .unwrap_err();
+    let final_progress = progress.latest();
+    assert_eq!(final_progress.durable_state, Some(JobState::Completed));
+    assert!(matches!(
+        final_progress.outcome,
+        weft_ingest::ProgressOutcome::Failed(weft_ingest::Error::Completion(_))
+    ));
     assert!(matches!(failure, weft_ingest::Error::Completion(_)));
     assert_eq!(
         h.runtime
@@ -141,12 +148,18 @@ async fn dropped_completion_observers_still_join_notification_after_commit() {
         .await
         .unwrap();
     let observation_run = run.observation_run_id();
+    let progress = run.progress();
     drop(run);
     tokio::time::timeout(WAIT, entered.acquire())
         .await
         .unwrap()
         .unwrap()
         .forget();
+    assert_eq!(progress.latest().durable_state, Some(JobState::Completed));
+    assert!(matches!(
+        progress.latest().outcome,
+        weft_ingest::ProgressOutcome::Draining
+    ));
     let active = weft_core::diagnostics::file_io::snapshot()
         .active
         .into_iter()
@@ -168,6 +181,10 @@ async fn dropped_completion_observers_still_join_notification_after_commit() {
         .unwrap()
         .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        progress.latest().outcome,
+        weft_ingest::ProgressOutcome::Succeeded
+    ));
     let complete = weft_core::diagnostics::file_io::snapshot()
         .completed
         .into_iter()
@@ -202,17 +219,22 @@ async fn partial_publication_and_notification_errors_survive_repeated_close() {
         .unwrap()
         .into_full()
         .unwrap();
-    let failure = tokio::time::timeout(
-        WAIT,
-        h.runtime
-            .start(&request.key, h.plugin.clone(), Vec::new())
-            .await
-            .unwrap()
-            .wait(),
-    )
-    .await
-    .unwrap()
-    .unwrap_err();
+    let run = h
+        .runtime
+        .start(&request.key, h.plugin.clone(), Vec::new())
+        .await
+        .unwrap();
+    let progress = run.progress();
+    let failure = tokio::time::timeout(WAIT, run.wait())
+        .await
+        .unwrap()
+        .unwrap_err();
+    let final_progress = progress.latest();
+    assert_eq!(final_progress.durable_state, Some(JobState::Failed));
+    assert!(matches!(
+        final_progress.outcome,
+        weft_ingest::ProgressOutcome::Failed(weft_ingest::Error::Cleanup { .. })
+    ));
     assert!(
         matches!(&failure, weft_ingest::Error::Cleanup { cleanup, .. }
         if matches!(cleanup.as_ref(), weft_ingest::Error::Completion(_)))

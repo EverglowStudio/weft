@@ -8,7 +8,10 @@ pub mod proto {
 pub use connectrpc::{ConnectError, ErrorCode};
 pub use proto::weft::plugin::v1::*;
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
+pub const MAX_PROGRESS_BYTES: usize = 4096;
+pub const MAX_PROGRESS_STAGES: u64 = 256;
+pub const PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 pub const MAX_PAGE_RECORDS: usize = 128;
 pub const MAX_CONTROL_BYTES: usize = 1024 * 1024;
 pub const MAX_ACTION_NAME_BYTES: usize = 128;
@@ -20,6 +23,11 @@ pub const MAX_QUEUED: usize = 128;
 
 mod validate;
 pub use validate::*;
+
+mod progress;
+#[cfg(unix)]
+pub use progress::ProgressReporter;
+pub use progress::{ProgressValidator, check_progress, check_progress_frame};
 
 #[cfg(unix)]
 mod runtime;

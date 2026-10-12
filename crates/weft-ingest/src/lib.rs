@@ -5,9 +5,11 @@
 mod disk;
 mod error;
 mod pipeline;
+mod progress;
 mod runtime;
 
 pub use error::{Error, Result};
+pub use progress::{ProgressOutcome, ProgressSnapshot, ProgressStream};
 pub use runtime::{CompletionObserver, Config, ContextPreparation, IngestRuntime, RunHandle};
 pub use weft_storage::jobs::{
     CompletedJobReceipt, FailureKind, JobFailure, JobKey, JobRecord, JobSnapshot, JobState,
