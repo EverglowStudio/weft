@@ -168,6 +168,7 @@ im.save(sys.argv[1], quality=95, subsampling=0, exif=exif)
             self.submitted(request).await,
             self.config.clone(),
             PathBuf::from(env!("CARGO_BIN_EXE_weft-media-derive")),
+            self.files.acquire_use().await.unwrap(),
         )
         .unwrap()
     }
@@ -330,6 +331,7 @@ async fn start_attempt(h: &Harness, request: &DerivationRequest) -> DerivationRu
         h.submitted(request).await,
         h.config.clone(),
         PathBuf::from(env!("CARGO_BIN_EXE_weft-media-derive")),
+        h.files.acquire_use().await.unwrap(),
     )
     .unwrap()
 }
@@ -535,6 +537,7 @@ async fn facts_and_report_none_reuse_read_both_real_headers() {
         h.root
             .path()
             .join("provider-must-not-launch-on-ordinary-reuse"),
+        h.files.acquire_use().await.unwrap(),
     )
     .unwrap();
     let DerivationOutcome::Ready(ordinary) = tokio::time::timeout(WAIT, ordinary.wait())
@@ -680,7 +683,8 @@ async fn cancel_source_inspection_retains_one_permit_and_reaps_before_completion
             h.runtime.clone(),
             submitted.clone(),
             h.config.clone(),
-            PathBuf::from(env!("CARGO_BIN_EXE_weft-media-derive"))
+            PathBuf::from(env!("CARGO_BIN_EXE_weft-media-derive")),
+            h.files.acquire_use().await.unwrap(),
         ),
         Err(Error::Capacity)
     ));
@@ -690,7 +694,8 @@ async fn cancel_source_inspection_retains_one_permit_and_reaps_before_completion
                 h.runtime.clone(),
                 submitted.clone(),
                 h.config.clone(),
-                PathBuf::from(env!("CARGO_BIN_EXE_weft-media-derive"))
+                PathBuf::from(env!("CARGO_BIN_EXE_weft-media-derive")),
+                h.files.acquire_use().await.unwrap(),
             ),
             Err(Error::Capacity)
         ),

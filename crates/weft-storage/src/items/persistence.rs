@@ -29,7 +29,7 @@ pub(super) fn shards(key: &ItemSpaceKey) -> sea_orm::Select<shard::Entity> {
 }
 pub(super) async fn begin(store: &Store) -> ItemResult<DatabaseTransaction> {
     let backend = store.connection.get_database_backend();
-    Ok(db!(store.connection.begin_with_options(
+    let tx = db!(store.connection.begin_with_options(
         sea_orm::TransactionOptions {
             sqlite_transaction_mode: (backend == DbBackend::Sqlite)
                 .then_some(sea_orm::SqliteTransactionMode::Immediate),
@@ -37,7 +37,18 @@ pub(super) async fn begin(store: &Store) -> ItemResult<DatabaseTransaction> {
                 .then_some(sea_orm::IsolationLevel::ReadCommitted),
             ..Default::default()
         }
-    ))?)
+    ))?;
+    // This must precede every space/body lock, including recovery and projection.
+    if let Err(error) = crate::file_lifecycle::lock(&tx).await {
+        let primary = match error {
+            crate::file_lifecycle::LockError::MetadataRowCount => ItemError::Schema,
+            crate::file_lifecycle::LockError::Database(error) => error.into(),
+        };
+        // ItemError retains its existing sanitized rollback boundary.
+        db!(tx.rollback())?;
+        return Err(primary);
+    }
+    Ok(tx)
 }
 pub(super) async fn lock_space(
     tx: &DatabaseTransaction,

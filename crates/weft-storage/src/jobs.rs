@@ -12,6 +12,10 @@ mod placements;
 mod publication;
 mod records;
 #[cfg(not(target_arch = "wasm32"))]
+mod file_obligations;
+#[cfg(not(target_arch = "wasm32"))]
+pub use file_obligations::*;
+#[cfg(not(target_arch = "wasm32"))]
 mod recovery;
 mod schema;
 #[cfg(not(target_arch = "wasm32"))]

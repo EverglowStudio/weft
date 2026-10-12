@@ -4774,6 +4774,7 @@ name = "weft-plugin-host"
 version = "0.1.0"
 dependencies = [
  "connectrpc",
+ "nix",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",

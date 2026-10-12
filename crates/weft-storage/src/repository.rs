@@ -23,7 +23,7 @@ macro_rules! db {
 
 pub(crate) use db;
 
-const SCHEMA_VERSION: i32 = 5;
+const SCHEMA_VERSION: i32 = 6;
 const METADATA_ID: i32 = 1;
 
 #[derive(Clone, Debug, thiserror::Error)]

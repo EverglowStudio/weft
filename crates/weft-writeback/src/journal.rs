@@ -1,6 +1,7 @@
 use crate::{
     Error, Limits, MutationReceipt, OpenWrite, Phase, Result, Snapshot,
     entities::{operation, root, session},
+    obligations::{Projection, project},
     types::{FORMAT, MAX_PAGE, Mutation, decode, encode},
 };
 use sea_orm::{
@@ -85,14 +86,19 @@ impl Journal {
 
     pub async fn begin(&self) -> Result<DatabaseTransaction> {
         crate::schema::local_backend(self.store.connection())?;
-        Ok(self
+        let tx = self
             .store
             .connection()
             .begin_with_options(sea_orm::TransactionOptions {
                 sqlite_transaction_mode: Some(sea_orm::SqliteTransactionMode::Immediate),
                 ..Default::default()
             })
-            .await?)
+            .await?;
+        // Fence metadata before the dirty-root epoch and catalog/Item SQL locks.
+        if let Err(error) = weft_storage::lock_file_lifecycle(&tx).await {
+            return finish(tx, Err(error.into()), &self.root_id).await;
+        }
+        Ok(tx)
     }
 
     /// This conditional UPDATE fences stale epochs inside the Immediate tx
@@ -168,6 +174,7 @@ impl Journal {
                 retained_payload_bytes: 0,
                 pending: None,
             };
+            let projection = project(&snapshot, None, None)?;
             session::ActiveModel {
                 root_id: Set(self.root_id.clone()),
                 session_id: Set(request.session_id.clone()),
@@ -175,6 +182,16 @@ impl Journal {
                 workspace_id: Set(request.space.workspace_id.clone()),
                 canonical_item_id: Set(request.canonical_item_id.clone()),
                 snapshot: Set(encode(&snapshot)?),
+                recovery_source_hash: Set(projection
+                    .recovery_source
+                    .as_ref()
+                    .map(|file| file.hash.clone())),
+                recovery_source_size: Set(projection
+                    .recovery_source
+                    .as_ref()
+                    .map(|file| file.size as i64)),
+                pending_file_hash: Set(None),
+                pending_file_size: Set(None),
                 active_operation: Set(None),
                 close_operation: Set(None),
                 charged_bytes: Set(snapshot.size as i64),
@@ -284,11 +301,10 @@ impl Journal {
                 .charged_bytes
                 .checked_add(added as i64)
                 .ok_or(Error::Capacity)?;
-            let mut row = row.into_active_model();
-            row.snapshot = Set(encode(&snapshot)?);
-            row.active_operation = Set(Some(op.to_owned()));
-            row.charged_bytes = Set(charged);
-            row.update(&tx).await?;
+            let mut row = row;
+            row.active_operation = Some(op.to_owned());
+            row.charged_bytes = charged;
+            save(&tx, row, &snapshot).await?;
             Ok(Prepared::Pending(pending))
         }
         .await;
@@ -300,6 +316,7 @@ impl Journal {
         let result = async {
             self.guard(&tx).await?;
             let row = self.row(&tx, id).await?;
+            unpack(&row)?;
             if row.active_operation.as_deref() != Some(op) {
                 return Err(Error::Conflict);
             }
@@ -348,11 +365,10 @@ impl Journal {
                 size: snapshot.size,
             };
             let charged = row.charged_bytes - released;
-            let mut row = row.into_active_model();
-            row.snapshot = Set(encode(&snapshot)?);
-            row.active_operation = Set(None);
-            row.charged_bytes = Set(charged);
-            row.update(&tx).await?;
+            let mut row = row;
+            row.active_operation = None;
+            row.charged_bytes = charged;
+            save(&tx, row, &snapshot).await?;
             let mut operation = operation.into_active_model();
             operation.state = Set("applied".into());
             operation.receipt = Set(Some(encode(&receipt)?));
@@ -382,11 +398,10 @@ impl Journal {
             snapshot.phase = Phase::Dirty;
             snapshot.retained_payload_bytes -= mutation.payload_bytes();
             let charged = row.charged_bytes - released;
-            let mut row = row.into_active_model();
-            row.snapshot = Set(encode(&snapshot)?);
-            row.active_operation = Set(None);
-            row.charged_bytes = Set(charged);
-            row.update(&tx).await?;
+            let mut row = row;
+            row.active_operation = None;
+            row.charged_bytes = charged;
+            save(&tx, row, &snapshot).await?;
             let mut operation = operation.into_active_model();
             operation.state = Set("aborted".into());
             operation.payload_removed = Set(true);
@@ -430,10 +445,9 @@ impl Journal {
                 .checked_sub(bytes)
                 .ok_or(Error::Schema)?;
             let charged = row.charged_bytes - bytes as i64;
-            let mut row = row.into_active_model();
-            row.snapshot = Set(encode(&snapshot)?);
-            row.charged_bytes = Set(charged);
-            row.update(&tx).await?;
+            let mut row = row;
+            row.charged_bytes = charged;
+            save(&tx, row, &snapshot).await?;
             let mut operation = operation.into_active_model();
             operation.payload_removed = Set(true);
             operation.update(&tx).await?;
@@ -467,16 +481,53 @@ impl Journal {
     }
 }
 
-pub(crate) fn unpack(row: &session::Model) -> Result<Snapshot> {
-    let value: Snapshot = decode(&row.snapshot)?;
-    value.request.validate()?;
+fn projected(row: &session::Model, value: &Snapshot) -> Result<Projection> {
+    crate::types::uuid(&row.root_id).map_err(|_| Error::Schema)?;
+    let projection = project(
+        value,
+        row.active_operation.as_deref(),
+        row.close_operation.as_deref(),
+    )?;
+    let minimum_charge = value
+        .size
+        .checked_add(value.retained_payload_bytes)
+        .ok_or(Error::Schema)?;
     if value.request.session_id != row.session_id
         || value.request.space.app_id != row.app_id
         || value.request.space.workspace_id != row.workspace_id
         || value.request.canonical_item_id != row.canonical_item_id
-        || value.size > i64::MAX as u64
-        || value.durable_revision > i64::MAX as u64
         || row.charged_bytes < 0
+        || (row.charged_bytes as u64) < minimum_charge
+        || (value.phase != Phase::Applying && row.charged_bytes as u64 != minimum_charge)
+    {
+        return Err(Error::Schema);
+    }
+    Ok(projection)
+}
+
+pub(crate) fn unpack(row: &session::Model) -> Result<Snapshot> {
+    let value: Snapshot = decode(&row.snapshot)?;
+    let projection = projected(row, &value)?;
+    if row.recovery_source_hash.as_deref()
+        != projection
+            .recovery_source
+            .as_ref()
+            .map(|file| file.hash.as_str())
+        || row.recovery_source_size
+            != projection
+                .recovery_source
+                .as_ref()
+                .map(|file| file.size as i64)
+        || row.pending_file_hash.as_deref()
+            != projection
+                .pending_file
+                .as_ref()
+                .map(|file| file.hash.as_str())
+        || row.pending_file_size
+            != projection
+                .pending_file
+                .as_ref()
+                .map(|file| file.size as i64)
     {
         return Err(Error::Schema);
     }
@@ -488,8 +539,31 @@ pub(crate) async fn save(
     row: session::Model,
     snapshot: &Snapshot,
 ) -> Result<()> {
+    let projection = projected(&row, snapshot)?;
+    let active = row.active_operation.clone();
+    let close = row.close_operation.clone();
+    let charged = row.charged_bytes;
     let mut row = row.into_active_model();
     row.snapshot = Set(encode(snapshot)?);
+    row.active_operation = Set(active);
+    row.close_operation = Set(close);
+    row.charged_bytes = Set(charged);
+    row.recovery_source_hash = Set(projection
+        .recovery_source
+        .as_ref()
+        .map(|file| file.hash.clone()));
+    row.recovery_source_size = Set(projection
+        .recovery_source
+        .as_ref()
+        .map(|file| file.size as i64));
+    row.pending_file_hash = Set(projection
+        .pending_file
+        .as_ref()
+        .map(|file| file.hash.clone()));
+    row.pending_file_size = Set(projection
+        .pending_file
+        .as_ref()
+        .map(|file| file.size as i64));
     row.update(tx).await?;
     Ok(())
 }

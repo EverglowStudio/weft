@@ -6,7 +6,7 @@ use weft_storage::items::{ItemFile, ItemSpaceKey};
 pub const MAX_WRITE_BYTES: usize = CHUNK_SIZE;
 pub const MAX_PAGE: u32 = 128;
 pub const QUEUE_CAPACITY: usize = 16;
-pub(crate) const FORMAT: u32 = 1;
+pub(crate) const FORMAT: u32 = 2;
 pub(crate) const MAX_RECORD_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Debug)]

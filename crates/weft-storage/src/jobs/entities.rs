@@ -61,6 +61,7 @@ pub(super) mod target {
         pub publication: Option<Vec<u8>>,
         pub final_plan: Option<Vec<u8>>,
         pub intent: Option<Vec<u8>>,
+        pub file_hash: Option<String>,
         pub sealed: bool,
         pub publication_base: Option<Vec<u8>>,
     }
@@ -149,6 +150,7 @@ pub(super) mod object {
         pub source_version: String,
         pub kind: String,
         pub file: Option<Vec<u8>>,
+        pub file_hash: Option<String>,
         pub baseline: Vec<u8>,
     }
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

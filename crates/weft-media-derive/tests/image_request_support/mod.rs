@@ -192,6 +192,7 @@ impl Harness {
             submitted,
             self.config.clone(),
             PathBuf::from(env!("CARGO_BIN_EXE_weft-media-derive")),
+            self.files.acquire_use().await.unwrap(),
         )
         .unwrap();
         let ready = tokio::time::timeout(WAIT, run.wait())

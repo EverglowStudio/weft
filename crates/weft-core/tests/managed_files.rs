@@ -108,6 +108,7 @@ async fn close_drains_queued_owned_candidate_and_preserves_raw_recovery() {
     let remote = Remote::new(CHUNK_SIZE + 1, Some(0));
     let transfer = files
         .download(remote.clone(), &remote.manifest.hash)
+        .await
         .unwrap();
     remote.wait_until_paused().await;
     let mut seal = Box::pin(files.seal_owned_stream_cancellable(owned, stop));
@@ -265,6 +266,7 @@ async fn close_stops_slow_remote_drains_writer_and_cancels_queued_work() {
     let remote = Remote::new(CHUNK_SIZE * 3 + 19, Some(1));
     let transfer = files
         .download(remote.clone(), &remote.manifest.hash)
+        .await
         .unwrap();
     let mut states = transfer.states();
     remote.wait_until_paused().await;
@@ -272,10 +274,10 @@ async fn close_stops_slow_remote_drains_writer_and_cancels_queued_work() {
     assert!((1..=8).contains(&remote.active.load(Ordering::SeqCst)));
 
     let queued_remote = Remote::new(47, None);
-    let queued = files
-        .download(queued_remote.clone(), &queued_remote.manifest.hash)
-        .unwrap();
-    let queued_states = queued.states();
+    // The active operation owns the sole worker. This request waits for shared-use
+    // acquisition, so it has no admitted Pending transfer or cancellation handle yet.
+    let mut queued = Box::pin(files.download(queued_remote.clone(), &queued_remote.manifest.hash));
+    assert!(poll!(queued.as_mut()).is_pending());
     let source = dir.path().join("source");
     fs::write(&source, b"queued import").unwrap();
     let mut import = Box::pin(files.import_file(&source));
@@ -285,7 +287,7 @@ async fn close_stops_slow_remote_drains_writer_and_cancels_queued_work() {
 
     files.begin_close();
     assert!(matches!(
-        files.download(remote.clone(), &remote.manifest.hash),
+        files.download(remote.clone(), &remote.manifest.hash).await,
         Err(ManagedFileError::Closed)
     ));
     assert!(matches!(
@@ -314,7 +316,7 @@ async fn close_stops_slow_remote_drains_writer_and_cancels_queued_work() {
         Err(ManagedFileError::File(FileError::Cancelled))
     ));
     assert!(matches!(
-        queued.wait().await,
+        queued.await,
         Err(ManagedFileError::File(FileError::Cancelled))
     ));
     assert!(matches!(
@@ -327,7 +329,6 @@ async fn close_stops_slow_remote_drains_writer_and_cancels_queued_work() {
     ));
     assert_eq!(states.borrow().phase, TransferPhase::Cancelled);
     assert_eq!(states.borrow().verified_bytes, CHUNK_SIZE as u64);
-    assert_eq!(queued_states.borrow().phase, TransferPhase::Cancelled);
     assert_eq!(queued_remote.manifests.load(Ordering::SeqCst), 0);
     assert!(queued_remote.requested.lock().unwrap().is_empty());
     assert!(store.ready_path(&remote.manifest.hash).is_err());
@@ -357,6 +358,7 @@ async fn explicit_cancel_retains_verified_chunks_and_resumes_only_the_missing_su
     let remote = Remote::new(size, Some(1));
     let transfer = files
         .download(remote.clone(), &remote.manifest.hash)
+        .await
         .unwrap();
     let mut states = transfer.states();
     remote.wait_until_paused().await;
@@ -376,6 +378,7 @@ async fn explicit_cancel_retains_verified_chunks_and_resumes_only_the_missing_su
     let resumed = Remote::new(size, None);
     let transfer = files
         .download(resumed.clone(), &resumed.manifest.hash)
+        .await
         .unwrap();
     let states = transfer.states();
     let path = tokio::time::timeout(DEADLINE, transfer.wait())
@@ -398,6 +401,7 @@ async fn dropping_a_handle_or_wait_future_does_not_cancel_owned_downloads() {
         let remote = Remote::new(size, Some(0));
         let transfer = files
             .download(remote.clone(), &remote.manifest.hash)
+            .await
             .unwrap();
         let mut states = transfer.states();
         remote.wait_until_paused().await;
@@ -423,51 +427,59 @@ async fn dropping_a_handle_or_wait_future_does_not_cancel_owned_downloads() {
 }
 
 #[tokio::test]
-async fn admission_is_bounded_and_cancelled_queued_downloads_never_start() {
+async fn acquisition_admission_is_bounded_and_abandoned_downloads_never_start() {
     let dir = tempfile::tempdir().unwrap();
     let files = ManagedFiles::new(FileStore::open(dir.path()).unwrap());
     let remote = Remote::new(CHUNK_SIZE + 5, Some(0));
     let active = files
         .download(remote.clone(), &remote.manifest.hash)
+        .await
         .unwrap();
     remote.wait_until_paused().await;
 
     let queued_remote = Remote::new(23, None);
     let mut queued = Vec::new();
     for _ in 0..MANAGED_FILE_QUEUE_CAPACITY {
-        queued.push(
-            files
-                .download(queued_remote.clone(), &queued_remote.manifest.hash)
-                .unwrap(),
-        );
+        let mut admission =
+            Box::pin(files.download(queued_remote.clone(), &queued_remote.manifest.hash));
+        assert!(poll!(admission.as_mut()).is_pending());
+        queued.push(admission);
     }
     assert!(matches!(
-        files.download(queued_remote.clone(), &queued_remote.manifest.hash),
+        files
+            .download(queued_remote.clone(), &queued_remote.manifest.hash)
+            .await,
         Err(ManagedFileError::Capacity)
     ));
-    for transfer in &queued {
-        transfer.cancel();
-    }
+    // No object command has been admitted. Abandoning these acquire observers must
+    // discard returned guards, without ever submitting their remote work. Admitted
+    // Pending cancellation is checked separately against the real gate in use_tests.
+    drop(queued);
     active.cancel();
+    assert!(matches!(
+        tokio::time::timeout(DEADLINE, active.wait()).await.unwrap(),
+        Err(ManagedFileError::File(FileError::Cancelled))
+    ));
+    // Allow one command slot to open, then a FIFO acquisition joins the abandoned acquires.
     tokio::time::timeout(DEADLINE, async {
-        assert!(matches!(
-            active.wait().await,
-            Err(ManagedFileError::File(FileError::Cancelled))
-        ));
-        for transfer in queued {
-            assert!(matches!(
-                transfer.wait().await,
-                Err(ManagedFileError::File(FileError::Cancelled))
-            ));
+        loop {
+            match files.acquire_use().await {
+                Ok(guard) => {
+                    drop(guard);
+                    break;
+                }
+                Err(ManagedFileError::Capacity) => tokio::task::yield_now().await,
+                Err(error) => panic!("unexpected acquisition result: {error}"),
+            }
         }
     })
     .await
     .unwrap();
     assert_eq!(queued_remote.manifests.load(Ordering::SeqCst), 0);
     assert!(queued_remote.requested.lock().unwrap().is_empty());
-    // Queue rejection and per-request cancellation do not close the runtime.
     files
         .download(queued_remote.clone(), &queued_remote.manifest.hash)
+        .await
         .unwrap()
         .wait()
         .await
@@ -586,7 +598,10 @@ async fn worker_failure_is_typed_and_retained_across_repeated_close() {
     let store = FileStore::open(dir.path().join("cas")).unwrap();
     let files = ManagedFiles::new(store.clone());
     let hash = blake3::hash(b"worker failure").to_hex().to_string();
-    let transfer = files.download(Arc::new(PanickingRemote), &hash).unwrap();
+    let transfer = files
+        .download(Arc::new(PanickingRemote), &hash)
+        .await
+        .unwrap();
     let states = transfer.states();
     assert!(
         matches!(tokio::time::timeout(DEADLINE, transfer.wait()).await.unwrap(), Err(ManagedFileError::File(FileError::Worker(error))) if error.is_panic())
@@ -599,7 +614,7 @@ async fn worker_failure_is_typed_and_retained_across_repeated_close() {
         ));
     }
     assert!(matches!(
-        files.download(Arc::new(PanickingRemote), &hash),
+        files.download(Arc::new(PanickingRemote), &hash).await,
         Err(ManagedFileError::Closed)
     ));
     let source = dir.path().join("source");
@@ -615,6 +630,7 @@ async fn dropping_runtime_cancels_without_a_strong_owner_cycle() {
     let remote = Remote::new(CHUNK_SIZE + 13, Some(0));
     let transfer = files
         .download(remote.clone(), &remote.manifest.hash)
+        .await
         .unwrap();
     remote.wait_until_paused().await;
     drop(files);
@@ -637,6 +653,7 @@ async fn cancelled_queued_import_does_not_publish_or_close_the_runtime() {
     let remote = Remote::new(CHUNK_SIZE + 7, Some(0));
     let active = files
         .download(remote.clone(), &remote.manifest.hash)
+        .await
         .unwrap();
     remote.wait_until_paused().await;
     let source = dir.path().join("source");
@@ -858,6 +875,7 @@ async fn close_cancels_queued_reader_requests_without_retaining_pins() {
     let remote = Remote::new(CHUNK_SIZE + 1, Some(0));
     let transfer = files
         .download(remote.clone(), &remote.manifest.hash)
+        .await
         .unwrap();
     remote.wait_until_paused().await;
     let mut abandoned = Box::pin(files.open_reader(&manifest.hash));

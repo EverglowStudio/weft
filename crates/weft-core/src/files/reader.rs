@@ -1,4 +1,6 @@
-use super::{CHUNK_SIZE, FileError, FileResult, Manifest, chunk_offset, manifest::ManifestFile};
+use super::{
+    CHUNK_SIZE, FileError, FileResult, FileUse, Manifest, chunk_offset, manifest::ManifestFile,
+};
 use std::{
     collections::HashMap,
     fs::File,
@@ -8,14 +10,15 @@ use std::{
 
 pub(super) type Pins = Arc<Mutex<HashMap<String, usize>>>;
 
-/// An independent pair of open descriptors and a scoped pin for one immutable hash/size.
-/// Path replacement and Item edits cannot retarget this handle. Dropping it releases its pin.
+/// Independent descriptors for one immutable hash/size, with shared use of the entire CAS.
+/// Path replacement and Item edits cannot retarget this handle. The use gate drops last.
 /// Calls are synchronous and belong on a native blocking worker; no full scan runs on open.
 pub struct FileReader {
     pub(super) file: File,
     pub(super) table: ManifestFile,
     pub(crate) manifest: Manifest,
     pub(super) _pin: ReadPin,
+    pub(super) _file_use: FileUse,
 }
 
 impl FileReader {

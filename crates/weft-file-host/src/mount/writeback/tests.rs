@@ -139,6 +139,7 @@ impl Fixture {
                 },
                 Source::local(reader),
                 weft_core::CancellationToken::new(),
+                Arc::new(self.host.files().acquire_use().await.unwrap()),
             )
             .unwrap()
             .wait()
@@ -147,8 +148,14 @@ impl Fixture {
     }
 
     async fn publish(&self, handle: &WriteHandle, bytes: &'static [u8]) -> FileReceipt {
+        let file_use = Arc::new(self.host.files().acquire_use().await.unwrap());
         handle
-            .truncate(id(), 0, weft_core::CancellationToken::new())
+            .truncate(
+                id(),
+                0,
+                weft_core::CancellationToken::new(),
+                file_use.clone(),
+            )
             .unwrap()
             .wait()
             .await
@@ -159,13 +166,14 @@ impl Fixture {
                 0,
                 Bytes::from_static(bytes),
                 weft_core::CancellationToken::new(),
+                file_use.clone(),
             )
             .unwrap()
             .wait()
             .await
             .unwrap();
         handle
-            .close(id(), weft_core::CancellationToken::new())
+            .close(id(), weft_core::CancellationToken::new(), file_use.clone())
             .unwrap()
             .wait()
             .await
@@ -410,5 +418,34 @@ async fn missing_mount_and_full_operation_gate_preserve_existing_errors() {
             .unwrap()
             .exhausted
     );
+    f.host.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn exclusive_cas_refuses_p15_before_admission_without_poisoning_mount() {
+    let f = Fixture::new().await;
+    let files = f.mount.inner.files.clone();
+    let hash = f.initial.hash.clone();
+    let exclusive = tokio::task::spawn_blocking(move || {
+        let manifest = files.manifest(&hash).unwrap();
+        files.try_release_exact(&manifest).unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        f.host.writeback_page(String::new(), 1).await,
+        Err(Error::Writeback(weft_writeback::Error::Busy))
+    ));
+    assert!(f.mount.inner.failure.borrow().is_none());
+    drop(exclusive);
+    assert!(
+        f.host
+            .writeback_page(String::new(), 1)
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    assert!(f.mount.inner.failure.borrow().is_none());
     f.host.close().await.unwrap();
 }

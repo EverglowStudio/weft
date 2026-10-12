@@ -256,6 +256,68 @@ async fn native_failure_and_exact_process_exit_retain_the_reply_slots() {
     );
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn acquisition_failure_delivers_typed_rejection_but_still_needs_native_complete() {
+    let (temporary, host, mount) = host().await;
+    let input = temporary.path().join("callback-use.input");
+    std::fs::write(&input, b"real callback use probe").unwrap();
+    let manifest = host.files().import_file(&input).await.unwrap();
+    let inner = &mount.inner;
+    let exclusive = std::thread::scope(|scope| {
+        scope
+            .spawn(|| inner.files.try_release_exact(&manifest))
+            .join()
+            .unwrap()
+    })
+    .unwrap();
+    let begin = request(&inner.options.catalog.mount_id, 1);
+    let (slot, receive) = inner
+        .callbacks
+        .register(begin.clone(), &inner.publisher)
+        .unwrap();
+    let mut delivered = slot.delivery.subscribe();
+    inner.start_callback(slot.clone(), receive.unwrap());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while delivered.borrow_and_update().is_none() {
+            delivered.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        slot.done.borrow().as_ref(),
+        Some(Err(Error::Writeback(weft_writeback::Error::Busy)))
+    ));
+    assert!(matches!(
+        slot.delivery.borrow().as_ref(),
+        Some(wire::CallbackDelivery::Failed {
+            error: wire::MountError::Failure {
+                code: wire::FailureCode::Capacity,
+                ..
+            }
+        })
+    ));
+    assert!(inner.failure.borrow().is_none());
+    assert!(inner.callbacks.pending());
+    let mut drain = Box::pin(inner.callbacks.drain());
+    assert!(futures::poll!(&mut drain).is_pending());
+    assert!(matches!(
+        inner
+            .complete_callback(wire::CompleteCallbackRequest {
+                begin,
+                outcome: wire::NativeReplyOutcome::Replied,
+            })
+            .await,
+        Err(Error::Writeback(weft_writeback::Error::Busy))
+    ));
+    drain.await;
+    assert!(!inner.callbacks.pending());
+    drop(exclusive);
+    // An unrelated P15 page remains usable; acquisition Busy was not poison.
+    host.writeback_page(String::new(), 1).await.unwrap();
+    host.close().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn outstanding_replies_keep_the_bounded_slot_even_without_observers() {
     let (_temporary, host, mount) = host().await;
@@ -576,9 +638,10 @@ async fn reproject_retirement_delivers_the_actual_tombstone_not_the_receipt_inod
         .unwrap();
     assert_eq!(sql.entry.as_ref().unwrap().file_id, new.file_id);
     let dto = {
+        let file_use = inner.acquire_writeback_use().await.unwrap();
         let mut order = inner.snapshots.lock().await;
         inner
-            .callback_delivery(&actual, sql, &mut order)
+            .callback_delivery(&actual, sql, &mut order, &file_use)
             .await
             .unwrap()
     };

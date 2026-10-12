@@ -221,7 +221,9 @@ impl JobStore {
     }
 
     /// The write both validates and locks the claim until this transaction
-    /// commits. Acquire this before Item space/body locks. Never replace it
+    /// commits. Begin with JobStore::begin, or acquire lock_file_lifecycle on
+    /// the caller's fresh transaction before any SQL domain locks. Acquire this
+    /// claim guard before Item space/body locks. Never replace it
     /// with a query performed on another connection or in another transaction.
     pub async fn guard_in_transaction(
         &self,
@@ -374,7 +376,7 @@ impl JobStore {
 
 pub(super) async fn begin(connection: &DatabaseConnection) -> JobResult<DatabaseTransaction> {
     let backend = connection.get_database_backend();
-    Ok(connection
+    let tx = connection
         .begin_with_options(sea_orm::TransactionOptions {
             isolation_level: (backend == DbBackend::Postgres)
                 .then_some(sea_orm::IsolationLevel::ReadCommitted),
@@ -382,7 +384,17 @@ pub(super) async fn begin(connection: &DatabaseConnection) -> JobResult<Database
                 .then_some(sea_orm::SqliteTransactionMode::Immediate),
             ..Default::default()
         })
-        .await?)
+        .await?;
+    // The database-wide fence precedes quota, claim and publication-scope locks.
+    if let Err(error) = crate::file_lifecycle::lock(&tx).await {
+        let primary = match error {
+            crate::file_lifecycle::LockError::MetadataRowCount => JobError::Schema,
+            crate::file_lifecycle::LockError::Database(error) => error.into(),
+        };
+        // Reuse the existing typed primary + rollback cleanup path.
+        return finish(tx, Err(primary)).await;
+    }
+    Ok(tx)
 }
 
 pub(super) fn job_key(key: &JobKey) -> Condition {

@@ -50,17 +50,27 @@ impl CatalogStore {
         Ok(())
     }
 
-    /// Immediate SQLite transactions serialize expected-value checks and writes.
+    /// Immediate SQLite transactions fence file metadata before catalog SQL.
     /// Callers composing P15 must roll back this entire transaction on any error.
     pub async fn begin(&self) -> CatalogResult<DatabaseTransaction> {
         self.check_backend()?;
-        Ok(self
+        let tx = self
             .connection
             .begin_with_options(sea_orm::TransactionOptions {
                 sqlite_transaction_mode: Some(sea_orm::SqliteTransactionMode::Immediate),
                 ..Default::default()
             })
-            .await?)
+            .await?;
+        if let Err(error) = weft_storage::lock_file_lifecycle(&tx).await {
+            // The helper returns Schema or a sanitized Database error. Keep
+            // that storage classification without inventing a driver source.
+            let primary = match error {
+                weft_storage::StoreError::Schema => CatalogError::Schema,
+                _ => CatalogError::Item(weft_storage::items::ItemError::Database),
+            };
+            return sql::finish(tx, Err(primary)).await;
+        }
+        Ok(tx)
     }
 
     pub async fn create_mount(&self, config: &MountConfig) -> CatalogResult<Entry> {
@@ -783,4 +793,182 @@ pub(crate) async fn hide(
         .exec(tx)
         .await?;
     Ok(revision)
+}
+
+#[cfg(test)]
+mod file_lifecycle_contract {
+    use super::*;
+    use sea_orm::{
+        ConnectionTrait,
+        sea_query::{Alias, Query, Table},
+    };
+    use std::time::Duration;
+
+    const WAIT: Duration = Duration::from_millis(100);
+    const DEADLINE: Duration = Duration::from_secs(5);
+
+    async fn platform() -> (tempfile::TempDir, Store, String) {
+        let root = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", root.path().join("catalog.db").display());
+        let store = Store::open(&url).await.unwrap();
+        (root, store, url)
+    }
+
+    async fn metadata(db: &impl ConnectionTrait) -> (i32, String) {
+        let row = db
+            .query_one(
+                Query::select()
+                    .columns([Alias::new("schema_version"), Alias::new("owner_id")])
+                    .from(Alias::new("weft_metadata"))
+                    .and_where(Expr::col(Alias::new("id")).eq(1)),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        (
+            row.try_get("", "schema_version").unwrap(),
+            row.try_get("", "owner_id").unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn missing_fence_row_rejects_before_catalog_sql_and_releases_pool() {
+        let (_root, store, _) = platform().await;
+        let original = metadata(store.connection()).await;
+        store
+            .connection()
+            .execute(
+                Query::delete()
+                    .from_table(Alias::new("weft_metadata"))
+                    .and_where(Expr::col(Alias::new("id")).eq(1)),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(DEADLINE, CatalogStore::initialize(&store))
+                .await
+                .unwrap(),
+            Err(CatalogError::Schema)
+        ));
+        let tables = store
+            .connection()
+            .query_all(
+                Query::select()
+                    .column(Alias::new("name"))
+                    .from(Alias::new("sqlite_schema"))
+                    .and_where(Expr::col(Alias::new("type")).eq("table"))
+                    .and_where(Expr::col(Alias::new("name")).like("weft_mount%")),
+            )
+            .await
+            .unwrap();
+        assert!(tables.is_empty());
+        store
+            .connection()
+            .execute(
+                Query::insert()
+                    .into_table(Alias::new("weft_metadata"))
+                    .columns([
+                        Alias::new("id"),
+                        Alias::new("schema_version"),
+                        Alias::new("owner_id"),
+                    ])
+                    .values_panic([1.into(), original.0.into(), original.1.clone().into()]),
+            )
+            .await
+            .unwrap();
+        let catalog = tokio::time::timeout(DEADLINE, CatalogStore::initialize(&store))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(metadata(store.connection()).await, original);
+        drop(catalog);
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn helper_database_failure_retains_sanitized_class_and_releases_pool() {
+        let (_root, store, _) = platform().await;
+        let catalog = CatalogStore::new(&store);
+        store
+            .connection()
+            .execute(
+                Table::rename().table(
+                    Alias::new("weft_metadata"),
+                    Alias::new("contract_saved_metadata"),
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(DEADLINE, catalog.begin()).await.unwrap(),
+            Err(CatalogError::Item(weft_storage::items::ItemError::Database))
+        ));
+        // Use the same singleton pool after the failed owned transaction.
+        store
+            .connection()
+            .execute(
+                Table::rename().table(
+                    Alias::new("contract_saved_metadata"),
+                    Alias::new("weft_metadata"),
+                ),
+            )
+            .await
+            .unwrap();
+        let tx = tokio::time::timeout(DEADLINE, catalog.begin())
+            .await
+            .unwrap()
+            .unwrap();
+        sql::finish(tx, Ok(())).await.unwrap();
+        drop(catalog);
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn immediate_begin_waits_and_original_finish_rolls_back_business_write() {
+        let (_root, store, url) = platform().await;
+        let other = Store::open_existing(&url).await.unwrap();
+        let catalog = CatalogStore::new(&store);
+        let original = metadata(store.connection()).await;
+        let held = other
+            .connection()
+            .begin_with_options(sea_orm::TransactionOptions {
+                sqlite_transaction_mode: Some(sea_orm::SqliteTransactionMode::Immediate),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        weft_storage::lock_file_lifecycle(&held).await.unwrap();
+        let tx = {
+            let waiting = catalog.begin();
+            tokio::pin!(waiting);
+            assert!(tokio::time::timeout(WAIT, &mut waiting).await.is_err());
+            held.rollback().await.unwrap();
+            tokio::time::timeout(DEADLINE, &mut waiting)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(metadata(&tx).await, original);
+        tx.execute(
+            Query::update()
+                .table(Alias::new("weft_metadata"))
+                .value(Alias::new("owner_id"), uuid::Uuid::new_v4().to_string())
+                .and_where(Expr::col(Alias::new("id")).eq(1)),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            sql::finish::<()>(tx, Err(CatalogError::Conflict)).await,
+            Err(CatalogError::Conflict)
+        ));
+        assert_eq!(metadata(store.connection()).await, original);
+        let retry = tokio::time::timeout(DEADLINE, catalog.begin())
+            .await
+            .unwrap()
+            .unwrap();
+        sql::finish(retry, Ok(())).await.unwrap();
+        drop(catalog);
+        other.close().await.unwrap();
+        store.close().await.unwrap();
+    }
 }

@@ -280,10 +280,17 @@ impl Worker {
             return Ok(Attempt::Changed);
         }
         match checked {
-            Ok(_) => {
+            Ok((_, file_use)) => {
                 return Ok(
                     if self
-                        .fact(request, file, LocalFileStatus::Ready, file.size, false)
+                        .fact(
+                            request,
+                            file,
+                            LocalFileStatus::Ready,
+                            file.size,
+                            false,
+                            Some(file_use),
+                        )
                         .await?
                         .is_some()
                     {
@@ -302,15 +309,22 @@ impl Worker {
         let mut last_verified = state.verified_bytes;
         if state.status == LocalFileStatus::Ready {
             last_verified = 0;
-            self.fact(request, file, LocalFileStatus::Failed, 0, false)
+            self.fact(request, file, LocalFileStatus::Failed, 0, false, None)
                 .await?;
         }
         if !self
             .wanted(request, file, state.source_pairing_id.as_deref())
             .await?
         {
-            self.fact(request, file, LocalFileStatus::Failed, last_verified, true)
-                .await?;
+            self.fact(
+                request,
+                file,
+                LocalFileStatus::Failed,
+                last_verified,
+                true,
+                None,
+            )
+            .await?;
             return Ok(Attempt::Failed);
         }
         let remote = match self
@@ -319,20 +333,42 @@ impl Worker {
         {
             Ok(remote) => remote,
             Err(_) => {
-                self.fact(request, file, LocalFileStatus::Failed, last_verified, true)
-                    .await?;
+                self.fact(
+                    request,
+                    file,
+                    LocalFileStatus::Failed,
+                    last_verified,
+                    true,
+                    None,
+                )
+                .await?;
                 return Ok(Attempt::Failed);
             }
         };
-        let transfer = match self.files.download(remote, &file.hash) {
+        // Retain one outer use through transfer join, final verification and the SQL fact.
+        // The ManagedTransfer has its own admission guard; neither guard is cloned/unlocked.
+        let admission = async {
+            let file_use = self.files.acquire_use().await?;
+            let transfer = self.files.download(remote, &file.hash).await?;
+            Ok::<_, ManagedFileError>((transfer, file_use))
+        }
+        .await;
+        let (transfer, file_use) = match admission {
             Ok(transfer) => transfer,
             Err(error) => {
                 let error = file_error(error);
                 if fatal_file_error(&error) {
                     return Err(error);
                 }
-                self.fact(request, file, LocalFileStatus::Failed, last_verified, true)
-                    .await?;
+                self.fact(
+                    request,
+                    file,
+                    LocalFileStatus::Failed,
+                    last_verified,
+                    true,
+                    None,
+                )
+                .await?;
                 return Ok(Attempt::Failed);
             }
         };
@@ -353,6 +389,7 @@ impl Worker {
                 LocalFileStatus::Downloading,
                 last_verified,
                 true,
+                None,
             )
             .await
             .err();
@@ -370,7 +407,7 @@ impl Worker {
                     let state = states.borrow_and_update().clone();
                     if state.total_bytes == file.size && state.phase != TransferPhase::Pending && state.verified_bytes != last_verified {
                         last_verified = state.verified_bytes;
-                        if let Err(error) = self.fact(request, file, LocalFileStatus::Downloading, last_verified, true).await {
+                        if let Err(error) = self.fact(request, file, LocalFileStatus::Downloading, last_verified, true, None).await {
                             storage_error = Some(error); cancel.cancel(); cancelling = true;
                         }
                     }
@@ -428,6 +465,7 @@ impl Worker {
                 status,
                 if ready { file.size } else { last_verified },
                 !ready,
+                Some(file_use),
             )
             .await;
         if let Some(error) = file_failure {
@@ -548,6 +586,7 @@ impl Worker {
         status: LocalFileStatus,
         verified_bytes: u64,
         preserve_ready: bool,
+        file_use: Option<FileUse>,
     ) -> Result<Option<LocalFileState>, ConnectError> {
         let request = request.clone();
         let expected = file.clone();
@@ -558,6 +597,8 @@ impl Worker {
         self.tx
             .send(Operation::Storage(Box::new(move |store| {
                 Box::pin(async move {
+                    // Keep the actual guard in the operation, not in its reply observer.
+                    let _file_use = file_use;
                     if reply.is_closed() {
                         return false;
                     }
@@ -597,3 +638,6 @@ enum Attempt {
     Changed,
     Failed,
 }
+
+#[cfg(test)]
+mod publication_use_tests;

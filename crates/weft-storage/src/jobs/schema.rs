@@ -8,7 +8,7 @@ use sea_orm::{
     sea_query::{Alias, Expr, ExprTrait, Func, Index, OnConflict, Query},
 };
 
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 
 /// Initialize only within the platform's empty-database bootstrap transaction.
 pub async fn create_schema(connection: &impl ConnectionTrait) -> Result<(), StoreError> {
@@ -85,6 +85,23 @@ pub async fn create_schema(connection: &impl ConnectionTrait) -> Result<(), Stor
             .col(placement::Column::EdgeId)
             .col(placement::Column::TargetKey)
     ))?;
+    for (name, table, columns) in [
+        ("weft_ingest_target_hash", "weft_ingest_target",
+            vec!["file_hash", "namespace", "command_id", "target_key"]),
+        ("weft_ingest_target_unresolved", "weft_ingest_target",
+            vec!["file_hash", "directory", "enumerated", "namespace", "command_id", "target_key"]),
+        ("weft_publication_object_hash", "weft_publication_object",
+            vec!["file_hash", "kind", "namespace", "publication_scope", "target_key"]),
+        ("weft_ingest_job_unresolved", "weft_ingest_job",
+            vec!["root_target", "namespace", "command_id"]),
+    ] {
+        let mut index = Index::create();
+        index.name(name).table(Alias::new(table)).if_not_exists();
+        for column in columns {
+            index.col(Alias::new(column));
+        }
+        db!(connection.execute(&index))?;
+    }
     db!(quota::Entity::insert(quota::ActiveModel {
         id: Set(1),
         schema_version: Set(SCHEMA_VERSION),

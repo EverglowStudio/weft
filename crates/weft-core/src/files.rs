@@ -14,7 +14,12 @@ mod network;
 mod offline;
 mod owned;
 mod reader;
+mod recovery;
+mod release;
 mod transfer;
+
+#[cfg(test)]
+mod release_tests;
 
 pub use disk::FileStore;
 pub use manifest::{Manifest, ManifestPage};
@@ -26,6 +31,8 @@ pub use offline::check_ready_read_only;
 pub use offline::{check_manifest_read_only, write_manifest_from_object};
 pub use owned::{OwnedFile, OwnedFileWriter};
 pub use reader::FileReader;
+pub use recovery::{HeldRecoveryGuard, RecoveredFile, RecoveryState};
+pub use release::{ExactFileState, ExactReleaseGuard, FileUse, ReleaseStage, RemovedFile};
 pub use transfer::{Transfer, TransferPhase, TransferState};
 
 use connectrpc::ConnectError;
@@ -47,8 +54,15 @@ pub enum FileError {
     Invalid(&'static str),
     #[error("file integrity check failed: {0}")]
     Integrity(&'static str),
-    #[error("the file store already has a writer")]
+    #[error("the file store has a conflicting user or writer")]
     Busy,
+    #[error("exact file release at {stage:?} ({state:?}): {source}")]
+    Release {
+        stage: ReleaseStage,
+        state: ExactFileState,
+        #[source]
+        source: Box<FileError>,
+    },
     #[error("file operation cancelled; verified partial bytes retained")]
     Cancelled,
     #[error("file RPC: {0}")]

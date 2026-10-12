@@ -11,6 +11,10 @@ mod projection;
 mod publication;
 pub(crate) use publication::*;
 mod queries;
+#[cfg(not(target_arch = "wasm32"))]
+mod file_obligations;
+#[cfg(not(target_arch = "wasm32"))]
+pub use file_obligations::*;
 mod rebuild;
 mod schema;
 mod transport;

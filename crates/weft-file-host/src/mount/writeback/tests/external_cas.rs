@@ -219,6 +219,7 @@ async fn external_cas_real_ingest_then_p15_remain_owner_ready_after_reopen() {
             },
             Source::local(source),
             weft_core::CancellationToken::new(),
+            Arc::new(f.host.files().acquire_use().await.unwrap()),
         )
         .unwrap()
         .wait()

@@ -171,6 +171,10 @@ pub(super) fn full(row: job::Model) -> JobResult<JobSnapshot> {
 }
 
 pub(super) fn object(row: &object::Model) -> JobResult<(PublicationObject, Item)> {
+    object_checked(row).map_err(|_| JobError::Schema)
+}
+
+fn object_checked(row: &object::Model) -> JobResult<(PublicationObject, Item)> {
     let reference = PublicationRef {
         namespace: row.namespace.clone(),
         publication_scope: row.publication_scope.clone(),
@@ -192,6 +196,7 @@ pub(super) fn object(row: &object::Model) -> JobResult<(PublicationObject, Item)
         || blake3::hash(row.canonical_id.as_bytes()).to_hex().as_str() != row.target_key
         || baseline.summary.id != row.item_id
         || baseline.summary.kind != kind
+        || row.file_hash.as_deref() != file.as_ref().map(|file| file.hash.as_str())
         || baseline.summary.file != file
         || !baseline.summary.alive
         || (kind == ItemKind::File) != file.is_some()
@@ -215,6 +220,10 @@ pub(super) fn object(row: &object::Model) -> JobResult<(PublicationObject, Item)
 }
 
 pub(super) fn target(row: target::Model) -> JobResult<TargetSnapshot> {
+    target_checked(row).map_err(|_| JobError::Schema)
+}
+
+fn target_checked(row: target::Model) -> JobResult<TargetSnapshot> {
     let source: SourceTarget = decode(&row.source)?;
     source.validate()?;
     validate_name(&row.name)?;
@@ -233,6 +242,39 @@ pub(super) fn target(row: target::Model) -> JobResult<TargetSnapshot> {
     }
     let base: Option<PublicationBase> = row.publication_base.as_deref().map(decode).transpose()?;
     let intent: Option<PublishIntent> = row.intent.as_deref().map(decode).transpose()?;
+    if row.file_hash.as_deref()
+        != intent
+            .as_ref()
+            .and_then(|intent| intent.file.as_ref())
+            .map(|file| file.hash.as_str())
+    {
+        return Err(JobError::Schema);
+    }
+    if let Some(PublicationBase::Existing { object, baseline }) = &base {
+        object.reference.validate().map_err(|_| JobError::Schema)?;
+        validate_uuid(&object.item_id).map_err(|_| JobError::Schema)?;
+        let expected_kind = if source.directory { ItemKind::Folder } else { ItemKind::File };
+        if object.reference.namespace != row.namespace
+            || object.reference.target_key != row.target_key
+            || object.revision == 0
+            || object.revision > i64::MAX as u64
+            || object.source_version.len() > 4096
+            || baseline.summary.id != object.item_id
+            || baseline.summary.kind != object.kind
+            || baseline.summary.file != object.file
+            || !baseline.summary.alive
+            || object.kind != expected_kind
+            || (object.kind == ItemKind::File) != object.file.is_some()
+        {
+            return Err(JobError::Schema);
+        }
+        if let Some(file) = &object.file {
+            crate::items::validate_publication_file(file).map_err(|_| JobError::Schema)?;
+            if object.source_version.is_empty() {
+                return Err(JobError::Schema);
+            }
+        }
+    }
     if let Some(i) = &intent {
         let base = base.as_ref().ok_or(JobError::Schema)?;
         if i.digest != intent_digest(&source, &row.parent_item_id, &row.name, base, &i.file)?
@@ -301,6 +343,21 @@ pub(super) fn target(row: target::Model) -> JobResult<TargetSnapshot> {
         validate_uuid(&plan.command_id)?;
         if plan.mutations.is_empty() {
             return Err(JobError::Schema);
+        }
+        // Target plans can only publish this exact file (plus a placement).
+        // A second embedded hash must not evade the target's indexed projection.
+        let expected_kind = if source.directory { ItemKind::Folder } else { ItemKind::File };
+        for mutation in &plan.mutations {
+            match mutation {
+                ItemMutation::Create { kind, file, .. }
+                    if *kind == expected_kind
+                        && file.as_ref() == intent.as_ref().and_then(|i| i.file.as_ref()) => {}
+                ItemMutation::SetFile { item: crate::items::ItemRef::Id(id), file }
+                    if Some(id) == row.item_id.as_ref()
+                        && Some(file) == intent.as_ref().and_then(|i| i.file.as_ref()) => {}
+                ItemMutation::Link { .. } => {}
+                _ => return Err(JobError::Schema),
+            }
         }
     }
     Ok(TargetSnapshot {

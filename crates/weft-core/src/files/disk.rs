@@ -51,6 +51,7 @@ impl FileStore {
         stop: &CancellationToken,
     ) -> FileResult<Manifest> {
         check_cancelled(stop)?;
+        let _file_use = self.acquire_use()?;
         let _writer = self.writer()?;
         let source = source.as_ref();
         regular_or_missing(source)?;
@@ -110,6 +111,7 @@ impl FileStore {
         progress: impl FnMut(u64, u64),
     ) -> FileResult<Manifest> {
         check_cancelled(stop)?;
+        let _file_use = self.acquire_use()?;
         let _writer = self.writer()?;
         let source = source.as_ref();
         regular_or_missing(source)?;
@@ -153,9 +155,10 @@ impl FileStore {
         self.open_reader(hash)?.table.page(start)
     }
 
-    /// Open independent blob and manifest handles and check only their fixed metadata.
+    /// Acquire shared CAS use before opening either object, then check only fixed metadata.
     /// HTTP HEAD/ticket/conditional responses do not attest to the current health of all content.
     pub fn open_reader(&self, hash: &str) -> FileResult<FileReader> {
+        let file_use = self.acquire_use()?;
         let table = self.load_manifest(hash)?;
         let file = File::open(self.object_path(hash)?)?;
         let metadata = file.metadata()?;
@@ -167,11 +170,12 @@ impl FileStore {
             manifest: table.summary.clone(),
             table,
             _pin: ReadPin::acquire(&self.pins, hash)?,
+            _file_use: file_use,
         })
     }
 
     /// Number of live readers opened by this store and its clones, excluding other independently
-    /// opened stores/processes. Descriptor lifetime also pins bytes in the OS. No GC is provided.
+    /// opened stores/processes. Diagnostic only: release exclusion uses the shared CAS gate.
     pub fn pin_count(&self, hash: &str) -> FileResult<usize> {
         validate_hash(hash)?;
         let pins = self.pins.lock().unwrap_or_else(|error| error.into_inner());
@@ -188,6 +192,8 @@ impl FileStore {
     }
 
     /// Completion checks verify every stored chunk and the whole hash, including after restart.
+    /// The returned path is not a use lease. Retain an outer FileUse for subsequent path access,
+    /// or retain a FileReader instead; this method releases its own use when it returns.
     pub fn ready_path(&self, hash: &str) -> FileResult<PathBuf> {
         self.ready_path_cancellable(hash, &CancellationToken::new())
     }

@@ -35,6 +35,7 @@ async fn real_ffmpeg_to_p12_ready_remux_proxy_and_completed_reuse() {
         h.submit(&remux).await,
         h.config.clone(),
         PathBuf::from(env!("CARGO_BIN_EXE_weft-media-derive")),
+        h.files.acquire_use().await.unwrap(),
     )
     .unwrap();
     let still_ready = expect_ready(completed.cancel_and_wait().await.unwrap());
@@ -109,6 +110,7 @@ async fn completed_compaction_replays_original_receipt_without_provider() {
         submitted.clone(),
         config.clone(),
         executable.clone(),
+        h.files.acquire_use().await.unwrap(),
     )
     .unwrap();
     let reused = expect_ready(
@@ -162,6 +164,7 @@ async fn completed_compaction_replays_original_receipt_without_provider() {
                 altered,
                 config.clone(),
                 executable.clone(),
+                h.files.acquire_use().await.unwrap(),
             ),
             Err(Error::Invalid("derivation publication identity/executable"))
         ));
@@ -206,6 +209,7 @@ async fn assert_compact_replay(
             submitted.clone(),
             config.clone(),
             executable.to_owned(),
+            h.files.acquire_use().await.unwrap(),
         )
         .unwrap();
         let outcome = if cancel {
@@ -471,6 +475,7 @@ async fn cancel_real_encoder_joins_children_reclaims_scratch_and_allows_new_iden
         submitted.clone(),
         h.config.clone(),
         PathBuf::from(env!("CARGO_BIN_EXE_weft-media-derive")),
+        h.files.acquire_use().await.unwrap(),
     )
     .unwrap();
     drop(run.watch_progress());
@@ -529,6 +534,7 @@ async fn changed_tools_and_corrupt_media_fail_without_ready() {
         submitted.clone(),
         h.config.clone(),
         PathBuf::from(env!("CARGO_BIN_EXE_weft-media-derive")),
+        h.files.acquire_use().await.unwrap(),
     )
     .unwrap();
     assert!(run.wait().await.is_err());
@@ -565,6 +571,7 @@ async fn changed_tools_and_corrupt_media_fail_without_ready() {
         submitted.clone(),
         h.config.clone(),
         PathBuf::from(env!("CARGO_BIN_EXE_weft-media-derive")),
+        h.files.acquire_use().await.unwrap(),
     )
     .unwrap();
     assert!(run.wait().await.is_err());
@@ -792,6 +799,7 @@ async fn abrupt_ingest_stop_requires_explicit_reopen() {
         submitted.clone(),
         config,
         PathBuf::from(env!("CARGO_BIN_EXE_weft-media-derive")),
+        files.acquire_use().await.unwrap(),
     )
     .unwrap();
     let ready = expect_ready(
@@ -884,6 +892,7 @@ async fn synthetic_mp4_movie_timescale_to_p12_ready() -> Result<()> {
             submitted,
             h.config.clone(),
             PathBuf::from(env!("CARGO_BIN_EXE_weft-media-derive")),
+            h.files.acquire_use().await.unwrap(),
         )?);
         let outcome = tokio::time::timeout(WAIT, run.wait())
             .await

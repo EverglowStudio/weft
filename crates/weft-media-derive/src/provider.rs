@@ -1,6 +1,8 @@
 use crate::{
     ARTIFACT, DerivationReport, DerivationRequest, Error, PLUGIN_ID, Result, ToolIdentities,
-    ToolPaths, inspect_tools, scratch::Scratch, work::Work,
+    ToolPaths,
+    scratch::Scratch,
+    work::{Stop, Work},
 };
 use futures::{
     FutureExt,
@@ -43,12 +45,14 @@ impl MediaDerive {
     /// Blocking filesystem/tool inspection before RPC admission. No background
     /// recovery runs: generation occurs only for an explicit canonical request.
     pub fn open(config: WorkerConfig) -> Result<Self> {
-        let tools = inspect_tools(&config.tools)?;
         let scratch = Arc::new(Scratch::open(
             &config.scratch_root,
             &config.cas_root,
             config.tools,
         )?);
+        let stop =
+            Stop::standalone(std::time::Duration::from_secs(60)).with_file_use(scratch.file_use()?);
+        let tools = crate::process::inspect_tools_using(&scratch.tools, &stop)?;
         Ok(Self {
             inner: Arc::new(Inner {
                 scratch,

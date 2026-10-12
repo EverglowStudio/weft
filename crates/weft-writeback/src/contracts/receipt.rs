@@ -6,7 +6,7 @@ async fn receipt_projection_retains_publication_identity_and_never_promotes_pend
     let runtime = fixture.runtime().await;
     let handle = fixture.handle(&runtime).await;
     let dirty = runtime
-        .snapshot(fixture.request.session_id.clone())
+        .snapshot(fixture.request.session_id.clone(), fixture.file_use().await)
         .unwrap()
         .wait()
         .await
@@ -18,19 +18,20 @@ async fn receipt_projection_retains_publication_identity_and_never_promotes_pend
             0,
             Bytes::from_static(b"new"),
             CancellationToken::new(),
+            fixture.file_use().await,
         )
         .unwrap()
         .wait()
         .await
         .unwrap();
     let receipt = handle
-        .close(id(), CancellationToken::new())
+        .close(id(), CancellationToken::new(), fixture.file_use().await)
         .unwrap()
         .wait()
         .await
         .unwrap();
     let published = runtime
-        .snapshot(fixture.request.session_id.clone())
+        .snapshot(fixture.request.session_id.clone(), fixture.file_use().await)
         .unwrap()
         .wait()
         .await
@@ -66,13 +67,17 @@ async fn receipt_projection_retains_publication_identity_and_never_promotes_pend
         Err(Error::RecoveryRequired)
     ));
     runtime
-        .acknowledge(fixture.request.session_id.clone(), receipt.clone())
+        .acknowledge(
+            fixture.request.session_id.clone(),
+            receipt.clone(),
+            fixture.file_use().await,
+        )
         .unwrap()
         .wait()
         .await
         .unwrap();
     let acknowledged = runtime
-        .snapshot(fixture.request.session_id.clone())
+        .snapshot(fixture.request.session_id.clone(), fixture.file_use().await)
         .unwrap()
         .wait()
         .await

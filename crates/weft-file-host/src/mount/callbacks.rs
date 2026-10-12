@@ -9,6 +9,7 @@ use std::{
 };
 use tokio::sync::{Semaphore, oneshot, watch};
 use tokio_util::task::TaskTracker;
+use weft_core::files::FileUse;
 use weft_mount_bridge as wire;
 use weft_mount_catalog as catalog;
 use weft_mount_publisher as publisher;
@@ -299,30 +300,44 @@ impl Inner {
         // Registration installs this owned waiter immediately. Dropping Begin
         // cannot abandon a callback waiting for accepted P15 work to complete.
         self.callbacks.tasks.spawn(async move {
-            let _turn = inner.callbacks.turn.lock().await;
-            let order = inner.snapshots.clone().lock_owned().await;
-            let delivery = slot.clone();
-            let replying = inner.clone();
-            let result = inner
-                .publisher
-                .callback(ticket, actual, move |result| async move {
-                    replying
-                        .reply_callback(delivery, receive, order, result)
-                        .await
-                });
+            // Acquisition precedes both callback turn and snapshot ordering.
+            // This original owned waiter retains one reference through done/drained;
+            // the publisher reply and every P15 Job clone that same Arc.
+            let file_use = inner.acquire_writeback_use().await;
             let completed = slot.clone();
-            let result = match result {
-                Ok(task) => completed.completion_result(task.wait().await.map(|_| ())),
-                Err(error) => {
-                    // No callback was admitted. There is no native SQL result
-                    // to wait for; make rejection replayable without a second lane.
-                    completed
-                        .delivery
-                        .send_replace(Some(wire::CallbackDelivery::Failed {
-                            error: snapshot::error(error.clone().into()),
-                        }));
-                    Err(error.into())
+            let result = match &file_use {
+                Ok(file_use) => {
+                    let _turn = inner.callbacks.turn.lock().await;
+                    let order = inner.snapshots.clone().lock_owned().await;
+                    let delivery = slot.clone();
+                    let replying = inner.clone();
+                    let reply_use = file_use.clone();
+                    let result =
+                        inner
+                            .publisher
+                            .callback(ticket, actual, move |result| async move {
+                                replying
+                                    .reply_callback(delivery, receive, order, result, reply_use)
+                                    .await
+                            });
+                    match result {
+                        Ok(task) => completed.completion_result(task.wait().await.map(|_| ())),
+                        Err(error) => {
+                            // No callback was admitted. There is no native SQL result
+                            // to wait for; make rejection replayable without a second lane.
+                            completed
+                                .delivery
+                                .send_replace(Some(wire::CallbackDelivery::Failed {
+                                    error: snapshot::error(error.clone().into()),
+                                }));
+                            Err(error.into())
+                        }
+                    }
                 }
+                // No publisher or P15 Job was admitted. Keep the original
+                // replayable failed delivery; Registry::drain still requires
+                // actual Complete (or proven exit), as for admission rejection.
+                Err(error) => Err(error.clone()),
             };
             if completed.delivery.borrow().is_none() {
                 let error = result
@@ -349,6 +364,7 @@ impl Inner {
         receive: NativeReplyCompletion,
         order: tokio::sync::OwnedMutexGuard<snapshot::Ordering>,
         result: publisher::Result<catalog::PublicationCallbackResult>,
+        file_use: Arc<FileUse>,
     ) -> publisher::Result<()> {
         let mut order = order;
         if let Err(publisher::Error::Catalog(catalog::CatalogError::ObsoleteRejected { reason })) =
@@ -358,7 +374,7 @@ impl Inner {
         }
         let (dto, conversion) = match result {
             Ok(result) => match self
-                .callback_delivery(&delivery.begin.actual, result, &mut order)
+                .callback_delivery(&delivery.begin.actual, result, &mut order, &file_use)
                 .await
             {
                 Ok(dto) => (dto, Ok(())),
@@ -476,6 +492,7 @@ impl Inner {
         actual: &wire::ActualCallback,
         result: catalog::PublicationCallbackResult,
         order: &mut snapshot::Ordering,
+        file_use: &Arc<FileUse>,
     ) -> Result<wire::CallbackDelivery> {
         // The publication receipt can name a different inode: reproject retire
         // returns the new installed entry while the actual remove targets old.
@@ -597,12 +614,12 @@ impl Inner {
                 if observed.entry != expected {
                     return Err(Error::Conflict);
                 }
-                Some(self.convert_snapshot(observed, order).await?)
+                Some(self.convert_snapshot(observed, order, file_use).await?)
             }
             None => None,
         };
         let mutation = self
-            .mutation(exact, source, destination, over, order)
+            .mutation(exact, source, destination, over, order, file_use)
             .await?;
         if let Some(entry) = entry.as_mut()
             && entry.entry.identity() == mutation.item.entry.identity()

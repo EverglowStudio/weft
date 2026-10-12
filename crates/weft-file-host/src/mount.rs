@@ -180,6 +180,15 @@ impl MountHost {
             weft_writeback::validate_schema(store.connection()).await?;
             catalog
         };
+        let file_use = Arc::new(
+            services
+                .files
+                .as_ref()
+                .expect("attached CAS")
+                .acquire_use()
+                .await
+                .map_err(writeback_use_error)?,
+        );
         let paths = services.clone();
         let (cache_path, dirty_path) = tokio::task::spawn_blocking(move || {
             paths
@@ -198,6 +207,7 @@ impl MountHost {
             files.clone(),
             dirty_path,
             options.writeback.clone(),
+            file_use.clone(),
         )
         .await
         {
@@ -296,8 +306,14 @@ impl MountHost {
         self.inner
             .owned(None, |inner| {
                 async move {
+                    let file_use = inner.acquire_writeback_use().await?;
                     let _order = inner.snapshots.lock().await;
-                    let result = inner.writeback.recover()?.wait().await.map_err(Error::from);
+                    let result = inner
+                        .writeback
+                        .recover(file_use.clone())?
+                        .wait()
+                        .await
+                        .map_err(Error::from);
                     Error::combine(result, refresh(&inner.owner).await)
                 }
                 .boxed()
@@ -315,6 +331,17 @@ impl Drop for MountHost {
 }
 
 impl Inner {
+    // Called only outside ordering/lifecycle/SQL/admission locks. One original
+    // owned operation holds this Arc; each P15 Job clones the same FileUse.
+    async fn acquire_writeback_use(&self) -> Result<Arc<weft_core::files::FileUse>> {
+        self.owner
+            .files()?
+            .acquire_use()
+            .await
+            .map(Arc::new)
+            .map_err(writeback_use_error)
+    }
+
     fn check_session(&self, session: &MountSession, ordinary: bool) -> Result<()> {
         let gate = self.admission.lock().expect("mount admission");
         let native = gate.session.as_ref().ok_or(Error::Stale)?;
@@ -524,7 +551,10 @@ impl Inner {
         self.process_stop.cancel();
         self.supervisor.close();
         self.supervisor.wait().await;
-        result = Error::combine(result, self.close_handles().await);
+        // Acquisition failure must not skip any close/drain cleanup. The Arc,
+        // when acquired, remains in this original owned drain until its tail.
+        let file_use = self.acquire_writeback_use().await;
+        result = Error::combine(result, self.close_handles(&file_use).await);
         self.items.lock().expect("native items").clear();
         self.root_pin.lock().expect("session root").take();
         result = Error::combine(result, self.active.close().await.map_err(Into::into));
@@ -564,4 +594,16 @@ async fn failure(mut receiver: watch::Receiver<Option<Error>>) -> Error {
 
 pub(crate) async fn wait_failure(services: &Services) -> Error {
     failure(services.mount_failure.subscribe()).await
+}
+
+// Keep pre-admission CAS/managed-queue refusals in the existing retryable
+// categories; an exclusive release must not poison the entire mount.
+fn writeback_use_error(error: weft_core::managed_files::ManagedFileError) -> Error {
+    use weft_core::managed_files::ManagedFileError;
+    match error {
+        ManagedFileError::File(error) => weft_writeback::Error::from(error).into(),
+        ManagedFileError::Closed => Error::Closed,
+        ManagedFileError::Capacity => Error::Capacity,
+        error => error.into(),
+    }
 }

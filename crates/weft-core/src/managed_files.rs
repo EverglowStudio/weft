@@ -14,8 +14,8 @@ use crate::diagnostics::{
     file_io::{self, Context, Phase, PhaseGuard, WaitReason},
 };
 use crate::files::{
-    FileError, FileReader, FileRemote, FileResult, FileStore, Manifest, OwnedFile, OwnedFileWriter,
-    Transfer, TransferPhase, TransferState, validate_hash,
+    FileError, FileReader, FileRemote, FileResult, FileStore, FileUse, Manifest, OwnedFile,
+    OwnedFileWriter, Transfer, TransferPhase, TransferState, validate_hash,
 };
 use futures::{
     FutureExt,
@@ -71,9 +71,47 @@ impl ManagedFiles {
         }
     }
 
+    /// Acquire shared CAS use on the existing blocking worker before object admission.
+    /// A returned guard may outlive this runtime; its caller must keep it through actual
+    /// I/O/metadata/child completion. Close joins acquisition but does not revoke handed-off guards.
+    pub async fn acquire_use(&self) -> ManagedFileResult<FileUse> {
+        let (reply, receive) = oneshot::channel();
+        self.submit(Command::AcquireUse { reply })?;
+        receive_result(receive).await
+    }
+
+    /// Acquire and fully verify before the caller enters its final metadata tx.
+    /// The caller must have dropped its own shared guards/readers. The original
+    /// worker joins the real blocking operation and hands off the live guard.
+    pub async fn try_release_exact(
+        &self,
+        manifest: &Manifest,
+    ) -> ManagedFileResult<crate::files::ExactReleaseGuard> {
+        let (reply, receive) = oneshot::channel();
+        self.submit(Command::ReleaseExact { manifest: manifest.clone(), reply })?;
+        receive_result(receive).await
+    }
+
+    /// Observe one expected object under exclusive use then writer, on the original worker.
+    /// Drop detaches the observer; explicit cancellation/close still joins real I/O.
+    /// The recipient must retain the returned guard through metadata settlement.
+    pub async fn try_recover_exact(
+        &self,
+        expected: &Manifest,
+        stop: CancellationToken,
+    ) -> ManagedFileResult<crate::files::HeldRecoveryGuard> {
+        let (reply, receive) = oneshot::channel();
+        self.submit(Command::RecoverExact {
+            expected: expected.clone(),
+            stop,
+            reply,
+        })?;
+        receive_result(receive).await
+    }
+
     /// Copy, validate and durably publish an immutable blob before returning its manifest.
-    /// Once queued, dropping this future does not cancel the owned work. Close cancels queued work
-    /// and interrupts started scans, then waits for blocking I/O cleanup to finish.
+    /// Once the object command is queued, dropping this future does not cancel the owned work.
+    /// Close cancels queued work and interrupts started scans, then joins blocking I/O cleanup.
     pub async fn import_file(&self, source: impl AsRef<Path>) -> ManagedFileResult<Manifest> {
         self.import_file_cancellable(source, CancellationToken::new())
             .await
@@ -86,8 +124,10 @@ impl ManagedFiles {
         source: impl AsRef<Path>,
         stop: CancellationToken,
     ) -> ManagedFileResult<Manifest> {
+        let file_use = self.acquire_use().await?;
         let (reply, receive) = oneshot::channel();
         self.submit(Command::Import {
+            file_use,
             source: source.as_ref().to_owned(),
             stop,
             reply,
@@ -143,11 +183,14 @@ impl ManagedFiles {
     }
 
     /// Reverify the complete blob and durable publication, including after restart.
-    /// A missing, partial or corrupt file never produces a successful path.
+    /// A missing, partial or corrupt file never produces a successful path. The returned path
+    /// is not a lease: subsequent path use needs a caller-held FileUse or a FileReader instead.
     pub async fn ready_path(&self, hash: &str) -> ManagedFileResult<PathBuf> {
         validate_hash(hash)?;
+        let file_use = self.acquire_use().await?;
         let (reply, receive) = oneshot::channel();
         self.submit(Command::ReadyPath {
+            file_use,
             hash: hash.to_owned(),
             reply,
             observation: file_io::phase(Phase::CasQueue, WaitReason::FileQueue),
@@ -160,21 +203,34 @@ impl ManagedFiles {
     /// Closing this runtime stops admission; already-returned readers remain valid until dropped.
     pub async fn open_reader(&self, hash: &str) -> ManagedFileResult<FileReader> {
         validate_hash(hash)?;
+        let file_use = self.acquire_use().await?;
         let (reply, receive) = oneshot::channel();
         self.submit(Command::OpenReader {
+            file_use,
             hash: hash.to_owned(),
             reply,
         })?;
         receive_result(receive).await
     }
 
-    /// Queue a resumable download. Pending includes time waiting for the single writer.
-    pub fn download(
+    /// Acquire shared use, then queue a resumable download. Pending already owns its guard;
+    /// waiting for acquisition is not object admission. No filesystem work runs in this future.
+    pub async fn download(
         &self,
         remote: Arc<dyn FileRemote>,
         hash: &str,
     ) -> ManagedFileResult<ManagedTransfer> {
         validate_hash(hash)?;
+        let file_use = self.acquire_use().await?;
+        self.submit_download(remote, hash, file_use)
+    }
+
+    fn submit_download(
+        &self,
+        remote: Arc<dyn FileRemote>,
+        hash: &str,
+        file_use: FileUse,
+    ) -> ManagedFileResult<ManagedTransfer> {
         let (states, observed) = watch::channel(TransferState {
             hash: hash.to_owned(),
             total_bytes: 0,
@@ -185,6 +241,7 @@ impl ManagedFiles {
         let stop = CancellationToken::new();
         let (reply, receive) = oneshot::channel();
         self.submit(Command::Download(Download {
+            file_use,
             remote,
             hash: hash.to_owned(),
             stop: stop.clone(),
@@ -271,6 +328,18 @@ async fn receive_result<T>(receive: oneshot::Receiver<FileResult<T>>) -> Managed
 }
 
 enum Command {
+    RecoverExact {
+        expected: Manifest,
+        stop: CancellationToken,
+        reply: oneshot::Sender<FileResult<crate::files::HeldRecoveryGuard>>,
+    },
+    ReleaseExact {
+        manifest: Manifest,
+        reply: oneshot::Sender<FileResult<crate::files::ExactReleaseGuard>>,
+    },
+    AcquireUse {
+        reply: oneshot::Sender<FileResult<FileUse>>,
+    },
     SealOwned {
         owned: Box<OwnedFile>,
         stop: CancellationToken,
@@ -278,17 +347,20 @@ enum Command {
         observation: PhaseGuard,
     },
     Import {
+        file_use: FileUse,
         source: PathBuf,
         stop: CancellationToken,
         reply: oneshot::Sender<FileResult<Manifest>>,
         observation: PhaseGuard,
     },
     ReadyPath {
+        file_use: FileUse,
         hash: String,
         reply: oneshot::Sender<FileResult<PathBuf>>,
         observation: PhaseGuard,
     },
     OpenReader {
+        file_use: FileUse,
         hash: String,
         reply: oneshot::Sender<FileResult<FileReader>>,
     },
@@ -298,6 +370,15 @@ enum Command {
 impl Command {
     fn cancel(self) {
         match self {
+            Self::RecoverExact { reply, .. } => {
+                let _ = reply.send(Err(FileError::Cancelled));
+            }
+            Self::ReleaseExact { reply, .. } => {
+                let _ = reply.send(Err(FileError::Cancelled));
+            }
+            Self::AcquireUse { reply } => {
+                let _ = reply.send(Err(FileError::Cancelled));
+            }
             Self::SealOwned {
                 owned,
                 reply,
@@ -310,22 +391,33 @@ impl Command {
                 let _ = reply.send(Err(FileError::Cancelled));
             }
             Self::Import {
-                reply, observation, ..
+                file_use,
+                reply,
+                observation,
+                ..
             } => {
+                drop(file_use);
                 observation.finish(Outcome::Interrupted);
                 let _ = reply.send(Err(FileError::Cancelled));
             }
             Self::ReadyPath {
-                reply, observation, ..
+                file_use,
+                reply,
+                observation,
+                ..
             } => {
+                drop(file_use);
                 observation.finish(Outcome::Interrupted);
                 let _ = reply.send(Err(FileError::Cancelled));
             }
-            Self::OpenReader { reply, .. } => {
+            Self::OpenReader {
+                file_use, reply, ..
+            } => {
+                drop(file_use);
                 let _ = reply.send(Err(FileError::Cancelled));
             }
             Self::Download(download) => {
-                let _ = download.finish(Err(FileError::Cancelled), None);
+                let _ = download.cancel();
             }
         }
     }
@@ -346,6 +438,43 @@ async fn run(
             },
         };
         let failure = match command {
+            Command::RecoverExact {
+                expected,
+                stop: external,
+                reply,
+            } => {
+                blocking(
+                    store.clone(),
+                    &stop,
+                    external,
+                    reply,
+                    Context::default().phase(Phase::CasReady, WaitReason::BlockingIo),
+                    move |store, stop| store.try_recover_exact(&expected, &stop),
+                )
+                .await
+            }
+            Command::ReleaseExact { manifest, reply } => {
+                blocking(
+                    store.clone(),
+                    &stop,
+                    CancellationToken::new(),
+                    reply,
+                    Context::default().phase(Phase::CasReady, WaitReason::BlockingIo),
+                    move |store, _stop| store.try_release_exact(&manifest),
+                )
+                .await
+            }
+            Command::AcquireUse { reply } => {
+                blocking(
+                    store.clone(),
+                    &stop,
+                    CancellationToken::new(),
+                    reply,
+                    Context::default().phase(Phase::CasReady, WaitReason::BlockingIo),
+                    move |store, _stop| store.acquire_use(),
+                )
+                .await
+            }
             Command::SealOwned {
                 owned,
                 stop: external,
@@ -365,6 +494,7 @@ async fn run(
                 .await
             }
             Command::Import {
+                file_use,
                 source,
                 stop: external,
                 reply,
@@ -378,11 +508,15 @@ async fn run(
                     external,
                     reply,
                     context.phase(Phase::CasImport, WaitReason::BlockingIo),
-                    move |store, stop| store.import_file_cancellable(source, &stop),
+                    move |store, stop| {
+                        let _file_use = file_use;
+                        store.import_file_cancellable(source, &stop)
+                    },
                 )
                 .await
             }
             Command::ReadyPath {
+                file_use,
                 hash,
                 reply,
                 observation,
@@ -395,18 +529,28 @@ async fn run(
                     CancellationToken::new(),
                     reply,
                     context.phase(Phase::CasReady, WaitReason::BlockingIo),
-                    move |store, stop| store.ready_path_cancellable(&hash, &stop),
+                    move |store, stop| {
+                        let _file_use = file_use;
+                        store.ready_path_cancellable(&hash, &stop)
+                    },
                 )
                 .await
             }
-            Command::OpenReader { hash, reply } => {
+            Command::OpenReader {
+                file_use,
+                hash,
+                reply,
+            } => {
                 blocking(
                     store.clone(),
                     &stop,
                     CancellationToken::new(),
                     reply,
                     Context::default().phase(Phase::CasReady, WaitReason::BlockingIo),
-                    move |store, _stop| store.open_reader(&hash),
+                    move |store, _stop| {
+                        let _file_use = file_use;
+                        store.open_reader(&hash)
+                    },
                 )
                 .await
             }
@@ -475,6 +619,7 @@ async fn blocking<T: Send + 'static>(
 }
 
 struct Download {
+    file_use: FileUse,
     remote: Arc<dyn FileRemote>,
     hash: String,
     stop: CancellationToken,
@@ -485,11 +630,21 @@ struct Download {
 impl Download {
     async fn run(self, store: FileStore, lifetime: &CancellationToken) -> Option<TaskError> {
         if lifetime.is_cancelled() || self.stop.is_cancelled() {
-            return self.finish(Err(FileError::Cancelled), None);
+            return self.cancel();
         }
-        let transfer = match Transfer::download(store, self.remote.clone(), &self.hash) {
+        let Self {
+            file_use,
+            remote,
+            hash,
+            stop,
+            states,
+            reply,
+        } = self;
+        // This is the guard acquired from this runtime's store before queue admission.
+        // Move it into the existing transfer worker; never reopen the lock on this async task.
+        let transfer = match Transfer::download_with_use(store, remote, &hash, file_use) {
             Ok(transfer) => transfer,
-            Err(error) => return self.finish(Err(error), None),
+            Err(error) => return Self::finish(states, reply, Err(error), None),
         };
         let mut progress = transfer.states();
         let cancellation = transfer.cancellation_token();
@@ -503,7 +658,7 @@ impl Download {
                     cancellation.cancel();
                     cancelling = true;
                 },
-                _ = self.stop.cancelled(), if !cancelling => {
+                _ = stop.cancelled(), if !cancelling => {
                     cancellation.cancel();
                     cancelling = true;
                 },
@@ -514,34 +669,46 @@ impl Download {
                         let state = progress.borrow_and_update().clone();
                         // Publish terminal state only after Transfer::wait has joined its worker.
                         if matches!(state.phase, TransferPhase::Pending | TransferPhase::Downloading | TransferPhase::Verifying) {
-                            self.states.send_replace(state);
+                            states.send_replace(state);
                         }
                     }
                 },
             }
         };
         let state = progress.borrow().clone();
-        if result.is_ok() && (lifetime.is_cancelled() || self.stop.is_cancelled()) {
+        if result.is_ok() && (lifetime.is_cancelled() || stop.is_cancelled()) {
             result = Err(FileError::Cancelled);
         }
-        self.finish(result, Some(state))
+        Self::finish(states, reply, result, Some(state))
+    }
+
+    fn cancel(self) -> Option<TaskError> {
+        let Self {
+            file_use,
+            states,
+            reply,
+            ..
+        } = self;
+        drop(file_use);
+        Self::finish(states, reply, Err(FileError::Cancelled), None)
     }
 
     fn finish(
-        self,
+        states: watch::Sender<TransferState>,
+        reply: oneshot::Sender<FileResult<PathBuf>>,
         result: FileResult<PathBuf>,
         progress: Option<TransferState>,
     ) -> Option<TaskError> {
         let failure = result.as_ref().err().and_then(worker_failure);
-        let mut state = progress.unwrap_or_else(|| self.states.borrow().clone());
+        let mut state = progress.unwrap_or_else(|| states.borrow().clone());
         state.phase = match &result {
             Ok(_) => TransferPhase::Ready,
             Err(FileError::Cancelled) => TransferPhase::Cancelled,
             Err(_) => TransferPhase::Failed,
         };
         state.error = result.as_ref().err().map(ToString::to_string);
-        self.states.send_replace(state);
-        let _ = self.reply.send(result);
+        states.send_replace(state);
+        let _ = reply.send(result);
         failure
     }
 }
@@ -557,3 +724,8 @@ fn worker_failure(error: &FileError) -> Option<TaskError> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod recovery_tests;
+#[cfg(test)]
+mod use_tests;

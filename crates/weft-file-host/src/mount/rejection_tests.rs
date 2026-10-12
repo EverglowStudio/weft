@@ -235,6 +235,7 @@ impl Fixture {
         let inner = self.mount.inner.clone();
         let tasks = inner.callbacks.tasks.clone();
         tasks.spawn(async move {
+            let file_use = inner.acquire_writeback_use().await.unwrap();
             let _turn = inner.callbacks.turn.lock().await;
             let order = inner.snapshots.clone().lock_owned().await;
             let sql = inner
@@ -247,7 +248,7 @@ impl Fixture {
                 .await
                 .map_err(publisher::Error::from);
             let replied = inner
-                .reply_callback(slot.clone(), receiver, order, sql.clone())
+                .reply_callback(slot.clone(), receiver, order, sql.clone(), file_use.clone())
                 .await;
             // The same logical/operational error structure supplied by P16.
             // This fixture owns SQL/reply work, not a fabricated Publisher Task.

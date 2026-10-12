@@ -1,6 +1,7 @@
 use sha2::{Digest, Sha256};
 use std::{
     io::Read,
+    os::fd::AsFd,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -179,6 +180,7 @@ impl Harness {
             submit,
             self.config.clone(),
             PathBuf::from(env!("CARGO_BIN_EXE_weft-media-derive")),
+            self.files.acquire_use().await.unwrap(),
         )
         .unwrap();
         let ready = expect_ready(
@@ -240,6 +242,20 @@ impl Harness {
 
 pub async fn register(host: &Host, config: &WorkerConfig) -> PluginHandle {
     let mut program = Executable::new(env!("CARGO_BIN_EXE_weft-media-derive"));
+    let cas_root = config.cas_root.clone();
+    program.inherited_fd = Some(
+        tokio::task::spawn_blocking(move || {
+            FileStore::open(cas_root)
+                .unwrap()
+                .acquire_use()
+                .unwrap()
+                .as_fd()
+                .try_clone_to_owned()
+                .unwrap()
+        })
+        .await
+        .unwrap(),
+    );
     program.env.insert(
         "WEFT_MEDIA_DERIVE_CONFIG".into(),
         serde_json::to_string(config).unwrap().into(),

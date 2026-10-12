@@ -320,6 +320,9 @@ impl IngestRuntime {
         {
             return Err(Error::Invalid("job registration or node differs"));
         }
+        // Acquire before admission/spawn, with no admission or SQL lock held. The stop
+        // check below also rejects a close that completed while acquisition was pending.
+        let file_use = self.inner.files.acquire_use().await?;
         let mut admission = self.inner.admission.lock().expect("ingest admission");
         if self.inner.stop.is_cancelled() {
             return Err(Error::Closed);
@@ -366,6 +369,8 @@ impl IngestRuntime {
         let task = tokio::spawn(async move {
             let result = observed
                 .scope(async {
+                    // The original task owns the admission guard even before its first poll,
+                    // through slot/claim, provider/disk/SQL joins and completion below.
                     let result = if snapshot.state == JobState::Completed {
                         task_progress.phase(
                             weft_plugin_sdk::ProgressPhase::Publish,
@@ -395,6 +400,7 @@ impl IngestRuntime {
                         .completed(result.map(Box::new).map(JobRecord::Full))
                         .await;
                     task_progress.finish(&result);
+                    drop(file_use);
                     result
                 })
                 .await;

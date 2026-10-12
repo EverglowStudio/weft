@@ -16,7 +16,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::sync::{mpsc, oneshot, watch};
-use weft_core::{CancellationToken, files::FileStore};
+use weft_core::{
+    CancellationToken,
+    files::{FileStore, FileUse},
+};
 use weft_mount_catalog::FileReceipt;
 use weft_storage::Store;
 
@@ -39,6 +42,9 @@ type Work = Box<dyn for<'a> FnOnce(&'a Worker, Result<()>) -> BoxFuture<'a, Resu
 struct Job {
     kind: Kind,
     run: Work,
+    // Same acquired fd as the outer operation. Keep last so rejected work
+    // drops before its strong reference; Task observers never own this guard.
+    file_use: Arc<FileUse>,
 }
 
 /// A dropped observer never cancels an accepted write/close. Explicit tokens
@@ -71,17 +77,23 @@ impl Writeback {
     /// The host explicitly creates P15/P13 tables before open. This method
     /// rejects non-SQLite before touching disk; it never installs schema.
     /// Initialization/recovery is owned even when the awaiting caller drops.
+    /// Supply a use acquired from `files` outside admission/SQL locks, on the
+    /// caller's blocking file path or through ManagedFiles::acquire_use.
+    /// It protects only initialization. Later Tasks require an Arc from their
+    /// enclosing operation; cloning that Arc neither opens nor relocks the fd.
     pub async fn open(
         store: Arc<Store>,
         files: FileStore,
         root: PathBuf,
         limits: Limits,
+        file_use: Arc<FileUse>,
     ) -> Result<Self> {
         Self::open_owned(
             store,
             files,
             root,
             limits,
+            file_use,
             #[cfg(test)]
             crate::fault::Faults::default(),
         )
@@ -95,9 +107,13 @@ impl Writeback {
         files: FileStore,
         root: PathBuf,
         limits: Limits,
+        file_use: Arc<FileUse>,
         #[cfg(test)] sync_faults: crate::fault::Faults,
     ) -> Result<Self> {
         tokio::spawn(async move {
+            // The original owned initializer retains the guard on observer drop
+            // and every error path, through recovery and all blocking joins.
+            let _file_use = file_use;
             limits.validate()?;
             crate::schema::local_backend(store.connection())?;
             crate::validate_schema(store.connection()).await?;
@@ -137,7 +153,12 @@ impl Writeback {
         .await?
     }
 
-    fn submit<T: Send + 'static, F>(&self, kind: Kind, work: F) -> Result<Task<T>>
+    fn submit<T: Send + 'static, F>(
+        &self,
+        kind: Kind,
+        file_use: Arc<FileUse>,
+        work: F,
+    ) -> Result<Task<T>>
     where
         F: for<'a> FnOnce(&'a Worker, watch::Sender<Progress>) -> BoxFuture<'a, Result<T>>
             + Send
@@ -146,6 +167,7 @@ impl Writeback {
         let (send, receive) = oneshot::channel();
         let (progress, observation) = watch::channel(Progress::Queued);
         let job = Job {
+            file_use,
             kind,
             run: Box::new(move |worker, admitted| {
                 async move {
@@ -183,15 +205,20 @@ impl Writeback {
         })
     }
 
+    /// Every Task consumes a required Arc of this runtime's CAS use.
+    /// Acquire once outside admission/SQL locks for the enclosing operation;
+    /// retain that Arc through outer cleanup and pass a clone to each Job.
+    /// Rejection drops only that reference; acceptance moves it to the worker.
     pub fn open_write(
         &self,
         request: OpenWrite,
         source: Source,
         stop: CancellationToken,
+        file_use: Arc<FileUse>,
     ) -> Result<Task<WriteHandle>> {
         request.validate()?;
         let runtime = self.clone();
-        self.submit(Kind::Normal, move |worker, progress| {
+        self.submit(Kind::Normal, file_use, move |worker, progress| {
             async move {
                 worker.open(&request, source, &stop, &progress).await?;
                 let pin = worker.pins.acquire(&request.session_id)?;
@@ -205,9 +232,9 @@ impl Writeback {
         })
     }
 
-    pub fn snapshot(&self, session_id: String) -> Result<Task<Snapshot>> {
+    pub fn snapshot(&self, session_id: String, file_use: Arc<FileUse>) -> Result<Task<Snapshot>> {
         uuid(&session_id)?;
-        self.submit(Kind::Inspect, move |worker, _| {
+        self.submit(Kind::Inspect, file_use, move |worker, _| {
             async move { worker.journal.snapshot(&session_id).await }.boxed()
         })
     }
@@ -215,10 +242,10 @@ impl Writeback {
     /// Reattach to an already hydrated local session without reopening its
     /// remote base. Recovery of accepted edits does not require NAS access.
     /// Initializing sessions still need open_write with the original Source.
-    pub fn resume(&self, session_id: String) -> Result<Task<WriteHandle>> {
+    pub fn resume(&self, session_id: String, file_use: Arc<FileUse>) -> Result<Task<WriteHandle>> {
         uuid(&session_id)?;
         let runtime = self.clone();
-        self.submit(Kind::Normal, move |worker, _| {
+        self.submit(Kind::Normal, file_use, move |worker, _| {
             async move {
                 let snapshot = worker.journal.snapshot(&session_id).await?;
                 if matches!(
@@ -238,16 +265,21 @@ impl Writeback {
         })
     }
 
-    pub fn list(&self, after: String, limit: u32) -> Result<Task<Vec<Snapshot>>> {
-        self.submit(Kind::Inspect, move |worker, _| {
+    pub fn list(
+        &self,
+        after: String,
+        limit: u32,
+        file_use: Arc<FileUse>,
+    ) -> Result<Task<Vec<Snapshot>>> {
+        self.submit(Kind::Inspect, file_use, move |worker, _| {
             async move { worker.journal.list(&after, limit).await }.boxed()
         })
     }
 
     /// Reconcile durable bytes and catalog receipts before retrying an unknown
     /// outcome. Recovery does not silently retry publication or contact a NAS.
-    pub fn recover(&self) -> Result<Task<()>> {
-        self.submit(Kind::Recover, move |worker, _| {
+    pub fn recover(&self, file_use: Arc<FileUse>) -> Result<Task<()>> {
+        self.submit(Kind::Recover, file_use, move |worker, _| {
             async move { worker.recover().await }.boxed()
         })
     }
@@ -258,10 +290,11 @@ impl Writeback {
         &self,
         session_id: String,
         operation_id: String,
+        file_use: Arc<FileUse>,
     ) -> Result<Task<Option<MutationReceipt>>> {
         uuid(&session_id)?;
         uuid(&operation_id)?;
-        self.submit(Kind::Inspect, move |worker, _| {
+        self.submit(Kind::Inspect, file_use, move |worker, _| {
             async move {
                 match worker
                     .journal
@@ -287,9 +320,9 @@ impl Writeback {
         })
     }
 
-    pub fn pin(&self, session_id: String) -> Result<Task<Arc<DirtyPin>>> {
+    pub fn pin(&self, session_id: String, file_use: Arc<FileUse>) -> Result<Task<Arc<DirtyPin>>> {
         uuid(&session_id)?;
-        self.submit(Kind::Normal, move |worker, _| {
+        self.submit(Kind::Normal, file_use, move |worker, _| {
             async move {
                 if worker.journal.snapshot(&session_id).await?.phase == Phase::Retiring {
                     return Err(Error::Closed);
@@ -302,25 +335,30 @@ impl Writeback {
 
     /// Removes only fsynced Applied redo payloads. It preserves the dirty work
     /// file, pending-sync facts and all per-session idempotency receipts.
-    pub fn checkpoint(&self, session_id: String) -> Result<Task<()>> {
+    pub fn checkpoint(&self, session_id: String, file_use: Arc<FileUse>) -> Result<Task<()>> {
         uuid(&session_id)?;
-        self.submit(Kind::Normal, move |worker, _| {
+        self.submit(Kind::Normal, file_use, move |worker, _| {
             async move { worker.checkpoint(&session_id).await }.boxed()
         })
     }
 
-    pub fn acknowledge(&self, session_id: String, receipt: FileReceipt) -> Result<Task<()>> {
+    pub fn acknowledge(
+        &self,
+        session_id: String,
+        receipt: FileReceipt,
+        file_use: Arc<FileUse>,
+    ) -> Result<Task<()>> {
         uuid(&session_id)?;
-        self.submit(Kind::Normal, move |worker, _| {
+        self.submit(Kind::Normal, file_use, move |worker, _| {
             async move { worker.journal.acknowledge(&session_id, &receipt).await }.boxed()
         })
     }
 
     /// Ends the session's idempotency window after actual sync ACK and zero
     /// pins. Never reuse a retired session UUID. CAS objects are not removed.
-    pub fn retire(&self, session_id: String) -> Result<Task<()>> {
+    pub fn retire(&self, session_id: String, file_use: Arc<FileUse>) -> Result<Task<()>> {
         uuid(&session_id)?;
-        self.submit(Kind::Normal, move |worker, _| {
+        self.submit(Kind::Normal, file_use, move |worker, _| {
             async move { worker.retire(&session_id).await }.boxed()
         })
     }
@@ -334,8 +372,12 @@ impl Writeback {
     }
 
     #[cfg(test)]
-    pub(crate) fn inject(&self, fault: crate::fault::Fault) -> Result<Task<()>> {
-        self.submit(Kind::Inspect, move |worker, _| {
+    pub(crate) fn inject(
+        &self,
+        fault: crate::fault::Fault,
+        file_use: Arc<FileUse>,
+    ) -> Result<Task<()>> {
+        self.submit(Kind::Inspect, file_use, move |worker, _| {
             async move {
                 worker.journal.faults.arm(fault);
                 Ok(())
@@ -364,6 +406,7 @@ impl WriteHandle {
         offset: u64,
         bytes: Bytes,
         stop: CancellationToken,
+        file_use: Arc<FileUse>,
     ) -> Result<Task<MutationReceipt>> {
         uuid(&operation_id)?;
         if bytes.len() > MAX_WRITE_BYTES || offset > i64::MAX as u64 {
@@ -373,19 +416,20 @@ impl WriteHandle {
         // Queue ownership retains only the bounded payload admitted here.
         let bytes = Bytes::copy_from_slice(&bytes);
         let id = self.request.session_id.clone();
-        self.runtime.submit(Kind::Normal, move |worker, _| {
-            async move {
-                let mutation = Mutation::Write {
-                    offset,
-                    bytes: bytes.len() as u32,
-                    hash: blake3::hash(&bytes).to_hex().to_string(),
-                };
-                worker
-                    .mutate(&id, &operation_id, mutation, Some(bytes), &stop)
-                    .await
-            }
-            .boxed()
-        })
+        self.runtime
+            .submit(Kind::Normal, file_use, move |worker, _| {
+                async move {
+                    let mutation = Mutation::Write {
+                        offset,
+                        bytes: bytes.len() as u32,
+                        hash: blake3::hash(&bytes).to_hex().to_string(),
+                    };
+                    worker
+                        .mutate(&id, &operation_id, mutation, Some(bytes), &stop)
+                        .await
+                }
+                .boxed()
+            })
     }
 
     pub fn truncate(
@@ -393,30 +437,38 @@ impl WriteHandle {
         operation_id: String,
         size: u64,
         stop: CancellationToken,
+        file_use: Arc<FileUse>,
     ) -> Result<Task<MutationReceipt>> {
         uuid(&operation_id)?;
         if size > i64::MAX as u64 {
             return Err(Error::Capacity);
         }
         let id = self.request.session_id.clone();
-        self.runtime.submit(Kind::Normal, move |worker, _| {
-            async move {
-                worker
-                    .mutate(&id, &operation_id, Mutation::Truncate { size }, None, &stop)
-                    .await
-            }
-            .boxed()
-        })
+        self.runtime
+            .submit(Kind::Normal, file_use, move |worker, _| {
+                async move {
+                    worker
+                        .mutate(&id, &operation_id, Mutation::Truncate { size }, None, &stop)
+                        .await
+                }
+                .boxed()
+            })
     }
 
-    pub fn read_at(&self, start: u64, length: usize) -> Result<Task<Bytes>> {
+    pub fn read_at(
+        &self,
+        start: u64,
+        length: usize,
+        file_use: Arc<FileUse>,
+    ) -> Result<Task<Bytes>> {
         if length > MAX_WRITE_BYTES {
             return Err(Error::Capacity);
         }
         let id = self.request.session_id.clone();
-        self.runtime.submit(Kind::Normal, move |worker, _| {
-            async move { worker.read(&id, start, length).await }.boxed()
-        })
+        self.runtime
+            .submit(Kind::Normal, file_use, move |worker, _| {
+                async move { worker.read(&id, start, length).await }.boxed()
+            })
     }
 
     /// Seals once, publishes the same canonical object through P10/P13 and
@@ -426,26 +478,33 @@ impl WriteHandle {
         &self,
         operation_id: String,
         stop: CancellationToken,
+        file_use: Arc<FileUse>,
     ) -> Result<Task<FileReceipt>> {
         uuid(&operation_id)?;
         let id = self.request.session_id.clone();
-        self.runtime.submit(Kind::Normal, move |worker, progress| {
-            async move { worker.seal(&id, &operation_id, &stop, &progress).await }.boxed()
-        })
+        self.runtime
+            .submit(Kind::Normal, file_use, move |worker, progress| {
+                async move { worker.seal(&id, &operation_id, &stop, &progress).await }.boxed()
+            })
     }
 }
 
 async fn run(worker: Worker, mut receiver: mpsc::Receiver<Job>) -> Result<()> {
     let mut poisoned = false;
     let mut failure = None;
-    while let Some(job) = receiver.recv().await {
-        let allowed = if poisoned && matches!(job.kind, Kind::Normal) {
+    while let Some(Job {
+        kind,
+        run,
+        file_use,
+    }) = receiver.recv().await
+    {
+        let allowed = if poisoned && matches!(kind, Kind::Normal) {
             Err(Error::RecoveryRequired)
         } else {
             Ok(())
         };
-        let result = (job.run)(&worker, allowed).await;
-        if result.is_ok() && matches!(job.kind, Kind::Recover) {
+        let result = run(&worker, allowed).await;
+        if result.is_ok() && matches!(kind, Kind::Recover) {
             poisoned = false;
         }
         if let Err(error) = result
@@ -456,6 +515,9 @@ async fn run(worker: Worker, mut receiver: mpsc::Receiver<Job>) -> Result<()> {
                 failure = Some(error);
             }
         }
+        // Work includes SQL, SourceClose, blocking joins and the reply. Retain
+        // exclusion through poison/first-error bookkeeping as well.
+        drop(file_use);
     }
     // Each successful mutation already synced its bytes. Drop releases only
     // runtime resources; it cannot erase recoverable dirty/pending state.
@@ -475,3 +537,7 @@ fn fatal(error: &Error) -> bool {
             | Error::Catalog(weft_mount_catalog::CatalogError::Conflict)
     )
 }
+
+#[cfg(test)]
+#[path = "runtime/admission_contracts.rs"]
+mod admission_contracts;

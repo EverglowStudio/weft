@@ -407,6 +407,10 @@ impl JobStore {
             }
             E::update_many()
                 .col_expr(C::Intent, Expr::val(encode(&intent)?))
+                .col_expr(
+                    C::FileHash,
+                    Expr::val(intent.file.as_ref().map(|file| file.hash.clone())),
+                )
                 .filter(target_key(job))
                 .filter(C::TargetKey.eq(key))
                 .exec(&tx)
@@ -491,6 +495,7 @@ async fn insert(
         stage_name: Set(None),
         staged_bytes: Set(0),
         intent: Set(None),
+        file_hash: Set(None),
         publication: Set(None),
         final_plan: Set(None),
         publication_base: Set(None),

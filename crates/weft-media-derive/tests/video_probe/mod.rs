@@ -16,6 +16,7 @@ fn quote(path: &Path) -> String {
 }
 
 struct Control {
+    files: std::sync::Arc<weft_core::managed_files::ManagedFiles>,
     root: PathBuf,
     executable: PathBuf,
     config: WorkerConfig,
@@ -75,6 +76,7 @@ os.execv(real,[real]+args)
             .video
             .unwrap();
         Self {
+            files: h.files.clone(),
             root,
             executable,
             config,
@@ -82,12 +84,13 @@ os.execv(real,[real]+args)
         }
     }
 
-    fn start(&self, source: &CasSource) -> Result<VideoProbeRun> {
+    async fn start(&self, source: &CasSource) -> Result<VideoProbeRun> {
         start_video_probe(
             source.clone(),
             self.tools.clone(),
             self.config.clone(),
             self.executable.clone(),
+            self.files.acquire_use().await.unwrap(),
         )
     }
 
@@ -218,7 +221,7 @@ fn primary(mut error: &Error) -> &Error {
 }
 
 async fn assert_shared_busy(h: &Harness, control: &Control, source: &CasSource) {
-    assert!(matches!(control.start(source), Err(Error::Capacity)));
+    assert!(matches!(control.start(source).await, Err(Error::Capacity)));
     let ToolIdentity::Ffmpeg { ffmpeg, ffprobe } = &control.tools else {
         unreachable!()
     };
@@ -239,7 +242,8 @@ async fn assert_shared_busy(h: &Harness, control: &Control, source: &CasSource) 
             h.runtime.clone(),
             submitted.clone(),
             control.config.clone(),
-            control.executable.clone()
+            control.executable.clone(),
+            h.files.acquire_use().await.unwrap(),
         ),
         Err(Error::Capacity)
     ));
@@ -248,7 +252,8 @@ async fn assert_shared_busy(h: &Harness, control: &Control, source: &CasSource) 
             h.runtime.clone(),
             submitted,
             control.config.clone(),
-            control.executable.clone()
+            control.executable.clone(),
+            h.files.acquire_use().await.unwrap(),
         ),
         Err(Error::Capacity)
     ));
@@ -269,7 +274,7 @@ async fn real_facts_match_all_actual_streams_without_publication_or_cas_writes()
     let source = source(&h).await;
     let control = Control::new(&h).await;
     let before = cas_snapshot(&h.config.cas_root);
-    let run = control.start(&source).unwrap();
+    let run = control.start(&source).await.unwrap();
     let info = tokio::time::timeout(WAIT, run.wait())
         .await
         .unwrap()
@@ -331,7 +336,10 @@ async fn changed_inputs_and_tool_errors_are_sticky_and_do_not_publish() {
     let control = Control::new(&h).await;
     let mut labelled = source.clone();
     labelled.version = "caller-label".into();
-    assert!(matches!(control.start(&labelled), Err(Error::Invalid(_))));
+    assert!(matches!(
+        control.start(&labelled).await,
+        Err(Error::Invalid(_))
+    ));
     let image = h.files.import_file(sample("image-alpha")).await.unwrap();
     let unsupported = CasSource {
         version: image.hash.clone(),
@@ -357,6 +365,7 @@ async fn changed_inputs_and_tool_errors_are_sticky_and_do_not_publish() {
             tools,
             control.config.clone(),
             control.executable.clone(),
+            h.files.acquire_use().await.unwrap(),
         )
         .unwrap();
         let error = tokio::time::timeout(WAIT, run.wait())
@@ -385,7 +394,7 @@ async fn changes_during_probe_are_detected_before_delivering_facts() {
         let control = Control::new(&h).await;
         let original = h.files.ready_path(&source.hash).await.unwrap();
         control.hold("probe-gate");
-        let run = control.start(&source).unwrap();
+        let run = control.start(&source).await.unwrap();
         control.marker("probe.json").await;
         if change_tool {
             fs::OpenOptions::new()
@@ -429,7 +438,7 @@ async fn cancel_resolve_joins_tools_keeps_first_cause_and_shares_one_permit() {
         let control = Control::new(&h).await;
         let before = cas_snapshot(&h.config.cas_root);
         control.hold("probe-gate");
-        let run = control.start(&source).unwrap();
+        let run = control.start(&source).await.unwrap();
         control.marker("probe.json").await;
         assert_shared_busy(&h, &control, &source).await;
         let foreign = control.config.scratch_root.join("test-owned-foreign");
@@ -461,7 +470,7 @@ async fn cancel_resolve_joins_tools_keeps_first_cause_and_shares_one_permit() {
         control.assert_reaped();
         assert_read_only(&h, &before).await;
         control.release("probe-gate");
-        let retry = control.start(&source).unwrap();
+        let retry = control.start(&source).await.unwrap();
         assert_eq!(
             tokio::time::timeout(WAIT, retry.wait())
                 .await
@@ -488,7 +497,7 @@ async fn cancelled_startup_joins_registration_and_retains_the_exact_failure() {
         if exit23 {
             control.hold("exit23");
         }
-        let run = control.start(&source).unwrap();
+        let run = control.start(&source).await.unwrap();
         let worker = control.marker("worker.json").await;
         {
             let waiting = run.cancel_and_wait();
@@ -534,7 +543,7 @@ async fn cancelled_startup_joins_registration_and_retains_the_exact_failure() {
         }
         control.assert_reaped();
         assert_read_only(&h, &before).await;
-        let retry = control.start(&source).unwrap();
+        let retry = control.start(&source).await.unwrap();
         tokio::time::timeout(WAIT, retry.wait())
             .await
             .unwrap()
@@ -553,7 +562,7 @@ async fn dropping_all_observers_keeps_the_accepted_probe_until_normal_reap() {
     let control = Control::new(&h).await;
     let before = cas_snapshot(&h.config.cas_root);
     control.hold("probe-gate");
-    let run = control.start(&source).unwrap();
+    let run = control.start(&source).await.unwrap();
     let held = control.marker("probe.json").await;
     let worker = control.marker("worker.json").await;
     {
@@ -571,7 +580,7 @@ async fn dropping_all_observers_keeps_the_accepted_probe_until_normal_reap() {
     // next explicit run must then open the same scratch and complete normally.
     let next = tokio::time::timeout(WAIT, async {
         loop {
-            match control.start(&source) {
+            match control.start(&source).await {
                 Err(Error::Capacity) => tokio::time::sleep(Duration::from_millis(2)).await,
                 result => break result.unwrap(),
             }

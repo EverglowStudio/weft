@@ -7,17 +7,18 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use weft_core::files::FileStore;
+use weft_core::files::{FileStore, FileUse};
 use weft_mount_catalog::{CatalogStore, MountConfig, OccurrenceId};
 use weft_storage::{Store, items::*};
 
 mod initialization;
+mod obligations;
 mod receipt;
 
 fn id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
-fn limits() -> Limits {
+pub(crate) fn limits() -> Limits {
     Limits {
         max_dirty_bytes: 32 * 1024 * 1024,
         max_sessions: 32,
@@ -25,16 +26,16 @@ fn limits() -> Limits {
     }
 }
 
-struct Fixture {
-    root: tempfile::TempDir,
-    store: Arc<Store>,
-    files: FileStore,
-    request: OpenWrite,
+pub(crate) struct Fixture {
+    pub(crate) root: tempfile::TempDir,
+    pub(crate) store: Arc<Store>,
+    pub(crate) files: FileStore,
+    pub(crate) request: OpenWrite,
     mount: String,
 }
 
 impl Fixture {
-    async fn new(bytes: &[u8]) -> Self {
+    pub(crate) async fn new(bytes: &[u8]) -> Self {
         let root = tempfile::tempdir().unwrap();
         let store = Arc::new(
             Store::open(&format!(
@@ -142,33 +143,43 @@ impl Fixture {
             mount,
         }
     }
-    fn url(&self) -> String {
+    pub(crate) fn url(&self) -> String {
         format!("sqlite:{}", self.root.path().join("state.db").display())
     }
-    fn dirty(&self) -> PathBuf {
+    pub(crate) fn dirty(&self) -> PathBuf {
         self.root.path().join("dirty")
     }
-    fn source(&self) -> Source {
+    pub(crate) fn source(&self) -> Source {
         Source::local(
             self.files
                 .open_reader(&self.request.initial_file.hash)
                 .unwrap(),
         )
     }
-    async fn runtime(&self) -> Writeback {
+    pub(crate) async fn file_use(&self) -> Arc<FileUse> {
+        file_use(&self.files).await
+    }
+    pub(crate) async fn runtime(&self) -> Writeback {
         self.runtime_with(limits()).await
     }
     async fn runtime_with(&self, limits: Limits) -> Writeback {
-        Writeback::open(self.store.clone(), self.files.clone(), self.dirty(), limits)
-            .await
-            .unwrap()
+        Writeback::open(
+            self.store.clone(),
+            self.files.clone(),
+            self.dirty(),
+            limits,
+            self.file_use().await,
+        )
+        .await
+        .unwrap()
     }
-    async fn handle(&self, runtime: &Writeback) -> WriteHandle {
+    pub(crate) async fn handle(&self, runtime: &Writeback) -> WriteHandle {
         runtime
             .open_write(
                 self.request.clone(),
                 self.source(),
                 CancellationToken::new(),
+                self.file_use().await,
             )
             .unwrap()
             .wait()
@@ -201,13 +212,24 @@ impl Fixture {
     }
 }
 
-async fn contents(handle: &WriteHandle, size: usize) -> Vec<u8> {
+async fn file_use(files: &FileStore) -> Arc<FileUse> {
+    let files = files.clone();
+    Arc::new(
+        tokio::task::spawn_blocking(move || files.acquire_use())
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+}
+
+async fn contents(handle: &WriteHandle, size: usize, files: &FileStore) -> Vec<u8> {
     let mut bytes = Vec::new();
     while bytes.len() < size {
         let chunk = handle
             .read_at(
                 bytes.len() as u64,
                 (size - bytes.len()).min(MAX_WRITE_BYTES),
+                file_use(files).await,
             )
             .unwrap()
             .wait()
@@ -237,6 +259,7 @@ async fn random_writes_truncate_holes_and_single_canonical_publication() {
             offset,
             Bytes::copy_from_slice(data),
             CancellationToken::new(),
+            f.file_use().await,
         )
         .unwrap()
         .wait()
@@ -244,13 +267,13 @@ async fn random_writes_truncate_holes_and_single_canonical_publication() {
         .unwrap();
         expected[offset as usize..offset as usize + data.len()].copy_from_slice(data);
     }
-    h.truncate(id(), 77_000, CancellationToken::new())
+    h.truncate(id(), 77_000, CancellationToken::new(), f.file_use().await)
         .unwrap()
         .wait()
         .await
         .unwrap();
     expected.truncate(77_000);
-    h.truncate(id(), 300_000, CancellationToken::new())
+    h.truncate(id(), 300_000, CancellationToken::new(), f.file_use().await)
         .unwrap()
         .wait()
         .await
@@ -261,6 +284,7 @@ async fn random_writes_truncate_holes_and_single_canonical_publication() {
         300_017,
         Bytes::from_static(b"tail"),
         CancellationToken::new(),
+        f.file_use().await,
     )
     .unwrap()
     .wait()
@@ -269,15 +293,21 @@ async fn random_writes_truncate_holes_and_single_canonical_publication() {
     expected.resize(300_021, 0);
     expected[300_017..].copy_from_slice(b"tail");
     let empty = h
-        .write_at(id(), 900_000, Bytes::new(), CancellationToken::new())
+        .write_at(
+            id(),
+            900_000,
+            Bytes::new(),
+            CancellationToken::new(),
+            f.file_use().await,
+        )
         .unwrap()
         .wait()
         .await
         .unwrap();
     assert_eq!(empty.size, expected.len() as u64);
-    assert_eq!(contents(&h, expected.len()).await, expected);
+    assert_eq!(contents(&h, expected.len(), &f.files).await, expected);
     assert!(
-        h.read_at(expected.len() as u64 + 4096, 32)
+        h.read_at(expected.len() as u64 + 4096, 32, f.file_use().await)
             .unwrap()
             .wait()
             .await
@@ -286,7 +316,7 @@ async fn random_writes_truncate_holes_and_single_canonical_publication() {
     );
     let op = id();
     let receipt = h
-        .close(op.clone(), CancellationToken::new())
+        .close(op.clone(), CancellationToken::new(), f.file_use().await)
         .unwrap()
         .wait()
         .await
@@ -296,7 +326,7 @@ async fn random_writes_truncate_holes_and_single_canonical_publication() {
         blake3::hash(&expected).to_hex().to_string()
     );
     assert_eq!(
-        h.close(op, CancellationToken::new())
+        h.close(op, CancellationToken::new(), f.file_use().await)
             .unwrap()
             .wait()
             .await
@@ -309,7 +339,8 @@ async fn random_writes_truncate_holes_and_single_canonical_publication() {
             id(),
             0,
             Bytes::from_static(b"late"),
-            CancellationToken::new()
+            CancellationToken::new(),
+            f.file_use().await,
         )
         .unwrap()
         .wait()
@@ -326,7 +357,7 @@ async fn random_writes_truncate_holes_and_single_canonical_publication() {
     assert_eq!(ready.status, LocalFileStatus::Ready);
     assert_eq!(ready.verified_bytes, expected.len() as u64);
     let snapshot = runtime
-        .snapshot(f.request.session_id.clone())
+        .snapshot(f.request.session_id.clone(), f.file_use().await)
         .unwrap()
         .wait()
         .await
@@ -343,16 +374,22 @@ async fn dropped_observers_close_drain_and_receipt_idempotency() {
     let h = f.handle(&runtime).await;
     let write = id();
     let close = id();
+    let write_use = f.file_use().await;
+    let close_use = f.file_use().await;
     drop(
         h.write_at(
             write.clone(),
             2,
             Bytes::from_static(b"XY"),
             CancellationToken::new(),
+            write_use,
         )
         .unwrap(),
     );
-    drop(h.close(close.clone(), CancellationToken::new()).unwrap());
+    drop(
+        h.close(close.clone(), CancellationToken::new(), close_use)
+            .unwrap(),
+    );
     let first_close = tokio::spawn({
         let runtime = runtime.clone();
         async move { runtime.close().await }
@@ -361,11 +398,14 @@ async fn dropped_observers_close_drain_and_receipt_idempotency() {
     first_close.abort();
     runtime.close().await.unwrap();
     runtime.close().await.unwrap();
-    assert!(matches!(h.read_at(0, 8), Err(Error::Closed)));
+    assert!(matches!(
+        h.read_at(0, 8, f.file_use().await),
+        Err(Error::Closed)
+    ));
     drop(h);
     let reopened = f.runtime().await;
     let receipt = reopened
-        .mutation_receipt(f.request.session_id.clone(), write)
+        .mutation_receipt(f.request.session_id.clone(), write, f.file_use().await)
         .unwrap()
         .wait()
         .await
@@ -373,20 +413,20 @@ async fn dropped_observers_close_drain_and_receipt_idempotency() {
         .unwrap();
     assert_eq!(receipt.durable_revision, 2);
     let h = reopened
-        .resume(f.request.session_id.clone())
+        .resume(f.request.session_id.clone(), f.file_use().await)
         .unwrap()
         .wait()
         .await
         .unwrap();
-    assert_eq!(contents(&h, 8).await, b"abXYefgh");
+    assert_eq!(contents(&h, 8, &f.files).await, b"abXYefgh");
     let saved = h
-        .close(close.clone(), CancellationToken::new())
+        .close(close.clone(), CancellationToken::new(), f.file_use().await)
         .unwrap()
         .wait()
         .await
         .unwrap();
     assert_eq!(
-        h.close(close, CancellationToken::new())
+        h.close(close, CancellationToken::new(), f.file_use().await)
             .unwrap()
             .wait()
             .await
@@ -407,27 +447,28 @@ async fn cas_success_sql_failure_rolls_back_catalog_ready_and_pending_together()
         0,
         Bytes::from_static(b"modified"),
         CancellationToken::new(),
+        f.file_use().await,
     )
     .unwrap()
     .wait()
     .await
     .unwrap();
     runtime
-        .inject(crate::fault::Fault::PublishSql)
+        .inject(crate::fault::Fault::PublishSql, f.file_use().await)
         .unwrap()
         .wait()
         .await
         .unwrap();
     let op = id();
     assert!(matches!(
-        h.close(op.clone(), CancellationToken::new())
+        h.close(op.clone(), CancellationToken::new(), f.file_use().await)
             .unwrap()
             .wait()
             .await,
         Err(Error::Sql(_))
     ));
     let snapshot = runtime
-        .snapshot(f.request.session_id.clone())
+        .snapshot(f.request.session_id.clone(), f.file_use().await)
         .unwrap()
         .wait()
         .await
@@ -454,9 +495,14 @@ async fn cas_success_sql_failure_rolls_back_catalog_ready_and_pending_together()
     let mut reader = f.files.open_reader(&pending.new_file.hash).unwrap();
     assert_eq!(reader.read_at(0, 8).unwrap().as_ref(), b"modified");
     drop(reader);
-    runtime.recover().unwrap().wait().await.unwrap();
+    runtime
+        .recover(f.file_use().await)
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
     let receipt = h
-        .close(op, CancellationToken::new())
+        .close(op, CancellationToken::new(), f.file_use().await)
         .unwrap()
         .wait()
         .await
@@ -478,11 +524,13 @@ async fn independent_sqlite_writer_wins_without_overwriting_accepted_local_edit(
         0,
         Bytes::from_static(b"my edits"),
         CancellationToken::new(),
+        f.file_use().await,
     )
     .unwrap()
     .wait()
     .await
     .unwrap();
+    let close_use = f.file_use().await;
     let other = Store::open(&f.url()).await.unwrap();
     let tx = other
         .connection()
@@ -510,7 +558,7 @@ async fn independent_sqlite_writer_wins_without_overwriting_accepted_local_edit(
         )
         .await
         .unwrap();
-    let close = h.close(id(), CancellationToken::new()).unwrap();
+    let close = h.close(id(), CancellationToken::new(), close_use).unwrap();
     let mut waiting = tokio::spawn(close.wait());
     assert!(
         tokio::time::timeout(Duration::from_millis(75), &mut waiting)
@@ -524,9 +572,9 @@ async fn independent_sqlite_writer_wins_without_overwriting_accepted_local_edit(
         Err(Error::Catalog(weft_mount_catalog::CatalogError::Conflict))
     ));
     assert_eq!(f.file().await, new_version);
-    assert_eq!(contents(&h, 8).await, b"my edits");
+    assert_eq!(contents(&h, 8, &f.files).await, b"my edits");
     let snapshot = runtime
-        .snapshot(f.request.session_id.clone())
+        .snapshot(f.request.session_id.clone(), f.file_use().await)
         .unwrap()
         .wait()
         .await
@@ -559,6 +607,7 @@ async fn quota_checkpoint_pins_and_explicit_remote_ack_gate_retirement() {
             0,
             Bytes::from_static(b"abc"),
             CancellationToken::new(),
+            f.file_use().await,
         )
         .unwrap()
         .wait()
@@ -569,7 +618,8 @@ async fn quota_checkpoint_pins_and_explicit_remote_ack_gate_retirement() {
             op.clone(),
             0,
             Bytes::from_static(b"abc"),
-            CancellationToken::new()
+            CancellationToken::new(),
+            f.file_use().await,
         )
         .unwrap()
         .wait()
@@ -578,10 +628,16 @@ async fn quota_checkpoint_pins_and_explicit_remote_ack_gate_retirement() {
         receipt
     );
     assert!(matches!(
-        h.write_at(op, 0, Bytes::from_static(b"xyz"), CancellationToken::new())
-            .unwrap()
-            .wait()
-            .await,
+        h.write_at(
+            op,
+            0,
+            Bytes::from_static(b"xyz"),
+            CancellationToken::new(),
+            f.file_use().await
+        )
+        .unwrap()
+        .wait()
+        .await,
         Err(Error::Conflict)
     ));
     assert!(matches!(
@@ -589,7 +645,8 @@ async fn quota_checkpoint_pins_and_explicit_remote_ack_gate_retirement() {
             id(),
             0,
             Bytes::from_static(b"xyz"),
-            CancellationToken::new()
+            CancellationToken::new(),
+            f.file_use().await,
         )
         .unwrap()
         .wait()
@@ -597,7 +654,7 @@ async fn quota_checkpoint_pins_and_explicit_remote_ack_gate_retirement() {
         Err(Error::Capacity)
     ));
     runtime
-        .checkpoint(f.request.session_id.clone())
+        .checkpoint(f.request.session_id.clone(), f.file_use().await)
         .unwrap()
         .wait()
         .await
@@ -607,20 +664,21 @@ async fn quota_checkpoint_pins_and_explicit_remote_ack_gate_retirement() {
         0,
         Bytes::from_static(b"xyz"),
         CancellationToken::new(),
+        f.file_use().await,
     )
     .unwrap()
     .wait()
     .await
     .unwrap();
     let close = h
-        .close(id(), CancellationToken::new())
+        .close(id(), CancellationToken::new(), f.file_use().await)
         .unwrap()
         .wait()
         .await
         .unwrap();
     assert!(matches!(
         runtime
-            .retire(f.request.session_id.clone())
+            .retire(f.request.session_id.clone(), f.file_use().await)
             .unwrap()
             .wait()
             .await,
@@ -629,27 +687,31 @@ async fn quota_checkpoint_pins_and_explicit_remote_ack_gate_retirement() {
     drop(h);
     assert!(matches!(
         runtime
-            .retire(f.request.session_id.clone())
+            .retire(f.request.session_id.clone(), f.file_use().await)
             .unwrap()
             .wait()
             .await,
         Err(Error::Conflict)
     ));
     runtime
-        .acknowledge(f.request.session_id.clone(), close.clone())
+        .acknowledge(
+            f.request.session_id.clone(),
+            close.clone(),
+            f.file_use().await,
+        )
         .unwrap()
         .wait()
         .await
         .unwrap();
     let pin = runtime
-        .pin(f.request.session_id.clone())
+        .pin(f.request.session_id.clone(), f.file_use().await)
         .unwrap()
         .wait()
         .await
         .unwrap();
     assert!(matches!(
         runtime
-            .retire(f.request.session_id.clone())
+            .retire(f.request.session_id.clone(), f.file_use().await)
             .unwrap()
             .wait()
             .await,
@@ -657,14 +719,14 @@ async fn quota_checkpoint_pins_and_explicit_remote_ack_gate_retirement() {
     ));
     drop(pin);
     runtime
-        .inject(crate::fault::Fault::CleanupSync)
+        .inject(crate::fault::Fault::CleanupSync, f.file_use().await)
         .unwrap()
         .wait()
         .await
         .unwrap();
     assert!(matches!(
         runtime
-            .retire(f.request.session_id.clone())
+            .retire(f.request.session_id.clone(), f.file_use().await)
             .unwrap()
             .wait()
             .await,
@@ -672,7 +734,7 @@ async fn quota_checkpoint_pins_and_explicit_remote_ack_gate_retirement() {
     ));
     assert_eq!(
         runtime
-            .snapshot(f.request.session_id.clone())
+            .snapshot(f.request.session_id.clone(), f.file_use().await)
             .unwrap()
             .wait()
             .await
@@ -680,10 +742,15 @@ async fn quota_checkpoint_pins_and_explicit_remote_ack_gate_retirement() {
             .phase,
         Phase::Retiring
     );
-    runtime.recover().unwrap().wait().await.unwrap();
+    runtime
+        .recover(f.file_use().await)
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
     assert!(
         runtime
-            .list(String::new(), MAX_PAGE)
+            .list(String::new(), MAX_PAGE, f.file_use().await)
             .unwrap()
             .wait()
             .await
@@ -704,13 +771,19 @@ async fn enospc_and_uncertain_sync_never_acknowledge_before_recovery() {
         let runtime = f.runtime().await;
         let h = f.handle(&runtime).await;
         let op = id();
-        runtime.inject(fault).unwrap().wait().await.unwrap();
+        runtime
+            .inject(fault, f.file_use().await)
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
         assert!(matches!(
             h.write_at(
                 op.clone(),
                 0,
                 Bytes::from_static(b"new data"),
-                CancellationToken::new()
+                CancellationToken::new(),
+                f.file_use().await,
             )
             .unwrap()
             .wait()
@@ -718,23 +791,28 @@ async fn enospc_and_uncertain_sync_never_acknowledge_before_recovery() {
             Err(Error::Uncertain { .. })
         ));
         assert!(matches!(
-            h.read_at(0, 8).unwrap().wait().await,
+            h.read_at(0, 8, f.file_use().await).unwrap().wait().await,
             Err(Error::RecoveryRequired)
         ));
-        runtime.recover().unwrap().wait().await.unwrap();
+        runtime
+            .recover(f.file_use().await)
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
         let result = runtime
-            .mutation_receipt(f.request.session_id.clone(), op)
+            .mutation_receipt(f.request.session_id.clone(), op, f.file_use().await)
             .unwrap()
             .wait()
             .await;
         match fault {
             crate::fault::Fault::DiskFull => {
                 assert!(matches!(result, Err(Error::Cancelled)));
-                assert_eq!(contents(&h, 8).await, b"old data");
+                assert_eq!(contents(&h, 8, &f.files).await, b"old data");
             }
             crate::fault::Fault::SyncUncertain => {
                 assert_eq!(result.unwrap().unwrap().durable_revision, 2);
-                assert_eq!(contents(&h, 8).await, b"new data");
+                assert_eq!(contents(&h, 8, &f.files).await, b"new data");
             }
             _ => unreachable!(),
         }
@@ -751,7 +829,14 @@ async fn cached_source_cancellation_and_root_ownership_are_explicit() {
     let f = Fixture::new(&vec![41; 2 * MAX_WRITE_BYTES + 71]).await;
     let runtime = f.runtime().await;
     assert!(matches!(
-        Writeback::open(f.store.clone(), f.files.clone(), f.dirty(), limits()).await,
+        Writeback::open(
+            f.store.clone(),
+            f.files.clone(),
+            f.dirty(),
+            limits(),
+            f.file_use().await
+        )
+        .await,
         Err(Error::Busy)
     ));
     let cache =
@@ -763,7 +848,12 @@ async fn cached_source_cancellation_and_root_ownership_are_explicit() {
     cancelled.cancel();
     assert!(matches!(
         runtime
-            .open_write(f.request.clone(), Source::cached(source), cancelled)
+            .open_write(
+                f.request.clone(),
+                Source::cached(source),
+                cancelled,
+                f.file_use().await
+            )
             .unwrap()
             .wait()
             .await,
@@ -777,13 +867,14 @@ async fn cached_source_cancellation_and_root_ownership_are_explicit() {
             f.request.clone(),
             Source::cached(source),
             CancellationToken::new(),
+            f.file_use().await,
         )
         .unwrap()
         .wait()
         .await
         .unwrap();
     assert_eq!(
-        contents(&h, 2 * MAX_WRITE_BYTES + 71).await,
+        contents(&h, 2 * MAX_WRITE_BYTES + 71, &f.files).await,
         vec![41; 2 * MAX_WRITE_BYTES + 71]
     );
     assert_eq!(cache.snapshot().pins, 0);
@@ -794,9 +885,15 @@ async fn cached_source_cancellation_and_root_ownership_are_explicit() {
     std::fs::create_dir(&legacy).unwrap();
     std::fs::write(legacy.join("valuable"), b"keep").unwrap();
     assert!(
-        Writeback::open(f.store.clone(), f.files.clone(), legacy.clone(), limits())
-            .await
-            .is_err()
+        Writeback::open(
+            f.store.clone(),
+            f.files.clone(),
+            legacy.clone(),
+            limits(),
+            f.file_use().await
+        )
+        .await
+        .is_err()
     );
     assert_eq!(std::fs::read(legacy.join("valuable")).unwrap(), b"keep");
     assert!(!legacy.join("writer.lock").exists());
@@ -880,13 +977,14 @@ async fn catalog_temp_replace_and_unlink_never_retarget_existing_handle() {
             request,
             Source::local(f.files.open_reader(&new_file.hash).unwrap()),
             CancellationToken::new(),
+            f.file_use().await,
         )
         .unwrap()
         .wait()
         .await
         .unwrap();
-    assert_eq!(contents(&old, 8).await, b"original");
-    assert_eq!(contents(&new, 8).await, b"replaced");
+    assert_eq!(contents(&old, 8, &f.files).await, b"original");
+    assert_eq!(contents(&new, 8, &f.files).await, b"replaced");
     catalog
         .unlink(
             &f.store,
@@ -898,19 +996,20 @@ async fn catalog_temp_replace_and_unlink_never_retarget_existing_handle() {
         )
         .await
         .unwrap();
-    assert_eq!(contents(&new, 8).await, b"replaced");
+    assert_eq!(contents(&new, 8, &f.files).await, b"replaced");
     old.write_at(
         id(),
         0,
         Bytes::from_static(b"old edit"),
         CancellationToken::new(),
+        f.file_use().await,
     )
     .unwrap()
     .wait()
     .await
     .unwrap();
     let receipt = old
-        .close(id(), CancellationToken::new())
+        .close(id(), CancellationToken::new(), f.file_use().await)
         .unwrap()
         .wait()
         .await
@@ -926,7 +1025,7 @@ async fn catalog_temp_replace_and_unlink_never_retarget_existing_handle() {
             .file,
         Some(new_file)
     );
-    assert_eq!(contents(&new, 8).await, b"replaced");
+    assert_eq!(contents(&new, 8, &f.files).await, b"replaced");
     drop(old);
     drop(new);
     runtime.close().await.unwrap();
@@ -947,6 +1046,9 @@ async fn admission_is_bounded_and_close_drains_behind_an_independent_sql_lock() 
     let f = Fixture::new(b"base").await;
     let runtime = f.runtime().await;
     let h = f.handle(&runtime).await;
+    let file_use = f.file_use().await;
+    let uses = (0..QUEUE_CAPACITY + 3).map(|_| file_use.clone());
+    let closed_use = file_use.clone();
     let other = Store::open(&f.url()).await.unwrap();
     let tx = other
         .connection()
@@ -958,12 +1060,13 @@ async fn admission_is_bounded_and_close_drains_behind_an_independent_sql_lock() 
         .unwrap();
     let mut admitted = Vec::new();
     let mut full = false;
-    for _ in 0..QUEUE_CAPACITY + 3 {
+    for file_use in uses {
         match h.write_at(
             id(),
             0,
             Bytes::from_static(b"data"),
             CancellationToken::new(),
+            file_use,
         ) {
             Ok(task) => admitted.push(task),
             Err(Error::Capacity) => {
@@ -977,7 +1080,7 @@ async fn admission_is_bounded_and_close_drains_behind_an_independent_sql_lock() 
     assert!(admitted.len() <= QUEUE_CAPACITY + 1);
     runtime.begin_close();
     assert!(matches!(
-        h.truncate(id(), 0, CancellationToken::new()),
+        h.truncate(id(), 0, CancellationToken::new(), closed_use),
         Err(Error::Closed)
     ));
     tx.rollback().await.unwrap();
@@ -990,7 +1093,7 @@ async fn admission_is_bounded_and_close_drains_behind_an_independent_sql_lock() 
     let reopened = f.runtime().await;
     assert_eq!(
         reopened
-            .snapshot(f.request.session_id.clone())
+            .snapshot(f.request.session_id.clone(), f.file_use().await)
             .unwrap()
             .wait()
             .await
@@ -1015,9 +1118,15 @@ async fn cancelled_close_preserves_dirty_bytes_and_missing_schema_is_not_initial
     let files = FileStore::open(root.path().join("cas")).unwrap();
     let untouched = root.path().join("never-created");
     assert!(
-        Writeback::open(store, files, untouched.clone(), limits())
-            .await
-            .is_err()
+        Writeback::open(
+            store,
+            files.clone(),
+            untouched.clone(),
+            limits(),
+            file_use(&files).await
+        )
+        .await
+        .is_err()
     );
     assert!(!untouched.exists());
     let f = Fixture::new(b"original").await;
@@ -1028,6 +1137,7 @@ async fn cancelled_close_preserves_dirty_bytes_and_missing_schema_is_not_initial
         0,
         Bytes::from_static(b"modified"),
         CancellationToken::new(),
+        f.file_use().await,
     )
     .unwrap()
     .wait()
@@ -1036,11 +1146,14 @@ async fn cancelled_close_preserves_dirty_bytes_and_missing_schema_is_not_initial
     let stop = CancellationToken::new();
     stop.cancel();
     assert!(matches!(
-        h.close(id(), stop).unwrap().wait().await,
+        h.close(id(), stop, f.file_use().await)
+            .unwrap()
+            .wait()
+            .await,
         Err(Error::Cancelled)
     ));
     let snapshot = runtime
-        .snapshot(f.request.session_id.clone())
+        .snapshot(f.request.session_id.clone(), f.file_use().await)
         .unwrap()
         .wait()
         .await
@@ -1049,7 +1162,7 @@ async fn cancelled_close_preserves_dirty_bytes_and_missing_schema_is_not_initial
         (snapshot.phase, snapshot.durable_revision),
         (Phase::Dirty, 2)
     );
-    assert_eq!(contents(&h, 8).await, b"modified");
+    assert_eq!(contents(&h, 8, &f.files).await, b"modified");
     assert_eq!(f.file().await, f.request.initial_file);
     drop(h);
     runtime.close().await.unwrap();
@@ -1111,16 +1224,16 @@ async fn sigkill_reopens_real_disk_at_intent_data_cas_and_sql_boundaries() {
         assert_eq!(status.signal(), Some(9));
         let recovered = f.runtime().await;
         let h = recovered
-            .resume(f.request.session_id.clone())
+            .resume(f.request.session_id.clone(), f.file_use().await)
             .unwrap()
             .wait()
             .await
             .unwrap();
         if boundary == "after-intent" {
-            assert_eq!(contents(&h, 8).await, b"original");
+            assert_eq!(contents(&h, 8, &f.files).await, b"original");
             assert!(matches!(
                 recovered
-                    .mutation_receipt(f.request.session_id.clone(), write)
+                    .mutation_receipt(f.request.session_id.clone(), write, f.file_use().await)
                     .unwrap()
                     .wait()
                     .await,
@@ -1130,10 +1243,10 @@ async fn sigkill_reopens_real_disk_at_intent_data_cas_and_sql_boundaries() {
             let mut expected = b"original".to_vec();
             expected.resize(17, 0);
             expected.extend_from_slice(b"after-restart");
-            assert_eq!(contents(&h, expected.len()).await, expected);
+            assert_eq!(contents(&h, expected.len(), &f.files).await, expected);
             assert_eq!(
                 recovered
-                    .mutation_receipt(f.request.session_id.clone(), write)
+                    .mutation_receipt(f.request.session_id.clone(), write, f.file_use().await)
                     .unwrap()
                     .wait()
                     .await
@@ -1150,7 +1263,7 @@ async fn sigkill_reopens_real_disk_at_intent_data_cas_and_sql_boundaries() {
                 "after-cas" | "before-publish-commit" | "after-publish-commit"
             ) {
                 let receipt = h
-                    .close(close, CancellationToken::new())
+                    .close(close, CancellationToken::new(), f.file_use().await)
                     .unwrap()
                     .wait()
                     .await
@@ -1180,11 +1293,22 @@ async fn crash_child() {
     );
     let files = FileStore::open(root.join("cas")).unwrap();
     let source = Source::local(files.open_reader(&request.initial_file.hash).unwrap());
-    let runtime = Writeback::open(store, files, root.join("dirty"), limits())
-        .await
-        .unwrap();
+    let runtime = Writeback::open(
+        store,
+        files.clone(),
+        root.join("dirty"),
+        limits(),
+        file_use(&files).await,
+    )
+    .await
+    .unwrap();
     let h = runtime
-        .open_write(request, source, CancellationToken::new())
+        .open_write(
+            request,
+            source,
+            CancellationToken::new(),
+            file_use(&files).await,
+        )
         .unwrap()
         .wait()
         .await
@@ -1194,6 +1318,7 @@ async fn crash_child() {
         17,
         Bytes::from_static(b"after-restart"),
         CancellationToken::new(),
+        file_use(&files).await,
     )
     .unwrap()
     .wait()
@@ -1202,6 +1327,7 @@ async fn crash_child() {
     h.close(
         std::env::var("WEFT_WRITEBACK_CLOSE").unwrap(),
         CancellationToken::new(),
+        file_use(&files).await,
     )
     .unwrap()
     .wait()

@@ -122,7 +122,10 @@ async fn inspection_tracks_dirty_revision_then_current_sealed_catalog() {
             .mount
             .inner
             .writeback
-            .snapshot(writer.handle_id.clone())
+            .snapshot(
+                writer.handle_id.clone(),
+                Arc::new(fixture.host.files().acquire_use().await.unwrap())
+            )
             .unwrap()
             .wait()
             .await
@@ -163,7 +166,10 @@ async fn inspection_tracks_dirty_revision_then_current_sealed_catalog() {
         .mount
         .inner
         .writeback
-        .snapshot(writer.handle_id)
+        .snapshot(
+            writer.handle_id,
+            Arc::new(fixture.host.files().acquire_use().await.unwrap()),
+        )
         .unwrap()
         .wait()
         .await

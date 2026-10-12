@@ -8,6 +8,8 @@ mod layout;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod mount;
 mod reads;
+#[cfg(test)]
+mod startup_contracts;
 
 pub use error::{Error, Result};
 use futures::{
@@ -37,6 +39,18 @@ pub struct Config {
     pub ingest: weft_ingest::Config,
     pub log_filter: String,
 }
+
+/// One owned pre-Owner product check over this host's Store and selected CAS.
+/// Both arguments clone the instances retained by Services; no new owner or pool
+/// is opened. Return a fixed-message ConnectError with the typed cause as source.
+/// The callback must finish its work before returning and must not start services.
+pub type StartupCheck = Box<
+    dyn FnOnce(
+            Arc<Store>,
+            weft_core::files::FileStore,
+        ) -> BoxFuture<'static, std::result::Result<(), weft_core::ConnectError>>
+        + Send,
+>;
 
 type Completion = Shared<BoxFuture<'static, Result<()>>>;
 
@@ -90,36 +104,58 @@ impl Default for Services {
 impl FileHost {
     /// Create a new private root. An existing path is rejected, even if it is empty.
     pub async fn initialize(config: Config) -> Result<Arc<Self>> {
-        Self::launch(config, None, true).await
+        Self::launch(config, None, true, None).await
     }
     /// Reopen current native SQLite state; never create a database or repair its schema.
     pub async fn open(config: Config) -> Result<Arc<Self>> {
-        Self::launch(config, None, false).await
+        Self::launch(config, None, false, None).await
     }
 
     /// Create a new private library with an explicitly selected external CAS.
     /// The caller validates its generation binding and owns source gates until
     /// this host has really closed. This does not prove a previous writer stopped.
     pub async fn initialize_with_cas(config: Config, cas_root: PathBuf) -> Result<Arc<Self>> {
-        Self::launch(config, Some(cas_root), true).await
+        Self::launch(config, Some(cas_root), true, None).await
     }
 
     /// Reopen the existing library using the caller's validated CAS binding.
     /// Supply it on every open; no alternate root is inferred or persisted here.
     pub async fn open_with_cas(config: Config, cas_root: PathBuf) -> Result<Arc<Self>> {
-        Self::launch(config, Some(cas_root), false).await
+        Self::launch(config, Some(cas_root), false, None).await
+    }
+
+    /// Initialize a fresh library, then await product admission before Owner.
+    /// An external CAS retains the caller-owned binding/source-gate contract of
+    /// initialize_with_cas. The check does not establish global CAS coverage.
+    pub async fn initialize_checked(
+        config: Config,
+        cas_root: Option<PathBuf>,
+        check: StartupCheck,
+    ) -> Result<Arc<Self>> {
+        Self::launch(config, cas_root, true, Some(check)).await
+    }
+
+    /// Strictly open the platform, then await product admission before Owner.
+    /// The same selected FileStore is attached only after the check succeeds.
+    pub async fn open_checked(
+        config: Config,
+        cas_root: Option<PathBuf>,
+        check: StartupCheck,
+    ) -> Result<Arc<Self>> {
+        Self::launch(config, cas_root, false, Some(check)).await
     }
 
     async fn launch(
         config: Config,
         cas_root: Option<PathBuf>,
         initialize: bool,
+        check: Option<StartupCheck>,
     ) -> Result<Arc<Self>> {
         // Dropping the opening observer leaves ownership with this task. Its
         // returned host is dropped (and drains) if nobody receives it.
         tokio::spawn(async move {
             let mut services = Services::default();
-            let result = services.open(config, cas_root, initialize).await;
+            let result = services.open(config, cas_root, initialize, check).await;
             match result {
                 Ok(()) => Ok(Arc::new(Self {
                     services: Arc::new(services),
@@ -326,6 +362,7 @@ impl Services {
         config: Config,
         cas_root: Option<PathBuf>,
         initialize: bool,
+        check: Option<StartupCheck>,
     ) -> Result<()> {
         let local_cas = cas_root.is_none();
         self.layout = Some(
@@ -348,6 +385,21 @@ impl Services {
         } else {
             Store::open_existing(&url).await?
         }));
+        let cas = cas_root.unwrap_or_else(|| layout.root.join("cas"));
+        let (files, cas) = tokio::task::spawn_blocking(move || {
+            weft_core::files::FileStore::open(&cas).map(|files| (files, cas))
+        })
+        .await??;
+        self.cas_root = Some(cas);
+        // P15 must share the very same CAS pins and disk writer ownership.
+        self.file_store = Some(files.clone());
+        if let Some(check) = check {
+            check(
+                self.platform.as_ref().expect("opened Store").clone(),
+                files.clone(),
+            )
+            .await?;
+        }
         self.owner = Some(Owner::open_existing(&url).await?);
         let owner = self.owner.as_ref().expect("opened Owner");
         if owner.identity()
@@ -362,14 +414,6 @@ impl Services {
                 "Owner and ingest database identities differ",
             ));
         }
-        let cas = cas_root.unwrap_or_else(|| layout.root.join("cas"));
-        let (files, cas) = tokio::task::spawn_blocking(move || {
-            weft_core::files::FileStore::open(&cas).map(|files| (files, cas))
-        })
-        .await??;
-        self.cas_root = Some(cas);
-        // P15 must share the very same CAS pins and disk writer ownership.
-        self.file_store = Some(files.clone());
         owner.attach_files(files)?;
         self.files = Some(owner.files()?);
         self.plugins = Some(Arc::new(Host::new()));

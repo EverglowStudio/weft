@@ -27,8 +27,13 @@ impl FileHost {
             .inner
             .owned(None, move |inner| {
                 async move {
+                    let file_use = inner.acquire_writeback_use().await?;
                     let _order = inner.snapshots.lock().await;
-                    let entries = inner.writeback.list(after.clone(), limit)?.wait().await?;
+                    let entries = inner
+                        .writeback
+                        .list(after.clone(), limit, file_use.clone())?
+                        .wait()
+                        .await?;
                     let space = inner.options.catalog.space.clone();
                     if entries.iter().any(|entry| entry.request.space != space) {
                         return Err(weft_writeback::Error::Schema.into());
@@ -67,10 +72,11 @@ impl FileHost {
             .inner
             .owned(None, move |inner| {
                 async move {
+                    let file_use = inner.acquire_writeback_use().await?;
                     let _order = inner.snapshots.lock().await;
                     Ok(inner
                         .writeback
-                        .acknowledge(session_id, receipt)?
+                        .acknowledge(session_id, receipt, file_use.clone())?
                         .wait()
                         .await?)
                 }
@@ -86,8 +92,13 @@ impl FileHost {
             .inner
             .owned(None, move |inner| {
                 async move {
+                    let file_use = inner.acquire_writeback_use().await?;
                     let _order = inner.snapshots.lock().await;
-                    Ok(inner.writeback.retire(session_id)?.wait().await?)
+                    Ok(inner
+                        .writeback
+                        .retire(session_id, file_use.clone())?
+                        .wait()
+                        .await?)
                 }
                 .boxed()
             })

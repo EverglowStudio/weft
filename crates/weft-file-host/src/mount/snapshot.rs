@@ -1,5 +1,7 @@
 use super::{Inner, NativeRetain};
 use crate::{Error, Result};
+use std::sync::Arc;
+use weft_core::files::FileUse;
 use weft_mount_bridge as wire;
 use weft_mount_catalog as catalog;
 
@@ -143,6 +145,7 @@ impl Inner {
         occurrence: u64,
         native_incarnation: u64,
         order: &mut Ordering,
+        file_use: &Arc<FileUse>,
     ) -> Result<wire::Snapshot> {
         let snapshot = self
             .catalog
@@ -152,13 +155,14 @@ impl Inner {
                 native_incarnation,
             )
             .await?;
-        self.convert_snapshot(snapshot, order).await
+        self.convert_snapshot(snapshot, order, file_use).await
     }
 
     pub(super) async fn snapshot(
         &self,
         occurrence: u64,
         order: &mut Ordering,
+        file_use: &Arc<FileUse>,
     ) -> Result<wire::Snapshot> {
         let snapshot = self
             .catalog
@@ -167,13 +171,14 @@ impl Inner {
                 catalog::OccurrenceId(occurrence),
             )
             .await?;
-        self.convert_snapshot(snapshot, order).await
+        self.convert_snapshot(snapshot, order, file_use).await
     }
 
     pub(super) async fn convert_snapshot(
         &self,
         snapshot: catalog::AttributeSnapshot,
         order: &mut Ordering,
+        file_use: &Arc<FileUse>,
     ) -> Result<wire::Snapshot> {
         let mut size = snapshot.entry.file.as_ref().map_or_else(
             || {
@@ -190,7 +195,7 @@ impl Inner {
         {
             size = self
                 .writeback
-                .snapshot(writer.request().session_id.clone())?
+                .snapshot(writer.request().session_id.clone(), file_use.clone())?
                 .wait()
                 .await?
                 .size;
@@ -271,6 +276,7 @@ impl Inner {
         destination: Option<u64>,
         over: Option<(u64, u64)>,
         order: &mut Ordering,
+        file_use: &Arc<FileUse>,
     ) -> Result<wire::MutationResult> {
         let observed = self
             .catalog
@@ -283,14 +289,16 @@ impl Inner {
         if observed.entry != exact {
             return Err(Error::Conflict);
         }
-        let mut item = self.convert_snapshot(observed, order).await?;
-        let source_directory = self.snapshot(source, order).await?;
+        let mut item = self.convert_snapshot(observed, order, file_use).await?;
+        let source_directory = self.snapshot(source, order, file_use).await?;
         let destination_directory = match destination {
-            Some(id) => Some(self.snapshot(id, order).await?),
+            Some(id) => Some(self.snapshot(id, order, file_use).await?),
             None => None,
         };
         let over_item = match over {
-            Some((id, incarnation)) => Some(self.snapshot_at(id, incarnation, order).await?),
+            Some((id, incarnation)) => {
+                Some(self.snapshot_at(id, incarnation, order, file_use).await?)
+            }
             None => None,
         };
         // Reserve the native lease only once every fallible SQL/DTO operation

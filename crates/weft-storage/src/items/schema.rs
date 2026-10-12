@@ -154,6 +154,18 @@ pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
             false,
         ),
         (
+            "weft_item_hash_obligation",
+            "weft_item",
+            vec!["file_hash", "app_id", "workspace_id", "item_id"],
+            false,
+        ),
+        (
+            "weft_item_local_hash_obligation",
+            "weft_item_local_file",
+            vec!["hash", "app_id", "workspace_id", "item_id"],
+            false,
+        ),
+        (
             "weft_item_selected",
             "weft_item_local_file",
             vec!["selected", "app_id", "workspace_id"],

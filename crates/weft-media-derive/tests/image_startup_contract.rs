@@ -144,12 +144,13 @@ im.save(sys.argv[1], quality=95, subsampling=0, exif=exif)
             .unwrap()
     }
 
-    fn start(&self, submitted: &SubmitJob, executable: PathBuf) -> Result<DerivationRun> {
+    async fn start(&self, submitted: &SubmitJob, executable: PathBuf) -> Result<DerivationRun> {
         start_image(
             self.runtime.clone(),
             submitted.clone(),
             self.config.clone(),
             executable,
+            self.files.acquire_use().await.unwrap(),
         )
     }
 
@@ -218,7 +219,7 @@ os.execv(real,[real])
             "cancellation must retain registration while the owned child is gated"
         );
         assert!(matches!(
-            self.start(submitted, worker()),
+            self.start(submitted, worker()).await,
             Err(Error::Capacity)
         ));
         assert!(matches!(
@@ -227,6 +228,7 @@ os.execv(real,[real])
                 submitted.clone(),
                 self.config.clone(),
                 worker(),
+                self.files.acquire_use().await.unwrap(),
             ),
             Err(Error::Capacity)
         ));
@@ -262,7 +264,7 @@ os.execv(real,[real])
     }
 
     async fn assert_same_root_ready(&self, request: &DerivationRequest, submitted: &SubmitJob) {
-        let run = self.start(submitted, worker()).unwrap();
+        let run = self.start(submitted, worker()).await.unwrap();
         let DerivationOutcome::Ready(ready) = tokio::time::timeout(WAIT, run.wait())
             .await
             .unwrap()
@@ -356,7 +358,7 @@ async fn cancel_startup_joins_owned_registration_after_observer_drop() {
     let h = Harness::open().await;
     let request = h.request().await;
     let submitted = h.submitted(&request).await;
-    let run = h.start(&submitted, h.gated_worker(false)).unwrap();
+    let run = h.start(&submitted, h.gated_worker(false)).await.unwrap();
     let started = h.cancel_held_startup(&run, &submitted).await;
     let result = tokio::time::timeout(WAIT, run.wait()).await.unwrap();
     assert!(matches!(&result, Err(Error::Cancelled)), "{result:?}");
@@ -377,7 +379,7 @@ async fn cancel_startup_preserves_exit_23_after_observer_drop() {
     let h = Harness::open().await;
     let request = h.request().await;
     let submitted = h.submitted(&request).await;
-    let run = h.start(&submitted, h.gated_worker(true)).unwrap();
+    let run = h.start(&submitted, h.gated_worker(true)).await.unwrap();
     let started = h.cancel_held_startup(&run, &submitted).await;
     let error = tokio::time::timeout(WAIT, run.wait())
         .await

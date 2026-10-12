@@ -6,6 +6,7 @@ pub extern crate sea_orm;
 mod browser;
 mod changes;
 mod entities;
+mod file_lifecycle;
 pub mod items;
 pub mod jobs;
 mod offline;
@@ -15,5 +16,6 @@ mod repository;
 pub mod routes;
 
 pub use changes::{Changes, notify_changed};
+pub use file_lifecycle::lock_file_lifecycle;
 pub use offline::{OfflineCheck, OfflineFileCursor, OfflineReadyFile, OfflineReadyPage};
 pub use repository::{Store, StoreError};

@@ -1,6 +1,6 @@
 use super::{
     CHECKPOINT_BYTES, CHUNK_SIZE, DOWNLOAD_CONCURRENCY, FileError, FileRemote, FileResult,
-    FileStore, check_cancelled,
+    FileStore, FileUse, check_cancelled,
     disk::verify_file,
     layout::sync_parent,
     manifest::{ManifestFile, write_header},
@@ -43,7 +43,22 @@ pub struct Transfer {
 }
 
 impl Transfer {
+    /// Admit from a native blocking caller: shared use is acquired before Pending or spawn.
+    /// Async callers use ManagedFiles::download, which acquires on its existing worker.
     pub fn download(store: FileStore, remote: Arc<dyn FileRemote>, hash: &str) -> FileResult<Self> {
+        validate_hash(hash)?;
+        let file_use = store.acquire_use()?;
+        Self::download_with_use(store, remote, hash, file_use)
+    }
+
+    /// The caller must supply the guard obtained from this same store. Only ManagedFiles
+    /// and the blocking entry above perform this handoff; no caller-supplied cross-store permit.
+    pub(crate) fn download_with_use(
+        store: FileStore,
+        remote: Arc<dyn FileRemote>,
+        hash: &str,
+        file_use: FileUse,
+    ) -> FileResult<Self> {
         validate_hash(hash)?;
         let initial = TransferState {
             hash: hash.to_owned(),
@@ -62,6 +77,8 @@ impl Transfer {
             let runtime = tokio::runtime::Handle::current();
             let progress = sender.clone();
             let result = tokio::task::spawn_blocking(move || {
+                // Own the admission guard through all I/O, cancellation and checkpoint cleanup.
+                let _file_use = file_use;
                 use crate::diagnostics::{Observation, Operation, Outcome};
                 let observation = Observation::begin(Operation::FileTransfer);
                 let result =
@@ -132,6 +149,7 @@ async fn download(
     states: &watch::Sender<TransferState>,
 ) -> FileResult<PathBuf> {
     check_cancelled(stop)?;
+    // The original blocking closure owns the admission guard through this entire future.
     let _writer = store.writer()?;
     // Published content can recover offline, but only after checking every chunk and the root.
     if store.object_path(hash)?.try_exists()? {

@@ -6,6 +6,7 @@ use crate::{
     FileHost,
     mount::{MountHost, extension_process_identity},
 };
+use futures::FutureExt;
 use std::sync::Arc;
 use weft_mount_bridge::{self as wire, MountService};
 use weft_writeback::Phase;
@@ -112,7 +113,10 @@ impl Fixture {
         self.mount
             .inner
             .writeback
-            .snapshot(handle.handle_id.clone())
+            .snapshot(
+                handle.handle_id.clone(),
+                Arc::new(self.host.files().acquire_use().await.unwrap()),
+            )
             .unwrap()
             .wait()
             .await
@@ -242,4 +246,197 @@ async fn explicit_mtime_after_truncate_survives_last_close() {
     fixture.close_handle(&writer).await;
     assert_eq!(fixture.snapshot().await.attributes, explicit.attributes);
     fixture.finish().await;
+}
+
+fn release_probe(
+    fixture: &Fixture,
+    file: &weft_storage::items::ItemFile,
+) -> weft_core::files::FileResult<()> {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                fixture
+                    .mount
+                    .inner
+                    .files
+                    .try_release_exact(&weft_core::files::Manifest {
+                        hash: file.hash.clone(),
+                        size: file.size,
+                    })
+                    .map(drop)
+            })
+            .join()
+            .unwrap()
+    })
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dropped_mount_observer_keeps_one_operation_use_through_ordering_and_both_jobs() {
+    let fixture = Fixture::new().await;
+    let writer = fixture.open(wire::OpenMode::Write).await;
+    let dirty = fixture.journal(&writer).await;
+    release_probe(&fixture, &dirty.request.initial_file).unwrap();
+    let order = fixture.mount.inner.snapshots.lock().await;
+    let mut observation = Box::pin(fixture.mount.write(wire::WriteRequest {
+        handle: writer.clone(),
+        operation_id: id(),
+        offset: 0,
+        data: DATA.to_vec(),
+    }));
+    assert!(futures::poll!(&mut observation).is_pending());
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match release_probe(&fixture, &dirty.request.initial_file) {
+                Err(weft_core::files::FileError::Busy) => break,
+                Ok(()) => tokio::task::yield_now().await,
+                Err(error) => panic!("unexpected real release probe: {error}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    drop(observation);
+    assert!(matches!(
+        release_probe(&fixture, &dirty.request.initial_file),
+        Err(weft_core::files::FileError::Busy)
+    ));
+    drop(order);
+    // Observe the actual durable mutation before using the ordering gate to
+    // join its remaining snapshot. Acquisition wake order is not a test clock.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let observed = fixture.journal(&writer).await;
+            if observed.durable_revision == dirty.durable_revision + 1 {
+                break;
+            }
+            assert_eq!(observed.durable_revision, dirty.durable_revision);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let flushed = fixture.mount.flush(writer.clone()).await.unwrap();
+    assert_eq!(flushed.attributes.size, DATA.len() as u64);
+    let after = fixture.journal(&writer).await;
+    assert_eq!(after.durable_revision, dirty.durable_revision + 1);
+    release_probe(&fixture, &dirty.request.initial_file).unwrap();
+    fixture.close_handle(&writer).await;
+    fixture.finish().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn busy_close_keeps_dirty_journal_and_releases_the_original_lease() {
+    let fixture = Fixture::new().await;
+    let writer = fixture.open(wire::OpenMode::Write).await;
+    let dirty = fixture.journal(&writer).await;
+    let leases = fixture.mount.inner.active.stats().leases;
+    let manifest = weft_core::files::Manifest {
+        hash: dirty.request.initial_file.hash.clone(),
+        size: dirty.request.initial_file.size,
+    };
+    let exclusive = std::thread::scope(|scope| {
+        scope
+            .spawn(|| fixture.mount.inner.files.try_release_exact(&manifest))
+            .join()
+            .unwrap()
+    })
+    .unwrap();
+    let request = writer.clone();
+    let result = fixture
+        .mount
+        .inner
+        .owned(Some(writer.session.clone()), move |inner| {
+            async move { inner.close_handle(request).await }.boxed()
+        })
+        .await;
+    assert!(matches!(
+        result,
+        Err(crate::Error::Writeback(weft_writeback::Error::Busy))
+    ));
+    assert_eq!(fixture.mount.inner.active.stats().leases, leases - 1);
+    assert!(
+        fixture
+            .mount
+            .inner
+            .writer_for(
+                fixture.target.item.file_id,
+                fixture.target.native_incarnation,
+            )
+            .is_none()
+    );
+    drop(exclusive);
+    assert_eq!(fixture.journal(&writer).await, dirty); // No successful seal was fabricated.
+    assert!(matches!(
+        fixture.mount.inner.close_handle(writer).await,
+        Err(crate::Error::Writeback(weft_writeback::Error::Busy))
+    ));
+    assert!(
+        fixture
+            .mount
+            .detach(fixture.target.session.clone())
+            .await
+            .is_err()
+    );
+    assert!(fixture.host.close().await.is_err());
+    assert_eq!(fixture.mount.inner.active.stats().leases, 0);
+    assert!(fixture.mount.inner.cache.snapshot().closing);
+    assert!(fixture.mount.inner.handles.lock().unwrap().is_empty());
+    release_probe(&fixture, &dirty.request.initial_file).unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn closed_acquisition_still_joins_reader_and_full_mount_cleanup() {
+    let fixture = Fixture::new().await;
+    let reader = fixture.open(wire::OpenMode::Read).await;
+    let file = fixture.snapshot().await.entry.file.unwrap();
+    let leases = fixture.mount.inner.active.stats().leases;
+    assert!(fixture.mount.inner.cache.snapshot().pins > 0);
+    // Real acquisition failure; the existing local CacheReader remains open.
+    fixture.host.files().close().await.unwrap();
+    let request = reader.clone();
+    let result = fixture
+        .mount
+        .inner
+        .owned(Some(reader.session.clone()), move |inner| {
+            async move { inner.close_handle(request).await }.boxed()
+        })
+        .await;
+    assert!(matches!(result, Err(crate::Error::Closed)));
+    assert_eq!(fixture.mount.inner.cache.snapshot().pins, 0);
+    assert_eq!(fixture.mount.inner.active.stats().leases, leases - 1);
+    assert!(matches!(
+        fixture.mount.inner.close_handle(reader).await,
+        Err(crate::Error::Closed)
+    ));
+    // A repeated Closed acquisition during drain must still close every lane.
+    assert!(
+        fixture
+            .mount
+            .detach(fixture.target.session.clone())
+            .await
+            .is_err()
+    );
+    assert!(fixture.host.close().await.is_err());
+    assert!(fixture.mount.inner.handles.lock().unwrap().is_empty());
+    assert_eq!(fixture.mount.inner.active.stats().leases, 0);
+    assert!(fixture.mount.inner.cache.snapshot().closing);
+    // Only the real file lock is probed; no remove or product release is invoked.
+    let manifest = weft_core::files::Manifest {
+        hash: file.hash,
+        size: file.size,
+    };
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                fixture
+                    .mount
+                    .inner
+                    .files
+                    .try_release_exact(&manifest)
+                    .map(drop)
+            })
+            .join()
+            .unwrap()
+    })
+    .unwrap();
 }

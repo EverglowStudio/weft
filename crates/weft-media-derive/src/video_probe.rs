@@ -1,7 +1,7 @@
 use crate::{
     ARTIFACT, CasSource, Error, MAX_REQUEST_BYTES, MAX_SOURCE_BYTES, PLUGIN_ID, Result,
     ToolIdentity, VideoSourceInfo, WorkerConfig,
-    run::{RUNNING, combine, finish_worker},
+    run::{RUNNING, checked_file_use, combine, finish_worker},
 };
 use futures::{
     FutureExt,
@@ -9,6 +9,7 @@ use futures::{
 };
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, time::Duration};
+use weft_core::files::FileUse;
 use weft_plugin_host::{Attempt, Endpoint, Executable, Host, PluginHandle, Registration};
 use weft_plugin_sdk::{CancellationToken, ErrorCode, ResolveRequest, Target};
 
@@ -38,11 +39,13 @@ impl VideoProbeRun {
 /// Inspect immutable CAS video streams in the independent P05 media worker.
 /// Shares start/start_image's single permit; does not submit P12 or write CAS.
 /// Source version must equal its content hash, and tools must be Ffmpeg identities.
+/// file_use must come from config.cas_root via the existing ManagedFiles queue.
 pub fn start_video_probe(
     source: CasSource,
     tools: ToolIdentity,
     config: WorkerConfig,
     executable: PathBuf,
+    file_use: FileUse,
 ) -> Result<VideoProbeRun> {
     let request = ProbeRequest { source, tools };
     request.canonical()?;
@@ -58,9 +61,13 @@ pub fn start_video_probe(
     let cancel = CancellationToken::new();
     let stop = cancel.clone();
     let task = tokio::spawn(async move {
+        // Acquired from config.cas_root before admission; observer drop cannot
+        // release it before registration/resolve/cleanup and actual worker reap.
         let _permit = permit;
+        let (_file_use, inherited_fd) = checked_file_use(file_use, config.cas_root.clone()).await?;
         let host = Host::new();
         let mut program = Executable::new(executable);
+        program.inherited_fd = Some(inherited_fd);
         program
             .env
             .insert("WEFT_MEDIA_DERIVE_CONFIG".into(), encoded.into());

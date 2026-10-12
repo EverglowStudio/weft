@@ -28,7 +28,19 @@ impl FileStore {
 
     // Retain the lock file: unlinking it would allow processes to lock different inodes.
     pub(super) fn writer(&self) -> FileResult<File> {
-        let path = self.root.join("writer.lock");
+        let file = self.open_lock("writer.lock")?;
+        lock_result(file.try_lock())?;
+        Ok(file)
+    }
+
+    // Every acquisition opens a distinct description. Never upgrade a shared descriptor or
+    // unlink either lock name: clones, independent stores and processes use the same inode.
+    pub(super) fn open_use_lock(&self) -> FileResult<File> {
+        self.open_lock("use.lock")
+    }
+
+    fn open_lock(&self, name: &str) -> FileResult<File> {
+        let path = self.root.join(name);
         regular_or_missing(&path)?;
         let file = OpenOptions::new()
             .read(true)
@@ -36,11 +48,10 @@ impl FileStore {
             .create(true)
             .truncate(false)
             .open(path)?;
-        match file.try_lock() {
-            Ok(()) => Ok(file),
-            Err(fs::TryLockError::WouldBlock) => Err(FileError::Busy),
-            Err(fs::TryLockError::Error(error)) => Err(error.into()),
+        if !file.metadata()?.is_file() {
+            return Err(FileError::Invalid("non-regular lock file"));
         }
+        Ok(file)
     }
 
     /// Create only the explicit destination's parents, flushing every new directory entry.
@@ -67,6 +78,14 @@ impl FileStore {
             .create_new(true)
             .open(&path)?;
         Ok(StagedFile { file, path })
+    }
+}
+
+pub(super) fn lock_result(result: Result<(), fs::TryLockError>) -> FileResult<()> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(fs::TryLockError::WouldBlock) => Err(FileError::Busy),
+        Err(fs::TryLockError::Error(error)) => Err(error.into()),
     }
 }
 

@@ -128,7 +128,10 @@ async fn workload(
     let full = ObservedRemote::new(endpoint.files.clone(), 0, false, Default::default());
     resources.track(full.counters.clone());
     let full_path = timed(phases, "full_download", async {
-        let transfer = full_owner.files()?.download(full.clone(), &manifest.hash)?;
+        let transfer = full_owner
+            .files()?
+            .download(full.clone(), &manifest.hash)
+            .await?;
         let states = transfer.states();
         let path = transfer.wait().await?;
         let state = states.borrow();
@@ -162,7 +165,8 @@ async fn workload(
     let (transfer, states) = timed(phases, "cancel_prefix_ready", async {
         let transfer = cancel_owner
             .files()?
-            .download(interrupted.clone(), &manifest.hash)?;
+            .download(interrupted.clone(), &manifest.hash)
+            .await?;
         let mut states = transfer.states();
         tokio::time::timeout(WAIT, async {
             interrupted.gate_entered.cancelled().await;
@@ -254,7 +258,8 @@ async fn workload(
     let resumed_path = timed(phases, "resume_download", async {
         let transfer = resume_owner
             .files()?
-            .download(resumed.clone(), &manifest.hash)?;
+            .download(resumed.clone(), &manifest.hash)
+            .await?;
         let states = transfer.states();
         let path = transfer.wait().await?;
         let state = states.borrow();

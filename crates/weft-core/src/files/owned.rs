@@ -1,5 +1,6 @@
 use super::{
-    CHUNK_SIZE, FileError, FileResult, FileStore, MAX_FILE_SIZE, Manifest, check_cancelled,
+    CHUNK_SIZE, FileError, FileResult, FileStore, FileUse, MAX_FILE_SIZE, Manifest,
+    check_cancelled,
     disk::check_source,
     layout::{StagedFile, ensure_directory, regular_or_missing, sync_parent},
     manifest::{ManifestFile, ManifestWriter, write_header},
@@ -28,6 +29,8 @@ pub struct OwnedFileWriter {
     written: u64,
     failed: bool,
     lifetime: CancellationToken,
+    // Last to drop, after private scratch cleanup and descriptor close.
+    file_use: FileUse,
 }
 
 /// A stopped, synced candidate made only by OwnedFileWriter. This is neither
@@ -43,6 +46,7 @@ pub struct OwnedFile {
     table: StagedFile,
     summary: Manifest,
     lifetime: CancellationToken,
+    _file_use: FileUse,
 }
 
 impl OwnedFile {
@@ -139,6 +143,7 @@ impl OwnedFileWriter {
             table: self.table,
             summary,
             lifetime: self.lifetime,
+            _file_use: self.file_use,
         })
     }
 }
@@ -157,6 +162,7 @@ impl FileStore {
         if size > MAX_FILE_SIZE {
             return Err(FileError::Invalid("source type or size out of bounds"));
         }
+        let file_use = self.acquire_use()?;
         let path = recovery_path(path.as_ref())?;
         if path.starts_with(self.root.as_ref())
             && path.parent() != Some(self.root.join("staging").as_path())
@@ -190,6 +196,7 @@ impl FileStore {
             written: 0,
             failed: false,
             lifetime: CancellationToken::new(),
+            file_use,
         })
     }
 
@@ -197,6 +204,7 @@ impl FileStore {
     /// any queued seal have joined. The caller then removes its raw recovery name
     /// and releases its reservation. This is targeted scratch cleanup, not CAS GC.
     pub fn discard_owned_file(&self, recovery: impl AsRef<Path>) -> FileResult<()> {
+        let _file_use = self.acquire_use()?;
         let recovery = recovery_path(recovery.as_ref())?;
         let mut removed = false;
         for kind in ["data", "manifest"] {

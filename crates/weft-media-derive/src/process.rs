@@ -4,7 +4,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
     io::{Read, Write},
-    os::unix::process::CommandExt,
+    os::{
+        fd::{AsFd, AsRawFd},
+        unix::process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Stdio},
     sync::{
@@ -48,19 +51,22 @@ impl ToolPaths {
 /// build-configuration output. Call on a native blocking worker, before admission.
 /// A configured but unavailable tool is an error; absent families stay absent.
 pub fn inspect_tools(paths: &ToolPaths) -> Result<ToolIdentities> {
-    let stop = Stop::standalone(Duration::from_secs(60));
+    inspect_tools_using(paths, &Stop::standalone(Duration::from_secs(60)))
+}
+
+pub(crate) fn inspect_tools_using(paths: &ToolPaths, stop: &Stop) -> Result<ToolIdentities> {
     let video = if paths.ffmpeg.is_some() || paths.ffprobe.is_some() {
         Some(ToolIdentity::Ffmpeg {
-            ffmpeg: fingerprint(paths, "ffmpeg", &stop)?,
-            ffprobe: fingerprint(paths, "ffprobe", &stop)?,
+            ffmpeg: fingerprint(paths, "ffmpeg", stop)?,
+            ffprobe: fingerprint(paths, "ffprobe", stop)?,
         })
     } else {
         None
     };
     let image = if paths.vips.is_some() || paths.vipsheader.is_some() {
         Some(ToolIdentity::Vips {
-            vips: fingerprint(paths, "vips", &stop)?,
-            vipsheader: fingerprint(paths, "vipsheader", &stop)?,
+            vips: fingerprint(paths, "vips", stop)?,
+            vipsheader: fingerprint(paths, "vipsheader", stop)?,
         })
     } else {
         None
@@ -270,10 +276,12 @@ fn run_with<T: Send>(
     } else {
         768 * 1024 * 1024
     };
-    // SAFETY: This post-fork closure captures no references, allocates nothing,
+    if let Some(file_use) = &stop.file_use {
+        inherit_file_use(&mut command, file_use)?;
+    }
+    // SAFETY: This post-fork closure captures only integers, allocates nothing,
     // takes no locks and calls only the inspected nix setrlimit syscall wrapper.
-    // from_raw_os_error stores the integer errno without allocating. No Rust
-    // application/allocator state is used between fork and exec.
+    // from_raw_os_error stores the integer errno without allocating.
     unsafe {
         command.pre_exec(move || {
             for (resource, value) in [
@@ -289,6 +297,8 @@ fn run_with<T: Send>(
         });
     }
     let mut child = Reap(command.spawn()?);
+    // The actual child and Stop now own the protection; release Command's dup.
+    drop(command);
     let stdout = child.0.stdout.take().ok_or(Error::Worker)?;
     let stderr = child.0.stderr.take().ok_or(Error::Worker)?;
     if let Some(directory) = &directory {
@@ -424,6 +434,29 @@ fn run_with<T: Send>(
         }
     }
     result
+}
+
+/// Duplicate the same FileUse open description before fork. The Command owns
+/// the CLOEXEC duplicate until spawn returns; the child alone clears that flag.
+/// Neither parent nor child changes the lock mode or explicitly unlocks it.
+fn inherit_file_use(command: &mut Command, file_use: &weft_core::files::FileUse) -> Result<()> {
+    let inherited = file_use.as_fd().try_clone_to_owned()?;
+    // SAFETY: OwnedFd keeps this descriptor valid even if the original guard is
+    // dropped before spawn. After fork this closure only borrows its integer fd
+    // and calls fcntl/errno; it allocates nothing and takes no Rust locks.
+    unsafe {
+        command.pre_exec(move || {
+            let fd = inherited.as_raw_fd();
+            let flags = nix::libc::fcntl(fd, nix::libc::F_GETFD);
+            if flags == -1
+                || nix::libc::fcntl(fd, nix::libc::F_SETFD, flags & !nix::libc::FD_CLOEXEC) == -1
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok(())
 }
 
 fn capture(mut input: impl Read, limit: usize, overflow: &AtomicBool) -> Result<Vec<u8>> {
@@ -629,3 +662,7 @@ mod tests {
         File::open(&lock_path).unwrap().try_lock().unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "process_use_tests.rs"]
+mod use_tests;

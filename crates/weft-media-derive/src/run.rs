@@ -6,8 +6,14 @@ use futures::{
     FutureExt,
     future::{BoxFuture, Shared},
 };
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    os::fd::{AsFd, OwnedFd},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::sync::Semaphore;
+use weft_core::files::FileUse;
 use weft_ingest::{
     CompletedJobReceipt, IngestRuntime, JobRecord, JobSnapshot, JobState, SubmitJob,
 };
@@ -18,6 +24,21 @@ use weft_storage::items::ItemFile;
 /// Fixed media-worker concurrency in one native host. Pending work remains in
 /// P12; this helper has no second scheduler, waiting queue or retry policy.
 pub(crate) static RUNNING: Semaphore = Semaphore::const_new(1);
+
+// Original owned callers await this blocking check before any P12/Host work.
+// The same admission guard survives the check; only its OFD is duplicated for exec.
+pub(crate) async fn checked_file_use(
+    file_use: FileUse,
+    cas_root: PathBuf,
+) -> Result<(FileUse, OwnedFd)> {
+    tokio::task::spawn_blocking(move || {
+        FileUse::validate_descriptor(&cas_root, file_use.as_fd())?;
+        let inherited = file_use.as_fd().try_clone_to_owned()?;
+        Ok((file_use, inherited))
+    })
+    .await
+    .map_err(|_| Error::Worker)?
+}
 
 #[derive(Clone, Debug)]
 pub struct ReadyDerivation {
@@ -77,37 +98,47 @@ impl DerivationRun {
 /// Own one independent plugin process through P12 and the additional media
 /// cleanup barrier. Dropping the observer detaches, matching P12 RunHandle.
 /// Keep/await this handle before closing shared ManagedFiles or Store.
+/// Supply a use guard from config.cas_root acquired through the caller's existing
+/// ManagedFiles queue before calling start. It is consumed even on admission failure.
 pub fn start(
     runtime: Arc<IngestRuntime>,
     submitted: SubmitJob,
     config: WorkerConfig,
     executable: PathBuf,
+    file_use: FileUse,
 ) -> Result<DerivationRun> {
-    start_mode(runtime, submitted, config, executable, false, false)
+    start_mode(
+        runtime, submitted, config, executable, file_use, false, false,
+    )
 }
 
 /// Run Thumbnail/Tile with real source and published-PNG facts, including reuse.
-/// Shares start's one RUNNING permit and owned provider/ingest cleanup barrier.
+/// Shares start's one RUNNING permit, same-CAS guard and owned cleanup barrier.
 pub fn start_image(
     runtime: Arc<IngestRuntime>,
     submitted: SubmitJob,
     config: WorkerConfig,
     executable: PathBuf,
+    file_use: FileUse,
 ) -> Result<DerivationRun> {
-    start_mode(runtime, submitted, config, executable, true, false)
+    start_mode(
+        runtime, submitted, config, executable, file_use, true, false,
+    )
 }
 
 /// Interactive image work: cancellation drains and pauses its exact P12 attempt
 /// instead of permanently cancelling the deterministic publication JobKey.
 /// A later explicit start may resume that same job. This does not revive an
 /// already Cancelled job, retry automatically or discard real cleanup failures.
+/// file_use has the same config.cas_root precondition as start.
 pub fn start_image_attempt(
     runtime: Arc<IngestRuntime>,
     submitted: SubmitJob,
     config: WorkerConfig,
     executable: PathBuf,
+    file_use: FileUse,
 ) -> Result<DerivationRun> {
-    start_mode(runtime, submitted, config, executable, true, true)
+    start_mode(runtime, submitted, config, executable, file_use, true, true)
 }
 
 fn start_mode(
@@ -115,6 +146,7 @@ fn start_mode(
     submitted: SubmitJob,
     config: WorkerConfig,
     executable: PathBuf,
+    file_use: FileUse,
     image: bool,
     pause_attempt: bool,
 ) -> Result<DerivationRun> {
@@ -142,7 +174,10 @@ fn start_mode(
     let progress = crate::progress::State::new(submitted.key.clone());
     let observed = progress.clone();
     let task = tokio::spawn(async move {
+        // The caller acquired this from config.cas_root before admission. Keep
+        // it in the original owned task through P12 and actual worker reap.
         let _permit = permit;
+        let (_file_use, inherited_fd) = checked_file_use(file_use, config.cas_root.clone()).await?;
         let mut submitted_job = false;
         let mut cancelled_job = false;
         // Ordinary start retains its no-worker Completed/compacted fast path.
@@ -167,6 +202,7 @@ fn start_mode(
         };
         let host = Host::new();
         let mut program = Executable::new(executable);
+        program.inherited_fd = Some(inherited_fd);
         program
             .env
             .insert("WEFT_MEDIA_DERIVE_CONFIG".into(), encoded.into());

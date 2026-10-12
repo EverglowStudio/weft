@@ -550,6 +550,9 @@ impl Store {
 
     /// Caller owns the transaction and must roll it back on any error. The returned
     /// change is durable only after that transaction commits; selection/source are preserved.
+    /// The caller acquires lock_file_lifecycle before any domain SQL lock and
+    /// owns rollback on error. This borrowed path only takes the Item-space lock;
+    /// it must not acquire the lifecycle fence after an external job/catalog lock.
     pub async fn item_record_file_fact_in_transaction(
         &self,
         tx: &DatabaseTransaction,
@@ -833,7 +836,7 @@ fn status_name(status: LocalFileStatus) -> &'static str {
         LocalFileStatus::Failed => "failed",
     }
 }
-fn local_state(row: local_file::Model) -> ItemResult<LocalFileState> {
+pub(super) fn local_state(row: local_file::Model) -> ItemResult<LocalFileState> {
     let status = match row.status.as_str() {
         "missing" => LocalFileStatus::Missing,
         "downloading" => LocalFileStatus::Downloading,

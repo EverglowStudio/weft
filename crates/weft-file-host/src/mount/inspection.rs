@@ -32,6 +32,7 @@ impl Inner {
         // Write/truncate/last-writer close and explicit recovery use this same
         // gate. In particular, close cannot remove its handle here and leave us
         // sampling the old catalog while its real P15 seal is still in flight.
+        let file_use = self.acquire_writeback_use().await?;
         let _order = self.snapshots.lock().await;
         let row = self
             .catalog
@@ -58,7 +59,7 @@ impl Inner {
         if let Some(writer) = self.writer_for(entry.file_id.0, entry.native_incarnation) {
             let status = self
                 .writeback
-                .snapshot(writer.request().session_id.clone())?
+                .snapshot(writer.request().session_id.clone(), file_use.clone())?
                 .wait()
                 .await?;
             if status.request != *writer.request()

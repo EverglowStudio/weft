@@ -230,6 +230,7 @@ impl Fixture {
         actual: &wire::ActualCallback,
     ) -> wire::CallbackDelivery {
         let inner = &self.mount.inner;
+        let file_use = inner.acquire_writeback_use().await.unwrap();
         let mut order = inner.snapshots.lock().await;
         let result = inner
             .catalog
@@ -241,7 +242,7 @@ impl Fixture {
             .await
             .unwrap();
         inner
-            .callback_delivery(actual, result, &mut order)
+            .callback_delivery(actual, result, &mut order, &file_use)
             .await
             .unwrap()
     }
@@ -704,6 +705,7 @@ async fn two_reply_ids_share_the_step_without_holding_data_gate_across_native_co
         let inner = inner.clone();
         let tasks = inner.callbacks.tasks.clone();
         tasks.spawn(async move {
+            let file_use = inner.acquire_writeback_use().await.unwrap();
             let _turn = inner.callbacks.turn.lock().await;
             let order = inner.snapshots.clone().lock_owned().await;
             let result = inner
@@ -716,7 +718,7 @@ async fn two_reply_ids_share_the_step_without_holding_data_gate_across_native_co
                 .await
                 .map_err(weft_mount_publisher::Error::from);
             let result = inner
-                .reply_callback(slot.clone(), receive, order, result)
+                .reply_callback(slot.clone(), receive, order, result, file_use.clone())
                 .await
                 .map_err(crate::Error::from);
             slot.done.send_replace(Some(result));

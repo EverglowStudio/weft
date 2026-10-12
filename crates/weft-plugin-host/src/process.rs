@@ -3,7 +3,10 @@ use connectrpc::client::CallOptions;
 use std::{
     collections::{BTreeMap, HashMap},
     ffi::OsString,
-    os::unix::fs::PermissionsExt,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::fs::PermissionsExt,
+    },
     path::PathBuf,
     process::{ExitStatus, Stdio},
     sync::{Arc, Mutex, OnceLock},
@@ -23,32 +26,68 @@ pub(crate) const CONTROL_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_REGISTERED: usize = 64;
 
 /// Environment inheritance is deliberately explicit. The host always sets
-/// WEFT_PLUGIN_SOCKET and WEFT_PLUGIN_PROTOCOL_VERSION after these entries.
-#[derive(Clone)]
+/// WEFT_PLUGIN_SOCKET, WEFT_PLUGIN_PROTOCOL_VERSION and its descriptor locator
+/// after these entries. Registration owns the optional native descriptor.
 pub struct Executable {
     pub path: PathBuf,
     pub args: Vec<OsString>,
     pub env: BTreeMap<OsString, OsString>,
     pub cwd: Option<PathBuf>,
+    /// A CLOEXEC descriptor above stdio, consumed by the original spawn. The child
+    /// receives the same open file description; stdin/stdout/stderr stay unchanged.
+    pub inherited_fd: Option<OwnedFd>,
 }
 impl Executable {
+    pub const INHERITED_FD_ENV: &'static str = "WEFT_PLUGIN_INHERITED_FD";
+
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
             args: Vec::new(),
             env: BTreeMap::new(),
             cwd: None,
+            inherited_fd: None,
         }
     }
+
+    /// Consume the descriptor actually inherited from P05, then make later exec
+    /// inheritance explicit again. A locator without a live inherited fd is rejected.
+    ///
+    /// # Safety
+    /// Call exactly once in the freshly exec'd worker, before creating other fd
+    /// owners. The locator must come from P05 and no Rust owner may already own
+    /// that descriptor. This transfers its unique ownership into the returned fd.
+    pub unsafe fn take_inherited_fd() -> std::io::Result<OwnedFd> {
+        let raw: i32 = std::env::var(Self::INHERITED_FD_ENV)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .filter(|raw| *raw > 2)
+            .ok_or_else(|| std::io::Error::other("missing P05 inherited descriptor"))?;
+        // SAFETY: scalar fcntl checks liveness; ownership is established by the
+        // entry-point contract above, not inferred from an arbitrary integer.
+        let flags = unsafe { nix::libc::fcntl(raw, nix::libc::F_GETFD) };
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if flags & nix::libc::FD_CLOEXEC != 0 {
+            return Err(std::io::Error::other("descriptor was not inherited by P05"));
+        }
+        // SAFETY: the fresh entry point transfers this descriptor exactly once.
+        let descriptor = unsafe { OwnedFd::from_raw_fd(raw) };
+        // SAFETY: the local OwnedFd keeps raw valid. This changes only this child's
+        // descriptor flag, never the shared OFD lock or a descriptor in the parent.
+        if unsafe { nix::libc::fcntl(raw, nix::libc::F_SETFD, flags | nix::libc::FD_CLOEXEC) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(descriptor)
+    }
 }
-#[derive(Clone)]
 pub enum Endpoint {
     Executable(Executable),
     /// An explicitly managed development server. The host closes its own calls
     /// and connection, but neither kills nor sends Shutdown to this process.
     DevelopmentSocket(PathBuf),
 }
-#[derive(Clone)]
 pub struct Registration {
     pub plugin_id: String,
     pub artifact: String,
@@ -343,13 +382,13 @@ async fn handshake(
 
 async fn supervise(
     runtime: Arc<Runtime>,
-    registration: Registration,
+    mut registration: Registration,
     ready: oneshot::Sender<Result<(), Error>>,
     done: watch::Sender<Option<Result<ExitReport, Error>>>,
 ) {
     let mut child = None;
     let mut directory = None;
-    let prepared = prepare(&registration, &mut child, &mut directory);
+    let prepared = prepare(&mut registration, &mut child, &mut directory);
     let startup = match prepared {
         Err(error) => Err(error),
         Ok(path) => tokio::select! {
@@ -379,6 +418,9 @@ async fn supervise(
     // Calls cancel their exact leases before transport and process cleanup.
     runtime.tracker.wait().await;
     let result = reap(&runtime, &mut child, status, registration.shutdown_timeout).await;
+    // Failed preparation may still own an unconsumed descriptor. Close it before
+    // publishing the terminal result, including while Host/PluginHandle stay alive.
+    drop(registration);
     // Releasing the final transport handle closes Connect's bounded worker.
     runtime.client.lock().expect("plugin transport lock").take();
     if let Err(error) = &result {
@@ -406,11 +448,11 @@ async fn supervise(
 }
 
 fn prepare(
-    registration: &Registration,
+    registration: &mut Registration,
     child: &mut Option<Child>,
     directory: &mut Option<tempfile::TempDir>,
 ) -> Result<PathBuf, Error> {
-    match &registration.endpoint {
+    match &mut registration.endpoint {
         Endpoint::DevelopmentSocket(path) => Ok(path.clone()),
         Endpoint::Executable(executable) => {
             let dir = tempfile::Builder::new()
@@ -423,6 +465,7 @@ fn prepare(
                 .args(&executable.args)
                 .env_clear()
                 .envs(&executable.env)
+                .env_remove(Executable::INHERITED_FD_ENV)
                 .env("WEFT_PLUGIN_SOCKET", &path)
                 .env("WEFT_PLUGIN_PROTOCOL_VERSION", PROTOCOL_VERSION.to_string())
                 .stdin(Stdio::null())
@@ -432,7 +475,41 @@ fn prepare(
             if let Some(cwd) = &executable.cwd {
                 command.current_dir(cwd);
             }
+            if let Some(inherited) = executable.inherited_fd.take() {
+                let raw = inherited.as_raw_fd();
+                // SAFETY: OwnedFd owns raw. Require CLOEXEC at the parent boundary
+                // so unrelated concurrent execs cannot inherit this capability.
+                let flags = unsafe { nix::libc::fcntl(raw, nix::libc::F_GETFD) };
+                if raw <= 2 || flags < 0 || flags & nix::libc::FD_CLOEXEC == 0 {
+                    return Err(Error::Invalid(
+                        "inherited descriptor must be CLOEXEC and above stdio",
+                    ));
+                }
+                command.env(Executable::INHERITED_FD_ENV, raw.to_string());
+                // SAFETY: the closure owns the descriptor before fork and only
+                // calls fcntl/errno after fork. No allocation, mutex or lock-mode
+                // change occurs. Only this child's CLOEXEC flag is cleared.
+                unsafe {
+                    command.pre_exec(move || {
+                        let raw = inherited.as_raw_fd();
+                        let flags = nix::libc::fcntl(raw, nix::libc::F_GETFD);
+                        if flags < 0
+                            || nix::libc::fcntl(
+                                raw,
+                                nix::libc::F_SETFD,
+                                flags & !nix::libc::FD_CLOEXEC,
+                            ) < 0
+                        {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+            }
             *child = Some(command.spawn()?);
+            // The exec'd child now holds the descriptor; do not retain a parent
+            // duplicate in the supervisor or in a completed registration.
+            drop(command);
             *directory = Some(dir);
             Ok(path)
         }

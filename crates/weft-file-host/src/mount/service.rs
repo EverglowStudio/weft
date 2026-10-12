@@ -7,6 +7,7 @@ use std::{
     path::PathBuf,
     sync::Arc,
 };
+use weft_core::files::FileUse;
 use weft_mount_bridge::{self as wire, MountFuture, MountService};
 use weft_mount_catalog as catalog;
 
@@ -57,8 +58,12 @@ impl MountHost {
 }
 
 impl Inner {
-    async fn info(&self, session: wire::MountSession) -> Result<wire::MountInfo> {
-        let root = self.root_snapshot(false).await?;
+    async fn info(
+        &self,
+        session: wire::MountSession,
+        file_use: &Arc<FileUse>,
+    ) -> Result<wire::MountInfo> {
+        let root = self.root_snapshot(false, file_use).await?;
         let path = self.root.clone();
         let statistics = tokio::task::spawn_blocking(move || process::statistics(&path)).await??;
         Ok(wire::MountInfo {
@@ -70,7 +75,11 @@ impl Inner {
         })
     }
 
-    async fn root_snapshot(&self, native_delivery: bool) -> Result<wire::Snapshot> {
+    async fn root_snapshot(
+        &self,
+        native_delivery: bool,
+        file_use: &Arc<FileUse>,
+    ) -> Result<wire::Snapshot> {
         if native_delivery {
             let admission = self.admission.lock().expect("mount admission");
             if admission
@@ -93,7 +102,7 @@ impl Inner {
             }
         }
         let mut snapshot = self
-            .snapshot(catalog::OccurrenceId::ROOT.0, &mut order)
+            .snapshot(catalog::OccurrenceId::ROOT.0, &mut order, file_use)
             .await?;
         if native_delivery {
             snapshot.retain_id = Some(self.retain_item(root)?);
@@ -108,6 +117,7 @@ impl Inner {
         if request.mount_id != self.options.catalog.mount_id {
             return Err(Error::Conflict);
         }
+        let file_use = self.acquire_writeback_use().await?;
         let _lifecycle = self.lifecycle.lock().await;
         let existing = {
             let admission = self.admission.lock().expect("mount admission");
@@ -120,7 +130,7 @@ impl Inner {
             }
         };
         if let Some(session) = existing {
-            return self.info(session).await;
+            return self.info(session, &file_use).await;
         }
         let identity = request.process.clone();
         let watcher =
@@ -173,13 +183,14 @@ impl Inner {
                 }
             }
         });
-        self.info(session).await
+        self.info(session, &file_use).await
     }
 
     async fn attach(self: Arc<Self>, request: wire::AttachRequest) -> Result<wire::MountInfo> {
         if request.mount_id != self.options.catalog.mount_id {
             return Err(Error::Conflict);
         }
+        let file_use = self.acquire_writeback_use().await?;
         let _lifecycle = self.lifecycle.lock().await;
         if self
             .preparing_unmount
@@ -217,7 +228,7 @@ impl Inner {
             }
             self.wake.notify_one();
         }
-        self.info(session).await
+        self.info(session, &file_use).await
     }
 
     async fn empty_file(&self) -> Result<weft_storage::items::ItemFile> {
@@ -260,7 +271,8 @@ impl MountService for MountHost {
                 if mount_id != inner.options.catalog.mount_id {
                     return Err(Error::Conflict);
                 }
-                inner.root_snapshot(true).await
+                let file_use = inner.acquire_writeback_use().await?;
+                inner.root_snapshot(true, &file_use).await
             }
             .boxed()
         })
@@ -332,9 +344,14 @@ impl MountService for MountHost {
     fn synchronize(&self, session: wire::MountSession) -> MountFuture<'_, ()> {
         call(self.inner.clone(), Some(session), |inner| {
             async move {
+                let file_use = inner.acquire_writeback_use().await?;
                 let _order = inner.snapshots.lock().await;
                 // Inspection is queued behind every accepted P15 durable mutation.
-                inner.writeback.list(String::new(), 1)?.wait().await?;
+                inner
+                    .writeback
+                    .list(String::new(), 1, file_use.clone())?
+                    .wait()
+                    .await?;
                 Ok(())
             }
             .boxed()
@@ -354,6 +371,7 @@ impl MountService for MountHost {
     fn lookup(&self, request: wire::LookupRequest) -> MountFuture<'_, wire::Snapshot> {
         call(self.inner.clone(), Some(request.session), move |inner| {
             async move {
+                let file_use = inner.acquire_writeback_use().await?;
                 let mut order = inner.snapshots.lock().await;
                 let entry = inner
                     .catalog
@@ -365,7 +383,7 @@ impl MountService for MountHost {
                     .await?;
                 let id = entry.occurrence_id.0;
                 let mut snapshot = inner
-                    .snapshot_at(id, entry.native_incarnation, &mut order)
+                    .snapshot_at(id, entry.native_incarnation, &mut order, &file_use)
                     .await?;
                 snapshot.retain_id = Some(inner.retain_item(entry)?);
                 Ok(snapshot)
@@ -377,9 +395,12 @@ impl MountService for MountHost {
     fn get(&self, request: wire::ItemRequest) -> MountFuture<'_, wire::Snapshot> {
         call(self.inner.clone(), Some(request.session.clone()), |inner| {
             async move {
+                let file_use = inner.acquire_writeback_use().await?;
                 let mut order = inner.snapshots.lock().await;
                 let observed = inner.native_attributes(&request).await?;
-                inner.convert_snapshot(observed, &mut order).await
+                inner
+                    .convert_snapshot(observed, &mut order, &file_use)
+                    .await
             }
             .boxed()
         })
@@ -388,6 +409,7 @@ impl MountService for MountHost {
     fn page(&self, request: wire::PageRequest) -> MountFuture<'_, wire::DirectoryPage> {
         call(self.inner.clone(), Some(request.session), move |inner| {
             async move {
+                let file_use = inner.acquire_writeback_use().await?;
                 let mut order = inner.snapshots.lock().await;
                 let page = inner
                     .catalog
@@ -407,6 +429,7 @@ impl MountService for MountHost {
                                 entry.occurrence_id.0,
                                 entry.native_incarnation,
                                 &mut order,
+                                &file_use,
                             )
                             .await?,
                     );
@@ -444,11 +467,17 @@ impl MountService for MountHost {
             Some(request.target.session.clone()),
             |inner| {
                 async move {
+                    let file_use = inner.acquire_writeback_use().await?;
                     let mut order = inner.snapshots.lock().await;
                     inner.checked(&request.target).await?;
                     if let Some(size) = request.update.size {
                         inner
-                            .resize(&request.target, request.operation_id.clone(), size)
+                            .resize(
+                                &request.target,
+                                request.operation_id.clone(),
+                                size,
+                                &file_use,
+                            )
                             .await?;
                     }
                     let result = inner
@@ -470,6 +499,7 @@ impl MountService for MountHost {
                             request.target.item.occurrence_id,
                             request.target.native_incarnation,
                             &mut order,
+                            &file_use,
                         )
                         .await
                 }
@@ -523,6 +553,7 @@ impl MountService for MountHost {
             Some(request.target.session.clone()),
             |inner| {
                 async move {
+                    let file_use = inner.acquire_writeback_use().await?;
                     let mut order = inner.snapshots.lock().await;
                     inner.checked(&request.target).await?;
                     let result = inner
@@ -549,6 +580,7 @@ impl MountService for MountHost {
                             request.target.item.occurrence_id,
                             request.target.native_incarnation,
                             &mut order,
+                            &file_use,
                         )
                         .await
                 }
@@ -603,6 +635,7 @@ impl MountService for MountHost {
     fn create(&self, request: wire::CreateRequest) -> MountFuture<'_, wire::MutationResult> {
         call(self.inner.clone(), Some(request.session), move |inner| {
             async move {
+                let file_use = inner.acquire_writeback_use().await?;
                 let mut order = inner.snapshots.lock().await;
                 if request.attributes.size.is_some_and(|size| size != 0) {
                     return Err(Error::Invalid("creation requires empty bytes"));
@@ -631,7 +664,14 @@ impl MountService for MountHost {
                     .map_err(Error::from);
                 let receipt = Error::combine(result, refresh(&inner.owner).await)?;
                 inner
-                    .mutation(receipt.entry, request.parent, None, None, &mut order)
+                    .mutation(
+                        receipt.entry,
+                        request.parent,
+                        None,
+                        None,
+                        &mut order,
+                        &file_use,
+                    )
                     .await
             }
             .boxed()
@@ -641,6 +681,7 @@ impl MountService for MountHost {
     fn rename(&self, request: wire::RenameRequest) -> MountFuture<'_, wire::MutationResult> {
         call(self.inner.clone(), Some(request.session), move |inner| {
             async move {
+                let file_use = inner.acquire_writeback_use().await?;
                 let mut order = inner.snapshots.lock().await;
                 let old = inner
                     .catalog
@@ -686,6 +727,7 @@ impl MountService for MountHost {
                         Some(destination),
                         over,
                         &mut order,
+                        &file_use,
                     )
                     .await
             }
@@ -696,6 +738,7 @@ impl MountService for MountHost {
     fn remove(&self, request: wire::RemoveRequest) -> MountFuture<'_, wire::MutationResult> {
         call(self.inner.clone(), Some(request.session), |inner| {
             async move {
+                let file_use = inner.acquire_writeback_use().await?;
                 let mut order = inner.snapshots.lock().await;
                 let result = inner
                     .catalog
@@ -712,7 +755,7 @@ impl MountService for MountHost {
                 let receipt = Error::combine(result, refresh(&inner.owner).await)?;
                 let parent = receipt.entry.parent.0;
                 inner
-                    .mutation(receipt.entry, parent, None, None, &mut order)
+                    .mutation(receipt.entry, parent, None, None, &mut order, &file_use)
                     .await
             }
             .boxed()

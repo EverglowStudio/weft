@@ -1,6 +1,9 @@
 #[cfg(unix)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::fd::AsFd;
+    use weft_core::files::FileUse;
     use weft_media_derive::{MediaDerive, WorkerConfig, inspect_tools};
+    use weft_plugin_host::Executable;
     use weft_plugin_sdk::{CancellationToken, PROTOCOL_VERSION, Server};
     let encoded = std::env::var("WEFT_MEDIA_DERIVE_CONFIG")?;
     if encoded.len() > 16 * 1024 {
@@ -15,6 +18,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !args.is_empty() {
         return Err("only --describe or the P05 worker entry point is supported".into());
     }
+    // SAFETY: this is the fresh P05 executable entry point. No fd owner/runtime
+    // has been created here, and P05 supplied this unique inherited descriptor.
+    let inherited_use = std::mem::ManuallyDrop::new(unsafe { Executable::take_inherited_fd()? });
+    // This one exec-inherited descriptor belongs to the process lifetime. Main
+    // returning (including startup errors) must not release it before process
+    // exit. The kernel closes it; no explicit unlock or permanent host owner.
+    // Synchronous main is the original blocking startup path. Reject a wrong CAS
+    // before opening Scratch, starting tools or accepting any SDK operation.
+    FileUse::validate_descriptor(&config.cas_root, inherited_use.as_fd())?;
     if std::env::var("WEFT_PLUGIN_PROTOCOL_VERSION")?.parse::<u32>()? != PROTOCOL_VERSION {
         return Err("unsupported plugin protocol version".into());
     }

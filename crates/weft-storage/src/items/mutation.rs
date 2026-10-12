@@ -62,7 +62,9 @@ impl Store {
         self.finish_items(key, tx, result).await
     }
     /// The caller owns COMMIT/ROLLBACK and must roll back the entire transaction on
-    /// any error. Lock external fencing rows before this call. Candidates, including
+    /// any error. Acquire lock_file_lifecycle on the fresh outer transaction before
+    /// external fencing rows, then call this method. This method does not reacquire
+    /// the lifecycle fence after domain locks. Candidates, including
     /// cold SQL loads, are never published to the cache by this entry point.
     pub async fn item_mutate_in_transaction(
         &self,

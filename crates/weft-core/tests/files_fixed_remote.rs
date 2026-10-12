@@ -88,6 +88,7 @@ async fn authenticated_fixed_remote_uses_real_cas_and_full_managed_transfer() {
     let files = ManagedFiles::new(FileStore::open(output.path().join("received")).unwrap());
     let path = files
         .download(remote, &node.manifest.hash)
+        .await
         .unwrap()
         .wait()
         .await
@@ -165,6 +166,7 @@ async fn fixed_remote_rejects_wrong_identity_size_and_real_corrupt_content() {
     assert!(
         files
             .download(remote, &node.manifest.hash)
+            .await
             .unwrap()
             .wait()
             .await

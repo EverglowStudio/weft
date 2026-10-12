@@ -76,6 +76,7 @@ pub(super) async fn compact(
                 .await?;
             if !targets.is_empty() {
                 for row in targets {
+                    records::target(row.clone())?;
                     target::Entity::delete_by_id((row.namespace, row.command_id, row.target_key))
                         .exec(&tx)
                         .await?;

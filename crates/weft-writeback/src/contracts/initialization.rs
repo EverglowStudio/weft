@@ -22,6 +22,7 @@ async fn open_faulted(f: &Fixture, faults: &Faults) -> Result<Writeback> {
         f.files.clone(),
         f.dirty(),
         limits(),
+        f.file_use().await,
         faults.clone(),
     )
     .await
@@ -31,19 +32,32 @@ async fn reopen_faulted(f: &Fixture, faults: &Faults) -> Result<Writeback> {
     // Reopen the actual SQLite file and runtime. Reuse the immutable CAS handle
     // so CAS initialization cannot incidentally sync the dirty root's parent.
     let store = Arc::new(Store::open(&f.url()).await.unwrap());
-    Writeback::open_owned(store, f.files.clone(), f.dirty(), limits(), faults.clone()).await
+    Writeback::open_owned(
+        store,
+        f.files.clone(),
+        f.dirty(),
+        limits(),
+        f.file_use().await,
+        faults.clone(),
+    )
+    .await
 }
 
 async fn try_handle(f: &Fixture, runtime: &Writeback) -> Result<WriteHandle> {
     runtime
-        .open_write(f.request.clone(), f.source(), CancellationToken::new())?
+        .open_write(
+            f.request.clone(),
+            f.source(),
+            CancellationToken::new(),
+            f.file_use().await,
+        )?
         .wait()
         .await
 }
 
 async fn assert_initializing(f: &Fixture, runtime: &Writeback) {
     let snapshot = runtime
-        .snapshot(f.request.session_id.clone())
+        .snapshot(f.request.session_id.clone(), f.file_use().await)
         .unwrap()
         .wait()
         .await
@@ -57,7 +71,7 @@ async fn assert_initializing(f: &Fixture, runtime: &Writeback) {
     assert!(snapshot.pending.is_none());
     assert_eq!(
         runtime
-            .list(String::new(), MAX_PAGE)
+            .list(String::new(), MAX_PAGE, f.file_use().await)
             .unwrap()
             .wait()
             .await
@@ -76,9 +90,9 @@ async fn assert_initializing(f: &Fixture, runtime: &Writeback) {
 async fn truncate_and_reopen(f: &Fixture, runtime: Writeback, retained_failure: Option<Fault>) {
     let h = try_handle(f, &runtime).await.unwrap();
     assert_eq!(h.request(), &f.request);
-    assert_eq!(contents(&h, BASE.len()).await, BASE);
+    assert_eq!(contents(&h, BASE.len(), &f.files).await, BASE);
     let snapshot = runtime
-        .snapshot(f.request.session_id.clone())
+        .snapshot(f.request.session_id.clone(), f.file_use().await)
         .unwrap()
         .wait()
         .await
@@ -89,14 +103,19 @@ async fn truncate_and_reopen(f: &Fixture, runtime: Writeback, retained_failure: 
     // No ordinary write/redo fsync may accidentally repair the directory gap.
     let operation = id();
     let receipt = h
-        .truncate(operation.clone(), 4, CancellationToken::new())
+        .truncate(
+            operation.clone(),
+            4,
+            CancellationToken::new(),
+            f.file_use().await,
+        )
         .unwrap()
         .wait()
         .await
         .unwrap();
     assert_eq!(receipt.durable_revision, 2);
     assert_eq!(receipt.size, 4);
-    assert_eq!(contents(&h, 4).await, &BASE[..4]);
+    assert_eq!(contents(&h, 4, &f.files).await, &BASE[..4]);
     for entry in std::fs::read_dir(f.dirty()).unwrap() {
         assert!(
             !entry
@@ -116,16 +135,16 @@ async fn truncate_and_reopen(f: &Fixture, runtime: Writeback, retained_failure: 
 
     let reopened = reopen_faulted(f, &Faults::default()).await.unwrap();
     let h = reopened
-        .resume(f.request.session_id.clone())
+        .resume(f.request.session_id.clone(), f.file_use().await)
         .unwrap()
         .wait()
         .await
         .unwrap();
     assert_eq!(h.request(), &f.request);
-    assert_eq!(contents(&h, 4).await, &BASE[..4]);
+    assert_eq!(contents(&h, 4, &f.files).await, &BASE[..4]);
     assert_eq!(
         reopened
-            .mutation_receipt(f.request.session_id.clone(), operation)
+            .mutation_receipt(f.request.session_id.clone(), operation, f.file_use().await)
             .unwrap()
             .wait()
             .await
@@ -171,7 +190,7 @@ async fn root_initialization_retries_parent_owner_file_and_owner_directory_sync(
         }
         assert!(
             runtime
-                .list(String::new(), MAX_PAGE)
+                .list(String::new(), MAX_PAGE, f.file_use().await)
                 .unwrap()
                 .wait()
                 .await
@@ -196,10 +215,13 @@ async fn initializing_sync_failure_recover_same_session_retry_then_truncate() {
         assert_initializing(&f, &runtime).await;
 
         faults.arm(fault);
-        assert_sync_failure(runtime.recover().unwrap().wait().await, fault);
+        assert_sync_failure(
+            runtime.recover(f.file_use().await).unwrap().wait().await,
+            fault,
+        );
         assert!(matches!(
             runtime
-                .resume(f.request.session_id.clone())
+                .resume(f.request.session_id.clone(), f.file_use().await)
                 .unwrap()
                 .wait()
                 .await,
@@ -207,7 +229,12 @@ async fn initializing_sync_failure_recover_same_session_retry_then_truncate() {
         ));
         assert_initializing(&f, &runtime).await;
 
-        runtime.recover().unwrap().wait().await.unwrap();
+        runtime
+            .recover(f.file_use().await)
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
         assert_initializing(&f, &runtime).await;
         faults.arm(fault);
         assert_sync_failure(try_handle(&f, &runtime).await, fault);
@@ -219,7 +246,12 @@ async fn initializing_sync_failure_recover_same_session_retry_then_truncate() {
         );
         assert_initializing(&f, &runtime).await;
 
-        runtime.recover().unwrap().wait().await.unwrap();
+        runtime
+            .recover(f.file_use().await)
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
         truncate_and_reopen(&f, runtime, Some(fault)).await;
     }
 }

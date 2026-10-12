@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     ErrorCode,
-    files::FileError,
+    files::{FileError, FileUse},
     managed_files::{ManagedFileError, ManagedFiles},
 };
 use std::{
@@ -39,23 +39,27 @@ fn file_error(error: ManagedFileError) -> ConnectError {
     }
 }
 
-async fn checked_path(files: &ManagedFiles, file: &ItemFile) -> Result<PathBuf, ConnectError> {
+// Move this guard into the same Ready SQL command; the returned path alone is not a lease.
+async fn checked_path(
+    files: &ManagedFiles,
+    file: &ItemFile,
+) -> Result<(PathBuf, FileUse), ConnectError> {
+    let file_use = files.acquire_use().await.map_err(file_error)?;
     let path = files.ready_path(&file.hash).await.map_err(file_error)?;
-    let check = path.clone();
     let size = file.size;
     tokio::task::spawn_blocking(move || {
-        let metadata = std::fs::symlink_metadata(check)
+        // An abandoned observer cannot release use while this worker still touches the path.
+        let metadata = std::fs::symlink_metadata(&path)
             .map_err(|_| ConnectError::unavailable("verified file is no longer available"))?;
         if !metadata.is_file() || metadata.len() != size {
             return Err(ConnectError::data_loss(
                 "local file size differs from Item metadata",
             ));
         }
-        Ok(())
+        Ok((path, file_use))
     })
     .await
-    .map_err(|_| ConnectError::internal("file verification worker failed"))??;
-    Ok(path)
+    .map_err(|_| ConnectError::internal("file verification worker failed"))?
 }
 
 fn fatal_file_error(error: &ConnectError) -> bool {
@@ -170,7 +174,8 @@ impl Owner {
             .map(|(_, state)| state)
     }
 
-    /// Reverify the full CAS blob and its Item size before returning a native path.
+    /// Reverify the full CAS blob and its Item size, retaining use through the Ready commit.
+    /// The returned bare path is not a lease for later access; retain an outer FileUse or reader.
     pub async fn item_file_path(
         &self,
         space: ItemSpaceKey,
@@ -187,7 +192,7 @@ impl Owner {
     ) -> Result<(PathBuf, LocalFileState), ConnectError> {
         let files = self.files()?;
         let (file, _) = self.item_access().file_snapshot(request.clone()).await?;
-        let path = match checked_path(&files, &file).await {
+        let checked = match checked_path(&files, &file).await {
             Ok(path) => path,
             Err(error) => {
                 let invalid = request.clone();
@@ -222,11 +227,24 @@ impl Owner {
                 return Err(error);
             }
         };
+        self.publish_verified_file(request, file, checked).await
+    }
+
+    // Ownership moves into the existing DB actor operation, so dropping the public observer
+    // cannot drop the guard while an already-started Ready transaction is still settling.
+    async fn publish_verified_file(
+        &self,
+        request: GetItem,
+        file: ItemFile,
+        checked: (PathBuf, FileUse),
+    ) -> Result<(PathBuf, LocalFileState), ConnectError> {
+        let (path, file_use) = checked;
         let stats = self.stats.clone();
         let stop = self.lifetime();
         let state = self
             .storage_write(move |store| {
                 Box::pin(async move {
+                    let _file_use = file_use;
                     if stop.is_cancelled() || stats.closed.load(Ordering::Relaxed) {
                         return Err(ConnectError::failed_precondition("owner is closed"));
                     }

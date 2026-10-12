@@ -2,9 +2,9 @@ use crate::{
     Error, PendingVersion, Phase, Result, Snapshot,
     entities::{operation, session},
     journal::{Journal, finish, save, unpack},
-    types::{encode, uuid},
+    types::uuid,
 };
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, Set};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use weft_core::files::Manifest;
 use weft_mount_catalog::{CatalogStore, FileCommit, FileReceipt};
 use weft_storage::items::{ItemFile, ItemMutation, ItemRef, LocalFileFact, LocalFileStatus};
@@ -34,10 +34,9 @@ impl Journal {
                 return Err(Error::Conflict);
             }
             snapshot.phase = Phase::Sealing;
-            let mut row = row.into_active_model();
-            row.snapshot = Set(encode(&snapshot)?);
-            row.close_operation = Set(Some(op.to_owned()));
-            row.update(&tx).await?;
+            let mut row = row;
+            row.close_operation = Some(op.to_owned());
+            save(&tx, row, &snapshot).await?;
             Ok(snapshot)
         }
         .await;

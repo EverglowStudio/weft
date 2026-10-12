@@ -4,7 +4,7 @@ use bytes::Bytes;
 use std::sync::{Arc, Mutex};
 use weft_core::{
     CancellationToken,
-    files::{FileError, Manifest},
+    files::{FileError, FileUse, Manifest},
 };
 use weft_file_cache::{CacheReader, Priority};
 use weft_mount_bridge as wire;
@@ -101,6 +101,7 @@ impl Inner {
         request: wire::OpenRequest,
     ) -> Result<wire::OpenedHandle> {
         snapshot::uuid(&request.handle_id)?;
+        let file_use = self.acquire_writeback_use().await?;
         let mut order = self.snapshots.lock().await;
         {
             let mut handles = self.handles.lock().expect("mount handles");
@@ -137,7 +138,7 @@ impl Inner {
             .active
             .retain(value.entry.clone())?
             .open_retained_file()?;
-        let snapshot = self.convert_snapshot(value, &mut order).await?;
+        let snapshot = self.convert_snapshot(value, &mut order, &file_use).await?;
         let resource = match request.mode {
             wire::OpenMode::Read => match self.writer_for(
                 request.target.item.file_id,
@@ -165,6 +166,7 @@ impl Inner {
                             },
                             Source::cached(source),
                             CancellationToken::new(),
+                            file_use.clone(),
                         )?
                         .wait()
                         .await;
@@ -195,6 +197,7 @@ impl Inner {
         if request.length as usize > wire::MAX_BLOCK_BYTES {
             return Err(Error::Invalid("read bound"));
         }
+        let file_use = self.acquire_writeback_use().await?;
         let mut order = self.snapshots.lock().await;
         let handle = self.handle(&request.handle)?;
         match handle.resource()? {
@@ -224,17 +227,22 @@ impl Inner {
             Resource::Write(writer) => {
                 let status = self
                     .writeback
-                    .snapshot(writer.request().session_id.clone())?
+                    .snapshot(writer.request().session_id.clone(), file_use.clone())?
                     .wait()
                     .await?;
                 let start = request.offset.min(status.size);
                 let length = u64::from(request.length).min(status.size - start) as usize;
-                let data = writer.read_at(start, length)?.wait().await?.to_vec();
+                let data = writer
+                    .read_at(start, length, file_use.clone())?
+                    .wait()
+                    .await?
+                    .to_vec();
                 let snapshot = self
                     .snapshot_at(
                         handle.request.target.item.occurrence_id,
                         handle.request.target.native_incarnation,
                         &mut order,
+                        &file_use,
                     )
                     .await?;
                 Ok(wire::ReadResult { data, snapshot })
@@ -250,6 +258,7 @@ impl Inner {
             return Err(Error::Invalid("write bound"));
         }
         snapshot::uuid(&request.operation_id)?;
+        let file_use = self.acquire_writeback_use().await?;
         let mut order = self.snapshots.lock().await;
         let handle = self.handle(&request.handle)?;
         if handle.request.mode != wire::OpenMode::Write {
@@ -269,6 +278,7 @@ impl Inner {
                 request.offset,
                 Bytes::from(request.data),
                 CancellationToken::new(),
+                file_use.clone(),
             )?
             .wait()
             .await;
@@ -283,6 +293,7 @@ impl Inner {
                 handle.request.target.item.occurrence_id,
                 handle.request.target.native_incarnation,
                 &mut order,
+                &file_use,
             )
             .await?;
         Ok(wire::WriteResult { written, snapshot })
@@ -293,6 +304,7 @@ impl Inner {
         request: wire::TruncateRequest,
     ) -> Result<wire::Snapshot> {
         snapshot::uuid(&request.operation_id)?;
+        let file_use = self.acquire_writeback_use().await?;
         let mut order = self.snapshots.lock().await;
         let handle = self.handle(&request.handle)?;
         if handle.request.mode != wire::OpenMode::Write {
@@ -310,6 +322,7 @@ impl Inner {
                 request.operation_id.clone(),
                 request.size,
                 CancellationToken::new(),
+                file_use.clone(),
             )?
             .wait()
             .await;
@@ -323,6 +336,7 @@ impl Inner {
             handle.request.target.item.occurrence_id,
             handle.request.target.native_incarnation,
             &mut order,
+            &file_use,
         )
         .await
     }
@@ -331,6 +345,7 @@ impl Inner {
         &self,
         request: wire::HandleRequest,
     ) -> Result<wire::Snapshot> {
+        let file_use = self.acquire_writeback_use().await?;
         let mut order = self.snapshots.lock().await;
         let handle = self.handle(&request)?;
         match handle.resource()? {
@@ -339,13 +354,14 @@ impl Inner {
                 // P15 acknowledges every write/truncate only after local durable
                 // redo and work data. Its inspection is ordered behind those jobs.
                 self.writeback
-                    .snapshot(writer.request().session_id.clone())?
+                    .snapshot(writer.request().session_id.clone(), file_use.clone())?
                     .wait()
                     .await?;
                 self.snapshot_at(
                     handle.request.target.item.occurrence_id,
                     handle.request.target.native_incarnation,
                     &mut order,
+                    &file_use,
                 )
                 .await
             }
@@ -354,6 +370,8 @@ impl Inner {
 
     pub(super) async fn close_handle(&self, request: wire::HandleRequest) -> Result<()> {
         snapshot::uuid(&request.handle_id)?;
+        // Keep a failed acquisition as a result so reader/lease cleanup still runs.
+        let file_use = self.acquire_writeback_use().await;
         let _order = self.snapshots.lock().await;
         // The ordinary admission gate already validated this exact live session.
         // An uncertain Open keeps its client UUID even when no resource was made.
@@ -364,12 +382,12 @@ impl Inner {
             .get(&request.handle_id)
             .cloned()
         else {
-            return Ok(());
+            return file_use.map(|_| ());
         };
         if handle.request.target.session != request.session {
-            return Err(Error::Stale);
+            return Error::combine(file_use.map(|_| ()), Err(Error::Stale));
         }
-        self.finish_handle(handle).await
+        self.finish_handle(handle, &file_use).await
     }
 
     async fn finish_data(
@@ -397,13 +415,21 @@ impl Inner {
         Error::combine(result, refresh(&self.owner).await)
     }
 
-    async fn finish_handle(&self, handle: Arc<Handle>) -> Result<()> {
+    async fn finish_handle(
+        &self,
+        handle: Arc<Handle>,
+        file_use: &Result<Arc<FileUse>>,
+    ) -> Result<()> {
+        let acquired = file_use.as_ref().map(|_| ()).map_err(Clone::clone);
         if let Some(result) = handle.closed.lock().expect("handle close").clone() {
-            return result;
+            return Error::combine(result, acquired);
         }
         let resource = handle.resource.lock().expect("handle resource").take();
         let result = match resource {
-            Some(Resource::Read(reader)) => reader.close().await.map_err(Error::from),
+            Some(Resource::Read(reader)) => {
+                // Always join the reader, even if acquiring the CAS use failed.
+                Error::combine(acquired, reader.close().await.map_err(Error::from))
+            }
             Some(Resource::Write(writer)) => {
                 let shared = self
                     .handles
@@ -413,23 +439,30 @@ impl Inner {
                     .filter_map(|value| value.writer())
                     .any(|other| other.request().session_id == writer.request().session_id);
                 if shared {
-                    Ok(())
+                    acquired
                 } else {
-                    let result = match writer.close(
-                        writer.request().session_id.clone(),
-                        CancellationToken::new(),
-                    ) {
-                        Ok(task) => task.wait().await.map(|_| ()).map_err(Error::from),
-                        Err(error) => Err(error.into()),
+                    let result = match file_use {
+                        Ok(file_use) => match writer.close(
+                            writer.request().session_id.clone(),
+                            CancellationToken::new(),
+                            file_use.clone(),
+                        ) {
+                            Ok(task) => task.wait().await.map(|_| ()).map_err(Error::from),
+                            Err(error) => Err(error.into()),
+                        },
+                        // No unguarded Job and no successful seal: the journal
+                        // remains recoverable, and this close records failure.
+                        Err(error) => Err(error.clone()),
                     };
                     // Writes/truncates own their durable timestamp changes.
                     // Sealing must preserve an untouched file or explicit mtime.
                     Error::combine(result, refresh(&self.owner).await)
                 }
             }
-            None => Err(Error::Closed),
+            None => Error::combine(acquired, Err(Error::Closed)),
         };
-        // Owned reader/writeback completion happened before releasing the P13 lease.
+        // Join accepted work before releasing the P13 lease. An acquisition
+        // error still completes the original cleanup and is stored as failure.
         handle.lease.lock().expect("handle lease").take();
         *handle.closed.lock().expect("handle close") = Some(result.clone());
         if let Err(error) = &result {
@@ -439,7 +472,7 @@ impl Inner {
         result
     }
 
-    pub(super) async fn close_handles(&self) -> Result<()> {
+    pub(super) async fn close_handles(&self, file_use: &Result<Arc<FileUse>>) -> Result<()> {
         let _order = self.snapshots.lock().await;
         let handles: Vec<_> = self
             .handles
@@ -448,9 +481,13 @@ impl Inner {
             .values()
             .cloned()
             .collect();
-        let mut result = Ok(());
+        let mut result = if handles.is_empty() {
+            file_use.as_ref().map(|_| ()).map_err(Clone::clone)
+        } else {
+            Ok(())
+        };
         for handle in handles {
-            result = Error::combine(result, self.finish_handle(handle).await);
+            result = Error::combine(result, self.finish_handle(handle, file_use).await);
         }
         self.handles.lock().expect("mount handles").clear();
         result
@@ -461,6 +498,7 @@ impl Inner {
         target: &wire::ItemRequest,
         operation: String,
         size: u64,
+        file_use: &Arc<FileUse>,
     ) -> Result<()> {
         let entry = self.current_entry(target).await?;
         let item = &target.item;
@@ -480,12 +518,20 @@ impl Inner {
             id[0] ^= 0x80;
             let session_id = uuid::Uuid::from_bytes(id).to_string();
             temporary = true;
-            match self.writeback.snapshot(session_id.clone())?.wait().await {
+            match self
+                .writeback
+                .snapshot(session_id.clone(), file_use.clone())?
+                .wait()
+                .await
+            {
                 Ok(saved) => {
                     if saved.request.canonical_item_id != entry.canonical_item_id {
                         return Err(Error::Conflict);
                     }
-                    self.writeback.resume(session_id)?.wait().await?
+                    self.writeback
+                        .resume(session_id, file_use.clone())?
+                        .wait()
+                        .await?
                 }
                 Err(weft_writeback::Error::NotFound) => {
                     let file = entry.file.ok_or(Error::Conflict)?;
@@ -500,6 +546,7 @@ impl Inner {
                             },
                             source,
                             CancellationToken::new(),
+                            file_use.clone(),
                         )?
                         .wait()
                         .await?
@@ -511,7 +558,12 @@ impl Inner {
             return Err(Error::Invalid("reserved close operation"));
         }
         let result = writer
-            .truncate(operation.clone(), size, CancellationToken::new())?
+            .truncate(
+                operation.clone(),
+                size,
+                CancellationToken::new(),
+                file_use.clone(),
+            )?
             .wait()
             .await
             .map(|_| ())
@@ -522,6 +574,7 @@ impl Inner {
                 .close(
                     writer.request().session_id.clone(),
                     CancellationToken::new(),
+                    file_use.clone(),
                 )?
                 .wait()
                 .await

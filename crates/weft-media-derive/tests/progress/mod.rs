@@ -17,6 +17,7 @@ async fn processing_watch_drop_and_completed_reuse_share_the_original_owned_run(
         submitted.clone(),
         h.config.clone(),
         PathBuf::from(env!("CARGO_BIN_EXE_weft-media-derive")),
+        h.files.acquire_use().await.unwrap(),
     )
     .unwrap();
     let mut watch = run.watch_progress();
@@ -96,6 +97,7 @@ async fn processing_watch_drop_and_completed_reuse_share_the_original_owned_run(
             submitted,
             h.config.clone(),
             PathBuf::from(env!("CARGO_BIN_EXE_weft-media-derive")),
+            h.files.acquire_use().await.unwrap(),
         )
         .unwrap();
         let ready = replay.wait().await;

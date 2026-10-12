@@ -16,6 +16,7 @@ async fn positive_transcode_reaches_provider_p12_and_derive_before_ready() {
         submitted,
         h.config.clone(),
         PathBuf::from(env!("CARGO_BIN_EXE_weft-media-derive")),
+        h.files.acquire_use().await.unwrap(),
     )
     .unwrap();
     let mut watch = run.watch_progress();

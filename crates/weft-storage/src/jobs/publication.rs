@@ -197,6 +197,7 @@ impl Store {
                     }
                     .into()),
                     file: Set(intent.file.as_ref().map(encode).transpose()?),
+                    file_hash: Set(intent.file.as_ref().map(|file| file.hash.clone())),
                     baseline: Set(encode(&baseline)?),
                 };
                 if row.is_some() {

@@ -8,10 +8,10 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::Instant,
 };
-use weft_core::files::FileStore;
+use weft_core::files::{FileStore, FileUse};
 use crate::ffmpeg_progress::Stage;
 use weft_plugin_sdk::{ProgressPhase, ProgressTotalKind, ProgressUnit};
 
@@ -20,6 +20,7 @@ pub(crate) struct Scratch {
     lock: Mutex<Option<File>>,
     pub cas: FileStore,
     pub tools: ToolPaths,
+    file_use: Mutex<Option<Arc<FileUse>>>,
 }
 
 impl Scratch {
@@ -42,6 +43,8 @@ impl Scratch {
         if root.starts_with(&cas_root) || cas_root.starts_with(&root) {
             return Err(Error::Invalid("CAS and scratch roots must be disjoint"));
         }
+        let cas = FileStore::open(cas_root)?;
+        let file_use = Arc::new(cas.acquire_use()?);
         if !root.try_exists()? {
             fs::create_dir(&root)?;
         }
@@ -70,8 +73,9 @@ impl Scratch {
         let scratch = Self {
             root,
             lock: Mutex::new(Some(lock)),
-            cas: FileStore::open(cas_root)?,
+            cas,
             tools,
+            file_use: Mutex::new(Some(file_use)),
         };
         // A full-process stop cannot promote incomplete tool output. Only complete,
         // hash-validated candidates survive until explicit resumption/reclamation.
@@ -82,6 +86,15 @@ impl Scratch {
         }
         scratch.cache_usage()?;
         Ok(scratch)
+    }
+
+    pub fn file_use(&self) -> Result<Arc<FileUse>> {
+        self.file_use
+            .lock()
+            .expect("media CAS use lock")
+            .as_ref()
+            .cloned()
+            .ok_or(Error::Closed)
     }
 
     pub fn lock(&self) -> Result<File> {
@@ -140,6 +153,7 @@ impl Scratch {
     }
 
     pub fn prepare(&self, request: &DerivationRequest, stop: &Stop) -> Result<DerivationReport> {
+        let stop = &stop.clone().with_file_use(self.file_use()?);
         stop.check()?;
         request.validate()?;
         let mut probing = Stage::unknown(stop.progress.as_ref(), ProgressPhase::Probe)?;
@@ -198,6 +212,7 @@ impl Scratch {
         request: &crate::image::ImageInfoRequest,
         stop: &Stop,
     ) -> Result<crate::image::ImageInfo> {
+        let stop = &stop.clone().with_file_use(self.file_use()?);
         stop.check()?;
         let encoded = request.canonical()?;
         process::verify_tools(&self.tools, &request.tools, stop)?;
@@ -279,6 +294,7 @@ impl Scratch {
         request: &crate::video_probe::ProbeRequest,
         stop: &Stop,
     ) -> Result<crate::VideoSourceInfo> {
+        let stop = &stop.clone().with_file_use(self.file_use()?);
         stop.check()?;
         let encoded = request.canonical()?;
         process::verify_tools(&self.tools, &request.tools, stop)?;
@@ -467,6 +483,9 @@ impl Scratch {
         }
         File::open(&self.root)?.sync_all()?;
         self.lock.lock().expect("media scratch lock").take();
+        // No explicit unlock: a surviving child owns a duplicate of this same
+        // open description even if the worker is killed before close completes.
+        self.file_use.lock().expect("media CAS use lock").take();
         Ok(())
     }
 }
@@ -520,3 +539,7 @@ pub(crate) fn tree_bytes(root: &Path, limit: usize) -> Result<u64> {
 fn millis(duration: std::time::Duration) -> u64 {
     duration.as_millis().min(u64::MAX as u128) as u64
 }
+
+#[cfg(test)]
+#[path = "scratch_use_tests.rs"]
+mod use_tests;

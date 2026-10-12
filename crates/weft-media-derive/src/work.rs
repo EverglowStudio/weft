@@ -12,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::{Semaphore, oneshot};
+use weft_core::files::FileUse;
 use weft_plugin_sdk::{Call, CancellationToken, ProgressReporter};
 
 #[derive(Clone)]
@@ -21,6 +22,7 @@ pub(crate) struct Stop {
     abandoned: CancellationToken,
     deadline: Instant,
     pub progress: Option<ProgressReporter>,
+    pub file_use: Option<Arc<FileUse>>,
 }
 
 impl Stop {
@@ -31,7 +33,13 @@ impl Stop {
             abandoned: CancellationToken::new(),
             deadline: Instant::now() + timeout,
             progress: None,
+            file_use: None,
         }
+    }
+
+    pub fn with_file_use(mut self, file_use: Arc<FileUse>) -> Self {
+        self.file_use = Some(file_use);
+        self
     }
 
     pub fn check(&self) -> Result<()> {
@@ -126,6 +134,7 @@ impl Work {
             lifetime: self.stop.clone(),
             call: call.cancelled.clone(),
             progress: Some(call.progress.clone()),
+            file_use: None,
             abandoned: CancellationToken::new(),
             deadline: Instant::now() + Duration::from_secs(180),
         };
