@@ -12,6 +12,7 @@ postgres = ["sea-orm/sqlx-postgres", "sea-orm/runtime-tokio-rustls", "dep:tokio"
 [dependencies]
 thiserror.workspace = true
 blake3 = "1"
+subtle = "2"
 loro.workspace = true
 fractional_index = { package = "loro_fractional_index", path = "../../loro/crates/fractional_index" }
 unicode-normalization = "0.1"

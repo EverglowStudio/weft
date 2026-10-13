@@ -10,7 +10,9 @@ use std::sync::Arc;
 fn local(handler: &Handler, context: &RequestContext) -> Result<Arc<Owner>, ConnectError> {
     handler.require_local(context)?;
     match handler {
-        Handler::Owner { owner, .. } => Ok(owner.clone()),
+        Handler::Owner { owner, .. } | Handler::AccountPrivateOwner { owner, .. } => {
+            Ok(owner.clone())
+        }
         Handler::Client(_) => Err(ConnectError::unimplemented(
             "route control requires the owning native host",
         )),

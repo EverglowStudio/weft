@@ -37,6 +37,11 @@ service ItemService {
   rpc FileState(ItemKey) returns (LocalFileState);
   rpc SelectFile(SelectFileRequest) returns (LocalFileState);
   rpc WatchFile(ItemKey) returns (stream LocalFileState);
+  // These methods additionally require an explicit private transport policy
+  // and a durable account capability. Library access alone never grants them.
+  rpc PrivatePage(PrivatePageRequest) returns (.weft.items.v1.PrivatePage);
+  rpc PrivateReceive(PrivateReceiveRequest) returns (PrivateAcceptance);
+  rpc PrivateAck(PrivateAckRequest) returns (PrivateAckResult);
 }
 
 message ItemSpaceKey { string app_id = 1; string workspace_id = 2; }
@@ -238,3 +243,60 @@ message BodyChanges {
   bool has_more = 3;
   bool reset = 4;
 }
+
+// Private state never enters Item/body metadata or file CAS. Writer IDs below
+// are causal dimensions, not caller identities; the server binds the principal.
+message PrivateScope { ItemSpaceKey space = 1; string account_id = 2; }
+message PrivateBinding { string provider = 1; string remote_id = 2; }
+message PrivateDot { uint64 writer = 1; uint32 counter = 2; }
+message PrivateCandidate {
+  PrivateDot dot = 1;
+  repeated PrivateDot delete_clock_seen = 2;
+  bytes payload = 3;
+}
+message PrivateState {
+  PrivateScope scope = 1;
+  PrivateBinding binding = 2;
+  string resource = 3;
+  repeated PrivateDot clock = 4;
+  repeated PrivateDot delete_clock = 5;
+  repeated PrivateCandidate candidates = 6;
+}
+message PrivateCursor { string epoch = 1; uint64 position = 2; }
+message PrivateEntry { PrivateState state = 1; uint64 position = 2; string digest = 3; }
+message PrivatePageRequest {
+  PrivateScope scope = 1;
+  PrivateBinding binding = 2;
+  repeated string resources = 3;
+  PrivateCursor after = 4;
+  uint32 limit = 5;
+}
+message PrivatePage {
+  PrivateScope scope = 1;
+  PrivateBinding binding = 2;
+  repeated PrivateEntry entries = 3;
+  PrivateCursor through = 4;
+  PrivateCursor head = 5;
+  bool reset = 6;
+  bool has_more = 7;
+}
+// The whole page and checkpoint commit together before the response is sent.
+message PrivateReceiveRequest { PrivatePage page = 1; }
+message PrivateReceipt {
+  string resource = 1;
+  PrivateCursor source = 2;
+  string digest = 3;
+}
+message PrivateAcceptance {
+  string receiver_epoch = 1;
+  repeated PrivateReceipt receipts = 2;
+  PrivateCursor through = 3;
+  bool changed = 4;
+}
+message PrivateAckRequest {
+  PrivateScope scope = 1;
+  PrivateBinding binding = 2;
+  repeated PrivateReceipt receipts = 3;
+}
+// A superseded receipt cannot acknowledge a newer current-state outbox entry.
+message PrivateAckResult { repeated bool current = 1; }

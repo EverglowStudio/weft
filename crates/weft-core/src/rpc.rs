@@ -9,6 +9,12 @@ pub enum Handler {
         owner: Arc<Owner>,
         allow_proxy: bool,
     },
+    /// Private methods are opt-in and still check a durable per-account grant.
+    AccountPrivateOwner {
+        owner: Arc<Owner>,
+        allow_proxy: bool,
+        authorizer: crate::account_private::Authorizer,
+    },
     /// The bridge only holds a client; remote routing headers must reach the daemon through local IPC.
     Client(Client),
 }
@@ -17,6 +23,9 @@ impl Handler {
         if matches!(
             self,
             Self::Owner {
+                allow_proxy: false,
+                ..
+            } | Self::AccountPrivateOwner {
                 allow_proxy: false,
                 ..
             }
@@ -31,7 +40,10 @@ impl Handler {
 
     pub(crate) async fn client(&self, ctx: &RequestContext) -> Result<Client, ConnectError> {
         let client = match self {
-            Self::Owner { owner, allow_proxy } => {
+            Self::Owner { owner, allow_proxy }
+            | Self::AccountPrivateOwner {
+                owner, allow_proxy, ..
+            } => {
                 if (ctx.header("x-weft-remote").is_some() || ctx.header("x-weft-pair").is_some())
                     && !allow_proxy
                 {
@@ -141,6 +153,15 @@ pub fn router(handler: Handler) -> connectrpc::Router {
     #[cfg(not(target_arch = "wasm32"))]
     let router = crate::proto::weft::routes::v1::RouteServiceExt::register(handler.clone(), router);
     let mut router = crate::proto::weft::relay::v1::RelayServiceExt::register(handler, router);
+    for method in ["PrivatePage", "PrivateReceive", "PrivateAck"] {
+        router = router.with_route_limits(
+            &format!("/weft.items.v1.ItemService/{method}"),
+            connectrpc::Limits::default()
+                .with_max_request_body_size(crate::account_private::MAX_PRIVATE_MESSAGE)
+                .with_max_message_size(crate::account_private::MAX_PRIVATE_MESSAGE)
+                .with_element_memory_limit(crate::account_private::MAX_PRIVATE_MESSAGE * 2),
+        );
+    }
     for method in ["Submit", "Query", "Pull", "Acknowledge", "Withdraw"] {
         router = router.with_route_limits(
             &format!("/weft.relay.v1.RelayService/{method}"),

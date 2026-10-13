@@ -183,6 +183,12 @@ impl Owner {
     {
         self.storage_inner(operation, true).await
     }
+    /// Wake existing observers after a caller has committed through this
+    /// Owner's shared database connection. This is invalidation, not a durable
+    /// receipt. The actor serializes it with close; it creates no task or pool.
+    pub async fn notify_storage_changed(&self) -> Result<(), ConnectError> {
+        self.storage_write(|_| Box::pin(async { Ok(()) })).await
+    }
     async fn storage_inner<T, F>(&self, operation: F, write: bool) -> Result<T, ConnectError>
     where
         T: Send + 'static,

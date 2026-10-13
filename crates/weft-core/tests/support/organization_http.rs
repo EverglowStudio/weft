@@ -253,7 +253,9 @@ async fn forward(
         faults.dropped.fetch_add(1, Ordering::SeqCst);
         return Err(io::Error::other("fixture loses HTTP ACK after SQL commit"));
     }
-    if path.ends_with("/ReceiveFragment") && faults.pause_ack.swap(0, Ordering::SeqCst) != 0 {
+    if (path.ends_with("/ReceiveFragment") || path.ends_with("/PrivateReceive"))
+        && faults.pause_ack.swap(0, Ordering::SeqCst) != 0
+    {
         faults.paused.notify_one();
         faults.release.notified().await;
     }

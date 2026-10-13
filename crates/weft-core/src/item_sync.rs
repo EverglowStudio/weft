@@ -114,14 +114,21 @@ pub(crate) async fn sync_client(
     remote: Client,
     space: ItemSpaceKey,
     stop: CancellationToken,
+    pairing_id: String,
+    actual_node: String,
 ) -> Result<(), ConnectError> {
     let (organization, _) = watch::channel(PeerStatus::default());
     let (bodies, _) = watch::channel(PeerStatus::default());
+    let private = crate::account_private::sync::PrivateSync::new(
+        space.clone(),
+        pairing_id,
+        Some(actual_node),
+    );
     tokio::select! { biased;
         _ = stop.cancelled() => Ok(()),
         _ = access.stop.cancelled() => Ok(()),
         _ = remote.stop.cancelled() => Ok(()),
-        result = cycle_client(access.clone(), &remote, &space, &organization, &stop) => result,
+        result = cycle_client(access.clone(), &remote, &space, &organization, &stop, private) => result,
         result = crate::item_body_sync::cycle_client(access.clone(), &remote, &space, &bodies, &stop) => result,
     }
 }

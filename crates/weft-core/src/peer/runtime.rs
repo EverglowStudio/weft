@@ -750,6 +750,17 @@ impl Worker {
                             workspace_id: self.config.scope.workspace_id.clone(),
                         },
                         self.stop.clone(),
+                        if lease.kind == RouteKind::Cloud {
+                            self.config
+                                .cloud
+                                .as_ref()
+                                .expect("verified cloud route has configuration")
+                                .pairing_id
+                                .clone()
+                        } else {
+                            self.config.lan_pairing_id.clone()
+                        },
+                        lease.identity.node_id.clone(),
                     )
                     .boxed()
                 });

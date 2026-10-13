@@ -626,7 +626,9 @@ pub(super) async fn cycle(
         workspace_id: record.workspace_id.clone(),
     };
     let remote = crate::pairing::client(record)?;
-    let result = cycle_client(access, &remote, &key, publish, stop).await;
+    let private =
+        crate::account_private::sync::PrivateSync::new(key.clone(), record.id.clone(), None);
+    let result = cycle_client(access, &remote, &key, publish, stop, private).await;
     remote.close().await;
     result
 }
@@ -638,11 +640,13 @@ pub(crate) async fn cycle_client(
     key: &ItemSpaceKey,
     publish: &watch::Sender<PeerStatus>,
     stop: &CancellationToken,
+    mut private: crate::account_private::sync::PrivateSync,
 ) -> Result<(), ConnectError> {
     let mut incoming = remote.item_watch(key.clone());
     let mut outgoing = access.item_watch(key.clone());
     let source = SyncClient::Remote(remote.clone());
     let local = SyncClient::Local(access.clone());
+    let mut private_changed = access.changed.clone();
     let work = async {
         validate_state(
             key,
@@ -664,6 +668,8 @@ pub(crate) async fn cycle_client(
             validate_state(key, &left)?;
             let (pushed, _) = direction(&local, &source, &left, &right, &mut push, publish).await?;
             progress |= pushed;
+            progress |= private.step(&access, remote).await?;
+            private_changed.borrow_and_update();
             let (left, right, delay) = finish_round(
                 &local,
                 &source,
@@ -680,6 +686,10 @@ pub(crate) async fn cycle_client(
                     _ = stop.cancelled() => return Ok(()),
                     _ = access.stop.cancelled() => return Ok(()),
                     _ = crate::sleep(delay.saturating_sub(started.elapsed())) => break,
+                    changed = private_changed.changed() => {
+                        if changed.is_err() { return Ok(()); }
+                        break;
+                    },
                     result = next(&mut incoming) => {
                         let state = result?;
                         validate_state(key, &state)?;

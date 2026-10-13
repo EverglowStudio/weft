@@ -24,7 +24,7 @@ use uniffi_core::async_runtime::CancellationToken;
 
 const FILE_ALLOWED_HEADERS: &str = "range, if-range, if-none-match, if-match";
 
-const ALLOWED_HEADERS: &str = "authorization, content-type, connect-protocol-version, connect-timeout-ms, connect-accept-encoding, connect-content-encoding";
+const ALLOWED_HEADERS: &str = "authorization, content-type, connect-protocol-version, connect-timeout-ms, connect-accept-encoding, connect-content-encoding, x-weft-account-capability";
 
 /// Configuration does not expose certificate private keys or bearer tokens; certificates and tokens must be paired out of band.
 #[derive(Clone)]
