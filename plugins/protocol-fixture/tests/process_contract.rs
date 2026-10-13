@@ -196,6 +196,121 @@ async fn replacement_rejects_buffered_discover_and_resolve_results() {
 }
 
 #[tokio::test]
+async fn remote_read_deadline_retains_origin_and_does_not_poison_the_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::new();
+    let (plugin, marker) = start(&host, dir.path(), "wire-read-timeout", "fixture").await;
+    let mut stream = plugin
+        .read(
+            &Attempt::new("remote-read-deadline", 1).unwrap(),
+            read_request(),
+            CALL_TIMEOUT,
+        )
+        .unwrap();
+    assert!(stream.message().await.unwrap().is_some());
+    let error = tokio::time::timeout(CALL_TIMEOUT, stream.message())
+        .await
+        .expect("original call deadline bounds the remote failure")
+        .unwrap_err();
+    let Error::RemoteTimeout(rpc) = &error else {
+        panic!("wire DeadlineExceeded must not become a local Host timeout");
+    };
+    assert_eq!(rpc.code, ErrorCode::DeadlineExceeded);
+    assert_eq!(
+        rpc.message.as_deref(),
+        Some("fixture upstream read deadline")
+    );
+    assert_eq!(error.to_string(), "remote plugin call deadline exceeded");
+    let Error::RemoteTimeout(repeated) = stream.cancel_and_wait().await.unwrap_err() else {
+        panic!("the completed read must keep its original terminal error");
+    };
+    assert!(Arc::ptr_eq(rpc, &repeated));
+    // A successful independent call on the same instance proves this did not
+    // take the fatal RPC path. It does not retry the failed Read.
+    plugin
+        .discover(
+            &Attempt::new("after-remote-read-deadline", 1).unwrap(),
+            discover(Vec::new()),
+            CALL_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    let lines = events(&marker);
+    assert_eq!(
+        lines.iter().filter(|line| line.as_str() == "read").count(),
+        1
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.as_str() == "read-timeout")
+            .count(),
+        1
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.as_str() == "cancel")
+            .count(),
+        2
+    );
+    assert!(!lines.iter().any(|line| line == "shutdown"));
+    host.close().await.unwrap();
+    assert_reaped(&marker);
+}
+
+#[tokio::test]
+async fn remote_read_observation_and_cleanup_deadlines_survive_actual_reaping() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::new();
+    let (plugin, marker) = start(&host, dir.path(), "wire-read-timeout-tail", "fixture").await;
+    let mut stream = plugin
+        .read(
+            &Attempt::new("remote-read-deadline-tail", 1).unwrap(),
+            read_request(),
+            CALL_TIMEOUT,
+        )
+        .unwrap();
+    assert!(stream.message().await.unwrap().is_some());
+    let error = tokio::time::timeout(CALL_TIMEOUT, stream.message())
+        .await
+        .expect("original cleanup/reap budget remains in force")
+        .unwrap_err();
+    let (primary, cleanup) = call_cleanup(&error);
+    let Error::CallObservation { cause, observation } = primary.as_ref() else {
+        panic!("business and observation origins must both remain typed");
+    };
+    for (branch, message) in [
+        (cause, "fixture upstream read deadline"),
+        (observation, "fixture observation deadline"),
+        (cleanup, "fixture cancellation deadline"),
+    ] {
+        let Error::RemoteTimeout(rpc) = branch.as_ref() else {
+            panic!("all three wire deadlines must retain their origin");
+        };
+        assert_eq!(rpc.code, ErrorCode::DeadlineExceeded);
+        assert_eq!(rpc.message.as_deref(), Some(message));
+    }
+    same_call_cleanup(&stream.cancel_and_wait().await.unwrap_err(), &error);
+    assert_reaped(&marker);
+    same_call_cleanup(&stream.message().await.unwrap_err(), &error);
+    same_call_cleanup(&host.close().await.unwrap_err(), &error);
+    let lines = events(&marker);
+    assert_eq!(
+        lines.iter().filter(|line| line.as_str() == "read").count(),
+        1
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.as_str() == "cancel")
+            .count(),
+        1
+    );
+    assert!(lines.iter().any(|line| line == "shutdown"));
+}
+
+#[tokio::test]
 async fn cancel_rpc_failures_are_reported_after_process_reaping() {
     for mode in [
         "wire-cancel-error",
@@ -226,7 +341,12 @@ async fn cancel_rpc_failures_are_reported_after_process_reaping() {
                 );
             }
             "wire-cancel-canceled" => assert!(matches!(source.as_ref(), Error::Cancelled)),
-            _ => assert!(matches!(source.as_ref(), Error::Timeout)),
+            _ => match source.as_ref() {
+                // The Host and Connect client enforce the same control deadline.
+                Error::Timeout => {}
+                Error::RemoteTimeout(rpc) => assert_eq!(rpc.code, ErrorCode::DeadlineExceeded),
+                _ => panic!("cancellation cleanup must retain a deadline error"),
+            },
         }
         // No close/wait_exit call may be needed to make this assertion pass.
         assert_reaped(&marker);

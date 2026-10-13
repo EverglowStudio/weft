@@ -19,8 +19,13 @@ use weft_plugin_sdk::ConnectError;
 pub enum Error {
     #[error("plugin call cancelled")]
     Cancelled,
+    /// A deadline owned by this Host elapsed.
     #[error("plugin call deadline exceeded")]
     Timeout,
+    /// DeadlineExceeded received through the plugin Connect boundary.
+    /// This can originate in Connect's client deadline or in its remote peer.
+    #[error("remote plugin call deadline exceeded")]
+    RemoteTimeout(#[source] Arc<ConnectError>),
     #[error("plugin attempt was superseded")]
     StaleAttempt,
     #[error("plugin host or process is closing")]
@@ -81,7 +86,7 @@ impl Error {
 impl From<ConnectError> for Error {
     fn from(value: ConnectError) -> Self {
         match value.code {
-            weft_plugin_sdk::ErrorCode::DeadlineExceeded => Self::Timeout,
+            weft_plugin_sdk::ErrorCode::DeadlineExceeded => Self::RemoteTimeout(Arc::new(value)),
             weft_plugin_sdk::ErrorCode::Canceled => Self::Cancelled,
             _ => Self::Rpc(Arc::new(value)),
         }
@@ -94,4 +99,95 @@ impl From<std::io::Error> for Error {
 }
 fn protocol(value: ConnectError) -> Error {
     Error::Protocol(Arc::new(value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use weft_plugin_sdk::ErrorCode;
+
+    #[test]
+    fn remote_timeout_retains_the_complete_connect_error_with_fixed_display() {
+        let mut original = ConnectError::deadline_exceeded("synthetic private upstream body")
+            .with_source(std::io::Error::other("synthetic local transport cause"))
+            .with_http_status(ErrorCode::Unavailable.http_status())
+            .with_detail(connectrpc::ErrorDetail {
+                type_url: "fixture.timeout".into(),
+                value: Some("AQ".into()),
+                debug: None,
+            });
+        original
+            .response_headers_mut()
+            .insert("x-fixture-header", "header-value".parse().unwrap());
+        original
+            .trailers_mut()
+            .insert("x-fixture-trailer", "trailer-value".parse().unwrap());
+        let expected = original.clone();
+        let error = Error::from(original);
+        let Error::RemoteTimeout(retained) = &error else {
+            panic!("Connect deadline must retain its typed origin");
+        };
+        assert_eq!(retained.code, expected.code);
+        assert_eq!(retained.message, expected.message);
+        assert_eq!(retained.details.len(), 1);
+        assert_eq!(retained.details[0].type_url, expected.details[0].type_url);
+        assert_eq!(retained.details[0].value, expected.details[0].value);
+        assert_eq!(retained.details[0].debug, expected.details[0].debug);
+        assert_eq!(retained.http_status(), expected.http_status());
+        assert_eq!(retained.response_headers(), expected.response_headers());
+        assert_eq!(retained.trailers(), expected.trailers());
+        assert!(Arc::ptr_eq(
+            &retained.source_arc().unwrap(),
+            &expected.source_arc().unwrap()
+        ));
+        assert!(std::error::Error::source(&error).is_some());
+        assert_eq!(error.to_string(), "remote plugin call deadline exceeded");
+        let Error::RemoteTimeout(cloned) = error.clone() else {
+            unreachable!()
+        };
+        assert!(Arc::ptr_eq(retained, &cloned));
+        assert!(std::error::Error::source(&Error::Timeout).is_none());
+        assert_eq!(Error::Timeout.to_string(), "plugin call deadline exceeded");
+    }
+
+    #[test]
+    fn remote_timeout_keeps_local_timeout_cleanup_and_protocol_policy() {
+        for timeout in [
+            Error::Timeout,
+            Error::from(ConnectError::deadline_exceeded("synthetic deadline")),
+        ] {
+            assert!(!timeout.has_cleanup());
+            assert!(!timeout.is_protocol());
+            let observed = Error::CallObservation {
+                cause: Arc::new(timeout.clone()),
+                observation: Arc::new(timeout.clone()),
+            };
+            assert!(!observed.has_cleanup());
+            assert!(!observed.is_protocol());
+            for failed_cleanup in [
+                Error::Cleanup(Arc::new(timeout.clone())),
+                Error::CallCleanup {
+                    cause: Arc::new(observed),
+                    cleanup: Arc::new(timeout),
+                },
+            ] {
+                assert!(failed_cleanup.has_cleanup());
+                assert!(!failed_cleanup.is_protocol());
+            }
+        }
+        assert!(matches!(
+            Error::from(ConnectError::canceled("synthetic cancellation")),
+            Error::Cancelled
+        ));
+        for code in [
+            ErrorCode::DataLoss,
+            ErrorCode::ResourceExhausted,
+            ErrorCode::Unavailable,
+        ] {
+            assert!(matches!(
+                Error::from(ConnectError::new(code, "synthetic RPC")),
+                Error::Rpc(error) if error.code == code
+            ));
+        }
+    }
 }

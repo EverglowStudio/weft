@@ -85,6 +85,10 @@ impl PluginService for Raw {
                 if mode == "progress-binding" { binding.lease_id += 1; }
                 if mode == "progress-oversize" { binding.request_id = "x".repeat(MAX_PROGRESS_BYTES + 1); }
                 yield ProgressFrame { invocation: Some(binding).into(), ..Default::default() };
+                if mode == "read-timeout-tail" {
+                    finished.cancelled().await;
+                    Err(ConnectError::deadline_exceeded("fixture observation deadline"))?;
+                }
                 if mode == "progress-loss" { return; }
                 if mode == "progress-stall" { std::future::pending::<()>().await; }
                 if mode.starts_with("progress-cancel-") {
@@ -211,6 +215,32 @@ impl PluginService for Raw {
         let request = request.to_owned_message();
         if matches!(
             self.fixture.mode.as_str(),
+            "read-timeout" | "read-timeout-tail"
+        ) {
+            self.fixture.mark("read");
+            let invocation = request.invocation.as_option().unwrap().clone();
+            let observation = self
+                .observations
+                .lock()
+                .unwrap()
+                .get(&invocation.lease_id)
+                .cloned()
+                .unwrap();
+            let fixture = self.fixture.clone();
+            let offset = request.offset;
+            let stream: PluginStream = Box::pin(async_stream::try_stream! {
+                yield ReadFrame { invocation: Some(invocation).into(), sequence: 1,
+                    offset, data: vec![0], ..Default::default() };
+                // Reuse the real ACK to make the first frame observable before
+                // the typed upstream failure, without adding a timing race.
+                observation.acknowledged.cancelled().await;
+                fixture.mark("read-timeout");
+                Err(ConnectError::deadline_exceeded("fixture upstream read deadline"))?;
+            });
+            return Ok(Response::new(stream));
+        }
+        if matches!(
+            self.fixture.mode.as_str(),
             "progress-late-observe" | "progress-late-read"
         ) {
             self.fixture.mark("read");
@@ -292,6 +322,9 @@ impl PluginService for Raw {
                 Err(ConnectError::unavailable("fixture cancellation failed"))
             }
             "cancel-canceled" => Err(ConnectError::canceled("fixture cancellation refused")),
+            "read-timeout-tail" => Err(ConnectError::deadline_exceeded(
+                "fixture cancellation deadline",
+            )),
             "cancel-timeout" => std::future::pending().await,
             _ => Ok(Response::new(Empty::default())),
         }
