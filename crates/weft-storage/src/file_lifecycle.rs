@@ -35,15 +35,13 @@ pub(crate) enum LockError {
 }
 
 pub(crate) async fn lock(tx: &DatabaseTransaction) -> Result<(), LockError> {
-    let updated = db!(
-        metadata::Entity::update_many()
-            .col_expr(
-                metadata::Column::SchemaVersion,
-                Expr::col(metadata::Column::SchemaVersion),
-            )
-            .filter(metadata::Column::Id.eq(1))
-            .exec(tx)
-    )
+    let updated = db!(metadata::Entity::update_many()
+        .col_expr(
+            metadata::Column::SchemaVersion,
+            Expr::col(metadata::Column::SchemaVersion),
+        )
+        .filter(metadata::Column::Id.eq(1))
+        .exec(tx))
     .map_err(LockError::Database)?;
     if updated.rows_affected != 1 {
         return Err(LockError::MetadataRowCount);

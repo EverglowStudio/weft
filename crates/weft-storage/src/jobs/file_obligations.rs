@@ -180,7 +180,11 @@ impl JobStore {
                 .one(tx)
                 .await?
                 .ok_or(JobError::Schema)?;
-            if raw.file_hash.as_ref().is_some_and(|projected| projected != hash) {
+            if raw
+                .file_hash
+                .as_ref()
+                .is_some_and(|projected| projected != hash)
+            {
                 return Err(JobError::Schema);
             }
             let row = job::Entity::find_by_id((raw.namespace.clone(), raw.command_id.clone()))
@@ -300,7 +304,12 @@ async fn checked_scope(
     for value in [&row.namespace, &row.publication_scope] {
         validate_text(value, 128).map_err(|_| JobError::Schema)?;
     }
-    for value in [&row.app_id, &row.workspace_id, &row.target_node, &row.plugin_id] {
+    for value in [
+        &row.app_id,
+        &row.workspace_id,
+        &row.target_node,
+        &row.plugin_id,
+    ] {
         validate_text(value, 256).map_err(|_| JobError::Schema)?;
     }
     Ok(row)

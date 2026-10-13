@@ -40,7 +40,8 @@ impl Store {
     ) -> ItemResult<ItemSpaceState> {
         crdt::validate_key(key)?;
         let row = super::entities::space::Entity::find_by_id((
-            key.app_id.clone(), key.workspace_id.clone(),
+            key.app_id.clone(),
+            key.workspace_id.clone(),
         ))
         .one(tx)
         .await?
@@ -59,7 +60,9 @@ impl Store {
         limit: u32,
     ) -> ItemResult<ItemFileObligations> {
         if hash.len() != 64
-            || !hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || !hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             || !(1..=128).contains(&limit)
         {
             return Err(ItemError::InvalidPage);
@@ -97,25 +100,36 @@ impl Store {
         for row in local {
             let space = checked_key(&row.app_id, &row.workspace_id, &row.item_id)?;
             let current = item::Entity::find_by_id((
-                row.app_id.clone(), row.workspace_id.clone(), row.item_id.clone(),
+                row.app_id.clone(),
+                row.workspace_id.clone(),
+                row.item_id.clone(),
             ))
             .one(tx)
             .await?
             .map(queries::item_value)
             .transpose()
             .map_err(|_| ItemError::Schema)?;
-            if row.source_pairing_id.as_ref().is_some_and(|pairing| !crdt::valid_id(pairing)) {
+            if row
+                .source_pairing_id
+                .as_ref()
+                .is_some_and(|pairing| !crdt::valid_id(pairing))
+            {
                 return Err(ItemError::Schema);
             }
             let local = queries::local_state(row).map_err(|_| ItemError::Schema)?;
             if let Some(file) = current.as_ref().and_then(|item| item.summary.file.as_ref())
                 && file.hash == local.hash
                 && (local.verified_bytes > file.size
-                    || (local.status == LocalFileStatus::Ready && local.verified_bytes != file.size))
+                    || (local.status == LocalFileStatus::Ready
+                        && local.verified_bytes != file.size))
             {
                 return Err(ItemError::Schema);
             }
-            result.local.push(LocalHashReference { space, local, current });
+            result.local.push(LocalHashReference {
+                space,
+                local,
+                current,
+            });
         }
         Ok(result)
     }

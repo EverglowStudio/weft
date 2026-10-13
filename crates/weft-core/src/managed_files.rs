@@ -88,7 +88,10 @@ impl ManagedFiles {
         manifest: &Manifest,
     ) -> ManagedFileResult<crate::files::ExactReleaseGuard> {
         let (reply, receive) = oneshot::channel();
-        self.submit(Command::ReleaseExact { manifest: manifest.clone(), reply })?;
+        self.submit(Command::ReleaseExact {
+            manifest: manifest.clone(),
+            reply,
+        })?;
         receive_result(receive).await
     }
 

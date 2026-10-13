@@ -891,27 +891,25 @@ mod file_lifecycle_contract {
         let catalog = CatalogStore::new(&store);
         store
             .connection()
-            .execute(
-                Table::rename().table(
-                    Alias::new("weft_metadata"),
-                    Alias::new("contract_saved_metadata"),
-                ),
-            )
+            .execute(Table::rename().table(
+                Alias::new("weft_metadata"),
+                Alias::new("contract_saved_metadata"),
+            ))
             .await
             .unwrap();
         assert!(matches!(
-            tokio::time::timeout(DEADLINE, catalog.begin()).await.unwrap(),
+            tokio::time::timeout(DEADLINE, catalog.begin())
+                .await
+                .unwrap(),
             Err(CatalogError::Item(weft_storage::items::ItemError::Database))
         ));
         // Use the same singleton pool after the failed owned transaction.
         store
             .connection()
-            .execute(
-                Table::rename().table(
-                    Alias::new("contract_saved_metadata"),
-                    Alias::new("weft_metadata"),
-                ),
-            )
+            .execute(Table::rename().table(
+                Alias::new("contract_saved_metadata"),
+                Alias::new("weft_metadata"),
+            ))
             .await
             .unwrap();
         let tx = tokio::time::timeout(DEADLINE, catalog.begin())

@@ -253,7 +253,11 @@ fn target_checked(row: target::Model) -> JobResult<TargetSnapshot> {
     if let Some(PublicationBase::Existing { object, baseline }) = &base {
         object.reference.validate().map_err(|_| JobError::Schema)?;
         validate_uuid(&object.item_id).map_err(|_| JobError::Schema)?;
-        let expected_kind = if source.directory { ItemKind::Folder } else { ItemKind::File };
+        let expected_kind = if source.directory {
+            ItemKind::Folder
+        } else {
+            ItemKind::File
+        };
         if object.reference.namespace != row.namespace
             || object.reference.target_key != row.target_key
             || object.revision == 0
@@ -346,15 +350,21 @@ fn target_checked(row: target::Model) -> JobResult<TargetSnapshot> {
         }
         // Target plans can only publish this exact file (plus a placement).
         // A second embedded hash must not evade the target's indexed projection.
-        let expected_kind = if source.directory { ItemKind::Folder } else { ItemKind::File };
+        let expected_kind = if source.directory {
+            ItemKind::Folder
+        } else {
+            ItemKind::File
+        };
         for mutation in &plan.mutations {
             match mutation {
                 ItemMutation::Create { kind, file, .. }
                     if *kind == expected_kind
                         && file.as_ref() == intent.as_ref().and_then(|i| i.file.as_ref()) => {}
-                ItemMutation::SetFile { item: crate::items::ItemRef::Id(id), file }
-                    if Some(id) == row.item_id.as_ref()
-                        && Some(file) == intent.as_ref().and_then(|i| i.file.as_ref()) => {}
+                ItemMutation::SetFile {
+                    item: crate::items::ItemRef::Id(id),
+                    file,
+                } if Some(id) == row.item_id.as_ref()
+                    && Some(file) == intent.as_ref().and_then(|i| i.file.as_ref()) => {}
                 ItemMutation::Link { .. } => {}
                 _ => return Err(JobError::Schema),
             }

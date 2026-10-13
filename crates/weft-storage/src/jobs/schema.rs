@@ -86,14 +86,39 @@ pub async fn create_schema(connection: &impl ConnectionTrait) -> Result<(), Stor
             .col(placement::Column::TargetKey)
     ))?;
     for (name, table, columns) in [
-        ("weft_ingest_target_hash", "weft_ingest_target",
-            vec!["file_hash", "namespace", "command_id", "target_key"]),
-        ("weft_ingest_target_unresolved", "weft_ingest_target",
-            vec!["file_hash", "directory", "enumerated", "namespace", "command_id", "target_key"]),
-        ("weft_publication_object_hash", "weft_publication_object",
-            vec!["file_hash", "kind", "namespace", "publication_scope", "target_key"]),
-        ("weft_ingest_job_unresolved", "weft_ingest_job",
-            vec!["root_target", "namespace", "command_id"]),
+        (
+            "weft_ingest_target_hash",
+            "weft_ingest_target",
+            vec!["file_hash", "namespace", "command_id", "target_key"],
+        ),
+        (
+            "weft_ingest_target_unresolved",
+            "weft_ingest_target",
+            vec![
+                "file_hash",
+                "directory",
+                "enumerated",
+                "namespace",
+                "command_id",
+                "target_key",
+            ],
+        ),
+        (
+            "weft_publication_object_hash",
+            "weft_publication_object",
+            vec![
+                "file_hash",
+                "kind",
+                "namespace",
+                "publication_scope",
+                "target_key",
+            ],
+        ),
+        (
+            "weft_ingest_job_unresolved",
+            "weft_ingest_job",
+            vec!["root_target", "namespace", "command_id"],
+        ),
     ] {
         let mut index = Index::create();
         index.name(name).table(Alias::new(table)).if_not_exists();

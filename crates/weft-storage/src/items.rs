@@ -10,9 +10,9 @@ mod persistence;
 mod projection;
 mod publication;
 pub(crate) use publication::*;
-mod queries;
 #[cfg(not(target_arch = "wasm32"))]
 mod file_obligations;
+mod queries;
 #[cfg(not(target_arch = "wasm32"))]
 pub use file_obligations::*;
 mod rebuild;

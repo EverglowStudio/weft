@@ -236,13 +236,7 @@ async fn begin_wiring_and_borrowed_rollback(url: &str) {
     let held = jobs.begin().await.unwrap();
     let rolled_back_space = space();
     let prepared = first
-        .item_mutate_in_transaction(
-            &held,
-            &rolled_back_space,
-            "borrowed",
-            None,
-            &[create()],
-        )
+        .item_mutate_in_transaction(&held, &rolled_back_space, "borrowed", None, &[create()])
         .await
         .unwrap();
     let rolled_back_id = prepared.created_items["file"].clone();
@@ -306,7 +300,11 @@ async fn begin_wiring_and_borrowed_rollback(url: &str) {
     {
         let competing_job = jobs.begin();
         tokio::pin!(competing_job);
-        assert!(tokio::time::timeout(WAIT, &mut competing_job).await.is_err());
+        assert!(
+            tokio::time::timeout(WAIT, &mut competing_job)
+                .await
+                .is_err()
+        );
         held.commit().await.unwrap();
         let admitted = tokio::time::timeout(DEADLINE, &mut competing_job)
             .await
@@ -354,7 +352,9 @@ async fn missing_metadata_begin_fails_and_returns_connection(url: &str) {
         .unwrap();
     assert!(matches!(jobs.begin().await, Err(JobError::Schema)));
     assert!(matches!(
-        store.item_mutate(&space(), "missing", None, &[create()]).await,
+        store
+            .item_mutate(&space(), "missing", None, &[create()])
+            .await,
         Err(ItemError::Schema)
     ));
     // Both failed begins must have explicitly returned their transaction slot.
@@ -368,7 +368,11 @@ async fn missing_metadata_begin_fails_and_returns_connection(url: &str) {
                     Alias::new("schema_version"),
                     Alias::new("owner_id"),
                 ])
-                .values_panic([original.0.into(), original.1.into(), original.2.clone().into()]),
+                .values_panic([
+                    original.0.into(),
+                    original.1.into(),
+                    original.2.clone().into(),
+                ]),
         ),
     )
     .await
@@ -402,7 +406,8 @@ async fn sqlite_file_lifecycle_real_pools_lock_and_rollback_contract() {
 #[tokio::test]
 #[ignore = "requires an exclusively assigned disposable WEFT_TEST_DATABASE_URL PostgreSQL fixture"]
 async fn postgres_file_lifecycle_real_pools_lock_and_rollback_contract() {
-    let url = std::env::var("WEFT_TEST_DATABASE_URL").expect("isolated PostgreSQL fixture required");
+    let url =
+        std::env::var("WEFT_TEST_DATABASE_URL").expect("isolated PostgreSQL fixture required");
     assert!(url.starts_with("postgres:") || url.starts_with("postgresql:"));
     Store::migrate(&url).await.unwrap();
     direct_lock_and_settlement(&url).await;
