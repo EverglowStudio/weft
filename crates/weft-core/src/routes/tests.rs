@@ -7,6 +7,8 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 mod bounds;
+#[cfg(target_os = "linux")]
+mod controller;
 #[cfg(unix)]
 mod isolation;
 #[cfg(unix)]

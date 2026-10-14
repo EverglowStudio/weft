@@ -48,6 +48,8 @@ impl Controller {
             secret,
             client: reqwest::Client::builder()
                 .no_proxy()
+                // Only loopback HTTP is used; platform certificate roots are unnecessary.
+                .tls_certs_only([])
                 .retry(reqwest::retry::never())
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(2))
