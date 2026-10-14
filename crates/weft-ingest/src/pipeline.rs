@@ -12,6 +12,10 @@ use weft_storage::{
     jobs::{JobClaim, JobError, MAX_PAGE, SourceTarget, TargetSnapshot},
 };
 
+// Each Read keeps the existing per-call deadline, including provider work and
+// backpressure. Windowing bounds a call without limiting the whole-file duration.
+const READ_WINDOW_BYTES: u64 = 64 * 1024 * 1024;
+
 pub(crate) async fn run(
     inner: &Arc<Inner>,
     claim: &JobClaim,
@@ -214,67 +218,82 @@ async fn download(
                 .size
                 .ok_or(Error::Invalid("resolved file has no size"))?;
             let writer = inner.staging.writer(&name, size, writer_stop.clone())?;
-            let (provider_attempt, receiver) = progress.provider_attempt(attempt);
             progress.transfer(0, size);
-            let mut stream = match plugin.read(
-                &provider_attempt,
-                ReadRequest {
-                    target: Some(resolved).into(),
-                    offset: 0,
-                    length: Some(size),
-                    context: context.to_vec(),
-                    ..Default::default()
-                },
-                inner.config.call_timeout,
-            ) {
-                Ok(stream) => stream,
-                Err(error) => {
-                    writer_stop.cancel();
-                    let drained = writer.finish().await;
-                    return Err(with_cleanup(error.into(), drained.err()));
+            let mut bytes = 0_u64;
+            let mut checkpoint = 0_u64;
+            let (received, cleanup) = loop {
+                if let Err(error) = attempt.ensure_current() {
+                    break (Err(error.into()), Ok(()));
                 }
-            };
-            let received: Result<()> = progress
-                .observe(receiver, async {
-                    let mut bytes = 0_u64;
-                    let mut checkpoint = 0_u64;
-                    let mut complete = false;
-                    while let Some(frame) = stream.message().await? {
-                        file_io::record(Counter::ReceivedBytes, frame.data.len() as u64);
-                        attempt.ensure_current()?;
-                        if !frame.data.is_empty() {
-                            bytes = bytes
-                                .checked_add(frame.data.len() as u64)
-                                .ok_or(Error::SourceChanged)?;
-                            if bytes > size {
+                let length = (size - bytes).min(READ_WINDOW_BYTES);
+                let end = bytes + length;
+                let (provider_attempt, receiver) = progress.provider_attempt(attempt);
+                let mut stream = match plugin.read(
+                    &provider_attempt,
+                    ReadRequest {
+                        // The resolved identity and full size remain pinned across calls.
+                        target: Some(resolved.clone()).into(),
+                        offset: bytes,
+                        length: Some(length),
+                        context: context.to_vec(),
+                        ..Default::default()
+                    },
+                    inner.config.call_timeout,
+                ) {
+                    Ok(stream) => stream,
+                    Err(error) => break (Err(error.into()), Ok(())),
+                };
+                let received: Result<()> = progress
+                    .observe(receiver, async {
+                        let mut complete = false;
+                        while let Some(frame) = stream.message().await? {
+                            file_io::record(Counter::ReceivedBytes, frame.data.len() as u64);
+                            attempt.ensure_current()?;
+                            if complete || frame.offset != bytes {
                                 return Err(Error::SourceChanged);
                             }
-                            writer.write(frame.data).await?;
-                            progress.transfer(bytes, size);
-                            if bytes - checkpoint >= weft_core::files::CHECKPOINT_BYTES {
-                                // This is received progress, not durable availability. The
-                                // final intent requires the writer's sync_all and full EOS.
-                                sql(inner.jobs.progress(claim, &target.key, &name, bytes)).await?;
-                                checkpoint = bytes;
+                            if !frame.data.is_empty() {
+                                bytes = bytes
+                                    .checked_add(frame.data.len() as u64)
+                                    .ok_or(Error::SourceChanged)?;
+                                if bytes > end {
+                                    return Err(Error::SourceChanged);
+                                }
+                                writer.write(frame.data).await?;
+                                progress.transfer(bytes, size);
+                                if bytes - checkpoint >= weft_core::files::CHECKPOINT_BYTES {
+                                    // Received progress is cumulative across windows, not
+                                    // durable availability. The final writer still syncs.
+                                    sql(inner.jobs.progress(claim, &target.key, &name, bytes))
+                                        .await?;
+                                    checkpoint = bytes;
+                                }
                             }
+                            complete = frame.complete;
                         }
-                        complete |= frame.complete;
-                    }
-                    if !complete || bytes != size {
-                        return Err(Error::SourceChanged);
-                    }
-                    Ok(())
-                })
-                .await;
-            if received.is_err() {
+                        if !complete || bytes != end {
+                            return Err(Error::SourceChanged);
+                        }
+                        Ok(())
+                    })
+                    .await;
+                if received.is_err() {
+                    writer_stop.cancel();
+                }
+                // Join the original call, even after clean EOF. A failed Cancel
+                // includes process reap; never admit another window on that error.
+                let cleanup = file_io::phase(Phase::RpcDrain, WaitReason::OwnedDrain)
+                    .observe(stream.cancel_and_wait())
+                    .await
+                    .map_err(Error::from);
+                // The loop also performs one zero-length Read for an empty file.
+                if received.is_err() || cleanup.is_err() || bytes == size {
+                    break (received, cleanup);
+                }
+            };
+            if received.is_err() || cleanup.is_err() {
                 writer_stop.cancel();
             }
-            // Even after EOF, retain the cleanup result: failed Cancel RPCs include
-            // process reap and must not be converted into a successful cancellation.
-            let cleanup = file_io::phase(Phase::RpcDrain, WaitReason::OwnedDrain)
-                .observe(stream.cancel_and_wait())
-                .await
-                .map_err(Error::from);
             progress.phase(ProgressPhase::Verify, ProgressStageState::Running);
             let verified = writer.finish().await;
             let verified = match (received, cleanup, verified) {

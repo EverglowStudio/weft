@@ -1,11 +1,15 @@
 #![cfg(unix)]
 #[path = "process_contract/context_preparation.rs"]
 mod context_preparation;
+#[path = "support/events.rs"]
+mod events;
 #[path = "process_contract/file_io.rs"]
 mod file_io;
 #[path = "process_contract/progress.rs"]
 mod progress;
 mod support;
+
+use events::until_event;
 
 use std::{sync::atomic::AtomicUsize, time::Duration};
 use support::*;

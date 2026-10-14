@@ -14,6 +14,8 @@ use weft_plugin_sdk::*;
 use weft_storage::{Store, items::ItemSpaceKey};
 
 pub const SIZE: u64 = MAX_CHUNK_BYTES as u64 * 10 + 17;
+pub const WINDOW_BYTES: u64 = 64 * 1024 * 1024;
+pub const WINDOW_TAIL: u64 = 17;
 pub const WAIT: Duration = Duration::from_secs(15);
 static EVENTS: Mutex<()> = Mutex::new(());
 
@@ -55,6 +57,80 @@ impl Fixture {
         }
         Ok(())
     }
+
+    async fn read_window(
+        &self,
+        call: Call,
+        request: ReadRequest,
+    ) -> Result<PluginStream, ConnectError> {
+        // Exercise the real wire contract with a complete resolved Target.
+        assert_eq!(
+            request.target.as_option(),
+            Some(&target(&request.target.id))
+        );
+        assert_eq!(request.context, b"windowed-context");
+        let length = request.length.expect("explicit bounded range");
+        assert!(length <= WINDOW_BYTES);
+        self.mark(&format!(
+            "window-read {} {} {}",
+            call.invocation.lease_id, request.offset, length
+        ));
+        let frame_progress = self.mode == "window-frame-gated";
+        if !frame_progress {
+            call.progress.begin(
+                ProgressPhase::SourceDownload,
+                ProgressUnit::Bytes,
+                Some(length),
+                ProgressTotalKind::Exact,
+            )?;
+        }
+        let mode = self.mode.clone();
+        let marker = self.marker.clone();
+        Ok(Box::pin(async_stream::try_stream! {
+            let _reading = Reading(marker.clone());
+            let end = request.offset + length;
+            let mut offset = request.offset;
+            let mut sequence = 1;
+            while offset < end {
+                let count = (end - offset).min(MAX_CHUNK_BYTES as u64) as usize;
+                let completed = offset + count as u64 - request.offset;
+                if !frame_progress {
+                    call.progress.report(Progress { completed, ..call.progress.latest().unwrap() })?;
+                }
+                let frame_offset = if mode == "window-wrong-offset" { offset + 1 } else { offset };
+                yield ReadFrame { invocation: Some(call.invocation.clone()).into(), sequence, offset: frame_offset,
+                    data: bytes(offset, count), ..Default::default() };
+                offset += count as u64;
+                sequence += 1;
+                // One frame per invocation respects the SDK's 4 Hz ceiling.
+                if frame_progress && offset == end {
+                    yield ReadFrame { invocation: Some(call.invocation.clone()).into(), sequence, offset,
+                        progress: Some(Progress {
+                            stage_instance: 1, phase: ProgressPhase::SourceDownload.into(), unit: ProgressUnit::Bytes.into(),
+                            completed, total: Some(length), total_kind: ProgressTotalKind::Exact.into(),
+                            stage_state: ProgressStageState::Running.into(), ..Default::default()
+                        }).into(), ..Default::default() };
+                    sequence += 1;
+                }
+                if request.offset == WINDOW_BYTES {
+                    if matches!(mode.as_str(), "window-partial-failure" | "window-dual-failure") {
+                        Err(ConnectError::permission_denied("controlled partial Read failure"))?;
+                    }
+                    if mode == "window-cancel" {
+                        mark(&marker, "window-stalled");
+                        call.cancelled.cancelled().await;
+                        Err(ConnectError::canceled("controlled window cancellation"))?;
+                    }
+                }
+                if mode == "window-short" { return; }
+            }
+            yield ReadFrame { invocation: Some(call.invocation.clone()).into(), sequence, offset,
+                complete: true, ..Default::default() };
+            if mode == "window-late-error" {
+                Err(ConnectError::data_loss("controlled failure after complete"))?;
+            }
+        }))
+    }
 }
 
 struct Reading(PathBuf);
@@ -71,7 +147,18 @@ fn target(id: &str) -> Target {
         display_name: id.into(),
         version: "v1".into(),
         directory,
-        size: (!directory).then_some(SIZE),
+        size: (!directory).then_some(match id {
+            "window-empty" => 0,
+            "window-exact" => WINDOW_BYTES,
+            "window-tail" => WINDOW_BYTES + WINDOW_TAIL,
+            "window-three" => 2 * WINDOW_BYTES + WINDOW_TAIL,
+            _ => SIZE,
+        }),
+        metadata: if id.starts_with("window-") {
+            b"pinned-window-metadata".to_vec()
+        } else {
+            Vec::new()
+        },
         ..Default::default()
     }
 }
@@ -147,9 +234,44 @@ impl Plugin for Fixture {
         })
     }
 
+    async fn finish_call(&self, call: Call) -> Result<(), ConnectError> {
+        // Only the new range contracts use this event/gate. Existing fixture
+        // modes keep their original cleanup behavior and marker sequence.
+        if !self.mode.starts_with("window-") {
+            return Ok(());
+        }
+        let prefix = format!("window-read {} ", call.invocation.lease_id);
+        let events = std::fs::read_to_string(&self.marker).unwrap_or_default();
+        let Some(range) = events.lines().find_map(|line| line.strip_prefix(&prefix)) else {
+            return Ok(());
+        };
+        let offset: u64 = range.split_whitespace().next().unwrap().parse().unwrap();
+        assert!(call.cancelled.is_cancelled());
+        self.mark(&format!("window-cleanup-start {offset}"));
+        if matches!(self.mode.as_str(), "window-gated" | "window-frame-gated")
+            || (self.mode == "window-cancel" && offset == WINDOW_BYTES)
+        {
+            let release = self.marker.with_extension(format!("release-{offset}"));
+            while !release.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        if self.mode == "window-cleanup-failure"
+            || (self.mode == "window-dual-failure" && offset == WINDOW_BYTES)
+        {
+            self.mark(&format!("window-cleanup-error {offset}"));
+            return Err(ConnectError::unavailable("controlled Read cleanup failure"));
+        }
+        self.mark(&format!("window-cleanup-done {offset}"));
+        Ok(())
+    }
+
     async fn read(&self, call: Call, request: ReadRequest) -> Result<PluginStream, ConnectError> {
         self.mark("read");
         self.check_context(&call, &request.context)?;
+        if request.target.id.starts_with("window-") {
+            return self.read_window(call, request).await;
+        }
         if self.mode == "partial-failure" && request.target.id == "b" {
             return Err(ConnectError::data_loss("second file failed"));
         }
@@ -316,21 +438,4 @@ pub async fn register(host: &Host, mode: &str, marker: &Path) -> PluginHandle {
     })
     .await
     .unwrap()
-}
-
-pub async fn until_event(path: &Path, event: &str) {
-    tokio::time::timeout(WAIT, async {
-        loop {
-            if std::fs::read_to_string(path)
-                .unwrap_or_default()
-                .lines()
-                .any(|line| line == event)
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("provider event deadline");
 }
