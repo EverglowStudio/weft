@@ -259,11 +259,13 @@ impl JobStore {
         if !source.directory && (source.version.is_empty() || source.size.is_none()) {
             return Err(JobError::Invalid("resolved file requires version and size"));
         }
-        if source
-            .size
-            .is_some_and(|size| size > claim.snapshot.request.max_file_bytes)
+        if let Some(observed) = source.size
+            && observed > claim.snapshot.request.max_file_bytes
         {
-            return Err(JobError::Capacity);
+            return Err(JobError::FileSizeLimit {
+                observed,
+                limit: claim.snapshot.request.max_file_bytes,
+            });
         }
         let tx = self.begin().await?;
         let result = async {

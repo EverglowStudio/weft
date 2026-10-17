@@ -154,7 +154,7 @@ impl Error {
             Self::Job(JobError::Database(_)) | Self::Storage(_) => {
                 (FailureKind::Database, self.to_string())
             }
-            Self::Capacity | Self::Job(JobError::Capacity) => {
+            Self::Capacity | Self::Job(JobError::Capacity | JobError::FileSizeLimit { .. }) => {
                 (FailureKind::Capacity, self.to_string())
             }
             Self::Job(JobError::Cleanup { primary, cleanup }) => {
@@ -183,6 +183,101 @@ impl Error {
             kind,
             operation: "ingest".into(),
             detail,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_size_limit_failure_reports_exact_unsigned_sizes() {
+        for (observed, limit, detail) in [
+            (
+                1025,
+                1024,
+                "reason=file_size_limit observed_bytes=1025 limit_bytes=1024",
+            ),
+            (
+                u64::MAX,
+                u64::MAX - 1,
+                "reason=file_size_limit observed_bytes=18446744073709551615 limit_bytes=18446744073709551614",
+            ),
+        ] {
+            let error = Error::Job(JobError::FileSizeLimit { observed, limit });
+            assert!(!error.interrupted());
+            assert_eq!(
+                error.failure(),
+                JobFailure {
+                    kind: FailureKind::Capacity,
+                    operation: "ingest".into(),
+                    detail: detail.into(),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn file_size_limit_failure_keeps_primary_detail_through_cleanup() {
+        let primary = Arc::new(JobError::FileSizeLimit {
+            observed: u64::MAX,
+            limit: 1024,
+        });
+        let error = Error::combine(
+            Error::Job(JobError::Cleanup {
+                primary: primary.clone(),
+                cleanup: Arc::new(JobError::Schema),
+            }),
+            Error::Provider(weft_plugin_host::Error::Rpc(Arc::new(
+                weft_plugin_sdk::ConnectError::unavailable("secret-context-must-not-persist"),
+            ))),
+        );
+        assert_eq!(
+            error.failure(),
+            JobFailure {
+                kind: FailureKind::Capacity,
+                operation: "ingest".into(),
+                detail: concat!(
+                    "reason=file_size_limit observed_bytes=18446744073709551615 limit_bytes=1024",
+                    "; cleanup: job schema or durable intent is inconsistent",
+                    "; cleanup: provider Connect code: Unavailable",
+                )
+                .into(),
+            }
+        );
+        let Error::Cleanup { cause, .. } = &error else {
+            panic!("ingest cleanup must retain the primary branch");
+        };
+        let Error::Job(JobError::Cleanup {
+            primary: retained, ..
+        }) = cause.as_ref()
+        else {
+            panic!("job cleanup must retain the typed size limit");
+        };
+        assert!(Arc::ptr_eq(retained, &primary));
+    }
+
+    #[test]
+    fn other_capacity_failures_keep_existing_details() {
+        for (error, detail) in [
+            (
+                Error::Capacity,
+                "ingest scheduling or staging budget exhausted",
+            ),
+            (
+                Error::Job(JobError::Capacity),
+                "persistent job or target budget exhausted",
+            ),
+        ] {
+            assert_eq!(
+                error.failure(),
+                JobFailure {
+                    kind: FailureKind::Capacity,
+                    operation: "ingest".into(),
+                    detail: detail.into(),
+                }
+            );
         }
     }
 }

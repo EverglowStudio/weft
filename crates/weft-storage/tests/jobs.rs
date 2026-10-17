@@ -235,6 +235,21 @@ async fn source_pinning_and_complete_gate_are_durable() {
         jobs.resolved(&claim, &target.key, changed).await,
         Err(JobError::SourceChanged)
     ));
+    let before_rejection = jobs.query(&request.key).await.unwrap();
+    for size in [1025, i64::MAX as u64] {
+        let mut oversized = source.clone();
+        oversized.size = Some(size);
+        assert!(matches!(
+            jobs.resolved(&claim, &target.key, oversized).await,
+            Err(JobError::FileSizeLimit { observed, limit })
+                if observed == size && limit == request.max_file_bytes
+        ));
+        assert_eq!(
+            jobs.target(&request.key, &target.key).await.unwrap().source,
+            source
+        );
+        assert_eq!(jobs.query(&request.key).await.unwrap(), before_rejection);
+    }
     let mut changed = source.clone();
     changed.size = Some(11);
     assert!(matches!(

@@ -225,6 +225,8 @@ pub enum JobError {
     Conflict,
     #[error("persistent job or target budget exhausted")]
     Capacity,
+    #[error("reason=file_size_limit observed_bytes={observed} limit_bytes={limit}")]
+    FileSizeLimit { observed: u64, limit: u64 },
     #[error("job or target not found")]
     NotFound,
     #[error("job claim is expired, cancelled, or superseded")]
