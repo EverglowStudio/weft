@@ -7,7 +7,8 @@ use super::{
 use crate::{Store, repository::db};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait,
-    IntoActiveModel, QueryFilter, QuerySelect, Set, TransactionTrait, sea_query::OnConflict,
+    IntoActiveModel, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
+    sea_query::OnConflict,
 };
 use std::collections::BTreeSet;
 
@@ -329,26 +330,46 @@ impl Store {
         peer: u64,
         candidates: &mut Candidates,
         kind: ItemShardKind,
-    ) -> ItemResult<String> {
-        if let Some(c) = candidates
-            .values()
-            .find(|c| c.kind == kind && c.owner == peer && c.records < MAX_ITEM_SHARD_RECORDS)
+        append: (usize, impl Fn(&loro::LoroGraph, usize) -> ItemResult<()>),
+    ) -> ItemResult<usize> {
+        let (count, write) = append;
+        let excluded = candidates.keys().cloned().collect::<Vec<_>>();
+        for candidate in candidates
+            .values_mut()
+            .filter(|c| c.kind == kind && c.owner == peer && c.records < MAX_ITEM_SHARD_RECORDS)
         {
-            return Ok(c.id.clone());
+            let accepted = candidate.append(count, &write)?;
+            if accepted > 0 {
+                return Ok(accepted);
+            }
         }
-        use shard::Column::*;
-        let mut query = shards(key)
-            .select_only()
-            .column(DocId)
-            .filter(Kind.eq(kind.name()))
-            .filter(AllocationOwner.eq(peer.to_string()))
-            .filter(Records.lt(MAX_ITEM_SHARD_RECORDS as i32));
-        if !candidates.is_empty() {
-            query = query.filter(DocId.is_not_in(candidates.keys().cloned().collect::<Vec<_>>()));
-        }
-        if let Some(id) = db!(query.into_tuple::<String>().one(tx))? {
-            self.load_shard(tx, key, peer, candidates, &id).await?;
-            return Ok(id);
+        // A rejected cold candidate has no transaction changes to retain.
+        candidates.retain(|_, c| !c.allocation_full || c.doc.oplog_vv() != c.base);
+        // Keep the final slot for rollover. Filling another nearly full cold
+        // shard could dirty every slot while leaving part of this append unplaced.
+        if candidates.len() < MAX_ITEM_SHARD_DOCS - 1 {
+            use shard::Column::*;
+            let mut query = shards(key)
+                .select_only()
+                .column(DocId)
+                .filter(Kind.eq(kind.name()))
+                .filter(AllocationOwner.eq(peer.to_string()))
+                .filter(Records.lt(MAX_ITEM_SHARD_RECORDS as i32))
+                .order_by_asc(SnapshotBytes);
+            if !excluded.is_empty() {
+                query = query.filter(DocId.is_not_in(excluded));
+            }
+            if let Some(id) = db!(query.into_tuple::<String>().one(tx))? {
+                self.load_shard(tx, key, peer, candidates, &id).await?;
+                let accepted = candidates
+                    .get_mut(&id)
+                    .ok_or(ItemError::Schema)?
+                    .append(count, &write)?;
+                if accepted > 0 {
+                    return Ok(accepted);
+                }
+                candidates.remove(&id);
+            }
         }
         if candidates.len() >= MAX_ITEM_SHARD_DOCS {
             return Err(ItemError::Capacity);
@@ -358,11 +379,18 @@ impl Store {
             id.clone(),
             super::cache::fresh(key, id.clone(), kind, peer, peer, true)?,
         );
+        let accepted = candidates
+            .get_mut(&id)
+            .ok_or(ItemError::Schema)?
+            .append(count, &write)?;
+        if accepted == 0 {
+            return Err(ItemError::Capacity);
+        }
         self.item_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .observe(candidates);
-        Ok(id)
+        Ok(accepted)
     }
 }
 pub(super) fn dependencies(candidates: &Candidates) -> ItemResult<Vec<String>> {

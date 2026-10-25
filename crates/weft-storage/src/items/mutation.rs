@@ -7,7 +7,25 @@ use super::{
 };
 use crate::{Store, repository::db};
 use sea_orm::{ColumnTrait, DatabaseTransaction, EntityTrait, IntoActiveModel, QueryFilter};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+struct Creation<'a> {
+    temp_id: &'a str,
+    kind: ItemKind,
+    title: &'a str,
+    properties: &'a ItemProperties,
+    file: Option<&'a ItemFile>,
+    id: String,
+}
+
+struct Linking<'a> {
+    temp_id: &'a str,
+    child: String,
+    name: &'a str,
+    properties: &'a ItemProperties,
+    id: String,
+    position: Vec<u8>,
+}
 
 async fn item_row(
     tx: &DatabaseTransaction,
@@ -145,46 +163,83 @@ impl Store {
         let mut created_items = BTreeMap::new();
         let mut created_edges = BTreeMap::new();
         let mut append: BTreeMap<String, VecDeque<Vec<u8>>> = BTreeMap::new();
+        let mut skip = 0;
         for (index, mutation) in mutations.iter().enumerate() {
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
             match mutation {
-                ItemMutation::Create {
-                    temp_id,
-                    kind,
-                    title,
-                    properties,
-                    file,
-                } => {
-                    if !crdt::valid_id(temp_id) || created_items.contains_key(temp_id) {
-                        return Err(ItemError::InvalidMutation);
+                ItemMutation::Create { .. } => {
+                    let mut names = BTreeSet::new();
+                    let mut records = Vec::new();
+                    for value in &mutations[index..] {
+                        let ItemMutation::Create {
+                            temp_id,
+                            kind,
+                            title,
+                            properties,
+                            file,
+                        } = value
+                        else {
+                            break;
+                        };
+                        if !crdt::valid_id(temp_id)
+                            || created_items.contains_key(temp_id)
+                            || !names.insert(temp_id)
+                            || (*kind == ItemKind::File) != file.is_some()
+                        {
+                            return Err(ItemError::InvalidMutation);
+                        }
+                        crdt::validate_text(title, MAX_ITEM_TITLE_BYTES)?;
+                        records.push(Creation {
+                            temp_id,
+                            kind: *kind,
+                            title,
+                            properties,
+                            file: file.as_ref(),
+                            id: uuid::Uuid::new_v4().to_string(),
+                        });
                     }
-                    crdt::validate_text(title, MAX_ITEM_TITLE_BYTES)?;
-                    if (*kind == ItemKind::File) != file.is_some() {
-                        return Err(ItemError::InvalidMutation);
-                    }
-                    let doc_id = self
-                        .allocate_shard(tx, key, peer, &mut candidates, ItemShardKind::Items)
+                    // Consecutive creates have no references to each other. Admit
+                    // an encoded prefix, then project it once in this same tx.
+                    let accepted = self
+                        .allocate_shard(
+                            tx,
+                            key,
+                            peer,
+                            &mut candidates,
+                            ItemShardKind::Items,
+                            (records.len(), |graph, count| {
+                                for record in records.iter().take(count) {
+                                    let node = graph.create_node().map_err(|_| ItemError::Crdt)?;
+                                    let meta =
+                                        graph.node_meta(node).map_err(|_| ItemError::Crdt)?;
+                                    for (k, v) in [
+                                        ("id", record.id.as_str()),
+                                        ("created_by", batch_id.as_str()),
+                                        ("kind", crdt::kind_name(record.kind)),
+                                        ("title", record.title),
+                                    ] {
+                                        meta.insert(k, v).map_err(|_| ItemError::Crdt)?;
+                                    }
+                                    crdt::write_properties(&meta, record.properties)?;
+                                    if record.kind.has_body() {
+                                        meta.insert("body_ref", record.id.as_str())
+                                            .map_err(|_| ItemError::Crdt)?;
+                                    }
+                                    if let Some(file) = record.file {
+                                        crdt::set_file(&meta, file)?;
+                                    }
+                                }
+                                Ok(())
+                            }),
+                        )
                         .await?;
-                    let graph = candidates[&doc_id].graph();
-                    let node = graph.create_node().map_err(|_| ItemError::Crdt)?;
-                    let public_id = uuid::Uuid::new_v4().to_string();
-                    let meta = graph.node_meta(node).map_err(|_| ItemError::Crdt)?;
-                    for (k, v) in [
-                        ("id", public_id.as_str()),
-                        ("created_by", batch_id.as_str()),
-                        ("kind", crdt::kind_name(*kind)),
-                        ("title", title),
-                    ] {
-                        meta.insert(k, v).map_err(|_| ItemError::Crdt)?;
+                    for record in records.into_iter().take(accepted) {
+                        created_items.insert(record.temp_id.to_owned(), record.id);
                     }
-                    crdt::write_properties(&meta, properties)?;
-                    if kind.has_body() {
-                        meta.insert("body_ref", public_id.as_str())
-                            .map_err(|_| ItemError::Crdt)?;
-                    }
-                    if let Some(file) = file {
-                        crdt::set_file(&meta, file)?;
-                    }
-                    created_items.insert(temp_id.clone(), public_id);
+                    skip = accepted - 1;
                 }
                 ItemMutation::Link {
                     temp_id,
@@ -234,50 +289,148 @@ impl Store {
                             );
                         }
                         append
-                            .get_mut(&parent)
-                            .and_then(VecDeque::pop_front)
+                            .get(&parent)
+                            .and_then(VecDeque::front)
+                            .cloned()
                             .ok_or(ItemError::Schema)?
                     } else {
                         append.clear();
                         self.order_position(tx, &row, &mut candidates, &parent, &public_id, order)
                             .await?
                     };
-                    let doc_id = self
-                        .allocate_shard(tx, key, peer, &mut candidates, ItemShardKind::Entries)
-                        .await?;
-                    let graph = candidates[&doc_id].graph();
-                    let anchor = graph.create_node().map_err(|_| ItemError::Crdt)?;
-                    let reference = graph.create_node().map_err(|_| ItemError::Crdt)?;
-                    let a = graph.node_meta(anchor).map_err(|_| ItemError::Crdt)?;
-                    a.insert("id", public_id.as_str())
-                        .map_err(|_| ItemError::Crdt)?;
-                    a.insert("role", "entry_anchor")
-                        .map_err(|_| ItemError::Crdt)?;
-                    let c = graph.node_meta(reference).map_err(|_| ItemError::Crdt)?;
-                    c.insert("id", child.as_str())
-                        .map_err(|_| ItemError::Crdt)?;
-                    c.insert("role", "item_ref").map_err(|_| ItemError::Crdt)?;
-                    let edge = graph
-                        .create_edge(anchor, reference)
-                        .map_err(|_| ItemError::Crdt)?;
-                    let meta = graph.edge_meta(edge).map_err(|_| ItemError::Crdt)?;
-                    for (k, v) in [
-                        ("id", public_id.clone()),
-                        ("created_by", batch_id.clone()),
-                        ("name", crdt::name(name)?),
-                    ] {
-                        meta.insert(k, v).map_err(|_| ItemError::Crdt)?;
+                    let mut records = vec![Linking {
+                        temp_id,
+                        child,
+                        name,
+                        properties,
+                        id: public_id,
+                        position,
+                    }];
+                    // Only batch independent End links to this same parent. Keep
+                    // reserved positions until an encoded prefix is accepted.
+                    // Stop before any invalid lookahead so its error is returned
+                    // at its original mutation, after admitting earlier records.
+                    if matches!(order, ItemOrderTarget::End)
+                        && crdt::name(name).is_ok()
+                        && crdt::properties_json(properties).is_ok()
+                    {
+                        let mut names = BTreeSet::from([temp_id]);
+                        for value in &mutations[index + 1..] {
+                            let ItemMutation::Link {
+                                temp_id,
+                                parent: next_parent,
+                                child,
+                                name,
+                                properties,
+                                order: ItemOrderTarget::End,
+                            } = value
+                            else {
+                                break;
+                            };
+                            if !crdt::valid_id(temp_id)
+                                || created_edges.contains_key(temp_id)
+                                || !names.insert(temp_id)
+                            {
+                                break;
+                            }
+                            let Ok(next_parent) = resolve(next_parent, &created_items) else {
+                                break;
+                            };
+                            if next_parent != parent {
+                                break;
+                            }
+                            let Ok(child) = resolve(child, &created_items) else {
+                                break;
+                            };
+                            // End links cannot change this already checked parent.
+                            let c = match item_row(tx, key, child).await {
+                                Ok(c) => c,
+                                Err(ItemError::NotFound) => break,
+                                Err(error) => return Err(error),
+                            };
+                            if !c.alive
+                                || crdt::name(name).is_err()
+                                || crdt::properties_json(properties).is_err()
+                            {
+                                break;
+                            }
+                            let position = append
+                                .get(&parent)
+                                .and_then(|positions| positions.get(records.len()))
+                                .cloned()
+                                .ok_or(ItemError::Schema)?;
+                            records.push(Linking {
+                                temp_id,
+                                child: child.to_owned(),
+                                name,
+                                properties,
+                                id: uuid::Uuid::new_v4().to_string(),
+                                position,
+                            });
+                        }
                     }
-                    crdt::write_properties(&meta, properties)?;
-                    crdt::set_placement(
-                        &graph,
-                        edge,
-                        &crdt::Placement {
-                            parent_id: parent,
-                            position,
-                        },
-                    )?;
-                    created_edges.insert(temp_id.clone(), public_id);
+                    // Order repair may have changed an existing candidate. Drain
+                    // its projection before the append's isolated encoding trial.
+                    flush(tx, key, &mut row, &mut candidates).await?;
+                    let accepted = self
+                        .allocate_shard(
+                            tx,
+                            key,
+                            peer,
+                            &mut candidates,
+                            ItemShardKind::Entries,
+                            (records.len(), |graph, count| {
+                                for record in records.iter().take(count) {
+                                    let anchor =
+                                        graph.create_node().map_err(|_| ItemError::Crdt)?;
+                                    let reference =
+                                        graph.create_node().map_err(|_| ItemError::Crdt)?;
+                                    let a = graph.node_meta(anchor).map_err(|_| ItemError::Crdt)?;
+                                    a.insert("id", record.id.as_str())
+                                        .map_err(|_| ItemError::Crdt)?;
+                                    a.insert("role", "entry_anchor")
+                                        .map_err(|_| ItemError::Crdt)?;
+                                    let c =
+                                        graph.node_meta(reference).map_err(|_| ItemError::Crdt)?;
+                                    c.insert("id", record.child.as_str())
+                                        .map_err(|_| ItemError::Crdt)?;
+                                    c.insert("role", "item_ref").map_err(|_| ItemError::Crdt)?;
+                                    let edge = graph
+                                        .create_edge(anchor, reference)
+                                        .map_err(|_| ItemError::Crdt)?;
+                                    let meta =
+                                        graph.edge_meta(edge).map_err(|_| ItemError::Crdt)?;
+                                    for (k, v) in [
+                                        ("id", record.id.clone()),
+                                        ("created_by", batch_id.clone()),
+                                        ("name", crdt::name(record.name)?),
+                                    ] {
+                                        meta.insert(k, v).map_err(|_| ItemError::Crdt)?;
+                                    }
+                                    crdt::write_properties(&meta, record.properties)?;
+                                    crdt::set_placement(
+                                        graph,
+                                        edge,
+                                        &crdt::Placement {
+                                            parent_id: parent.clone(),
+                                            position: record.position.clone(),
+                                        },
+                                    )?;
+                                }
+                                Ok(())
+                            }),
+                        )
+                        .await?;
+                    for record in records.into_iter().take(accepted) {
+                        if matches!(order, ItemOrderTarget::End) {
+                            append
+                                .get_mut(&parent)
+                                .and_then(VecDeque::pop_front)
+                                .ok_or(ItemError::Schema)?;
+                        }
+                        created_edges.insert(record.temp_id.to_owned(), record.id);
+                    }
+                    skip = accepted - 1;
                 }
                 ItemMutation::SetTitle { item: r, .. }
                 | ItemMutation::SetProperty { item: r, .. }

@@ -17,6 +17,7 @@ pub(super) struct Candidate {
     pub revision: i64,
     pub records: usize,
     pub encoded_bytes: usize,
+    pub allocation_full: bool,
     pub created_items: BTreeMap<String, String>,
     pub created_edges: BTreeMap<String, String>,
     pub projected_items: u64,
@@ -24,6 +25,39 @@ pub(super) struct Candidate {
 }
 pub(super) type Candidates = BTreeMap<String, Candidate>;
 impl Candidate {
+    /// Admit a prefix against the actual encoded shard, without exposing a
+    /// rejected append to the transaction's projection or mutation receipt.
+    pub fn append(
+        &mut self,
+        count: usize,
+        write: &impl Fn(&LoroGraph, usize) -> ItemResult<()>,
+    ) -> ItemResult<usize> {
+        if self.allocation_full {
+            return Ok(0);
+        }
+        let mut count = count.min(MAX_ITEM_SHARD_RECORDS - self.records);
+        while count > 0 {
+            let doc = self.doc.fork();
+            doc.set_peer_id(self.doc.peer_id())
+                .map_err(|_| ItemError::Crdt)?;
+            let watch = crdt::Watch::new(&doc, self.kind);
+            write(&doc.get_graph(self.kind.name()), count)?;
+            doc.commit();
+            let bytes = doc
+                .export(ExportMode::Snapshot)
+                .map_err(|_| ItemError::Crdt)?;
+            if bytes.len() <= MAX_ITEM_SHARD_BYTES {
+                self.doc = doc;
+                self.watch = watch;
+                self.encoded_bytes = bytes.len();
+                return Ok(count);
+            }
+            count /= 2;
+        }
+        self.allocation_full = true;
+        Ok(0)
+    }
+
     pub fn graph(&self) -> LoroGraph {
         self.doc.get_graph(self.kind.name())
     }
@@ -185,6 +219,7 @@ pub(super) fn fresh(
         revision: 0,
         records: 0,
         encoded_bytes: 0,
+        allocation_full: false,
         created_items: BTreeMap::new(),
         created_edges: BTreeMap::new(),
         projected_items: 0,
@@ -297,6 +332,7 @@ impl Store {
             revision: row.revision,
             records: row.records as usize,
             encoded_bytes: row.snapshot_bytes as usize,
+            allocation_full: false,
             created_items: BTreeMap::new(),
             created_edges: BTreeMap::new(),
             projected_items: 0,
