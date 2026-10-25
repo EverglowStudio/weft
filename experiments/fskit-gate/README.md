@@ -202,7 +202,7 @@ The fixed identity was confirmed again by read-only `security find-identity -v -
 
 `build` uses the selected Xcode SDK, compiles the small Rust binary and native Swift host/extension, creates app bundles directly, embeds validated profiles, then signs extension and host with sandbox/network/FSKit entitlements. The third package demonstrated actual mount success with those profiles and the corrected extension entry. The latest read/xattr repair still requires a fresh central build and mounted execution. Any signing, initialization or mounting rejection remains a concrete platform blocker.
 
-After install, the main agent must confirm **Weft FSKit platform experiment Gate** in **System Settings → General → Login Items & Extensions → By Category → File System Extensions** using the actual UI. That category entry enabled the first package; its per-app detail page did not. Installation and the old package's enablement do not establish that the newly signed extension is enabled. The host app does not mount or start a backend itself.
+After install, the main agent must confirm **Weft P04 Gate** in **System Settings → General → Login Items & Extensions → By Category → File System Extensions** using the actual UI. That category entry enabled the first package; its per-app detail page did not. Installation and the old package's enablement do not establish that the newly signed extension is enabled. The host app does not mount or start a backend itself.
 
 ```sh
 python3 -B scripts/gate.py start
