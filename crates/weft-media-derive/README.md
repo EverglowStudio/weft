@@ -19,11 +19,10 @@ not been compiled or executed; the original media derivation validation does not
 this candidate. Central validation must integrate the matching completed-job compaction storage and
 ingest changes first.
 
-The implementation was prepared on `3433a170b91e9840d8e0ad35ecc2ee57b9bd176d`,
-branch `feat/m10-media-derivation`; builds, tool installation, lockfile integration
-and execution were owned by the integration queue. The historical source and
-validation archive is not distributed with this repository. The results above
-do not validate subsequent API additions or a new host build.
+The implementation was prepared on `3433a170b91e9840d8e0ad35ecc2ee57b9bd176d`.
+The historical source and validation archive is not distributed with this
+repository. The results above do not validate subsequent API additions or a new
+host build.
 
 ## Public contract
 

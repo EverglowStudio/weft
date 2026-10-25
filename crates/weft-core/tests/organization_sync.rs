@@ -536,7 +536,7 @@ async fn pairing_resumes_old_sequence_blocks_and_concurrent_writers_after_close(
     );
     assert!(
         proxy.faults.body_header_calls.load(Ordering::Relaxed) > 0,
-        "the complete pairing must retain S03 header discovery"
+        "the complete pairing must retain header discovery"
     );
     assert_eq!(
         proxy.faults.body_payload_calls.load(Ordering::Relaxed),

@@ -16,7 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if !args.is_empty() {
-        return Err("only --describe or the P05 worker entry point is supported".into());
+        return Err("only --describe or the plugin worker entry point is supported".into());
     }
     // SAFETY: this is the fresh `weft-plugin-host` executable entry point. No fd owner/runtime
     // has been created here, and `weft-plugin-host` supplied this unique inherited descriptor.

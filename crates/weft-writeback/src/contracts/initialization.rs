@@ -1,4 +1,4 @@
-//! P1-01 regressions: visible initialization paths do not prove a successful
+//! Initialization sync regressions: visible paths do not prove a successful
 //! file/directory sync. These are syscall-boundary injections, not power loss.
 use super::*;
 use crate::fault::{Fault, Faults};

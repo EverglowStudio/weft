@@ -90,7 +90,7 @@ epoch gate determine whether the callback may return a positive byte count.
 - The backend requests `videotoolbox-copy`; unsupported profiles may use mpv's
   software decoder (including High10). It never automatically transcodes. The option does not establish
   hardware decoding, physical-device behavior, A/V synchronization or physical
-  speaker output. MPV-01 digital audio observations have their own evidence scope.
+  speaker output. Digital audio observations retain their separate evidence scope.
 - Close first submits stop for the current load, then stops admission,
   wakes/cancels reads, frees the render context under its
   EGL context, finishes submitted GL work, then calls `mpv_terminate_destroy` off
@@ -226,7 +226,7 @@ not identities of removed AVPlayer objects. Independent native END_FILE errors
 must remain observable; these strict migrated cases cannot pass by swallowing an
 error or extending their deadlines.
 
-MPV-03 owns the remaining original video matrix and performance differences.
+The remaining original video matrix and performance differences are unverified.
 Earlier AVFoundation results remain historical evidence, including its unsupported
 original MKV. They do not establish MPV support or regressions. Window-pressure
 cancellation/close, multiple owners, GL context loss, full decoder/GPU allocation

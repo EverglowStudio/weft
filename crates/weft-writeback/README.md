@@ -120,7 +120,7 @@ An epoch updated while holding the root's native lock fences stale SQL writers.
 Every changing transaction begins SQLite **Immediate before receipt or expected
 reads**, matching Item storage's actual cross-connection database lock. Publication does:
 
-`root fence -> P13 expected-file/receipt hook -> P10 SetFile + Ready -> P15 Published/pending-sync -> COMMIT`
+`root fence -> mount catalog expected-file/receipt hook -> Item SetFile + Ready -> writeback Published/pending-sync -> COMMIT`
 
 Any error rolls back the whole transaction. No filesystem work or mount syscall
 occurs inside it. A CAS-success/SQL-failure window preserves the work file and
@@ -137,7 +137,7 @@ returns the original Applied receipt, Cancelled for an aborted Preparing record,
 RecoveryRequired for a pending boundary, or None if it was never admitted.
 Recovery never initiates a remote transfer or invents an ACK.
 
-### Initialization sync retries (P1-01)
+### Initialization sync retries
 
 Every root open syncs the root's parent, the validated owner file and the dirty
 directory, including when those paths already exist. Ownership is accepted only
@@ -257,7 +257,7 @@ Record the integrated source revision/dirty state and artifact identity with the
 central logs. Central source hashes, commands, original failures and results are recorded in
 the historical writeback validation archive. The single source review is complete;
 no further review was started. To select only the
-three added P1-01 contracts there, use the same environment and manifest with
+three added initialization sync regression contracts, use the same environment and manifest with
 `-p weft-writeback --lib contracts::initialization::`. The full library command
 above still includes all fourteen ordinary contracts and the parent-owned kill
 scenarios; a focused filter does not replace that suite.

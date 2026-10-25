@@ -15,7 +15,7 @@ fix described below.
 
 ## Fix inherited from siuper-core
 
-The uniffi-async S07 R1-02 fix changes only `src/sahpool.rs`:
+The SAH-pool handle cleanup and unpause rollback fix changes only `src/sahpool.rs`:
 `PendingAccessHandle` closes newly acquired handles that have not entered the
 pool if reading the file header fails. `UnpauseRollback` releases acquired
 handles when resuming the pool fails or is cancelled, preserving the original

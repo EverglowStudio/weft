@@ -26,15 +26,11 @@ pub fn image_request(
         return Err(Error::Invalid("image demand does not match the CAS source"));
     }
     if demand.frame_index != 0 || demand.recipe_version != 1 || demand.max_edge != 1024 {
-        return Err(Error::Invalid(
-            "unsupported M08 image recipe, frame or edge",
-        ));
+        return Err(Error::Invalid("unsupported image recipe, frame or edge"));
     }
     if let Some(region) = demand.region {
         if region.x != 0 || region.y != 0 || region.width == 0 || region.height == 0 {
-            return Err(Error::Invalid(
-                "M08 image bounds must cover the stored image",
-            ));
+            return Err(Error::Invalid("image bounds must cover the stored image"));
         }
         if u64::from(region.width) * u64::from(region.height) > MAX_INPUT_PIXELS {
             return Err(Error::Capacity);

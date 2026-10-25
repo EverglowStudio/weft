@@ -310,7 +310,7 @@ mounted graph02 contract, including fresh 90-byte reads, old 78-byte FD reads,
 all alias replacements and real callback/reply drain. Neither the SDK probe nor
 the ordinary-disk/SQL sources above proves this production path.
 
-The R1-01/R1-03 repair adds four contract sources while retaining the original
+The discovery and recovery fixes add four contract sources while retaining the original
 20 contracts. None has been run in this worktree. Central can select the new
 contracts with the following exact filters after combining the catalog delta:
 

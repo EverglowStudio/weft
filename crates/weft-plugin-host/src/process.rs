@@ -62,7 +62,7 @@ impl Executable {
             .ok()
             .and_then(|value| value.parse().ok())
             .filter(|raw| *raw > 2)
-            .ok_or_else(|| std::io::Error::other("missing P05 inherited descriptor"))?;
+            .ok_or_else(|| std::io::Error::other("missing inherited plugin descriptor"))?;
         // SAFETY: scalar fcntl checks liveness; ownership is established by the
         // entry-point contract above, not inferred from an arbitrary integer.
         let flags = unsafe { nix::libc::fcntl(raw, nix::libc::F_GETFD) };
@@ -70,7 +70,9 @@ impl Executable {
             return Err(std::io::Error::last_os_error());
         }
         if flags & nix::libc::FD_CLOEXEC != 0 {
-            return Err(std::io::Error::other("descriptor was not inherited by P05"));
+            return Err(std::io::Error::other(
+                "descriptor was not inherited by the plugin worker",
+            ));
         }
         // SAFETY: the fresh entry point transfers this descriptor exactly once.
         let descriptor = unsafe { OwnedFd::from_raw_fd(raw) };

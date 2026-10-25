@@ -383,7 +383,7 @@ pub(super) async fn run() -> Result<()> {
             && MAX_MANIFEST_PAGE_CHUNKS == 256
             && DOWNLOAD_CONCURRENCY == 8
             && CHECKPOINT_BYTES == 4 * MIB,
-        "file_scale requires the frozen I05 file protocol parameters",
+        "file_scale requires the frozen file-transfer protocol parameters",
     )?;
     let directory = tempfile::tempdir()?;
     let mut resources = Resources::default();

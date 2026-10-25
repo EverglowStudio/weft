@@ -670,7 +670,7 @@ Sixteen original mount publisher contract sources under `tests::staging` cover:
   abandonment, strict duplicate identity, terminal callback rejection and tagged
   settlement of a never-visible predecessor chain.
 
-Two selected mount publisher R1-02 contracts additionally cover unexpanded Materialized
+Two selected mount publisher recovery contracts additionally cover unexpanded Materialized
 directory reversal and retained realized children after reopen. These 35 seed
 contracts remain in the FSKit host integration candidate. The schema-index rejection contract now
 restores `schema::VERSION` after testing version 2, so its subsequent missing-index
