@@ -454,7 +454,7 @@ def cleanup(_):
 
 
 def parser():
-    p = argparse.ArgumentParser(description="P04 独立 FSKit 平台门；实际命令仅由主 agent 串行执行。")
+    p = argparse.ArgumentParser(description="独立 FSKit 平台实验；实际命令仅由主 agent 串行执行。")
     sub = p.add_subparsers(dest="command", required=True)
     for name, help_text in [("init", "新建独立运行目录与资源标记"), ("install", "注册独立签名 App"),
                            ("start", "启动本轮后端"), ("mount", "挂载本轮 FSKit 资源"),
@@ -491,7 +491,7 @@ def main():
                 atomic_json(run.evidence / f"blocked-{args.command}.json", dict(step=args.command, error=detail, accepted=False))
             except Exception:
                 pass
-        print(f"P04 {args.command} 失败：{detail}", file=sys.stderr)
+        print(f"FSKit experiment {args.command} 失败：{detail}", file=sys.stderr)
         return 1
     return 0
 

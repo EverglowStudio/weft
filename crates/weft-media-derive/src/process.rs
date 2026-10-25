@@ -578,7 +578,8 @@ mod tests {
             run(&paths, "ffprobe", &["-version".into()], None, &stop, 32),
             Err(Error::Capacity)
         ));
-        let corpus = PathBuf::from(std::env::var_os("WEFT_M10_CORPUS").expect("fixed M02 corpus"));
+        let corpus =
+            PathBuf::from(std::env::var_os("WEFT_M10_CORPUS").expect("fixed media fixture corpus"));
         let manifest = std::fs::read(corpus.join("manifest.json")).unwrap();
         assert_eq!(
             format!("{:x}", Sha256::digest(&manifest)),

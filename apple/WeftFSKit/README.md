@@ -234,23 +234,23 @@ encodings, high unknown bits, create operand consistency, unchanged read-only
 and time guards, and the original consumed/non-file-size behavior. It is source
 prepared for central execution, not an executed test or a mounted result.
 The production packaging glob excludes this subdirectory. In the central queue,
-from the Weft repository root, set `P18_BINDINGS` and `P18_BUNDLE` to the same
-formal generation/bundle pair and `P18_MODE_OUT` to a new artifact directory:
+from the Weft repository root, set `FSKIT_BINDINGS` and `FSKIT_BUNDLE` to the same
+formal generation/bundle pair and `FSKIT_MODE_OUT` to a new artifact directory:
 
 ```sh
-mkdir "$P18_MODE_OUT"
+mkdir "$FSKIT_MODE_OUT"
 xcrun swiftc -parse-as-library -j 2 -swift-version 5 \
   -sdk "$(xcrun --sdk macosx --show-sdk-path)" \
   -target "$(uname -m)-apple-macos27.0" \
-  -module-cache-path "$P18_MODE_OUT/module-cache" \
-  -I "$P18_BINDINGS" -I "$P18_BUNDLE/module" \
-  -Xcc "-fmodule-map-file=$P18_BINDINGS/WeftMountBridgeFFI.modulemap" \
+  -module-cache-path "$FSKIT_MODE_OUT/module-cache" \
+  -I "$FSKIT_BINDINGS" -I "$FSKIT_BUNDLE/module" \
+  -Xcc "-fmodule-map-file=$FSKIT_BINDINGS/WeftMountBridgeFFI.modulemap" \
   apple/WeftFSKit/NativeSupport.swift apple/WeftFSKit/Attributes.swift \
   apple/WeftFSKit/Contracts/AttributeMode.swift \
-  "$P18_BUNDLE/module/WeftMountBridge.o" "$P18_BINDINGS/libweft_mount_bridge.a" \
+  "$FSKIT_BUNDLE/module/WeftMountBridge.o" "$FSKIT_BINDINGS/libweft_mount_bridge.a" \
   -framework FSKit -framework Security -framework SystemConfiguration \
-  -lresolv -liconv -o "$P18_MODE_OUT/attribute-mode-contract"
-"$P18_MODE_OUT/attribute-mode-contract"
+  -lresolv -liconv -o "$FSKIT_MODE_OUT/attribute-mode-contract"
+"$FSKIT_MODE_OUT/attribute-mode-contract"
 ```
 
 Public SDK references: Apple's [FSKit passthrough sample](https://developer.apple.com/documentation/fskit/building-a-passthrough-file-system),

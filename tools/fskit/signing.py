@@ -49,7 +49,7 @@ def validate_metadata(profile, identifier, device, now):
     require(isinstance(grants, dict), "profile 缺少 entitlement grants")
     app_id = grants.get("com.apple.application-identifier")
     require(app_id == f"{TEAM}.{identifier}" or (identifier == APP_ID and app_id == f"{TEAM}.*"),
-            f"profile 未授权生产标识 {identifier}；不能沿用 P04 扩展 profile")
+            f"profile 未授权生产标识 {identifier}；不能沿用 FSKit 实验扩展 profile")
     require(grants.get("com.apple.developer.team-identifier") == TEAM, "profile team 不匹配")
     if identifier == EXT_ID:
         require(grants.get(FSKIT) is True, "生产扩展 profile 未授权 FSKit Module")

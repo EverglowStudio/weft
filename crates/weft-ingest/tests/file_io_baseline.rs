@@ -25,7 +25,7 @@ use weft_storage::{
 const CALL_TIMEOUT: Duration = Duration::from_secs(3600);
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "central queue supplies matching real P09 executable/artifact and records source/cache conditions"]
+#[ignore = "central queue supplies matching real local-import executable/artifact and records source/cache conditions"]
 async fn local_import_new_object_baseline() {
     let mib: u64 = std::env::var("WEFT_P21_MIB").unwrap().parse().unwrap();
     assert!([32, 256, 1024].contains(&mib));

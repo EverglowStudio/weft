@@ -40,7 +40,11 @@ fn sha256(path: &Path) -> String {
 pub fn sample(identity: &str) -> PathBuf {
     let corpus = env_path("WEFT_M10_CORPUS");
     let manifest = corpus.join("manifest.json");
-    assert_eq!(sha256(&manifest), MANIFEST_SHA256, "M02 input set changed");
+    assert_eq!(
+        sha256(&manifest),
+        MANIFEST_SHA256,
+        "media fixture input set changed"
+    );
     let value: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
     let row = value["samples"]
@@ -48,7 +52,7 @@ pub fn sample(identity: &str) -> PathBuf {
         .unwrap()
         .iter()
         .find(|row| row["identity"] == identity)
-        .expect("required M02 input");
+        .expect("required media fixture input");
     let path = corpus.join(row["path"].as_str().unwrap());
     assert_eq!(sha256(&path), row["sha256"].as_str().unwrap());
     assert_eq!(

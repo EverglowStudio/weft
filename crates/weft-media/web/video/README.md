@@ -158,7 +158,7 @@ python3 tools/web-bindings.py --offline check
 bun run web:typecheck
 bun run --cwd apps/web build:contract
 TROVE_MEDIA_CORPUS="${TROVE_MEDIA_CORPUS:?select the fixed m02-synthetic-v1 corpus}" bun run --cwd apps/web test:browser e2e/video-eof.spec.ts --max-failures=1
-TROVE_MEDIA_CORPUS="${TROVE_MEDIA_CORPUS:?select the fixed m02-synthetic-v1 corpus}" bun run --cwd apps/web test:browser e2e/video-review.spec.ts --grep 'M07 R1-03:' --max-failures=1
+TROVE_MEDIA_CORPUS="${TROVE_MEDIA_CORPUS:?select the fixed m02-synthetic-v1 corpus}" bun run --cwd apps/web test:browser e2e/video-review.spec.ts --grep 'real native remove window' --max-failures=1
 bun run --cwd apps/web build
 ```
 

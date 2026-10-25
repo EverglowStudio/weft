@@ -191,7 +191,7 @@ async fn assert_read_only(h: &Harness, before: &BTreeMap<PathBuf, String>) {
             .await
             .unwrap()
             .is_empty(),
-        "probe submitted P12"
+        "probe submitted ingest"
     );
     if h.config.scratch_root.exists() {
         let entries: Vec<_> = fs::read_dir(&h.config.scratch_root)
@@ -268,7 +268,7 @@ async fn assert_shared_busy(h: &Harness, control: &Control, source: &CasSource) 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "central queue: real FFprobe/P05, M02 corpus and SQLite; --test-threads=1"]
+#[ignore = "central queue: real FFprobe/plugin host, media fixture corpus and SQLite; --test-threads=1"]
 async fn real_facts_match_all_actual_streams_without_publication_or_cas_writes() {
     let h = Harness::open(false).await;
     let source = source(&h).await;

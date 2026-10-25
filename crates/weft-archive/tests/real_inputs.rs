@@ -37,7 +37,7 @@ fn hash_file(path: &Path, expected: &str) {
 }
 
 #[tokio::test]
-#[ignore = "requires the existing M02 corpus via WEFT_M02_CORPUS; parent queue only"]
+#[ignore = "requires the existing media fixture corpus via WEFT_M02_CORPUS; parent queue only"]
 async fn real_cbz_exact_members_including_invalid_image_payload() {
     let root = fixture_root("WEFT_M02_CORPUS");
     let path = root.join("comic/pages.cbz");

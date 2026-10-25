@@ -67,7 +67,7 @@ async fn local_exact_ranges_allow_unaligned_blocks_and_reject_invalid_bounds() {
         assert_eq!(
             cache.snapshot().resident_bytes,
             0,
-            "P14 buffers must not escape the adapter"
+            "pinned reader buffers must not escape the adapter"
         );
         assert_eq!(cache.snapshot().requests, 0);
     }

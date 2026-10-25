@@ -4,7 +4,7 @@ use std::{path::PathBuf, sync::Arc};
 use weft_media::{images::*, *};
 
 #[tokio::test]
-#[ignore = "Requires the existing M02 fixture directory via WEFT_IMAGE_FIXTURE_ROOT"]
+#[ignore = "Requires the existing media fixture directory via WEFT_IMAGE_FIXTURE_ROOT"]
 async fn real_image_headers_and_large_layouts() {
     let root = PathBuf::from(
         std::env::var_os("WEFT_IMAGE_FIXTURE_ROOT")

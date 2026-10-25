@@ -202,7 +202,7 @@ async fn inspection_tracks_dirty_revision_then_current_sealed_catalog() {
     assert!(old.data.is_empty());
     assert_eq!(
         old.snapshot.attributes.size, 0,
-        "the old P14 reader stays fixed"
+        "the old pinned reader stays fixed"
     );
     MountService::close(fixture.mount.as_ref(), old_reader)
         .await

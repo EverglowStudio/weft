@@ -180,7 +180,7 @@ im.save(sys.argv[1], quality=95, subsampling=0, exif=exif)
             .unwrap()
             .unwrap();
         let DerivationOutcome::Ready(ready) = outcome else {
-            panic!("expected real P12 Ready")
+            panic!("expected real ingest Ready")
         };
         let facts = ready
             .image_facts
@@ -558,7 +558,7 @@ async fn facts_and_report_none_reuse_read_both_real_headers() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "central queue: eight real EXIF images/libvips/Pillow/P12; --test-threads=1"]
+#[ignore = "central queue: eight real EXIF images/libvips/Pillow/ingest; --test-threads=1"]
 async fn every_exif_orientation_and_tile_use_oriented_original_pixels() {
     let h = Harness::open().await;
     for orientation in 1..=8 {
@@ -633,7 +633,7 @@ async fn every_exif_orientation_and_tile_use_oriented_original_pixels() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "central queue: real tools and P12; --test-threads=1"]
+#[ignore = "central queue: real tools and ingest; --test-threads=1"]
 async fn out_of_bounds_tile_fails_after_source_inspection_before_ingest_submit() {
     let h = Harness::open().await;
     let request = h
@@ -662,7 +662,7 @@ async fn out_of_bounds_tile_fails_after_source_inspection_before_ingest_submit()
             h.runtime.jobs().query(&key).await,
             Err(weft_storage::jobs::JobError::NotFound)
         ),
-        "invalid ROI must not create a P12 job"
+        "invalid ROI must not create an ingest job"
     );
     assert_eq!(h.count(), 1);
     h.assert_drained();
@@ -764,7 +764,7 @@ async fn cancel_published_png_inspection_preserves_completed_job_without_deliver
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "central queue: real P12 generation cancellation and tools; --test-threads=1"]
+#[ignore = "central queue: real ingest generation cancellation and tools; --test-threads=1"]
 async fn cancel_generation_waits_for_ingest_withdrawal_and_provider_cleanup() {
     let h = Harness::open().await;
     let request = h.request(6, Operation::Thumbnail { max_edge: 256 }).await;

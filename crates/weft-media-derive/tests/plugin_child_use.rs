@@ -111,7 +111,7 @@ fn accept(listener: &UnixListener) -> UnixStream {
 fn ready(stream: &mut UnixStream) -> i32 {
     let mut message = [0; 5];
     stream.read_exact(&mut message).unwrap();
-    assert_eq!(message[4], 0, "P05 stdin must remain /dev/null");
+    assert_eq!(message[4], 0, "plugin host stdin must remain /dev/null");
     i32::from_le_bytes(message[..4].try_into().unwrap())
 }
 
@@ -145,7 +145,7 @@ fn real_descriptor_identity_rejects_foreign_cas_without_relocking() {
 }
 
 #[test]
-#[ignore = "central queue: actual P05 failed spawn and descriptor cleanup"]
+#[ignore = "central queue: actual plugin host failed spawn and descriptor cleanup"]
 fn failed_spawn_drops_executable_and_command_duplicates() {
     let f = fixture();
     let program = inherited(&f, f.root.path().join("missing-worker"));
@@ -161,7 +161,7 @@ fn failed_spawn_drops_executable_and_command_duplicates() {
 }
 
 #[test]
-#[ignore = "central queue: P05 registration observer loss still kills and actually reaps"]
+#[ignore = "central queue: plugin host registration observer loss still kills and actually reaps"]
 fn dropped_registration_reaps_child_before_releasing_its_descriptor() {
     let f = fixture();
     let socket = f.root.path().join("control.sock");

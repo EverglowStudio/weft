@@ -113,10 +113,10 @@ The minimal repair changes only the extension link command: `-Xlinker -e -Xlinke
 After the queued build, the main agent can inspect the actual gate executable without launching it:
 
 ```sh
-P04_EXTENSION_EXECUTABLE="$(python3 -B -c 'import sys; sys.path.insert(0, "scripts"); from common import Run, EXT; print(Run().built_app / EXT / "Contents/MacOS/WeftP04Gate")')"
-xcrun llvm-objdump --macho --private-headers "$P04_EXTENSION_EXECUTABLE"
-xcrun llvm-objdump --macho --exports-trie "$P04_EXTENSION_EXECUTABLE"
-xcrun llvm-objdump --macho --bind "$P04_EXTENSION_EXECUTABLE"
+FSKIT_EXTENSION_EXECUTABLE="$(python3 -B -c 'import sys; sys.path.insert(0, "scripts"); from common import Run, EXT; print(Run().built_app / EXT / "Contents/MacOS/WeftP04Gate")')"
+xcrun llvm-objdump --macho --private-headers "$FSKIT_EXTENSION_EXECUTABLE"
+xcrun llvm-objdump --macho --exports-trie "$FSKIT_EXTENSION_EXECUTABLE"
+xcrun llvm-objdump --macho --bind "$FSKIT_EXTENSION_EXECUTABLE"
 ```
 
 Check the extension entry binding and exported `_main`, then use the existing install/UI/start/mount/test sequence below. Link metadata inspection cannot replace actual extension launch, callbacks or mounted syscall evidence. This repair was prepared using read-only evidence inspection only; no worker build, signing, installation, service operation, mounted run, test or new review was performed.
@@ -173,7 +173,7 @@ The standalone `xattrs` case invokes the same mounted contract. For bounded diag
 
 ## Main-agent commands
 
-Run these sequentially in the main build queue after matching profiles are available and the old run's cleanup has succeeded. Set `P04_HOST_PROFILE` and `P04_EXTENSION_PROFILE` to the absolute paths of those two profiles. Preflight can run before `init`; it preserves existing failure evidence. The working directory is the experiment directory; scripts derive all paths from their own location.
+Run these sequentially in the main build queue after matching profiles are available and the old run's cleanup has succeeded. Set `FSKIT_HOST_PROFILE` and `FSKIT_EXTENSION_PROFILE` to the absolute paths of those two profiles. Preflight can run before `init`; it preserves existing failure evidence. The working directory is the experiment directory; scripts derive all paths from their own location.
 
 ```sh
 cd experiments/fskit-gate # From the Weft repository root.
@@ -181,8 +181,8 @@ cd experiments/fskit-gate # From the Weft repository root.
 python3 -B scripts/gate.py check-signing \
   --identity BA9E5F7FC987E6B9EA69B27D7811FF46FCC5C979 \
   --team 988X5R3XCJ \
-  --host-profile "${P04_HOST_PROFILE:?Set the host Mac development profile path}" \
-  --extension-profile "${P04_EXTENSION_PROFILE:?Set the extension Mac development profile path}"
+  --host-profile "${FSKIT_HOST_PROFILE:?Set the host Mac development profile path}" \
+  --extension-profile "${FSKIT_EXTENSION_PROFILE:?Set the extension Mac development profile path}"
 ```
 
 Proceed only after preflight succeeds. Create a fresh run so the first attempt's mount failure remains intact:
@@ -192,8 +192,8 @@ python3 -B scripts/gate.py init
 python3 -B scripts/gate.py build \
   --identity BA9E5F7FC987E6B9EA69B27D7811FF46FCC5C979 \
   --team 988X5R3XCJ \
-  --host-profile "${P04_HOST_PROFILE:?Set the host Mac development profile path}" \
-  --extension-profile "${P04_EXTENSION_PROFILE:?Set the extension Mac development profile path}" \
+  --host-profile "${FSKIT_HOST_PROFILE:?Set the host Mac development profile path}" \
+  --extension-profile "${FSKIT_EXTENSION_PROFILE:?Set the extension Mac development profile path}" \
   --target-dir "${CARGO_TARGET_DIR:-$PWD/target}"
 python3 -B scripts/gate.py install
 ```

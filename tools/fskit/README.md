@@ -28,8 +28,8 @@ From the integrated Weft repository root, with `WEFT_TARGET` set to the existing
 central target directory:
 
 ```sh
-python3 -B tools/fskit/build.py bindings --target-dir "$WEFT_TARGET" --output "$PWD/.artifacts/fskit/p18-bindings"
-python3 -B tools/fskit/build.py bundle --target-dir "$WEFT_TARGET" --bindings "$PWD/.artifacts/fskit/p18-bindings" --output "$PWD/.artifacts/fskit/p18-bundle"
+python3 -B tools/fskit/build.py bindings --target-dir "$WEFT_TARGET" --output "$PWD/.artifacts/fskit/bindings"
+python3 -B tools/fskit/build.py bundle --target-dir "$WEFT_TARGET" --bindings "$PWD/.artifacts/fskit/bindings" --output "$PWD/.artifacts/fskit/bundle"
 ```
 
 The first stage rebuilds the repository's `tools/weft-bindgen` and actual
@@ -57,7 +57,7 @@ There is no automatic profile creation or signature fallback.
 
 ```sh
 python3 -B tools/fskit/signing.py preflight --host-profile "$WEFT_HOST_PROFILE" --extension-profile "$WEFT_EXTENSION_PROFILE"
-python3 -B tools/fskit/signing.py sign --build "$PWD/.artifacts/fskit/p18-bundle" --host-profile "$WEFT_HOST_PROFILE" --extension-profile "$WEFT_EXTENSION_PROFILE"
+python3 -B tools/fskit/signing.py sign --build "$PWD/.artifacts/fskit/bundle" --host-profile "$WEFT_HOST_PROFILE" --extension-profile "$WEFT_EXTENSION_PROFILE"
 ```
 
 Preflight is read-only. It checks the existing identity/private key, team,
@@ -78,7 +78,7 @@ any existing installation instead of overwriting it. Then use the normal
 `ditto`, LaunchServices and `pluginkit -a` sequence:
 
 ```sh
-ditto "$PWD/.artifacts/fskit/p18-bundle/WeftFiles.app" /Applications/WeftFiles.app
+ditto "$PWD/.artifacts/fskit/bundle/WeftFiles.app" /Applications/WeftFiles.app
 /System/Library/Frameworks/CoreServices.framework/Versions/Current/Frameworks/LaunchServices.framework/Versions/Current/Support/lsregister -f /Applications/WeftFiles.app
 pluginkit -a /Applications/WeftFiles.app/Contents/Extensions/WeftFSKit.appex
 open /Applications/WeftFiles.app

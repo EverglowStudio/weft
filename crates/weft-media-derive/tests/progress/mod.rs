@@ -7,7 +7,7 @@ use weft_media_derive::*;
 use weft_plugin_sdk::{ProgressPhase, ProgressStageState, ProgressTotalKind, ProgressUnit};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "central queue: fixed M02 4K media, actual FFmpeg/UDS/P12 and owned close"]
+#[ignore = "central queue: fixed media fixture 4K media, actual FFmpeg/UDS/ingest and owned close"]
 async fn processing_watch_drop_and_completed_reuse_share_the_original_owned_run() {
     let h = Harness::open(false).await;
     let request = h.request("video-4k", proxy(1280)).await;

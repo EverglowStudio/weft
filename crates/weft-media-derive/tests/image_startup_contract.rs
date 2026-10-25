@@ -270,7 +270,7 @@ os.execv(real,[real])
             .unwrap()
             .unwrap()
         else {
-            panic!("expected real P12 Ready")
+            panic!("expected real ingest Ready")
         };
         assert!(!ready.reused && ready.report.is_some());
         assert_eq!(ready.job.state, JobState::Completed);
@@ -353,7 +353,7 @@ fn assert_owned_cleanup(started: &Started) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "central queue: real owned worker/libvips/Pillow/SQLite/P12; --test-threads=1"]
+#[ignore = "central queue: real owned worker/libvips/Pillow/SQLite/ingest; --test-threads=1"]
 async fn cancel_startup_joins_owned_registration_after_observer_drop() {
     let h = Harness::open().await;
     let request = h.request().await;

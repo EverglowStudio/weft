@@ -61,7 +61,7 @@ async fn positive_transcode_reaches_provider_ingest_and_derive_before_ready() {
     h.close(failed).await;
     assert!(
         observed,
-        "admitted real positive Transcode counter must reach the original provider/P12/derive watch before Ready"
+        "admitted real positive Transcode counter must reach the original provider/ingest/derive watch before Ready"
     );
     let ready = expect_ready(result.unwrap());
     assert!(!ready.reused && !final_progress.reused);

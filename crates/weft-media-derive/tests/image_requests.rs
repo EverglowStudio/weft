@@ -9,7 +9,7 @@ use weft_media::{
 use weft_media_derive::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "central queue: fixed M02 corpus, real libvips and M10 executable required"]
+#[ignore = "central queue: fixed media fixture corpus, real libvips and media derivation executable required"]
 async fn real_large_images_publish_thumbnail_and_reuse_completed_ready() {
     let h = Harness::open().await;
     for (identity, reason) in [
@@ -89,7 +89,7 @@ async fn real_large_images_publish_thumbnail_and_reuse_completed_ready() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "central queue: fixed M02 corpus and inspected libvips required"]
+#[ignore = "central queue: fixed media fixture corpus and inspected libvips required"]
 async fn real_cas_identity_version_and_source_budget_are_required_before_submit() {
     let h = Harness::open().await;
     let source = h.import("image-alpha").await;
@@ -155,7 +155,7 @@ async fn real_cas_identity_version_and_source_budget_are_required_before_submit(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "central queue: fixed M02 corpus and inspected libvips required"]
+#[ignore = "central queue: fixed media fixture corpus and inspected libvips required"]
 async fn only_current_frame_recipe_edge_and_whole_stored_bounds_are_admitted() {
     let h = Harness::open().await;
     let source = h.import("image-orientation").await;
@@ -226,7 +226,7 @@ async fn only_current_frame_recipe_edge_and_whole_stored_bounds_are_admitted() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "central queue: fixed M02 corpus and real inspected libvips/FFmpeg required"]
+#[ignore = "central queue: fixed media fixture corpus and real inspected libvips/FFmpeg required"]
 async fn image_tool_family_and_both_fingerprints_keep_derive_validation() {
     let h = Harness::open().await;
     let source = h.import("image-alpha").await;

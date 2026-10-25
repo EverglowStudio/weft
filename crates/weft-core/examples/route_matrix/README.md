@@ -63,9 +63,9 @@ Prepare these paths/values privately. Never use a production database or CAS:
 | `WEFT_P06_MATRIX_PLAN` | Mode 0600 JSON plan, at most 64 KiB; see `plan.example.json` |
 | `WEFT_P06_RUN_ROOT` | Existing mode 0700 directory under the approved isolation root |
 | `WEFT_P06_SOURCE_ID` | SHA-256 of the selected source bundle, including uncommitted files; a base HEAD is insufficient |
-| `P06_BINARY` | Absolute path of the Linux binary built above, normally `$CARGO_TARGET_DIR/debug/examples/route_matrix` |
-| `P06_NETNS` | Existing dedicated namespace path, e.g. `/proc/<isolated-container-pid>/ns/net`, **different from the launcher's namespace** |
-| `P06_REPORT` | New report path in a private acceptance directory |
+| `ROUTE_MATRIX_BINARY` | Absolute path of the Linux binary built above, normally `$CARGO_TARGET_DIR/debug/examples/route_matrix` |
+| `ROUTE_MATRIX_NETNS` | Existing dedicated namespace path, e.g. `/proc/<isolated-container-pid>/ns/net`, **different from the launcher's namespace** |
+| `ROUTE_MATRIX_REPORT` | New report path in a private acceptance directory |
 
 The example plan is intentionally unusable: replace `.invalid` URLs, IDs, tokens,
 expected exit addresses, JSON values and BLAKE3 range hashes using approved fixture
@@ -83,7 +83,7 @@ passwords or subscription URL). IDs use the fixed local subscription namespace
 `p06-acceptance` and may differ from a host's production subscription namespace:
 
 ```sh
-"$P06_BINARY" --inventory
+"$ROUTE_MATRIX_BINARY" --inventory
 ```
 
 Use the **same node ID** for `node_id` and `comparison_node_id` for the required
@@ -155,7 +155,7 @@ the host or an existing service/proxy namespace. Invoke from the source checkout
 ```sh
 umask 077
 python3 crates/weft-core/examples/route_matrix/run-isolated.py \
-  --netns "$P06_NETNS" --binary "$P06_BINARY" > "$P06_REPORT"
+  --netns "$ROUTE_MATRIX_NETNS" --binary "$ROUTE_MATRIX_BINARY" > "$ROUTE_MATRIX_REPORT"
 ```
 
 Acceptance requires exit status zero, the driver's successful matrix and cleanup

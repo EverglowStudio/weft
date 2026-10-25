@@ -72,6 +72,6 @@ pub fn run(count: usize, output: &Path) -> Result<Value> {
         return Err(Error::Invalid("lazy comparator graph counts".into()));
     }
     Ok(
-        json!({"mode":"lazy","schema":1,"items":count,"entries":count-1,"snapshot_bytes":snapshot_bytes,"build_ms":build_ms,"export_ms":export_ms,"file_read_ms":read_ms,"snapshot_import_ms":import_ms,"first_graph_access_ms":first_graph_access_ms,"boundary":"single synthetic star Graph, fewer properties and no SQL; not equivalent to the rooted P02 topology or a product performance comparison; GraphState::decode_records decodes all records and rebuilds indexes on first graph state materialization"}),
+        json!({"mode":"lazy","schema":1,"items":count,"entries":count-1,"snapshot_bytes":snapshot_bytes,"build_ms":build_ms,"export_ms":export_ms,"file_read_ms":read_ms,"snapshot_import_ms":import_ms,"first_graph_access_ms":first_graph_access_ms,"boundary":"single synthetic star Graph, fewer properties and no SQL; not equivalent to the rooted-library topology or a product performance comparison; GraphState::decode_records decodes all records and rebuilds indexes on first graph state materialization"}),
     )
 }

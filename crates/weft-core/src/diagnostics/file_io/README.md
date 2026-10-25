@@ -146,14 +146,14 @@ CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked -p weft-ingest --test
 
 Select the exact executables from Cargo compiler-artifact records and local-import provider's
 WEFT_LOCAL_IMPORT_ARTIFACT from its build-script-executed `env` records. Export
-the two matching provider values and set P21_TEST_EXECUTABLE to the selected test
+the two matching provider values and set FILE_IO_TEST_EXECUTABLE to the selected test
 artifact. Execute serially, one size/sample at a time, without a compiling Cargo
 invocation in the measurement:
 
 ```sh
-WEFT_P21_MIB=32 "$P21_TEST_EXECUTABLE" --exact local_import_new_object_baseline --ignored --nocapture --test-threads=1
-WEFT_P21_MIB=256 "$P21_TEST_EXECUTABLE" --exact local_import_new_object_baseline --ignored --nocapture --test-threads=1
-WEFT_P21_MIB=1024 "$P21_TEST_EXECUTABLE" --exact local_import_new_object_baseline --ignored --nocapture --test-threads=1
+WEFT_P21_MIB=32 "$FILE_IO_TEST_EXECUTABLE" --exact local_import_new_object_baseline --ignored --nocapture --test-threads=1
+WEFT_P21_MIB=256 "$FILE_IO_TEST_EXECUTABLE" --exact local_import_new_object_baseline --ignored --nocapture --test-threads=1
+WEFT_P21_MIB=1024 "$FILE_IO_TEST_EXECUTABLE" --exact local_import_new_object_baseline --ignored --nocapture --test-threads=1
 ```
 
 Each process writes a deterministic input into an isolated generated /tmp path:

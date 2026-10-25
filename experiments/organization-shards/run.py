@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run an already-built P03 driver in separate processes; never build or install."""
+"""Run an already-built organization-sharding driver in separate processes; never build or install."""
 
 import argparse
 import hashlib
@@ -56,7 +56,7 @@ def capture(binary, output, label, args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="P03 集中测量：仅运行既有制品，不构建、不安装工具。")
+    parser = argparse.ArgumentParser(description="organization-sharding 集中测量：仅运行既有制品，不构建、不安装工具。")
     parser.add_argument("--binary", required=True, type=Path, help="主 agent 已构建的 organization-shards")
     parser.add_argument("--fixtures", required=True, type=Path, help="现成 rooted 百万 NDJSON 目录")
     parser.add_argument("--output", required=True, type=Path, help="新建的 .artifacts 输出目录（拒绝覆盖）")

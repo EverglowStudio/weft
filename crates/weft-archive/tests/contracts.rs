@@ -449,7 +449,7 @@ async fn rapid_navigation_cancels_late_io_without_reusing_budget_before_drain() 
     ));
     assert!(
         media.snapshot().budget.in_flight > 0,
-        "underlying source read still owns its M01 lease"
+        "underlying source read still owns its media resource lease"
     );
     assert_eq!(source.closes.load(Ordering::SeqCst), 0);
     source.resume();

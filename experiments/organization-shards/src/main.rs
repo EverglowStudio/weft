@@ -128,7 +128,7 @@ async fn seed(fixture: &Path, database: &Path, limit: usize) -> Result<Value> {
     let manifest_hash = format!("{:x}", Sha256::digest(&manifest_bytes));
     check(
         manifest_hash == "0a409f6481e8f4fc4a4f067adb0f1cbf9a58fbdf51ac5dc5e504c2e9bd18ca91",
-        "P02 rooted manifest hash",
+        "rooted-library manifest hash",
     )?;
     let manifest: Value = serde_json::from_slice(&manifest_bytes)?;
     let start = Instant::now();
@@ -367,7 +367,7 @@ async fn main() {
             }
             Some("lazy") if args.len() == 4 => lazy_baseline::run(args[2].parse().map_err(|_| Error::Invalid("lazy size".into()))?, Path::new(&args[3])),
             Some("crash-worker") if args.len() == 5 => crash_worker(Path::new(&args[2]), Path::new(&args[3]), &args[4]).await,
-            _ => Err(Error::Invalid("用法：organization-shards seed <P02目录> <新SQLite文件> <10000|100000|1000000>；probe|audit <SQLite文件>；lazy <实体数> <新快照文件>".into())),
+            _ => Err(Error::Invalid("用法：organization-shards seed <rooted-library目录> <新SQLite文件> <10000|100000|1000000>；probe|audit <SQLite文件>；lazy <实体数> <新快照文件>".into())),
         }
     }.await;
     match result {

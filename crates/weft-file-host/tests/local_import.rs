@@ -22,8 +22,9 @@ fn config(root: &Path) -> Config {
     }
 }
 async fn plugin(host: &FileHost) -> PluginHandle {
-    let executable = std::env::var_os("WEFT_LOCAL_IMPORT_EXECUTABLE")
-        .expect("central runner supplies the real P09 binary; tests never build a provider");
+    let executable = std::env::var_os("WEFT_LOCAL_IMPORT_EXECUTABLE").expect(
+        "central runner supplies the real local-import binary; tests never build a provider",
+    );
     host.register_local_import(Registration::executable(
         weft_file_host::LOCAL_IMPORT_PLUGIN,
         ARTIFACT,

@@ -77,7 +77,7 @@ fn assert_time(before: i64, before_base: &str, after: i64, after_base: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "central queue: fixed M02, real B-frame synthesis, M10 worker and SQLite/P12"]
+#[ignore = "central queue: fixed media fixture, real B-frame synthesis, media derivation worker and SQLite/ingest"]
 async fn real_b_frame_leading_dts_remux_to_ingest_ready() {
     let h = Harness::open(false).await;
     let template = sample("video-1080p");

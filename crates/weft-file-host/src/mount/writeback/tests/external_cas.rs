@@ -123,8 +123,9 @@ async fn external_cas_real_ingest_then_writeback_remain_owner_ready_after_reopen
     let bytes = b"real provider content before P15";
     let source = f.directory.path().join("provider.txt");
     fs::write(&source, bytes).unwrap();
-    let executable = std::env::var_os("WEFT_LOCAL_IMPORT_EXECUTABLE")
-        .expect("central runner supplies the real P09 binary; tests never build a provider");
+    let executable = std::env::var_os("WEFT_LOCAL_IMPORT_EXECUTABLE").expect(
+        "central runner supplies the real local-import binary; tests never build a provider",
+    );
     let plugin = f
         .host
         .register_local_import(Registration::executable(
