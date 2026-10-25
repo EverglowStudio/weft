@@ -131,7 +131,7 @@ impl Directory {
                 if link_target.is_some() {
                     return Err(Error::Invalid("a regular file cannot have a link target"));
                 }
-                // Read-only open avoids P15 write admission. No truncate, data
+                // Read-only open avoids `weft-writeback` write admission. No truncate, data
                 // write, or fsync simulates a business content commit. The real
                 // FSKit create result supplies this virtual file's attributes.
                 let file = fs::openat(

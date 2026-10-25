@@ -50,7 +50,7 @@ enum Resolve {
 }
 
 /// Memory holds bounded SQL pages and one unresolved occurrence. Reopen starts
-/// from zero; only P13's completed graph cursor is durable. A pass may coalesce
+/// from zero; only `weft-mount-catalog`'s completed graph cursor is durable. A pass may coalesce
 /// changes, but its target advances only after the whole pass is reconciled.
 pub(crate) struct Planner {
     pub target: CatalogCursor,

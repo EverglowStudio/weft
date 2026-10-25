@@ -2,7 +2,7 @@
 
 The native Unix host depends on the plugin SDK and process/transport support,
 not platform storage or a concrete provider. It supervises one registered
-process per plugin ID. `Host::new()` sets the P01 execution bounds: eight
+process per plugin ID. `Host::new()` sets the plugin execution contract execution bounds: eight
 global slots, two per plugin and 128 waiting calls. There are at most 64
 registered plugin instances; remove closed instances before replacing them.
 
@@ -22,7 +22,7 @@ let mut stream = plugin.read(&attempt, ReadRequest {
     ..Default::default()
 }, Duration::from_secs(300))?;
 while let Some(frame) = stream.message().await? {
-    // Consume/stage validated bytes; P12 owns the durable ingest transaction.
+    // Consume/stage validated bytes; durable ingest owns the durable ingest transaction.
 }
 host.close().await?;
 ```
@@ -41,14 +41,14 @@ advertised `action` capability; otherwise it returns Unimplemented. The host
 fills the complete invocation after Open and validates the response echo and
 1 MiB control envelope before delivery. The action name is 1..128 UTF-8 bytes;
 providers enforce their own action whitelist, version and smaller payload
-limits (32 KiB input/result for the P17 site actions). It never routes an
+limits (32 KiB input/result for the Trove management site actions). It never routes an
 action through Resolve.
 
 Action reuses the existing owned call worker, queue/slot limits, cancellation,
 finish acknowledgement and timeout handling. There is one Open and one Action
 RPC, with no automatic retry, lease reopening or replay. Even if a connection
 becomes ready again, a failed Action is not sent again. After a durable start
-fence, P17 treats every outer error as Unknown and retains the fence: an SDK
+fence, Trove management treats every outer error as Unknown and retains the fence: an SDK
 error or successful resource cleanup cannot establish whether external HTTP
 was sent or a side effect occurred. Reconciliation belongs to the caller.
 
@@ -74,7 +74,7 @@ so the supervisor can join that worker before reaping. Canceling and retrying
 `attempt.supersede(next)` returns the newer attempt and
 immediately fences the old lineage. Poll a read through `Ok(None)`; the complete frame
 alone does not establish transport success. `ensure_current` can check a
-retained attempt before forwarding staged work; P12 must still enforce its
+retained attempt before forwarding staged work; durable ingest must still enforce its
 durable attempt inside the publication transaction.
 
 `PluginHandle::wait_exit` reports unexpected exits without killing the host.

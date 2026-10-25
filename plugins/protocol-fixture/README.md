@@ -77,7 +77,7 @@ CARGO_INCREMENTAL=0 cargo test -j 2 --locked --manifest-path plugins/protocol-fi
 ```
 
 These contracts do not make an HTTP payment or prove external exactly-once
-execution. P17's durable fence and 32 KiB site request/result contract are
+execution. Trove management's durable fence and 32 KiB site request/result contract are
 validated in its independent workstream.
 
 The fixture now speaks numeric protocol 2. Its raw service explicitly implements

@@ -1,4 +1,4 @@
-# P06 opt-in acceptance entries
+# Route validation opt-in acceptance entries
 
 These entries are source preparation, not recorded PG, Mihomo, or NAS passes. Run
 them only from the parent agent's build/acceptance queue. They do not download an

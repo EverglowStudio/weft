@@ -1,5 +1,5 @@
 //! Registry contracts against real catalog SQL. These do not emulate FSKit or
-//! claim an attached P16 syscall: mounted callbacks require the native harness.
+//! claim an attached `weft-mount-publisher` syscall: mounted callbacks require the native harness.
 use super::*;
 use crate::{Config, FileHost, mount::MountOptions};
 use std::time::Duration;
@@ -313,7 +313,7 @@ async fn acquisition_failure_delivers_typed_rejection_but_still_needs_native_com
     drain.await;
     assert!(!inner.callbacks.pending());
     drop(exclusive);
-    // An unrelated P15 page remains usable; acquisition Busy was not poison.
+    // An unrelated `weft-writeback` page remains usable; acquisition Busy was not poison.
     host.writeback_page(String::new(), 1).await.unwrap();
     host.close().await.unwrap();
 }
@@ -570,7 +570,7 @@ async fn reproject_retirement_delivers_the_actual_tombstone_not_the_receipt_inod
     let new = &stage.temporary;
     let old = stage.old_temporary.as_ref().unwrap();
     // Actual local namespace operations plus catalog transactions exercise the
-    // DTO composition. No FSKit handler, P16 Gate or OS attach is synthesized.
+    // DTO composition. No FSKit handler, `weft-mount-publisher` Gate or OS attach is synthesized.
     std::fs::create_dir(disk.join("B").join(&new.name)).unwrap();
     inner
         .catalog

@@ -1,4 +1,4 @@
-//! Real unmounted FileHost/P15/SQLite/CAS contracts; no native mount is simulated.
+//! Real unmounted FileHost/`weft-writeback`/SQLite/CAS contracts; no native mount is simulated.
 use super::*;
 use crate::Config;
 use bytes::Bytes;

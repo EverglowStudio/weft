@@ -32,7 +32,7 @@ extension WeftVolume {
                     }
                 }
                 filled += bytes.count
-                // P14 can return one verified block's remainder. A short RPC
+                // `weft-file-cache` can return one verified block's remainder. A short RPC
                 // block is not FSKit EOF: continue until the fixed reader's size
                 // is reached or the entire supplied native buffer is filled.
                 if filled == length || UInt64(bytes.count) == available {

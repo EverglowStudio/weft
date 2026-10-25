@@ -52,7 +52,7 @@ Supply legitimate Apple-issued macOS development profiles for the production
 host `studio.everglow.weft.fskit` and exact extension
 `studio.everglow.weft.fskit.fs`. The host may use the team's ordinary wildcard
 profile. The extension needs its own exact application identifier and FSKit
-grant. A P04 extension profile cannot authorize this production identifier.
+grant. A FSKit platform experiment extension profile cannot authorize this production identifier.
 There is no automatic profile creation or signature fallback.
 
 ```sh
@@ -86,14 +86,14 @@ open /Applications/WeftFiles.app
 
 Use the app's **Open File System Extensions** button and enable **Weft Files**
 through System Settings. Record the actual enabled/launch state; registration
-alone is not acceptance. Do not rename or repurpose the P04 app/profile.
+alone is not acceptance. Do not rename or repurpose the FSKit platform experiment app/profile.
 
 The integrated central Rust caller must own this sequence:
 
 1. Open the actual `FileHost`. For a fresh mount domain call
    `initialize_mount(MountOptions)` once; otherwise call `open_mount` to validate
    and recover the existing schema. Supply an existing catalog root Item,
-   explicit mount ID, P14/P15 limits, native uid/gid and volume name. Keep the
+   explicit mount ID, file cache/writeback limits, native uid/gid and volume name. Keep the
    same Owner, Store and CAS. No mount or reconciliation is implied by opening.
 2. Register `weft_mount_bridge::rpc::register(mount_host, authorizer, router)` on
    the existing authenticated host router served by
@@ -111,7 +111,7 @@ The integrated central Rust caller must own this sequence:
    The host reuses the exact process identity from its private Bootstrap session
    after NativeReady; callers do not retrieve or construct that identity. The
    existing strict Attach path checks the `statfs` mount path, `weftfs` type and
-   P16 root inode before publishing, and returns the same public session.
+   mount publisher root inode before publishing, and returns the same public session.
    `NativeReady`, Bootstrap, or the command merely starting is not Attach.
 5. Await real application operations and the typed host result. For shutdown,
    request `/sbin/umount MOUNT_DIRECTORY` for that exact owned mount while
@@ -129,7 +129,7 @@ of unrelated apps/volumes is performed by these tools.
 
 ## CUA and failure acceptance
 
-Continue the existing P18 acceptance using the production app, bindings and
+Continue the existing FSKit host integration acceptance using the production app, bindings and
 signed hashes. Use real Finder to copy a file/create a folder/rename/move/delete,
 TextEdit to create/edit/save and exercise replacement, and IINA to open/seek/
 close a mounted media file. Record screenshots or UI evidence together with the

@@ -1,5 +1,5 @@
 //! Real loopback Connect and retained-native-reply contracts. The service here
-//! is a transport fixture, not a catalog/P16/FSKit substitute. Host integration
+//! is a transport fixture, not a catalog/`weft-mount-publisher`/FSKit substitute. Host integration
 //! contracts must additionally use the real SQL owner and publisher Task.
 use crate::*;
 use futures::{FutureExt, future::BoxFuture};

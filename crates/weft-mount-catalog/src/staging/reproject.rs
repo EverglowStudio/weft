@@ -365,7 +365,7 @@ async fn retire(
         return Err(CatalogError::Conflict);
     }
     exact(tx, &row.mount_id, old).await?;
-    // Installed proves retirement of this old projection even while its P10
+    // Installed proves retirement of this old projection even while its `weft-storage`
     // child edges remain alive. Only actual postorder callbacks remove children.
     no_children(tx, &row.mount_id, old).await?;
     hide(tx, &row.mount_id, old.occurrence_id).await?;

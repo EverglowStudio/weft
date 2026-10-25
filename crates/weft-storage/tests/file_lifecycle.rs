@@ -1,7 +1,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 //! Source-only contracts for real independent SQLite/PostgreSQL pools.
 //! The PostgreSQL entry requires an exclusively assigned, disposable database.
-//! These tests do not exercise CAS, unlink, host guards, P15 or Trove wiring.
+//! These tests do not exercise CAS, unlink, host guards, `weft-writeback` or Trove wiring.
 
 use std::time::Duration;
 use weft_storage::{

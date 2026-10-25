@@ -1,5 +1,5 @@
 #![cfg(not(target_arch = "wasm32"))]
-//! Serialized P10 production-Store measurement. The fixture driver keeps UUID mappings
+//! Serialized `weft-storage` production-Store measurement. The fixture driver keeps UUID mappings
 //! in a fixed-width sidecar file, not an in-memory million-node graph.
 use serde::Deserialize;
 use serde_json::{Value, json};

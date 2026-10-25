@@ -13,8 +13,10 @@ quality_baseline --scenario lifecycle --samples 3 --warmup 1
 Omitting `--scenario` runs the first two scenarios only. `--samples` accepts
 1–100 (default 3); `--warmup` accepts 0–10 (default 1). Unknown, repeated, missing,
 and out-of-range arguments fail. `--help` writes help to stderr. The obsolete
-positional sample count is not supported. The workspace coordinator builds this
-example with the existing `profiling` profile; do not build in parallel worktrees.
+positional sample count is not supported. Build this example from the Weft root with
+`cargo build --locked -p weft-core --example quality_baseline --profile profiling`.
+Run the binary from `${CARGO_TARGET_DIR:-target}/profiling/examples/quality_baseline`;
+keep compilation outside measured runs.
 
 Successful stdout is exactly one schema 2 JSON object with `suite: core`,
 `samples`, `warmup`, `measurement`, `resource_scope`, and `scenarios`. Each scenario
@@ -30,8 +32,8 @@ Each phase is a successive wall-clock interval, including its corresponding
 assertions. Totals additionally include small timer and reporting bookkeeping
 costs; phase sums need not exactly equal total time. Temporary-directory removal
 after the sample is outside its total. Process-level CPU, maximum RSS and periodic
-RSS are collected separately by the workspace runner, which also captures setup,
-warmups and report generation. No timing threshold is applied here.
+RSS require a separate process sampler; include setup, warmups and report
+generation in its reported scope. No timing threshold is applied here.
 
 ## Existing scenarios
 
@@ -49,10 +51,8 @@ directly comparable. Workload metadata records the new contract.
 
 The SQLite scenario uses two Owners of the same file. The body watch shares the
 writer's Owner; the second Owner queries committed metadata and body visibility.
-The unchanged `job_cancel_close` fixture and its assertions now belong to
-weft-demo-core's `demo_job_baseline` example. The workspace runner retains that
-scenario and schema 2 report under its demo owner. The production Node readiness
-probe uses Item State over the same authenticated Connect connection.
+Synthetic job cancellation is not a scenario in this example. Its assertions
+cover the document and file-transfer workloads listed here.
 
 Every file manifest, manifest page, and chunk crosses real authenticated loopback
 HTTP Connect. The fixed 8 MiB fixture is independent of the product size limit.

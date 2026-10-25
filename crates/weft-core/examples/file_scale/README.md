@@ -6,7 +6,7 @@ contains one JSON object on success. Help and errors go to stderr; failure has
 a nonzero exit status. No `--samples` or `--warmup` options are provided.
 
 The planned inputs are **32, 256 and 1024 MiB, each in three independent
-processes**. The external workspace runner builds separately, records source
+processes**. An external measurement runner should build separately, record source
 and executable identity, measures process CPU/RSS, repeats samples and retains
 raw reports. This example does not build anything, collect percentiles, compare
 an old implementation, or claim WAN, device, cold-cache or arbitrary-size

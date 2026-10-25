@@ -162,7 +162,7 @@ fn root_descriptors(root: &std::fs::Metadata) -> BTreeSet<i32> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prepare_unmount_releases_real_publisher_root_after_observer_drop() {
     let (_temporary, host, mount) = host().await;
-    // Isolate a descriptor-only P16 contract. Never run its projection planner
+    // Isolate a descriptor-only `weft-mount-publisher` contract. Never run its projection planner
     // against the host OS root, and never claim this establishes an FSKit mount.
     mount.inner.scheduler_stop.cancel();
     mount.inner.background.close();

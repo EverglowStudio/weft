@@ -1107,7 +1107,7 @@ async fn changed_version_never_mixes_bytes_or_publishes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn truncated_stream_requires_completion_and_clean_connect_eos() {
     // SDK data-loss errors are delivered as RPC errors; no quarantine claim is
-    // made for this P05 P2 branch. Ingest still cannot prepare or publish them.
+    // made for this `weft-plugin-host` P2 branch. Ingest still cannot prepare or publish them.
     fails_without_publication("truncated", WAIT, SIZE * 4, FailureKind::Provider).await;
     fails_without_publication("late-error", WAIT, SIZE * 4, FailureKind::Provider).await;
 }

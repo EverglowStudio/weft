@@ -129,7 +129,7 @@ async fn settle(
 }
 
 impl CatalogStore {
-    /// P16 must first stop admission, join issued syscalls and sealed callbacks,
+    /// `weft-mount-publisher` must first stop admission, join issued syscalls and sealed callbacks,
     /// then inspect these exact paths relative to actual mounted directory FDs.
     /// SQL rechecks catalog/graph facts; it does not attest to kernel state.
     pub async fn abandon_staged(

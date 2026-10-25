@@ -1,8 +1,8 @@
-# P04 FSKit platform gate
+# FSKit platform experiment
 
-**The bounded P04 platform gate passed on macOS 27 in the fourth central run.** Six Rust contracts and all twelve mounted syscall/recovery steps passed, followed by byte-verified playback and seeking in both IINA and QuickTime from the actual mount. The signed package was enabled through System Settings. Owned cleanup proved the backend stopped and removed only the marked app, state and mount. The workspace `P04-acceptance.md` records the exact sources, artifacts, historical failures and remaining P13–P16 product work. The following paragraphs retain the preceding failure/repair history. The main agent passed the Rust/Python/Swift checks. The first two installed packages failed at provisioning and extension initialization respectively. The third fresh run mounted successfully with the fixed profiles and linker entry and passed publication/save/replace/namespace, then failed directory assertions because macOS created AppleDouble sidecars. A subsequent mounted media read returned the correct length but incorrect bytes after 64 KiB. The main agent archived that evidence and completed normal cleanup before these IO repairs. This directory is the entire worker write scope. The main agent owns the build queue, signing, installation, system approval, mounted execution, and cleanup. The sole review reported no P0 and four selected P1 findings; their fixes received targeted checks, with no new review for the platform failures.
+**The bounded FSKit platform gate passed on macOS 27 in the fourth central run.** Six Rust contracts and all twelve mounted syscall/recovery steps passed, followed by byte-verified playback and seeking in both IINA and QuickTime from the actual mount. The signed package was enabled through System Settings. Owned cleanup proved the backend stopped and removed only the marked app, state and mount. The historical validation archive records the exact sources, artifacts, failures and remaining production mount work; it is not included in this repository. The following paragraphs retain the preceding failure/repair history. The main agent passed the Rust/Python/Swift checks. The first two installed packages failed at provisioning and extension initialization respectively. The third fresh run mounted successfully with the fixed profiles and linker entry and passed publication/save/replace/namespace, then failed directory assertions because macOS created AppleDouble sidecars. A subsequent mounted media read returned the correct length but incorrect bytes after 64 KiB. The main agent archived that evidence and completed normal cleanup before these IO repairs. This directory is the entire worker write scope. The main agent owns the build queue, signing, installation, system approval, mounted execution, and cleanup. The sole review reported no P0 and four selected P1 findings; their fixes received targeted checks, with no new review for the platform failures.
 
-This is a macOS 27 `FSVolume.Handler` / `ReadWriteHandler` / `DataCacheHandler` / `XattrHandler` experiment. It uses a small independent Rust backend and a Swift protocol adapter. The bounded snapshot store and authenticated loopback HTTP transport are platform fixtures, not replacements for Weft storage, Rust Connect, production CAS, or P13–P16 implementations. There is no legacy FSKit implementation or Catalyst exemption.
+This is a macOS 27 `FSVolume.Handler` / `ReadWriteHandler` / `DataCacheHandler` / `XattrHandler` experiment. It uses a small independent Rust backend and a Swift protocol adapter. The bounded snapshot store and authenticated loopback HTTP transport are platform fixtures, not replacements for Weft storage, Rust Connect, production CAS, or mount catalog–mount publisher implementations. There is no legacy FSKit implementation or Catalyst exemption.
 
 ## Contract exercised
 
@@ -36,16 +36,16 @@ The injected storage error is a pre-commit rename or xattr failure. Actual disk/
 | File multi-entry | Real hard links; replacing one entry leaves other entries/old FDs intact |
 | Cycles | Real inspectable/renameable/removable symlinks, self-loop yields `ELOOP` |
 
-This does **not** implement graph directory occurrences, graph conflict suffix projection, complete metadata/ACL operations, Finder/TextEdit compatibility, NAS transfer, sparse network block cache, complete player/codec coverage, arbitrary APFS semantics, production outbox/CRDT synchronization, or object reclamation. Synthetic timestamps and volume space statistics describe this fixture; they are not filesystem fidelity or performance evidence. The current setter consumes only size and mode. A hard-link or symlink test does not certify the P13 graph projection contract.
+This does **not** implement graph directory occurrences, graph conflict suffix projection, complete metadata/ACL operations, Finder/TextEdit compatibility, NAS transfer, sparse network block cache, complete player/codec coverage, arbitrary APFS semantics, production outbox/CRDT synchronization, or object reclamation. Synthetic timestamps and volume space statistics describe this fixture; they are not filesystem fidelity or performance evidence. The current setter consumes only size and mode. A hard-link or symlink test does not certify the mount catalog graph projection contract.
 
-Even a successful automated suite records `bounded_suite_passed: true` and **`full_P04_accepted: false`**. The main agent must separately resolve the roadmap's remaining graph/host/video conditions. Extension termination, a lost extension/backend callback reply, and uncertain post-rename fsync remain uncovered; publisher acknowledgement loss and a pre-commit error do not certify those conditions. An FSKit signing, permission, mount, cache, or IO failure is a P04 platform blocker, not a Catalyst exception.
+Even a successful automated suite records `bounded_suite_passed: true` and **`full_P04_accepted: false`**. The main agent must separately resolve the roadmap's remaining graph/host/video conditions. Extension termination, a lost extension/backend callback reply, and uncertain post-rename fsync remain uncovered; publisher acknowledgement loss and a pre-commit error do not certify those conditions. An FSKit signing, permission, mount, cache, or IO failure is a FSKit platform experiment platform blocker, not a Catalyst exception.
 
 ## Selected P1 fixes and queued checks
 
 The main agent ran these Rust, launcher, and Swift checks successfully before the first mount attempt. The commands remain here for reproducibility; their results do not establish platform launch or mount acceptance:
 
 ```sh
-cd $WORKSPACE/.worktrees/weft-p04/experiments/fskit-gate
+cd experiments/fskit-gate # From the Weft repository root.
 
 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR="$PWD/.artifacts/cargo-target" \
   cargo test --locked --manifest-path Cargo.toml -j 2 p1_
@@ -131,7 +131,7 @@ The installed Xcode 27 SDK's `FSVolume.h` ReadWriteHandler contract and `FSVolum
 
 The existing `range` case now also calls `large_reads`: a deterministic nonzero 196,925-byte file is written with at most 32 KiB per syscall and fsynced, then checked against catalog size and durable bytes. Assertions cover `Path.read_bytes`, three consecutive single `os.read` calls larger than 64 KiB, and single `os.pread` calls from 0, 1, 65,535, 65,536, 65,537 and 131,071, plus zero-length, exact-boundary and EOF cases. Pread must preserve the descriptor position. The JSON result includes whole-file hashes and requested/returned counts; no retry loop masks a short read. The original sparse/range and pagination assertions remain intact.
 
-If the unchanged pagination failure stops the full suite before `range`, the main agent can execute this same read contract separately on the newly built owned mount. From this directory, the following command enforces the existing 45-second case deadline and matching build source hashes; archive its stdout with the fresh run's evidence. It does not alter the failed suite result or establish full P04 acceptance:
+If the unchanged pagination failure stops the full suite before `range`, the main agent can execute this same read contract separately on the newly built owned mount. From this directory, the following command enforces the existing 45-second case deadline and matching build source hashes; archive its stdout with the fresh run's evidence. It does not alter the failed suite result or establish full FSKit platform experiment acceptance:
 
 ```sh
 python3 -B - <<'PY'
@@ -163,7 +163,7 @@ Four prepared Rust `xattr_*` contracts cover policies/empty/binary/exact Unicode
 
 ```sh
 CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 \
-  CARGO_TARGET_DIR=$WORKSPACE/weft-demo/target \
+  CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}" \
   cargo test --locked --manifest-path Cargo.toml -j 2
 ```
 
@@ -176,7 +176,7 @@ The standalone `xattrs` case invokes the same mounted contract. For bounded diag
 Run these sequentially in the main build queue after matching profiles are available and the old run's cleanup has succeeded. Set `P04_HOST_PROFILE` and `P04_EXTENSION_PROFILE` to the absolute paths of those two profiles. Preflight can run before `init`; it preserves existing failure evidence. The working directory is the experiment directory; scripts derive all paths from their own location.
 
 ```sh
-cd $WORKSPACE/.worktrees/weft-p04/experiments/fskit-gate
+cd experiments/fskit-gate # From the Weft repository root.
 
 python3 -B scripts/gate.py check-signing \
   --identity BA9E5F7FC987E6B9EA69B27D7811FF46FCC5C979 \
@@ -194,7 +194,7 @@ python3 -B scripts/gate.py build \
   --team 988X5R3XCJ \
   --host-profile "${P04_HOST_PROFILE:?Set the host Mac development profile path}" \
   --extension-profile "${P04_EXTENSION_PROFILE:?Set the extension Mac development profile path}" \
-  --target-dir $WORKSPACE/weft-demo/target
+  --target-dir "${CARGO_TARGET_DIR:-$PWD/target}"
 python3 -B scripts/gate.py install
 ```
 
@@ -202,7 +202,7 @@ The fixed identity was confirmed again by read-only `security find-identity -v -
 
 `build` uses the selected Xcode SDK, compiles the small Rust binary and native Swift host/extension, creates app bundles directly, embeds validated profiles, then signs extension and host with sandbox/network/FSKit entitlements. The third package demonstrated actual mount success with those profiles and the corrected extension entry. The latest read/xattr repair still requires a fresh central build and mounted execution. Any signing, initialization or mounting rejection remains a concrete platform blocker.
 
-After install, the main agent must confirm **Weft P04 Gate** in **System Settings → General → Login Items & Extensions → By Category → File System Extensions** using the actual UI. That category entry enabled the first package; its per-app detail page did not. Installation and the old package's enablement do not establish that the newly signed extension is enabled. The host app does not mount or start a backend itself.
+After install, the main agent must confirm **Weft FSKit platform experiment Gate** in **System Settings → General → Login Items & Extensions → By Category → File System Extensions** using the actual UI. That category entry enabled the first package; its per-app detail page did not. Installation and the old package's enablement do not establish that the newly signed extension is enabled. The host app does not mount or start a backend itself.
 
 ```sh
 python3 -B scripts/gate.py start
@@ -237,14 +237,18 @@ Do not call `crash-restart` casually: it is a fault injection into this marked s
 
 Before spawning, `start` durably records `starting`. Until readiness, endpoint persistence and the running marker all succeed, a startup exception kills and reaps the directly owned child. If signaling, waiting, or persistence of its stop proof fails, the uncertain marker remains and resource deletion is refused. This also catches an interrupted launcher with no process receipt; manual diagnosis must establish exit before cleanup can proceed.
 
-Cleanup first verifies the exact mount's scheme/run identity, unmounts without force, checks the daemon's executable/state arguments **and process start time**, then shuts it down. It requires an affirmative stop proof before deleting state and derives `backend_stopped` from that proof. It refuses recursive cleanup if another mount remains below the run. Only apps with matching bundle ID and signed ownership marker and individually marked run directories are removed. Registrations are removed by exact extension path. Evidence, Cargo cache, and macOS-created **unmarked** containers are preserved; their paths are reported. Main may archive hashes/summaries in the workspace implementation record, never tokens or private raw logs. Cleanup does not remove unrelated worktrees, caches, apps, mounts, or data.
+Cleanup first verifies the exact mount's scheme/run identity, unmounts without force, checks the daemon's executable/state arguments **and process start time**, then shuts it down. It requires an affirmative stop proof before deleting state and derives `backend_stopped` from that proof. It refuses recursive cleanup if another mount remains below the run. Only apps with matching bundle ID and signed ownership marker and individually marked run directories are removed. Registrations are removed by exact extension path. Evidence, Cargo cache, and macOS-created **unmarked** containers are preserved; their paths are reported. Keep hashes and sanitized summaries with the validation report, never tokens or private raw logs. Cleanup does not remove unrelated worktrees, caches, apps, mounts, or data.
 
 On failure, read the run's evidence first. Use `cleanup` on the retained owned run after diagnosis, including after build/install/mount failure. If cleanup cannot prove ownership or unmount safely, it stops and preserves resources. Do not overwrite evidence, auto-accept failure, or reuse a dirty fixture as a new measurement.
 
 ## Sources and worker checks
 
-Read-only design inputs: workspace `P04-prompt.md`, `P04-todo.md`, `P01-contract.md`, research §5, roadmap; `$HOME/Developer/cas-architecture-probes/fixtures/fskit-library-main.rs`, `fixtures/fskit-macos27-handlers.swift`, `scripts/fskit-library-setup.py`, `scripts/fskit-library-validation.py`, and `results/fskit-library-20260917/summary.json`. Only the essential Handler return shapes, overwrite attributes, no-cache mode, and syscall publication pattern were reused. No legacy business package or old result is a dependency.
+Historical design inputs included independent Rust/Swift FSKit probes and their
+2026-09-17 validation report. Only the essential Handler return shapes, overwrite
+attributes, no-cache mode, and syscall publication pattern were reused. Those
+private reference files are not required to build or run this experiment; no
+legacy business package or old result is a dependency.
 
 API signatures were checked against installed Xcode 27 headers and [Apple Handler documentation](https://developer.apple.com/documentation/fskit/fsvolume/handler), [DataCacheHandler documentation](https://developer.apple.com/documentation/fskit/fsvolume/datacachehandler). Local environment read-only checks found macOS 27.0 (26A428), selected Xcode `/Applications/Xcode-27.0.0.app/Contents/Developer`, and an existing development signing identity. These are prerequisites, not build/runtime acceptance.
 
-The initial worker validation was Rust parsing/format checks, offline lockfile resolution, Python AST/CLI help, Swift **parse only**, and write-scope/whitespace checks. The main agent subsequently ran the selected P1 checks and the build/install/mount attempts described above. The preceding explicit-profile-only repair passed 11 pure Python checks, Python AST/CLI help and whitespace checks; its archived first-run receipt hashes and Rust/Swift source hashes remained unchanged. The host wildcard amendment changed only `scripts/signing.py`, `checks/test_signing.py` and this README; its updated unit checks were not executed by the worker. The startup repair changed only `scripts/gate.py` and this README and reached an actual mount in the third central run. The combined read/xattr repair changes only `apple/Volume.swift`, `src/model.rs`, `src/store.rs`, `src/tests.rs`, `scripts/validation.py` and this README. The worker formatted the three changed Rust sources and statically checked the source differences, Python syntax, SDK ABI and archived evidence hashes without running tests, compilation, signing, installation, service actions, mounted syscalls, CUA, commit or a new review. The read regression, native-xattr/AppleDouble behavior, remaining mounted cases and full P04 gate remain unaccepted.
+The initial worker validation was Rust parsing/format checks, offline lockfile resolution, Python AST/CLI help, Swift **parse only**, and write-scope/whitespace checks. The main agent subsequently ran the selected P1 checks and the build/install/mount attempts described above. The preceding explicit-profile-only repair passed 11 pure Python checks, Python AST/CLI help and whitespace checks; its archived first-run receipt hashes and Rust/Swift source hashes remained unchanged. The host wildcard amendment changed only `scripts/signing.py`, `checks/test_signing.py` and this README; its updated unit checks were not executed by the worker. The startup repair changed only `scripts/gate.py` and this README and reached an actual mount in the third central run. The combined read/xattr repair changes only `apple/Volume.swift`, `src/model.rs`, `src/store.rs`, `src/tests.rs`, `scripts/validation.py` and this README. The worker formatted the three changed Rust sources and statically checked the source differences, Python syntax, SDK ABI and archived evidence hashes without running tests, compilation, signing, installation, service actions, mounted syscalls, CUA, commit or a new review. The read regression, native-xattr/AppleDouble behavior, remaining mounted cases and full FSKit platform experiment gate remain unaccepted.

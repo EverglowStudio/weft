@@ -13,7 +13,7 @@ pub const MAX_STRIP_VISIBLE: usize = 8;
 pub const MAX_SEQUENTIAL_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_NATIVE_INPUT_BYTES: u64 = 64 * 1024 * 1024;
 /// Conservative reservation for bounded parser metadata and its transient copies.
-/// This is logical M01 accounting, not allocator/RSS instrumentation.
+/// This is logical `weft-media` accounting, not allocator/RSS instrumentation.
 pub(crate) const INDEX_RESERVATION: u64 = 8 * 1024 * 1024;
 pub(crate) const PAGE_SCRATCH: u64 = 512 * 1024;
 pub(crate) const IO_SLICE: usize = 32 * 1024;

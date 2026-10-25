@@ -346,7 +346,7 @@ impl MountService for MountHost {
             async move {
                 let file_use = inner.acquire_writeback_use().await?;
                 let _order = inner.snapshots.lock().await;
-                // Inspection is queued behind every accepted P15 durable mutation.
+                // Inspection is queued behind every accepted `weft-writeback` durable mutation.
                 inner
                     .writeback
                     .list(String::new(), 1, file_use.clone())?

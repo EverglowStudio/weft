@@ -1,6 +1,6 @@
 //! Node-local SQLite and native-disk writeback for fixed canonical file opens.
 //! Dirty bytes are never download-cache data or provider jobs. Publication
-//! composes P13 catalog and P10 SetFile/Ready with the local pending-sync fact.
+//! composes `weft-mount-catalog` catalog and `weft-storage` SetFile/Ready with the local pending-sync fact.
 #![cfg(unix)]
 
 #[cfg(test)]

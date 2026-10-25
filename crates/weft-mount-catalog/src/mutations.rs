@@ -186,7 +186,7 @@ impl CatalogStore {
                     });
                 }
             } else {
-                // P10 records a durable idempotent no-op command without advancing its journal.
+                // `weft-storage` records a durable idempotent no-op command without advancing its journal.
                 mutations.push(ItemMutation::SetEdgeName {
                     edge_id: actual.edge_id.clone(),
                     name: actual.name.clone(),
@@ -226,7 +226,7 @@ impl CatalogStore {
                 }
                 let mut desired = graph::desired(&tx, &mount, parent, &graph).await?;
                 // An actual ordinary rename moves the existing physical item.
-                // P16 must use Reproject for a later changed cycle classification
+                // `weft-mount-publisher` must use Reproject for a later changed cycle classification
                 // or symlink target; this callback cannot create a new item type.
                 let applied = sql::snapshot(&old)?;
                 desired.kind = applied.kind;
@@ -280,7 +280,7 @@ impl CatalogStore {
     }
 
     /// Unlink only this graph edge. Cycle links never remove their ancestor.
-    /// CAS retention, open pins and P15 dirty sessions are intentionally untouched.
+    /// CAS retention, open pins and `weft-writeback` dirty sessions are intentionally untouched.
     pub async fn unlink(
         &self,
         store: &Store,

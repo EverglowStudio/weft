@@ -22,7 +22,7 @@ impl<T> ArchiveTask<T> {
             .ok_or(ArchiveError::Worker)?
             .await
             .map_err(|_| ArchiveError::Worker)?;
-        // Preserve a genuine source/decoder failure even if M01 cancelled all
+        // Preserve a genuine source/decoder failure even if `weft-media` cancelled all
         // leases while recording that failure. Cancellation only fences success.
         let value = result?;
         if self.cancel.is_cancelled() {

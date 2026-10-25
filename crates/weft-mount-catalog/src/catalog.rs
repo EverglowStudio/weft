@@ -51,7 +51,7 @@ impl CatalogStore {
     }
 
     /// Immediate SQLite transactions fence file metadata before catalog SQL.
-    /// Callers composing P15 must roll back this entire transaction on any error.
+    /// Callers composing `weft-writeback` must roll back this entire transaction on any error.
     pub async fn begin(&self) -> CatalogResult<DatabaseTransaction> {
         self.check_backend()?;
         let tx = self
@@ -329,7 +329,7 @@ impl CatalogStore {
                     Row::Fresh(row) => {
                         let desired = graph::desired(&tx, &mount, directory, &row).await?;
                         // An unapplied replacement cannot silently occupy the old
-                        // path. P16 must supply its exact replacement precondition.
+                        // path. `weft-mount-publisher` must supply its exact replacement precondition.
                         if sql::named(&tx, &mount.mount_id, parent, &desired.name)
                             .await?
                             .is_some()
@@ -363,7 +363,7 @@ impl CatalogStore {
         sql::finish(tx, result).await
     }
 
-    /// Query one desired edge for P16. Reading it never changes an applied row.
+    /// Query one desired edge for `weft-mount-publisher`. Reading it never changes an applied row.
     pub async fn desired(
         &self,
         mount: &str,

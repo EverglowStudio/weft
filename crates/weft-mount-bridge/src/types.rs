@@ -162,7 +162,7 @@ pub struct Snapshot {
     pub parent_file_id: u64,
     /// Native content identity, distinct from the stable public FileId. The host
     /// advances file incarnations only at remote publication boundaries, never
-    /// for ordinary P15 writes. Directories and links use their physical FileId.
+    /// for ordinary `weft-writeback` writes. Directories and links use their physical FileId.
     pub native_incarnation: u64,
     /// Assigned at the host's real query/mutation linearization point.
     pub sequence: u64,
@@ -445,7 +445,7 @@ pub struct MutationResult {
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum CallbackDelivery {
     Applied {
-        /// Exact P16 SQL result, which can differ from the actual native item.
+        /// Exact `weft-mount-publisher` SQL result, which can differ from the actual native item.
         /// A different identity has no native retain token.
         entry: Option<Box<Snapshot>>,
         receipt: Option<PublicationReceipt>,
@@ -508,7 +508,7 @@ pub trait MountService: Send + Sync + 'static {
         request: CaptureCallbackRequest,
     ) -> MountFuture<'_, Option<CallbackTicket>>;
     fn callback_ticket(&self, request: CallbackTicketRequest) -> MountFuture<'_, CallbackTicket>;
-    /// Returns the SQL delivery (including SQL Err), never the final P16 Task.
+    /// Returns the SQL delivery (including SQL Err), never the final `weft-mount-publisher` Task.
     fn begin_callback(&self, request: BeginCallbackRequest) -> MountFuture<'_, CallbackDelivery>;
     /// Independent completion path. MUST NOT enqueue onto the callback lane.
     fn complete_callback(&self, request: CompleteCallbackRequest) -> MountFuture<'_, ()>;

@@ -36,8 +36,8 @@ impl VideoProbeRun {
     }
 }
 
-/// Inspect immutable CAS video streams in the independent P05 media worker.
-/// Shares start/start_image's single permit; does not submit P12 or write CAS.
+/// Inspect immutable CAS video streams in the independent `weft-plugin-host` media worker.
+/// Shares start/start_image's single permit; does not submit `weft-ingest` or write CAS.
 /// Source version must equal its content hash, and tools must be Ffmpeg identities.
 /// file_use must come from config.cas_root via the existing ManagedFiles queue.
 pub fn start_video_probe(

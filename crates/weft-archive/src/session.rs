@@ -35,7 +35,7 @@ pub(crate) struct Shared {
 }
 
 /// Owns the supplied media session's lifetime. Do not attach a playback backend
-/// or issue M01 Seek to that session; reader navigation has its own generation.
+/// or issue `weft-media` Seek to that session; reader navigation has its own generation.
 pub struct ArchiveSession {
     pub(crate) shared: Arc<Shared>,
 }
@@ -243,13 +243,13 @@ impl ArchiveSession {
         if core.jobs.len() >= MAX_PAGE_JOBS {
             return Err(MediaError::Busy.into());
         }
-        // A prefetch page owns one M01 slot and needs another for its source
+        // A prefetch page owns one `weft-media` slot and needs another for its source
         // read. Admit only one speculative decoder at a time.
         if priority == WorkPriority::AdjacentPrefetch && !core.jobs.is_empty() {
             return Err(MediaError::Busy.into());
         }
         // Cache-only references are evictable; externally retained bytes stay
-        // charged in M01 and can legitimately make the subsequent reservation Busy.
+        // charged in `weft-media` and can legitimately make the subsequent reservation Busy.
         while core.cache.len() >= MAX_CACHE_PAGES
             || core.cache.iter().map(|p| p.bytes.len() as u64).sum::<u64>() + page.info.encoded_size
                 > MAX_CACHE_BYTES
@@ -275,7 +275,7 @@ impl ArchiveSession {
             Err(error) => return Err(error.into()),
         };
         let job = core.next_job;
-        // M01 visible admission can cancel this prefetch lease. Use the same
+        // `weft-media` visible admission can cancel this prefetch lease. Use the same
         // token for the worker, explicit cancel and navigation invalidation.
         let cancel = lease.cancellation();
         core.next_job = job.checked_add(1).ok_or(ArchiveError::Worker)?;

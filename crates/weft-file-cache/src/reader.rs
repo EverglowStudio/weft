@@ -201,7 +201,7 @@ impl CacheReader {
         &self.life.manifest
     }
 
-    /// First complete verified block's slice within [start,end), like P08 FileReader. A positive
+    /// First complete verified block's slice within [start,end), like `weft-core` CAS FileReader. A positive
     /// range never returns zero bytes. Empty ranges (including EOF) return an empty buffer.
     /// Admission is immediate/Busy. A dropped observer requests cancellation; owned I/O drains.
     pub fn read_at(

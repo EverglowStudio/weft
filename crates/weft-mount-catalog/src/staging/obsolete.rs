@@ -36,7 +36,7 @@ pub(super) async fn entry(
     if current == expected {
         return Ok(None);
     }
-    // P15 publishes the shared file/content revision and this occurrence's
+    // `weft-writeback` publishes the shared file/content revision and this occurrence's
     // revision in the same transaction. A revision-only or later namespace
     // change is not that fact. Native attrs do not change Entry and are not a
     // new precondition here; the global metadata revision is never consulted.

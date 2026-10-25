@@ -8,7 +8,7 @@ struct Current {
 }
 
 /// A live request authority. Reuse its lineage for retries; do not recreate an
-/// older attempt from untrusted plugin data. P12 must also check its durable
+/// older attempt from untrusted plugin data. `weft-ingest` must also check its durable
 /// lease inside the transaction that publishes an ingest result.
 #[derive(Clone)]
 pub struct Attempt {

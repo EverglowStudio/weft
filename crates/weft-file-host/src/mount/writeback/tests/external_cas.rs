@@ -1,4 +1,4 @@
-//! Real external CAS composition. This uses the mount's original P15 runtime.
+//! Real external CAS composition. This uses the mount's original `weft-writeback` runtime.
 use super::*;
 use std::fs;
 use weft_core::items::GetItem;

@@ -15,7 +15,7 @@ use std::{
 use uniffi_core::async_runtime::CancellationToken;
 
 /// An exclusive sequential CAS writer. The caller owns its blocking worker and
-/// staging-directory exclusion until publication/cleanup, just as for P15 sealing.
+/// staging-directory exclusion until publication/cleanup, just as for `weft-writeback` sealing.
 /// No descriptor, mutable path or caller-supplied digest can be extracted.
 /// Drop retains raw scratch for the caller's durable recovery and budget catalog.
 pub struct OwnedFileWriter {
@@ -233,7 +233,7 @@ impl FileStore {
 
     /// Publish a live owned stream after the caller's durable intent. Recovery
     /// without this capability must use the ordinary import/readiness checks.
-    /// Existing/raced objects and manifests keep the P15 no-clobber validation.
+    /// Existing/raced objects and manifests keep the `weft-writeback` no-clobber validation.
     pub fn seal_owned_stream_cancellable(
         &self,
         owned: OwnedFile,

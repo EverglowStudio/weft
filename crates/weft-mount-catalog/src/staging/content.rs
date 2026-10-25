@@ -1,5 +1,5 @@
 //! Same-path remote file replacement. A real new native object replaces each
-//! applied alias independently; no in-place P15 write enters this branch.
+//! applied alias independently; no in-place `weft-writeback` write enters this branch.
 use super::*;
 use crate::{EntryKind, incarnation};
 use sea_orm::{ActiveModelTrait, IntoActiveModel, Set};

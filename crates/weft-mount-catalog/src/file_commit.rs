@@ -9,9 +9,9 @@ use sea_orm::{
 };
 
 impl CatalogStore {
-    /// Compose with P15's durable session/pending fact and P10 SetFile/Ready.
+    /// Compose with `weft-writeback`'s durable session/pending fact and `weft-storage` SetFile/Ready.
     /// Caller must begin SQLite Immediate BEFORE any receipt/expected reads,
-    /// exactly as P10 does. Call before SetFile. No I/O or mount syscall.
+    /// exactly as `weft-storage` does. Call before SetFile. No I/O or mount syscall.
     /// Every error requires rolling back the caller's entire transaction.
     pub async fn commit_file_in_transaction(
         &self,

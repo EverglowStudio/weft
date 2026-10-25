@@ -1,4 +1,4 @@
-# Archive page sources (M09)
+# Archive page sources
 
 `weft-archive` owns comic indexing, natural reading order, bounded encoded-page
 reads, cancellation and reading windows. It does not decode images, render
@@ -15,7 +15,7 @@ use std::sync::Arc;
 use weft_archive::{ArchiveFormat, ArchiveSession};
 use weft_media::{MediaSession, MediaSource, WorkPriority};
 
-// `source` is an existing pinned M01 byte source, not an unaccounted Vec input.
+// `source` is an existing pinned media session byte source, not an unaccounted Vec input.
 let media = MediaSession::open(source as Arc<dyn MediaSource>)?;
 let archive = ArchiveSession::open(media, ArchiveFormat::Zip)?.wait().await?;
 let first_index_page = archive.index_page(None, 128)?;
@@ -23,18 +23,18 @@ let info = archive.page_info(0)?; // natural-order rank
 let encoded = archive.read_page(info.id, WorkPriority::Visible)?.wait().await?;
 let page_source = encoded.into_source()?;
 let page_media = MediaSession::open(page_source)?;
-// In the integrated M08 build, this call is synchronous:
+// In the integrated image session build, this call is synchronous:
 let image = weft_media::images::ImageSession::open(page_media)?;
 image.probe().await?;
-// M08 then owns actual platform metadata/decode and its own image generation.
+// The image session owns actual platform metadata/decode and its image generation.
 ```
 
 - `ArchiveSession::open` synchronously admits an index reservation and returns
   `ArchiveTask<Arc<ArchiveSession>>`; `wait().await` completes actual indexing.
   Dropping or cancelling a task requests cancellation. Cleanup remains owned
   by its worker, even after the waiting future disappears.
-- The archive owns the supplied source-only M01 session's lifetime. Do not
-  attach an audio/video backend or issue M01 `Seek`. Immediate admission errors
+- The archive owns the supplied source-only media session's lifetime. Do not
+  attach an audio/video backend or issue media session `Seek`. Immediate admission errors
   leave that session with the caller; failed admitted initialization closes it.
 - `info()`, `page_info(rank)` and `index_page(cursor, limit)` expose exact encoded
   sizes and availability, not image dimensions. Index cursors are archive-bound;
@@ -45,7 +45,7 @@ image.probe().await?;
   `SourceIdentity::Versioned` binds this key and original entry ordinal. It is
   not a claim that page bytes were imported as a verified CAS object.
 - `PageBuffer::bytes()` and page source reads validate the archive reading
-  generation and the original M01 lease. `into_source()` retains that same lease
+  generation and the original media session lease. `into_source()` retains that same lease
   until the source and every other page/cache handle actually release it.
   A cache hit creates a handle in the current reader generation.
 - `set_layout`, `go_to`, `turn`, `set_strip_window`, `reader_state` and `states`
@@ -62,29 +62,29 @@ image.probe().await?;
   The state stream coalesces intermediate states and terminates after `closed`.
 - `clear_cache()` releases only cache references. `close().await` cancels jobs,
   drains source I/O/decoder workers, and waits for all retained page leases.
-  **Close M08/page sessions and release page handles before awaiting archive
+  **Close image/page sessions and release page handles before awaiting archive
   close.** `Drop` initiates asynchronous cleanup; use explicit close to observe
   preserved source/foreign cleanup errors. Calls after close are rejected.
 
-M08 `probe`, `reserve_input`, `configure`, `begin_frame` and rendering remain M08
-responsibilities. Its copied input and platform resources require their own
+The image session owns `probe`, `reserve_input`, `configure`, `begin_frame` and
+rendering. Its copied input and platform resources require their own
 leases. Archive and page/image `MediaSession` budgets are independent, not a
 global memory pool. Successful archive CRC validation, a PNG signature, or a
 page source session opening never establishes successful image decoding.
-The frozen M08 handshake adds no page-specific API or dependency. When replacing
+The frozen image session handshake adds no page-specific API or dependency. When replacing
 the selection, call image `begin_close`, drain real pixels/input and image/page
 sessions, then release remaining `PageBuffer`/page sources before awaiting
-archive close. Already copied bytes require M08's own generation/close fence.
-M08's `is_image_source(&MediaSession).await` is only byte classification; archive
+archive close. Already copied bytes require image session's own generation/close fence.
+Image session's `is_image_source(&MediaSession).await` is only byte classification; archive
 pages can enter `ImageSession::open` directly. Its current TIFF probe uses bounded
-range reads and the reason `MetadataOutsideProbe`; M09 does not substitute a
+range reads and the reason `MetadataOutsideProbe`; archive page source does not substitute a
 prefix-only image probe or decode metadata.
 
 ## Formats and implementation choices
 
 | Input/target | Implemented path | Explicit limits |
 | --- | --- | --- |
-| ZIP/CBZ, native and WASM | Exact `rc-zip = 5.4.1`, Store/Deflate; incremental central-directory FSM over M01 `read_at` | Encrypted entries, other compression methods, oversized pages, invalid sizes/CRC and unsupported structures fail with typed errors. No full-archive memory input. |
+| ZIP/CBZ, native and WASM | Exact `rc-zip = 5.4.1`, Store/Deflate; incremental central-directory FSM over media session `read_at` | Encrypted entries, other compression methods, oversized pages, invalid sizes/CRC and unsupported structures fail with typed errors. No full-archive memory input. |
 | RAR4, native Unix with feature | Host libarchive; indexed names, bounded page cache, reopen/replay on a miss | RAR4 **solid is unsupported** in the inspected library source; actual host behavior needs the pinned public fixture test. |
 | RAR5 including solid, 7z, native Unix with feature | Host libarchive with read/seek/skip callbacks; no shell commands | Runtime codec/library availability remains to be verified on each host. All misses report `SequentialReplay`, including non-solid input. No random-entry or bounded dictionary-memory claim. |
 | RAR/7z on WASM, Windows, or without the feature | `ArchiveError::Unsupported` before admission | No renamed ZIP, format substitution, hidden extraction process, or download. |
@@ -111,7 +111,7 @@ tie-break on the exact name and original ordinal. Locale-aware collation and
 Unicode normalization are intentionally absent.
 
 The [rc-zip FSM](https://docs.rs/rc-zip/5.4.1/rc_zip/fsm/index.html)
-keeps async input in M01 instead of forcing a synchronous full-source reader.
+keeps async input in media session instead of forcing a synchronous full-source reader.
 Its metadata vector grows from parsed headers rather than reserving from an
 untrusted declared entry count. We bound supplied index bytes before parsing,
 then enforce admitted entry/name limits before publishing. Its transient parsed
@@ -143,14 +143,14 @@ cancellation is cooperative at callbacks/read boundaries, never a force kill.
 | --- | --- |
 | Published index | 4096 archive entries including skipped entries; 1024 UTF-8 bytes/name; 256 KiB total name bytes; index query at most 128 pages |
 | ZIP index input | 512 KiB cumulative supplied bytes, at most 1024 FSM steps; includes tail/central-directory reads and repeated/lookahead bytes |
-| Index reservation | 8 MiB M01 compressed lease for parser metadata and transient copies; retained until the last index worker/reference drops |
+| Index reservation | 8 MiB media session compressed lease for parser metadata and transient copies; retained until the last index worker/reference drops |
 | Encoded page | 8 MiB after archive decompression; ZIP compressed member also at most 8 MiB; size and checksum verified before publication |
 | ZIP decoder work | 32 KiB input/output steps; at most 8192 steps; compressed member size plus 256 KiB header/lookahead read allowance |
 | Page reservation | Encoded size (minimum one byte) plus 512 KiB conservative scratch; retained for the whole page lifetime, including cache and page source |
 | Page cache | At most four pages and 16 MiB of encoded payload; externally held pages stay charged after eviction |
-| Concurrency | At most two page jobs per archive, one speculative decoder at a time, no hidden queue; M01 may return `Busy` earlier |
+| Concurrency | At most two page jobs per archive, one speculative decoder at a time, no hidden queue; media session may return `Busy` earlier |
 | Native work | At most 64 MiB source callback bytes/operation and 256 MiB declared/actual sequential member bytes; callback blocks at most 256 KiB |
-| M01 archive session | Existing 32 MiB compressed / 128 MiB decoded / eight active-work / 512-resource budgets are unchanged; this crate allocates no decoded pixels |
+| Archive media session | Existing 32 MiB compressed / 128 MiB decoded / eight active-work / 512-resource budgets are unchanged; this crate allocates no decoded pixels |
 
 The page reservation includes ZIP output sentinel, FSM input and managed scratch;
 it is deliberately not reduced after decode. This reduces usable resident page
@@ -159,7 +159,7 @@ refund externally held buffers. A successful task waiter does not cancel its
 returned lease; cancellation/late work cannot release storage before real drain.
 
 `ReadCost.source_bytes` and `ArchiveInfo.index_source_bytes` count logical bytes
-supplied through M01, not physical disk/network I/O or a CAS verification block's
+supplied through media session, not physical disk/network I/O or a CAS verification block's
 entire underlying read. Cache hits report zero source bytes. Native reads report
 replayed entries and discarded decompressed bytes. The native index scan can
 also decode/skip solid data; its declared-total limit covers the whole archive.
@@ -184,10 +184,10 @@ at compile time; it is not a browser execution test.
 
 The real-input tests require explicit environment paths and fail if fixtures are
 missing or hashes change. They never download, regenerate, copy, or mutate the
-corpus. The M02 CBZ is 34,860 bytes with SHA-256
+corpus. The synthetic media corpus CBZ is 34,860 bytes with SHA-256
 `0fda8da4a0a75021bf2b42a602f0cf9248eb7d71a283c54d25b08b729d177cd5`.
 All four member sizes/hashes are asserted, including the 60-byte intentionally
-invalid PNG whose archive CRC is valid. Its EXIF page remains unchanged for M08.
+invalid PNG whose archive CRC is valid. Its EXIF page remains unchanged for image sessions.
 
 Public native fixtures are read in place from
 `refer/media/komga/komga/src/test/resources/archives`, Komga revision
@@ -211,9 +211,10 @@ RAR4 solid is an expected typed rejection. The other native fixtures must really
 decode on the tested host; unsupported codec/runtime failures are test failures
 to report, not skipped successes. Encryption tests accept failure at open or
 entry read but require the `Encrypted` error. RAR/7z fixture generation tools
-were missing in M02; these existing public fixtures avoid needing a writer.
+were unavailable when the synthetic media corpus was prepared; these public fixtures
+avoid needing a writer.
 
-### Native RAR5 directory/payload regression (M09-R1-P1-01)
+### Native RAR5 directory/payload regression
 
 The fixed upstream input is
 `refer/media/libarchive/libarchive/test/test_read_format_rar5_win32.rar.uu`,
@@ -251,20 +252,20 @@ The actual listing reports non-solid RAR5; ordinary members use -m3 and a
 official RAR `lt` and `p`, verifies the eight original ordinals/types and seven
 exact sizes/CRCs/SHA-256 values, and publishes a manifest after all checks.
 It never creates, appends, renames, reorders or recompresses archive members,
-and needs no M02 input. The earlier four-M02-member writer recipe failed the
+and needs no synthetic media corpus input. The earlier four-member synthetic-media writer recipe failed the
 required ordering and has been replaced. Its failed artifacts remain untouched.
 
 Preparation requires explicit `--rar` and `--libarchive-reference` paths. The
-central tool is `.artifacts/product-tools/rar-7.23/rar/rar`, from the official
+certified tool came from the official
 [macOS ARM RAR 7.23 package](https://www.rarlab.com/rar/rarmacos-arm-723.tar.gz):
 670,401 bytes, SHA-256
 `68b393c000758d477fde43c955ff7542f12f76f3f5e87cdda923152fc791bd4d`.
 The recipe installs/downloads nothing, never searches PATH, and ignores RAR
-configuration. Relative arguments resolve from the workspace found through
-the script's ancestors. Existing output directories and overlap with the
+configuration. Relative arguments resolve from this Weft repository, located
+from the script's fixed path. Existing output directories and overlap with the
 reference are rejected. A failed run retains diagnostics without a success
 manifest. All outputs, including a copy of upstream COPYING, stay in a new
-workspace .artifacts directory.
+repository `.artifacts` directory.
 
 The recipe admits eight sequential RAR calls, each with a 20-second deadline
 and at most 64 KiB combined output. Child-created files are capped at 128 KiB
@@ -274,8 +275,8 @@ process RSS or hard decoder dictionary-memory bound is claimed.
 
 The private unit module `tests/native/rar5_directories.rs` is included by a
 test-only hook in `src/lib.rs`. It calls the production `native::read_page`
-function using original BIN names/ordinals and the real M01 LocalFileSource.
-It reserves M01 output/scratch before decoding and retains the lease until
+function using original BIN names/ordinals and the real media session LocalFileSource.
+It reserves media session output/scratch before decoding and retains the lease until
 the returned payload is released. No public BIN API or fabricated image index
 is introduced; an all-BIN archive still has no public image pages.
 
@@ -284,93 +285,81 @@ The two prepared contracts cover:
 - Every BIN in forward and reverse raw order, exact size/CRC/SHA-256,
   `entries_visited = ordinal + 1` including the directory, and exact discarded
   bytes from all earlier ordinary BINs. Native calls are cold sequential reads.
-- Retained output keeping its M01 reservation and preventing source close.
+- Retained output keeping its media session reservation and preventing source close.
   Cancellation while a source future holds actual file bytes must leave that
   input charged until real I/O drains; close waits, closes the actual file once,
-  and returns the M01 budget to zero. Native cleanup errors must remain absent.
+  and returns the media session budget to zero. Native cleanup errors must remain absent.
 
 These are native directory/payload boundary contracts. The unchanged
 `real_inputs.rs` Komga PNG, RAR5 solid, cache and ArchiveSession close contracts,
-M02 CBZ/page-source tests, and generic lifecycle tests remain separate required
+synthetic media corpus CBZ/page-source tests, and generic lifecycle tests remain separate required
 integration evidence. Successful BIN reads do not establish image decoding.
 The revised recipe and Rust unit contracts still require central execution;
 the completed official RAR certification is only input evidence. P2's request
 for stronger original Komga page manifests remains backlog.
 
-## Integration owner's exact queue
+## Validation
 
-Run after integrating this crate into the main Weft checkout and combining
-manifest changes with M08. Do not build directly in the source-only worktree:
-its nested fork checkouts are intentionally empty. Reuse the parent's selected
-`CARGO_TARGET_DIR` and queue; do not create a per-worktree target. Commands below
-run at the workspace root and select only M09. The first command resolves new
-dependencies while reusing the main Weft lock; the worker did not run it. Inspect
-the resulting lock diff to retain unrelated frozen versions.
-The parent also needs to add `weft-archive` to `tools/quality.py` and its root
-test fixture, allowing only `weft-media` and `weft-core` as workspace dependency
-edges. Those workspace files are outside this worker's write scope.
-
-For the selected P1 correction, the already certified v1 upstream RAR can be
-used directly. The unit tests pin its size/hash in source; no caller-supplied
-hash or image renaming is needed. After integration and central lock preparation,
-this command runs exactly the two tests in the private directory module:
+Run from the Weft repository root with initialized fork submodules and the
+committed lockfile. Use at most two build jobs and keep compilation separate
+from performance sampling. The native feature requires libarchive on the host.
 
 ```sh
-WEFT_M09_RAR5_DIRECTORY="$PWD/.artifacts/media-fixtures/m09-rar5-upstream-win32-v1/test_read_format_rar5_win32.rar" CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --manifest-path weft/Cargo.toml -p weft-archive --locked --features native-libarchive --lib rar5_directories:: -- --ignored --test-threads=1
-
-WEFT_KOMGA_ARCHIVES="$PWD/refer/media/komga/komga/src/test/resources/archives" CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --manifest-path weft/Cargo.toml -p weft-archive --locked --features native-libarchive --test real_inputs public_ -- --ignored --test-threads=1
+CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p weft-archive --lib --test contracts -- --test-threads=1
+CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked -p weft-archive --features native-libarchive --lib --test contracts -- --test-threads=1
+CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo check --locked -p weft-archive --target wasm32-unknown-unknown --lib --test wasm_contract
+CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo build --locked -p weft-archive --features native-libarchive --example archive_probe
 ```
 
-To validate the revised reproducible recipe, the central queue can run it before
-integration from the worker source path. Use a fresh output; preserve the
-existing certified v1 and all failed probe artifacts:
+The two native feature configurations exercise different admission paths. WASM
+compilation does not establish browser execution. Record actual command results;
+this command list is not a report that a new checkout has passed them.
+
+The ignored real-input tests require separately supplied fixtures. Keep the
+literal environment variables and fixture identities below: the tests verify
+their pinned bytes and hashes, rather than accepting arbitrary replacement media.
+Export `WEFT_M02_CORPUS` for the `m02-synthetic-v1` corpus,
+`WEFT_KOMGA_ARCHIVES` for the referenced Komga archive directory, and
+`WEFT_M09_RAR5_DIRECTORY` for the fixed `test_read_format_rar5_win32.rar` above.
+These corpora and reference checkouts are not included in this repository.
 
 ```sh
-python3 .worktrees/weft-m09/crates/weft-archive/tests/prepare_rar5_directories.py \
-  --rar .artifacts/product-tools/rar-7.23/rar/rar \
-  --libarchive-reference refer/media/libarchive \
-  --output .artifacts/media-fixtures/m09-rar5-upstream-win32-v2
+cargo test --locked -p weft-archive --test real_inputs m02_real_cbz -- --ignored --test-threads=1
+cargo test --locked -p weft-archive --features native-libarchive --test real_inputs public_ -- --ignored --test-threads=1
+cargo test --locked -p weft-archive --features native-libarchive --lib rar5_directories:: -- --ignored --test-threads=1
 ```
 
-The full original M09 queue remains below; the parent selects still-needed
-checks and reuses valid evidence rather than repeating unaffected work.
+Prepare the fixed archive from a standalone Weft checkout with explicitly
+provisioned RAR and libarchive reference paths. The output must be a new
+subdirectory of this repository's `.artifacts`; relative CLI paths use the Weft
+root regardless of the caller's current directory. No enclosing workspace or
+private documentation is required.
 
 ```sh
-CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo metadata --manifest-path weft/Cargo.toml --format-version 1 > /dev/null
-CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --manifest-path weft/Cargo.toml -p weft-archive --locked --lib --test contracts -- --test-threads=1
-CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --manifest-path weft/Cargo.toml -p weft-archive --features native-libarchive --locked --lib --test contracts -- --test-threads=1
-CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo check --manifest-path weft/Cargo.toml -p weft-archive --locked --target wasm32-unknown-unknown --lib --test wasm_contract
-WEFT_M02_CORPUS="$PWD/.artifacts/media-fixtures/m02-synthetic-v1" CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --manifest-path weft/Cargo.toml -p weft-archive --locked --test real_inputs m02_real_cbz -- --ignored --test-threads=1
-WEFT_KOMGA_ARCHIVES="$PWD/refer/media/komga/komga/src/test/resources/archives" CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --manifest-path weft/Cargo.toml -p weft-archive --features native-libarchive --locked --test real_inputs public_ -- --ignored --test-threads=1
-CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo build --manifest-path weft/Cargo.toml -p weft-archive --features native-libarchive --locked --example archive_probe
+python3 -B crates/weft-archive/tests/prepare_rar5_directories.py \
+  --rar /absolute/path/to/rar \
+  --libarchive-reference /absolute/path/to/fixed-libarchive-checkout \
+  --output .artifacts/rar5-directories-01
 ```
 
-The two native feature configurations check genuinely different admission paths.
-Fixture tests use their own small-input contracts; the worker has not observed
-their results. Keep the test fixture source unchanged while collecting evidence.
-For the machine-readable driver, run the already built artifact, with build time
-outside the sample:
+Four standard-library path contracts use temporary directories without running
+RAR, decoding archives, downloading inputs or hashing binaries:
 
 ```sh
-"${CARGO_TARGET_DIR:?use the parent's existing shared target}/debug/examples/archive_probe" zip "$PWD/.artifacts/media-fixtures/m02-synthetic-v1/comic/pages.cbz" 4
-"${CARGO_TARGET_DIR:?use the parent's existing shared target}/debug/examples/archive_probe" rar "$PWD/refer/media/komga/komga/src/test/resources/archives/rar5-solid.rar" 4
-"${CARGO_TARGET_DIR:?use the parent's existing shared target}/debug/examples/archive_probe" 7z "$PWD/refer/media/komga/komga/src/test/resources/archives/7zip.7z" 4
+python3 -B -m unittest discover -s crates/weft-archive/tests -p test_prepare_rar5_paths.py -v
 ```
 
-Capture stdout under the parent's `.artifacts/` evidence directory. Success JSON
-includes library version, source hash, exact page bytes/hashes, replay/cache cost,
-observed budget snapshots and zero post-close resources. Hashing scans the whole
-fixture separately from open/read timing. Page metrics stop at encoded readiness;
-probe/decode/presentation are explicitly `not_run`. On failures the driver emits
-`status: failed` and exits nonzero. It admits at most 16 page reports, uses two
-Tokio worker/blocking threads, and writes no media or database.
+Run the already built probe separately from compilation:
 
-New runtime dependency `rc-zip 5.4.1` is absent from this machine's existing Cargo
-source cache and needs the parent's resolution/download queue. `zip 8.6.0` is a
-dev-only writer; `crc32fast`, `blake3` and the async/runtime dependencies use the
-existing ecosystem. `libc` supplies target ABI types. This machine's macOS/iOS
-SDK stubs expose the required libarchive symbols; runtime version, actual codecs,
-link success, native contract results and WASM compilation remain unverified.
-No new tool install or public sample download was performed or required by the
-prepared paths. M08 separately reports new `imagesize 0.14` and `tiff 0.11.3`
-(codec features disabled) for the parent's combined lock generation.
+```sh
+"${CARGO_TARGET_DIR:-target}/debug/examples/archive_probe" zip "$WEFT_M02_CORPUS/comic/pages.cbz" 4
+"${CARGO_TARGET_DIR:-target}/debug/examples/archive_probe" rar "$WEFT_KOMGA_ARCHIVES/rar5-solid.rar" 4
+"${CARGO_TARGET_DIR:-target}/debug/examples/archive_probe" 7z "$WEFT_KOMGA_ARCHIVES/7zip.7z" 4
+```
+
+Success JSON includes the library version, source hash, exact page bytes/hashes,
+replay/cache cost, observed budget snapshots and zero post-close resources.
+Hashing scans the fixture separately from open/read timing. Page metrics stop at
+encoded readiness; probe/decode/presentation remain `not_run`. Failures emit
+`status: failed` and return a nonzero exit. The driver admits at most 16 page
+reports, uses two Tokio worker/blocking threads, and writes no media or database.

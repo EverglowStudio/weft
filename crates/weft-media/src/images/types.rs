@@ -107,7 +107,7 @@ pub enum ImageDerivativeReason {
     TileReaderRequired,
 }
 
-/// An explicit M10 request, never evidence that a derivative exists. Equality
+/// An explicit `weft-media-derive` request, never evidence that a derivative exists. Equality
 /// includes source version, ROI, frame, resolution and the output recipe.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ImageDerivativeRequest {
@@ -116,7 +116,7 @@ pub struct ImageDerivativeRequest {
     pub frame_index: u32,
     pub region: Option<ImageRegion>,
     pub max_edge: u32,
-    /// M08's only current recipe: orientation applied, RGBA8 sRGB PNG.
+    /// `weft_media::images`'s only current recipe: orientation applied, RGBA8 sRGB PNG.
     pub recipe_version: u32,
 }
 

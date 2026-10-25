@@ -34,7 +34,7 @@ use weft_core::{
 pub const DEADLINE: Duration = Duration::from_secs(10);
 const PAIRING: &str = "p14-test-pairing-token-only-00000000";
 
-/// Fixed per-block pattern; fixture construction and P08 import are outside measurement phases.
+/// Fixed per-block pattern; fixture construction and `weft-core` CAS import are outside measurement phases.
 pub struct Fixture {
     pub directory: tempfile::TempDir,
     pub store: FileStore,

@@ -7,11 +7,10 @@ implement `VideoBridge` using generated typed Rust media bindings; this package
 imports no product binding or Rust namespace. Rust owns intent, generations,
 source identity, budgets and close; mpv owns decoding and A/V timing.
 
-The MPV-01 minimum loop passed on Catalyst and Simulator with real Rust reads,
+The initial libmpv playback loop passed on Catalyst and Simulator with real Rust reads,
 H.264/High10, visible output, digital application audio, seek and complete close.
-Its evidence and limits are recorded in the workspace
-[MPV-01 acceptance](https://github.com/EverglowStudio/weft-workspace/blob/main/docs/implementations/weft-platform/2026-09-20-provider-fskit-library/MPV-01-acceptance.md).
-The MPV-02 retirement and migrated contracts require their own central execution;
+Those historical results cover that playback loop only.
+The removal of the previous backend and its migrated contracts require separate execution;
 source preparation is not a new passing result. The original AVFoundation
 backend and resource loader are removed. AVAssetWriter test input creation and
 AVFoundation/AudioToolbox/VideoToolbox platform linkage remain required.
@@ -197,7 +196,7 @@ real Rust host. It opens the unchanged AVAssetWriter MP4 with an MKV name and a
 central-supplied original Matroska sample with an MP4 name, requiring actual
 MPV container capabilities. The corrupt-movie contract requires absent
 capabilities and no frames. A missing `TROVE_MPV_EBML_CONTRACT_FILE` fails the
-container test; the coordinator supplies the original pinned M02 `tracks.mkv`,
+container test; the coordinator supplies the original pinned synthetic media corpus `tracks.mkv`,
 without generating or transcoding a replacement. This moves the assertion to
 the real consumer rather than retaining a second signature parser.
 

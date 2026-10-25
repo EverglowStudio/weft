@@ -173,7 +173,7 @@ impl Store {
         enabled: bool,
     ) -> Result<RouteCatalogState, RouteStoreError> {
         // Reserve SQLite's writer before reading; revocation can concurrently
-        // wake a P12 writer on another pool for this same database file.
+        // wake a `weft-ingest` writer on another pool for this same database file.
         let transaction = db!(self
             .connection
             .begin_with_options(sea_orm::TransactionOptions {
@@ -225,7 +225,7 @@ impl Store {
             return Err(RouteStoreError::Invalid);
         }
         // Take SQLite's writer reservation before reading the attempt fence. A deferred
-        // read cannot upgrade while another pool owns a P12 write transaction.
+        // read cannot upgrade while another pool owns a `weft-ingest` write transaction.
         let transaction = db!(self
             .connection
             .begin_with_options(sea_orm::TransactionOptions {

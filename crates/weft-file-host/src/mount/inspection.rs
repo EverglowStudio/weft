@@ -1,4 +1,4 @@
-//! Authoritative inspection of the same catalog and P15 state used by native
+//! Authoritative inspection of the same catalog and `weft-writeback` state used by native
 //! attributes. The publisher samples on each side of stat, without holding this
 //! gate across a filesystem call which can enter native GetAttributes again.
 
@@ -31,7 +31,7 @@ impl Inner {
     ) -> Result<InspectSnapshot> {
         // Write/truncate/last-writer close and explicit recovery use this same
         // gate. In particular, close cannot remove its handle here and leave us
-        // sampling the old catalog while its real P15 seal is still in flight.
+        // sampling the old catalog while its real `weft-writeback` seal is still in flight.
         let file_use = self.acquire_writeback_use().await?;
         let _order = self.snapshots.lock().await;
         let row = self
@@ -40,7 +40,7 @@ impl Inner {
             .await?;
         // Retained temporary rows may carry the original publication payload.
         // Resolve that exact incarnation through the same authoritative path
-        // as native attributes before overlaying its owned P15 writer.
+        // as native attributes before overlaying its owned `weft-writeback` writer.
         let entry = self
             .catalog
             .attributes_native(

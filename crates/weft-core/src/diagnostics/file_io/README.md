@@ -1,4 +1,4 @@
-# Bounded file observations — P21 source candidate
+# Bounded file I/O observations
 
 This slice observes the original byte path at Weft
 `60a283f9076f3d879c4a4059d9e9c8f2edfb8835`. Copy/hash algorithms, SQL, manifest
@@ -52,7 +52,7 @@ discard a cause cannot have that cause reconstructed by this observation layer.
 | Completion INFO events | One task summary plus at most 25 phase totals, including when DEBUG detail was omitted |
 | Live export | At most 256 events per call; omitted phase rows count in `omitted_export_phases` |
 | Counter memory | 15 saturating u64 counters per task, fixed phase summaries, no retained samples or input/error objects |
-| Event shape | At most 28 fixed numeric/enum fields, below P07's 32-field/8-KiB record limits; its 1,024-record queue and loss reporting still apply |
+| Event shape | At most 28 fixed numeric/enum fields, below host logging's 32-field/8-KiB record limits; its 1,024-record queue and loss reporting still apply |
 
 No diagnostic capacity failure reserves/rejects a business slot, changes its
 budget/Err, or skips a join. Registry ownership is bounded by these live/history
@@ -85,7 +85,7 @@ Existing `diagnostics::emit_snapshot()` now emits bounded `file_io.active`,
 `file_io.active_phase` and `file_io.capacity` events alongside the original five
 operation meters. INFO completion includes all fixed phase totals and counters.
 Completion and capped phase events explicitly contain numeric
-correlation: P07 EventLayer never inherits span fields. The captured host dispatch
+correlation: host logging EventLayer never inherits span fields. The captured host dispatch
 is propagated even if that host does not install a global subscriber.
 
 Demo daemon/server already call emit_snapshot. Current Trove does not. The
@@ -107,7 +107,7 @@ stopped/joined by that host before Logging.close. This library starts no backgro
 task. Completion records alone cannot expose a permanently stalled task. This
 worker does not edit Trove/FileHost or any other worker's source.
 
-Unwired: P15 owned-writeback roots, remote Transfer/OpenReader roots,
+Unwired: writeback owned-writeback roots, remote Transfer/OpenReader roots,
 provider-internal IO, live PG SQLSTATE, product UI/FFI task snapshots and remote
 replication ACK. Context/Phase/Counter are the minimal shared connection points
 for those owners. Ordinary local ingest has **remote ACK not_applicable**:
@@ -133,18 +133,18 @@ CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo check --locked -p weft-core --targe
 ```
 
 `weft-ingest/tests/file_io_baseline.rs::local_import_new_object_baseline` is an
-explicitly ignored central driver. It uses real P09/P05 UDS, SQLite/P12,
+explicitly ignored central driver. It uses real local-import provider/plugin SDK/host UDS, SQLite/durable ingest,
 ManagedFiles, a fresh CAS and full post-run Ready/content verification. It
 requires `WEFT_P21_MIB` (32, 256 or 1024), `WEFT_LOCAL_IMPORT_EXECUTABLE`, and its
 matching `WEFT_LOCAL_IMPORT_ARTIFACT`. It never builds a plugin or downloads data.
-Build P09 and this driver separately using the existing locked workspaces:
+Build local-import provider and this driver separately using the existing locked workspaces:
 
 ```sh
 CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo build --locked --manifest-path plugins/local-import/Cargo.toml --bin weft-local-import --message-format=json
 CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked -p weft-ingest --test file_io_baseline --no-run --message-format=json
 ```
 
-Select the exact executables from Cargo compiler-artifact records and P09's
+Select the exact executables from Cargo compiler-artifact records and local-import provider's
 WEFT_LOCAL_IMPORT_ARTIFACT from its build-script-executed `env` records. Export
 the two matching provider values and set P21_TEST_EXECUTABLE to the selected test
 artifact. Execute serially, one size/sample at a time, without a compiling Cargo

@@ -1,4 +1,4 @@
-//! Bounded comic archive pages over M01's pinned, versioned byte sources.
+//! Bounded comic archive pages over `weft-media`'s pinned, versioned byte sources.
 //! Archive validation is separate from image decoding and presentation.
 
 mod index;

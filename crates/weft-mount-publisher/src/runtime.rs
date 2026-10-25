@@ -86,7 +86,7 @@ struct Inner {
 pub struct Publisher(Arc<Inner>);
 
 impl Publisher {
-    /// The host initializes the schema explicitly. Open validates P13 and binds
+    /// The host initializes the schema explicitly. Open validates `weft-mount-catalog` and binds
     /// the existing root; no filesystem is mounted and no business Item is made.
     /// Initialization remains owned if its caller drops the awaiting future.
     pub async fn open(owner: Arc<Owner>, mount: MountConfig) -> Result<Self> {
@@ -168,7 +168,7 @@ impl Publisher {
 
     /// Perform one bounded round. Continue while `more && mounted`, and wake
     /// again after Owner changes or an actual directory enumeration. A wakeup is
-    /// not a cursor or receipt; reopen always rediscovers from durable P13 facts.
+    /// not a cursor or receipt; reopen always rediscovers from durable `weft-mount-catalog` facts.
     pub fn reconcile(&self) -> Result<Task<Progress>> {
         self.submit(move |state, repository, gate| round(state, repository, gate).boxed())
     }

@@ -22,10 +22,10 @@ use weft_plugin_sdk::CancellationToken;
 use weft_storage::items::ItemFile;
 
 /// Fixed media-worker concurrency in one native host. Pending work remains in
-/// P12; this helper has no second scheduler, waiting queue or retry policy.
+/// `weft-ingest`; this helper has no second scheduler, waiting queue or retry policy.
 pub(crate) static RUNNING: Semaphore = Semaphore::const_new(1);
 
-// Original owned callers await this blocking check before any P12/Host work.
+// Original owned callers await this blocking check before any `weft-ingest`/Host work.
 // The same admission guard survives the check; only its OFD is duplicated for exec.
 pub(crate) async fn checked_file_use(
     file_use: FileUse,
@@ -45,7 +45,7 @@ pub struct ReadyDerivation {
     pub job: JobSnapshot,
     pub request: DerivationRequest,
     pub item_id: String,
-    /// P12 currently labels this application/octet-stream. Interpret MIME and
+    /// `weft-ingest` currently labels this application/octet-stream. Interpret MIME and
     /// preview/proxy lineage through request.operation, without replacing source.
     pub file: ItemFile,
     /// None on a durable Completed reuse; first-generation telemetry is not SQL authority.
@@ -86,7 +86,7 @@ impl DerivationRun {
     pub async fn wait(&self) -> Result<DerivationOutcome> {
         self.done.clone().await
     }
-    /// P12 withdrawal/join, then provider shutdown and successful process reap.
+    /// `weft-ingest` withdrawal/join, then provider shutdown and successful process reap.
     /// Cancelling the wait observer retains the owned completion and cleanup.
     pub async fn cancel_and_wait(&self) -> Result<DerivationOutcome> {
         self.progress.draining();
@@ -95,8 +95,8 @@ impl DerivationRun {
     }
 }
 
-/// Own one independent plugin process through P12 and the additional media
-/// cleanup barrier. Dropping the observer detaches, matching P12 RunHandle.
+/// Own one independent plugin process through `weft-ingest` and the additional media
+/// cleanup barrier. Dropping the observer detaches, matching `weft-ingest` RunHandle.
 /// Keep/await this handle before closing shared ManagedFiles or Store.
 /// Supply a use guard from config.cas_root acquired through the caller's existing
 /// ManagedFiles queue before calling start. It is consumed even on admission failure.
@@ -126,7 +126,7 @@ pub fn start_image(
     )
 }
 
-/// Interactive image work: cancellation drains and pauses its exact P12 attempt
+/// Interactive image work: cancellation drains and pauses its exact `weft-ingest` attempt
 /// instead of permanently cancelling the deterministic publication JobKey.
 /// A later explicit start may resume that same job. This does not revive an
 /// already Cancelled job, retry automatically or discard real cleanup failures.
@@ -175,7 +175,7 @@ fn start_mode(
     let observed = progress.clone();
     let task = tokio::spawn(async move {
         // The caller acquired this from config.cas_root before admission. Keep
-        // it in the original owned task through P12 and actual worker reap.
+        // it in the original owned task through `weft-ingest` and actual worker reap.
         let _permit = permit;
         let (_file_use, inherited_fd) = checked_file_use(file_use, config.cas_root.clone()).await?;
         let mut submitted_job = false;
@@ -226,7 +226,7 @@ fn start_mode(
             tokio::pin!(registering);
             let plugin = tokio::select! { biased;
                 _ = stop.cancelled() => {
-                    // Dropping registration would stop P05 startup and retain
+                    // Dropping registration would stop `weft-plugin-host` startup and retain
                     // Closed as a cleanup failure. Join this same registration
                     // before the ordinary remove/close barrier, preserving errors.
                     let registration = registering.await.map(|_| { registered = true; })
@@ -250,7 +250,7 @@ fn start_mode(
                 None => {
                     if stop.is_cancelled() { return Err(Error::Cancelled); }
                     // Do not race/drop submit: once it succeeds, every later error
-                    // must reach the P12 cancel-and-wait barrier below.
+                    // must reach the `weft-ingest` cancel-and-wait barrier below.
                     let state = runtime.submit(submitted.clone()).await?;
                     submitted_job = true;
                     state

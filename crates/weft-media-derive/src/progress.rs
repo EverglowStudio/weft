@@ -5,8 +5,8 @@ use tokio::sync::watch;
 use weft_ingest::{JobKey, ProgressSnapshot, ProgressStream};
 use weft_plugin_host::{ProgressReceiver, ProgressUpdate};
 
-/// The original media run's result, after P12, report/Ready checks and worker
-/// removal/close. The nested P12 outcome has its own, earlier completion boundary.
+/// The original media run's result, after `weft-ingest`, report/Ready checks and worker
+/// removal/close. The nested `weft-ingest` outcome has its own, earlier completion boundary.
 #[derive(Clone, Debug)]
 pub enum DerivationProgressOutcome {
     Running,
@@ -25,9 +25,9 @@ impl DerivationProgressOutcome {
 #[derive(Clone, Debug)]
 pub struct DerivationProgress {
     pub job: JobKey,
-    /// The actual P12 snapshot, without reinterpreting its identity or counters.
+    /// The actual `weft-ingest` snapshot, without reinterpreting its identity or counters.
     pub ingest: Option<ProgressSnapshot>,
-    /// Original/published image inspection outside the P12 call, when requested.
+    /// Original/published image inspection outside the `weft-ingest` call, when requested.
     pub inspection: Option<ProgressUpdate>,
     pub outcome: DerivationProgressOutcome,
     /// A durable Completed receipt was reused; no synthetic tool counters.

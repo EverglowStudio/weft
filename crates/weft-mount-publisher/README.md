@@ -1,17 +1,17 @@
 # Mount publisher
 
-P16 publishes durable P10 organization changes through actual calls on a mounted
-filesystem. P13 owns every intent, stage, identity, receipt and cursor. Preparation
+Mount publisher publishes durable Item storage organization changes through actual calls on a mounted
+filesystem. Mount catalog owns every intent, stage, identity, receipt and cursor. Preparation
 is not visibility; a syscall result is not a catalog receipt; a delivered SQL
 result is not native reply drain.
 
-The current P18 obsolete-publication repair is a source-only delta over central
+The current FSKit host integration obsolete-publication repair is a source-only delta over central
 `5d91172bc96f7a778a742b1dfec72902906eaf3b`. It inherits the integrated incarnation
 and Move identity repairs and removes the temporary verify diagnostics. It
 requires the matching catalog ObsoleteRejected, host slot/Inspector and native
 negative-reply completion changes. No build, test run or production mount
 validation of this candidate has been performed in its source worktree.
-Historical P16/module and graph reports remain separate evidence.
+Historical mount publisher/module and graph reports remain separate evidence.
 
 ## Public entry points
 
@@ -34,7 +34,7 @@ Accepted initialization remains owned if the caller drops its future.
 reply delivery, cleanup or close. `Progress.published` counts completed applied
 publications, including individual postorder children. Abandoned creation does
 not increment it. `scanned` counts bounded orchestration steps, not total rows or
-an audit count. `cursor` is P13's completed local cursor; `target` is the current
+an audit count. `cursor` is mount catalog's completed local cursor; `target` is the current
 pass's local graph change head, not a peer version vector.
 
 ## Two-stage callback handoff
@@ -52,11 +52,11 @@ the Gate lease. The final `Task` reports that drained result and retains both SQ
 and reply errors. Its successful completion alone does not replace the executor's
 separate join of the actual blocking syscall.
 
-P18 owns the cross-IPC handoff; P16 has no reply-ID registry or extra business
+FSKit host integration owns the cross-IPC handoff; mount publisher has no reply-ID registry or extra business
 mutation. `BeginCallback(reply_id, ticket, operands)` registers a bounded DTO
-slot and completion sender before calling P16. The closure first stores/delivers
+slot and completion sender before calling mount publisher. The closure first stores/delivers
 the SQL outcome to the Begin response, then waits on the independent completion
-receiver. **Begin must not await the final P16 Task to obtain the DTO.** The host
+receiver. **Begin must not await the final mount publisher Task to obtain the DTO.** The host
 retains that final Task independently of the HTTP observer.
 
 The native client owns the work across observer loss. It delivers the SQL result
@@ -67,7 +67,7 @@ FSItem reclaim or an old open FD closing. Complete validates the full session,
 original ticket and reply ID, and signals its sender directly; it must not enter
 an occupied publisher lane. Control admission must remain available while Begin
 calls wait for DTOs. DTO delivery failure is observer loss, not successful drain.
-P18 retains the original outcome and waiter for same-ID recovery or actual native
+FSKit host integration retains the original outcome and waiter for same-ID recovery or actual native
 failure settlement. SQL errors must also reach the native error reply block.
 
 A disconnect cannot manufacture successful completion or erase a durable
@@ -116,7 +116,7 @@ that publication target, but each requires its own actual Create and rename-over
 The first installed alias cannot update the other aliases' applied file snapshots
 or make the planner skip them. The shared new FileId alone cannot justify an
 unlink/no-op success. Non-file/root incarnations remain their physical FileIds;
-ordinary P15 writes and closes update content within their existing incarnation.
+ordinary writeback writes and closes update content within their existing incarnation.
 Held old native objects, readers, size and highwater remain tied to the old one.
 
 Rename/RevertRename callbacks freeze `native_incarnation` and the paired
@@ -137,11 +137,11 @@ uses the real receipt and namespace checks and never recreates an applied object
 Pending/error/late-reply ownership and repeated close errors use the existing
 owned lanes; this delta adds no worker, callback API, token or journal.
 
-P18's private callback-turn guard mirrors the publisher's existing serial
+FSKit host integration's private callback-turn guard mirrors the publisher's existing serial
 callback lane: acquire turn, acquire snapshot guard, run SQL and assemble the
 exact DTO, release snapshot guard, deliver Begin, await Complete/Task, then release
 turn. Thus another callback waits for its turn without holding the snapshot
-guard across an earlier callback's native reply. Already-accepted P15 operations
+guard across an earlier callback's native reply. Already-accepted writeback operations
 finish under that snapshot guard before the switch. Complete and Reclaim never
 take turn; no publisher queue or admission budget changes. Publisher holds
 neither host guard nor SQL across native syscalls. The host delivers the temporary native
@@ -157,7 +157,7 @@ implemented by this delta**. Catalog retains the original intent pending and
 returns Conflict before a syscall, with no receipt or cursor advance. Pure
 namespace changes and pure content replacements retain their separate supported
 paths. No extra Installed/New/Old recovery flow is introduced. This limitation
-and unexecuted production validation prevent a claim of complete P18 acceptance.
+and unexecuted production validation prevent a claim of complete FSKit host integration acceptance.
 
 Reproject phases are Reserved → Materialized → Parked → Installed → Applied.
 Before install, error recovery first joins/seals/drains the failed step, reads
@@ -170,12 +170,12 @@ cannot become Reverted or an early applied receipt.
 
 A Remove reservation is a durable subtree barrier before physical traversal.
 Installed Reproject similarly barriers its retired old tree, even though its
-P10 edges remain alive. The publisher uses `realized_children` with occurrence
+Item storage edges remain alive. The publisher uses `realized_children` with occurrence
 keysets and a stack of at most catalog `MAX_DEPTH`. Each child gets its own
 operation-bearing stage and real callbacks. It does not scan or delete unseen
 business children. Catalog revalidates the ancestor proof and emptiness at the
 actual callback; the final real rmdir can still fail. Existing FDs, immutable
-readers, dirty sessions, other aliases and P10 child facts remain owned by their
+readers, dirty sessions, other aliases and Item storage child facts remain owned by their
 original modules.
 
 Reopen rediscovers pending stages and bounded pages from zero. Applied receipt
@@ -230,21 +230,21 @@ and host obligations.
 - The planner holds bounded pages and one unresolved occurrence. Postorder holds
   at most `MAX_DEPTH` stage snapshots and one child query result. Path resolution
   is descriptor-relative and bounded by that same ancestry limit.
-- P13's 1,024 pending-slot and configured realized-identity budgets remain
+- mount catalog's 1,024 pending-slot and configured realized-identity budgets remain
   authoritative. Reproject costs two pending slots; its new identity counts
   toward the permanent realized budget. Allocations are never recycled by
   success, abandonment, reversal or supersede. No TTL, compatibility migration,
   second journal, whole-graph expansion or media copy is added.
 
-Ordinary nonreserved create/rename/unlink and P15 writes/setAttributes keep their
+Ordinary nonreserved create/rename/unlink and writeback writes/setAttributes keep their
 existing paths. Same FileId is never enough to classify an internal publication.
-P08/P14 still own pinned reads; P15 still owns dirty bytes, sealing, CAS/Ready and
+CAS/file cache still own pinned reads; writeback still owns dirty bytes, sealing, CAS/Ready and
 business publication. New regular-file creation here uses read-only exclusive
-open, without write/truncate/fsync to imitate a P15 save.
+open, without write/truncate/fsync to imitate a writeback save.
 
 ## Central verification and remaining host wiring
 
-After integrating the P16 catalog candidate and adding this crate to root
+After integrating the mount publisher catalog candidate and adding this crate to root
 membership, central verification can run, with the existing shared target and
 at most two jobs (commands below have not been executed here):
 
@@ -259,7 +259,7 @@ Contract sources distinguish these evidence boundaries:
   new symlink/inode, retained old directory/file FDs, hardlink rename no-op,
   postorder removal, collision and physical pre-install reversal. No FSKit is
   emulated and no SQL callback is fabricated for these disk tests.
-- `contracts.rs`: real P10/SQLite/Owner unmounted backlog, strict reopen,
+- `contracts.rs`: real Item storage/SQLite/Owner unmounted backlog, strict reopen,
   no-echo, observed paging beyond 128 and graph/planner decisions. Explicit SQL
   callback fixtures test planning only, not kernel visibility.
 - `queue_tests.rs`, `worker_tests.rs`, `gate_tests.rs`, `runtime_tests.rs`:
@@ -321,21 +321,21 @@ CARGO_INCREMENTAL=0 cargo test --locked --offline -j 2 -p weft-mount-publisher -
 CARGO_INCREMENTAL=0 cargo test --locked --offline -j 2 -p weft-mount-publisher --lib publication::tests::reopen_child_uuid_first_recovers_reverted_ancestor_before_child_successor -- --exact
 ```
 
-P18 must connect an authenticated mounted session and real root, P13 lookup/page
-and leases, the explicit FSKit reply-handler delivery above, P14 readers and P15
-writeback. Keep FSItem delivery and tryReclaim under the same identity lock,
+FSKit host integration must connect an authenticated mounted session and real root, mount catalog lookup/page
+and leases, the explicit FSKit reply-handler delivery above, file cache readers and writeback
+Writeback. Keep FSItem delivery and tryReclaim under the same identity lock,
 never redirect an old FSItem to the current logical binding. Wake reconciliation
 after actual page calls and organization changes, preserving a wake that arrives
 during an active round. Drain publisher/native callbacks before Owner shutdown.
 
 The production mount fixture remains required: R→A, A→B, B→A(back), with realized
-c/file under A. Move B to R and back through P10, hold old directory/file FDs,
+c/file under A. Move B to R and back through Item storage, hold old directory/file FDs,
 and separately vary ancestor depth to change a cycle target. Verify actual
 no-follow type/inode, readlink, directory open/enumeration, old FD bytes, aliases,
 postorder callbacks, receipt/cursor blocking, each restart phase, collisions and
 late replies. Verify real kernel size/cache refresh and Finder/TextEdit/player
 behavior separately. SQL/DTO assertions, ordinary-directory disk tests and the
-older P04 mount reports cannot substitute for these production checks.
+older FSKit platform experiment mount reports cannot substitute for these production checks.
 
 ## Graph03 Move identity guard: source contracts
 
@@ -399,14 +399,14 @@ CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 cargo test --locked --offline -p weft-mou
 The original mounted graph remains the production acceptance boundary. This
 delta neither expands simultaneous remote-content/path-change support nor
 changes the already-integrated content-incarnation implementation. It does not
-establish complete P18 acceptance.
+establish complete FSKit host integration acceptance.
 
 ## Graph04/05 obsolete ordinary File Put: source candidate
 
 The active oracle samples the exact occurrence before and after descriptor-based
 stat. Occurrence, FileId, incarnation, canonical Item, parent, name, kind,
 presence, edge and link target remain fixed. The complete samples include file,
-content/row revision and optional P15 session/durable revision. Equal samples
+content/row revision and optional writeback session/durable revision. Equal samples
 still require the actual size; a stable missing entry, wrong identity or size is
 fatal. Changed samples return a bounded Resample without cursor progress. Dirty
 size alone can be Ready while the original SQL file remains unchanged. A sealed
@@ -465,7 +465,7 @@ Fourteen additional contracts are provided, unexecuted in this worktree:
 
 - Active Ready/Resample/Obsolete, equal-size dirty revision changes and strict
   identity/missing/size failures use real local stat with explicit sample
-  fixtures. Full P15 session/host serialization is covered by the host contracts.
+  fixtures. Full writeback session/host serialization is covered by the host contracts.
 - Real Owner/SQLite callback rejection, delayed reply, observer drop, graph ABA,
   repeat close/reopen, generic SQL failure and negative-reply cleanup failures
   exercise the production callback lane. Admission is controlled; these tests do
@@ -473,7 +473,7 @@ Fourteen additional contracts are provided, unexecuted in this worktree:
 - Gate contracts cover all 16 attempts, stale tickets, mixed/dropped attempts and
   nested failure retention. Executor contracts classify exact errno and use
   actual descriptor-relative rename/create to reject a changed namespace.
-- Real P15 catalog hook plus SetFile/Ready, disk reverse, SQL reopen, canonical
+- Real writeback catalog hook plus SetFile/Ready, disk reverse, SQL reopen, canonical
   content dependency, pending reuse, successor receipt and late-callback checks
   cover both same-incarnation seal and subsequent remote content. Ordinary-disk
   hardlinks in these fixtures do not prove FSKit's multi-alias Create behavior.
@@ -490,7 +490,7 @@ The independent `.artifacts/p18-obsolete-recovery-01/` bundle contains exact new
 test filters, previous/new complete snapshots and a guarded central patch. The
 original production graph, inode assertions and 25-second budget remain required.
 No historical graph04/05/06 result is reclassified as passing, and this source
-candidate does not establish complete P18 acceptance.
+candidate does not establish complete FSKit host integration acceptance.
 
 ## Observed directory caches after retirement
 
@@ -519,7 +519,7 @@ retains its original fatal behavior. This delta does not claim to solve that
 separate concurrent-mutation boundary.
 
 Three additional source-only contracts cover an actual observed page and an
-opened edge batch across real P10 Move, catalog Reproject/postorder callbacks and
+opened edge batch across real Item storage Move, catalog Reproject/postorder callbacks and
 ordinary disk operations; ordinary Remove/Restore retaining the original
 occurrence; and missing-row, missing-ancestor, cycle and real SQL failure
 propagation. Both caches resume their original Planner. Disk identities remain

@@ -1,6 +1,6 @@
-# Organization shards experiment (P03)
+# Organization shards experiment (organization-sharding prototype)
 
-This independent Cargo workspace implements the selected P03 prototype. It does
+This independent Cargo workspace implements the selected organization-sharding prototype. It does
 not modify the production Item API/schema, body documents, root Cargo workspace,
 or any fork. The parent ran the native cache and SQLite contracts, real PostgreSQL contracts,
 and one release sample at 10k/100k/1m Items. The million run audited 1,000,000
@@ -121,7 +121,7 @@ the current size/performance driver measures SQLite only.
 - `src/{crdt,cache,mutation,projection,queries,store,sync,metrics}.rs` separate the
   corresponding implementation concerns; `entities.rs`, `schema.rs`, `types.rs`
   and `wire.rs` hold the concrete experiment schema and contracts.
-- `src/main.rs`: streaming P02 ingest, cold-process probes, audit and strong-stop
+- `src/main.rs`: streaming rooted library fixture ingest, cold-process probes, audit and strong-stop
   child. `src/lazy_baseline.rs`: finite native single-Graph comparator.
 - `tests/contracts.rs`: the same behavior suite for SQLite and PostgreSQL, plus
   actual parent-issued SIGKILL tests on both backends before/after COMMIT.
@@ -141,9 +141,9 @@ that checkout against `HEAD:loro`; do not change the fork revision. No root
 Cargo file or production crate needs editing.
 
 ```sh
-cd $WORKSPACE/weft/experiments/organization-shards
+cd experiments/organization-shards # From the Weft repository root.
 export CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0
-export CARGO_TARGET_DIR=$WORKSPACE/weft-demo/target
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 
 # Cargo.lock was resolved offline in this independent workspace.
 cargo metadata --locked --offline --no-deps --format-version 1
@@ -160,8 +160,8 @@ cargo build --locked --release --bin organization-shards
 # End all other builds and formal samples before measuring.
 python3 run.py \
   --binary "$CARGO_TARGET_DIR/release/organization-shards" \
-  --fixtures $WORKSPACE/.artifacts/product-fixtures/library-million-rooted \
-  --output $WORKSPACE/.artifacts/p03-organization-shards \
+  --fixtures "${WEFT_LIBRARY_FIXTURE:?select the fixed library-million-rooted corpus}" \
+  --output "$PWD/.artifacts/organization-shards" \
   --sizes 10000 100000 1000000 --samples 1 --lazy-sizes 10000 100000
 ```
 
@@ -176,7 +176,7 @@ or an in-process exception simulation. PG child credentials stay in its environm
 
 The runner refuses to reuse its output directory. Each seed/probe/audit mode is
 a separate process. NDJSON is streamed, both complete file hashes and the fixed
-P02 manifest hash are verified, and the million run requires exactly 1,000,000
+Rooted library fixture manifest hash are verified, and the million run requires exactly 1,000,000
 canonical Items and 1,042,143 real associations. The prefix runs include only
 edges whose endpoints exist. Audit decodes every shard and compares every real
 record to SQL; it is deliberately outside ingest/first-page timings. Separate
@@ -193,8 +193,8 @@ then `rebuild` for indexes. Lazy document/container materialization is not index
 random access inside an encoded Graph. The experiment times the boundary without
 claiming that native lazy snapshots are missing or changing fork behavior.
 
-The comparator has a different topology and fewer properties than P02, and no
+The comparator has a different topology and fewer properties than rooted library fixture, and no
 SQL projection. Its timings are **not** an equivalent workload speedup ratio.
 It establishes the materialization boundary and real resource cost at explicitly
-chosen finite sizes. The sharded implementation is a candidate for P10/P11, not a
+chosen finite sizes. The sharded implementation is a candidate for Item storage/organization synchronization, not a
 production integration, Connect/OPFS/PG performance result, or product UI claim.

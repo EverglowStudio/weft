@@ -28,7 +28,7 @@ pub struct Attributes {
 }
 
 /// Entry, parent identity, attributes and sequence source from one transaction.
-/// The host combines dirty P15 size under its own snapshot serialization.
+/// The host combines dirty `weft-writeback` size under its own snapshot serialization.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttributeSnapshot {
     pub entry: Entry,
@@ -37,7 +37,7 @@ pub struct AttributeSnapshot {
     pub revision: u64,
 }
 
-/// Size belongs to P15. Change time and link count are computed, never set by
+/// Size belongs to `weft-writeback`. Change time and link count are computed, never set by
 /// a caller. Ownership requests must equal the configured mount owner.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttributeUpdate {

@@ -1,4 +1,4 @@
-# Native pinned random-read cache (P14)
+# Native pinned random-read cache (file cache)
 
 This native cache has passed 21 real storage/HTTP/lifecycle contracts and strict
 package Clippy in the central checkout. Its separate measurement entry ran once
@@ -6,9 +6,9 @@ against the same test binary; that local sample is not a NAS throughput or
 process-memory guarantee. The only review round had no selected findings.
 WASM checking verifies target exclusion, not a browser disk-cache implementation.
 
-P13/P15 consumers use the existing pinned file identities and cancellation token.
+Mount catalog/writeback consumers use the existing pinned file identities and cancellation token.
 FSKit, NAS and product playback validation are separate integration stages. Exact
-source, test, measurement and failure evidence is recorded in the workspace P14
+source, test, measurement and failure evidence is recorded in the workspace file cache
 acceptance document.
 
 ## Public integration surface
@@ -46,16 +46,16 @@ Root open, reader open, pin, coverage and eviction are synchronous and belong on
 a native blocking worker. They can acquire the disk-index mutex. `read_at` only
 admits work; network and disk reads/writes run in the owned scheduler/workers.
 Admission returns `Busy` immediately at a bound. `[start,end)` returns the first
-complete verified 256 KiB chunk's intersecting slice, like P08 `FileReader`.
+complete verified 256 KiB chunk's intersecting slice, like CAS `FileReader`.
 Advance by the actual returned length. Positive ranges never return zero bytes;
 empty ranges, including EOF, are empty; reversed/out-of-bounds ranges fail.
 
-P13/P18 pass the **opened ItemFile hash/size snapshot**, not a live Item lookup.
+Mount catalog/FSKit host integration pass the **opened ItemFile hash/size snapshot**, not a live Item lookup.
 The catalog's canonical UUID, entry/occurrence identity and shared file FileId
 stay with its independent open handle. Directory FileIds remain occurrence
 specific. Replacement/unlink cannot retarget an existing reader.
-P15 can read a block, write that slice into its independently owned dirty work
-file, drop the buffer, then continue. Local CAS may also use P08 directly.
+Writeback can read a block, write that slice into its independently owned dirty work
+file, drop the buffer, then continue. Local CAS may also use CAS directly.
 
 `ReadBuffer` owns its resident budget and operation/pin until dropped. Do not
 await reader close while retaining its buffers or an unconsumed successful
@@ -87,7 +87,7 @@ included in Debug output. Existing protocol/server trust binds root and chunk
 table; WEFTFL02 is not a Merkle proof.
 
 Opening a reader makes no content request and performs no whole-file scan.
-Local reads retain and reuse the supplied real P08 FileReader, including its
+Local reads retain and reuse the supplied real CAS FileReader, including its
 existing CAS pin, and do not duplicate local CAS bytes into this cache.
 
 Only a dedicated, exclusively owned cache directory is accepted. It contains
@@ -147,12 +147,12 @@ perform formal-CAS GC, or expose a supposedly complete file path.
   still-open version than the configured disk/record capacity returns Busy;
   there is no uncharged bypass or eviction of that version's earlier blocks.
   Hosts must account for this bound when choosing their fixed cache allocation
-  and retention lifetimes; large-file/NAS product behavior still needs P18/P19.
+  and retention lifetimes; large-file/NAS product behavior still needs FSKit host integration/file integration.
 
-The existing P08 FileReader/WEFTFL02 contract supplies integrity and descriptor
+The existing CAS FileReader/WEFTFL02 contract supplies integrity and descriptor
 identity. The mature [rclone VFS cache](https://rclone.org/commands/rclone_mount/#vfs-file-caching)
 documents separate downloaded extents, memory/disk readahead, and open-file
-retention; P14 uses those distinctions with fixed Weft chunk verification and
+retention; file cache uses those distinctions with fixed Weft chunk verification and
 hard admission. It does not import rclone, invent a second route service, or
 reuse rclone's potentially soft disk quota.
 
@@ -162,7 +162,7 @@ Only the integration owner registers `crates/weft-file-cache` in workspace
 members and resolves the lock. Dependencies reuse versions already in the e705
 workspace; no root manifest/pin/lock was edited by the worker. Native only:
 WASM sees an empty crate and no native dependency surface, not a browser disk
-cache. P04's released `experiments/fskit-gate` is a platform reference; P14 does
+cache. FSKit platform experiment's released `experiments/fskit-gate` is a platform reference; file cache does
 not change or claim that mounting/players/NAS consume this cache yet.
 
 From the centrally integrated Weft checkout and existing assigned target:
@@ -187,8 +187,8 @@ and local CAS/dirty separation. Their presence does not imply that they passed.
 The optional measurement fixes a 32 MiB source and 64 distinct even 256 KiB
 blocks in the order `((i*37+11)%64)*2`, reading 4 KiB at offset 31 in each block.
 It emits raw phase durations and observed requests. Fixture construction and
-P08's import scans are outside timing; open, cold random,
+CAS's import scans are outside timing; open, cold random,
 warm, sparse reopen and close are separate. No force-dropping OS caches, derived
 p95, or logical-budget-to-RSS equivalence. Central collection must attach actual
 revision/dirty, tool versions and process measurements. Localhost HTTP success
-does not prove NAS, FSKit, IINA, QuickTime, or P19 product closure.
+does not prove NAS, FSKit, IINA, QuickTime, or file integration product closure.

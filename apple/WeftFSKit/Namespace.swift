@@ -42,7 +42,7 @@ extension WeftVolume {
                 // operation result and decides its disposition at Complete.
                 return NativeReplyCompletion()
             case let .applied(_, _, result):
-                // Applied.entry describes the P16 result, which can differ
+                // Applied.entry describes the `weft-mount-publisher` result, which can differ
                 // from the actual removed object. Consume only mutation.item.
                 return self.items.deliver(result.item, returningItem: returningItem,
                     make: { item, attributes in try make(result, item, attributes) }, reply: replyHandler)
@@ -84,7 +84,7 @@ extension WeftVolume {
             let actual = try bridge.createActual(parentNativeId: parentID, name: nativeName(name),
                                                   kind: .cycleLink, linkTarget: nativeName(linkContents))
             let reply = mutationReply(replyHandler, returningItem: true) { result, item, itemAttributes in
-                // P16 supplies the authoritative graph cycle-link attributes.
+                // `weft-mount-publisher` supplies the authoritative graph cycle-link attributes.
                 request.consumedAttributes = []
                 return try required(FSCreateSymlinkResult(newItem: required(item),
                     newItemName: FSFileName(string: result.item.entry.name),

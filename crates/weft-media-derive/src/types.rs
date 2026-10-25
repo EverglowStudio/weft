@@ -17,7 +17,7 @@ pub const MAX_REQUEST_BYTES: usize = 4096;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CasSource {
-    /// The actual BLAKE3 content hash, not an M02 SHA-256 or a versioned page ID.
+    /// The actual BLAKE3 content hash, not a synthetic media corpus SHA-256 or a versioned page ID.
     pub hash: String,
     pub size: u64,
     pub version: String,
@@ -289,7 +289,7 @@ impl DerivationRequest {
         Ok(())
     }
 
-    /// Canonical JSON is the durable P12 source, so no additional SQL schema is needed.
+    /// Canonical JSON is the durable `weft-ingest` source, so no additional SQL schema is needed.
     pub fn canonical(&self) -> Result<String> {
         self.validate()?;
         let text = serde_json::to_string(self).map_err(|_| Error::Invalid("request encoding"))?;
@@ -358,7 +358,7 @@ impl DerivationRequest {
     }
 }
 
-/// Transient provider metadata; P12 persists parameters in request.source, not this report.
+/// Transient provider metadata; `weft-ingest` persists parameters in request.source, not this report.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DerivationReport {

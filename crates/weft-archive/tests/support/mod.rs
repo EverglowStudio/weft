@@ -117,7 +117,7 @@ impl MediaSource for TestSource {
                 self.entered.notify_one();
                 self.gate.acquire().await.unwrap().forget();
             }
-            // Deliberately drain even cancelled I/O before returning. M01 must
+            // Deliberately drain even cancelled I/O before returning. `weft-media` must
             // keep the reservation and reject this now-obsolete completion.
             let mut source = self.descriptor();
             if self.changed.load(Ordering::SeqCst) {

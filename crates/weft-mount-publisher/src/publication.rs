@@ -251,7 +251,7 @@ async fn rollback_before_install(executor: &Executor, operation: &str) -> Result
     }
 }
 
-/// Pending admission is bounded by P13. Pages are released as they are read;
+/// Pending admission is bounded by `weft-mount-catalog`. Pages are released as they are read;
 /// this keeps restart/child reuse independent of operation UUID ordering.
 async fn pending_for(
     repository: &Repository,
@@ -361,7 +361,7 @@ async fn successor_after_reconcile(
                 expected: current.stamp(),
             },
         };
-        // A retiring descendant can still have a live P10 edge. Let catalog's
+        // A retiring descendant can still have a live `weft-storage` edge. Let catalog's
         // ancestor barrier check validate Remove before considering a new Put.
         match repository.supersede(original.clone(), candidate).await {
             Ok(next) => return Ok(Recovery::Ready(next)),

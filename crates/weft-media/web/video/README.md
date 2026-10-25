@@ -1,6 +1,6 @@
 # Browser video platform adapter
 
-This M07 candidate is source code, not browser validation evidence. It consumes
+This Web video backend candidate is source code, not browser validation evidence. It consumes
 Mediabunny **1.58.1** and the owning Rust media session through `VideoIO`. It adds
 no Rust API, FFI declarations, decoder worker, second playback state machine, or
 generated artifact. Trove resolves this directory from its checked binding
@@ -27,7 +27,7 @@ segment is supported; unknown-size clusters and multiple segments are refused.
 The largest cluster determines an additional reservation before `getSize`
 resolves. The public `ReadableStream` source form supplies a larger admitted
 cluster through sequential reads of at most 1 MiB, with no speculative pull and
-actual cancellation drain. The fixed M02 MKV has 1,332,346/1,392,281-byte clusters:
+actual cancellation drain. The fixed synthetic media corpus MKV has 1,332,346/1,392,281-byte clusters:
 metadata-only packet queries still retain these full clusters in 1.58.1.
 This includes `getDurationFromMetadata()`, which reads first packets to determine
 the segment's earliest timestamp. These already-admitted, separately charged
@@ -57,7 +57,7 @@ The browser owns decoding, the audio clock, playback rate and presentation. A
 remuxed buffer is not proof of a decoded frame. The Trove adapter requires native
 seek completion and a real `requestVideoFrameCallback` PTS matching the source
 packet (2 ms rounding tolerance); its tests compare against the separately
-recorded M02 ffprobe PTS. A frame already present on an unchanged native surface
+recorded synthetic media corpus ffprobe PTS. A frame already present on an unchanged native surface
 can satisfy an identical seek without adding a new Presented report.
 
 ## Bounded allocations and disposal
@@ -106,9 +106,9 @@ supported single-audio immutable Files; remote sources and multiple audio tracks
 use this MSE adapter. No codec is claimed playable or hardware decoded without
 actual browser evidence. Chrome results do not cover Safari.
 
-Mediabunny 1.58.1 does **not** read embedded subtitle tracks. The M02 tracks.mkv
+Mediabunny 1.58.1 does **not** read embedded subtitle tracks. The synthetic media corpus tracks.mkv
 matrix must mark its embedded SRT **Unsupported**, even if its separate audio and
-video rows pass. It is not full tracks.mkv support. M10/M12 must supply a selected
+video rows pass. It is not full tracks.mkv support. Media derivation/remote media integration must supply a selected
 subtitle/derivative path before that complete sample can be accepted. Trove's
 explicit immutable WebVTT sidecars use real browser TextTracks; there is no
 product SRT parser, ASS renderer, subtitle extraction or auto-conversion here.
@@ -142,9 +142,9 @@ MKV and fixed HTTP MP4. It records a bounded native timeline, verifies eviction
 reopen followed by real removal completion, EOS and trusted `sourceended`/`ended`,
 checks the final compositor PTS and Rust Ended, then seeks back and plays to EOF
 again on the same session/element/URL. Exactly two GOP appends per pass exclude
-terminal re-appending for these two fixed M02 inputs. The observer's frame
+terminal re-appending for these two fixed synthetic media corpus inputs. The observer's frame
 callback is cancelled before the existing full resource-close checks. A JSON
-attachment is saved in `finally`, including on failure. Original M05 and M07
+attachment is saved in `finally`, including on failure. Original Web media bridge and Web video backend
 contracts, timeouts and budgets are unchanged. The new contracts have not been
 run in the worker; actual Chrome and Safari production rechecks remain central.
 
@@ -153,12 +153,12 @@ actual Cargo graph, run from the integrated Trove root using the existing centra
 target directory and installed Bun 1.4.0. Archive each browser run before the next:
 
 ```sh
-python3 tools/web-bindings.py build --target-dir $WORKSPACE/weft-demo/target
+python3 tools/web-bindings.py build --target-dir "${CARGO_TARGET_DIR:-$PWD/target}"
 python3 tools/web-bindings.py --offline check
 bun run web:typecheck
 bun run --cwd apps/web build:contract
-TROVE_MEDIA_CORPUS=$WORKSPACE/.artifacts/media-fixtures/m02-synthetic-v1 bun run --cwd apps/web test:browser e2e/video-eof.spec.ts --max-failures=1
-TROVE_MEDIA_CORPUS=$WORKSPACE/.artifacts/media-fixtures/m02-synthetic-v1 bun run --cwd apps/web test:browser e2e/video-review.spec.ts --grep 'M07 R1-03:' --max-failures=1
+TROVE_MEDIA_CORPUS="${TROVE_MEDIA_CORPUS:?select the fixed m02-synthetic-v1 corpus}" bun run --cwd apps/web test:browser e2e/video-eof.spec.ts --max-failures=1
+TROVE_MEDIA_CORPUS="${TROVE_MEDIA_CORPUS:?select the fixed m02-synthetic-v1 corpus}" bun run --cwd apps/web test:browser e2e/video-review.spec.ts --grep 'M07 R1-03:' --max-failures=1
 bun run --cwd apps/web build
 ```
 

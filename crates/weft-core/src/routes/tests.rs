@@ -317,7 +317,7 @@ async fn direct_disable_waits_for_other_sqlite_pool_writer_and_persists() {
     );
     let writer = Store::open(&url).await.unwrap();
     // Owner opens a second pool against the same existing file, as the product
-    // Harness does for Route and P12. This is not a separate in-memory database.
+    // Harness does for Route and `weft-ingest`. This is not a separate in-memory database.
     let owner = Owner::open_existing(&url).await.unwrap();
     let runtime = owner.attach_routes(None).await.unwrap();
     let permit = runtime

@@ -173,7 +173,7 @@ async fn real_constraint_failure_rolls_back_graph_catalog_receipt_and_retains_cl
         let lease = active.retain(entry.clone()).unwrap();
         let dirty = f.dirty();
         let command = id();
-        // Real SQLite insert failure at the FINAL catalog receipt, after P10 and
+        // Real SQLite insert failure at the FINAL catalog receipt, after `weft-storage` and
         // applied-row candidates have executed in the same transaction.
         f.store
             .connection()
@@ -234,7 +234,7 @@ async fn real_constraint_failure_rolls_back_graph_catalog_receipt_and_retains_cl
             )
             .await
             .unwrap();
-        // The same command can now commit: rollback never published P10 candidates.
+        // The same command can now commit: rollback never published `weft-storage` candidates.
         f.catalog.rename(&f.store, &request).await.unwrap();
         assert_eq!(f.path(&["P1", "after.bin"]).await.file_id, entry.file_id);
         f.close().await;
@@ -257,7 +257,7 @@ async fn file_hook_setfile_ready_and_receipt_rollback_together() {
             .await
             .unwrap();
         f.set_file(&tx, &request).await;
-        // The outer P15 transaction owns the decision; nothing leaks on rollback.
+        // The outer `weft-writeback` transaction owns the decision; nothing leaks on rollback.
         tx.rollback().await.unwrap();
         assert_eq!(
             f.catalog

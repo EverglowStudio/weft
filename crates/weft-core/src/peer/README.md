@@ -162,6 +162,6 @@ integration; the parent must retain it when integrating concurrent changes.
 `item_body_sync::cycle_client` wraps the existing `run` scheduler; it does not own
 reconnection or connection cleanup. The fixed-pairing wrapper still owns and
 closes the Client it creates.
-These tests have been prepared but not built or executed by the S04 worker.
+These tests have been prepared but not built or executed by the identity-verified routing worker.
 Apple DNS-SD and different-device LAN/cloud behavior remain actual-host acceptance
 work. They are not established by Rust socket fixtures or by Swift parsing.

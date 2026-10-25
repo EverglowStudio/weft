@@ -1,4 +1,4 @@
-# Native graph mount catalog (P18 candidate)
+# Native graph mount catalog (FSKit host integration candidate)
 
 The schema-5 incarnation and Move-identity baseline was published as Weft
 `8c99b688451b20ee3859ab8764fb66a0557d90ff`, with 60 catalog contracts and strict
@@ -10,11 +10,11 @@ precise same-incarnation rejection; its reversal, old-reader and timeout checks
 are unchanged. Historical freezes and reports remain unchanged. Module evidence
 does not replace the pending production mounted verification.
 
-The crate projects existing P10 Folder/File Items and Entry edges into lazily
+The crate projects existing Item storage Folder/File Items and Entry edges into lazily
 realized paths. It stores a node-local applied catalog, durable publication
 intents and idempotent receipts on the existing platform Store connection. It
 does not mount a filesystem, serialize document bodies, read media bytes, own a
-storage actor, or run background work. P16 supplies the actual OS publisher.
+storage actor, or run background work. Mount publisher supplies the actual OS publisher.
 
 ## Content-obsolete callback rejection
 
@@ -28,7 +28,7 @@ The callback first matches the frozen actual operands, including exact native
 incarnations and paired over identity. Existing phase, scope, epoch, ancestry,
 namespace and destination checks must all pass before rejection, and before the
 first SQL write. Same-incarnation change requires the same complete Entry apart
-from file/content revision and the accompanying P15 entry revision, with the
+from file/content revision and the accompanying writeback entry revision, with the
 current canonical object agreeing on FileId, incarnation, full ItemFile and
 content revision. The new content revision must advance past the saved entry
 revision and equal the current entry revision. A revision-only change or a later
@@ -49,7 +49,7 @@ successfully rolled back. The original intent, stage, namespace, receipts,
 allocation budget and cursor stay unchanged. Database failures and
 `Rollback { primary, rollback }`, even when primary is ObsoleteRejected, remain
 fatal; callers must not unwrap them into control results. Catalog proves neither
-native reply completion nor syscall outcome. P16/B must separately correlate the
+native reply completion nor syscall outcome. Mount publisher/B must separately correlate the
 exact ticket, complete every admitted reply, drain owned work and prove the
 expected native rejection and unchanged namespace before real reversal/recovery.
 In particular, graph05's observed ReplyLost cannot be retroactively classified
@@ -87,10 +87,10 @@ The check uses canonical parent equality, not path spelling or parent occurrence
 inequality: multiple occurrences of the same canonical directory may realize
 the same edge normally, and a new alias with a different edge is unaffected.
 It recomputes current graph facts after reopen or a graph move back, with no
-persistent barrier to clear. Schema, indexes, public APIs, budgets, P15 and native
+persistent barrier to clear. Schema, indexes, public APIs, budgets, writeback and native
 content-incarnation behavior are unchanged.
 
-`tests::staging::move_identity` adds real SQLite/P10, ordinary disk rename and
+`tests::staging::move_identity` adds real SQLite/Item storage, ordinary disk rename and
 reopen contracts for the pre-prepare lookup/page window, stable moved directory
 and held FDs, old cycle-link reprojection, bounded page progress, legal file and
 directory aliases, and graph reversal before publication. These tests call
@@ -105,7 +105,7 @@ delta against e573329; `P18-INCARNATION-01.json` and its patch remain unchanged.
 the exact physical native object while `FileId` stays stable across ordinary
 file aliases. Initial files, directories, cycle links and root use their FileId
 (root 2). Only a remote content publication allocates a new file incarnation;
-ordinary P15 writes/seals keep the same incarnation. A content incarnation is a
+ordinary writeback writes/seals keep the same incarnation. A content incarnation is a
 durable allocated identity, not a hash, byte revision or every-write counter.
 
 A same-parent/same-name `Put` whose present File source has different bytes
@@ -134,7 +134,7 @@ Both pending slots are charged atomically. A never-staged original Put can charg
 its second slot only after validating its original payload, operands and capacity.
 Unstaged `apply` cannot bypass this sequence. Same-path content keeps its original
 one-slot behavior. These component contracts do not establish mounted callback
-correlation or full P18 product acceptance.
+correlation or full FSKit host integration product acceptance.
 
 Rename/RevertRename carry the source `native_incarnation` and
 `over_native_incarnation`, paired strictly with `over_file_id`. Remove/RevertRemove
@@ -165,7 +165,7 @@ exact occurrence/incarnation row or an actual retired native identity; it never
 falls back to another incarnation. Overwritten source identities and installed
 temp identities return `present=false`, their original parent FileId and their
 own generation's bytes/attributes. While a temp's incarnation remains canonical
-current, that retained temp identity sees subsequent same-generation P15 sealed
+current, that retained temp identity sees subsequent same-generation writeback sealed
 bytes and metadata. It can be validated for writes without rebinding to the
 final path. The next actual cutover freezes the previous generation's latest
 file, content revision and metadata in the same transaction. Link count counts
@@ -194,7 +194,7 @@ Every new temp consumes the existing realized-entry budget permanently; deleted
 temp rows do not refund IDs or capacity. A content stage consumes one of the
 existing 1024 pending slots. Each replacement retains at most two exact native
 history rows, with bounded 16-KiB encodings, and at most one new generation per
-allocated temp. Page/depth/xattr bounds and P15 FileCommit/Receipt/hook signatures
+allocated temp. Page/depth/xattr bounds and writeback FileCommit/Receipt/hook signatures
 are unchanged. SQL failure rolls back cutover, history, namespace and receipt
 together. The native object's issued syscall and typed errors remain host-owned.
 
@@ -209,7 +209,7 @@ linked temporary alias and is not production acceptance.
 `CatalogStore::initialize(&Store).await` explicitly creates a fresh catalog
 domain. `CatalogStore::open(&Store).await` strictly opens an existing domain.
 Both reject non-SQLite backends. NAS/cloud PostgreSQL nodes receive published
-business versions through P10/P11 and the file pipeline; they do not initialize
+business versions through Item storage/organization synchronization and the file pipeline; they do not initialize
 this local mount domain. The crate exports no API on `wasm32`.
 
 Schema version 5 owns thirteen tables: `weft_mount_metadata`, `weft_mount`,
@@ -225,18 +225,18 @@ Ordinary reads never create tables or indexes.
 Versions 1, 2, 3 and 4 are explicitly rejected by this candidate. There
 is no upgrade path that rewrites an existing catalog during open.
 
-The two additional indexes on the existing P10 edge projection are explicitly
+The two additional indexes on the existing Item storage edge projection are explicitly
 constructed with SeaQuery:
 
 - `weft_mount_graph_name`: `(app_id, workspace_id, parent_id, alive, name, edge_id)`.
 - `weft_mount_graph_id`: `(app_id, workspace_id, parent_id, alive, edge_id)`.
 
-Queries select bounded metadata from real P10 Item/Entry projections. This crate
+Queries select bounded metadata from real Item storage Item/Entry projections. This crate
 does not copy platform schema, CRDT checkpoints or the full graph. Public
 `CatalogStore::new(&Store)` constructs a handle without DDL or validation; use it
 only after explicit initialization/strict open of that same Store.
 
-`CatalogStore::begin().await` uses the same SeaORM transaction mode as P10:
+`CatalogStore::begin().await` uses the same SeaORM transaction mode as Item storage:
 
 ```rust,ignore
 connection.begin_with_options(TransactionOptions {
@@ -246,7 +246,7 @@ connection.begin_with_options(TransactionOptions {
 ```
 
 SQLite acquires the real cross-connection write reservation before any expected
-value or receipt read. A process-local mutex or P10's SQLite `lock_space` SELECT
+value or receipt read. A process-local mutex or Item storage's SQLite `lock_space` SELECT
 does not replace this requirement. Borrowed transaction hooks cannot inspect how
 the caller began the transaction: the caller must use Immediate, the same Store
 database, and roll back the entire transaction after any error. No PostgreSQL
@@ -277,11 +277,11 @@ identities get creation timestamps. These are local mount facts, not remote
 birth-time claims.
 
 Ordinary create supports File and Directory. For File, the host first imports a
-real empty file into the same instance's durable P08 CAS, outside SQL, then passes
+real empty file into the same instance's durable CAS CAS, outside SQL, then passes
 its actual `ItemFile` with size zero. Directory requires `file: None`; CycleLink
 creation is unsupported. Catalog cannot verify disk from a hash-only request:
 the caller owns that durability precondition. Inside one Immediate transaction,
-create checks the applied/staged and unseen graph destination, performs real P10
+create checks the applied/staged and unseen graph destination, performs real Item storage
 Create/Link, records the current hash's `LocalFileFact::Ready`, allocates stable
 IDs and initial metadata, updates parent times and stores its operation receipt.
 Any later SQL failure rolls everything back. After commit, the host wakes its
@@ -297,7 +297,7 @@ The original realized-entry capacity and all staging/subtree barriers apply.
 `AttributeSnapshot` contains the fixed Entry, its parent FileId, attributes and
 the global SQL revision from one transaction. It includes retained tombstones;
 it never changes an old occurrence to the object now occupying its path. A
-native snapshot gate combines this SQL revision with P15's dirty size/revision
+native snapshot gate combines this SQL revision with writeback's dirty size/revision
 and assigns the host sequence. Idempotent retries return the original snapshot
 and its original revision, not old values with a newer sequence source.
 
@@ -314,9 +314,9 @@ attempted ownership changes return `PermissionDenied`. Supported flags are
 `UF_NODUMP | UF_HIDDEN` (`0x8001`); immutable, append-only and other unenforced
 flags return `Unsupported`. The host exposes restricted ownership changes and
 marks only actually consumed FSKit fields. Size/truncate and dirty-file ordering
-remain in P15; size, allocated size, change time and link count are not settable
+remain in writeback; size, allocated size, change time and link count are not settable
 catalog fields. Ordinary create/rename/unlink maintain inode change time and
-parent modify/change time. The P15 hook is unchanged; after a successful byte
+parent modify/change time. The writeback hook is unchanged; after a successful byte
 mutation the native host calls `touch_file_native` with that operation's stable UUID before
 reporting success. It uses a separate receipt scope with a fixed mount/occurrence
 and expected-incarnation payload: only its first transaction samples real wall-clock time for both mtime
@@ -338,7 +338,7 @@ name list fits 32 KiB including NULs. Replacement and deletion reclaim their
 exact accounted bytes; aliases share the same budget. The existing 16 KiB
 receipt encoding stays bounded: a BLAKE3 digest identifies request value bytes
 while the actual value is stored once as a SQLite BLOB. No metadata is held in a
-Swift business-state cache or synchronized as new P10 metadata fields.
+Swift business-state cache or synchronized as new Item storage metadata fields.
 
 These per-inode quotas do not promise a fixed total database size: durable
 operation receipts retain the existing append-only idempotency history. No APFS
@@ -368,7 +368,7 @@ occurrence parent. No complete path string or transitive graph closure is stored
 An edge back to an ancestor canonical folder is a `CycleLink` with a relative
 target (`.`, `..`, `../..`, and so on), and is never enumerated as a directory.
 `desired` computes classification and targets from the current realized ancestor
-chain. P16 reconciles affected realized occurrences after graph/path changes,
+chain. Mount publisher reconciles affected realized occurrences after graph/path changes,
 including cycle links below moved directories. Applied entries change through
 explicit operations/receipts; lookup does not silently rewrite an old snapshot.
 
@@ -388,7 +388,7 @@ shadows an unpublished replacement. Such candidates advance the cursor and can
 produce a short page; callers continue while `has_more` is true. Cursors describe
 live keyset traversal, not a frozen concurrent graph snapshot.
 
-`rename(&Store, &RenameEntry)` and `unlink(&Store, &UnlinkEntry)` use actual P10
+`rename(&Store, &RenameEntry)` and `unlink(&Store, &UnlinkEntry)` use actual Item storage
 mutations, catalog changes and an operation receipt in one Immediate transaction.
 Use the same Store passed to the catalog. Rename/move preserves the source edge,
 occurrence and FileId. `replace: None` requires absence; overwriting requires the
@@ -399,7 +399,7 @@ Temp-file replacement unlinks the destination edge and moves the source edge.
 The replacement keeps the source canonical/FileId; other aliases of the old
 canonical remain, and an old open reader retains its old bytes. Renaming between
 two links to the same ordinary canonical file is a no-op. An edge shared through
-multiple directory paths still has one graph identity: P16 reconciles its other
+multiple directory paths still has one graph identity: mount publisher reconciles its other
 realized occurrences. The local callback updates the occurrence it operated on.
 
 For an exact replacement of an NFC-conflicting name, the occupied check resolves
@@ -413,9 +413,9 @@ realized edge. Indexed lookup/desired queries honor it after reopen. No full-gra
 rename or path expansion is performed. Absence still checks unvisited raw-name
 occupants, and every successful local rename must keep the requested display path.
 
-## P15 atomic file publication
+## Writeback atomic file publication
 
-The frozen consumer types are in `src/types.rs`; ItemFile is the existing P10
+The frozen consumer types are in `src/types.rs`; ItemFile is the existing Item storage
 type, with `media_type` (not `mime_type`). String identities below are canonical
 UUID strings.
 
@@ -441,32 +441,32 @@ catalog.commit_file_in_transaction(&DatabaseTransaction, &FileCommit).await
 catalog.file_receipt(&FileCommit).await -> CatalogResult<Option<FileReceipt>>
 ```
 
-P15 finishes all file/network I/O, data fsync and immutable CAS sealing before
+Writeback finishes all file/network I/O, data fsync and immutable CAS sealing before
 beginning the transaction. The agreed order is:
 
-1. Begin SQLite Immediate; acquire P15's durable root fence.
-2. Call the P13 hook. It checks exact idempotent payload/receipt, rechecks the
+1. Begin SQLite Immediate; acquire writeback's durable root fence.
+2. Call the mount catalog hook. It checks exact idempotent payload/receipt, rechecks the
    current graph `expected_file` and already-applied alias versions, updates the
    shared file objects/alias attributes, and records the catalog receipt.
-3. P15 calls P10 `item_mutate_in_transaction` with the same command UUID for
+3. Writeback calls Item storage `item_mutate_in_transaction` with the same command UUID for
    `SetFile`, then `item_record_file_fact_in_transaction` for `Ready`.
-4. P15 writes its session/dirty/pending-publication facts and commits that same
+4. Writeback writes its session/dirty/pending-publication facts and commits that same
    transaction. Any error rolls back all candidates and preserves dirty bytes.
 
-P13 does not issue a duplicate SetFile or Ready mutation. The receipt binds the
+Mount catalog does not issue a duplicate SetFile or Ready mutation. The receipt binds the
 whole request, including dirty-session identity and durable revision. Identical
 retries return the same receipt; changed payloads, a deleted canonical, or a
 changed expected file return `Conflict`. The hook updates all realized aliases
 in mounts for that Item space, while old open snapshots remain immutable.
 
-After an uncertain commit, stop the affected P15 admission and query
+After an uncertain commit, stop the affected writeback admission and query
 `file_receipt` with the exact original request after reopening. A returned receipt
-can establish the transaction outcome only because P15's publication and session
+can establish the transaction outcome only because writeback's publication and session
 facts were committed in that same transaction. It is not permission to discard
-dirty state after an unrelated/partial transaction. P13 does not select a new
+dirty state after an unrelated/partial transaction. Mount catalog does not select a new
 canonical by path for an old open FD.
 
-## P16 publication and close boundaries
+## Mount publisher publication and close boundaries
 
 The current mounted publisher uses these shared APIs (actual DTOs are in
 `src/types.rs`; there are no platform/network traits):
@@ -485,7 +485,7 @@ catalog.applied_lookup(mount, parent, name).await -> CatalogResult<Option<Entry>
 ```
 
 Preparation owns only an Immediate transaction and returns before any syscall.
-P16 owns the mounted directory FDs, inode/device/type checks, syscall futures and
+Mount publisher owns the mounted directory FDs, inode/device/type checks, syscall futures and
 callback admission. At native handler admission it captures a ticket containing
 session UUID, operation UUID, monotonic step and exact callback operands. It must
 seal the old ticket and join issued syscalls plus admitted callbacks before
@@ -517,9 +517,9 @@ physical type or symlink target.
 When a Put replacement is a second regular-file alias with the same canonical
 FileId, `rename(temp, final)` is a POSIX no-op. The terminal operation is instead
 an actual unlink of the temporary link. Only its exact `Remove` operands settle
-that Put; the destination inode remains. P15 content commits are never captured
+that Put; the destination inode remains. Writeback content commits are never captured
 by matching FileId: they continue through the unchanged FileCommit API. Reversal
-restores namespace only and preserves a concurrent P15 content revision.
+restores namespace only and preserves a concurrent writeback content revision.
 
 `RevertRename` and `RevertRemove` explicitly describe real reverse syscalls.
 They never fabricate a publication receipt. Exact terminal duplicates return the
@@ -568,16 +568,16 @@ another directory observed, including an empty directory. Lookup, preparation,
 publication, desired queries and publisher discovery do not mark observation.
 All discovery pages are bounded to 1–128. `realized_children` returns only
 already-realized present children, ordered by occurrence ID, without expanding
-P10 or observing anything. It remains available for old identities.
+Item storage or observing anything. It remains available for old identities.
 
 A prepared parent Remove is a durable subtree barrier, including Reserved and
 Reverted until an atomic successor supersedes it. Fresh lookup/page is blocked
 inside that subtree, while applied children remain available. A descendant
-Remove can retain a live P10 child edge only when an ancestor barrier's incoming
+Remove can retain a live Item storage child edge only when an ancestor barrier's incoming
 edge is currently invisible; preparation and terminal callback recheck that
 proof, mount/root/epoch and versions. Reproject freezes both old and new staged
 subtrees before install. After install its old root is the retirement proof:
-postorder operations remove only physical realized children, never P10 business
+postorder operations remove only physical realized children, never Item storage business
 edges. New projected children become lazy only after real installation. Open
 readers, old directory identities and other aliases stay independent.
 
@@ -593,7 +593,7 @@ payload and `receipt: None`.
 
 A creation whose incoming edge disappeared has no actual object to remove.
 `abandon_staged` is restricted to Put `expected: None`, stage `source: None`,
-Reserved/Reverted, never installed. P16 first stops step admission, joins issued
+Reserved/Reverted, never installed. Mount publisher first stops step admission, joins issued
 syscalls and sealed callbacks, and obtains actual fd-relative no-follow
 observations: temporary Missing, and final Missing or the exact original
 replacement identity/kind. `AbandonStaged` contains the full original intent,
@@ -613,7 +613,7 @@ no-live-source creation and satisfies the same eligibility checks. Its tagged
 `publication` preserves terminal/history queries; `pending` excludes terminal
 and superseded records. `advance_cursor` validates the prior position and waits
 for every prepared operation through that position to be Applied or explicitly
-Abandoned, including predecessor chains. P16 owns complete affected-occurrence
+Abandoned, including predecessor chains. Mount publisher owns complete affected-occurrence
 discovery and epoch reconciliation; there is no catalog background scheduler.
 
 `ActiveEntries` is a bounded retain registry, separate from persistent catalog
@@ -622,14 +622,14 @@ an object/reply to the OS; `open_file` turns a present file lease into an immuta
 `OpenFile` snapshot. Refresh current catalog attributes for each new open; do not
 treat an older retained Entry snapshot as the current file version.
 
-An `OpenFile` is not a CAS pin. Open the real P08/P14 reader for its fixed ItemFile
-hash/size. P14 owns the real pinned Manifest, returned buffers and reader drain;
+An `OpenFile` is not a CAS pin. Open the real CAS/file cache reader for its fixed ItemFile
+hash/size. File cache owns the real pinned Manifest, returned buffers and reader drain;
 the cancellation token remains `weft_core::CancellationToken`, also re-exported
 by `weft_file_cache`. No catalog reader/network/dirty trait is introduced.
 
 Stop admission, cancel and drain/drop actual tasks and buffers, await reader
 close and release independent cache pins, then finish the catalog open lease.
-P15 dirty and pending state stays in its own directory/database domain. Await
+Writeback dirty and pending state stays in its own directory/database domain. Await
 owned writeback/SQL work through the existing storage Owner before releasing its
 lease or closing Store. `EntryLease::finish(result)` preserves the first actual
 typed/database error; repeated `ActiveEntries::close()` waits for real leases and
@@ -644,14 +644,14 @@ that limit returns `Capacity`. Graph size does not force every path to be realiz
 
 ## Prepared contracts and central commands
 
-The 17 historical P13 contracts remain. Their sole direct assertion shape change
+The 17 historical mount catalog contracts remain. Their sole direct assertion shape change
 is wrapping an actual supersession receipt in `PublicationSettlement::Applied`;
 the old payload/receipt identity, versions, conflicts and timeout are retained.
-Sixteen original P16 contract sources under `tests::staging` cover:
+Sixteen original mount publisher contract sources under `tests::staging` cover:
 
 - Exact Create/Rename/Remove/reverse callbacks, hidden reservation, persistent
   phases, terminal replay, late callback rejection and cursor blocking.
-- P15 shared-content revision during a staged rename, old real CAS reader, real
+- writeback shared-content revision during a staged rename, old real CAS reader, real
   reverse namespace restoration, atomic supersession and unchanged file DTOs.
 - Actual local hard links and the same-inode terminal unlink, independent SQLite
   admission/replay, never-reused identity capacity and pending slots.
@@ -670,14 +670,14 @@ Sixteen original P16 contract sources under `tests::staging` cover:
   abandonment, strict duplicate identity, terminal callback rejection and tagged
   settlement of a never-visible predecessor chain.
 
-Two selected P16 R1-02 contracts additionally cover unexpanded Materialized
+Two selected mount publisher R1-02 contracts additionally cover unexpanded Materialized
 directory reversal and retained realized children after reopen. These 35 seed
-contracts remain in the P18 candidate. The schema-index rejection contract now
+contracts remain in the FSKit host integration candidate. The schema-index rejection contract now
 restores `schema::VERSION` after testing version 2, so its subsequent missing-index
 assertions actually reach the current schema validation; its timeout and assertions are
 unchanged. A new contract separately verifies strict rejection of version 3.
 
-Fourteen P18 contracts under `tests::native` add:
+Fourteen FSKit host integration contracts under `tests::native` add:
 
 - Real durable empty CAS, ordinary mkdir/Create+Link+Ready, lost-ACK replay and
   strict changed-payload conflict after closing and reopening the Store.
@@ -690,7 +690,7 @@ Fourteen P18 contracts under `tests::native` add:
   aliases sharing metadata, replacement retaining a tombstone/old CAS FD and
   fixed parent identity, last unlink retaining xattrs, and drained entry leases.
 - Attribute SQL rollback, concurrent disjoint patches on two connections and
-  original-revision replay ordering; a successful real P15 file commit followed
+  original-revision replay ordering; a successful real writeback file commit followed
   by first-time touch, lost-ACK/reopen replay, later metadata preservation,
   independent operation scopes and touching a retained unlinked file.
 - Exact binary/empty/Unicode xattrs, all four policies, 64 KiB value/255-byte
@@ -698,10 +698,10 @@ Fourteen P18 contracts under `tests::native` add:
   late-write rollback and large-value replay after reopen.
 - Schema 4 rejecting version 3 and each missing native table/index without repair.
 
-These are real SQLite/P10 and local disk catalog contracts. They directly call
+These are real SQLite/Item storage and local disk catalog contracts. They directly call
 catalog callbacks after local disk operations; they do **not** prove a mounted
 FSKit handler, native ticket admission, dropped-observer drain, cross-process
-kernel cache behavior or Finder/TextEdit acceptance. Those require P18's central
+kernel cache behavior or Finder/TextEdit acceptance. Those require FSKit host integration's central
 native/mounted suite. The 49 schema-4 contracts and then all 57 schema-5 contracts
 passed centrally. The eight incarnation contracts are listed in the unchanged
 `P18-INCARNATION-01.json`; its original source-only status is a historical record.
@@ -709,15 +709,15 @@ This worker has not built, tested or mounted the three new Move identity contrac
 The original large-directory bound remains 120 seconds, other contracts retain
 the 15-second bound. No timeout/assertion weakening is used.
 
-Original P13 `FREEZE.json` and `R1-DELTA.json` are preserved in the workspace
+Original mount catalog `FREEZE.json` and `R1-DELTA.json` are preserved in the workspace
 `.artifacts/p13-central/archive-01/candidate.tar.gz`; their bytes are untouched
-and they are not copied into this new worktree. The old P16 `P16-FREEZE.json` and
+and they are not copied into this new worktree. The old mount publisher `P16-FREEZE.json` and
 `P16-R1-02-DELTA.json` are unchanged. This worktree's
-`.artifacts/p18-catalog/seed.json` is the 30-file comparison baseline; P18 has its
+`.artifacts/p18-catalog/seed.json` is the 30-file comparison baseline; FSKit host integration has its
 own `P18-FREEZE.json`, with previous/new hashes relative to that seed rather than
-claiming seeded P16 files as P18 work. Root workspace membership, lockfile and
+claiming seeded mount publisher files as FSKit host integration work. Root workspace membership, lockfile and
 builds remain central-owned. Only this crate adds the already-used `blake3`
-dependency for bounded xattr receipts. P15 FileCommit/FileReceipt/rename/unlink
+dependency for bounded xattr receipts. Writeback FileCommit/FileReceipt/rename/unlink
 parameters and the file-commit hook's source bytes are unchanged.
 
 Run the complete 60-contract scope once (57 released + 3 Move identity), then
@@ -725,11 +725,11 @@ strict Clippy, in the central Weft checkout after hash-guarded assembly. This
 Move identity delta changes no dependencies or root files:
 
 ```sh
-env -u CARGO_BUILD_TARGET CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=$WORKSPACE/weft-demo/target cargo test --locked --offline -p weft-mount-catalog --lib -- --test-threads=1
-env -u CARGO_BUILD_TARGET CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=$WORKSPACE/weft-demo/target cargo clippy --locked --offline -p weft-mount-catalog --all-targets -- -D warnings
+env -u CARGO_BUILD_TARGET CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked --offline -p weft-mount-catalog --lib -- --test-threads=1
+env -u CARGO_BUILD_TARGET CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo clippy --locked --offline -p weft-mount-catalog --all-targets -- -D warnings
 ```
 
-Implementation references: actual P10 transaction/query types; released P04
+Implementation references: actual Item storage transaction/query types; released FSKit platform experiment
 `experiments/fskit-gate` at `0de0b195c712ef3d98604f06082efa8916ca155f`;
 installed Xcode 27 SDK FSContext/FSVolume create, rename, remove and reclaim
 contracts; and libfuse's official low-level lookup/forget/rmdir model. FSContext

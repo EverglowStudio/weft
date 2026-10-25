@@ -1,4 +1,4 @@
-//! Close-time metadata contracts against real SQLite, CAS and P15 receipts.
+//! Close-time metadata contracts against real SQLite, CAS and `weft-writeback` receipts.
 //! No filesystem is mounted and no FSKit callback or timestamp is fabricated.
 
 use super::{host, id};
@@ -152,8 +152,8 @@ async fn unmodified_shared_writer_close_preserves_times_and_fixed_reader() {
     fixture.close_handle(&second).await;
     assert_eq!(fixture.journal(&first).await, dirty);
     assert_eq!(fixture.snapshot().await.attributes, before.attributes);
-    // This read-mode handle shares P15 and owns the final resource, unlike
-    // the independent P14 reader opened before the writer existed.
+    // This read-mode handle shares `weft-writeback` and owns the final resource, unlike
+    // the independent `weft-file-cache` reader opened before the writer existed.
     fixture.close_handle(&last_reader).await;
     let published = fixture.journal(&first).await;
     assert_eq!(published.phase, Phase::Published);

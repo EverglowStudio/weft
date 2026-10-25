@@ -284,8 +284,8 @@ impl FileHost {
             .await?)
     }
 
-    /// Return real P09 target/sidecar observations without interpreting them as Item properties.
-    /// Reuse the exact context for an explicitly submitted/resumed P12 attempt.
+    /// Return real `weft-local-import` target/sidecar observations without interpreting them as Item properties.
+    /// Reuse the exact context for an explicitly submitted/resumed `weft-ingest` attempt.
     pub async fn resolve_local_source(
         &self,
         plugin: &PluginHandle,
@@ -391,7 +391,7 @@ impl Services {
         })
         .await??;
         self.cas_root = Some(cas);
-        // P15 must share the very same CAS pins and disk writer ownership.
+        // `weft-writeback` must share the very same CAS pins and disk writer ownership.
         self.file_store = Some(files.clone());
         if let Some(check) = check {
             check(

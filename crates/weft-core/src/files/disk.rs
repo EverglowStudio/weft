@@ -91,7 +91,7 @@ impl FileStore {
 
     /// Seal a caller-owned work file in one sequential copy/hash pass. The caller
     /// must have durably stopped writes and must exclusively own the source path
-    /// and inode until this method returns (for example, P15's Sealing record,
+    /// and inode until this method returns (for example, `weft-writeback`'s Sealing record,
     /// dirty-root lock and serial owned worker). The source is always retained.
     /// Use ordinary import for an independently mutable or unowned source.
     ///

@@ -39,7 +39,7 @@ async fn superseded_intent_waits_for_real_successor_receipt_after_writeback_and_
         f.catalog.prepare(&original).await.unwrap();
         let cursor = f.catalog.cursor(&f.config.mount_id).await.unwrap();
 
-        // Actual P15 composition: hook, P10 SetFile/Ready, then one commit.
+        // Actual `weft-writeback` composition: hook, `weft-storage` SetFile/Ready, then one commit.
         let request = f.commit();
         let tx = f.catalog.begin().await.unwrap();
         f.catalog
@@ -88,7 +88,7 @@ async fn superseded_intent_waits_for_real_successor_receipt_after_writeback_and_
 
         // Reconcile the real directory back to the replacement's applied
         // preconditions after the synchronous old syscall has drained. This
-        // tests the catalog boundary, not a mounted P16 callback adapter.
+        // tests the catalog boundary, not a mounted `weft-mount-publisher` callback adapter.
         assert!(!old_path.exists());
         assert_eq!(std::fs::read(&next_path).unwrap(), NEW);
         std::fs::rename(&next_path, &old_path).unwrap();

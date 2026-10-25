@@ -5,7 +5,7 @@ use crate::{
 use weft_core::files::FileError;
 use weft_file_cache::{CacheError, CacheReader, Priority};
 
-/// Owns one real P14 reader, including its fixed manifest and retention claim.
+/// Owns one real `weft-file-cache` reader, including its fixed manifest and retention claim.
 /// The host still owns the shared FileCache and closes it after its consumers.
 pub struct CacheSource {
     reader: CacheReader,
@@ -51,7 +51,7 @@ impl MediaSource for CacheSource {
 
             let mut output = Vec::with_capacity(length);
             loop {
-                // P14 returns only the first verified block's intersecting slice.
+                // `weft-file-cache` returns only the first verified block's intersecting slice.
                 // Its owned scheduler drains even if this wait future is dropped.
                 // Do not select/drop the wait just because cancellation was requested.
                 let buffer = self
@@ -74,7 +74,7 @@ impl MediaSource for CacheSource {
                     return Err(MediaError::Integrity);
                 }
                 output.extend_from_slice(buffer.as_slice());
-                // Return P14's resident budget and operation before requesting another
+                // Return `weft-file-cache`'s resident budget and operation before requesting another
                 // block. The separately bounded output belongs to the media caller.
                 drop(buffer);
                 if cancel.is_cancelled() {
@@ -90,11 +90,11 @@ impl MediaSource for CacheSource {
         })
     }
 
-    // P14 renews tickets internally on a miss. It has no explicit renewal API;
+    // `weft-file-cache` renews tickets internally on a miss. It has no explicit renewal API;
     // retain MediaSource's default Unsupported and the descriptor's Pinned channel.
 
     fn close(&self) -> BoxFuture<'_, MediaResult<()>> {
-        // P14 stops admission, drains owned work and retains its first real error.
+        // `weft-file-cache` stops admission, drains owned work and retains its first real error.
         // Dropping this waiter does not abandon reader shutdown or close the cache.
         Box::pin(async move { self.reader.close().await.map_err(cache_error) })
     }

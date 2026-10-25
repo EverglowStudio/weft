@@ -1,4 +1,4 @@
-//! Central-only P09/UDS -> P12 -> ManagedFiles baseline. This executable never
+//! Central-only `weft-local-import`/UDS -> `weft-ingest` -> ManagedFiles baseline. This executable never
 //! builds a plugin, changes cache policy, or reuses the HTTP transfer benchmark.
 #![cfg(unix)]
 

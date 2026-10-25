@@ -355,7 +355,7 @@ async fn seal(
         Err(weft_core::managed_files::ManagedFileError::File(weft_core::files::FileError::Io(
             error,
         ))) if error.kind() == std::io::ErrorKind::NotFound => {
-            // The P08 future is not dropped on cancellation: its supplied token
+            // The `weft-core` CAS future is not dropped on cancellation: its supplied token
             // interrupts scans, and awaiting it joins the actual blocking work.
             let manifest = if let Some(owned) = owned {
                 if owned.manifest().hash != file.hash || owned.manifest().size != file.size {

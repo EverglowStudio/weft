@@ -201,7 +201,7 @@ pub struct TrackInfo {
 }
 
 /// Source/sample and output specific facts, not extension-based guarantees.
-/// `Supported` means a backend report; M01 itself verifies no decoder/platform.
+/// `Supported` means a backend report; `weft-media` itself verifies no decoder/platform.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BackendCapabilities {
     pub backend: String,

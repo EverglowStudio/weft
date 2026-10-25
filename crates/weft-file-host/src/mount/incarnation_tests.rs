@@ -1,4 +1,4 @@
-//! Real SQLite/CAS/P14/P15 composition contracts. Catalog callbacks below are
+//! Real SQLite/CAS/`weft-file-cache`/`weft-writeback` composition contracts. Catalog callbacks below are
 //! invoked explicitly to test DTO ownership; they are not mounted FSKit evidence.
 
 use super::{host, id};
@@ -574,7 +574,7 @@ async fn inspection_samples_applied_incarnation_with_a_retained_temporary_writer
             .unwrap()
             .entry
     );
-    // P16's occurrence-only inspector must not invent an incarnation for a
+    // `weft-mount-publisher`'s occurrence-only inspector must not invent an incarnation for a
     // consumed temporary row. Native access still has its exact retained ID.
     assert!(matches!(
         f.mount.inner.inspect_snapshot(temporary).await,

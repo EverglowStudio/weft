@@ -284,7 +284,7 @@ async fn incoming_visible(
 }
 
 /// A child's own graph edge can remain alive after an ancestor path disappears.
-/// Only a prepared parent removal plus a fresh P10 invisibility check permits
+/// Only a prepared parent removal plus a fresh `weft-storage` invisibility check permits
 /// that local postorder removal. The authoritative children are never mutated.
 pub(crate) async fn removal_allowed(
     db: &impl ConnectionTrait,

@@ -1,6 +1,6 @@
 # Shared media session
 
-M01 freezes the following Rust boundary for Trove's Apple FFI and Web/WASM hosts.
+Media session freezes the following Rust boundary for Trove's Apple FFI and Web/WASM hosts.
 The API owns source identity, desired/observed state, generation invalidation,
 bounded work and resource lifetime. It does not implement a decoder or claim
 playback from synthetic backend events.
@@ -32,7 +32,7 @@ well-formed IDs are accepted without an availability guarantee (P2 backlog).
 Track changes also invalidate generation so old audio/subtitle work cannot commit
 into the new selection.
 
-For a native caller that already owns a P08 reader:
+For a native caller that already owns a CAS reader:
 
 ```rust,ignore
 let session = MediaSession::open(Arc::new(PinnedFileSource::new(reader)))?;
@@ -89,14 +89,14 @@ nonfatal. A late error already discarded before close starts is not replayed int
 close. Source/backend cleanup failures are still retained independently.
 
 Source adapters return exactly the requested bytes and a matching descriptor.
-Native `PinnedFileSource::new(FileReader)` uses P08's real verified reader on a
+Native `PinnedFileSource::new(FileReader)` uses CAS's real verified reader on a
 blocking worker. Unix `LocalFileSource::open(path)` uses descriptor/path metadata
 checks before and after each read; its identity is a local version, never CAS Ready.
 Browser adapters implement `MediaSource` with an immutable File snapshot or a
 version-checked remote range channel. A path/name/lastModified tuple alone is not
 a reliable content identity. The trait permits local WASM futures and objects.
 
-### Native P14 cache source (M12 first slice)
+### Native file cache cache source (remote media integration first slice)
 
 `CacheSource::new(reader: weft_file_cache::CacheReader, representation: Representation)
 -> MediaResult<CacheSource>` adopts one real `FileCache::open_local` or
@@ -129,27 +129,27 @@ if let Some(error) = report.first_error {
 ```
 
 Each source call returns the exact requested range, including an unaligned range
-crossing cache blocks, and admits at most 256 KiB. It advances by P14's actual
+crossing cache blocks, and admits at most 256 KiB. It advances by file cache's actual
 returned slice length, copies into one bounded output, and drops each cache
 `ReadBuffer` before requesting another block. Empty EOF reads are valid;
 overflow, out-of-bounds and oversized calls are `InvalidInput`. MediaSession
-continues to split its larger requests and own the retained media budget. P14's
+continues to split its larger requests and own the retained media budget. File cache's
 separate resident reservation covers its verified block and transport allowance;
 the two logical budgets are not a combined process-memory limit. The source trait
 has no priority parameter, so cache requests use the existing Foreground lane;
 MediaSession still controls visible/prefetch admission and cancellation.
 
-The adapter awaits P14's actual work completion after cancellation. Dropping a
-read future drops its P14 observer and requests cancellation; the cache scheduler
+The adapter awaits file cache's actual work completion after cancellation. Dropping a
+read future drops its file cache observer and requests cancellation; the cache scheduler
 still owns and drains the I/O. Dropping the source requests reader shutdown.
 `close` waits for that reader's work and buffers, releases its descriptor/pin, and
 preserves the first real error on repeated calls, even if a close waiter is
-dropped. It never closes the shared FileCache. P14's typed capacity, integrity,
+dropped. It never closes the shared FileCache. File cache's typed capacity, integrity,
 cancellation, closed, input and worker errors retain their media categories;
 other transport/storage failures become `Io` without exposing credentials.
 
 The descriptor uses `ReadChannel::Pinned`; `renew` remains the trait's default
-`Unsupported`. P14 can internally refresh a same-content ticket after an actual
+`Unsupported`. File cache can internally refresh a same-content ticket after an actual
 401/403, but has no explicit renewal API to expose. This slice adds no route,
 catalog service, full-file copy, Web disk cache or platform playback claim.
 
@@ -157,9 +157,9 @@ catalog service, full-file copy, Web disk cache or platform playback claim.
 authenticated FileService/FileHttp over TCP, cross-block exact reads, fixed
 versions, expired tickets, admission pressure, cancellation, observer loss and
 owned close/drain contracts. Only actual HTTP body delivery and the real blocking
-worker are gated; file RPCs and content are not mocked. These new M12 contracts
+worker are gated; file RPCs and content are not mocked. These new remote media integration contracts
 have not been built or run by the source-only worker. NAS/provider, FSKit, Trove
-entry points and the three platform consumers remain separate M12 integration.
+entry points and the three platform consumers remain separate remote media integration integration.
 
 Requests are at most 1 MiB and are split into 256 KiB block-boundary reads. The
 32 MiB compressed budget covers in-flight destinations, one source scratch block
@@ -174,26 +174,26 @@ queue; exhausted capacity returns `Busy`. Platform decoder scratch,
 GPU allocations and FFI copies must be reported/accounted separately; these budgets
 are not process RSS limits. MediaSession retains caller-owned read buffers and
 does not evict them automatically. CacheSource separately consumes the host-owned
-P14 block cache with its own admission, eviction and retention bounds.
+File cache block cache with its own admission, eviction and retention bounds.
 
 Renewable descriptors bind a stable opaque channel ID and exact source version and
 size. The adapter owns its credentials. Renewal cannot retarget a source or rewrite
 a media element's `src`. A successful transport renewal is not evidence of seamless
-playback; M06/M07 must validate the actual backend. Proxy requires an identity
+playback; Apple video backend/Web video backend must validate the actual backend. Proxy requires an identity
 distinct from its original; remux and preview may preserve that identity while
 retaining their explicit role and lineage. Capability reports separate sample kind,
 container, codecs/profile, platform/backend, output and hardware decode. All
 platform decoder, color, track, presentation and seamless-renewal results remain
-pending in M01.
+pending in media session.
 
 | Target / path | Source implementation | Decoder / output evidence | Seamless renewal |
 | --- | --- | --- | --- |
-| Native CAS | Real pinned P08 reader; contract tests prepared | No decoder in M01 | Not needed for local pin |
-| Unix ordinary file | Open descriptor + dev/inode/size/mtime/ctime version checks | No decoder in M01 | Not needed for local handle |
-| Web/WASM | Byte adapter trait and realm-local compile contract; browser adapter belongs to M05/M07 | Pending real browser samples | Pending M07 stable-channel playback test |
-| Catalyst / iOS | Shared Rust native source/control; platform bridge belongs to M04/M06 | Pending real AVFoundation/selected backend samples | Pending M06 resource-loader playback test |
+| Native CAS | Real pinned CAS reader; contract tests prepared | No decoder in media session | Not needed for local pin |
+| Unix ordinary file | Open descriptor + dev/inode/size/mtime/ctime version checks | No decoder in media session | Not needed for local handle |
+| Web/WASM | Byte adapter trait and realm-local compile contract; browser adapter belongs to Web media bridge/Web video backend | Pending real browser samples | Pending Web video backend stable-channel playback test |
+| Catalyst / iOS | Shared Rust native source/control; platform bridge belongs to Apple media FFI/Apple video backend | Pending real AVFoundation/selected backend samples | Pending Apple video backend resource-loader playback test |
 
-This table records the original M01 boundary. The current Apple adapter is
+This table records the original media session boundary. The current Apple adapter is
 libmpv/ANGLE; its fixed dependency closure, bounded Rust read bridge and actual
 Catalyst/Simulator validation scope are documented in
 [`apple/WeftMedia`](../../apple/WeftMedia/README.md). Those platform results do
@@ -225,7 +225,7 @@ The first command lets the coordinator update only the new package dependency
 edges in the existing lockfile, using already-resolved workspace dependencies.
 Inspect that diff; no worker lockfile or root manifest change is included.
 Once integrated, use `--locked` for subsequent native test runs.
-`--test cache_sources` selects this new M12 slice; `--test native_sources` selects the
+`--test cache_sources` selects this new remote media integration slice; `--test native_sources` selects the
 real file contracts; `--test contracts` selects lifecycle/control/budget contracts.
 The WASM `--tests` check also compiles a source retaining `Rc<Cell<_>>` and a local
 future, without executing a browser. The coordinator updates the workspace

@@ -5,7 +5,7 @@ use crate::{
 use std::sync::{Arc, Mutex};
 use weft_core::files::{FileError, FileReader};
 
-/// Owns a real P08 reader and its pin. No additional CAS copy or full scan on open.
+/// Owns a real `weft-core` CAS reader and its pin. No additional CAS copy or full scan on open.
 pub struct PinnedFileSource {
     descriptor: SourceDescriptor,
     reader: Arc<Mutex<Option<FileReader>>>,

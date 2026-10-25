@@ -173,7 +173,7 @@ impl Executor {
                 } else {
                     self.verify_absent(&stage.temporary).await?;
                     // Reserved rows cannot be inspected as native items. An
-                    // existing inode's current object still detects a P15 seal.
+                    // existing inode's current object still detects a `weft-writeback` seal.
                     match self.repository.file(stage.temporary.file_id).await {
                         Ok(current) => {
                             if current.file_id != stage.temporary.file_id
@@ -189,7 +189,7 @@ impl Executor {
                             }
                         }
                         // A first-ever reserved file has no nonreserved inode
-                        // and no accepted P15 writer; graph validation still applies.
+                        // and no accepted `weft-writeback` writer; graph validation still applies.
                         Err(Error::Catalog(CatalogError::NotFound)) => {}
                         Err(error) => return Err(error),
                     }

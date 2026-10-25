@@ -58,8 +58,8 @@ impl Files {
             .unwrap()
     }
 
-    /// Exercise the real P15 catalog hook plus SetFile/Ready in one Immediate
-    /// transaction. The full P15 session/host interlock belongs to B's contracts.
+    /// Exercise the real `weft-writeback` catalog hook plus SetFile/Ready in one Immediate
+    /// transaction. The full `weft-writeback` session/host interlock belongs to B's contracts.
     pub(crate) async fn seal(&self) -> ItemFile {
         use weft_storage::{
             items::{LocalFileFact, LocalFileStatus},

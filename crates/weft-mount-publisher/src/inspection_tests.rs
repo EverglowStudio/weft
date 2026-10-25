@@ -1,6 +1,6 @@
 //! Inspection contracts use real local stat, SQLite and CAS. The direct native
 //! binding below is a component fixture, never an FSKit mount or callback shim.
-//! P15 dirty/commit ordering is covered by the composed FileHost contracts.
+//! `weft-writeback` dirty/commit ordering is covered by the composed FileHost contracts.
 
 use super::*;
 use crate::{

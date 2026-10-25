@@ -39,7 +39,7 @@ Build with at most two jobs and `CARGO_INCREMENTAL=0`.
    not hard links. Verify the copy's hash against the manifest outside the measured
    process. Do not copy a live SQLite database. Never feed a baseline database to
    the candidate; each revision prepares its own data under the same protocol.
-3. Launch a fresh `--run` process under `tools/perf_process.py`, with no parallel
+3. Launch a fresh `--run` process under an external process sampler, with no parallel
    formal samples or heavy builds. Preparation/copy/hash costs are not cold-run
    CPU/RSS. `run.claim` prevents accidental reuse of an already modified sample;
    a preexisting `target.db` is rejected. Failed artifacts are retained for review.
@@ -47,8 +47,8 @@ Build with at most two jobs and `CARGO_INCREMENTAL=0`.
    externally from compatible cases and phases. Three samples do not establish
    reliable p95 or tail behavior. There is no timing threshold.
 
-For PG, the coordinator provisions a new empty database per warmup/formal sample
-using `integration.local_postgres`, and sets `WEFT_TEST_DATABASE_URL`. The example
+For PG, provision a new empty database per warmup/formal sample and set
+`WEFT_TEST_DATABASE_URL`. No database provisioning tool is included here. The example
 checks that the public schema has no tables, initializes it through `Store::migrate`,
 and never drops data or manages containers. Neither the URL nor raw DB errors enter
 the report. CPU/RSS of the PG process includes initialization and seed.
@@ -221,8 +221,9 @@ Tokio runtime creation, plus observed Unix microseconds. Phase start/end JSON
 markers also go to stderr. Marker formatting/writes are outside operation timers;
 total elapsed includes reporting/inspection gaps and is not the phase sum.
 
-Main starts after OS spawn. `perf_process.py` uses its own launch origin and 100 ms
-polling; never assume its elapsed zero equals fixture zero. The runner must record
+Main starts after OS spawn. The historical external sampler used its own launch
+origin and 100 ms polling; never assume sampler elapsed zero equals fixture zero.
+That sampler is not included in this repository. The runner must record
 a launch/main anchor and its uncertainty. Short phases can have no RSS points,
 and polling can miss peaks. Unix timestamps are alignment observations, not a
 microsecond-precision or monotonic-wall-clock claim. The SQLite **cold** RSS window

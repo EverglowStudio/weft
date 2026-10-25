@@ -15,7 +15,7 @@ async fn sqlite_route_claim_waits_for_writer_and_preserves_attempt_fence() {
     let jobs = JobStore::new(&writer);
     let mut observations = Vec::new();
     for next in [1, 2] {
-        // A real P12 write transaction occupies the other pool before route admission.
+        // A real `weft-ingest` write transaction occupies the other pool before route admission.
         let transaction = jobs.begin().await.unwrap();
         let claim = claimant.route_claim_attempt("provider", "request", next);
         tokio::pin!(claim);

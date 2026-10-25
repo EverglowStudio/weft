@@ -13,7 +13,7 @@ struct Chunk {
 }
 
 /// Synchronous metadata parsers request ranges through Read/Seek. A missing
-/// block stops parsing; the async owner fetches it through M01 and retries.
+/// block stops parsing; the async owner fetches it through `weft-media` and retries.
 /// No parser sees an entire file or an unbudgeted Vec of source bytes.
 struct ProbeReader<'a> {
     chunks: &'a [Chunk],
@@ -70,7 +70,7 @@ pub(super) async fn header(
     loop {
         let length = (size - offset).min(PROBE_BLOCK as u64) as usize;
         // None means specifically the metadata read budget was exhausted; an
-        // actual M01 admission Busy remains retryable, not a derivation request.
+        // actual `weft-media` admission Busy remains retryable, not a derivation request.
         if used + length > IMAGE_PROBE_BYTES {
             return Ok(None);
         }

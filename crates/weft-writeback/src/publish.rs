@@ -79,7 +79,7 @@ impl Journal {
     }
 
     /// No disk reads, hashing, network, user callbacks or mount syscalls here.
-    /// Catalog, P10 CRDT/Ready and pending-sync fact have one commit boundary.
+    /// Catalog, `weft-storage` CRDT/Ready and pending-sync fact have one commit boundary.
     pub async fn publish(&self, id: &str, op: &str) -> Result<FileReceipt> {
         let tx = self.begin().await?;
         let result = async {

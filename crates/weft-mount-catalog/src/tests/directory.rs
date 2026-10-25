@@ -276,7 +276,7 @@ async fn large_directory_uses_keysets_with_bounded_realized_and_active_entries()
     tokio::time::timeout(Duration::from_secs(120), async {
         let f = Fixture::open(5000).await;
         let mut expected = BTreeSet::new();
-        // More than one real P10 Entry shard. Each mutation remains a bounded batch.
+        // More than one real `weft-storage` Entry shard. Each mutation remains a bounded batch.
         for start in (0..4097).step_by(128) {
             let end = Ord::min(start + 128, 4097);
             let ops: Vec<_> = (start..end)

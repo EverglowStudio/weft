@@ -115,7 +115,7 @@ mod native {
                 let encoded_bytes = buffer.len();
                 let source = buffer.into_source()?;
                 let page_identity = source.descriptor().identity;
-                // This is exactly M08's MediaSession input contract. Opening it
+                // This is exactly `weft_media::images`'s MediaSession input contract. Opening it
                 // is not an image probe, platform decoder, or presentation test.
                 let page_media = MediaSession::open(source)?;
                 if let Some(error) = page_media.close().await?.first_error {

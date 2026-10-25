@@ -34,7 +34,7 @@ struct Member {
 }
 
 // CRCs are fixed by libarchive's upstream win32 contract. Sizes and SHA-256
-// come from the central official RAR 7.23 lt/p run, independent of M09.
+// come from the central official RAR 7.23 lt/p run, independent of `weft-archive`.
 const MEMBERS: [Member; 7] = [
     Member {
         ordinal: 1,
@@ -111,7 +111,7 @@ impl MediaSource for TrackedFile {
             let chunk = self.file.read_at(offset, length, cancel).await?;
             if self.pause_next.swap(false, Ordering::SeqCst) {
                 // Hold actual file bytes after cancellation until this gate
-                // opens. M01 must retain its input reservation while we drain.
+                // opens. `weft-media` must retain its input reservation while we drain.
                 self.paused_bytes.store(chunk.bytes.len(), Ordering::SeqCst);
                 self.entered.notify_one();
                 self.resume.acquire().await.unwrap().forget();
@@ -194,7 +194,7 @@ async fn fixture() -> (Arc<TrackedFile>, Arc<Shared>) {
 }
 
 struct NativeOutput {
-    // Release returned payload storage before returning its M01 reservation.
+    // Release returned payload storage before returning its `weft-media` reservation.
     bytes: Vec<u8>,
     cost: ReadCost,
     _lease: ResourceLease,
@@ -348,7 +348,7 @@ async fn native_directory_cancellation_retains_real_input_until_drain() {
     let result = bounded(worker).await.unwrap().map(|_| ());
     assert_eq!(result, Err(ArchiveError::Media(MediaError::Cancelled)));
 
-    // The native decoder has returned, but actual M01 source I/O is still
+    // The native decoder has returned, but actual `weft-media` source I/O is still
     // holding the gated file chunk. Cancellation cannot refund that input.
     let budget = shared.media.snapshot().budget;
     assert_eq!(budget.in_flight, 1);

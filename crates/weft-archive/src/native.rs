@@ -440,7 +440,7 @@ async fn decode_thread<T: Send + 'static>(
     work: impl FnOnce() -> ArchiveResult<T> + Send + 'static,
 ) -> ArchiveResult<T> {
     let (send, receive) = tokio::sync::oneshot::channel();
-    // Callbacks await M01 sources, which may themselves use spawn_blocking.
+    // Callbacks await `weft-media` sources, which may themselves use spawn_blocking.
     // A dedicated, admitted decoder thread avoids starving a host's small
     // blocking pool with two readers waiting for that very same pool's I/O.
     std::thread::Builder::new()

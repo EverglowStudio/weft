@@ -23,7 +23,7 @@ impl MediaSession {
         }))
     }
 
-    /// These are host observations, not claims that M01 decoded or displayed
+    /// These are host observations, not claims that `weft-media` decoded or displayed
     /// anything. Synthetic contract tests must not be reported as playback tests.
     pub fn report_backend(&self, report: BackendReport) -> MediaResult<()> {
         let mut core = self.shared.lock();

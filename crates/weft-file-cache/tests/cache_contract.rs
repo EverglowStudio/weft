@@ -813,7 +813,7 @@ fn queued_local_io_keeps_its_pin_and_budget_until_the_blocking_worker_drains() {
         let reader = cache
             .open_local(fixture.store.open_reader(&fixture.manifest.hash).unwrap())
             .unwrap();
-        // Occupy the one real blocking worker. P14's next local read queues behind this gate.
+        // Occupy the one real blocking worker. `weft-file-cache`'s next local read queues behind this gate.
         let (entered, ready) = tokio::sync::oneshot::channel();
         let (release, gate) = std::sync::mpsc::channel();
         let occupant = tokio::task::spawn_blocking(move || {

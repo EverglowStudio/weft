@@ -429,7 +429,7 @@ impl Shared {
             core.state.phase = ImagePhase::Closing;
             self.publish(&mut core);
         }
-        // M01 cleanup waits for the actual input/candidate/surface leases.
+        // `weft-media` cleanup waits for the actual input/candidate/surface leases.
         let _ = self.media.command(MediaCommand::Close);
         let shared = self.clone();
         weft_core::spawn(async move {

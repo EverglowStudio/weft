@@ -313,7 +313,7 @@ impl PhaseGuard {
             add(&data.omitted_events, 1);
             return;
         }
-        // P07's EventLayer intentionally does not inherit span fields.
+        // `weft-host-logging`'s EventLayer intentionally does not inherit span fields.
         tracing::dispatcher::with_default(&data.dispatch, || {
             tracing::debug!(target: "weft.file_io", event = "file_io.phase",
             task_id = data.task_id, run_id = data.run_id,

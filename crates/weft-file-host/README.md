@@ -1,7 +1,7 @@
 # Native file host
 
 `weft-file-host` owns the existing Store, Owner, native CAS/ManagedFiles,
-plugin Host, durable ingest runtime and one P07 Logging owner. Its optional
+plugin Host, durable ingest runtime and one host logging Logging owner. Its optional
 mount service composes the existing catalog, file cache, writeback and native
 publisher. It does not provision an OS filesystem mount or account policy.
 The ordinary library host is available on native Unix, including iOS, and uses
@@ -18,8 +18,8 @@ PostgreSQL.
 `FileHost::initialize(Config)` creates a **new** private root. Existing paths,
 including empty directories, are rejected. `FileHost::open(Config)` requires
 the current database and its `cas`, `staging`, and `logs` directories. Both
-return `Arc<FileHost>`. Config contains `data_root`, explicit P12 ingest
-configuration and a P07 log filter. No plugin is registered or job started
+return `Arc<FileHost>`. Config contains `data_root`, explicit durable ingest ingest
+configuration and a host logging log filter. No plugin is registered or job started
 automatically. Partial initialization remains on disk for diagnosis; a later
 open cannot reset or repair it.
 
@@ -44,7 +44,7 @@ nonsymlink CAS directories, and retain every required source gate in its owned
 task until the host has actually closed. These methods do not validate a
 generation, stop an old writer, or acquire those source gates. They are runtime
 writer entry points, not read-only prepare/probe operations. The same FileStore
-is attached once to Owner/ManagedFiles and shared with ingest, P15 and file
+is attached once to Owner/ManagedFiles and shared with ingest, writeback and file
 serving. Existing external directories and objects are not chmodded. Direct
 temporary SQLite/CAS contract sources cover selection, unchanged standard
 entry points, reopen, existing object preservation and startup cleanup; worker
@@ -79,7 +79,7 @@ requires the existing durable recovery contracts, not a flush promise.
 ## Published writeback coordination
 
 `FileHost::writeback_page(after: String, limit: u32)` forwards to the existing
-mount's owned P15 runtime. Its `mount::WritebackPage` contains `mount_id`,
+mount's owned writeback runtime. Its `mount::WritebackPage` contains `mount_id`,
 `source_node_id`, the configured `space`, `source_epoch`, `required_applied`,
 `through`, `exhausted`, and the raw `entries: Vec<weft_writeback::Snapshot>`.
 The limit is strictly 1 through 128. `through` is the last raw session UUID
@@ -88,7 +88,7 @@ than the limit. Filtering out dirty or acknowledged sessions must not change
 cursor advancement. Start each sweep from an empty cursor: new UUIDs can sort
 before the previous sweep's cursor.
 
-The gate first reads the P15 page, then reads `Owner::item_state` for the same
+The gate first reads the writeback page, then reads `Owner::item_state` for the same
 database and configured space. `required_applied` is a conservative publication
 fence taken after the page, not a vector stored by the original publication
 transaction. It can include later operations. A receiver must cover every
@@ -96,7 +96,7 @@ writer counter; its local epoch/head/catalog revision are not comparable to
 the source's local counters. The raw page also contains unpublished sessions;
 only `Published` sessions with a projected receipt are candidates for remote ACK.
 
-`acknowledge_writeback(session_id, FileReceipt)` calls the original exact P15
+`acknowledge_writeback(session_id, FileReceipt)` calls the original exact writeback
 acknowledgement. The caller must first establish the intended remote node's
 metadata fence and complete, durable verification of that receipt's exact
 hash/size. Current Item Ready, a successful RPC, a manifest, or partial cache
@@ -115,14 +115,14 @@ close. The helper does not supervise that listener or provide a NAS ACK service.
 
 Direct source contracts cover raw pagination, exact old-version receipts,
 same-database fences, ACK/pin/reopen behavior, bounded admission and observer
-drop during close. This P19 continuation was prepared source-only; its tests,
+drop during close. This file integration continuation was prepared source-only; its tests,
 the product coordinator, actual NAS and mounted writeback remain subject to
 central verification.
 
 ## SQLite refresh and strict existing opens
 
 Owner and ingest use separate SQLite pools for the **same Store identity**.
-The P12 `open_with_completion` observer is frozen during construction. After
+The durable ingest `open_with_completion` observer is frozen during construction. After
 each owned start/withdraw task has finished its SQL and provider/disk cleanup,
 it awaits `Owner::storage_write` with an empty closure. This uses the existing
 change channel to wake Item consumers, including when an attempt publishes
@@ -144,19 +144,19 @@ native; it makes no OPFS file-existence guarantee. General `Store::open` and
 
 ## Real providers and reads
 
-Register an explicitly chosen P05 `Registration` with `register_local_import`.
+Register an explicitly chosen plugin SDK/host `Registration` with `register_local_import`.
 Its plugin ID must be `weft.local-import`; executable and exact artifact are
-checked by the existing P05 handshake. `resolve_local_source` calls the real
-P09 provider and returns its Target and bounded root context. Supply this
-context explicitly to each P12 start/resume. No path, account or route is
+checked by the existing plugin SDK/host handshake. `resolve_local_source` calls the real
+Local-import provider provider and returns its Target and bounded root context. Supply this
+context explicitly to each durable ingest start/resume. No path, account or route is
 inferred after reopen.
 
-P09 sidecar bytes remain bounded provider observations. The caller can inspect
+Local-import provider sidecar bytes remain bounded provider observations. The caller can inspect
 `Target.metadata`; this host does not promote untrusted sidecar title/author/
 tag fields into Item properties or invent site identities. A selected directory
 also imports its JSON files as ordinary files, retaining their original bytes.
-A selected single file retains P09's boundary: it grants no sibling-sidecar
-access. P09's file-version checks and lack of a directory-wide snapshot remain.
+A selected single file retains local-import provider's boundary: it grants no sibling-sidecar
+access. Local-import provider's file-version checks and lack of a directory-wide snapshot remain.
 
 `read_item(space, item_id, offset, length)` queries the current Item metadata
 and matching local Ready fact, then opens the existing pinned CAS reader.
@@ -168,7 +168,7 @@ No download is started, no entire file is buffered, and a Ready row alone
 does not bypass the CAS checks. An accepted read's CAS/worker failure stops
 further read admission and remains in the failure signal and close result,
 even when its observer has been dropped. Invalid ranges or absent Items are
-ordinary request errors. P12/P05/CAS retain their own documented queue,
+ordinary request errors. Durable ingest/plugin SDK/host/CAS retain their own documented queue,
 staging, stream and manifest bounds.
 
 ## Central verification
@@ -184,10 +184,10 @@ plus strict-existing Store and Owner tests. Product-host validation and the
 production filesystem mount remain separate work. The container run does not
 claim NAS deployment or native filesystem integration.
 
-For reproduction, build P09 centrally from the same source/lock, then set
+For reproduction, build local-import provider centrally from the same source/lock, then set
 `WEFT_LOCAL_IMPORT_EXECUTABLE` to that native binary. The file-host test uses
 the source-built `weft_local_import::ARTIFACT`; product tests additionally
-require `WEFT_LOCAL_IMPORT_ARTIFACT` from that exact P09 build/manifest.
+require `WEFT_LOCAL_IMPORT_ARTIFACT` from that exact local-import provider build/manifest.
 Missing fixtures fail explicitly. Tests never invoke Cargo or install tools.
 
 Focused commands, in the integrated Weft root, with the parent's shared target:
@@ -211,27 +211,27 @@ sidecars, Ready/hash/UUID/scope checks, bounded reads, source changes after
 publication, provider failure, terminal withdrawal and explicit restart.
 An Owner barrier holds a real completed import's notification while a dropped
 host-close observer is drained; Owner must remain open until notification
-finishes. P12's actual SDK process fixture additionally covers active read
+finishes. Durable ingest's actual SDK process fixture additionally covers active read
 cancellation, partial publication, callback failure and retained close errors.
 These contracts are not FSKit/Finder/TextEdit/IINA acceptance or a scale/p95
-measurement. Production mount composition and acceptance are P18 work.
+measurement. Production mount composition and acceptance are FSKit host integration work.
 
-## P18 mount composition
+## FSKit host integration mount composition
 
-The daemon creates its root Item using the existing P10 API, then calls
+The daemon creates its root Item using the existing Item storage API, then calls
 `FileHost::initialize_mount(MountOptions)` once for a fresh domain, or
 `open_mount(options)` for an existing domain. Both return `Arc<MountHost>`
 implementing `weft_mount_bridge::MountService`. Options contain the existing
-`MountConfig`, explicit P14/P15 budgets, local uid/gid, volume name and an
+`MountConfig`, explicit file cache/writeback budgets, local uid/gid, volume name and an
 optional existing authenticated core Client for remote fixed versions.
 There is no mount CLI in this crate.
 
-Initialization installs the catalog's schema 5 and P15's schema explicitly.
+Initialization installs the catalog's schema 5 and writeback's schema explicitly.
 Existing opens require both schemas and the private `mount-cache/format` and
 `mount-dirty/owner.json` markers. Older schemas, missing directories and missing
-markers fail without repair. P15 opens against the same Store pool used by
+markers fail without repair. Writeback opens against the same Store pool used by
 ingest. FileHost retains a clone of the actual FileStore before `attach_files`;
-P15 and Owner therefore share CAS pins and disk ownership. There is no second
+Writeback and Owner therefore share CAS pins and disk ownership. There is no second
 reader, dirty journal, publication planner or graph transaction implementation.
 
 The containing daemon supplies an authorizer and listener. Register the same
@@ -267,52 +267,52 @@ Production startup is ordered as follows:
    `MountHost::attach_mounted(path: PathBuf) -> Result<weft_mount_bridge::MountInfo>`.
    This uses the complete process identity already registered by Bootstrap and
    NativeReady, through the existing strict `AttachRequest` path. The host checks
-   a canonical nonsymlink `weftfs` OS mount point and P16 verifies its root inode;
-   only successful `Publisher::attach` installs the P16 session and wakes
-   reconciliation. Attach returns the same public bootstrap session. The P16
+   a canonical nonsymlink `weftfs` OS mount point and mount publisher verifies its root inode;
+   only successful `Publisher::attach` installs the mount publisher session and wakes
+   reconciliation. Attach returns the same public bootstrap session. The mount publisher
    session in a callback ticket is a separate UUID and is preserved exactly.
-5. Keep the service available while P16 executes bounded reconcile rounds,
+5. Keep the service available while mount publisher executes bounded reconcile rounds,
    yielding between rounds while `more && mounted`. Owner changes and directory
    enumeration wake the existing publisher. An unmounted host retains backlog.
 
 Ordinary create prepares and durably imports a real empty CAS object outside
-SQL, then calls catalog `create(&Store, &CreateEntry)` for its P10 Create/Link,
+SQL, then calls catalog `create(&Store, &CreateEntry)` for its Item storage Create/Link,
 Ready fact and metadata transaction. Rename/unlink and native attributes/xattrs
-use the catalog APIs. Successful P15 write/truncate calls catalog `touch_file_native`
-with the exact native incarnation and a stable operation UUID. Close reserves the P15 session UUID for sealing
+use the catalog APIs. Successful writeback write/truncate calls catalog `touch_file_native`
+with the exact native incarnation and a stable operation UUID. Close reserves the writeback session UUID for sealing
 and publication, then refreshes Owner without another metadata touch. A
 write-capable open with no mutation preserves mtime/ctime; actual same-byte
 writes still touch metadata, and close preserves later explicit time updates.
 Touch receipts contain no retry clock. The host rereads current
 attributes before assigning a new snapshot sequence, so an older idempotent
-metadata receipt cannot relabel old values as new. Metadata and P15 bytes have
+metadata receipt cannot relabel old values as new. Metadata and writeback bytes have
 their documented separate transaction boundaries; metadata failure is returned
-even if bytes already committed. P15 completion/recovery always awaits a real
+even if bytes already committed. Writeback completion/recovery always awaits a real
 `Owner::storage_write` no-op notification, including failure cleanup.
 
 Open takes a client UUID, fixed `ItemIdentity` and `native_incarnation`.
 The session/occurrence/FileId/incarnation must match an existing native retain;
 a latest occurrence is never a fallback for an unretained file. Each open owns an independent
-P13 OpenFile lease. Clean reads use P14 `open_local` or the explicitly configured
+Mount catalog OpenFile lease. Clean reads use file cache `open_local` or the explicitly configured
 `open_remote` on a fixed manifest; they never call `FileHost::read_item` again.
 Old clean handles keep their original size and sequence after a replacement.
-Dirty handles share the existing P15 writer only within `(FileId, incarnation)`. Every P15 write
+Dirty handles share the existing writeback writer only within `(FileId, incarnation)`. Every writeback write
 is durable before acknowledgment; flush joins ordered inspection without
 prematurely sealing a still-open writer. Last-writer close seals and joins the
-actual P15 publication. Repeated close keeps its error. A valid current-session
+actual writeback publication. Repeated close keeps its error. A valid current-session
 Close of an absent UUID succeeds, allowing cleanup after an uncertain failed
 Open; an old session is Stale. Size updates on directories/links are ignored.
 
 For an ordinary file Inspect with no active publication, the scheduler uses
-P16's `reconcile_with_inspector` hook. It samples this same catalog and actual
-P15 writer before and after native stat. A dirty size requires the same Item
+Mount publisher's `reconcile_with_inspector` hook. It samples this same catalog and actual
+Writeback writer before and after native stat. A dirty size requires the same Item
 space, canonical object and initial file; the sample includes the writer's
 session UUID and durable revision. Writes, truncates, size attributes, opens,
 last-writer seal and explicit recovery share the existing snapshot gate. A
 sample therefore joins an in-flight mutation rather than treating its old SQL
 revision as stable. This gate is released before native stat or waiting for a native reply.
 After close, sampling rereads the current catalog, including a seal which has
-already reached Published. Changed samples restart bounded P16 discovery
+already reached Published. Changed samples restart bounded mount publisher discovery
 without advancing the old cursor. Stable size, identity, kind and link-target
 mismatches remain errors, and publication/staging checks remain strict.
 Inspection errors keep their real typed source and the existing first-error
@@ -330,7 +330,7 @@ supply the sample's size or durable revision. The gate still ends before native 
 There are at most 32 admitted ordinary operations, 128 active handles and 128
 completed handle receipts. Closed handle receipts can be evicted; client UUIDs
 must never be reused for another Open. Blocks are at most 256 KiB, directory
-pages at most 128 entries, and catalog/P14/P15 maintain their own storage limits.
+pages at most 128 entries, and catalog/file cache/writeback maintain their own storage limits.
 Admission uses owned tasks: dropping a request or close observer never cancels
 the accepted SQL/disk work or its refresh, and failures reach `wait_failure`.
 
@@ -339,7 +339,7 @@ the accepted SQL/disk work or its refresh, and failures reach `wait_failure`.
 Wire `Snapshot.native_incarnation` and `ItemRequest.native_incarnation` are
 nonzero. Wire Entry and ItemIdentity keep their existing fields. The catalog
 owns persistent file incarnations; directories and cycle links use their
-physical FileId (root is 2). P15 in-place writes, truncates and seals preserve
+physical FileId (root is 2). Writeback in-place writes, truncates and seals preserve
 the incarnation even when the CAS hash or content revision changes. External
 SetFile publication installs a new incarnation with the same public FileId.
 All realized aliases of that content use that incarnation, and each alias is
@@ -348,11 +348,11 @@ updated only by its own real Create/rename-over callback.
 `attributes_native` selects the exact occurrence and incarnation, including
 retained tombstones. A native object first delivered for a publication temporary
 keeps that original identity after installation at the final alias. While that
-incarnation is current, its temporary identity sees the same P15 content and
+incarnation is current, its temporary identity sees the same writeback content and
 metadata as its aliases; retirement freezes that incarnation's catalog content
 and attributes. A real matching native retain permits `open_retained_file` on
-that tombstone. The strict ordinary P13 `open_file` behavior is unchanged.
-Old P14 readers keep their original manifest and snapshot size/sequence. A/C
+that tombstone. The strict ordinary mount catalog `open_file` behavior is unchanged.
+Old file cache readers keep their original manifest and snapshot size/sequence. A/C
 share native objects and monotonic attribute high-water marks only within the
 same `(FileId, incarnation)`; Swift still reports the stable external FileId.
 
@@ -361,7 +361,7 @@ xattr access also validate incarnation inside their SQL transaction. This
 checks canonical current content, including when another alias still exposes
 the old generation. A retired native object cannot mutate the new generation.
 Xattrs have no historical byte store: old-generation native get/list returns a
-typed conflict. P15's existing expected-file transaction remains the final
+typed conflict. Writeback's existing expected-file transaction remains the final
 publication fence. Metadata touch, owned close, first errors and Owner refresh
 retain their existing responsibilities.
 
@@ -380,13 +380,13 @@ catalog Conflict with pending work; it must not advance the publisher cursor or
 invent a receipt. That combined case is not implemented by this delta.
 
 The new `mount::callbacks::tests::incarnation_tests` source covers real
-SQLite/CAS/P14/P15 old/new readers, per-alias replacement, temporary identities,
+SQLite/CAS/file cache/writeback old/new readers, per-alias replacement, temporary identities,
 ordinary same-generation writes, exact reclaim, and two independently completed
 reply IDs. The latter uses real catalog SQL and the production private reply
-handler/registry/turn, not P16's private Gate or a fabricated mounted syscall.
+handler/registry/turn, not mount publisher's private Gate or a fabricated mounted syscall.
 An additional callback test covers owned waiting after an observer is dropped.
 These contracts are prepared source only. Central must run them together with
-P16 Gate/Task contracts and the unchanged production graph fixture. The SDK
+Mount publisher Gate/Task contracts and the unchanged production graph fixture. The SDK
 same-fileID probe does not establish production multi-Create alias publication
 or the complete mounted graph contract.
 
@@ -396,7 +396,7 @@ GetRoot, Lookup and every `MutationResult.item` allocate a fresh `retain_id`.
 There are at most 4096 native tokens, plus the independent root pin and open
 handle leases. Parents, over-item, page and attribute snapshots have no token.
 An Applied callback's optional entry shares the mutation-item token when they
-name the same occurrence, FileId and incarnation. P16 reproject retirement can return the new installed
+name the same occurrence, FileId and incarnation. Mount publisher reproject retirement can return the new installed
 entry while the actual callback removes the old temporary inode; that separate
 publication entry has no native token. Mutation uses exact actual operands and
 staging to retrieve the actual fixed object/tombstone. The entire Begin DTO,
@@ -414,10 +414,10 @@ owned release draining outside its lock after ordinary native blocks, and A
 joins it after publisher delivery before Complete. Delivery errors follow the
 same cleanup path; no native block is replied twice.
 
-Begin reserves a reply ID, full public session, P16 ticket and exact actual
-callback before invoking P16. Its owned tracker first takes a private callback
-turn, then the snapshot gate, and enqueues P16 SQL. Every callback follows this
-order. The turn mirrors P16's existing serial callback lane: a later attempt
+Begin reserves a reply ID, full public session, mount publisher ticket and exact actual
+callback before invoking mount publisher. Its owned tracker first takes a private callback
+turn, then the snapshot gate, and enqueues mount publisher SQL. Every callback follows this
+order. The turn mirrors mount publisher's existing serial callback lane: a later attempt
 cannot hold the snapshot gate behind an earlier native reply. The production
 reply handler constructs the full DTO and releases the snapshot gate before
 publishing Applied or Failed
@@ -426,7 +426,7 @@ Complete oneshot. The owned tracker joins `Task::wait` before releasing its
 callback turn; Begin does not wait for that task. Complete and Reclaim acquire
 neither the turn nor the snapshot gate. Complete
 validates the full original request and directly signals the registry, then
-joins that owned result. The P16 Gate lease therefore lasts through actual
+joins that owned result. The mount publisher Gate lease therefore lasts through actual
 native completion, not merely SQL commit. Ordinary writes/attributes are never
 classified by matching an active FileId.
 
@@ -442,24 +442,24 @@ Before exposing a Failed DTO, B binds only a top-level catalog
 `ObsoleteRejected { reason }` to the slot's immutable full Begin. The catalog
 emits this classification only after successful SQL rollback; its reasons are
 `SameIncarnationContentChanged` and `DesiredFileChanged`. After the actual owned
-P16 Task returns, the same top-level reason plus that slot's Replied outcome
+Mount publisher Task returns, the same top-level reason plus that slot's Replied outcome
 allows Complete to acknowledge delivery. The logical SQL rejection still
-belongs to P16. B never unwraps Rollback/Cleanup, infers success from equal wire
+belongs to mount publisher. B never unwraps Rollback/Cleanup, infers success from equal wire
 errors, or treats a generic Conflict as obsolete. CompleteFailed always retains
 the real native failure. Existing first failures and admission stops are never
 cleared by a later delivered rejection.
 
-P16 owns the separate whole-step decision: every accepted attempt must retain
+Mount publisher owns the separate whole-step decision: every accepted attempt must retain
 the same rejection without an Applied attempt, real reply/drain failures must
 remain fatal, the actual syscall must return EAGAIN, and the durable phase,
 absence of a receipt and descriptor namespace must prove no installation.
 Only then may it reverse and reconcile the obsolete intent. A Complete ACK is
 not that proof or a publication receipt. Sticky retry/ABA/mixed-attempt handling
-stays in P16's existing Gate, not in this host's replay registry.
+stays in mount publisher's existing Gate, not in this host's replay registry.
 
 The registry bounds active replies at 64 and completed replay slots at 128,
 with 64 Begin observers and an independent 64 Complete observers. Incomplete
-slots are never evicted. A completed slot is evictable only after its P16 ticket
+slots are never evicted. A completed slot is evictable only after its mount publisher ticket
 retires; a monotonic retired-step floor rejects an unknown old reply instead of
 entering SQL again. Identical IDs/payloads replay the same DTO, while rebinding
 any ticket/actual field fails. Observer drop, socket disconnect or a timeout
@@ -467,7 +467,7 @@ does not release a pending slot or count as drain.
 
 Before requesting the OS unmount, the owning daemon awaits
 `MountHost::prepare_unmount() -> Result<()>`. This stops and joins the scheduler,
-then joins P16's accepted syscalls and actual native replies before releasing its
+then joins mount publisher's accepted syscalls and actual native replies before releasing its
 root directory descriptor. Preparation is an owned, shared completion: dropping
 its observer does not cancel the drain, and repeated calls return its retained
 result. It serializes with an already accepted Attach and rejects later Attach.
@@ -505,7 +505,7 @@ to prove exit fail explicitly. Without proof, close deliberately remains pending
 Timeouts are used only by tests to observe noncompletion. Non-macOS builds can
 exercise unmounted composition, but cannot bootstrap or attach FSKit.
 
-## P18 source-only verification handoff
+## FSKit host integration source-only verification handoff
 
 This worktree did not build, run tests, generate bindings, install, sign or mount.
 The new contracts use actual SQLite/CAS, authenticated loopback Connect and macOS
@@ -518,17 +518,17 @@ Finder/TextEdit/IINA acceptance remain central validation requirements.
 Preparation contracts additionally hold an owned scheduler-tracker barrier,
 drop a preparation observer, repeat the join, and use real SQLite/CAS native
 control operations before and after preparation. A macOS descriptor-only
-contract opens the local OS root through the actual P16 publisher with its
+contract opens the local OS root through the actual mount publisher publisher with its
 scheduler stopped, then observes that exact root descriptor disappear without
 polling the dropped preparation observer. It runs no projection against that
 directory and does not represent an FSKit mount or an observed EBUSY result.
 A real failed publisher open checks retained preparation and full-close errors.
 
-Inspection contracts use real SQLite/CAS/P15 writes and sealing, including a
+Inspection contracts use real SQLite/CAS/writeback writes and sealing, including a
 held Immediate transaction which proves the second sample waits for an
 uncommitted write. They check same-size revision changes, fresh catalog reads
-after last-writer close, unrelated clean inspection, fixed old P14 reads and
-typed SQL failures. P16's separate low-level contracts compare against actual
+after last-writer close, unrelated clean inspection, fixed old file cache reads and
+typed SQL failures. Mount publisher's separate low-level contracts compare against actual
 local filesystem stat results and check bounded cursor-preserving retries;
 they do not emulate or establish an FSKit mount.
 
@@ -542,17 +542,17 @@ replay, an independently completed second attempt, ordinary query/reclaim,
 negative reply plus a real reclaim failure, generic SQL Conflict, equal wire
 errors, and preserved nested/previous failures. Typed carrier checks do not
 pretend to inject a database rollback failure. These are composition contracts;
-P16's actual Gate/Task, sticky ABA/mixed attempts and mounted EAGAIN/namespace
+Mount publisher's actual Gate/Task, sticky ABA/mixed attempts and mounted EAGAIN/namespace
 proof require its own contracts and the unchanged central graph fixture.
 
-Close timestamp contracts use real SQLite/CAS/P15 state to distinguish a
+Close timestamp contracts use real SQLite/CAS/writeback state to distinguish a
 zero-operation session from same-byte writes and same-size truncates. They
 check a shared writer whose last resource belongs to a read handle, fixed old
 readers, repeated close, and explicit mtime after a mutation. Publication and
 its catalog revision still complete while close preserves the existing time
 attributes. These contracts do not establish TextEdit save acceptance.
 
-Integrate D's schema-5 incarnation catalog and typed obsolete rejection, P16's
+Integrate D's schema-5 incarnation catalog and typed obsolete rejection, mount publisher's
 inspection/rejection envelope, and A/C's negative-reply completion changes before
 verifying this delta. The public wire shape is unchanged. The parent resolves
 workspace membership/lock once; this worker
@@ -568,7 +568,7 @@ CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked --offline -p weft-fil
 CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo clippy --locked --offline -p weft-file-host -p weft-mount-publisher --all-targets -- -D warnings
 ```
 
-The existing local-import test additionally needs the exact central P09 fixture
+The existing local-import test additionally needs the exact central local-import provider fixture
 described above. The production OS command and CUA procedure live in
 `tools/fskit/README.md` in the integrated workspace. That workflow must call the
 typed attach API after actual OS mount verification; this library provides no

@@ -21,7 +21,7 @@ use weft_plugin_sdk::*;
 #[serde(deny_unknown_fields)]
 pub struct WorkerConfig {
     pub cas_root: PathBuf,
-    /// Exclusive, disjoint from CAS and P12 staging. Only this worker's scratch.
+    /// Exclusive, disjoint from CAS and `weft-ingest` staging. Only this worker's scratch.
     pub scratch_root: PathBuf,
     pub tools: ToolPaths,
 }
@@ -34,7 +34,7 @@ struct Inner {
     closed: Mutex<Option<Closed>>,
 }
 
-/// Native P05 provider. The bin owns Server then close; hosts can also embed it
+/// Native `weft-plugin-sdk` provider. The bin owns Server then close; hosts can also embed it
 /// with the same close barrier. No SQL, CAS writer or image scheduler is added.
 #[derive(Clone)]
 pub struct MediaDerive {
@@ -69,7 +69,7 @@ impl MediaDerive {
 
     /// After Server stops: cancel/join children and file reads, clear owned
     /// scratch, then release its lock. Dropping a close observer retains the task
-    /// and its sticky result. Source CAS and P12 scratch are never reclaimed here.
+    /// and its sticky result. Source CAS and `weft-ingest` scratch are never reclaimed here.
     pub async fn close(&self) -> Result<()> {
         let done = {
             let mut closed = self.inner.closed.lock().expect("media close lock");

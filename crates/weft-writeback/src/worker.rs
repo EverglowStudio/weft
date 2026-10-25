@@ -207,7 +207,7 @@ impl Worker {
                     completed: 0,
                     total: snapshot.size,
                 });
-                // P08 owns the CAS format/no-clobber publication and durability.
+                // `weft-core` CAS owns the CAS format/no-clobber publication and durability.
                 // The worker/root lock excludes all further work-file mutation.
                 Ok(
                     files.seal_owned_file_cancellable(path, &token, |completed, total| {

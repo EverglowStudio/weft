@@ -124,7 +124,7 @@ toolchain already provisioned, the recorded rebuild sequence is:
 # WEFT_MEDIA_TOOLS is the absolute path to this tools directory.
 # WEFT_MEDIA_ANGLE is the separately provisioned ANGLE source directory.
 # WEFT_MEDIA_NINJA is the installed native ninja executable (not a depot wrapper).
-# Run the workspace storage admission check before any new build.
+# Check available disk space before rebuilding the native dependencies.
 git -C "$WEFT_MEDIA_ANGLE" apply --unidiff-zero --check "$WEFT_MEDIA_TOOLS/angle/catalyst.patch"
 git -C "$WEFT_MEDIA_ANGLE" apply --unidiff-zero "$WEFT_MEDIA_TOOLS/angle/catalyst.patch"
 git -C "$WEFT_MEDIA_ANGLE" apply --unidiff-zero --check "$WEFT_MEDIA_TOOLS/angle/framework-loader.patch"
@@ -163,6 +163,6 @@ it needs neither Xcode nor media fixtures. Run centrally, from any directory:
 python3 -B -m unittest discover -s "$WEFT_MEDIA_TOOLS" -p test_dependencies.py
 ```
 
-The workspace stage records distinguish these script contracts, actual binary
-verification, package compilation, and product playback. None substitutes for
+Distinguish these script contracts, actual binary verification, package
+compilation, and product playback in validation reports. None substitutes for
 another target's execution evidence.

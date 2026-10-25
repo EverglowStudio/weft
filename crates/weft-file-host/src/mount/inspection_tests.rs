@@ -1,5 +1,5 @@
-//! Real SQLite/CAS/P15 inspection inputs. These contracts never fabricate an
-//! FSKit stat result or attach a filesystem; P16 owns the native comparison.
+//! Real SQLite/CAS/`weft-writeback` inspection inputs. These contracts never fabricate an
+//! FSKit stat result or attach a filesystem; `weft-mount-publisher` owns the native comparison.
 
 use super::{host, id};
 use crate::{
@@ -226,7 +226,7 @@ async fn inspection_waiting_behind_last_close_reads_the_sealed_version() {
         .unwrap();
 
     // Tokio's FIFO gate orders the actual close before the waiting sample. The
-    // sample must wait through CAS sealing and the catalog/P15 SQL publication.
+    // sample must wait through CAS sealing and the catalog/`weft-writeback` SQL publication.
     let gate = fixture.mount.inner.snapshots.lock().await;
     let mut close = Box::pin(fixture.mount.inner.close_handle(writer));
     assert!(futures::poll!(&mut close).is_pending());
@@ -260,7 +260,7 @@ async fn inspection_second_sample_joins_an_uncommitted_write() {
         .await
         .unwrap();
 
-    // A real Immediate transaction prevents P15's next mutation from committing.
+    // A real Immediate transaction prevents `weft-writeback`'s next mutation from committing.
     // The host write has acquired its ordinary gate but cannot yet advance the
     // durable revision; a second inspector must not mistake that for stability.
     let transaction = fixture.mount.inner.catalog.begin().await.unwrap();

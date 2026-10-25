@@ -428,7 +428,7 @@ async fn two_resolves_pin_one_output_and_cache_capacity_is_reclaimed_on_close() 
         first_cause.code,
         weft_plugin_sdk::ErrorCode::ResourceExhausted
     );
-    // P17I preserves the earlier fatal RPC cause through a later shutdown exit.
+    // media worker error handling preserves the earlier fatal RPC cause through a later shutdown exit.
     // Error results expose no exit status or forced flag; this checks the
     // retained public error contract, not the former exit classification.
     let assert_same_cause = |error: weft_plugin_host::Error| {
@@ -459,7 +459,7 @@ async fn two_resolves_pin_one_output_and_cache_capacity_is_reclaimed_on_close() 
         std::fs::read_dir(&h.config.scratch_root).unwrap().count(),
         1
     );
-    // Same root opens cleanly; real P12 receives the explicitly retried request.
+    // Same root opens cleanly; real `weft-ingest` receives the explicitly retried request.
     h.run(&request).await;
     h.close(false).await;
 }
@@ -597,7 +597,7 @@ async fn changed_tools_and_corrupt_media_fail_without_ready() {
     h.close(true).await;
 }
 
-/// Only the parent below invokes this child. It opens the real P12 Store/CAS
+/// Only the parent below invokes this child. It opens the real `weft-ingest` Store/CAS
 /// and connects to the separately owned SDK provider; no synthetic sleep job.
 #[test]
 #[ignore = "subprocess entry point used only by abrupt_ingest_stop_requires_explicit_reopen"]
@@ -860,7 +860,7 @@ async fn synthetic_mp4_movie_timescale_to_p12_ready() -> Result<()> {
     let mut owned = None;
     let mut imported = None;
     // Retain the real run outside assertions so a failure or observer timeout
-    // still reaches its existing P12/provider/Host completion barrier.
+    // still reaches its existing `weft-ingest`/provider/Host completion barrier.
     let result = AssertUnwindSafe(async {
         let manifest = h.files.import_file(&input).await.unwrap();
         assert_eq!(manifest.size, 5_158);
@@ -919,7 +919,7 @@ async fn synthetic_mp4_movie_timescale_to_p12_ready() -> Result<()> {
         assert!(!fact.selected && fact.source_pairing_id.is_none());
         assert_eq!(ready.file.media_type, "application/octet-stream");
         // The original worker verify checks all packet payloads/PTS/DTS/durations
-        // and decodes the output before this real P12 Ready publication.
+        // and decodes the output before this real `weft-ingest` Ready publication.
         println!(
             "{}",
             serde_json::json!({"case": "synthetic-mp4-movie-timescale-ready", "ready": {

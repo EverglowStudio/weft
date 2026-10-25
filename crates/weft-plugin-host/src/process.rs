@@ -50,12 +50,12 @@ impl Executable {
         }
     }
 
-    /// Consume the descriptor actually inherited from P05, then make later exec
+    /// Consume the descriptor actually inherited from `weft-plugin-host`, then make later exec
     /// inheritance explicit again. A locator without a live inherited fd is rejected.
     ///
     /// # Safety
     /// Call exactly once in the freshly exec'd worker, before creating other fd
-    /// owners. The locator must come from P05 and no Rust owner may already own
+    /// owners. The locator must come from `weft-plugin-host` and no Rust owner may already own
     /// that descriptor. This transfers its unique ownership into the returned fd.
     pub unsafe fn take_inherited_fd() -> std::io::Result<OwnedFd> {
         let raw: i32 = std::env::var(Self::INHERITED_FD_ENV)

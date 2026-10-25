@@ -72,7 +72,7 @@ impl PageBuffer {
     }
 }
 
-/// Open with `MediaSession::open(page_source)`, then M08 `ImageSession::open`.
+/// Open with `MediaSession::open(page_source)`, then `weft_media::images` `ImageSession::open`.
 /// Closing this source releases only its page handle, never the parent archive.
 pub struct ArchivePageSource {
     descriptor: SourceDescriptor,

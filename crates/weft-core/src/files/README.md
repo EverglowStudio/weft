@@ -17,7 +17,7 @@ readiness for the requested receipt. `ManagedFiles::ready_path(hash)` fully
 reverifies content and durable publication; `open_reader(hash).manifest()`
 provides the pinned size but opening alone does not scan the full file.
 
-P19 direct contract sources use real authenticated TLS/FileService, CAS and
+File integration direct contract sources use real authenticated TLS/FileService, CAS and
 ManagedFiles transfers, wrong identity/size/authentication, corrupted source
 content, and client cancellation during an actual stalled HTTP connection.
 They were prepared source-only and have not run in the worker. The `files.rs`
@@ -32,10 +32,10 @@ mirror across devices. The caller must exclusively own its staging directory
 and every alias until publication and scratch cleanup; it must not reopen the
 file for writing. No existing source is adopted. Independently mutable sources
 continue to use `import_file_cancellable`, including both original verification
-scans. P15's `seal_owned_file_cancellable` retains its stopped-source contract.
+scans. Writeback's `seal_owned_file_cancellable` retains its stopped-source contract.
 
 The writer has no exposed descriptor, mutable path, seek or digest setter. It
-shares the existing manifest builder with P15/import: whole BLAKE3 and 256 KiB
+shares the existing manifest builder with writeback/import: whole BLAKE3 and 256 KiB
 chunk hashes are accumulated while writing, and each digest goes straight to
 the WEFTFL02 table. Memory is independent of file size. A failed write poisons
 the candidate; exact length, write shutdown and blob/table/parent durability are
@@ -43,7 +43,7 @@ required before `finish` returns `OwnedFile`. That type is not cloneable or
 constructible from a `Manifest`, and it is not CAS publication or SQL Ready.
 
 After committing its own intent, the caller moves the candidate into
-`ManagedFiles::seal_owned_stream_cancellable`. This retains P15's writer lock,
+`ManagedFiles::seal_owned_stream_cancellable`. This retains writeback's writer lock,
 identity checks, existing-object
 verification and manifest-first/no-clobber publication, directly linking the
 stopped CAS inode. It does not reread a new object. Existing/raced-in objects still
@@ -68,13 +68,13 @@ during ManagedFiles shutdown and propagates real IO errors.
 
 ManagedFiles hands the exclusive writer to the caller's blocking worker, like
 it hands a reader to its consumer. The caller owns writing, bounds its writers
-and must stop/join them before closing ManagedFiles; P12's existing runtime
+and must stop/join them before closing ManagedFiles; durable ingest's existing runtime
 already provides this order and its one-frame channel. Runtime close makes
 subsequent writes/finish fail, but does not claim to join a worker owned by the
 caller. Queued sealing is fully owned by the existing actor: dropping a reply
 does not drop its blocking work, and close cancels/drains that work normally.
 
-The P21 same-device source contracts assert whole/chunk 1/1, content reads 0,
+The file I/O observation same-device source contracts assert whole/chunk 1/1, content reads 0,
 writes 1x and copies 0 for a new stream; dedup/cross-device/recovery report their
 actual additional work. These are candidate assertions, not performance results.
 Central validation and the fixed before/after samples remain required.

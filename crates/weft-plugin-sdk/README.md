@@ -146,7 +146,7 @@ accepted cleanup. Host control deadlines and forced kill/reap remain unchanged.
 Action has no idempotency annotation, automatic retry, lease reopening or
 process restart/replay. A transport, deadline or cleanup error cannot prove
 that an external request was never sent. A successful cleanup also does not
-undo an external side effect. After a durable start fence, P17 classifies
+undo an external side effect. After a durable start fence, Trove management classifies
 outer errors as Unknown and retains that fence for reconciliation; it must
 not resend on the strength of a newer SDK attempt. The SDK provides no
 durable action deduplication or exactly-once receipt.
@@ -229,7 +229,7 @@ downgrade. Explicit retry creates a newer host `Attempt` from the same lineage.
 
 The supported lifecycle has one controlling host per plugin instance. The
 host's `Attempt::supersede` immediately fences queued, in-flight and buffered
-old results. SDK leases fence the individual transport calls. P12 remains
+old results. SDK leases fence the individual transport calls. Durable ingest remains
 responsible for durable lease/attempt validation in the transaction that
 publishes an ingest, including retries across host restarts. Do not create an
 older `Attempt` from plugin output or interpret SDK admission as commit

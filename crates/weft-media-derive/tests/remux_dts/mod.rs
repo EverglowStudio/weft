@@ -83,7 +83,7 @@ async fn real_b_frame_leading_dts_remux_to_p12_ready() {
     let template = sample("video-1080p");
     let template_hash = sha256(&template);
     let input = h._root.path().join("b-frames.mkv");
-    // M02 itself uses -bf 0. Encode only this temporary, non-private derivative
+    // the synthetic media corpus itself uses -bf 0. Encode only this temporary, non-private derivative
     // with B frames; all production Remux options remain the existing recipe.
     let mut command = Command::new(h.config.tools.ffmpeg.as_ref().unwrap());
     command

@@ -358,7 +358,7 @@ async fn revert(
     state: &mut State,
     callback: &PublicationCallback,
 ) -> CatalogResult<Option<Entry>> {
-    // An ordinary P15 content commit may have changed revision and bytes since
+    // An ordinary `weft-writeback` content commit may have changed revision and bytes since
     // materialization. Reversal restores only namespace, never those attributes.
     let current = temporary_current(tx, &row.mount_id, state, false).await?;
     let restored = match state.source.as_ref().filter(|source| source.present) {
@@ -416,7 +416,7 @@ async fn revert(
                 }
                 None => {
                     // This new slot was never installed. Only its realized
-                    // children constrain the actual reverse rmdir; alive P10
+                    // children constrain the actual reverse rmdir; alive `weft-storage`
                     // children belong to the still-unpublished logical path.
                     reproject::no_children(tx, &row.mount_id, &current).await?;
                     hide(tx, &row.mount_id, current.occurrence_id).await?;

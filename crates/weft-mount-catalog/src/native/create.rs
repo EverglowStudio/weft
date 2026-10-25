@@ -54,7 +54,7 @@ impl CatalogStore {
             {
                 return Err(CatalogError::AlreadyExists);
             }
-            // Check unseen P10 occupants too; absence from the lazy catalog is
+            // Check unseen `weft-storage` occupants too; absence from the lazy catalog is
             // not permission to create over an existing canonical graph name.
             let mut occupied = graph::edges(&sql::space(&mount), &parent.canonical_item_id);
             occupied

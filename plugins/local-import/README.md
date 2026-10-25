@@ -4,13 +4,13 @@
 and directories. It implements the public `weft-plugin-sdk::Plugin` API and runs
 as a separate executable through `Server`. The plugin observes source files and
 bounded sidecar fields; it does not publish CAS objects, write Items, consume
-sidecars, or perform Trove ingest. P18 owns that integration.
+sidecars, or perform Trove ingest. FSKit host integration owns that integration.
 
 The standalone Cargo workspace is excluded from the platform workspace. Its SDK
 and test-host dependencies use `../../crates/weft-plugin-sdk` and
 `../../crates/weft-plugin-host` from the same Weft checkout. See the published
 [SDK contract](../../crates/weft-plugin-sdk/README.md). Integration requires the
-P05 crates in that checkout; no sibling worktree is used. The integrating agent
+Plugin SDK/host crates in that checkout; no sibling worktree is used. The integrating agent
 generates the plugin's own lockfile and validates that dependency graph. The
 platform lockfile is not part of this plugin workspace.
 
@@ -190,7 +190,7 @@ Consumer mapping is explicit: use `Target.display_name` for the source filename;
 bounded local observations. `published_at` is the original date string, not a
 normalized timestamp. `source_url` is opaque observed text, not a verified URL,
 website identity or fetch instruction. Authors and tags are not resolved product
-entities. P18 must decide persistence, merge and provenance policy; this plugin
+entities. FSKit host integration must decide persistence, merge and provenance policy; this plugin
 does not claim EAV or ingest support.
 
 | Bound | Limit |

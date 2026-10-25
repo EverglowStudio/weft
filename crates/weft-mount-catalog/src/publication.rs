@@ -306,7 +306,7 @@ pub(crate) async fn prepare_in_transaction(
 }
 
 impl CatalogStore {
-    /// Durable preparation returns before P16 issues a syscall. It never marks
+    /// Durable preparation returns before `weft-mount-publisher` issues a syscall. It never marks
     /// OS visibility or the graph journal cursor as applied.
     pub async fn prepare(&self, value: &PublicationIntent) -> CatalogResult<PendingPublication> {
         let tx = self.begin().await?;
@@ -314,7 +314,7 @@ impl CatalogStore {
         sql::finish(tx, result).await
     }
 
-    /// P16 must first drain the obsolete syscall/callback and reconcile the
+    /// `weft-mount-publisher` must first drain the obsolete syscall/callback and reconcile the
     /// actual OS namespace to the replacement's exact catalog preconditions.
     /// This reserves a fresh successor; it does not claim either syscall was
     /// applied. The entire chain blocks the cursor until a real successor
@@ -502,7 +502,7 @@ impl CatalogStore {
     }
 
     /// Advance only after all prepared callbacks through this position have
-    /// durable receipts. Epoch changes require explicit P16 reconciliation.
+    /// durable receipts. Epoch changes require explicit `weft-mount-publisher` reconciliation.
     pub async fn advance_cursor(
         &self,
         mount_id: &str,

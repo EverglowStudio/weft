@@ -233,7 +233,7 @@ fn media_entry_rejects_wrong_cas_and_locator_without_descriptor() {
             "WEFT_MEDIA_DERIVE_CONFIG".into(),
             serde_json::to_string(&config).unwrap().into(),
         );
-        // P05 replaces/removes this locator; a user environment is not fd ownership.
+        // `weft-plugin-host` replaces/removes this locator; a user environment is not fd ownership.
         program
             .env
             .insert(Executable::INHERITED_FD_ENV.into(), "12345".into());
@@ -255,7 +255,7 @@ fn media_entry_rejects_wrong_cas_and_locator_without_descriptor() {
 #[test]
 #[ignore = "helper only: actual descriptor child paused before CAS access"]
 fn descriptor_worker() {
-    // SAFETY: fresh exec fixture entered through P05; exactly one owner is taken.
+    // SAFETY: fresh exec fixture entered through `weft-plugin-host`; exactly one owner is taken.
     let inherited = unsafe { Executable::take_inherited_fd().unwrap() };
     let mut input = [0];
     let stdin_count = std::io::stdin().read(&mut input).unwrap();
@@ -394,7 +394,7 @@ fn subreaper_controller() {
         parent.0.kill().unwrap();
         assert!(!parent.0.wait().unwrap().success());
         let mut orphan = ReapedPid(pid, false);
-        // P05 parent is actually reaped. The worker has not opened/locked a CAS.
+        // `weft-plugin-host` parent is actually reaped. The worker has not opened/locked a CAS.
         busy(&f);
         validate_child(&mut stream);
         busy(&f);

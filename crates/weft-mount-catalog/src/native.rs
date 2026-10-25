@@ -358,7 +358,7 @@ impl CatalogStore {
 
     /// Persist the mtime of a successful host byte mutation. The operation's
     /// stable identity, not a caller-generated timestamp, owns replay. This
-    /// separate receipt scope can reuse the P15 byte operation's UUID.
+    /// separate receipt scope can reuse the `weft-writeback` byte operation's UUID.
     pub async fn touch_file(
         &self,
         mount: &str,

@@ -7,7 +7,7 @@ scheme are `weftfs`. The containing app is **Weft Files**.
 The adapter imports **WeftMountBridge**, generated from the actual
 `crates/weft-mount-bridge` UniFFI metadata by the generator in the same Weft
 checkout. No generated declaration is maintained here. There is no dependency on
-the P04 executable, prototype store, JSON RPC, or a second Swift business model.
+the FSKit platform experiment executable, prototype store, JSON RPC, or a second Swift business model.
 
 `Extension.swift` supplies `UnaryFileSystemExtension` and
 `FSUnaryFileSystemOperations`. `Volume.swift`, `Namespace.swift` and `IO.swift`
@@ -29,7 +29,7 @@ content-version, snapshot or token dictionary.
 The generated DTO is `Snapshot.nativeIncarnation: UInt64`, nonzero; bridge
 `Entry` and `ItemIdentity` are unchanged. Non-files use their physical FileId
 (root 2); only the agreed remote content-publication boundary advances a file's
-incarnation. Ordinary P15 writes, flushes and seals keep it. The native ID is
+incarnation. Ordinary writeback writes, flushes and seals keep it. The native ID is
 immutable and never follows a path to a new incarnation. The host validates
 exact retained identity and returns the corresponding reader/file/size snapshot.
 Attribute-only replies and enumeration use `selectSnapshot(0, incoming)`; Rust
@@ -40,7 +40,7 @@ helpers obtain source/over incarnations from their original native IDs.
 `Snapshot.retainId` is an optional, exact host acquisition token. GetRoot,
 Lookup, and every `MutationResult.item` carry a fresh token. Parent/over-item,
 attribute, and directory-page snapshots carry none. `Applied.entry` preserves
-the P16 publication result and shares the mutation item's token only when their
+the mount publisher publication result and shares the mutation item's token only when their
 identities match; otherwise it has no token. In particular, reproject retirement
 and discard-new remove a temporary object while the publication result refers
 to the installed or restored object. Swift always consumes `mutation.item`,
@@ -135,7 +135,7 @@ creation returns `ENOTSUP`; graph aliases and publisher-created cycle links
 retain their existing semantics.
 
 Reads request at most 256 KiB and fill the SDK buffer across block boundaries.
-A short verified P14 block is not EOF. Only the fixed reader's size permits a
+A short verified file cache block is not EOF. Only the fixed reader's size permits a
 short FSKit read. One native write consumes its entire supplied buffer through
 sequential Rust writes of at most 256 KiB. The offset advances by each actual
 Rust write count; success reports the full native length and the last real
@@ -145,14 +145,14 @@ ranges fail before writing; zero progress or an oversized Rust count fails with
 `EIO`. A later RPC or native-result failure returns the real error, with earlier
 applied chunks left intact, rather than reporting a successful short write.
 There is no FSKit continuation guarantee for the unconsumed tail of a successful
-write reply. Rust owns the P14/P15 handles, persistence, fsync/flush, sealing,
+write reply. Rust owns the file cache/writeback handles, persistence, fsync/flush, sealing,
 and first close error. `DataCacheHandler` grants `noCache` and receives a single
 final close after all kernel references are gone. That close has no error
 return; successful write replies therefore rely on Rust's durable write
 contract. A volume sync callback is implemented but is not proof that a
 particular application or file-level `fsync` actually invokes it.
 
-Size goes through P15. Node-local mode, owner, supported flags and times, and
+Size goes through writeback. Node-local mode, owner, supported flags and times, and
 exact xattr bytes go through the catalog. Only attributes successfully consumed
 by Rust are marked consumed. Xattrs use the ordinary SDK interface, with no
 limited-name list: at most 64 KiB per value, 128 names per FileId, and the Rust
@@ -178,7 +178,7 @@ predicate. Earlier diagnostic artifacts remain unchanged.
 ## Central acceptance still required
 
 These are source-level contracts, not results of a build or live mount. The
-remaining P18 acceptance must use generated bindings and the signed production
+remaining FSKit host integration acceptance must use generated bindings and the signed production
 extension, and preserve its artifact hashes and actual observed callbacks:
 
 | Contract | Required observation |
@@ -192,7 +192,7 @@ extension, and preserve its artifact hashes and actual observed callbacks:
 | Controlled obsolete rejection | Rust must retain the top-level typed `ObsoleteRejected` with completed rollback and exact Begin/ticket/actual. Every accepted attempt must drain; a sticky real failure, mixed Applied/Rejected, or repeat-attempt ABA mismatch prevents recovery. Only the exact syscall `EAGAIN`, all-attempt rejection/drain, unchanged stage/no receipt and actual descriptor namespace pre-state proof allow the subsequent real reverse/recovery. No successful mutation receipt is fabricated. |
 | Process exit | Kill the recorded extension instance, observe its actual OS exit, retain typed ReplyLost, then drain host resources; PID/start/nonce mismatch is not accepted |
 | Identity | Same-incarnation file aliases share a native ID/FSItem; different content incarnations retain the same public FileId and distinct native objects. Ordinary rename affects one occurrence and never retargets an old native ID. |
-| Remote content publication | Keep the original graph02 assertions and timeout: after public SetFile, every realized alias's fresh open returns the new bytes/size with unchanged inode, while the held old FD returns its old bytes/size with the same inode. Each alias requires its real Create and rename-over reply; metadata/cursor advancement alone is insufficient. Ordinary P15 in-place writes retain the incarnation and their established shared-write behavior. |
+| Remote content publication | Keep the original graph02 assertions and timeout: after public SetFile, every realized alias's fresh open returns the new bytes/size with unchanged inode, while the held old FD returns its old bytes/size with the same inode. Each alias requires its real Create and rename-over reply; metadata/cursor advancement alone is insufficient. Ordinary writeback in-place writes retain the incarnation and their established shared-write behavior. |
 | Multiple Create deliveries of one incarnation | Each publisher alias supplies a fresh exact token for the same new `(FileId, incarnation)`; `retainItem` must return the same native ID and C must hand the same existing FSItem to every real Create reply. Record source/over objects during replacement. A later Create result-construction failure must preserve that already-delivered FSItem and release only the surplus acquisition. This requires production mounted evidence; the independent probe used link for its second alias. |
 | I/O | Unaligned reads crossing 256 KiB boundaries, large SDK buffers, true EOF, fixed-version reads during replacement, sparse/truncate, write/close/reopen bytes |
 | Complete native writes | Record the actual native input length and reply count for 256 KiB, 256 KiB + 1, and 1 MiB buffers; every Rust payload stays at most 256 KiB with contiguous offsets and the exact final tail. Finder copying the 3,066,033-byte MP4 must preserve length and SHA after close/reopen. Zero length performs no write; overflow fails before any chunk; an error after an applied chunk remains an error and the callback lease lasts through its completion. These observations remain pending central execution. |
@@ -203,7 +203,7 @@ extension, and preserve its artifact hashes and actual observed callbacks:
 
 Do not substitute direct Rust calls, prototype tests, a platform compile, or a
 constructed Swift callback for those native/runtime observations. These checks
-continue the existing P18 acceptance and do not introduce another review round.
+continue the existing FSKit host integration acceptance and do not introduce another review round.
 
 The A bridge's direct contracts must cover same-key native reuse and surplus
 tokens, different-incarnation high-water isolation, and retirement followed by

@@ -3,7 +3,7 @@
 `weft-ingest` is a Unix-only coordinator above `weft-core`, `weft-storage` and
 `weft-plugin-host`. Core does not depend on the host. The plugin SDK/protocol
 remain independent of Item, SQL and Loro. A provider supplies real bytes through
-the P05 protocol; only this coordinator can publish into the product store.
+the plugin SDK/host protocol; only this coordinator can publish into the product store.
 
 ## API and ownership
 
@@ -92,7 +92,7 @@ Owner/Client storage and transport hooks remain available to consumers.
 Claims use a monotonically increasing durable attempt, random private token,
 target node and database-clock expiry. A restart cannot recreate an old claim by
 restarting an in-memory counter. Online takeover requires expiry. Explicit offline owner recovery has separate
-admission and host exclusion requirements below. The P05 `Attempt` additionally cancels in-flight and buffered transport
+admission and host exclusion requirements below. The plugin SDK/host `Attempt` additionally cancels in-flight and buffered transport
 work; it does not replace SQL authority.
 
 The stable ledger is keyed by namespace + opaque publication scope + provider
@@ -145,7 +145,7 @@ Connect EOF** are required before preparing a publication intent. SDK ACK is
 only backpressure credit, never a persistence acknowledgement.
 
 The immutable content intent contains the full ItemFile and a digest of the
-source/ledger pin/placement/content. It is persisted before calling P08 CAS sealing.
+source/ledger pin/placement/content. It is persisted before calling CAS CAS sealing.
 The final Item command is formed later, inside the final SQL transaction.
 For a live owned candidate, sealing publishes its private CAS inode with
 the existing manifest-first, no-clobber and directory-fsync protocol, without a
@@ -174,7 +174,7 @@ Recovery is explicit:
 | SQL committed, acknowledgement lost | Read the exact historical result and return its original UUIDs/receipt without another mutation or count. |
 | Old response buffered after cancellation/takeover | The SQL guard rejects its old token/attempt even if all bytes and CAS checks succeeded. |
 
-The runtime admits at most 8 active jobs and 128 waiters. P05 independently keeps
+The runtime admits at most 8 active jobs and 128 waiters. Plugin SDK/host independently keeps
 its 8 host slots, 2 slots per plugin, 128 queued calls and cumulative eight-frame
 credit. Raw data frames are at most 256 KiB. Discovery and durable query pages
 contain at most 128 entries and bounded control records (1 MiB). Each Item
@@ -236,14 +236,14 @@ been built or tested. Direct SQL/CAS/process contracts and isolated PostgreSQL
 contracts are supplied for the central queue; platform builds do not substitute
 for those runs. Root dependencies, lockfiles and consumers are integrated centrally.
 
-P21 first froze bounded observations and sampled the original business path.
+File I/O observation first froze bounded observations and sampled the original business path.
 The subsequent owned-stream source candidate preserves that observation API and
 changes only the live new-object byte path described above. Same-device source
 contracts expect one whole/chunk pass, zero copy/read passes and one content write;
 dedup, external sources and recovery retain their actual validation work.
 See the [file observation contract](../weft-core/src/diagnostics/file_io/README.md)
 for numeric correlation, live snapshots and host export, bounds/degradation,
-counter definitions, deliberately unwired scope and the real P09/UDS baseline
+counter definitions, deliberately unwired scope and the real local-import provider/UDS baseline
 driver. This optimization has not been built or measured by this worker; central
 before/after reports identify the actual source and binary for each sample.
 
@@ -282,12 +282,12 @@ processing stage remains selected through its invocation while writer receipts
 continue updating separately, avoiding a stage change on every chunk. Actual
 writer finish, CAS verification/seal, publication and scratch cleanup awaits
 supply status-only stages when there is no measurable denominator. Provider
-stage instances are bounded per invocation; local P12 stages use the live
+stage instances are bounded per invocation; local durable ingest stages use the live
 projection sequence and have no plugin invocation authority.
 
 `durable_state` and `ProgressOutcome` are separate facts. A job can have committed
 Completed while its completion observer is still Draining or has Failed.
-Succeeded applies only after the original P12 completion observer joins; outer
+Succeeded applies only after the original durable ingest completion observer joins; outer
 RoutePermit or media-worker close must still succeed before a product can
 announce success. Cancel/pause/close keep the original drain and both typed
 failure branches. Controlled UDS/process/storage source contracts cover root

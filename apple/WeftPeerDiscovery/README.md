@@ -43,5 +43,5 @@ and return a finite native error. They do not invalidate a working Rust connecti
 
 Swift 6.2 or later is required for isolated destruction. Actual macOS/Catalyst/iOS
 compilation, permission prompts, multicast discovery, sleep/wake, same-name devices,
-and cross-device TLS behavior are pending S13 host integration. Formatting/parse
+and cross-device TLS behavior are pending Apple document app host integration. Formatting/parse
 checks do not establish those behaviors.

@@ -86,7 +86,7 @@ async fn m02_real_cbz_exact_members_including_invalid_image_payload() {
             *hash
         );
         // Even the intentionally damaged PNG is a valid archive member. Its
-        // successful CRC is not image decoding; M08 must reject its payload.
+        // successful CRC is not image decoding; `weft_media::images` must reject its payload.
         let page_media = MediaSession::open(buffer.into_source().unwrap()).unwrap();
         let read = page_media
             .read_at(

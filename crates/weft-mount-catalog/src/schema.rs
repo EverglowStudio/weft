@@ -278,7 +278,7 @@ fn indexes() -> Vec<(&'static str, IndexCreateStatement)> {
             vec!["mount_id", "file_id"],
             true,
         ),
-        // Point lookup and UUID keyset traversal use the existing P10 projection;
+        // Point lookup and UUID keyset traversal use the existing `weft-storage` projection;
         // these are additional indexes, not a copy of its schema or CRDT data.
         (
             "weft_mount_graph_name",

@@ -105,7 +105,7 @@ pub struct CatalogCursor {
     pub through: u64,
 }
 
-/// One realized occurrence per syscall/receipt. P16 plans all affected
+/// One realized occurrence per syscall/receipt. `weft-mount-publisher` plans all affected
 /// occurrences by bounded queries, including aliases of the same graph edge.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PublicationChange {
@@ -291,8 +291,8 @@ pub struct PublicationCallbackResult {
     pub receipt: Option<PublicationReceipt>,
 }
 
-/// P15 calls the catalog hook BEFORE SetFile in the same transaction, after
-/// durable bytes exist. P15 owns SetFile, Ready, dirty and pending publication.
+/// `weft-writeback` calls the catalog hook BEFORE SetFile in the same transaction, after
+/// durable bytes exist. `weft-writeback` owns SetFile, Ready, dirty and pending publication.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileCommit {
     pub space: ItemSpaceKey,

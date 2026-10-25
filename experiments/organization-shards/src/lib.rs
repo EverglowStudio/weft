@@ -1,4 +1,4 @@
-//! Isolated P03 experiment. This is not the production Item repository.
+//! Isolated organization-sharding experiment. This is not the production Item repository.
 mod cache;
 mod crdt;
 pub mod entities;

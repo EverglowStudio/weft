@@ -183,7 +183,7 @@ impl Drop for EntryLease {
     }
 }
 
-/// Fixed graph identity and immutable bytes metadata for P14/P15. This is not a
+/// Fixed graph identity and immutable bytes metadata for `weft-file-cache`/`weft-writeback`. This is not a
 /// CAS pin: the consumer must acquire and drain its real reader/staging pin.
 pub struct OpenFile(EntryLease);
 

@@ -1,5 +1,5 @@
 //! Real SQL plus the private reply/turn/Complete composition. There is no armed
-//! P16 Gate or mounted syscall here. P16 separately tests its Task envelope,
+//! `weft-mount-publisher` Gate or mounted syscall here. `weft-mount-publisher` separately tests its Task envelope,
 //! sticky attempts, EAGAIN and descriptor namespace proof before recovery.
 
 use super::{host, id, request};
@@ -250,7 +250,7 @@ impl Fixture {
             let replied = inner
                 .reply_callback(slot.clone(), receiver, order, sql.clone(), file_use.clone())
                 .await;
-            // The same logical/operational error structure supplied by P16.
+            // The same logical/operational error structure supplied by `weft-mount-publisher`.
             // This fixture owns SQL/reply work, not a fabricated Publisher Task.
             let result = match (sql, replied) {
                 (Ok(_), Ok(())) => Ok(()),

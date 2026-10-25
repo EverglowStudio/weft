@@ -1,4 +1,4 @@
-//! Real P10/Owner/SQLite callbacks and ordinary disk operations. Catalog IDs
+//! Real `weft-storage`/Owner/SQLite callbacks and ordinary disk operations. Catalog IDs
 //! remain distinct from disk inodes; these contracts do not emulate FSKit.
 use super::*;
 use crate::contracts::{Fixture, folder, link, temp};

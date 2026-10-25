@@ -1,4 +1,4 @@
-//! Indexed P15 obligations in the caller's final SQLite transaction.
+//! Indexed `weft-writeback` obligations in the caller's final SQLite transaction.
 //! The caller owns CAS/DB coverage and lifecycle fencing. A negative result is
 //! only this FORMAT2 journal's contribution, never permission to release a file.
 

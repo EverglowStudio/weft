@@ -51,7 +51,7 @@ impl Slot {
             return Ok(());
         }
         // In particular, do not peel Cleanup/Rollback or compare wire errors.
-        // P16 separately proves all attempts rejected, EAGAIN and no install
+        // `weft-mount-publisher` separately proves all attempts rejected, EAGAIN and no install
         // before it can reverse/reconcile this logical rejection.
         result.map_err(Error::from)
     }
@@ -172,7 +172,7 @@ impl Registry {
         self.tasks.wait().await;
         let mut changed = self.changed.subscribe();
         while self.pending() {
-            // Even a P16 admission rejection has a delivered native error
+            // Even a `weft-mount-publisher` admission rejection has a delivered native error
             // block to finish. Task completion alone is not native drain.
             if changed.changed().await.is_err() {
                 break;
@@ -298,11 +298,11 @@ impl Inner {
         let actual = actual_in(&slot.begin.actual);
         let inner = self.clone();
         // Registration installs this owned waiter immediately. Dropping Begin
-        // cannot abandon a callback waiting for accepted P15 work to complete.
+        // cannot abandon a callback waiting for accepted `weft-writeback` work to complete.
         self.callbacks.tasks.spawn(async move {
             // Acquisition precedes both callback turn and snapshot ordering.
             // This original owned waiter retains one reference through done/drained;
-            // the publisher reply and every P15 Job clone that same Arc.
+            // the publisher reply and every `weft-writeback` Job clone that same Arc.
             let file_use = inner.acquire_writeback_use().await;
             let completed = slot.clone();
             let result = match &file_use {
@@ -334,7 +334,7 @@ impl Inner {
                         }
                     }
                 }
-                // No publisher or P15 Job was admitted. Keep the original
+                // No publisher or `weft-writeback` Job was admitted. Keep the original
                 // replayable failed delivery; Registry::drain still requires
                 // actual Complete (or proven exit), as for admission rejection.
                 Err(error) => Err(error.clone()),

@@ -219,7 +219,7 @@ async fn real_authenticated_connect_queries_the_composed_host() {
             .is_err()
     );
     wrong.close_transport().await;
-    // Root/bootstrap cannot manufacture a P16 attached publication ticket.
+    // Root/bootstrap cannot manufacture a `weft-mount-publisher` attached publication ticket.
     assert!(
         client
             .callback_ticket(wire::CallbackTicketRequest {

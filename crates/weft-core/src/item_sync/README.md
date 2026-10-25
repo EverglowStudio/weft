@@ -48,7 +48,7 @@ Each direction of a sync round processes one page of at most 16 manifests, one p
 
 Each direction also requests one recovery pass of at most 128 attempts. Storage ingress may perform its own bounded recovery pass; it maintains a persistent fair recovery cursor and holds at most the operation's eight document candidates. These are work/accounting bounds, not measurements of process RSS or throughput. Ready rounds poll after two seconds; rounds with progress or unconsumed heads yield for ten milliseconds. Cancellation drops in-flight waits and leaves SQL recovery facts intact. An already started storage transaction can commit after its caller cancels.
 
-Organization sync never enumerates body content, starts a task per body, or replaces the independent selected-body loop. `item_sync::sync_client` composes organization and body `cycle_client` on the same S04-verified Client. Both borrowed loops observe the route token, Owner shutdown, and that Client's shared cancellation token. A domain failure drops its sibling before returning. The sharded loop neither constructs nor closes a Client; RouteLease retirement owns connection close and reconnection. Only the fixed-pairing `cycle` wrapper constructs and closes its own Client. S03's selected-body scheduler remains unchanged.
+Organization sync never enumerates body content, starts a task per body, or replaces the independent selected-body loop. `item_sync::sync_client` composes organization and body `cycle_client` on the same identity-verified Client. Both borrowed loops observe the route token, Owner shutdown, and that Client's shared cancellation token. A domain failure drops its sibling before returning. The sharded loop neither constructs nor closes a Client; RouteLease retirement owns connection close and reconnection. Only the fixed-pairing `cycle` wrapper constructs and closes its own Client. The selected-body scheduler remains unchanged.
 
 ## Verification entry points
 
@@ -60,7 +60,7 @@ The native `organization::causal_contracts::cases` contracts call the production
 
 The PostgreSQL variant runs the same reordered/restart/application assertions against two explicitly provisioned isolated databases. Set `WEFT_TEST_SOURCE_DATABASE_URL` and `WEFT_TEST_DATABASE_URL`, then select the ignored PostgreSQL test explicitly with `--features postgres --ignored --exact`; normal test runs do not count that environment-dependent scenario as executed. No test starts containers or removes databases.
 
-These files prepare verification; their presence does not claim the tests have run. Integration must combine P10 storage, P11 core/proto, S03 body sync and S04 verified Client/routing before the parent runs native, PostgreSQL and WASM checks.
+These files prepare verification; their presence does not claim the tests have run. Integration must combine Item storage storage, organization synchronization core/proto, selected-body synchronization body sync and identity-verified routing verified Client/routing before the parent runs native, PostgreSQL and WASM checks.
 
 Run the focused checks from the integrated Weft checkout, using the parent's existing target/cache and build queue:
 
@@ -71,7 +71,7 @@ CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo check --locked -p weft-core --examp
 CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo check --locked -p weft-core --target wasm32-unknown-unknown
 ```
 
-After integrating S04, run its three real TLS composition contracts against the sharded implementation. They check that identity verification gates both domains, route replacement retires both domains while the old endpoint stays reachable, and a wrong stable node cannot start synchronization:
+After integrating identity-verified routing, run its three real TLS composition contracts against the sharded implementation. They check that identity verification gates both domains, route replacement retires both domains while the old endpoint stays reachable, and a wrong stable node cannot start synchronization:
 
 ```sh
 CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked -p weft-core --test peer_routes verified_tls_route_starts_real_organization_and_body_sync_after_identity -- --exact --test-threads=1
@@ -79,7 +79,7 @@ CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked -p weft-core --test p
 CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked -p weft-core --test peer_routes authenticated_but_wrong_node_cannot_start_either_sync_domain -- --exact --test-threads=1
 ```
 
-The parent must retain S04's `peer/runtime.rs` caller and `item_body_sync::cycle_client` wrapper when integrating this branch, while keeping S03's body algorithm. `item_sync.rs` already preserves S04's `sync_client` and `cycle_client` signatures and exports the new sharded organization implementation. Shared `items.rs`, `items/wire.rs`, and `items.proto` need a field/method merge with S03 rather than replacing either domain's changes. P11 does not edit storage, routing, or the body scheduler.
+The parent must retain identity-verified routing's `peer/runtime.rs` caller and `item_body_sync::cycle_client` wrapper when integrating this branch, while keeping selected-body synchronization's body algorithm. `item_sync.rs` already preserves identity-verified routing's `sync_client` and `cycle_client` signatures and exports the new sharded organization implementation. Shared `items.rs`, `items/wire.rs`, and `items.proto` need a field/method merge with selected-body synchronization rather than replacing either domain's changes. Organization synchronization does not edit storage, routing, or the body scheduler.
 
 With the two isolated PostgreSQL environment variables already configured:
 
@@ -87,4 +87,4 @@ With the two isolated PostgreSQL environment variables already configured:
 CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked -p weft-core --features postgres --test organization_sync postgres_reordered_fragments_dependencies_reopen_and_atomic_applied_journal -- --ignored --exact --test-threads=1
 ```
 
-The workspace `just verify ci --repos weft` is the broader integration entry point and includes its native/WASM checks; do not repeat unchanged focused checks solely to obtain a second command label.
+For broader checks from the Weft root, use `cargo test --workspace --locked` and `cargo check --workspace --locked --target wasm32-unknown-unknown`. PostgreSQL execution still requires its explicit isolated database; a feature check alone does not run those contracts.

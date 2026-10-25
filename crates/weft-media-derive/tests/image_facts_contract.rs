@@ -1,5 +1,5 @@
 #![cfg(unix)]
-//! Central-only real libvips/Pillow/P12 contracts. No synthetic Ready results.
+//! Central-only real libvips/Pillow/`weft-ingest` contracts. No synthetic Ready results.
 use std::{
     fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Command, sync::Arc, time::Duration,
 };
@@ -770,7 +770,7 @@ async fn cancel_generation_waits_for_p12_withdrawal_and_provider_cleanup() {
     let request = h.request(6, Operation::Thumbnail { max_edge: 256 }).await;
     let submitted = h.submitted(&request).await;
     // The first header belongs to the private source inspection. The second
-    // belongs to the unchanged generation Resolve running under P12's claim.
+    // belongs to the unchanged generation Resolve running under `weft-ingest`'s claim.
     h.hold_header(2);
     let run = h.start(&request).await;
     let pid = h.held_pid().await;

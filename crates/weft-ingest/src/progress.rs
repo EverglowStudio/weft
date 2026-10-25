@@ -8,7 +8,7 @@ use weft_plugin_sdk::{
     PROGRESS_INTERVAL, Progress, ProgressPhase, ProgressStageState, ProgressTotalKind, ProgressUnit,
 };
 
-/// Result of the original P12 owner, including its completion observer. Outer
+/// Result of the original `weft-ingest` owner, including its completion observer. Outer
 /// route/media owners must still await their own close before product success.
 #[derive(Clone, Debug)]
 pub enum ProgressOutcome {

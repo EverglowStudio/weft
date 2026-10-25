@@ -1,5 +1,5 @@
 #![cfg(unix)]
-//! Central-only owned-startup contracts with real M10/libvips/SQLite/P12.
+//! Central-only owned-startup contracts with real `weft-media-derive`/libvips/SQLite/`weft-ingest`.
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
@@ -344,7 +344,7 @@ fn process_exists(pid: u32) -> bool {
 
 fn assert_owned_cleanup(started: &Started) {
     // Liveness alone is not a reap acknowledgment. The public result below is
-    // also checked after M10's real Host registration/remove/close barriers.
+    // also checked after `weft-media-derive`'s real Host registration/remove/close barriers.
     assert!(!process_exists(started.pid), "owned startup child remains");
     assert!(
         !started.socket.parent().unwrap().exists(),

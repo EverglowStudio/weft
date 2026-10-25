@@ -18,8 +18,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !args.is_empty() {
         return Err("only --describe or the P05 worker entry point is supported".into());
     }
-    // SAFETY: this is the fresh P05 executable entry point. No fd owner/runtime
-    // has been created here, and P05 supplied this unique inherited descriptor.
+    // SAFETY: this is the fresh `weft-plugin-host` executable entry point. No fd owner/runtime
+    // has been created here, and `weft-plugin-host` supplied this unique inherited descriptor.
     let inherited_use = std::mem::ManuallyDrop::new(unsafe { Executable::take_inherited_fd()? });
     // This one exec-inherited descriptor belongs to the process lifetime. Main
     // returning (including startup errors) must not release it before process

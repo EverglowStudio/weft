@@ -78,7 +78,7 @@ pub struct PendingVersion {
     pub durable_revision: u64,
     pub expected_file: ItemFile,
     pub new_file: ItemFile,
-    /// Present only after the caller's complete P10/P13/P15 SQL transaction commits.
+    /// Present only after the caller's complete `weft-storage`/`weft-mount-catalog`/`weft-writeback` SQL transaction commits.
     pub catalog_revision: Option<u64>,
     /// Explicit acknowledgement supplied by the sync owner; never set by local close.
     pub remote_acknowledged: bool,

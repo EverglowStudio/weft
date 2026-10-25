@@ -351,7 +351,7 @@ impl Inner {
         match handle.resource()? {
             Resource::Read(_) => Ok(handle.opened.snapshot.clone()),
             Resource::Write(writer) => {
-                // P15 acknowledges every write/truncate only after local durable
+                // `weft-writeback` acknowledges every write/truncate only after local durable
                 // redo and work data. Its inspection is ordered behind those jobs.
                 self.writeback
                     .snapshot(writer.request().session_id.clone(), file_use.clone())?
@@ -410,7 +410,7 @@ impl Inner {
                 .map_err(Error::from),
             Err(error) => Err(error),
         };
-        // Wake Owner even after a failed metadata touch: P15 may already have
+        // Wake Owner even after a failed metadata touch: `weft-writeback` may already have
         // committed durable bytes. Touch's payload never contains a retry clock.
         Error::combine(result, refresh(&self.owner).await)
     }
@@ -461,7 +461,7 @@ impl Inner {
             }
             None => Error::combine(acquired, Err(Error::Closed)),
         };
-        // Join accepted work before releasing the P13 lease. An acquisition
+        // Join accepted work before releasing the `weft-mount-catalog` lease. An acquisition
         // error still completes the original cleanup and is stored as failure.
         handle.lease.lock().expect("handle lease").take();
         *handle.closed.lock().expect("handle close") = Some(result.clone());

@@ -76,7 +76,7 @@ fn assert_cas_bytes(path: &Path, source: &CasSource) {
 }
 
 /// Explicit input for rejection contracts; the large-image contract obtains its
-/// demand from a real M08 probe instead. Source and tool identities are real in
+/// demand from a real `weft_media::images` probe instead. Source and tool identities are real in
 /// both cases, and no helper constructs a Ready result.
 pub fn demand(source: &CasSource) -> ImageDerivativeRequest {
     ImageDerivativeRequest {

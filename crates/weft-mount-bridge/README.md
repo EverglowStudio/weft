@@ -20,7 +20,7 @@ Production FSKit uses
 loopback is also accepted). Rust parses the resource and uses the existing
 `Client::authenticated_loopback` constructor. The token is an authorization
 header, never an RPC path or logged resource URL. The host must bind loopback
-and enforce its paired token on every route. This reuses P04's proven sandbox
+and enforce its paired token on every route. This reuses FSKit platform experiment's proven sandbox
 network-client path without reusing its JSON callback protocol. An explicit
 Unix constructor is available for already authorized private sockets; sandbox
 access to arbitrary UDS paths is not assumed.
@@ -41,18 +41,18 @@ idempotent in the host. `cachedStatistics()` returns the most recently received
 real host statistics; `statistics()` refreshes that cache.
 
 The public `MountSession` identifies the native/transport instance. It is
-distinct from `CallbackTicket.session_id`, which is the real P16 session created
+distinct from `CallbackTicket.session_id`, which is the real mount publisher session created
 by `Publisher.attach`. `nativeReady()` only indicates that handlers are usable.
 After the external supervisor proves that the OS mount succeeded, it invokes
 typed `AttachRequest { mount_id, path, process }`. A path, PID, root lookup, or
 native-ready event alone is not proof of a mounted filesystem. Attach must keep
-the public bootstrap session unchanged while retaining the separate P16 session
+the public bootstrap session unchanged while retaining the separate mount publisher session
 internally. This crate does not mount, sign, enable, or supervise an extension.
 
 ## Two-stage publication reply
 
 1. Capture `ActualCallback` using the original native parent/name/FileId/incarnation
-   operands at handler entry. `captureCallback(actual:)` returns a complete P16
+   operands at handler entry. `captureCallback(actual:)` returns a complete mount publisher
    ticket or `None` for an ordinary operation. A stale reserved operation must
    fail; it must not become an ordinary mutation. Capture once and keep that
    ticket by value.
@@ -61,12 +61,12 @@ internally. This crate does not mount, sign, enable, or supervise an extension.
    cross-thread, reentrant foreign async contract. Reentry is needed only for
    synchronous `retainItem`/`selectSnapshot`/`retireItem` during native result delivery. No
    Rust state lock is held across foreign code.
-3. `BeginCallback` contains the public session, random reply UUID, full P16
+3. `BeginCallback` contains the public session, random reply UUID, full mount publisher
    ticket, and exact actual operands. It returns `CallbackDelivery`, including
-   an ordinary typed `Failed` case for SQL errors. It never waits for P16's
+   an ordinary typed `Failed` case for SQL errors. It never waits for mount publisher's
    final `Task`. Same ID and same payload must return the same DTO without a
    second SQL operation; changed payload must fail.
-4. `Applied` includes both the exact optional P16 entry/receipt and the complete
+4. `Applied` includes both the exact optional mount publisher entry/receipt and the complete
    `MutationResult` required by FSKit's non-null item and directory attributes.
    The host prepares these before Begin returns. Native delivery performs no
    follow-up SQL or RPC to obtain required result attributes.
@@ -88,7 +88,7 @@ internally. This crate does not mount, sign, enable, or supervise an extension.
    Only then does the owned Rust task call `CompleteCallback` on the separate
    connection, echoing the whole Begin request and the native outcome. Host
    completion signals its registry directly, never via the blocked callback
-   lane. Only the host's eventual P16 `Task.wait` is publisher drain.
+   lane. Only the host's eventual mount publisher `Task.wait` is publisher drain.
 
 Dropping `ReplyTask` or its `wait()` future does not cancel either stage. Typed
 SQL failures are still delivered to native code. Begin transport failure is
@@ -131,8 +131,8 @@ prove that whole-step condition or change historical failed mount evidence.
 
 The host registry should bound active replies at 64 and completed replay DTOs
 at 128. Uncompleted entries are never evicted. Completed entries can retire only
-when their exact P16 step has retired, with a monotonic retired-step floor that
-rejects later unknown old tickets. Within a still-active step, the P16 attempt
+when their exact mount publisher step has retired, with a monotonic retired-step floor that
+rejects later unknown old tickets. Within a still-active step, the mount publisher attempt
 limit keeps replay entries bounded. A full safe cache returns Capacity; it must
 not discard an uncertain native reply. No additional Forget RPC is required.
 
@@ -146,7 +146,7 @@ incarnation share a native ID, while a remote replacement gets a different ID
 and FSItem with the same external FileId. Directories/cycle links use their
 occurrence-specific physical FileId as the incarnation. All incarnations are
 nonzero. The host assigns file incarnations at remote publication boundaries;
-ordinary P15 writes remain in their existing incarnation. Neither content hash
+ordinary writeback writes remain in their existing incarnation. Neither content hash
 nor revision is used to invent an incarnation in this crate.
 
 `Snapshot.native_incarnation` and `ItemRequest.native_incarnation` carry that
@@ -167,7 +167,7 @@ gets its incarnation from the host's exact staged result.
 `Snapshot.retain_id: Option<String>` names one exact host native lease.
 GetRoot, Lookup and every `MutationResult.item` issue a fresh token. Parents,
 over-items, pages and attribute/I/O snapshots have no token. An Applied entry
-shares the mutation token only when both name the same identity. P16 can return
+shares the mutation token only when both name the same identity. Mount publisher can return
 an installed/restored entry while the actual callback removes a temporary item;
 that distinct SQL entry has no native token. Only `mutation.item` transfers a
 native lease, and Begin replay returns the same DTO and token. Bootstrap holds
@@ -221,10 +221,10 @@ numbers at the real SQL query/mutation linearization point.
 Rust owns at most one host read and one host write UUID per native item. UUIDs
 are assigned before open, so an uncertain open can use the exact same request.
 Reads prefer an existing writable handle to see its dirty workfile; otherwise
-they use the immutable P14 reader. They never retarget a pinned reader to a new
+they use the immutable file cache reader. They never retarget a pinned reader to a new
 catalog version. Blocks are at most 256 KiB. An FSKit read larger than this must
 be filled by repeated bounded calls in the native adapter. `flushItem` drains
-already durable writes; it does not close/seal a P15 session. The SDK's one
+already durable writes; it does not close/seal a writeback session. The SDK's one
 `closeItem(nativeId:)` closes all actual host handles for that native item.
 
 `enumerateItem(nativeId:cookie:verifier:includeDots:)` keeps opaque catalog
@@ -251,7 +251,7 @@ The native host first stops ordinary admission and drains escaped native
 handlers. `detach()` then stops new Rust ordinary operations, keeps captured
 publisher work and Complete available, drains owned work, and awaits host
 detach. Exact-token Reclaim remains available, and queued/unclaimed tokens drain
-before host detach. Host success means publisher callbacks, P14 readers, P15 handles and
+before host detach. Host success means publisher callbacks, file cache readers, writeback handles and
 other host resources have actually drained. Only then are local handles marked
 closed and transport closed. FSKit's later reclaim between unmount and
 deactivate only retires that old native ID locally. Failed host detach is not
@@ -284,7 +284,7 @@ drain/Complete errors, earlier-session-error retention, Begin transport failure
 and native-future panic. All use the actual Connect route and retained NativeReply future.
 The internal diagnostic contract also checks bounded UTF-8 multi-cause projection.
 These are prepared contract sources, not executed evidence for the new semantics.
-The FileHost workset must provide actual P13/P14/P15/P16 contracts, and the native
+The FileHost workset must provide actual mount catalog/file cache/writeback/mount publisher contracts, and the native
 workset must provide real FSKit reply, sandbox, mount, signing and syscall
 evidence.
 

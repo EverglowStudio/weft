@@ -2,11 +2,11 @@
 
 Native disk writeback for one fixed canonical file open, backed by node-local
 SQLite. Central macOS validation passed all 14 writeback contracts, including
-seven owned subprocess SIGKILL boundaries, five new P08 sealing contracts and
+seven owned subprocess SIGKILL boundaries, five new CAS sealing contracts and
 two existing disk contracts. Strict package Clippy and the affected core test
 also passed. The sole review's selected initialization-durability repair is
 included; the original failures and exact validation scope remain in the
-workspace P15 acceptance record.
+historical writeback validation archive (not shipped in this repository).
 
 These results validate the native module composition, not mounted FSKit writes,
 Linux/NAS product execution, physical power loss or large-file performance.
@@ -16,17 +16,17 @@ Linux/NAS product execution, physical power loss or large-file performance.
 - Supported hosts are native Unix (macOS/Linux) with SQLite. `create_schema`,
   validation and runtime open reject non-SQLite. There is no PostgreSQL catalog,
   mount schema or mount initialization. NAS/cloud nodes receive published
-  versions through P10/P11 business sync and the existing file pipeline.
+  versions through Item storage/organization synchronization business sync and the existing file pipeline.
 - The host explicitly initializes this module in a new SQLite transaction with
-  `create_schema(&tx)`, and initializes P13 with `CatalogStore::initialize`.
+  `create_schema(&tx)`, and initializes mount catalog with `CatalogStore::initialize`.
   Runtime open only validates the existing format. Missing/old layouts fail;
   there is no implicit DDL, compatibility layer or migration.
 - `Writeback::open(Arc<Store>, FileStore, dirty_root, Limits).await` owns one
   private, marked dirty root and its native exclusive lock. Choose a directory
-  separate from CAS, P14 cache, mountpoints and user files. Node identity and a
+  separate from CAS, file cache cache, mountpoints and user files. Node identity and a
   format marker bind the root to the same platform Store. An unmarked nonempty
   directory or missing SQL ownership with existing payloads is rejected.
-- P13/P14 and this crate share the same Weft source. The upstream P08 owned-file
+- mount catalog/file cache and this crate share the same Weft source. The upstream CAS owned-file
   seal method and its separate disk contracts are part of this implementation.
 
 ## Fixed opens, bounded writes and sealing
@@ -39,7 +39,7 @@ and `Source::cached(CacheReader)` consume a pinned immutable base reader.
 Opening a writable session materializes the base **once** into a private disk
 work file. Every source read is at most 256 KiB and advances by its actual
 returned length. Cache buffers are copied and dropped before reader close,
-including cancellation/error paths. The P14 reader pins all cached blocks for
+including cancellation/error paths. The file cache reader pins all cached blocks for
 its hash: a base exceeding its cache budget can return Busy during hydration;
 there is no eviction of pinned bytes or unbudgeted passthrough. An interrupted
 Initializing session retains its reservation and is restarted using the same
@@ -56,8 +56,8 @@ contacting the base reader or NAS.
   are checked before mutation.
 - `read_at(start, length)` returning up to 256 KiB of the current work file;
   reads at or past EOF return an empty buffer.
-- `close(operation_id, token)` freezing that session, sealing into P08 CAS,
-  committing P13/P10/P15 metadata and returning a `FileReceipt`.
+- `close(operation_id, token)` freezing that session, sealing into CAS CAS,
+  committing mount catalog/Item storage/writeback metadata and returning a `FileReceipt`.
 
 All asynchronous admissions return `Task<T>`; call `wait().await` for the result
 and use `progress()` for a watch receiver containing only the latest phase and
@@ -70,18 +70,18 @@ scheduler. The host must keep mount syscalls outside catalog/transaction locks.
 Close is terminal for the shared session, including cloned handles. The host
 must coordinate its native writable FD count before sealing. Namespace rename
 or temp replacement never changes a handle's canonical UUID or work path.
-P13 changes graph edges; the new canonical has a different session. Existing
+Mount catalog changes graph edges; the new canonical has a different session. Existing
 handles continue to read their own object even after replace/unlink. A new
 write session uses a new UUID and the newly opened immutable version.
 
-The P08 `seal_owned_file_cancellable(source, token, progress)` hook is called only
+The CAS `seal_owned_file_cancellable(source, token, progress)` hook is called only
 after `Dirty -> Sealing` is committed, while the exclusive root lock and serial
 owned worker prevent later source mutation. The caller keeps the work file
 through publication and remote acknowledgement. New content uses one sequential
-copy/hash pass, bounded by P08's 256 KiB scratch buffer. It does not reread the
-source or new blob; P15 does not immediately call `ready_path` or import again.
-Ordinary P08 import retains its two extra full verification reads. Existing or
-raced-in same-hash objects still receive P08's full no-clobber validation (which
+copy/hash pass, bounded by CAS's 256 KiB scratch buffer. It does not reread the
+source or new blob; writeback does not immediately call `ready_path` or import again.
+Ordinary CAS import retains its two extra full verification reads. Existing or
+raced-in same-hash objects still receive CAS's full no-clobber validation (which
 can read an existing object during preflight and again on a raced/existing
 destination); retries/deduplication therefore have additional read cost.
 
@@ -91,7 +91,7 @@ that write/truncate drains to its persistence boundary even if its token or
 observer is dropped. CAS success is recorded as PendingPublish before a later
 cancellation is returned. The same close UUID resumes a Sealing/PendingPublish
 session; a different UUID conflicts. Once the object name is published, existing
-P08 durability cleanup completes regardless of a racing cancellation.
+CAS durability cleanup completes regardless of a racing cancellation.
 
 ## Durable state and recovery
 
@@ -118,7 +118,7 @@ later edits. UUIDs must never be repurposed for a different request.
 Runtime open owns recovery and scans SQL metadata with pages of at most 128.
 An epoch updated while holding the root's native lock fences stale SQL writers.
 Every changing transaction begins SQLite **Immediate before receipt or expected
-reads**, matching P10's actual cross-connection database lock. Publication does:
+reads**, matching Item storage's actual cross-connection database lock. Publication does:
 
 `root fence -> P13 expected-file/receipt hook -> P10 SetFile + Ready -> P15 Published/pending-sync -> COMMIT`
 
@@ -127,8 +127,8 @@ occurs inside it. A CAS-success/SQL-failure window preserves the work file and
 Sealing/PendingPublish record. A competing canonical version produces Conflict
 and retains accepted local edits for the host to resolve; it never overwrites
 the winning version. Unknown SQL commit outcomes return `Uncertain`, and mutation
-stops until explicit recovery/reopen reconciles P13's exact `file_receipt` with
-P15 state. If a process dies after CAS publication but before its SQL fact, retry
+stops until explicit recovery/reopen reconciles mount catalog's exact `file_receipt` with
+Writeback state. If a process dies after CAS publication but before its SQL fact, retry
 can repeat the one-pass seal of the retained work file and verify the existing
 object. A lost worker reply is also not success.
 
@@ -152,8 +152,8 @@ directory before committing Dirty. Any sync failure keeps initialization
 unsuccessful. Explicit recovery retains the original runtime close error.
 
 The original review inputs and repair manifests are retained in the workspace
-artifacts and P15 acceptance record. The verified composition uses P13's strict
-SQLite schema 2 and the P14 pinned cache; none of those historical manifests is
+artifacts and writeback acceptance record. The verified composition uses mount catalog's strict
+SQLite schema 2 and the file cache pinned cache; none of those historical manifests is
 rewritten to imply validation of a later dependency revision.
 
 ## Retention, quota and shutdown
@@ -179,7 +179,7 @@ the quota, and retains operation receipts. Hosts should checkpoint between write
 batches before exhausting the redo budget. Dirty work files, unacknowledged
 versions and pins are never evicted to satisfy capacity.
 
-`Published` means local P13/P10/P15 commit, with a durable pending-sync fact.
+`Published` means local mount catalog/Item storage/writeback commit, with a durable pending-sync fact.
 The sync owner calls `acknowledge(session_id, exact_receipt)` only after a real
 remote ACK. `retire(session_id)` additionally requires no live `WriteHandle` or
 independent `DirtyPin`. It marks Retiring, deletes only that session's owned
@@ -198,20 +198,20 @@ observes the outcome. A recovered failure still remains visible at runtime close
 
 ## Validation and remaining integration
 
-The P15 library has 14 ordinary contracts and one ignored child entry invoked
+The writeback library has 14 ordinary contracts and one ignored child entry invoked
 only by its bounded parent test. They use real temporary disk files, SQLite,
-P08 readers/CAS, P13 catalog operations and P14 local-reader ownership:
+CAS readers/CAS, mount catalog catalog operations and file cache local-reader ownership:
 
 - Random writes across 64 KiB/256 KiB boundaries, shrink/grow/holes/empty write,
   shared canonical aliases, close receipts and local Ready/pending facts.
 - Dropped write/close observers, repeated runtime/session close, bounded queue
   admission behind an independently held SQLite writer lock.
 - Two independent Store connections competing with publication; genuine SQL
-  failure after catalog, SetFile, Ready and P15 writes rolls back all of them
+  failure after catalog, SetFile, Ready and writeback writes rolls back all of them
   while retaining the already sealed CAS object and dirty work.
 - Dirty/redo quota, checkpoint, pins, actual ACK gating and retryable cleanup;
   cancellation, source reader/pin release and unmarked-root isolation.
-- P13 temp replacement and unlink with old/new canonical handles preserved.
+- mount catalog temp replacement and unlink with old/new canonical handles preserved.
 - Three additional initialization contracts cover root-parent, owner-file,
   owner-directory, work-file and work-directory sync failures before their
   respective syscall. They retry visible paths with the failure still armed,
@@ -232,14 +232,14 @@ They are not evidence from a physically full filesystem, an actual failing
 storage device or power loss. SQL failure is a real SQLite error deliberately
 issued inside the same transaction. Kill tests cover worker-process boundaries,
 not an FSKit extension kill, a lost extension/backend callback transport reply,
-or uncertain catalog-rename directory fsync. Those remain P16/P18 composition
+or uncertain catalog-rename directory fsync. Those remain mount publisher/FSKit host integration composition
 conditions. There is no mounted production writeback, player, NAS/PG receiver,
 large-file capacity/performance or power-loss acceptance yet.
 
-The five new P08 contracts cover empty/multi-chunk copy and progress, cancellation
+The five new CAS contracts cover empty/multi-chunk copy and progress, cancellation
 before publication with retry/reopen, immutable old readers and deduplication,
 existing corrupt objects without repair, and source identity rechecks. Existing
-P08 no-clobber/raced-target and interrupted-publication contracts remain relevant.
+CAS no-clobber/raced-target and interrupted-publication contracts remain relevant.
 All five new and both existing disk contracts passed centrally; their results
 do not imply mounted or remote publication acceptance.
 
@@ -248,14 +248,14 @@ or use `--ignored` for the full suite; the parent supplies its owned fixture and
 kill/reap deadline. Preserve normal parallel test execution.
 
 ```sh
-CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=$WORKSPACE/weft-demo/target cargo test --locked --manifest-path $WORKSPACE/weft/Cargo.toml -p weft-core --test files_owned_seal
-CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=$WORKSPACE/weft-demo/target cargo test --locked --manifest-path $WORKSPACE/weft/Cargo.toml -p weft-core --lib files::disk::tests
-CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 CARGO_TARGET_DIR=$WORKSPACE/weft-demo/target cargo test --locked --manifest-path $WORKSPACE/weft/Cargo.toml -p weft-writeback --lib
+CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked --manifest-path Cargo.toml -p weft-core --test files_owned_seal
+CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked --manifest-path Cargo.toml -p weft-core --lib files::disk::tests
+CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 cargo test --locked --manifest-path Cargo.toml -p weft-writeback --lib
 ```
 
 Record the integrated source revision/dirty state and artifact identity with the
 central logs. Central source hashes, commands, original failures and results are recorded in
-the workspace P15 acceptance document. The single source review is complete;
+the historical writeback validation archive. The single source review is complete;
 no further review was started. To select only the
 three added P1-01 contracts there, use the same environment and manifest with
 `-p weft-writeback --lib contracts::initialization::`. The full library command

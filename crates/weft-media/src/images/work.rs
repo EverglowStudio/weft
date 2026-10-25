@@ -142,6 +142,6 @@ impl Drop for ImageWork {
         core.work.remove(&self.id);
         self.shared.publish(&mut core);
         // The caller must already have destroyed its actual platform pixels.
-        // lease drops after this method, keeping M01 close blocked until then.
+        // lease drops after this method, keeping `weft-media` close blocked until then.
     }
 }

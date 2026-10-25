@@ -74,7 +74,7 @@ pub struct WriteHandle {
 }
 
 impl Writeback {
-    /// The host explicitly creates P15/P13 tables before open. This method
+    /// The host explicitly creates `weft-writeback`/`weft-mount-catalog` tables before open. This method
     /// rejects non-SQLite before touching disk; it never installs schema.
     /// Initialization/recovery is owned even when the awaiting caller drops.
     /// Supply a use acquired from `files` outside admission/SQL locks, on the
@@ -471,7 +471,7 @@ impl WriteHandle {
             })
     }
 
-    /// Seals once, publishes the same canonical object through P10/P13 and
+    /// Seals once, publishes the same canonical object through `weft-storage`/`weft-mount-catalog` and
     /// leaves a durable unacknowledged sync fact. A namespace replacement never
     /// retargets this handle. Retry with this exact close UUID after recovery.
     pub fn close(

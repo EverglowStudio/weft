@@ -3,14 +3,14 @@ use crate::{
 };
 use weft_media::{SourceIdentity, images::ImageDerivativeRequest};
 
-/// Convert M08's current whole-image demand into the existing M10 PNG recipe.
+/// Convert `weft_media::images`'s current whole-image demand into the existing `weft-media-derive` PNG recipe.
 ///
 /// The host supplies a real, fixed CAS manifest and inspected image tools. Its
 /// immutable CAS version must equal the content hash; versioned files or archive
 /// entries must first use the existing CAS import path. This pure conversion
-/// does not verify CAS bytes or execute tools; the M10 worker still does both.
+/// does not verify CAS bytes or execute tools; the `weft-media-derive` worker still does both.
 ///
-/// M08 emits either no region or the complete stored header rectangle, before
+/// `weft_media::images` emits either no region or the complete stored header rectangle, before
 /// orientation is known. Those bounds never select a crop, even for the reason
 /// `TileReaderRequired`. The worker probes the actual dimensions and applies
 /// orientation through `Thumbnail`. Explicit oriented ROI is a separate API.
@@ -46,7 +46,7 @@ pub fn image_request(
         operation: Operation::Thumbnail { max_edge: 1024 },
         tools,
     };
-    // Retain M10's source, recipe, tool-family/fingerprint and serialized budget
+    // Retain `weft-media-derive`'s source, recipe, tool-family/fingerprint and serialized budget
     // checks before a caller can submit the request to the existing runner.
     request.canonical()?;
     Ok(request)

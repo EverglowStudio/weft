@@ -115,7 +115,7 @@ impl FileHost {
         self.mount(options, true).await
     }
 
-    /// Validate the existing domain and recover P15 before accepting callbacks.
+    /// Validate the existing domain and recover `weft-writeback` before accepting callbacks.
     pub async fn open_mount(&self, options: MountOptions) -> Result<Arc<MountHost>> {
         self.mount(options, false).await
     }
@@ -216,7 +216,7 @@ impl MountHost {
                 return Error::combine(Err(error.into()), cache.close().await.map_err(Into::into));
             }
         };
-        // P15's synchronous startup recovery has really completed on the second pool.
+        // `weft-writeback`'s synchronous startup recovery has really completed on the second pool.
         let setup = async {
             refresh(&owner).await?;
             let publisher = Publisher::open(owner.clone(), options.catalog.clone()).await?;
@@ -301,7 +301,7 @@ impl MountHost {
         failure(self.inner.failure.subscribe()).await
     }
 
-    /// Recover accepted P15 operations with the existing runtime, then wake Owner.
+    /// Recover accepted `weft-writeback` operations with the existing runtime, then wake Owner.
     pub async fn recover_writeback(&self) -> Result<()> {
         self.inner
             .owned(None, |inner| {
@@ -332,7 +332,7 @@ impl Drop for MountHost {
 
 impl Inner {
     // Called only outside ordering/lifecycle/SQL/admission locks. One original
-    // owned operation holds this Arc; each P15 Job clones the same FileUse.
+    // owned operation holds this Arc; each `weft-writeback` Job clones the same FileUse.
     async fn acquire_writeback_use(&self) -> Result<Arc<weft_core::files::FileUse>> {
         self.owner
             .files()?
@@ -500,7 +500,7 @@ impl Inner {
             // Never hold that gate while publisher callbacks/replies drain.
             drop(inner.lifecycle.lock().await);
             inner.background.wait().await;
-            // P16 joins accepted syscalls, then actual native replies, and only
+            // `weft-mount-publisher` joins accepted syscalls, then actual native replies, and only
             // then drops its root descriptor. Keep every bridge path alive here.
             inner.publisher.close().await.map_err(Error::from)
         });

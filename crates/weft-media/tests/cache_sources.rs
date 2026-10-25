@@ -680,7 +680,7 @@ async fn media_adapter_preserves_real_cache_admission_backpressure() {
     )
     .await;
     let mut readers = Vec::new();
-    // P14's existing foreground lane admits at most 32 owned requests.
+    // `weft-file-cache`'s existing foreground lane admits at most 32 owned requests.
     for _ in 0..32 {
         let mut reading = source.read_at(0, 1, CancellationToken::new());
         assert!(poll!(reading.as_mut()).is_pending());

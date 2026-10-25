@@ -1,4 +1,4 @@
-//! Explicit media generation over immutable CAS and the existing P12 pipeline.
+//! Explicit media generation over immutable CAS and the existing `weft-ingest` pipeline.
 #![cfg(unix)]
 
 mod error;
