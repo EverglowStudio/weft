@@ -6,7 +6,7 @@ use weft_plugin_sdk::{ProgressPhase, ProgressStageState, ProgressTotalKind, Prog
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "central queue: admitted 20s public fixture with one actual positive-continue CLI receipt"]
-async fn positive_transcode_reaches_provider_p12_and_derive_before_ready() {
+async fn positive_transcode_reaches_provider_ingest_and_derive_before_ready() {
     let fixture = PositiveFixture::load();
     let h = Harness::open(false).await;
     let request = fixture.request(&h).await;

@@ -41,7 +41,7 @@ impl MediaSource for RealmSource {
 }
 
 #[allow(dead_code)]
-async fn realm_local_cbz_page_can_enter_the_same_m01_image_input_contract() -> ArchiveResult<()> {
+async fn realm_local_cbz_page_can_enter_the_same_image_input_contract() -> ArchiveResult<()> {
     let source = Arc::new(RealmSource(Rc::new(Cell::new(0))));
     let archive = ArchiveSession::open(MediaSession::open(source)?, ArchiveFormat::Zip)?
         .wait()

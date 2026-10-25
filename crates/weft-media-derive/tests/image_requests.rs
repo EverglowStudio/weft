@@ -10,7 +10,7 @@ use weft_media_derive::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "central queue: fixed M02 corpus, real libvips and M10 executable required"]
-async fn real_m08_large_images_publish_thumbnail_and_reuse_completed_ready() {
+async fn real_large_images_publish_thumbnail_and_reuse_completed_ready() {
     let h = Harness::open().await;
     for (identity, reason) in [
         ("image-large-strip", ImageDerivativeReason::WholeDecodeLimit),
@@ -156,7 +156,7 @@ async fn real_cas_identity_version_and_source_budget_are_required_before_submit(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "central queue: fixed M02 corpus and inspected libvips required"]
-async fn only_current_m08_frame_recipe_edge_and_whole_stored_bounds_are_admitted() {
+async fn only_current_frame_recipe_edge_and_whole_stored_bounds_are_admitted() {
     let h = Harness::open().await;
     let source = h.import("image-orientation").await;
     let state = h.probe(&source).await;
@@ -227,7 +227,7 @@ async fn only_current_m08_frame_recipe_edge_and_whole_stored_bounds_are_admitted
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "central queue: fixed M02 corpus and real inspected libvips/FFmpeg required"]
-async fn image_tool_family_and_both_fingerprints_keep_m10_validation() {
+async fn image_tool_family_and_both_fingerprints_keep_derive_validation() {
     let h = Harness::open().await;
     let source = h.import("image-alpha").await;
     let demand = demand(&source);

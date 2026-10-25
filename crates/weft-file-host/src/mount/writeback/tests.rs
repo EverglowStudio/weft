@@ -422,7 +422,7 @@ async fn missing_mount_and_full_operation_gate_preserve_existing_errors() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn exclusive_cas_refuses_p15_before_admission_without_poisoning_mount() {
+async fn exclusive_cas_refuses_writeback_before_admission_without_poisoning_mount() {
     let f = Fixture::new().await;
     let files = f.mount.inner.files.clone();
     let hash = f.initial.hash.clone();

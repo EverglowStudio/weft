@@ -40,7 +40,7 @@ async fn assert_ready(
 }
 
 #[tokio::test]
-async fn external_cas_owner_and_p15_share_pins_and_real_publication_after_reopen() {
+async fn external_cas_owner_and_writeback_share_pins_and_real_publication_after_reopen() {
     let f = Fixture::with_external_cas(true).await;
     let external = cas(&f);
     let retained = f.host.services.file_store.as_ref().unwrap();
@@ -117,7 +117,7 @@ async fn external_cas_owner_and_p15_share_pins_and_real_publication_after_reopen
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn external_cas_real_ingest_then_p15_remain_owner_ready_after_reopen() {
+async fn external_cas_real_ingest_then_writeback_remain_owner_ready_after_reopen() {
     let f = Fixture::with_external_cas(true).await;
     let external = cas(&f);
     let bytes = b"real provider content before P15";

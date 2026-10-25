@@ -11,7 +11,7 @@ use weft_plugin_sdk::{ReadRequest, ResolveRequest};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "central queue: fixed M02 corpus and real FFmpeg/FFprobe required"]
-async fn real_ffmpeg_to_p12_ready_remux_proxy_and_completed_reuse() {
+async fn real_ffmpeg_to_ingest_ready_remux_proxy_and_completed_reuse() {
     let h = Harness::open(false).await;
     let remux = h
         .request(
@@ -827,7 +827,7 @@ async fn abrupt_ingest_stop_requires_explicit_reopen() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "central queue: fixed synthetic MP4, pinned FFmpeg/FFprobe and SQLite/P12; --test-threads=1"]
-async fn synthetic_mp4_movie_timescale_to_p12_ready() -> Result<()> {
+async fn synthetic_mp4_movie_timescale_to_ingest_ready() -> Result<()> {
     use futures::FutureExt;
     use std::{fs, os::unix::fs::MetadataExt, panic::AssertUnwindSafe, sync::Arc};
 

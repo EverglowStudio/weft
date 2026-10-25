@@ -520,7 +520,7 @@ async fn remote_authentication_and_manifest_mismatch_are_real_failures_retained_
 }
 
 #[tokio::test]
-async fn expired_remote_ticket_is_refreshed_by_p14_without_a_media_renewal_api() {
+async fn expired_remote_ticket_is_refreshed_by_file_cache_without_a_media_renewal_api() {
     let fixture = Fixture::new(CHUNK_SIZE * 3).await;
     let cache = fixture.cache().await;
     let server = Server::start(fixture.files.clone()).await;

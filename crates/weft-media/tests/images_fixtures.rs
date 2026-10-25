@@ -5,7 +5,7 @@ use weft_media::{images::*, *};
 
 #[tokio::test]
 #[ignore = "Requires the existing M02 fixture directory via WEFT_IMAGE_FIXTURE_ROOT"]
-async fn m02_real_image_headers_and_large_layouts() {
+async fn real_image_headers_and_large_layouts() {
     let root = PathBuf::from(
         std::env::var_os("WEFT_IMAGE_FIXTURE_ROOT")
             .expect("Set WEFT_IMAGE_FIXTURE_ROOT; no fixture copy is needed"),

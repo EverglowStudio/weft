@@ -27,7 +27,9 @@ pub struct Plan {
 #[serde(deny_unknown_fields)]
 pub struct Exit {
     pub url: String,
-    pub expected_ip: IpAddr,
+    #[serde(default)]
+    pub baseline: bool,
+    pub expected_ip: Option<IpAddr>,
     pub comparison_expected_ip: Option<IpAddr>,
     pub json_pointer: Option<String>,
 }
@@ -175,6 +177,16 @@ impl Plan {
             }
         }
         url(&self.exit.url)?;
+        if self.exit.baseline {
+            if self.node_id != self.comparison_node_id
+                || self.exit.expected_ip.is_some()
+                || self.exit.comparison_expected_ip.is_some()
+            {
+                return Err("baseline_requires_same_node_without_expected_ips");
+            }
+        } else if self.exit.expected_ip.is_none() {
+            return Err("expected_exit_required");
+        }
         if self.node_id != self.comparison_node_id && self.exit.comparison_expected_ip.is_none() {
             return Err("comparison_exit_required");
         }

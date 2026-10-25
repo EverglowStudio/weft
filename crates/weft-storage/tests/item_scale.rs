@@ -132,7 +132,7 @@ async fn count(store: &Store, table: &str) -> i64 {
 }
 #[tokio::test]
 #[ignore = "P02 production Store scale measurement; main agent runs in the serialized performance workset"]
-async fn production_store_p02_million_shards_reopen_move_and_raw_audit() {
+async fn production_store_million_shards_reopen_move_and_raw_audit() {
     let fixture = PathBuf::from(
         std::env::var("WEFT_P10_FIXTURE").expect("P02 rooted library fixture directory"),
     );

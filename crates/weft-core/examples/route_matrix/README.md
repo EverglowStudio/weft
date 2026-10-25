@@ -1,7 +1,7 @@
 # Route validation opt-in acceptance entries
 
-These entries are source preparation, not recorded PG, Mihomo, or NAS passes. Run
-them only from the parent agent's build/acceptance queue. They do not download an
+These entries provide opt-in checks, not evidence that a particular build has
+passed PostgreSQL, Mihomo, or NAS acceptance. They do not download an
 archive, install tools, create a database, create a namespace, or deploy a service.
 
 ## Isolated PostgreSQL contract
@@ -47,8 +47,8 @@ permissions and close. Its synthetic node is not an external business/exit test.
 
 ## Real route matrix
 
-Build only in the parent queue, from the approved Linux amd64 checkout and its
-approved shared `CARGO_TARGET_DIR` (incremental disabled, at most two jobs):
+Build from the intended Linux amd64 checkout with an explicitly selected
+`CARGO_TARGET_DIR` (incremental disabled, at most two jobs):
 
 ```sh
 CARGO_INCREMENTAL=0 cargo build --locked -j 2 -p weft-core --example route_matrix
@@ -61,11 +61,11 @@ Prepare these paths/values privately. Never use a production database or CAS:
 | `WEFT_P06_MIHOMO_ARCHIVE` | Existing pinned gzip archive above |
 | `WEFT_P06_SUBSCRIPTION_FILE` | Mode 0600 local approved YAML, at most 1 MiB; no subscription fetch is performed |
 | `WEFT_P06_MATRIX_PLAN` | Mode 0600 JSON plan, at most 64 KiB; see `plan.example.json` |
-| `WEFT_P06_RUN_ROOT` | Existing mode 0700 directory under the approved isolation root; NAS root is `/volume2/docker/weft-p06-route` |
-| `WEFT_P06_SOURCE_ID` | SHA-256 of the parent's approved source bundle, including uncommitted files; a base HEAD is insufficient |
+| `WEFT_P06_RUN_ROOT` | Existing mode 0700 directory under the approved isolation root |
+| `WEFT_P06_SOURCE_ID` | SHA-256 of the selected source bundle, including uncommitted files; a base HEAD is insufficient |
 | `P06_BINARY` | Absolute path of the Linux binary built above, normally `$CARGO_TARGET_DIR/debug/examples/route_matrix` |
 | `P06_NETNS` | Existing dedicated namespace path, e.g. `/proc/<isolated-container-pid>/ns/net`, **different from the launcher's namespace** |
-| `P06_REPORT` | New report path under the parent's `.artifacts/` or private acceptance directory |
+| `P06_REPORT` | New report path in a private acceptance directory |
 
 The example plan is intentionally unusable: replace `.invalid` URLs, IDs, tokens,
 expected exit addresses, JSON values and BLAKE3 range hashes using approved fixture
@@ -89,15 +89,68 @@ passwords or subscription URL). IDs use the fixed local subscription namespace
 Use the **same node ID** for `node_id` and `comparison_node_id` for the required
 same-node two-lease isolation witness. A separate, explicitly approved run may
 use two different nodes and must set the second expected exit IP. Do not silently
-run both matrices: the original approval is one aggregate 20-request/2-MiB/5-minute
-budget. Record the comparison mode in the evidence.
+run both matrices under one approval: one run has an aggregate
+20-request/2-MiB/5-minute budget. Record the comparison mode in the evidence.
+
+For a same-node run without an independently known exit IP, explicitly opt in by
+setting `exit.baseline` to `true` and omitting both expected-IP fields (or setting
+both to `null`). Keep the other plan fields and all their expected values:
+
+```json
+"exit": {
+  "url": "https://approved-exit-fixture.invalid/ip",
+  "baseline": true,
+  "json_pointer": "/ip"
+}
+```
+
+The driver rejects baseline mode with different node IDs or either fixed IP.
+Without `baseline: true`, `expected_ip` remains required and no discovery occurs.
+The launcher command and environment are unchanged. After acquiring lease A, the
+driver makes one baseline GET through A's existing SDK transport, normal target
+TLS and live-chain verification. It uses the same Http, Budget, nft quota and
+deadline as the rest of the matrix; any redirect consumes another request.
+The observed IP stays in memory for this invocation only. The original `exit_a`,
+`exit_b` and `exit_c` GETs and exact IP comparisons all still run. A failed baseline
+aborts the matrix and enters existing Owner cleanup; it is never retried or saved
+as a success cursor. There is no resume or budget reset.
+
+This mode checks exit stability during this run, with the existing selected-node
+chain and no-direct-fallback assertions. It does not establish an independently
+known exit identity. Reports mark `exit_baseline: true` at start and emit a separate
+`exit_baseline` observation with `independently_known: false`; they expose only
+the per-run keyed exit fingerprint, never the IP or key.
+
+The complete fixed-IP matrix costs `16 + R` admitted target attempts, where `R`
+is the total number of HTTP redirects. The mandatory Range redirect makes 17 the
+minimum. Two once-redirected Range GETs and otherwise redirect-free HTTPS
+responses cost 18; adding a redirect-free baseline makes 19. One additional
+redirect makes 20.
+Further hops fail at the existing admission cap. The 2-MiB aggregate IP quota,
+270-second probe deadline and 300-second launcher limit are unchanged. Additional
+provider or media discovery cannot be performed outside this budget.
+
+Focused source contracts for the optional baseline are available on **Linux
+amd64** (the example module is not compiled on other platforms):
+
+```sh
+CARGO_INCREMENTAL=0 cargo test --locked -j 2 -p weft-core --example route_matrix \
+  matrix::tests:: -- --test-threads=1
+```
+
+These six contracts cover explicit opt-in, contradictory input rejection, one
+observation using an existing budget, failure/exhaustion without retry, retention
+of exact comparisons without cross-invocation reuse, and strict response parsing.
+Their in-memory observer does not run an engine or claim real transport/NAS
+coverage. Run the actual matrix through the existing launcher when
+runtime/SDK/engine evidence is required.
 
 The launcher needs existing Python 3, `nsenter`, `nft` and permissions to join and
 manage this dedicated namespace. It rejects its own namespace. The binary/input
 paths are resolved in the launcher's filesystem; DNS/resolver configuration must
 already work from the destination namespace. No other workload may use it during
 acceptance. Do not publish mixed or controller ports to the LAN, and do not pass
-the host/D10/old-service/Surge namespace. Invoke from the source checkout:
+the host or an existing service/proxy namespace. Invoke from the source checkout:
 
 ```sh
 umask 077
@@ -174,8 +227,8 @@ runtime acquisition/validation/readiness; initial catalog validation is outside
 that per-lease measurement. The production cost remains up to eight engines and
 cold starts, with actual NAS RSS/latency pending. This matrix does not reproduce
 the native handshake-before-tracker fixture, test every provider backend, or prove
-SDK duplex drop semantics; retain the existing strong native assertions and P2
-backlog. There is no positive reqwest HTTP-proxy CONNECT measurement in this
+SDK duplex drop semantics; retain the existing strong native assertions.
+There is no positive reqwest HTTP-proxy CONNECT measurement in this
 entry; its positive HTTPS matrix uses the SDK's SOCKS TCP API as described above.
 The frozen runtime/client implementation and Cargo.lock are unchanged by
 these acceptance additions; hyper's existing client feature is enabled for the
@@ -183,7 +236,7 @@ example, without introducing a new dependency version.
 
 Failing runs still attempt runtime and Owner close. Private temporary config/DB
 state lives only below the unique run directory. Incomplete cleanup keeps that
-directory for the parent's explicit investigation; no global process kill,
+directory for explicit investigation; no global process kill,
 database deletion, volume deletion or unrelated cleanup is performed. The
 launcher's emergency kill targets only its own spawned session and is not a
 substitute for a successful runtime release/reap assertion.

@@ -634,7 +634,7 @@ async fn every_exif_orientation_and_tile_use_oriented_original_pixels() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "central queue: real tools and P12; --test-threads=1"]
-async fn out_of_bounds_tile_fails_after_source_inspection_before_p12_submit() {
+async fn out_of_bounds_tile_fails_after_source_inspection_before_ingest_submit() {
     let h = Harness::open().await;
     let request = h
         .request(
@@ -765,7 +765,7 @@ async fn cancel_published_png_inspection_preserves_completed_job_without_deliver
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "central queue: real P12 generation cancellation and tools; --test-threads=1"]
-async fn cancel_generation_waits_for_p12_withdrawal_and_provider_cleanup() {
+async fn cancel_generation_waits_for_ingest_withdrawal_and_provider_cleanup() {
     let h = Harness::open().await;
     let request = h.request(6, Operation::Thumbnail { max_edge: 256 }).await;
     let submitted = h.submitted(&request).await;

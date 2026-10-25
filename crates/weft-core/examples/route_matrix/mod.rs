@@ -3,6 +3,8 @@ mod http;
 mod input;
 mod mtproto;
 mod process;
+#[cfg(test)]
+mod tests;
 
 use budget::Budget;
 use input::Plan;
@@ -139,6 +141,7 @@ async fn execute() -> Result<()> {
     emit(json!({"event":"start", "source_bundle_sha256":source_id,
         "mihomo_version":weft_core::routes::MIHOMO_VERSION, "mihomo_archive_sha256":weft_core::routes::MIHOMO_ARCHIVE_SHA256,
         "max_requests":budget::MAX_REQUESTS, "max_bytes":budget::MAX_BYTES, "max_seconds":budget::MAX_SECONDS,
+        "exit_baseline":plan.exit.baseline,
         "same_node_comparison":plan.node_id == plan.comparison_node_id}));
     let artifact = tokio::time::timeout_at(
         budget.deadline(),
@@ -262,6 +265,75 @@ async fn acquire(
     Ok((permit, index))
 }
 
+async fn expected_exit_ip(
+    exit: &input::Exit,
+    observation: impl Future<Output = Result<IpAddr>>,
+) -> Result<IpAddr> {
+    if exit.baseline {
+        observation.await
+    } else {
+        // A missing fixed expectation never implicitly enables discovery.
+        exit.expected_ip.ok_or("expected_exit_required")
+    }
+}
+
+async fn observe_exit(
+    http: &http::Http,
+    process: &Process,
+    permit: &RoutePermit,
+    exit: &input::Exit,
+    role: &'static str,
+) -> Result<IpAddr> {
+    let response = http
+        .get(
+            process,
+            &permit.cancellation(),
+            http::Get {
+                role,
+                target: &exit.url,
+                headers: &BTreeMap::new(),
+                range: None,
+                exit_ref: "pending",
+            },
+        )
+        .await?;
+    exit_address(&response, exit)
+}
+
+fn exit_address(response: &http::Response, exit: &input::Exit) -> Result<IpAddr> {
+    if response.status != ::http::StatusCode::OK {
+        return Err("exit_status");
+    }
+    if let Some(pointer) = &exit.json_pointer {
+        let value: Value = serde_json::from_slice(&response.bytes).map_err(|_| "exit_json")?;
+        value
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .ok_or("exit_json_pointer")?
+            .parse::<IpAddr>()
+            .map_err(|_| "exit_ip")
+    } else {
+        std::str::from_utf8(&response.bytes)
+            .map_err(|_| "exit_text")?
+            .trim()
+            .parse::<IpAddr>()
+            .map_err(|_| "exit_ip")
+    }
+}
+
+fn exit_reference(address: IpAddr, key: &[u8; 32]) -> String {
+    blake3::keyed_hash(key, address.to_string().as_bytes())
+        .to_hex()
+        .to_string()
+}
+
+fn verify_exit(address: IpAddr, expected: IpAddr, key: &[u8; 32]) -> Result<String> {
+    if address != expected {
+        return Err("exit_mismatch");
+    }
+    Ok(exit_reference(address, key))
+}
+
 async fn exit_probe(
     http: &http::Http,
     process: &Process,
@@ -270,43 +342,8 @@ async fn exit_probe(
     expected: IpAddr,
     key: &[u8; 32],
 ) -> Result<String> {
-    let response = http
-        .get(
-            process,
-            &permit.cancellation(),
-            http::Get {
-                role: "exit",
-                target: &exit.url,
-                headers: &BTreeMap::new(),
-                range: None,
-                exit_ref: "pending",
-            },
-        )
-        .await?;
-    if response.status != ::http::StatusCode::OK {
-        return Err("exit_status");
-    }
-    let address = if let Some(pointer) = &exit.json_pointer {
-        let value: Value = serde_json::from_slice(&response.bytes).map_err(|_| "exit_json")?;
-        value
-            .pointer(pointer)
-            .and_then(Value::as_str)
-            .ok_or("exit_json_pointer")?
-            .parse::<IpAddr>()
-            .map_err(|_| "exit_ip")?
-    } else {
-        std::str::from_utf8(&response.bytes)
-            .map_err(|_| "exit_text")?
-            .trim()
-            .parse::<IpAddr>()
-            .map_err(|_| "exit_ip")?
-    };
-    if address != expected {
-        return Err("exit_mismatch");
-    }
-    let reference = blake3::keyed_hash(key, address.to_string().as_bytes())
-        .to_hex()
-        .to_string();
+    let address = observe_exit(http, process, permit, exit, "exit").await?;
+    let reference = verify_exit(address, expected, key)?;
     emit(json!({"event":"exit_verified", "lease_id":process.lease.lease_id, "exit_ref":reference}));
     Ok(reference)
 }
@@ -323,16 +360,25 @@ async fn matrix(
     key[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
     key[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
     let (a, ai) = acquire(runtime, directory, &plan.node_id, "lease-a", processes).await?;
+    // The optional observation uses A's existing lease, Http and Budget. Keep the
+    // resulting expectation only in this invocation; all three checks still run.
+    let expected_ip = expected_exit_ip(
+        &plan.exit,
+        step("exit_baseline_a", async {
+            let address =
+                observe_exit(&http, &processes[ai], &a, &plan.exit, "exit_baseline").await?;
+            emit(
+                json!({"event":"exit_baseline", "lease_id":processes[ai].lease.lease_id,
+                "exit_ref":exit_reference(address, &key), "independently_known":false}),
+            );
+            Ok(address)
+        }),
+    )
+    .await?;
+    let comparison_expected_ip = plan.exit.comparison_expected_ip.unwrap_or(expected_ip);
     let a_exit = step(
         "exit_a",
-        exit_probe(
-            &http,
-            &processes[ai],
-            &a,
-            &plan.exit,
-            plan.exit.expected_ip,
-            &key,
-        ),
+        exit_probe(&http, &processes[ai], &a, &plan.exit, expected_ip, &key),
     )
     .await?;
     for (role, probe) in [
@@ -449,9 +495,7 @@ async fn matrix(
             &processes[bi],
             &b,
             &plan.exit,
-            plan.exit
-                .comparison_expected_ip
-                .unwrap_or(plan.exit.expected_ip),
+            comparison_expected_ip,
             &key,
         ),
     )
@@ -526,9 +570,7 @@ async fn matrix(
             &processes[ci],
             &c,
             &plan.exit,
-            plan.exit
-                .comparison_expected_ip
-                .unwrap_or(plan.exit.expected_ip),
+            comparison_expected_ip,
             &key,
         ),
     )

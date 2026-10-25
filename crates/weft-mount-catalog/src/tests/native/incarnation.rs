@@ -228,7 +228,7 @@ async fn remote_aliases_share_new_native_object_but_each_waits_for_actual_replac
 }
 
 #[tokio::test]
-async fn retained_temp_stays_live_through_p15_then_freezes_at_the_next_remote_cutover() {
+async fn retained_temp_stays_live_through_writeback_then_freezes_at_the_next_remote_cutover() {
     tokio::time::timeout(WAIT, async {
         let f = configured(100).await;
         let a = f.path(&["P1", "alias.bin"]).await;

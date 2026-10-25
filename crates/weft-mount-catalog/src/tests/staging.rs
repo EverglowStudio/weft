@@ -272,7 +272,8 @@ async fn reserved_identity_is_hidden_until_real_create_and_terminal_replay_is_ex
 }
 
 #[tokio::test]
-async fn p15_content_revision_survives_real_reverse_rename_and_atomic_successor_reservation() {
+async fn writeback_content_revision_survives_real_reverse_rename_and_atomic_successor_reservation()
+{
     tokio::time::timeout(WAIT, async {
         let f = Fixture::open(100).await;
         let source = f.path(&["P1", "alias.bin"]).await;

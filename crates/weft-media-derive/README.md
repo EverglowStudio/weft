@@ -220,7 +220,7 @@ audio/video decode remains mandatory. This changes no recipe, tool arguments,
 public API or resource limit, and performs no timestamp repair or transcoding.
 
 The source-only regression includes typed private counterexamples and
-`remux_dts::real_b_frame_leading_dts_remux_to_p12_ready` in `native_contract`.
+`remux_dts::real_b_frame_leading_dts_remux_to_ingest_ready` in `native_contract`.
 Since synthetic media corpus's videos use `-bf 0`, that central-only contract uses the inspected
 FFmpeg/libx264 to encode a temporary 50-frame Matroska derivative of the fixed
 `video-1080p` sample. It requires real B-frame reordering and a nonempty missing
@@ -412,7 +412,7 @@ with compilation finished and source/tool distributions frozen:
 
 ```sh
 cargo test --locked -p weft-media-derive --lib process::tests::real_tool_limits_join_pipes_and_reap_before_releasing_scratch -- --ignored --exact --nocapture --test-threads=1
-cargo test --locked -p weft-media-derive --test native_contract real_ffmpeg_to_p12_ready_remux_proxy_and_completed_reuse -- --ignored --exact --nocapture --test-threads=1
+cargo test --locked -p weft-media-derive --test native_contract real_ffmpeg_to_ingest_ready_remux_proxy_and_completed_reuse -- --ignored --exact --nocapture --test-threads=1
 cargo test --locked -p weft-media-derive --test native_contract real_vips_png_orientation_alpha_roi_and_large_inputs -- --ignored --exact --nocapture --test-threads=1
 cargo test --locked -p weft-media-derive --test native_contract two_resolves_pin_one_output_and_cache_capacity_is_reclaimed_on_close -- --ignored --exact --nocapture --test-threads=1
 cargo test --locked -p weft-media-derive --test native_contract cancel_real_encoder_joins_children_reclaims_scratch_and_allows_new_identity -- --ignored --exact --nocapture --test-threads=1
@@ -497,7 +497,7 @@ job. `start` and `start_image` keep their permanent cancellation contract.
 
 ## MP4 movie-timescale regression fixture
 
-The `synthetic_mp4_movie_timescale_to_p12_ready` contract uses an
+The `synthetic_mp4_movie_timescale_to_ingest_ready` contract uses an
 existing synthetic **MP4** through the original `start` worker and durable ingest Ready
 publication. Set `WEFT_M10_TIMESCALE_FIXTURE` to its explicit absolute path;
 `WEFT_M10_FFMPEG` and `WEFT_M10_FFPROBE` select the installed, inspected tools.
@@ -531,7 +531,7 @@ Central command (requires the explicit fixture and inspected tools):
 
 ```sh
 cargo test --locked --offline -p weft-media-derive --test native_contract \
-  synthetic_mp4_movie_timescale_to_p12_ready \
+  synthetic_mp4_movie_timescale_to_ingest_ready \
   -- --exact --ignored --nocapture --test-threads=1
 ```
 

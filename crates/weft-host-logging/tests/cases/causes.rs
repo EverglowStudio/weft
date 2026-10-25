@@ -24,7 +24,7 @@ mod row {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn an_existing_p05_error_retains_real_io_causes_and_correlation_fields() {
+async fn a_plugin_host_error_retains_real_io_causes_and_correlation_fields() {
     let directory = tempfile::tempdir().expect("log directory");
     let missing = directory.path().join("missing-真实.bin");
     let io_error = fs::File::open(&missing).expect_err("real missing input");
