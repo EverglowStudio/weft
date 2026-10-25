@@ -190,7 +190,7 @@ All four member sizes/hashes are asserted, including the 60-byte intentionally
 invalid PNG whose archive CRC is valid. Its EXIF page remains unchanged for image sessions.
 
 Public native fixtures are read in place from
-`refer/media/komga/komga/src/test/resources/archives`, Komga revision
+[komga/src/test/resources/archives](https://github.com/gotson/komga/tree/7f71808798923f91c2166c21d1f70ee31934cd40/komga/src/test/resources/archives), Komga revision
 `7f71808798923f91c2166c21d1f70ee31934cd40`. That checkout's `LICENSE` is MIT,
 Copyright 2019 Gauthier Roebroeck. No media is vendored in this crate. The hashes
 below were obtained by read-only hashing, without running an archive decoder.
@@ -217,7 +217,7 @@ avoid needing a writer.
 ### Native RAR5 directory/payload regression
 
 The fixed upstream input is
-`refer/media/libarchive/libarchive/test/test_read_format_rar5_win32.rar.uu`,
+[libarchive/test/test_read_format_rar5_win32.rar.uu](https://github.com/libarchive/libarchive/blob/5ddc1d9822a390424ce5bd42f35e58acc9e88df4/libarchive/test/test_read_format_rar5_win32.rar.uu),
 libarchive revision `5ddc1d9822a390424ce5bd42f35e58acc9e88df4`.
 Its original raw ordinal 0 is the empty directory `testdir`, followed by seven
 ordinary BIN files. The upstream
