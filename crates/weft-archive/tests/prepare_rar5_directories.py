@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Restore and certify the fixed upstream RAR5 directory/payload regression.
 
-Only the integration owner's queue may execute this recipe. The standard
-library restores the upstream UU representation unchanged; official RAR only
+The standard library restores the upstream UU representation unchanged; official RAR only
 lists and reads it. No archive creation, update, reordering, download or install
-is performed. All outputs belong to a fresh workspace .artifacts directory.
+is performed. Relative CLI paths resolve from this Weft repository; all outputs
+belong to a new directory under its .artifacts.
 """
 
 from __future__ import annotations
@@ -73,11 +73,9 @@ def tool_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def workspace_root() -> Path:
-    for parent in Path(__file__).resolve().parents:
-        if (parent / "AGENTS.md").is_file() and (parent / "docs/CONTEXT.md").is_file():
-            return parent
-    raise ValueError("无法从脚本位置定位 Weft workspace")
+def repository_root() -> Path:
+    """Locate Weft from this script's crates/weft-archive/tests directory."""
+    return Path(__file__).resolve().parents[3]
 
 
 def tool_file_limit() -> None:
@@ -153,15 +151,15 @@ def technical_entries(description: str) -> list[dict[str, str]]:
 
 
 def prepare(rar: Path, reference: Path, output: Path) -> dict:
-    artifact_root = (workspace_root() / ".artifacts").resolve()
+    artifact_root = (repository_root() / ".artifacts").resolve()
     if output == artifact_root or not output.is_relative_to(artifact_root):
-        raise ValueError("输出必须为 workspace .artifacts 下全新的独立子目录")
+        raise ValueError("输出必须为 Weft 仓库 .artifacts 下全新的独立子目录")
     if output.is_relative_to(reference) or reference.is_relative_to(output):
         raise ValueError("输出不能与只读 libarchive 参考仓重叠")
     if output.exists():
-        raise ValueError("拒绝覆盖已有输出目录；请由主队列选择新的目录")
+        raise ValueError("拒绝覆盖已有输出目录；请选择新的目录")
     if not rar.is_file() or not os.access(rar, os.X_OK):
-        raise ValueError("--rar 必须显式指向主已准备的官方 RAR 可执行文件")
+        raise ValueError("--rar 必须显式指向已准备的官方 RAR 可执行文件")
     tool_hash = tool_sha256(rar)
     uu_path = reference / "libarchive/test" / f"{ARCHIVE_NAME}.uu"
     encoded = bounded_file(uu_path, UU_BYTES)
@@ -263,18 +261,18 @@ def prepare(rar: Path, reference: Path, output: Path) -> dict:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="由主队列还原固定上游 RAR5 并用官方 RAR 只读认证；不创建、追加或重排归档")
-    parser.add_argument("--rar", required=True, type=Path, help="主显式提供的官方 RAR 可执行文件路径，不搜索 PATH")
+    parser = argparse.ArgumentParser(description="还原固定上游 RAR5 并用官方 RAR 只读认证；相对路径以 Weft 仓根解释；不创建、追加或重排归档")
+    parser.add_argument("--rar", required=True, type=Path, help="显式提供的官方 RAR 可执行文件路径，不搜索 PATH")
     parser.add_argument("--libarchive-reference", required=True, type=Path, help="固定 libarchive 参考仓目录，只读")
-    parser.add_argument("--output", required=True, type=Path, help="workspace .artifacts 下不存在的输出目录")
+    parser.add_argument("--output", required=True, type=Path, help="Weft 仓库 .artifacts 下不存在的输出目录")
     args = parser.parse_args()
     try:
-        root = workspace_root()
+        root = repository_root()
         paths = [(path if path.is_absolute() else root / path).resolve()
                  for path in (args.rar, args.libarchive_reference, args.output)]
         print(json.dumps(prepare(*paths), ensure_ascii=False))
     except (OSError, ValueError, TimeoutError, subprocess.SubprocessError) as error:
-        print(f"M09 夹具准备失败: {error}", file=sys.stderr)
+        print(f"RAR5 夹具准备失败: {error}", file=sys.stderr)
         return 1
     return 0
 
