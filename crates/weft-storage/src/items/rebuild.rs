@@ -120,9 +120,7 @@ impl Store {
                 }
             }
             persistence::save(&tx, &row).await?;
-            crate::notify_changed(&tx)
-                .await
-                .map_err(|_| ItemError::Database)?;
+            crate::notify_changed(&tx).await.map_err(ItemError::from)?;
             Ok((persistence::state(&row)?, vec![]))
         }
         .await;

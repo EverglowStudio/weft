@@ -6,7 +6,7 @@ mod types;
 pub(crate) use schema::{create_schema, validate_schema};
 pub use types::*;
 
-use crate::{Store, repository::db};
+use crate::{Store, StoreError, repository::db};
 use entities::{command as row, metadata};
 use row::{Column as C, Entity as E};
 use sea_orm::{
@@ -271,7 +271,9 @@ async fn save_metadata(
         retained_bytes: Set(value.retained_bytes),
     };
     db!(update.update(transaction))?;
-    crate::notify_changed(transaction).await?;
+    crate::notify_changed(transaction)
+        .await
+        .map_err(StoreError::from)?;
     Ok(())
 }
 

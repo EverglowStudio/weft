@@ -96,7 +96,7 @@ impl Store {
         if after > i64::MAX as u64 || !(1..=MAX_ITEM_IMPORT_BATCHES as u32).contains(&limit) {
             return Err(ItemError::InvalidPage);
         }
-        let tx = persistence::begin(self).await?;
+        let tx = persistence::begin_transaction(self).await?;
         let result = async {
             let Some(row) = lock_body(&tx, key, false).await? else {
                 if after != 0 {

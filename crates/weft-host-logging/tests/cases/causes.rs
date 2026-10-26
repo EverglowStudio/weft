@@ -1,10 +1,9 @@
-use sea_orm::{
-    ActiveModelTrait, ConnectOptions, ConnectionTrait, Database, DbErr, RuntimeErr, Schema, Set,
-};
+use sea_orm::{ActiveModelTrait, ConnectOptions, ConnectionTrait, Database, Schema, Set};
 use std::error::Error;
 #[cfg(unix)]
 use std::{fs, sync::Arc};
 use weft_host_logging::{Counts, ErrorId, Logging};
+use weft_storage::{DatabaseBackend, DatabaseError, StoreError, items::ItemError, jobs::JobError};
 
 mod row {
     use sea_orm::entity::prelude::*;
@@ -96,50 +95,58 @@ async fn a_real_sqlite_constraint_error_retains_driver_code_and_the_db_chain() {
     .insert(&connection)
     .await
     .expect_err("real primary-key violation");
-    // SeaORM 2.0.2 exposes RuntimeErr as a source, but its SqlxError variant
-    // does not expose the inner driver through source(). Extract at this boundary.
-    let sqlx = match &error {
-        DbErr::Conn(RuntimeErr::SqlxError(error))
-        | DbErr::Exec(RuntimeErr::SqlxError(error))
-        | DbErr::Query(RuntimeErr::SqlxError(error)) => error,
-        _ => panic!("expected a real SQLx error"),
-    };
-    let driver = sqlx.as_database_error().expect("database driver cause");
-    assert!(driver.is_unique_violation());
-    let code = driver
-        .code()
-        .expect("SQLite extended error code")
-        .into_owned();
-    let source_message = error.source().expect("SeaORM runtime cause").to_string();
+    let original = error;
+    assert!(original.to_string().contains("logging_contract_row.id"));
     let error_id = ErrorId::new();
     let logging =
-        Logging::open(directory.path().join("logs"), "sea_orm=debug").expect("open logging");
-    tracing::dispatcher::with_default(&logging.dispatch(), || {
-        tracing::error!(target: "sea_orm::storage_boundary",
-            error_id = %error_id, operation_id = "projection-insert-7", backend = "sqlite",
-            db_path = %database_path.display(), database_code = code.as_str(),
-            error = &error as &(dyn Error + 'static), "database operation failed");
-    });
+        Logging::open(directory.path().join("logs"), "weft_storage=debug").expect("open logging");
+    for error in [
+        Box::new(StoreError::from(original.clone())) as Box<dyn Error>,
+        Box::new(ItemError::from(original.clone())),
+        Box::new(JobError::from(original)),
+    ] {
+        let safe = error
+            .source()
+            .unwrap()
+            .downcast_ref::<DatabaseError>()
+            .unwrap();
+        assert!(safe.private_cause().unwrap().sql_err().is_some());
+        let code = safe.code().expect("real SQLite extended error code");
+        assert_eq!(code.backend(), DatabaseBackend::Sqlite);
+        assert_eq!(code.value(), "1555");
+        tracing::dispatcher::with_default(&logging.dispatch(), || {
+            tracing::error!(target: "weft_storage::repository",
+                error_id = %error_id, operation_id = "projection-insert-7",
+                backend = code.backend().as_str(), database_code = code.value(),
+                database_category = safe.category().as_str(),
+                error = error.as_ref(), "database operation failed");
+        });
+    }
     assert_eq!(super::close(&logging).await, Counts::default());
     let records = super::records(&directory.path().join("logs"));
-    assert_eq!(records.len(), 1);
-    let fields = &records[0]["fields"];
-    assert_eq!(fields["error_id"], error_id.to_string());
-    assert_eq!(fields["operation_id"], "projection-insert-7");
-    assert_eq!(fields["db_path"].as_str(), database_path.to_str());
-    assert_eq!(fields["database_code"], code);
-    assert_eq!(fields["backend"], "sqlite");
-    let causes = fields["error"].as_array().expect("structured DB chain");
-    assert_eq!(causes.len(), 2);
-    assert_eq!(causes[0]["message"], error.to_string());
-    assert_eq!(causes[1]["message"], source_message);
-    assert!(
-        causes[1]["message"]
-            .as_str()
-            .expect("cause text")
-            .contains("logging_contract_row.id")
-    );
+    assert_eq!(records.len(), 3);
+    for record in records {
+        let fields = &record["fields"];
+        assert_eq!(fields["error_id"], error_id.to_string());
+        assert_eq!(fields["operation_id"], "projection-insert-7");
+        assert_eq!(fields["database_code"], "1555");
+        assert_eq!(fields["backend"], "sqlite");
+        assert_eq!(fields["database_category"], "query");
+        let causes = fields["error"]
+            .as_array()
+            .expect("structured safe DB chain");
+        assert_eq!(causes.len(), 2);
+        assert!(
+            causes[1]["message"]
+                .as_str()
+                .unwrap()
+                .contains("sqlite 1555")
+        );
+        let serialized = record.to_string();
+        assert!(!serialized.contains("logging_contract_row"));
+        assert!(!serialized.contains(database_path.to_str().unwrap()));
+        assert!(!serialized.contains("duplicate"));
+    }
     connection.close().await.expect("close real database");
-    // This contract is SQLite. It is not evidence for a PostgreSQL SQLSTATE,
-    // or for StoreError/ItemError conversions that still discard DbErr upstream.
+    // This real SQLite contract does not claim PostgreSQL runtime coverage.
 }

@@ -361,14 +361,17 @@ fn closed() -> ConnectError {
 }
 pub fn storage_error(error: StoreError) -> ConnectError {
     let message = error.to_string();
-    match error {
+    let mapped = match error {
         StoreError::InvalidDatabase => ConnectError::invalid_argument(message),
         StoreError::Schema => ConnectError::failed_precondition(message),
-        StoreError::Database | StoreError::BrowserStorage | StoreError::Cleanup { .. } => {
+        StoreError::Database(_) | StoreError::BrowserStorage | StoreError::Cleanup { .. } => {
             ConnectError::unavailable(message)
         }
-    }
+    };
+    mapped.with_source(error)
 }
+#[cfg(test)]
+mod error_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod startup_tests;
 #[cfg(test)]

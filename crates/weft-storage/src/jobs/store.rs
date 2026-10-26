@@ -427,9 +427,7 @@ pub(super) async fn finish<T>(tx: DatabaseTransaction, result: JobResult<T>) -> 
     let result = match result {
         Ok(value) => match crate::notify_changed(&tx).await {
             Ok(()) => Ok(value),
-            Err(_) => Err(JobError::Database(std::sync::Arc::new(
-                sea_orm::DbErr::Custom("job commit notification failed".into()),
-            ))),
+            Err(error) => Err(error.into()),
         },
         Err(error) => Err(error),
     };

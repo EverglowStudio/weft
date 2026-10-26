@@ -33,7 +33,7 @@ pub enum StoreError {
     #[error("database schema is unavailable or unsupported; run the server migration first")]
     Schema,
     #[error("database operation failed")]
-    Database,
+    Database(#[from] crate::DatabaseError),
     #[error("browser OPFS storage is unavailable or already owned by another worker")]
     BrowserStorage,
     #[error("{primary}; storage cleanup also failed: {cleanup}")]
@@ -45,9 +45,8 @@ pub enum StoreError {
 }
 
 impl From<DbErr> for StoreError {
-    fn from(_: DbErr) -> Self {
-        // ORM errors may contain connection URLs, SQL parameters, or server text; keep them out of the UI and logs.
-        Self::Database
+    fn from(error: DbErr) -> Self {
+        Self::Database(error.into())
     }
 }
 
@@ -233,8 +232,8 @@ impl Store {
         crate::items::create_schema(&transaction)
             .await
             .map_err(|error| match error {
-                crate::items::ItemError::Schema => StoreError::Schema,
-                _ => StoreError::Database,
+                crate::items::ItemError::Database(error) => StoreError::Database(error),
+                _ => StoreError::Schema,
             })?;
         crate::pairings::create_schema(&transaction).await?;
         crate::routes::create_schema(&transaction).await?;

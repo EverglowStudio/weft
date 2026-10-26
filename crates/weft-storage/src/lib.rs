@@ -6,6 +6,7 @@ pub mod account_private;
 #[cfg(target_arch = "wasm32")]
 mod browser;
 mod changes;
+mod database_error;
 mod entities;
 mod file_lifecycle;
 pub mod items;
@@ -17,6 +18,7 @@ mod repository;
 pub mod routes;
 
 pub use changes::{Changes, notify_changed};
+pub use database_error::{DatabaseBackend, DatabaseCategory, DatabaseCode, DatabaseError};
 pub use file_lifecycle::lock_file_lifecycle;
 pub use offline::{OfflineCheck, OfflineFileCursor, OfflineReadyFile, OfflineReadyPage};
 pub use repository::{Store, StoreError};

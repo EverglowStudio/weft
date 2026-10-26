@@ -626,9 +626,7 @@ impl Store {
                 .to_owned()
             )
             .exec_without_returning(tx))?;
-        crate::notify_changed(tx)
-            .await
-            .map_err(|_| ItemError::Database)?;
+        crate::notify_changed(tx).await.map_err(ItemError::from)?;
         Ok((Some(state), true))
     }
 
@@ -690,9 +688,7 @@ impl Store {
                     .to_owned()
                 )
                 .exec_without_returning(&tx))?;
-            crate::notify_changed(&tx)
-                .await
-                .map_err(|_| ItemError::Database)?;
+            crate::notify_changed(&tx).await.map_err(ItemError::from)?;
             Ok(state)
         }
         .await;
@@ -771,9 +767,7 @@ impl Store {
                 .to_owned()
             )
             .exec_without_returning(&tx))?;
-            crate::notify_changed(&tx)
-                .await
-                .map_err(|_| ItemError::Database)?;
+            crate::notify_changed(&tx).await.map_err(ItemError::from)?;
             Ok(state.clone())
         }
         .await;

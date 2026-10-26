@@ -192,7 +192,7 @@ async fn cleanup_error_keeps_the_primary_and_the_driver_close_failure() {
         panic!("cleanup failure replaced the primary error: {error:?}");
     };
     assert!(matches!(primary.as_ref(), StoreError::Schema));
-    assert!(matches!(cleanup.as_ref(), StoreError::Database));
+    assert!(matches!(cleanup.as_ref(), StoreError::Database(_)));
     assert_eq!(error.source().unwrap().to_string(), primary.to_string());
     let display = error.to_string();
     assert!(display.contains(&primary.to_string()));

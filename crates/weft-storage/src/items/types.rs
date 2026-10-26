@@ -338,14 +338,14 @@ pub enum ItemError {
     #[error("CRDT operation failed")]
     Crdt,
     #[error("database operation failed")]
-    Database,
+    Database(#[from] crate::DatabaseError),
 }
 
 pub type ItemResult<T> = Result<T, ItemError>;
 
 impl From<sea_orm::DbErr> for ItemError {
-    fn from(_: sea_orm::DbErr) -> Self {
-        Self::Database
+    fn from(error: sea_orm::DbErr) -> Self {
+        Self::Database(error.into())
     }
 }
 

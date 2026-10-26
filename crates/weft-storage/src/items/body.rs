@@ -497,9 +497,7 @@ async fn finalize(
         row.checkpoint_hash = checkpoint_hash(&key, row.checkpoint_head, &row.checkpoint);
     }
     save(tx, row).await?;
-    crate::notify_changed(tx)
-        .await
-        .map_err(|_| ItemError::Database)?;
+    crate::notify_changed(tx).await.map_err(ItemError::from)?;
     Ok(journal)
 }
 
@@ -554,9 +552,9 @@ impl Store {
                     db!(tx.rollback())?;
                     return Err(error);
                 }
-                if db!(tx.commit()).is_err() {
+                if let Err(error) = db!(tx.commit()) {
                     self.body_cache_guard().invalidate(key);
-                    return Err(ItemError::Database);
+                    return Err(error.into());
                 }
                 if let Some(retained) = retained {
                     self.body_cache_guard().put(retained);
@@ -565,7 +563,7 @@ impl Store {
             }
             Err(error) => {
                 self.body_cache_guard().invalidate(key);
-                db!(tx.rollback()).map_err(|_| ItemError::Database)?;
+                db!(tx.rollback()).map_err(ItemError::from)?;
                 Err(error)
             }
         }
@@ -619,7 +617,7 @@ impl Store {
         }
         let expected = expected_version.map(crdt::encode_version).transpose()?;
         let digest = command.digest(key, command_id, expected.as_deref())?;
-        let tx = persistence::begin(self).await?;
+        let tx = persistence::begin_transaction(self).await?;
         let result = async {
             let item = lock_item(&tx, key).await?;
             let row = lock_body(&tx, key, false).await?;
@@ -684,7 +682,7 @@ impl Store {
         selected: bool,
     ) -> ItemResult<ItemBodyState> {
         validate_key(key)?;
-        let tx = persistence::begin(self).await?;
+        let tx = persistence::begin_transaction(self).await?;
         let result = async {
             if selected {
                 editable_item(lock_item(&tx, key).await?.as_ref(), key)?;
@@ -696,9 +694,7 @@ impl Store {
             if row.selected != selected {
                 row.selected = selected;
                 save(&tx, &row).await?;
-                crate::notify_changed(&tx)
-                    .await
-                    .map_err(|_| ItemError::Database)?;
+                crate::notify_changed(&tx).await.map_err(ItemError::from)?;
             }
             let value = state(&row)?;
             if row.selected != was_selected {
@@ -739,7 +735,7 @@ impl Store {
         for entry in entries {
             metadata(&entry.bytes)?;
         }
-        let tx = persistence::begin(self).await?;
+        let tx = persistence::begin_transaction(self).await?;
         let result = async {
             let mut row = lock_body(&tx, key, true).await?.ok_or(ItemError::Schema)?;
             let mut candidate = None;
@@ -809,7 +805,7 @@ impl Store {
     pub async fn item_body_rebuild(&self, key: &ItemBodyKey) -> ItemResult<ItemBodySnapshot> {
         validate_key(key)?;
         self.body_cache_guard().invalidate(key);
-        let tx = persistence::begin(self).await?;
+        let tx = persistence::begin_transaction(self).await?;
         let result = async {
             let Some(mut row) = lock_body(&tx, key, false).await? else {
                 return Ok((missing(key), None));

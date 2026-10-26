@@ -81,7 +81,7 @@ pub struct SelectItemFile {
 
 pub(crate) fn error(value: ItemError) -> ConnectError {
     use ItemError::*;
-    match value {
+    let mapped = match value {
         InvalidKey | InvalidMutation | InvalidVersion | InvalidBatch | InvalidPage => {
             ConnectError::invalid_argument(value.to_string())
         }
@@ -89,8 +89,9 @@ pub(crate) fn error(value: ItemError) -> ConnectError {
         Conflict | StaleVersion => ConnectError::aborted(value.to_string()),
         Capacity => ConnectError::resource_exhausted(value.to_string()),
         Schema | Crdt | BodyNotReady => ConnectError::failed_precondition(value.to_string()),
-        Database => ConnectError::unavailable("item database operation failed"),
-    }
+        Database(_) => ConnectError::unavailable("item database operation failed"),
+    };
+    mapped.with_source(value)
 }
 
 /// Sync tasks retain actor channels, never an Owner reference cycle.

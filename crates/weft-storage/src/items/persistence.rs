@@ -28,7 +28,10 @@ pub(super) fn shards(key: &ItemSpaceKey) -> sea_orm::Select<shard::Entity> {
         .filter(shard::Column::AppId.eq(&key.app_id))
         .filter(shard::Column::WorkspaceId.eq(&key.workspace_id))
 }
-pub(super) async fn begin(store: &Store) -> ItemResult<DatabaseTransaction> {
+/// Start a transaction without a database-wide file-reference fence. Pure body
+/// operations lock only their Item/body rows and the final publication clock.
+/// Organization and file lifecycle operations must use `begin` instead.
+pub(super) async fn begin_transaction(store: &Store) -> ItemResult<DatabaseTransaction> {
     let backend = store.connection.get_database_backend();
     let tx = db!(store
         .connection
@@ -39,7 +42,12 @@ pub(super) async fn begin(store: &Store) -> ItemResult<DatabaseTransaction> {
                 .then_some(sea_orm::IsolationLevel::ReadCommitted),
             ..Default::default()
         }))?;
-    // This must precede every space/body lock, including recovery and projection.
+    Ok(tx)
+}
+pub(super) async fn begin(store: &Store) -> ItemResult<DatabaseTransaction> {
+    let tx = begin_transaction(store).await?;
+    // File-reference writers, recovery and projection retain the lifecycle fence
+    // before taking any space/Item/body lock, including new body initialization.
     if let Err(error) = crate::file_lifecycle::lock(&tx).await {
         let primary = match error {
             crate::file_lifecycle::LockError::MetadataRowCount => ItemError::Schema,
@@ -280,9 +288,7 @@ pub(super) async fn applied(
             .exec_without_returning(tx)
     )?;
     save(tx, row).await?;
-    crate::notify_changed(tx)
-        .await
-        .map_err(|_| ItemError::Database)
+    crate::notify_changed(tx).await.map_err(ItemError::from)
 }
 impl Store {
     pub(super) fn publish_items(&self, key: &ItemSpaceKey, values: Vec<Committed>) {

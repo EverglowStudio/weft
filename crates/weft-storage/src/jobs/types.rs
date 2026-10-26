@@ -244,12 +244,12 @@ pub enum JobError {
         cleanup: Arc<JobError>,
     },
     #[error("job database operation failed")]
-    Database(#[source] Arc<sea_orm::DbErr>),
+    Database(#[from] crate::DatabaseError),
 }
 
 impl From<sea_orm::DbErr> for JobError {
     fn from(error: sea_orm::DbErr) -> Self {
-        Self::Database(Arc::new(error))
+        Self::Database(error.into())
     }
 }
 

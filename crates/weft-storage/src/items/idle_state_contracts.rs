@@ -129,8 +129,14 @@ async fn errors_contract(store: &Store) {
         .connection()
         .execute(&Table::drop().table(space::Entity).to_owned()))
     .unwrap();
-    assert_eq!(store.item_recover(&key, 1).await, Err(ItemError::Database));
-    assert_eq!(store.item_state(&key).await, Err(ItemError::Database));
+    assert!(matches!(
+        store.item_recover(&key, 1).await,
+        Err(ItemError::Database(_))
+    ));
+    assert!(matches!(
+        store.item_state(&key).await,
+        Err(ItemError::Database(_))
+    ));
     assert_eq!(
         store.item_recover(&key, 0).await,
         Err(ItemError::InvalidPage)
@@ -143,7 +149,10 @@ async fn errors_contract(store: &Store) {
     );
 
     store.connection().close_by_ref().await.unwrap();
-    assert_eq!(store.item_recover(&key, 1).await, Err(ItemError::Database));
+    assert!(matches!(
+        store.item_recover(&key, 1).await,
+        Err(ItemError::Database(_))
+    ));
 }
 
 #[tokio::test]

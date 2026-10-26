@@ -580,7 +580,7 @@ async fn failed_sql_and_invalid_batches_do_not_publish_or_poison_cache() {
     let mutations = [create("d", ItemKind::Document), link("e", id(p), temp("d"))];
     assert!(matches!(
         s.item_mutate(&k, "failed", None, &mutations).await,
-        Err(ItemError::Database)
+        Err(ItemError::Database(_))
     ));
     s.connection()
         .execute(Table::rename().table(Alias::new("held_item_edge"), Alias::new("weft_item_edge")))

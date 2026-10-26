@@ -198,7 +198,7 @@ async fn row_count_and_database_failures_roll_back(url: &str) {
         .unwrap();
     assert!(matches!(
         lock_file_lifecycle(&broken).await,
-        Err(StoreError::Database)
+        Err(StoreError::Database(_))
     ));
     broken.rollback().await.unwrap();
     let retry = begin(&connection).await;

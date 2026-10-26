@@ -62,11 +62,12 @@ impl CatalogStore {
             })
             .await?;
         if let Err(error) = weft_storage::lock_file_lifecycle(&tx).await {
-            // The helper returns Schema or a sanitized Database error. Keep
-            // that storage classification without inventing a driver source.
+            // Preserve the helper's safe database cause without exposing raw SQL.
             let primary = match error {
-                weft_storage::StoreError::Schema => CatalogError::Schema,
-                _ => CatalogError::Item(weft_storage::items::ItemError::Database),
+                weft_storage::StoreError::Database(error) => {
+                    CatalogError::Item(weft_storage::items::ItemError::Database(error))
+                }
+                _ => CatalogError::Schema,
             };
             return sql::finish(tx, Err(primary)).await;
         }
@@ -901,7 +902,9 @@ mod file_lifecycle_contract {
             tokio::time::timeout(DEADLINE, catalog.begin())
                 .await
                 .unwrap(),
-            Err(CatalogError::Item(weft_storage::items::ItemError::Database))
+            Err(CatalogError::Item(
+                weft_storage::items::ItemError::Database(_)
+            ))
         ));
         // Use the same singleton pool after the failed owned transaction.
         store

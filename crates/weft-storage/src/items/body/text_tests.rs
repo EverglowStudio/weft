@@ -263,7 +263,7 @@ async fn document_text_large_candidate_sql_failure_rolls_back_and_reopens() {
         .snapshot;
     let page_before = store.item_body_page(&key, 0, 64).await.unwrap();
     let row_before = saved(&store, &key).await;
-    let tx = persistence::begin(&store).await.unwrap();
+    let tx = persistence::begin_transaction(&store).await.unwrap();
     let result: ItemResult<((), Option<Retained>)> = async {
         let mut row = lock_body(&tx, &key, false).await?.unwrap();
         let journal = Journal::load(&tx, &row).await?;
@@ -290,10 +290,10 @@ async fn document_text_large_candidate_sql_failure_rolls_back_and_reopens() {
         panic!("duplicate primary key unexpectedly succeeded")
     }
     .await;
-    assert_eq!(
+    assert!(matches!(
         store.finish_body(&key, tx, result).await,
-        Err(ItemError::Database)
-    );
+        Err(ItemError::Database(_))
+    ));
     assert_eq!(store.item_body_get(&key).await.unwrap(), before);
     assert_eq!(
         store.item_body_page(&key, 0, 64).await.unwrap(),

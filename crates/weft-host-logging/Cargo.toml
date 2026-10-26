@@ -20,6 +20,7 @@ tempfile = "3"
 futures.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
 sea-orm = { version = "=2.0.2", default-features = false, features = ["macros", "sqlx-sqlite", "runtime-tokio", "sqlite-use-returning-for-3_35"] }
+weft-storage = { path = "../weft-storage" }
 
 [target.'cfg(all(unix, not(target_arch = "wasm32")))'.dev-dependencies]
 weft-plugin-host = { path = "../weft-plugin-host" }

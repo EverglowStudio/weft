@@ -194,7 +194,7 @@ async fn rollback_does_not_publish_and_latest_position_is_atomic_with_raw_and_re
     let keys = create(&store, &space, "seed", 2).await;
     let before = store.item_body_changes(&space, None, 128).await.unwrap();
     let snapshot = store.item_body_get(&keys[1]).await.unwrap();
-    let tx = persistence::begin(&store).await.unwrap();
+    let tx = persistence::begin_transaction(&store).await.unwrap();
     let mut row = lock_body(&tx, &keys[1], false).await.unwrap().unwrap();
     row.selected = true;
     save(&tx, &row).await.unwrap();
@@ -224,7 +224,7 @@ async fn rollback_does_not_publish_and_latest_position_is_atomic_with_raw_and_re
 
 #[cfg(feature = "postgres")]
 async fn staged_edit(store: &Store, key: &ItemBodyKey, text: &str) -> DatabaseTransaction {
-    let tx = persistence::begin(store).await.unwrap();
+    let tx = persistence::begin_transaction(store).await.unwrap();
     lock_item(&tx, key).await.unwrap();
     let mut row = lock_body(&tx, key, false).await.unwrap().unwrap();
     let journal = Journal::load(&tx, &row).await.unwrap();

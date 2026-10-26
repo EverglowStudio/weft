@@ -451,7 +451,7 @@ async fn postgres_bootstrap_ddl_failure_rolls_back_new_external_table() {
     // The real bootstrap creates all Item tables and applies EXTERNAL before this index collision.
     assert!(matches!(
         Store::migrate(&url).await,
-        Err(StoreError::Database)
+        Err(StoreError::Database(_))
     ));
     assert_eq!(tables(&db).await, ["s18_schema_blocker"]);
     assert!(storage(&db, "weft_item_shard").await.is_empty());

@@ -136,7 +136,9 @@ impl Journal {
                 .ok_or(Error::Schema)?
                 .catalog_revision = Some(receipt.catalog_revision);
             save(&tx, row, &snapshot).await?;
-            weft_storage::notify_changed(&tx).await?;
+            weft_storage::notify_changed(&tx)
+                .await
+                .map_err(weft_storage::StoreError::from)?;
             #[cfg(test)]
             if self.faults.take(crate::fault::Fault::PublishSql) {
                 use sea_orm::{

@@ -114,7 +114,7 @@ impl RecoveryOffsets {
                 // typed error or the first missing part's normal short circuit.
                 destination
                     .rows
-                    .push(row.try_get("", "offset").map_err(|_| ItemError::Database));
+                    .push(row.try_get("", "offset").map_err(ItemError::from));
             }
             self.loaded = true;
         }

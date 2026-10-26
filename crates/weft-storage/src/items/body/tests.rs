@@ -351,7 +351,7 @@ async fn sql_failure_discards_candidate_and_rolls_back_raw_receipt_projection_ch
             .snapshot;
         let page = store.item_body_page(&key, 0, 64).await.unwrap();
         let saved_before = saved(&store, &key).await;
-        let tx = persistence::begin(&store).await.unwrap();
+        let tx = persistence::begin_transaction(&store).await.unwrap();
         let result: ItemResult<((), Option<Retained>)> = async {
             let mut row = lock_body(&tx, &key, false).await?.unwrap();
             let journal = Journal::load(&tx, &row).await?;
@@ -386,10 +386,10 @@ async fn sql_failure_discards_candidate_and_rolls_back_raw_receipt_projection_ch
             panic!("duplicate primary key unexpectedly succeeded")
         }
         .await;
-        assert_eq!(
+        assert!(matches!(
             store.finish_body(&key, tx, result).await,
-            Err(ItemError::Database)
-        );
+            Err(ItemError::Database(_))
+        ));
         assert_eq!(store.item_body_get(&key).await.unwrap(), before);
         assert_eq!(store.item_body_page(&key, 0, 64).await.unwrap(), page);
         assert_eq!(saved(&store, &key).await, saved_before);
@@ -435,10 +435,10 @@ async fn organization_and_all_new_bodies_rollback_when_body_sql_fails() {
             file: None,
         })
         .collect();
-    assert_eq!(
+    assert!(matches!(
         store.item_mutate(&space, "retry", None, &mutations).await,
-        Err(ItemError::Database)
-    );
+        Err(ItemError::Database(_))
+    ));
     assert_eq!(
         super::super::entities::space::Entity::find()
             .count(&store.connection)
@@ -673,6 +673,53 @@ async fn postgres_existing_bodies_do_not_lock_space_metadata_or_other_body() {
     .expect("unrelated body must not wait for space, metadata or another Item/body")
     .unwrap();
     assert!(written.receipt.durable);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        assert!(!b.item_body_select(&other, false).await.unwrap().selected);
+        let page = b.item_body_page(&other, 0, 64).await.unwrap();
+        assert_eq!(page.through, written.snapshot.state.head);
+        let imported = b
+            .item_body_import_many(
+                &other,
+                &[entry(
+                    &other,
+                    "independent-import",
+                    &page.entries.last().unwrap().bytes,
+                )],
+            )
+            .await
+            .unwrap();
+        assert!(!imported.receipts[0].duplicate);
+        assert_eq!(imported.state.head, page.through + 1);
+        let rebuilt = b.item_body_rebuild(&other).await.unwrap();
+        assert_eq!(rebuilt.state, imported.state);
+        assert_eq!(rebuilt.text, written.snapshot.text);
+        assert!(b.item_body_select(&other, true).await.unwrap().selected);
+
+        // Body-first replication may create a row before its Item is present.
+        // Neither creating that row nor rebuilding it needs the lifecycle fence.
+        let detached = ItemBodyKey {
+            space: other.space.clone(),
+            item_id: uuid::Uuid::new_v4().to_string(),
+        };
+        let source = LoroDoc::new();
+        let text = source
+            .get_map(root_name(&detached).unwrap())
+            .insert_container("text", LoroText::new())
+            .unwrap();
+        text.insert(0, "body before Item").unwrap();
+        let raw = source.export(ExportMode::all_updates()).unwrap();
+        let imported = b
+            .item_body_import_many(&detached, &[entry(&detached, "detached", &raw)])
+            .await
+            .unwrap();
+        assert!(imported.receipts[0].durable);
+        assert!(!imported.receipts[0].duplicate);
+        let rebuilt = b.item_body_rebuild(&detached).await.unwrap();
+        assert_eq!(rebuilt.state, imported.state);
+        assert_eq!(rebuilt.text.as_deref(), Some("body before Item"));
+    })
+    .await
+    .expect("body selection, paging, import and rebuild must not wait for unrelated locks");
     held.rollback().await.unwrap();
     a.close().await.unwrap();
     b.close().await.unwrap();

@@ -143,7 +143,10 @@ impl Store {
                 // An empty space still has an identity. Otherwise empty -> first
                 // push -> database replacement -> empty can look like the same
                 // cursor if no discovery poll observed the intervening clock.
-                let owner = self.identity().await.map_err(|_| ItemError::Database)?;
+                let owner = self.identity().await.map_err(|error| match error {
+                    crate::StoreError::Database(error) => ItemError::Database(error),
+                    _ => ItemError::Schema,
+                })?;
                 let mut hash = blake3::Hasher::new_derive_key("weft.item.body.empty-index.v1");
                 for part in [&owner, &space.app_id, &space.workspace_id] {
                     hash.update(&(part.len() as u64).to_be_bytes());

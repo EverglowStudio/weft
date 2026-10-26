@@ -4681,6 +4681,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "weft-plugin-host",
+ "weft-storage",
 ]
 
 [[package]]

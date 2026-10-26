@@ -54,7 +54,7 @@ where
         if result.1 {
             weft_storage::notify_changed(&tx)
                 .await
-                .map_err(crate::service::storage_error)?;
+                .map_err(|error| crate::service::storage_error(error.into()))?;
         }
         Ok(result)
     }

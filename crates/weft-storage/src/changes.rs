@@ -1,7 +1,7 @@
 //! PostgreSQL commit notifications only invalidate snapshots; data is still read through SeaORM.
 //! SQLite is written by the sole Owner, with no idle polling or extra notification connection.
 
-use crate::StoreError;
+use crate::{DatabaseError, StoreError};
 
 #[cfg(all(feature = "postgres", not(target_arch = "wasm32")))]
 use sea_orm::sqlx::{PgPool, postgres::PgListener};
@@ -66,9 +66,9 @@ impl Changes {
             match listener.try_recv().await {
                 // eager_reconnect resubscribes before returning None, avoiding a gap between the snapshot and LISTEN.
                 Ok(_) => return Ok(()),
-                Err(_) => {
+                Err(error) => {
                     pg.listener = None;
-                    return Err(StoreError::Database);
+                    return Err(listener_error(error));
                 }
             }
         }
@@ -80,18 +80,22 @@ impl Changes {
 async fn listen(pool: &PgPool) -> Result<PgListener, StoreError> {
     let mut listener = PgListener::connect_with(pool)
         .await
-        .map_err(|_| StoreError::Database)?;
+        .map_err(listener_error)?;
     listener.eager_reconnect(true);
-    listener
-        .listen(CHANNEL)
-        .await
-        .map_err(|_| StoreError::Database)?;
+    listener.listen(CHANNEL).await.map_err(listener_error)?;
     Ok(listener)
+}
+
+#[cfg(all(feature = "postgres", not(target_arch = "wasm32")))]
+fn listener_error(error: sea_orm::SqlxError) -> StoreError {
+    sea_orm::DbErr::Conn(sea_orm::RuntimeErr::SqlxError(std::sync::Arc::new(error))).into()
 }
 
 /// Notify through the caller's transaction; PostgreSQL publishes only on commit.
 /// SQLite uses its sole database actor's local notifications.
-pub async fn notify_changed(connection: &impl sea_orm::ConnectionTrait) -> Result<(), StoreError> {
+pub async fn notify_changed(
+    connection: &impl sea_orm::ConnectionTrait,
+) -> Result<(), DatabaseError> {
     #[cfg(all(feature = "postgres", not(target_arch = "wasm32")))]
     if connection.get_database_backend() == sea_orm::DbBackend::Postgres {
         use sea_orm::sea_query::{Alias, Expr, Func, Query};

@@ -278,14 +278,14 @@ async fn missing_part_short_circuits_a_later_offset_decode_error() {
             .unwrap()
             .is_none()
     );
-    assert_eq!(
+    assert!(matches!(
         offsets(&tx, &key, &m.batch_id, &m.parts[1]).await,
-        Err(ItemError::Database)
-    );
-    assert_eq!(
+        Err(ItemError::Database(_))
+    ));
+    assert!(matches!(
         facts.missing(&tx, &key, &m.batch_id, &m.parts[1]).await,
-        Err(ItemError::Database)
-    );
+        Err(ItemError::Database(_))
+    ));
     db!(tx.rollback()).unwrap();
     store.close().await.unwrap();
 }

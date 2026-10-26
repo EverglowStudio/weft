@@ -666,10 +666,10 @@ async fn projection_and_closed_pool_errors_keep_their_original_types() {
             item_id: uuid::Uuid::new_v4().to_string(),
         },
     ] {
-        assert_eq!(
+        assert!(matches!(
             store.item_children_window(&space(), &anchor, 64).await,
-            Err(ItemError::Database)
-        );
+            Err(ItemError::Database(_))
+        ));
     }
     store.close().await.unwrap();
 }

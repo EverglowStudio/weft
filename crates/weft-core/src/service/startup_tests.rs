@@ -82,7 +82,7 @@ async fn identity_query_failure_waits_for_the_actual_sqlite_checkout_to_close() 
         .err()
         .expect("a closed pool cannot provide the initial identity");
     assert_eq!(error.code, crate::ErrorCode::Unavailable);
-    assert_eq!(error.message, Some(StoreError::Database.to_string()));
+    assert_eq!(error.message, Some("database operation failed".to_owned()));
     assert!(pool.is_closed());
     assert_eq!(pool.size(), 0);
 }
@@ -117,7 +117,7 @@ async fn postgres_changes_and_identity_failures_drain_before_start_returns() {
         .err()
         .expect("a closed pool cannot acquire a notification listener");
     assert_eq!(error.code, crate::ErrorCode::Unavailable);
-    assert_eq!(error.message, Some(StoreError::Database.to_string()));
+    assert_eq!(error.message, Some("database operation failed".to_owned()));
     assert!(pool.is_closed());
     assert_eq!(pool.size(), 0);
 
