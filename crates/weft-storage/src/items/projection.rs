@@ -8,6 +8,7 @@ use super::{
 use crate::repository::db;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, IntoActiveModel, QueryFilter,
+    QuerySelect,
     sea_query::{Cond, OnConflict},
 };
 use std::collections::BTreeSet;
@@ -73,6 +74,7 @@ pub(super) async fn project(
                     key,
                     "item",
                     &value.summary.id,
+                    old.is_some(),
                     &value.summary.types,
                     &value.properties,
                 )
@@ -261,6 +263,9 @@ pub(super) async fn project(
                         key.workspace_id.clone(),
                         endpoint.clone()
                     ))
+                    .select_only()
+                    .column(item::Column::ItemId)
+                    .into_tuple::<String>()
                     .one(tx))?
                     .is_none()
                     {
@@ -278,8 +283,16 @@ pub(super) async fn project(
                         .relation_sources
                         .insert((old.relation.clone(), old.parent_id.clone()));
                 }
-                super::graph_index::project(tx, key, "edge", &public_id, &types, &property_values)
-                    .await?;
+                super::graph_index::project(
+                    tx,
+                    key,
+                    "edge",
+                    &public_id,
+                    old.is_some(),
+                    &types,
+                    &property_values,
+                )
+                .await?;
                 let types = serde_json::to_string(&types).map_err(|_| ItemError::Schema)?;
                 row.edge_count +=
                     i64::from(record.alive) - i64::from(old.as_ref().is_some_and(|v| v.alive));

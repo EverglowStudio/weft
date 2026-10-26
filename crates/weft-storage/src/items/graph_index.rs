@@ -135,12 +135,14 @@ pub(super) async fn clear(tx: &DatabaseTransaction, key: &ItemSpaceKey) -> ItemR
     Ok(())
 }
 
-/// Replace one owner's search state in the same transaction as its canonical projection.
+/// Project one owner's search state in the same transaction as its canonical projection.
+/// Skip deletion only when the canonical owner is known to be new.
 pub(super) async fn project(
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,
     owner_kind: &str,
     owner_id: &str,
+    replace_existing: bool,
     types: &[String],
     properties: &ItemProperties,
 ) -> ItemResult<()> {
@@ -153,15 +155,17 @@ pub(super) async fn project(
     for (name, value) in properties {
         collect(&mut vec![name.clone()], value, &mut rows)?;
     }
-    for table in ["weft_item_type", "weft_item_property"] {
-        let delete = Query::delete()
-            .from_table(Alias::new(table))
-            .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
-            .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
-            .and_where(Expr::col(Alias::new("owner_kind")).eq(owner_kind))
-            .and_where(Expr::col(Alias::new("owner_id")).eq(owner_id))
-            .to_owned();
-        db!(tx.execute(&delete))?;
+    if replace_existing {
+        for table in ["weft_item_type", "weft_item_property"] {
+            let delete = Query::delete()
+                .from_table(Alias::new(table))
+                .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
+                .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
+                .and_where(Expr::col(Alias::new("owner_kind")).eq(owner_kind))
+                .and_where(Expr::col(Alias::new("owner_id")).eq(owner_id))
+                .to_owned();
+            db!(tx.execute(&delete))?;
+        }
     }
     if !types.is_empty() {
         let mut insert = Query::insert();
