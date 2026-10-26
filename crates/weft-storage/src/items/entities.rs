@@ -1,7 +1,7 @@
 //! Shard journals and incremental projections. Body headers precede large payload columns.
 pub(super) mod space {
     use sea_orm::entity::prelude::*;
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[derive(Clone, Debug, PartialEq, Eq, sea_orm_macros::DeriveEntityModel)]
     #[sea_orm(table_name = "weft_item_space")]
     pub struct Model {
         #[sea_orm(primary_key, auto_increment = false)]
@@ -30,7 +30,7 @@ pub(super) mod space {
 
 pub(super) mod shard {
     use sea_orm::entity::prelude::*;
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[derive(Clone, Debug, PartialEq, Eq, sea_orm_macros::DeriveEntityModel)]
     #[sea_orm(table_name = "weft_item_shard")]
     pub struct Model {
         #[sea_orm(primary_key, auto_increment = false)]
@@ -55,7 +55,7 @@ pub(super) mod shard {
 
 pub(super) mod operation {
     use sea_orm::entity::prelude::*;
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[derive(Clone, Debug, PartialEq, Eq, sea_orm_macros::DeriveEntityModel)]
     #[sea_orm(table_name = "weft_item_operation")]
     pub struct Model {
         #[sea_orm(primary_key, auto_increment = false)]
@@ -83,7 +83,7 @@ pub(super) mod operation {
 
 pub(super) mod chunk {
     use sea_orm::entity::prelude::*;
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[derive(Clone, Debug, PartialEq, Eq, sea_orm_macros::DeriveEntityModel)]
     #[sea_orm(table_name = "weft_item_fragment_chunk")]
     pub struct Model {
         #[sea_orm(primary_key, auto_increment = false)]
@@ -107,7 +107,7 @@ pub(super) mod chunk {
 
 pub(super) mod item {
     use sea_orm::entity::prelude::*;
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[derive(Clone, Debug, PartialEq, Eq, sea_orm_macros::DeriveEntityModel)]
     #[sea_orm(table_name = "weft_item")]
     pub struct Model {
         #[sea_orm(primary_key, auto_increment = false)]
@@ -141,7 +141,7 @@ pub(super) mod item {
 
 pub(super) mod edge {
     use sea_orm::entity::prelude::*;
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[derive(Clone, Debug, PartialEq, Eq, sea_orm_macros::DeriveEntityModel)]
     #[sea_orm(table_name = "weft_item_edge")]
     pub struct Model {
         #[sea_orm(primary_key, auto_increment = false)]
@@ -176,7 +176,7 @@ pub(super) mod edge {
 
 pub(super) mod local_file {
     use sea_orm::entity::prelude::*;
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[derive(Clone, Debug, PartialEq, Eq, sea_orm_macros::DeriveEntityModel)]
     #[sea_orm(table_name = "weft_item_local_file")]
     pub struct Model {
         #[sea_orm(primary_key, auto_increment = false)]
@@ -198,7 +198,7 @@ pub(super) mod local_file {
 
 pub(super) mod body_state {
     use sea_orm::entity::prelude::*;
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[derive(Clone, Debug, PartialEq, Eq, sea_orm_macros::DeriveEntityModel)]
     #[sea_orm(table_name = "weft_item_body_state")]
     pub struct Model {
         #[sea_orm(primary_key, auto_increment = false)]
@@ -236,7 +236,7 @@ pub(super) mod body_state {
 
 pub(super) mod body_update {
     use sea_orm::entity::prelude::*;
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[derive(Clone, Debug, PartialEq, Eq, sea_orm_macros::DeriveEntityModel)]
     #[sea_orm(table_name = "weft_item_body_update")]
     pub struct Model {
         #[sea_orm(primary_key, auto_increment = false)]
@@ -265,7 +265,7 @@ pub(super) mod body_update {
 /// A transactional publication clock, independent of organization locks and Loro.
 pub(super) mod body_clock {
     use sea_orm::entity::prelude::*;
-    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[derive(Clone, Debug, PartialEq, Eq, sea_orm_macros::DeriveEntityModel)]
     #[sea_orm(table_name = "weft_item_body_clock")]
     pub struct Model {
         #[sea_orm(primary_key, auto_increment = false)]

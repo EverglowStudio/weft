@@ -18,6 +18,8 @@ fractional_index = { package = "loro_fractional_index", path = "../../loro/crate
 unicode-normalization = "0.1"
 serde.workspace = true
 serde_json = { version = "1", features = ["float_roundtrip"] }
+# The derive API must match both native and sync runtimes in consumer workspaces.
+sea-orm-macros = { version = "=2.0.2", default-features = false }
 uuid = { version = "1", features = ["v4", "js"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

@@ -4872,6 +4872,7 @@ dependencies = [
  "loro",
  "loro_fractional_index",
  "sea-orm",
+ "sea-orm-macros",
  "sea-orm-sync",
  "serde",
  "serde_json",
