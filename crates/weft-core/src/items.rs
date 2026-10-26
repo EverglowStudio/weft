@@ -52,8 +52,24 @@ pub struct GetItem {
 #[derive(Clone, Debug)]
 pub struct ListItems {
     pub space: ItemSpaceKey,
-    /// None lists roots. Parents always requires an item ID.
+    /// The directory view excludes ordinary Metadata and follows DIRECTORY_RELATION.
+    /// None lists roots in this view. Parents always requires an item ID.
     pub item_id: Option<String>,
+    pub after: String,
+    pub limit: u32,
+}
+/// A graph query whose type, relation and property filters run before pagination.
+#[derive(Clone, Debug)]
+pub struct QueryItems {
+    pub space: ItemSpaceKey,
+    pub query: ItemQuery,
+    pub after: String,
+    pub limit: u32,
+}
+/// Bounded semantic issues retained after concurrent metadata replication.
+#[derive(Clone, Debug)]
+pub struct PageItemSchemaIssues {
+    pub space: ItemSpaceKey,
     pub after: String,
     pub limit: u32,
 }
@@ -82,9 +98,8 @@ pub struct SelectItemFile {
 pub(crate) fn error(value: ItemError) -> ConnectError {
     use ItemError::*;
     let mapped = match value {
-        InvalidKey | InvalidMutation | InvalidVersion | InvalidBatch | InvalidPage => {
-            ConnectError::invalid_argument(value.to_string())
-        }
+        InvalidKey | InvalidMutation | InvalidVersion | InvalidBatch | InvalidPage
+        | SchemaViolation => ConnectError::invalid_argument(value.to_string()),
         NotFound => ConnectError::not_found(value.to_string()),
         Conflict | StaleVersion => ConnectError::aborted(value.to_string()),
         Capacity => ConnectError::resource_exhausted(value.to_string()),
@@ -222,6 +237,36 @@ impl ItemAccess {
         })
         .await
     }
+    pub(crate) async fn item_query(&self, request: QueryItems) -> Result<ItemList, ConnectError> {
+        self.submit(false, move |store| {
+            Box::pin(async move {
+                store
+                    .item_query(
+                        &request.space,
+                        &request.query,
+                        &request.after,
+                        request.limit,
+                    )
+                    .await
+                    .map_err(error)
+            })
+        })
+        .await
+    }
+    pub(crate) async fn item_schema_issues(
+        &self,
+        request: PageItemSchemaIssues,
+    ) -> Result<ItemSchemaIssueList, ConnectError> {
+        self.submit(false, move |store| {
+            Box::pin(async move {
+                store
+                    .item_schema_issues(&request.space, &request.after, request.limit)
+                    .await
+                    .map_err(error)
+            })
+        })
+        .await
+    }
     pub(crate) async fn item_children_window(
         &self,
         request: ChildrenWindow,
@@ -328,6 +373,12 @@ impl Owner {
     owner_method!(item_get, GetItem, Item);
     owner_method!(item_snapshot, GetItem, ItemSnapshot);
     owner_method!(item_children, ListItems, ItemList);
+    owner_method!(item_query, QueryItems, ItemList);
+    owner_method!(
+        item_schema_issues,
+        PageItemSchemaIssues,
+        ItemSchemaIssueList
+    );
     owner_method!(item_children_window, ChildrenWindow, ItemList);
     owner_method!(item_parents, ListItems, ItemList);
     owner_method!(item_state, ItemSpaceKey, ItemSpaceState);
@@ -457,6 +508,14 @@ impl Client {
         ItemList,
         children_with_options,
         list
+    );
+    client_method!(item_query, QueryItems, ItemList, query_with_options, query);
+    client_method!(
+        item_schema_issues,
+        PageItemSchemaIssues,
+        ItemSchemaIssueList,
+        schema_issues_with_options,
+        schema_issues
     );
     client_method!(
         item_children_window,
@@ -723,6 +782,13 @@ impl pb::ItemService for Handler {
     handler_method!(get, pb::ItemKey, pb::Item, item_get);
     handler_method!(snapshot, pb::ItemKey, pb::ItemSnapshot, item_snapshot);
     handler_method!(children, pb::ListRequest, pb::ItemList, item_children);
+    handler_method!(query, pb::QueryRequest, pb::ItemList, item_query);
+    handler_method!(
+        schema_issues,
+        pb::SchemaIssuesRequest,
+        pb::SchemaIssueList,
+        item_schema_issues
+    );
     handler_method!(
         children_window,
         pb::ChildrenWindowRequest,

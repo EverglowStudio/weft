@@ -7,7 +7,7 @@ use std::time::Duration;
 use weft_storage::{
     Store, StoreError,
     items::{
-        ItemError, ItemFile, ItemKind, ItemMutation, ItemRef, ItemSpaceKey, LocalFileFact,
+        ItemContentKind, ItemError, ItemFile, ItemMutation, ItemRef, ItemSpaceKey, LocalFileFact,
         LocalFileStatus,
     },
     jobs::{JobError, JobStore},
@@ -218,7 +218,8 @@ fn space() -> ItemSpaceKey {
 fn create() -> ItemMutation {
     ItemMutation::Create {
         temp_id: "file".into(),
-        kind: ItemKind::File,
+        kind: ItemContentKind::File,
+        types: vec![],
         title: "fenced".into(),
         properties: Default::default(),
         file: Some(ItemFile {

@@ -15,10 +15,11 @@ async fn create(
                 .map(|i| ItemMutation::Create {
                     temp_id: i.to_string(),
                     kind: if i % 2 == 0 {
-                        ItemKind::Message
+                        ItemContentKind::Structured
                     } else {
-                        ItemKind::Document
+                        ItemContentKind::Text
                     },
+                    types: vec![],
                     title: i.to_string(),
                     properties: Default::default(),
                     file: None,

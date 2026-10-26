@@ -46,7 +46,8 @@ fn mutations(batch: usize) -> Vec<ItemMutation> {
             let content = format!("shard-file-{index:04}");
             let mutation = ItemMutation::Create {
                 temp_id: format!("file-{index:04}"),
-                kind: ItemKind::File,
+                kind: ItemContentKind::File,
+                types: vec![],
                 title,
                 properties,
                 file: Some(ItemFile {
@@ -170,6 +171,7 @@ async fn assert_items_and_duplicates(
             let ItemMutation::Create {
                 temp_id,
                 kind,
+                types,
                 title,
                 properties,
                 file,
@@ -183,6 +185,7 @@ async fn assert_items_and_duplicates(
                 summary: ItemSummary {
                     id: id.clone(),
                     kind,
+                    types,
                     title,
                     file,
                     alive: true,

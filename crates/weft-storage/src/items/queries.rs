@@ -119,14 +119,14 @@ fn file(
         _ => Err(ItemError::Schema),
     }
 }
-fn summary(row: &QueryResult) -> ItemResult<ItemSummary> {
+pub(super) fn summary(row: &QueryResult) -> ItemResult<ItemSummary> {
     let kind = crdt::parse_kind(&row.try_get::<String>("", "kind")?)?;
     let file = file(
         row.try_get("", "file_hash")?,
         row.try_get("", "file_size")?,
         row.try_get("", "media_type")?,
     )?;
-    if (kind == ItemKind::File) != file.is_some() {
+    if (kind == ItemContentKind::File) != file.is_some() {
         return Err(ItemError::Schema);
     }
     let title = row.try_get::<String>("", "title")?;
@@ -134,6 +134,7 @@ fn summary(row: &QueryResult) -> ItemResult<ItemSummary> {
     Ok(ItemSummary {
         id: row.try_get("", "item_id")?,
         kind,
+        types: projected_types(&row.try_get::<String>("", "types")?)?,
         title,
         file,
         alive: row.try_get("", "alive")?,
@@ -141,7 +142,7 @@ fn summary(row: &QueryResult) -> ItemResult<ItemSummary> {
 }
 
 // A root has no alive incoming edge whose canonical parent is alive.
-fn root_visible(alias: &str) -> SimpleExpr {
+fn root_visible(alias: &str, relation: &str) -> SimpleExpr {
     let incoming = Query::select()
         .expr(Expr::val(1))
         .from_as(Alias::new("weft_item_edge"), Alias::new("e"))
@@ -149,6 +150,7 @@ fn root_visible(alias: &str) -> SimpleExpr {
         .and_where(eq_col("e", "workspace_id", alias, "workspace_id"))
         .and_where(eq_col("e", "child_id", alias, "item_id"))
         .and_where(col("e", "alive").eq(true))
+        .and_where(col("e", "relation").eq(relation))
         .join_as(
             JoinType::InnerJoin,
             Alias::new("weft_item"),
@@ -170,12 +172,58 @@ fn list_query(
     anchor: Option<&str>,
     limit: u32,
 ) -> SelectStatement {
-    let ordered = direction == "children" && anchor.is_some();
+    let scope = match (direction, anchor) {
+        ("parents", Some(child)) => ItemQueryScope::Parents {
+            child: child.to_owned(),
+            relation: DIRECTORY_RELATION.to_owned(),
+        },
+        (_, Some(parent)) => ItemQueryScope::Children {
+            parent: parent.to_owned(),
+            relation: DIRECTORY_RELATION.to_owned(),
+        },
+        (_, None) => ItemQueryScope::Roots {
+            relation: DIRECTORY_RELATION.to_owned(),
+        },
+    };
+    let mut query = select_query(key, &scope, limit);
+    query.and_where(directory_visible("i"));
+    query
+}
+
+fn directory_visible(alias: &str) -> SimpleExpr {
+    let typed = Query::select()
+        .expr(Expr::val(1))
+        .from_as(Alias::new("weft_item_type"), Alias::new("dt"))
+        .and_where(eq_col("dt", "app_id", alias, "app_id"))
+        .and_where(eq_col("dt", "workspace_id", alias, "workspace_id"))
+        .and_where(col("dt", "owner_kind").eq("item"))
+        .and_where(eq_col("dt", "owner_id", alias, "item_id"))
+        .and_where(col("dt", "type_id").eq(DIRECTORY_TYPE))
+        .to_owned();
+    col(alias, "kind").ne("metadata").or(Expr::exists(typed))
+}
+
+pub(super) fn select_query(
+    key: &ItemSpaceKey,
+    scope: &ItemQueryScope,
+    limit: u32,
+) -> SelectStatement {
+    let ordered = matches!(scope, ItemQueryScope::Children { .. });
+    let neighbor = match scope {
+        ItemQueryScope::Children { parent, relation } => {
+            Some((parent, relation, "parent_id", "child_id"))
+        }
+        ItemQueryScope::Parents { child, relation } => {
+            Some((child, relation, "child_id", "parent_id"))
+        }
+        _ => None,
+    };
     let mut query = Query::select();
-    // Explicit columns guarantee that directory reads never fetch body/properties or a CRDT checkpoint.
+    // Explicit columns exclude Item properties, bodies and CRDT checkpoints from listings.
     for column in [
         "item_id",
         "kind",
+        "types",
         "title",
         "file_hash",
         "file_size",
@@ -190,12 +238,7 @@ fn list_query(
         .and_where(col("i", "workspace_id").eq(&key.workspace_id))
         .and_where(col("i", "alive").eq(true))
         .limit(u64::from(limit) + 1);
-    if let Some(anchor) = anchor {
-        let (anchor_column, neighbor_column) = if direction == "parents" {
-            ("child_id", "parent_id")
-        } else {
-            ("parent_id", "child_id")
-        };
+    if let Some((anchor, relation, anchor_column, neighbor_column)) = neighbor {
         query
             .join_as(
                 JoinType::InnerJoin,
@@ -206,7 +249,8 @@ fn list_query(
                     .add(eq_col("e", "workspace_id", "i", "workspace_id"))
                     .add(eq_col("e", neighbor_column, "i", "item_id")),
             )
-            .and_where(col("e", anchor_column).eq(anchor))
+            .and_where(col("e", anchor_column).eq(anchor.as_str()))
+            .and_where(col("e", "relation").eq(relation.as_str()))
             .and_where(col("e", "alive").eq(true))
             .join_as(
                 JoinType::InnerJoin,
@@ -230,6 +274,8 @@ fn list_query(
             "edge_id",
             "parent_id",
             "child_id",
+            "relation",
+            "types",
             "name",
             "properties",
             "position",
@@ -237,9 +283,10 @@ fn list_query(
             query.expr_as(col("e", column), Alias::new(format!("edge_{column}")));
         }
     } else {
-        query
-            .and_where(root_visible("i"))
-            .order_by((Alias::new("i"), Alias::new("item_id")), Order::Asc);
+        if let ItemQueryScope::Roots { relation } = scope {
+            query.and_where(root_visible("i", relation));
+        }
+        query.order_by((Alias::new("i"), Alias::new("item_id")), Order::Asc);
     }
     query
 }
@@ -269,20 +316,7 @@ fn decode_list(
             } else {
                 encode_cursor(key, direction, anchor, &id)?
             };
-            let properties: ItemProperties =
-                serde_json::from_str(&row.try_get::<String>("", "edge_properties")?)
-                    .map_err(|_| ItemError::Schema)?;
-            crdt::properties_json(&properties)?;
-            Some(ItemEdge {
-                id,
-                parent: row.try_get("", "edge_parent_id")?,
-                child: row.try_get("", "edge_child_id")?,
-                name: row.try_get("", "edge_name")?,
-                position,
-                alive: true,
-                visible: true,
-                properties,
-            })
+            Some(edge_value(&row)?)
         } else {
             through = encode_cursor(key, direction, anchor, &item.id)?;
             None
@@ -294,6 +328,40 @@ fn decode_list(
         through,
         has_more,
     })
+}
+
+/// Decode only the edge columns selected by the shared listing query.
+pub(super) fn edge_value(row: &QueryResult) -> ItemResult<ItemEdge> {
+    let properties: ItemProperties =
+        serde_json::from_str(&row.try_get::<String>("", "edge_properties")?)
+            .map_err(|_| ItemError::Schema)?;
+    crdt::properties_json(&properties)?;
+    let relation: String = row.try_get("", "edge_relation")?;
+    if crdt::identifier(&relation).map_err(|_| ItemError::Schema)? != relation {
+        return Err(ItemError::Schema);
+    }
+    Ok(ItemEdge {
+        id: row.try_get("", "edge_edge_id")?,
+        parent: row.try_get("", "edge_parent_id")?,
+        child: row.try_get("", "edge_child_id")?,
+        relation,
+        types: projected_types(&row.try_get::<String>("", "edge_types")?)?,
+        name: row.try_get("", "edge_name")?,
+        position: loro::GraphPosition::try_from_bytes(row.try_get("", "edge_position")?)
+            .map_err(|_| ItemError::Schema)?
+            .to_string(),
+        alive: true,
+        visible: true,
+        properties,
+    })
+}
+
+fn projected_types(json: &str) -> ItemResult<Vec<String>> {
+    let values: Vec<String> = serde_json::from_str(json).map_err(|_| ItemError::Schema)?;
+    if crdt::normalize_types(&values).map_err(|_| ItemError::Schema)? != values {
+        return Err(ItemError::Schema);
+    }
+    Ok(values)
 }
 
 impl Store {
@@ -353,6 +421,7 @@ impl Store {
             "native_id",
             "created_by",
             "kind",
+            "types",
             "title",
             "properties",
             "body_ref",
@@ -854,7 +923,9 @@ pub(super) fn local_state(row: local_file::Model) -> ItemResult<LocalFileState> 
 pub(super) fn item_value(row: item::Model) -> ItemResult<Item> {
     let kind = crdt::parse_kind(&row.kind)?;
     let file = file(row.file_hash, row.file_size, row.media_type)?;
-    if (kind == ItemKind::File) != file.is_some() || kind.has_body() != row.body_ref.is_some() {
+    if (kind == ItemContentKind::File) != file.is_some()
+        || kind.has_body() != row.body_ref.is_some()
+    {
         return Err(ItemError::Schema);
     }
     crdt::validate_text(&row.title, MAX_ITEM_TITLE_BYTES)?;
@@ -868,6 +939,7 @@ pub(super) fn item_value(row: item::Model) -> ItemResult<Item> {
         summary: ItemSummary {
             id: row.item_id,
             kind,
+            types: projected_types(&row.types)?,
             title: row.title,
             file,
             alive: row.alive,

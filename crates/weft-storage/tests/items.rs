@@ -11,13 +11,18 @@ fn key() -> ItemSpaceKey {
         workspace_id: "items-test".into(),
     }
 }
-fn create(temp: &str, kind: ItemKind) -> ItemMutation {
+fn create(temp: &str, kind: ItemContentKind) -> ItemMutation {
     ItemMutation::Create {
         temp_id: temp.into(),
         kind,
+        types: if kind == ItemContentKind::Metadata {
+            vec![DIRECTORY_TYPE.into()]
+        } else {
+            vec![]
+        },
         title: temp.into(),
         properties: BTreeMap::new(),
-        file: (kind == ItemKind::File).then(|| ItemFile {
+        file: (kind == ItemContentKind::File).then(|| ItemFile {
             hash: "a".repeat(64),
             size: 7,
             media_type: "text/plain".into(),
@@ -26,6 +31,8 @@ fn create(temp: &str, kind: ItemKind) -> ItemMutation {
 }
 fn link(temp: &str, parent: ItemRef, child: ItemRef) -> ItemMutation {
     ItemMutation::Link {
+        relation: DIRECTORY_RELATION.into(),
+        types: vec![],
         name: temp.into(),
         order: ItemOrderTarget::End,
         temp_id: temp.into(),
@@ -96,7 +103,12 @@ async fn property_removal_and_json_null_conflict_under_the_same_command_id() {
     let store = memory().await;
     let key = key();
     let created = store
-        .item_mutate(&key, "seed", None, &[create("item", ItemKind::Folder)])
+        .item_mutate(
+            &key,
+            "seed",
+            None,
+            &[create("item", ItemContentKind::Metadata)],
+        )
         .await
         .unwrap();
     let item_id = &created.created_items["item"];
@@ -171,9 +183,9 @@ async fn batch_directory_identity_multigraph_and_keyset() {
     let s = memory().await;
     let k = key();
     let mutations = vec![
-        create("a", ItemKind::Folder),
-        create("b", ItemKind::Folder),
-        create("doc", ItemKind::Document),
+        create("a", ItemContentKind::Metadata),
+        create("b", ItemContentKind::Metadata),
+        create("doc", ItemContentKind::Text),
         link("first", temp("a"), temp("doc")),
         link("parallel", temp("a"), temp("doc")),
         link("other-parent", temp("b"), temp("doc")),
@@ -261,8 +273,8 @@ async fn metadata_deletion_restore_and_properties_are_projected() {
             "create",
             None,
             &[
-                create("p", ItemKind::Folder),
-                create("d", ItemKind::Document),
+                create("p", ItemContentKind::Metadata),
+                create("d", ItemContentKind::Text),
                 link("e", temp("p"), temp("d")),
             ],
         )
@@ -380,7 +392,7 @@ async fn pending_survives_checkpoint_reopen_and_rebuild() {
     let source = memory().await;
     let k = key();
     let first = source
-        .item_mutate(&k, "first", None, &[create("d", ItemKind::Document)])
+        .item_mutate(&k, "first", None, &[create("d", ItemContentKind::Text)])
         .await
         .unwrap();
     let d = &first.created_items["d"];
@@ -412,7 +424,7 @@ async fn pending_survives_checkpoint_reopen_and_rebuild() {
                 &k,
                 &format!("local-{n}"),
                 None,
-                &[create("local", ItemKind::Folder)],
+                &[create("local", ItemContentKind::Metadata)],
             )
             .await
             .unwrap();
@@ -451,7 +463,7 @@ async fn concurrent_per_key_properties_converge() {
     let b = memory().await;
     let k = key();
     let first = a
-        .item_mutate(&k, "seed", None, &[create("d", ItemKind::Document)])
+        .item_mutate(&k, "seed", None, &[create("d", ItemContentKind::Text)])
         .await
         .unwrap();
     let d = &first.created_items["d"];
@@ -500,9 +512,9 @@ async fn concurrent_delete_hides_all_parents_and_observed_restore_keeps_identity
             "seed",
             None,
             &[
-                create("a", ItemKind::Folder),
-                create("b", ItemKind::Folder),
-                create("d", ItemKind::Document),
+                create("a", ItemContentKind::Metadata),
+                create("b", ItemContentKind::Metadata),
+                create("d", ItemContentKind::Text),
                 link("left", temp("a"), temp("d")),
                 link("right", temp("b"), temp("d")),
             ],
@@ -569,7 +581,7 @@ async fn failed_sql_and_invalid_batches_do_not_publish_or_poison_cache() {
     let s = memory().await;
     let k = key();
     let before = s
-        .item_mutate(&k, "seed", None, &[create("p", ItemKind::Folder)])
+        .item_mutate(&k, "seed", None, &[create("p", ItemContentKind::Metadata)])
         .await
         .unwrap();
     let p = &before.created_items["p"];
@@ -577,7 +589,10 @@ async fn failed_sql_and_invalid_batches_do_not_publish_or_poison_cache() {
         .execute(Table::rename().table(Alias::new("weft_item_edge"), Alias::new("held_item_edge")))
         .await
         .unwrap();
-    let mutations = [create("d", ItemKind::Document), link("e", id(p), temp("d"))];
+    let mutations = [
+        create("d", ItemContentKind::Text),
+        link("e", id(p), temp("d")),
+    ];
     assert!(matches!(
         s.item_mutate(&k, "failed", None, &mutations).await,
         Err(ItemError::Database(_))
@@ -634,7 +649,10 @@ async fn local_selection_is_per_item_and_never_arrives_from_replication() {
             &k,
             "files",
             None,
-            &[create("x", ItemKind::File), create("y", ItemKind::File)],
+            &[
+                create("x", ItemContentKind::File),
+                create("y", ItemContentKind::File),
+            ],
         )
         .await
         .unwrap();
@@ -723,7 +741,10 @@ async fn local_selections_reopen_by_space_and_keyset() {
                 k,
                 "files",
                 None,
-                &[create("x", ItemKind::File), create("y", ItemKind::File)],
+                &[
+                    create("x", ItemContentKind::File),
+                    create("y", ItemContentKind::File),
+                ],
             )
             .await
             .unwrap();
@@ -823,7 +844,7 @@ async fn invalid_manifest_does_not_publish_and_identity_conflicts_remain_exact()
     let target = memory().await;
     let k = key();
     source
-        .item_mutate(&k, "seed", None, &[create("d", ItemKind::Document)])
+        .item_mutate(&k, "seed", None, &[create("d", ItemContentKind::Text)])
         .await
         .unwrap();
     let m = source
@@ -867,7 +888,7 @@ async fn postgres_shared_space_invalidates_other_owner_cache() {
         workspace_id: uuid::Uuid::new_v4().to_string(),
     };
     let seed = a
-        .item_mutate(&k, "seed", None, &[create("d", ItemKind::Document)])
+        .item_mutate(&k, "seed", None, &[create("d", ItemContentKind::Text)])
         .await
         .unwrap();
     let d = &seed.created_items["d"];
@@ -947,7 +968,7 @@ async fn postgres_item_and_local_file_changes_notify_other_owner_after_commit() 
         app_id: "items-notify".into(),
         workspace_id: uuid::Uuid::new_v4().to_string(),
     };
-    let mutation = [create("file", ItemKind::File)];
+    let mutation = [create("file", ItemContentKind::File)];
     let result = writer
         .item_mutate(&k, "file", None, &mutation)
         .await
@@ -963,7 +984,12 @@ async fn postgres_item_and_local_file_changes_notify_other_owner_after_commit() 
         .unwrap();
     assert!(matches!(
         writer
-            .item_mutate(&k, "file", None, &[create("other", ItemKind::Folder)])
+            .item_mutate(
+                &k,
+                "file",
+                None,
+                &[create("other", ItemContentKind::Metadata)]
+            )
             .await,
         Err(ItemError::Conflict)
     ));
@@ -1014,7 +1040,12 @@ async fn ten_thousand_items_remain_queryable_with_bounded_pages() {
     let s = memory().await;
     let k = key();
     let root = s
-        .item_mutate(&k, "root", None, &[create("root", ItemKind::Folder)])
+        .item_mutate(
+            &k,
+            "root",
+            None,
+            &[create("root", ItemContentKind::Metadata)],
+        )
         .await
         .unwrap()
         .created_items["root"]
@@ -1023,7 +1054,7 @@ async fn ten_thousand_items_remain_queryable_with_bounded_pages() {
         let mut batch = Vec::new();
         for n in 0..500 {
             let label = format!("{page}-{n}");
-            batch.push(create(&label, ItemKind::File));
+            batch.push(create(&label, ItemContentKind::File));
             batch.push(link(&label, id(&root), temp(&label)));
         }
         s.item_mutate(&k, &format!("page-{page}"), None, &batch)

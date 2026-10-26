@@ -21,8 +21,9 @@ async fn create(owner: &Owner, key: &ItemSpaceKey) -> ItemMutationResult {
             command_id: "third-writer".into(),
             expected_version: None,
             mutations: vec![ItemMutation::Create {
+                types: vec![weft_storage::items::DIRECTORY_TYPE.into()],
                 temp_id: "folder".into(),
-                kind: ItemKind::Folder,
+                kind: ItemContentKind::Metadata,
                 title: "committed folder".into(),
                 properties: BTreeMap::new(),
                 file: None,

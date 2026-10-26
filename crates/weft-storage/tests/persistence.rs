@@ -25,14 +25,7 @@ async fn assert_platform_tables_only(store: &Store) {
         .map(|row| row.try_get("", "name").unwrap())
         .collect();
     assert!(names.iter().any(|name| name == "weft_metadata"));
-    assert_eq!(
-        names
-            .iter()
-            .filter(|name| name.starts_with("weft_item"))
-            .count(),
-        10
-    );
-    for name in [
+    let item_tables = [
         "weft_item_space",
         "weft_item_operation",
         "weft_item_shard",
@@ -43,7 +36,19 @@ async fn assert_platform_tables_only(store: &Store) {
         "weft_item_local_file",
         "weft_item_body_state",
         "weft_item_body_update",
-    ] {
+        "weft_item_type",
+        "weft_item_property",
+        "weft_item_definition",
+        "weft_item_schema_issue",
+    ];
+    assert_eq!(
+        names
+            .iter()
+            .filter(|name| name.starts_with("weft_item"))
+            .count(),
+        item_tables.len()
+    );
+    for name in item_tables {
         assert!(names.iter().any(|table| table == name));
     }
     for name in [
@@ -92,7 +97,8 @@ async fn sqlite_identity_documents_survive_reopen_without_demo_schema() {
             None,
             &[ItemMutation::Create {
                 temp_id: "document".into(),
-                kind: ItemKind::Document,
+                kind: ItemContentKind::Text,
+                types: vec![],
                 title: "Persistent text".into(),
                 properties: Default::default(),
                 file: None,
@@ -176,7 +182,7 @@ async fn sqlite_rejects_existing_layout_without_identity_instead_of_reinitializi
 #[tokio::test]
 async fn old_platform_version_is_rejected_before_ddl_and_preserves_existing_tables() {
     use weft_storage::sea_orm::{Database, sea_query::Table};
-    for old_version in [1, 3, 4] {
+    for old_version in [1, 3, 4, 6] {
         let directory = tempfile::tempdir().unwrap();
         let url = format!(
             "sqlite:{}",

@@ -92,9 +92,14 @@ pub async fn create(
         mutations.push(ItemMutation::Create {
             temp_id: node.name.clone(),
             kind: if node.document {
-                ItemKind::Document
+                ItemContentKind::Text
             } else {
-                ItemKind::Folder
+                ItemContentKind::Metadata
+            },
+            types: if node.document {
+                vec!["weft:document".into()]
+            } else {
+                vec![DIRECTORY_TYPE.into()]
             },
             title: node.name.clone(),
             properties: BTreeMap::new(),
@@ -102,6 +107,8 @@ pub async fn create(
         });
         if let Some(parent) = parent {
             mutations.push(ItemMutation::Link {
+                relation: DIRECTORY_RELATION.into(),
+                types: Vec::new(),
                 name: node.name.clone(),
                 temp_id: node.name.clone(),
                 parent: ItemRef::Id(parent.into()),
@@ -264,10 +271,15 @@ pub fn verify_summary(summary: &Summary, title: &str, document: bool) -> Result<
             && summary.file.is_none()
             && summary.kind
                 == if document {
-                    ItemKind::Document
+                    ItemContentKind::Text
                 } else {
-                    ItemKind::Folder
-                },
+                    ItemContentKind::Metadata
+                }
+            && if document {
+                summary.types == ["weft:document"]
+            } else {
+                summary.types == [DIRECTORY_TYPE]
+            },
         "unexpected item summary",
     )
 }

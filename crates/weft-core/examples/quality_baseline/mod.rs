@@ -126,7 +126,8 @@ async fn create_document(client: &Client, name: &str, title: &str) -> Result<Ite
             expected_version: None,
             mutations: vec![ItemMutation::Create {
                 temp_id: name.into(),
-                kind: ItemKind::Document,
+                kind: ItemContentKind::Text,
+                types: vec!["weft:document".into()],
                 title: title.into(),
                 properties: Default::default(),
                 file: None,
@@ -162,7 +163,7 @@ fn body_text(snapshot: &ItemBodySnapshot) -> Result<&str> {
 fn require_title(item: &Item, key: &ItemBodyKey, title: &str) -> Result<()> {
     require(
         item.summary.id == key.item_id
-            && item.summary.kind == ItemKind::Document
+            && item.summary.kind == ItemContentKind::Text
             && item.summary.alive
             && item.summary.title == title
             && item.body_ref.as_deref() == Some(key.item_id.as_str()),

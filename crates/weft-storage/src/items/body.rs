@@ -315,7 +315,7 @@ async fn lock_item(tx: &DatabaseTransaction, key: &ItemBodyKey) -> ItemResult<Op
 fn editable_item(item: Option<&item::Model>, key: &ItemBodyKey) -> ItemResult<()> {
     let item = item.ok_or(ItemError::NotFound)?;
     if !item.alive
-        || !matches!(item.kind.as_str(), "document" | "message")
+        || !matches!(item.kind.as_str(), "text" | "structured")
         || item.body_ref.as_deref() != Some(key.item_id.as_str())
     {
         return Err(ItemError::InvalidMutation);
@@ -515,11 +515,11 @@ pub(super) async fn initialize(tx: &DatabaseTransaction, key: &ItemBodyKey) -> I
         .map_err(|_| ItemError::Crdt)?;
     let root = doc.get_map(root_name(key)?);
     match item.kind.as_str() {
-        "document" => {
+        "text" => {
             root.insert_container("text", LoroText::new())
                 .map_err(|_| ItemError::Crdt)?;
         }
-        "message" => {
+        "structured" => {
             root.insert_container("data", loro::LoroMap::new())
                 .map_err(|_| ItemError::Crdt)?;
         }

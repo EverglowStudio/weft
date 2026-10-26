@@ -15,7 +15,7 @@ use weft_mount_catalog::{
     CatalogStore, PublicationCallback, PublicationStagePhase, StagedPublication,
 };
 use weft_storage::{
-    items::{ItemFile, ItemKind, ItemMutation, ItemOrderTarget, ItemRef},
+    items::{ItemContentKind, ItemFile, ItemMutation, ItemOrderTarget, ItemRef},
     sea_orm::{
         ConnectionTrait,
         sea_query::{Alias, Expr, ExprTrait, Query, Table},
@@ -253,8 +253,9 @@ async fn observed_page_and_open_scan_survive_same_pass_reproject_retirement() {
             folder("c"),
             folder("D"),
             ItemMutation::Create {
+                types: vec!["weft:file".into()],
                 temp_id: "file".into(),
-                kind: ItemKind::File,
+                kind: ItemContentKind::File,
                 title: "file".into(),
                 properties: Default::default(),
                 file: Some(ItemFile {

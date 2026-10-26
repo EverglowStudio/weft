@@ -40,7 +40,8 @@ impl Store {
                             .add(col("b", "item_id").eq(item_id)),
                     )
                     .and_where(col("b", "alive").eq(true))
-                    .and_where(root_visible("b"))
+                    .and_where(root_visible("b", DIRECTORY_RELATION))
+                    .and_where(directory_visible("b"))
                     .and_where(col("i", "item_id").gte(col("b", "item_id")));
             }
             ItemChildrenAnchor::Entry {
@@ -60,6 +61,7 @@ impl Store {
                             .add(col("b", "edge_id").eq(entry_id)),
                     )
                     .and_where(col("b", "alive").eq(true))
+                    .and_where(col("b", "relation").eq(DIRECTORY_RELATION))
                     .join_as(
                         JoinType::InnerJoin,
                         Alias::new("weft_item"),
@@ -70,6 +72,7 @@ impl Store {
                             .add(eq_col("bc", "item_id", "b", "child_id")),
                     )
                     .and_where(col("bc", "alive").eq(true))
+                    .and_where(directory_visible("bc"))
                     .and_where(col("e", "position").gte(col("b", "position")))
                     .cond_where(
                         Cond::any()

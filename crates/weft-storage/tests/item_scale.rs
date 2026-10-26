@@ -188,21 +188,27 @@ async fn production_store_million_shards_reopen_move_and_raw_audit() {
         }
         let input: InputItem = serde_json::from_slice(&line).unwrap();
         assert_eq!(ordinal(&input.input_id), index);
+        // Fixture labels are business categories, mapped to the current storage contract.
         let kind = match input.kind.as_str() {
-            "folder" => ItemKind::Folder,
+            "folder" => ItemContentKind::Metadata,
             "document" => {
                 bodies += 1;
-                ItemKind::Document
+                ItemContentKind::Text
             }
-            "file" => ItemKind::File,
+            "file" => ItemContentKind::File,
             _ => panic!("fixture kind"),
         };
         let start = Instant::now();
-        let file = (kind == ItemKind::File).then(|| descriptor(&input));
+        let file = (kind == ItemContentKind::File).then(|| descriptor(&input));
         hash_ms += millis(start);
         batch.push(ItemMutation::Create {
             temp_id: input.input_id,
             kind,
+            types: if kind == ItemContentKind::Metadata {
+                vec![DIRECTORY_TYPE.into()]
+            } else {
+                vec![]
+            },
             title: input.title,
             properties: input.properties,
             file,
@@ -228,6 +234,8 @@ async fn production_store_million_shards_reopen_move_and_raw_audit() {
             continue;
         }
         batch.push(ItemMutation::Link {
+            relation: DIRECTORY_RELATION.into(),
+            types: vec![],
             temp_id: format!("entry-{index}"),
             parent: ItemRef::Id(mapped(&mut map, parent)),
             child: ItemRef::Id(mapped(&mut map, child)),

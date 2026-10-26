@@ -742,8 +742,8 @@ mod tests {
     }
 
     #[test]
-    fn obsolete_single_document_wire_schema_is_rejected() {
-        for schema_version in [0, 2, 3] {
+    fn obsolete_organization_wire_schema_is_rejected() {
+        for schema_version in [0, 1, 3] {
             assert!(
                 Option::<ItemManifest>::try_from(pb::ManifestResult {
                     schema_version,

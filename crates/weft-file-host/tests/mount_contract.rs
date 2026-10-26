@@ -8,7 +8,7 @@ use weft_file_host::{
 };
 use weft_mount_bridge::{self as wire, MountService};
 use weft_mount_catalog::{CatalogStore, MountConfig};
-use weft_storage::items::{ItemKind, ItemMutation, ItemSpaceKey};
+use weft_storage::items::{ItemContentKind, ItemMutation, ItemSpaceKey};
 
 fn id() -> String {
     uuid::Uuid::new_v4().to_string()
@@ -48,8 +48,9 @@ impl Fixture {
                 &id(),
                 None,
                 &[ItemMutation::Create {
+                    types: vec![weft_storage::items::DIRECTORY_TYPE.into()],
                     temp_id: "root".into(),
-                    kind: ItemKind::Folder,
+                    kind: ItemContentKind::Metadata,
                     title: "Root".into(),
                     properties: Default::default(),
                     file: None,

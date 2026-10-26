@@ -4,7 +4,7 @@ use sea_orm::{
     sea_query::{Alias, Expr, ExprTrait, Index, IndexCreateStatement, Query, SqliteQueryBuilder},
 };
 
-pub(crate) const VERSION: i32 = 5;
+pub(crate) const VERSION: i32 = 6;
 
 pub(crate) async fn validate(db: &impl ConnectionTrait) -> CatalogResult<()> {
     let row = metadata::Entity::find_by_id(1)
@@ -287,6 +287,7 @@ fn indexes() -> Vec<(&'static str, IndexCreateStatement)> {
                 "app_id",
                 "workspace_id",
                 "parent_id",
+                "relation",
                 "alive",
                 "name",
                 "edge_id",
@@ -296,7 +297,14 @@ fn indexes() -> Vec<(&'static str, IndexCreateStatement)> {
         (
             "weft_mount_graph_id",
             "weft_item_edge",
-            vec!["app_id", "workspace_id", "parent_id", "alive", "edge_id"],
+            vec![
+                "app_id",
+                "workspace_id",
+                "parent_id",
+                "relation",
+                "alive",
+                "edge_id",
+            ],
             false,
         ),
     ]

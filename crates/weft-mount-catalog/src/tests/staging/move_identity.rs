@@ -71,8 +71,8 @@ async fn prepublication_move_lookup_page_and_reopen_keep_identity_then_reproject
         let f = Fixture::open(100).await;
         let graph = f
             .mutate(&[
-                create("a", ItemKind::Folder, None),
-                create("b", ItemKind::Folder, None),
+                create("a", ItemContentKind::Metadata, None),
+                create("b", ItemContentKind::Metadata, None),
                 link("a", reference(&f.items["root"]), temp("a"), "A"),
                 link("b", temp("a"), temp("b"), "B"),
                 link("back", temp("b"), temp("a"), "back"),
@@ -322,7 +322,7 @@ async fn move_guard_allows_same_canonical_parent_occurrences_and_distinct_alias_
         let f = Fixture::open(100).await;
         let graph = f
             .mutate(&[
-                create("child", ItemKind::Folder, None),
+                create("child", ItemContentKind::Metadata, None),
                 link(
                     "child",
                     reference(&f.items["shared"]),

@@ -194,7 +194,8 @@ fn payload(kind: &str, index: usize) -> ItemProperties {
 fn folder(temp: &str, properties: ItemProperties) -> ItemMutation {
     ItemMutation::Create {
         temp_id: temp.into(),
-        kind: ItemKind::Folder,
+        kind: ItemContentKind::Metadata,
+        types: vec![DIRECTORY_TYPE.into()],
         title: temp.into(),
         properties,
         file: None,
@@ -241,6 +242,8 @@ async fn postgres_new_snapshots_external_full_bytes_reopen_and_cold_update() {
         let name = format!("child-{index}");
         mutations.push(folder(&name, payload("item", index)));
         mutations.push(ItemMutation::Link {
+            relation: DIRECTORY_RELATION.into(),
+            types: vec![],
             temp_id: name.clone(),
             parent: ItemRef::Temp("root".into()),
             child: ItemRef::Temp(name.clone()),

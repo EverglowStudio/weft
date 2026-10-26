@@ -13,7 +13,7 @@ use crate::{
     client::Client,
     file_reads::ReadTicket,
     items::{
-        self, GetItem, Item, ItemAccess, ItemFile, ItemKind, ItemSpaceKey, LocalFileState,
+        self, GetItem, Item, ItemAccess, ItemContentKind, ItemFile, ItemSpaceKey, LocalFileState,
         LocalFileStatus,
     },
     service::Owner,
@@ -26,7 +26,7 @@ fn file_metadata(item: Item) -> Result<ItemFile, ConnectError> {
     if !item.summary.alive {
         return Err(ConnectError::not_found("file Item is deleted"));
     }
-    if item.summary.kind != ItemKind::File {
+    if item.summary.kind != ItemContentKind::File {
         return Err(ConnectError::failed_precondition("Item is not a file"));
     }
     let file = item

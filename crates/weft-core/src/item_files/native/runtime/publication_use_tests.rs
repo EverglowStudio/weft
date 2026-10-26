@@ -50,8 +50,9 @@ async fn fixture() -> Fixture {
             command_id: uuid::Uuid::new_v4().to_string(),
             expected_version: None,
             mutations: vec![ItemMutation::Create {
+                types: vec!["weft:file".into()],
                 temp_id: "file".into(),
-                kind: ItemKind::File,
+                kind: ItemContentKind::File,
                 title: "file".into(),
                 properties: Default::default(),
                 file: Some(file.clone()),

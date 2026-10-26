@@ -15,7 +15,9 @@ pub use weft_core::items::{
 };
 use weft_core::{
     client::Client,
-    items::{ApplyItems, EditItemBody, GetItem, ItemKind, ItemMutation, ItemRef, SelectItemBody},
+    items::{
+        ApplyItems, EditItemBody, GetItem, ItemContentKind, ItemMutation, ItemRef, SelectItemBody,
+    },
 };
 
 const COMMAND_CAPACITY: usize = 8;
@@ -503,7 +505,7 @@ fn validate_document(snapshot: &ItemSnapshot, key: &ItemBodyKey) -> Result<(), U
     if !snapshot.item.summary.alive {
         return Err(UiError::new("NotFound", "Item 已删除"));
     }
-    if snapshot.item.summary.kind != ItemKind::Document
+    if snapshot.item.summary.kind != ItemContentKind::Text
         || snapshot.item.body_ref.as_deref() != Some(key.item_id.as_str())
     {
         return Err(UiError::new(

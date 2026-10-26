@@ -59,9 +59,30 @@ pub(super) async fn project(
                 }
                 row.item_count += i64::from(value.summary.alive)
                     - i64::from(old.as_ref().is_some_and(|v| v.alive));
+                super::graph_schema::project_item(
+                    tx,
+                    key,
+                    &meta,
+                    &value,
+                    old.as_ref(),
+                    &mut candidate.changes,
+                )
+                .await?;
+                super::graph_index::project(
+                    tx,
+                    key,
+                    "item",
+                    &value.summary.id,
+                    &value.summary.types,
+                    &value.properties,
+                )
+                .await?;
+                let types =
+                    serde_json::to_string(&value.summary.types).map_err(|_| ItemError::Schema)?;
                 let properties = crdt::properties_json(&value.properties)?;
                 let file = value.summary.file.as_ref();
                 let size = (properties.len()
+                    + types.len()
                     + value.summary.title.len()
                     + 256
                     + file.map_or(0, |f| f.media_type.len() + f.hash.len()))
@@ -75,6 +96,7 @@ pub(super) async fn project(
                     native_id: id.to_string(),
                     created_by,
                     kind: crdt::kind_name(value.summary.kind).into(),
+                    types,
                     alive: value.summary.alive,
                     title: value.summary.title,
                     properties,
@@ -93,6 +115,7 @@ pub(super) async fn project(
                         ])
                         .update_columns([
                             item::Column::Title,
+                            item::Column::Types,
                             item::Column::Properties,
                             item::Column::Alive,
                             item::Column::FileHash,
@@ -146,7 +169,15 @@ pub(super) async fn project(
                 let meta = graph.edge_meta(id).map_err(|_| ItemError::Crdt)?;
                 crdt::check_keys(
                     &meta,
-                    &["id", "created_by", "name", "placement", "properties"],
+                    &[
+                        "id",
+                        "created_by",
+                        "name",
+                        "relation",
+                        "types",
+                        "placement",
+                        "properties",
+                    ],
                 )?;
                 let public_id = crdt::text(&meta, "id")?;
                 crdt::edge_id(&public_id)?;
@@ -181,11 +212,17 @@ pub(super) async fn project(
                 }
                 loro::GraphPosition::try_from_bytes(placement.position.clone())
                     .map_err(|_| ItemError::InvalidBatch)?;
-                let name = crdt::text(&meta, "name")?;
-                if crdt::name(&name)? != name {
+                let relation = crdt::text(&meta, "relation")?;
+                if crdt::identifier(&relation)? != relation {
                     return Err(ItemError::InvalidBatch);
                 }
-                let properties = crdt::properties_json(&crdt::read_properties(&meta)?)?;
+                let types = crdt::read_types(&meta)?;
+                let name = crdt::text(&meta, "name")?;
+                if crdt::edge_name(&relation, &name)? != name {
+                    return Err(ItemError::InvalidBatch);
+                }
+                let property_values = crdt::read_properties(&meta)?;
+                let properties = crdt::properties_json(&property_values)?;
                 let old = db!(edge::Entity::find_by_id((
                     key.app_id.clone(),
                     key.workspace_id.clone(),
@@ -196,6 +233,7 @@ pub(super) async fn project(
                     if old.doc_id != candidate.id
                         || old.native_id != id.to_string()
                         || old.created_by != created_by
+                        || old.relation != relation
                         || old.child_id != child_id
                         || old.anchor_id != record.source.to_string()
                         || old.reference_id != record.target.to_string()
@@ -229,9 +267,28 @@ pub(super) async fn project(
                         return Err(ItemError::InvalidBatch);
                     }
                 }
+                candidate.changes.edges.insert(public_id.clone());
+                candidate
+                    .changes
+                    .relation_sources
+                    .insert((relation.clone(), placement.parent_id.clone()));
+                if let Some(old) = &old {
+                    candidate
+                        .changes
+                        .relation_sources
+                        .insert((old.relation.clone(), old.parent_id.clone()));
+                }
+                super::graph_index::project(tx, key, "edge", &public_id, &types, &property_values)
+                    .await?;
+                let types = serde_json::to_string(&types).map_err(|_| ItemError::Schema)?;
                 row.edge_count +=
                     i64::from(record.alive) - i64::from(old.as_ref().is_some_and(|v| v.alive));
-                let size = (properties.len() + name.len() + placement.position.len() + 384) as i64;
+                let size = (properties.len()
+                    + types.len()
+                    + relation.len()
+                    + name.len()
+                    + placement.position.len()
+                    + 384) as i64;
                 row.projection_bytes += size - old.as_ref().map_or(0, |v| v.projected_bytes);
                 let model = edge::Model {
                     app_id: key.app_id.clone(),
@@ -244,6 +301,8 @@ pub(super) async fn project(
                     created_by,
                     parent_id: placement.parent_id,
                     child_id,
+                    relation,
+                    types,
                     name,
                     position: placement.position,
                     edge_sort: crdt::edge_sort(crdt::edge_id(&public_id)?),
@@ -261,6 +320,7 @@ pub(super) async fn project(
                         .update_columns([
                             edge::Column::ParentId,
                             edge::Column::Name,
+                            edge::Column::Types,
                             edge::Column::Position,
                             edge::Column::Alive,
                             edge::Column::Properties,

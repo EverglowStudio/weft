@@ -14,7 +14,7 @@ use futures::FutureExt;
 use std::{fs, io::Read, os::unix::fs::MetadataExt};
 use weft_core::files::FileStore;
 use weft_mount_catalog::*;
-use weft_storage::items::{ItemFile, ItemKind, ItemMutation, ItemOrderTarget, ItemRef};
+use weft_storage::items::{ItemContentKind, ItemFile, ItemMutation, ItemOrderTarget, ItemRef};
 
 pub(crate) struct Files {
     pub(crate) sql: Fixture,
@@ -160,8 +160,9 @@ impl Files {
             folder("root"),
             folder("destination"),
             ItemMutation::Create {
+                types: vec!["weft:file".into()],
                 temp_id: "file".into(),
-                kind: ItemKind::File,
+                kind: ItemContentKind::File,
                 title: "File".into(),
                 properties: Default::default(),
                 file: Some(old_file),

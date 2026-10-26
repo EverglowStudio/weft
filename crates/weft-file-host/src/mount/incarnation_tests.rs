@@ -78,6 +78,8 @@ impl Fixture {
                 &id(),
                 None,
                 &[ItemMutation::Link {
+                    relation: weft_storage::items::DIRECTORY_RELATION.into(),
+                    types: vec![],
                     temp_id: "alias".into(),
                     parent: ItemRef::Id(mount.inner.options.catalog.root_item_id.clone()),
                     child: ItemRef::Id(first.entry.canonical_item_id.clone()),

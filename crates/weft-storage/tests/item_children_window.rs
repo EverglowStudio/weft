@@ -30,9 +30,14 @@ fn create(name: &str) -> ItemMutation {
     ItemMutation::Create {
         temp_id: name.into(),
         kind: if name == "a" {
-            ItemKind::File
+            ItemContentKind::File
         } else {
-            ItemKind::Folder
+            ItemContentKind::Metadata
+        },
+        types: if name == "a" {
+            vec![]
+        } else {
+            vec![DIRECTORY_TYPE.into()]
         },
         title: name.into(),
         properties: BTreeMap::new(),
@@ -42,6 +47,8 @@ fn create(name: &str) -> ItemMutation {
 
 fn link(name: &str, parent: ItemRef, child: ItemRef) -> ItemMutation {
     ItemMutation::Link {
+        relation: DIRECTORY_RELATION.into(),
+        types: vec![],
         temp_id: name.into(),
         parent,
         child,
@@ -192,7 +199,8 @@ async fn exact_parallel_entry_uses_fresh_position_name_and_complete_list_metadat
         row.item,
         ItemSummary {
             id: seeded.created_items["a"].clone(),
-            kind: ItemKind::File,
+            kind: ItemContentKind::File,
+            types: vec![],
             title: "fresh title".into(),
             file: Some(new_file),
             alive: true
@@ -202,6 +210,8 @@ async fn exact_parallel_entry_uses_fresh_position_name_and_complete_list_metadat
     let old_edge = old.entries[0].edge.as_ref().unwrap();
     assert_eq!(edge.parent, seeded.created_items["p"]);
     assert_eq!(edge.child, row.item.id);
+    assert_eq!(edge.relation, DIRECTORY_RELATION);
+    assert!(edge.types.is_empty());
     assert_eq!(edge.name, "renamed entry");
     assert!(edge.alive && edge.visible);
     assert_ne!(edge.position, old_edge.position);

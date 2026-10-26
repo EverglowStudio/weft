@@ -680,8 +680,9 @@ async fn actual_read_metadata_and_storage_errors_propagate_without_sweep_or_next
                 command_id: next.manifest.command_id.clone(),
                 expected_version: None,
                 mutations: vec![ItemMutation::Create {
+                    types: vec![weft_storage::items::DIRECTORY_TYPE.into()],
                     temp_id: "local".into(),
-                    kind: ItemKind::Folder,
+                    kind: ItemContentKind::Metadata,
                     title: "local".into(),
                     properties: BTreeMap::new(),
                     file: None,

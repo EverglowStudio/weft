@@ -37,6 +37,14 @@ async fn durable_empty_create_and_mkdir_replay_lost_ack_after_reopen() {
         let parent = f.catalog.create(&f.store, &directory).await.unwrap();
         assert_eq!(parent.entry.kind, EntryKind::Directory);
         assert!(parent.entry.file.is_none());
+        let canonical = f
+            .store
+            .item_get(&f.config.space, &parent.entry.canonical_item_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(canonical.summary.kind, ItemContentKind::Metadata);
+        assert_eq!(canonical.summary.types, [DIRECTORY_TYPE]);
         let mut request = create_request(
             &f,
             parent.entry.occurrence_id,
@@ -46,6 +54,14 @@ async fn durable_empty_create_and_mkdir_replay_lost_ack_after_reopen() {
         request.attributes.mode = Some(0o600);
         let receipt = f.catalog.create(&f.store, &request).await.unwrap();
         assert_eq!(receipt.entry.file, Some(empty.clone()));
+        let canonical = f
+            .store
+            .item_get(&f.config.space, &receipt.entry.canonical_item_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(canonical.summary.kind, ItemContentKind::File);
+        assert_eq!(canonical.summary.types, ["weft:file"]);
         assert_ne!(receipt.entry.file_id, parent.entry.file_id);
         assert_eq!(f.path(&["New Folder", "Untitled.txt"]).await, receipt.entry);
         let fact = f
@@ -207,7 +223,7 @@ async fn create_exact_names_reject_unseen_occupants_and_preserve_nfc_tilde_bindi
         // A graph name using the reserved prefix is already displayed at this
         // escaped path even before catalog realization; create cannot shadow it.
         f.mutate(&[
-            create("remote", ItemKind::Folder, None),
+            create("remote", ItemContentKind::Metadata, None),
             link(
                 "remote-edge",
                 reference(&f.items["root"]),

@@ -6,7 +6,7 @@ use crate::{
     Error, FileHost,
     mount::{MountHost, extension_process_identity},
 };
-use std::{sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, task::Poll, time::Duration};
 use weft_mount_bridge::{self as wire, MountService};
 use weft_mount_catalog::{CatalogError, OccurrenceId};
 use weft_mount_publisher as publisher;
@@ -261,8 +261,7 @@ async fn inspection_second_sample_joins_an_uncommitted_write() {
         .unwrap();
 
     // A real Immediate transaction prevents `weft-writeback`'s next mutation from committing.
-    // The host write has acquired its ordinary gate but cannot yet advance the
-    // durable revision; a second inspector must not mistake that for stability.
+    // A second inspector must not mistake the unchanged durable revision for stability.
     let transaction = fixture.mount.inner.catalog.begin().await.unwrap();
     let mut write = Box::pin(fixture.mount.inner.write_handle(wire::WriteRequest {
         handle: writer.clone(),
@@ -270,8 +269,23 @@ async fn inspection_second_sample_joins_an_uncommitted_write() {
         offset: 0,
         data: DATA.to_vec(),
     }));
-    assert!(futures::poll!(&mut write).is_pending());
-    assert!(fixture.mount.inner.snapshots.try_lock().is_err());
+    // FileUse acquisition can yield before the snapshot gate. Drive the write
+    // with its registered waker until it owns the gate, keeping the transaction open.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        futures::future::poll_fn(|cx| {
+            if let Poll::Ready(result) = write.as_mut().poll(cx) {
+                panic!("write completed before transaction release: {result:?}");
+            }
+            if fixture.mount.inner.snapshots.try_lock().is_err() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }),
+    )
+    .await
+    .expect("write did not acquire the snapshot gate");
     let mut sample = Box::pin(fixture.mount.inner.inspect_snapshot(occurrence));
     assert!(futures::poll!(&mut sample).is_pending());
     transaction.rollback().await.unwrap();

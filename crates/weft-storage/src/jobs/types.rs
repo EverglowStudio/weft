@@ -1,4 +1,4 @@
-use crate::items::{ItemBatchReceipt, ItemError, ItemFile, ItemKind, ItemSpaceKey};
+use crate::items::{ItemBatchReceipt, ItemContentKind, ItemError, ItemFile, ItemSpaceKey};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -335,7 +335,7 @@ pub struct PublicationObject {
     pub revision: u64,
     pub item_id: String,
     pub source_version: String,
-    pub kind: ItemKind,
+    pub kind: ItemContentKind,
     pub file: Option<ItemFile>,
 }
 

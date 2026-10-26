@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 struct Creation<'a> {
     temp_id: &'a str,
-    kind: ItemKind,
+    kind: ItemContentKind,
+    types: Vec<String>,
     title: &'a str,
     properties: &'a ItemProperties,
     file: Option<&'a ItemFile>,
@@ -20,7 +21,10 @@ struct Creation<'a> {
 
 struct Linking<'a> {
     temp_id: &'a str,
+    parent: String,
     child: String,
+    relation: String,
+    types: Vec<String>,
     name: &'a str,
     properties: &'a ItemProperties,
     id: String,
@@ -162,12 +166,23 @@ impl Store {
         let mut candidates = Candidates::new();
         let mut created_items = BTreeMap::new();
         let mut created_edges = BTreeMap::new();
-        let mut append: BTreeMap<String, VecDeque<Vec<u8>>> = BTreeMap::new();
+        let mut append: BTreeMap<(String, String), VecDeque<Vec<u8>>> = BTreeMap::new();
+        let mut append_counts = BTreeMap::<(String, String), usize>::new();
         let mut skip = 0;
         for (index, mutation) in mutations.iter().enumerate() {
             if skip > 0 {
                 skip -= 1;
                 continue;
+            }
+            if !matches!(
+                mutation,
+                ItemMutation::Link {
+                    order: ItemOrderTarget::End,
+                    ..
+                }
+            ) {
+                append.clear();
+                append_counts.clear();
             }
             match mutation {
                 ItemMutation::Create { .. } => {
@@ -177,6 +192,7 @@ impl Store {
                         let ItemMutation::Create {
                             temp_id,
                             kind,
+                            types,
                             title,
                             properties,
                             file,
@@ -187,7 +203,7 @@ impl Store {
                         if !crdt::valid_id(temp_id)
                             || created_items.contains_key(temp_id)
                             || !names.insert(temp_id)
-                            || (*kind == ItemKind::File) != file.is_some()
+                            || (*kind == ItemContentKind::File) != file.is_some()
                         {
                             return Err(ItemError::InvalidMutation);
                         }
@@ -195,6 +211,7 @@ impl Store {
                         records.push(Creation {
                             temp_id,
                             kind: *kind,
+                            types: crdt::normalize_types(types)?,
                             title,
                             properties,
                             file: file.as_ref(),
@@ -223,6 +240,13 @@ impl Store {
                                     ] {
                                         meta.insert(k, v).map_err(|_| ItemError::Crdt)?;
                                     }
+                                    crdt::write_types(&meta, &record.types)?;
+                                    graph_schema::initialize(
+                                        &meta,
+                                        record.kind,
+                                        &record.types,
+                                        record.properties,
+                                    )?;
                                     crdt::write_properties(&meta, record.properties)?;
                                     if record.kind.has_body() {
                                         meta.insert("body_ref", record.id.as_str())
@@ -245,6 +269,8 @@ impl Store {
                     temp_id,
                     parent,
                     child,
+                    relation,
+                    types,
                     name,
                     properties,
                     order,
@@ -259,67 +285,91 @@ impl Store {
                     if !p.alive || !c.alive {
                         return Err(ItemError::NotFound);
                     }
+                    let relation = crdt::identifier(relation)?;
+                    let types = crdt::normalize_types(types)?;
+                    let append_key = (parent.clone(), relation.clone());
                     let public_id = uuid::Uuid::new_v4().to_string();
                     let position = if matches!(order, ItemOrderTarget::End) {
-                        if !append.contains_key(&parent) {
-                            // Reserve evenly spaced positions for this consecutive append run.
-                            let count = mutations[index..]
-                                .iter()
-                                .take_while(|m| {
-                                    matches!(
-                                        m,
-                                        ItemMutation::Link {
-                                            order: ItemOrderTarget::End,
-                                            ..
-                                        }
-                                    )
-                                })
-                                .filter(|m| match m {
-                                    ItemMutation::Link { parent: r, .. } => {
-                                        resolve(r, &created_items).is_ok_and(|v| v == parent)
-                                    }
-                                    _ => false,
-                                })
-                                .count();
+                        if append_counts.is_empty() {
+                            // Count each ordering view once per consecutive End run.
+                            // Invalid lookahead remains for its original command to reject.
+                            for value in &mutations[index..] {
+                                let ItemMutation::Link {
+                                    parent,
+                                    relation,
+                                    order: ItemOrderTarget::End,
+                                    ..
+                                } = value
+                                else {
+                                    break;
+                                };
+                                if let (Ok(parent), Ok(relation)) =
+                                    (resolve(parent, &created_items), crdt::identifier(relation))
+                                {
+                                    *append_counts
+                                        .entry((parent.to_owned(), relation))
+                                        .or_default() += 1;
+                                }
+                            }
+                        }
+                        if !append.contains_key(&append_key) {
+                            let count = *append_counts.get(&append_key).ok_or(ItemError::Schema)?;
                             append.insert(
-                                parent.clone(),
-                                super::ordering::append_positions(tx, key, &parent, count)
-                                    .await?
-                                    .into(),
+                                append_key.clone(),
+                                super::ordering::append_positions(
+                                    tx, key, &parent, &relation, count,
+                                )
+                                .await?
+                                .into(),
                             );
                         }
                         append
-                            .get(&parent)
+                            .get(&append_key)
                             .and_then(VecDeque::front)
                             .cloned()
                             .ok_or(ItemError::Schema)?
                     } else {
-                        append.clear();
-                        self.order_position(tx, &row, &mut candidates, &parent, &public_id, order)
-                            .await?
+                        self.order_position(
+                            tx,
+                            &row,
+                            &mut candidates,
+                            &parent,
+                            &relation,
+                            &public_id,
+                            order,
+                        )
+                        .await?
                     };
                     let mut records = vec![Linking {
                         temp_id,
+                        parent: parent.clone(),
                         child,
+                        relation: relation.clone(),
+                        types,
                         name,
                         properties,
                         id: public_id,
                         position,
                     }];
-                    // Only batch independent End links to this same parent. Keep
-                    // reserved positions until an encoded prefix is accepted.
+                    // Independent End links can share an encoding trial across
+                    // parents, relations and types, in their original command order.
+                    // Keep each view's positions until an encoded prefix is accepted.
                     // Stop before any invalid lookahead so its error is returned
-                    // at its original mutation, after admitting earlier records.
+                    // at its original mutation, after admitting and projecting earlier
+                    // records: a prefix's Capacity error must still take precedence.
                     if matches!(order, ItemOrderTarget::End)
-                        && crdt::name(name).is_ok()
+                        && crdt::edge_name(&relation, name).is_ok()
                         && crdt::properties_json(properties).is_ok()
                     {
                         let mut names = BTreeSet::from([temp_id]);
+                        let mut used = BTreeMap::from([(append_key, 1usize)]);
                         for value in &mutations[index + 1..] {
                             let ItemMutation::Link {
                                 temp_id,
                                 parent: next_parent,
                                 child,
+                                relation: next_relation,
+                                types: next_types,
                                 name,
                                 properties,
                                 order: ItemOrderTarget::End,
@@ -336,32 +386,68 @@ impl Store {
                             let Ok(next_parent) = resolve(next_parent, &created_items) else {
                                 break;
                             };
-                            if next_parent != parent {
+                            let Ok(next_relation) = crdt::identifier(next_relation) else {
                                 break;
-                            }
+                            };
+                            let Ok(next_types) = crdt::normalize_types(next_types) else {
+                                break;
+                            };
                             let Ok(child) = resolve(child, &created_items) else {
                                 break;
                             };
-                            // End links cannot change this already checked parent.
+                            // End links cannot change any endpoint's liveness.
+                            if next_parent != parent {
+                                match item_row(tx, key, next_parent).await {
+                                    Ok(p) if p.alive => {}
+                                    Ok(_) | Err(ItemError::NotFound) => break,
+                                    Err(error) => return Err(error),
+                                }
+                            }
                             let c = match item_row(tx, key, child).await {
                                 Ok(c) => c,
                                 Err(ItemError::NotFound) => break,
                                 Err(error) => return Err(error),
                             };
                             if !c.alive
-                                || crdt::name(name).is_err()
+                                || crdt::edge_name(&next_relation, name).is_err()
                                 || crdt::properties_json(properties).is_err()
                             {
                                 break;
                             }
+                            let next_key = (next_parent.to_owned(), next_relation.clone());
+                            if !append.contains_key(&next_key) {
+                                let count =
+                                    *append_counts.get(&next_key).ok_or(ItemError::Schema)?;
+                                let positions = match super::ordering::append_positions(
+                                    tx,
+                                    key,
+                                    next_parent,
+                                    &next_relation,
+                                    count,
+                                )
+                                .await
+                                {
+                                    Ok(positions) => positions,
+                                    // Preserve a position error's command order; database
+                                    // failures still abort this transaction immediately.
+                                    Err(ItemError::Capacity | ItemError::InvalidMutation) => break,
+                                    Err(error) => return Err(error),
+                                };
+                                append.insert(next_key.clone(), positions.into());
+                            }
+                            let used = used.entry(next_key.clone()).or_default();
                             let position = append
-                                .get(&parent)
-                                .and_then(|positions| positions.get(records.len()))
+                                .get(&next_key)
+                                .and_then(|positions| positions.get(*used))
                                 .cloned()
                                 .ok_or(ItemError::Schema)?;
+                            *used += 1;
                             records.push(Linking {
                                 temp_id,
+                                parent: next_parent.to_owned(),
                                 child: child.to_owned(),
+                                relation: next_relation,
+                                types: next_types,
                                 name,
                                 properties,
                                 id: uuid::Uuid::new_v4().to_string(),
@@ -403,16 +489,18 @@ impl Store {
                                     for (k, v) in [
                                         ("id", record.id.clone()),
                                         ("created_by", batch_id.clone()),
-                                        ("name", crdt::name(record.name)?),
+                                        ("name", crdt::edge_name(&record.relation, record.name)?),
+                                        ("relation", record.relation.clone()),
                                     ] {
                                         meta.insert(k, v).map_err(|_| ItemError::Crdt)?;
                                     }
+                                    crdt::write_types(&meta, &record.types)?;
                                     crdt::write_properties(&meta, record.properties)?;
                                     crdt::set_placement(
                                         graph,
                                         edge,
                                         &crdt::Placement {
-                                            parent_id: parent.clone(),
+                                            parent_id: record.parent.clone(),
                                             position: record.position.clone(),
                                         },
                                     )?;
@@ -424,7 +512,7 @@ impl Store {
                     for record in records.into_iter().take(accepted) {
                         if matches!(order, ItemOrderTarget::End) {
                             append
-                                .get_mut(&parent)
+                                .get_mut(&(record.parent, record.relation))
                                 .and_then(VecDeque::pop_front)
                                 .ok_or(ItemError::Schema)?;
                         }
@@ -434,10 +522,12 @@ impl Store {
                 }
                 ItemMutation::SetTitle { item: r, .. }
                 | ItemMutation::SetProperty { item: r, .. }
+                | ItemMutation::EditProperties { item: r, .. }
+                | ItemMutation::AddType { item: r, .. }
+                | ItemMutation::RemoveType { item: r, .. }
                 | ItemMutation::SetFile { item: r, .. }
                 | ItemMutation::Delete { item: r }
                 | ItemMutation::Restore { item: r } => {
-                    append.clear();
                     let item = item_row(tx, key, resolve(r, &created_items)?).await?;
                     self.load_shard(tx, key, peer, &mut candidates, &item.doc_id)
                         .await?;
@@ -451,20 +541,16 @@ impl Store {
                                 .map_err(|_| ItemError::Crdt)?;
                         }
                         ItemMutation::SetProperty { key, value, .. } => {
-                            if !crdt::valid_id(key) {
-                                return Err(ItemError::InvalidMutation);
-                            }
-                            let props = crdt::property_map(&meta)?;
-                            if let Some(value) = value {
-                                let json = serde_json::to_string(value)
-                                    .map_err(|_| ItemError::InvalidMutation)?;
-                                if json.len() > MAX_ITEM_PROPERTIES_BYTES {
-                                    return Err(ItemError::Capacity);
-                                }
-                                props.insert(key, json).map_err(|_| ItemError::Crdt)?;
-                            } else {
-                                props.delete(key).map_err(|_| ItemError::Crdt)?;
-                            }
+                            properties::set(&meta, key, value.as_ref())?;
+                        }
+                        ItemMutation::EditProperties { mutations, .. } => {
+                            properties::edit(&meta, mutations)?
+                        }
+                        ItemMutation::AddType { type_id, .. } => {
+                            crdt::edit_type(&meta, type_id, true)?
+                        }
+                        ItemMutation::RemoveType { type_id, .. } => {
+                            crdt::edit_type(&meta, type_id, false)?
                         }
                         ItemMutation::SetFile { file, .. } => {
                             if item.kind != "file" {
@@ -482,11 +568,13 @@ impl Store {
                     }
                 }
                 ItemMutation::SetEdgeName { edge_id, .. }
+                | ItemMutation::EditEdgeProperties { edge_id, .. }
+                | ItemMutation::AddEdgeType { edge_id, .. }
+                | ItemMutation::RemoveEdgeType { edge_id, .. }
                 | ItemMutation::MoveEdge { edge_id, .. }
                 | ItemMutation::ReorderEdge { edge_id, .. }
                 | ItemMutation::Unlink { edge_id }
                 | ItemMutation::RestoreEdge { edge_id } => {
-                    append.clear();
                     crdt::edge_id(edge_id)?;
                     let old = db!(edge::Entity::find_by_id((
                         key.app_id.clone(),
@@ -504,8 +592,28 @@ impl Store {
                             graph
                                 .edge_meta(edge)
                                 .map_err(|_| ItemError::Crdt)?
-                                .insert("name", crdt::name(name)?)
+                                .insert("name", crdt::edge_name(&old.relation, name)?)
                                 .map_err(|_| ItemError::Crdt)?;
+                        }
+                        ItemMutation::EditEdgeProperties { mutations, .. } => {
+                            properties::edit(
+                                &graph.edge_meta(edge).map_err(|_| ItemError::Crdt)?,
+                                mutations,
+                            )?;
+                        }
+                        ItemMutation::AddEdgeType { type_id, .. } => {
+                            crdt::edit_type(
+                                &graph.edge_meta(edge).map_err(|_| ItemError::Crdt)?,
+                                type_id,
+                                true,
+                            )?;
+                        }
+                        ItemMutation::RemoveEdgeType { type_id, .. } => {
+                            crdt::edit_type(
+                                &graph.edge_meta(edge).map_err(|_| ItemError::Crdt)?,
+                                type_id,
+                                false,
+                            )?;
                         }
                         ItemMutation::Unlink { .. } => {
                             graph.delete_edge(edge).map_err(|_| ItemError::Crdt)?;
@@ -522,7 +630,15 @@ impl Store {
                                 return Err(ItemError::NotFound);
                             }
                             let position = self
-                                .order_position(tx, &row, &mut candidates, &parent, edge_id, order)
+                                .order_position(
+                                    tx,
+                                    &row,
+                                    &mut candidates,
+                                    &parent,
+                                    &old.relation,
+                                    edge_id,
+                                    order,
+                                )
                                 .await?;
                             crdt::set_placement(
                                 &graph,
@@ -555,6 +671,7 @@ impl Store {
                                     &row,
                                     &mut candidates,
                                     &old.parent_id,
+                                    &old.relation,
                                     edge_id,
                                     order,
                                 )
@@ -572,17 +689,9 @@ impl Store {
                     }
                 }
             }
-            if !matches!(
-                mutation,
-                ItemMutation::Link {
-                    order: ItemOrderTarget::End,
-                    ..
-                }
-            ) {
-                append.clear();
-            }
             flush(tx, key, &mut row, &mut candidates).await?;
         }
+        graph_schema::reconcile(tx, key, candidates.values().map(|c| &c.changes), true).await?;
         candidates.retain(|_, candidate| candidate.doc.oplog_vv() != candidate.base);
         if candidates.is_empty() {
             // Persist command identity without inventing a replicated operation or writer prefix.
@@ -681,7 +790,7 @@ impl Store {
         for mutation in mutations {
             if let ItemMutation::Create {
                 temp_id,
-                kind: ItemKind::Document | ItemKind::Message,
+                kind: ItemContentKind::Text | ItemContentKind::Structured,
                 ..
             } = mutation
             {

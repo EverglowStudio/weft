@@ -1,0 +1,689 @@
+//! Storage-level schema semantics, causal application, and offline conflict convergence.
+#![cfg(not(target_arch = "wasm32"))]
+mod item_support;
+use serde_json::{Value, json};
+use weft_storage::{Store, items::*};
+
+fn space() -> ItemSpaceKey {
+    ItemSpaceKey {
+        app_id: "metadata-schema".into(),
+        workspace_id: uuid::Uuid::new_v4().to_string(),
+    }
+}
+fn create(temp: &str, types: &[&str], properties: Value) -> ItemMutation {
+    ItemMutation::Create {
+        temp_id: temp.into(),
+        kind: ItemContentKind::Metadata,
+        types: types.iter().map(|v| (*v).into()).collect(),
+        title: temp.into(),
+        properties: serde_json::from_value(properties).unwrap(),
+        file: None,
+    }
+}
+fn schema(temp: &str, schema_type: &str, definition: Value) -> ItemMutation {
+    create(temp, &[schema_type], json!({"definition": definition}))
+}
+fn property(name: &str, kind: &str) -> Value {
+    json!({"name": name, "value_type": kind, "cardinality": "one", "ref_types": []})
+}
+fn relation(name: &str, cardinality: &str) -> Value {
+    json!({"name": name, "source_types": ["person"], "target_types": ["work"], "cardinality": cardinality})
+}
+fn link(temp: &str, parent: &str, child: &str, relation: &str) -> ItemMutation {
+    ItemMutation::Link {
+        temp_id: temp.into(),
+        parent: ItemRef::Id(parent.into()),
+        child: ItemRef::Id(child.into()),
+        relation: relation.into(),
+        types: vec!["assertion".into()],
+        name: String::new(),
+        properties: Default::default(),
+        order: ItemOrderTarget::End,
+    }
+}
+fn set(item: &str, key: &str, value: Value) -> ItemMutation {
+    ItemMutation::SetProperty {
+        item: ItemRef::Id(item.into()),
+        key: key.into(),
+        value: Some(value),
+    }
+}
+async fn mutate(
+    store: &Store,
+    key: &ItemSpaceKey,
+    command: &str,
+    mutations: &[ItemMutation],
+) -> ItemMutationResult {
+    store
+        .item_mutate(key, command, None, mutations)
+        .await
+        .unwrap()
+}
+async fn issues(store: &Store, key: &ItemSpaceKey) -> Vec<ItemSchemaIssue> {
+    let mut cursor = String::new();
+    let mut result = vec![];
+    loop {
+        let page = store.item_schema_issues(key, &cursor, 1).await.unwrap();
+        result.extend(page.entries);
+        cursor = page.through;
+        if !page.has_more {
+            break;
+        }
+    }
+    result
+}
+async fn sync(a: &Store, b: &Store, key: &ItemSpaceKey) {
+    item_support::forward(a, b, key).await;
+    item_support::forward(b, a, key).await;
+    item_support::forward(a, b, key).await;
+    assert_eq!(a.item_state(key).await.unwrap().pending, 0);
+    assert_eq!(b.item_state(key).await.unwrap().pending, 0);
+    assert_eq!(issues(a, key).await, issues(b, key).await);
+}
+
+async fn local_contract(store: &Store, key: &ItemSpaceKey) {
+    let made = mutate(store, key, "seed", &[
+        schema("person_type", TYPE_SCHEMA_TYPE, json!({"name": "person"})),
+        schema("score", PROPERTY_SCHEMA_TYPE, property("score", "unsigned")),
+        schema("authors", RELATION_SCHEMA_TYPE, relation("authors", "one")),
+        schema("owner", PROPERTY_SCHEMA_TYPE, json!({"name": "owner", "value_type": "ref", "cardinality": "many", "ref_types": ["person"]})),
+        create("person", &["person"], json!({"score": u64::MAX})),
+        create("work", &["work"], json!({})),
+    ]).await;
+    let person = &made.created_items["person"];
+    let work = &made.created_items["work"];
+    let score_schema = &made.created_items["score"];
+    mutate(
+        store,
+        key,
+        "valid",
+        &[
+            link("author", person, work, "authors"),
+            set(work, "owner", json!([person])),
+        ],
+    )
+    .await;
+    assert!(issues(store, key).await.is_empty());
+    let before = store.item_state(key).await.unwrap();
+    for (command, mutations) in [
+        ("bad-type", vec![set(person, "score", json!("oops"))]),
+        ("bad-many", vec![set(work, "owner", json!(person))]),
+        ("bad-ref-type", vec![set(work, "owner", json!([work]))]),
+        (
+            "bad-reference",
+            vec![set(
+                work,
+                "owner",
+                json!([uuid::Uuid::new_v4().to_string()]),
+            )],
+        ),
+        (
+            "bad-endpoint",
+            vec![link("reverse", work, person, "authors")],
+        ),
+        ("bad-one", vec![link("other", person, work, "authors")]),
+        (
+            "bad-rule-change",
+            vec![set(score_schema, "definition", property("score", "string"))],
+        ),
+        (
+            "bad-rule-delete",
+            vec![ItemMutation::Delete {
+                item: ItemRef::Id(score_schema.clone()),
+            }],
+        ),
+        (
+            "bad-endpoint-types",
+            vec![ItemMutation::RemoveType {
+                item: ItemRef::Id(person.clone()),
+                type_id: "person".into(),
+            }],
+        ),
+        (
+            "bad-delete-ref",
+            vec![ItemMutation::Delete {
+                item: ItemRef::Id(person.clone()),
+            }],
+        ),
+        (
+            "bad-type-definition-delete",
+            vec![ItemMutation::Delete {
+                item: ItemRef::Id(made.created_items["person_type"].clone()),
+            }],
+        ),
+        (
+            "duplicate-definition",
+            vec![schema(
+                "again",
+                PROPERTY_SCHEMA_TYPE,
+                property("score", "unsigned"),
+            )],
+        ),
+        (
+            "malformed-definition",
+            vec![schema(
+                "bad",
+                PROPERTY_SCHEMA_TYPE,
+                json!({"name":"malformed","value_type":"integer","cardinality":"one","ref_types":[],"unknown":true}),
+            )],
+        ),
+    ] {
+        assert_eq!(
+            store.item_mutate(key, command, None, &mutations).await,
+            Err(ItemError::SchemaViolation),
+            "{command}"
+        );
+        assert_eq!(
+            store.item_state(key).await.unwrap(),
+            before,
+            "{command} must roll back raw, index, and receipt"
+        );
+    }
+    assert!(issues(store, key).await.is_empty());
+    let query = ItemQuery {
+        scope: ItemQueryScope::All,
+        filter: ItemFilter {
+            types: vec!["person".into()],
+            properties: vec![ItemPropertyFilter {
+                path: vec!["score".into()],
+                operator: ItemPropertyOperator::Eq,
+                value: ItemScalar::Unsigned(u64::MAX),
+            }],
+        },
+        edge_filter: ItemFilter::default(),
+    };
+    let first = store.item_query(key, &query, "", 10).await.unwrap();
+    assert_eq!(first.entries.len(), 1);
+    assert_eq!(first.entries[0].item.id, *person);
+    store.item_rebuild(key).await.unwrap();
+    assert_eq!(store.item_query(key, &query, "", 10).await.unwrap(), first);
+    assert!(issues(store, key).await.is_empty());
+}
+#[tokio::test]
+async fn local_schema_validation_and_raw_rebuild_share_the_same_contract() {
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    local_contract(&store, &space()).await;
+}
+
+async fn linked_endpoint_lifecycle(store: &Store, key: &ItemSpaceKey) {
+    let made = mutate(store, key, "seed", &[
+        schema("authors", RELATION_SCHEMA_TYPE, relation("authors", "many")),
+        schema("tagged", RELATION_SCHEMA_TYPE, json!({"name": "tagged", "source_types": ["work"], "target_types": ["tag"], "cardinality": "many"})),
+        create("person", &["person"], json!({})),
+        create("work", &["work"], json!({"title": "retained"})),
+        create("tag", &["tag"], json!({})),
+    ]).await;
+    let person = &made.created_items["person"];
+    let work = &made.created_items["work"];
+    let tag = &made.created_items["tag"];
+    let mut author = link("author", person, work, "authors");
+    let mut tagged = link("tagged", work, tag, "tagged");
+    for mutation in [&mut author, &mut tagged] {
+        if let ItemMutation::Link { properties, .. } = mutation {
+            *properties =
+                serde_json::from_value(json!({"source": "public", "role": "assertion"})).unwrap();
+        }
+    }
+    mutate(store, key, "link", &[author, tagged]).await;
+    let authored = ItemQuery {
+        scope: ItemQueryScope::Children {
+            parent: person.clone(),
+            relation: "authors".into(),
+        },
+        filter: ItemFilter::default(),
+        edge_filter: ItemFilter::default(),
+    };
+    let tagged = ItemQuery {
+        scope: ItemQueryScope::Parents {
+            child: tag.clone(),
+            relation: "tagged".into(),
+        },
+        filter: ItemFilter::default(),
+        edge_filter: ItemFilter::default(),
+    };
+    let before_author = store.item_query(key, &authored, "", 10).await.unwrap();
+    let before_tagged = store.item_query(key, &tagged, "", 10).await.unwrap();
+    assert_eq!(before_author.entries.len(), 1);
+    assert_eq!(before_tagged.entries.len(), 1);
+    for (name, id, hides_author, hides_tagged) in [
+        ("work", work, true, true),
+        ("person", person, true, false),
+        ("tag", tag, false, true),
+    ] {
+        mutate(
+            store,
+            key,
+            &format!("delete-{name}"),
+            &[ItemMutation::Delete {
+                item: ItemRef::Id(id.clone()),
+            }],
+        )
+        .await;
+        assert!(issues(store, key).await.is_empty());
+        assert!(
+            !store
+                .item_get(key, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .summary
+                .alive
+        );
+        let hidden_author = store.item_query(key, &authored, "", 10).await.unwrap();
+        let hidden_tagged = store.item_query(key, &tagged, "", 10).await.unwrap();
+        assert_eq!(hidden_author.entries.len(), usize::from(!hides_author));
+        assert_eq!(hidden_tagged.entries.len(), usize::from(!hides_tagged));
+        store.item_rebuild(key).await.unwrap();
+        assert!(issues(store, key).await.is_empty());
+        assert_eq!(
+            store.item_query(key, &authored, "", 10).await.unwrap(),
+            hidden_author
+        );
+        assert_eq!(
+            store.item_query(key, &tagged, "", 10).await.unwrap(),
+            hidden_tagged
+        );
+        mutate(
+            store,
+            key,
+            &format!("restore-{name}"),
+            &[ItemMutation::Restore {
+                item: ItemRef::Id(id.clone()),
+            }],
+        )
+        .await;
+        assert!(issues(store, key).await.is_empty());
+        // Equality includes the original edge UUID, types and assertion properties.
+        assert_eq!(
+            store.item_query(key, &authored, "", 10).await.unwrap(),
+            before_author
+        );
+        assert_eq!(
+            store.item_query(key, &tagged, "", 10).await.unwrap(),
+            before_tagged
+        );
+    }
+}
+
+#[tokio::test]
+async fn soft_deleted_relation_endpoints_hide_and_restore_the_same_facts() {
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    linked_endpoint_lifecycle(&store, &space()).await;
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_one_relations_preserve_both_facts_and_converge_with_issues() {
+    let a = Store::open("sqlite::memory:").await.unwrap();
+    let b = Store::open("sqlite::memory:").await.unwrap();
+    let key = space();
+    let made = mutate(
+        &a,
+        &key,
+        "seed",
+        &[
+            schema("relation", RELATION_SCHEMA_TYPE, relation("authors", "one")),
+            create("person", &["person"], json!({})),
+            create("w1", &["work"], json!({})),
+            create("w2", &["work"], json!({})),
+        ],
+    )
+    .await;
+    item_support::forward(&a, &b, &key).await;
+    let person = &made.created_items["person"];
+    mutate(
+        &a,
+        &key,
+        "offline-a",
+        &[link("ea", person, &made.created_items["w1"], "authors")],
+    )
+    .await;
+    mutate(
+        &b,
+        &key,
+        "offline-b",
+        &[link("eb", person, &made.created_items["w2"], "authors")],
+    )
+    .await;
+    sync(&a, &b, &key).await;
+    let problems = issues(&a, &key).await;
+    assert_eq!(problems.len(), 2);
+    assert!(
+        problems
+            .iter()
+            .all(|v| v.code == ItemSchemaIssueCode::Cardinality)
+    );
+    let query = ItemQuery {
+        scope: ItemQueryScope::Children {
+            parent: person.clone(),
+            relation: "authors".into(),
+        },
+        filter: ItemFilter::default(),
+        edge_filter: ItemFilter::default(),
+    };
+    let facts = a.item_query(&key, &query, "", 10).await.unwrap();
+    assert_eq!(facts.entries.len(), 2);
+    assert_eq!(facts, b.item_query(&key, &query, "", 10).await.unwrap());
+    a.item_rebuild(&key).await.unwrap();
+    b.item_rebuild(&key).await.unwrap();
+    assert_eq!(issues(&a, &key).await, problems);
+    assert_eq!(issues(&b, &key).await, problems);
+    // Hiding one target clears issues on BOTH its incident edge and its sibling.
+    let w1 = &made.created_items["w1"];
+    let w2 = &made.created_items["w2"];
+    let second_edge = facts
+        .entries
+        .iter()
+        .find(|v| &v.item.id == w2)
+        .unwrap()
+        .edge
+        .as_ref()
+        .unwrap()
+        .id
+        .clone();
+    mutate(
+        &a,
+        &key,
+        "hide-first",
+        &[ItemMutation::Delete {
+            item: ItemRef::Id(w1.clone()),
+        }],
+    )
+    .await;
+    assert!(issues(&a, &key).await.is_empty());
+    sync(&a, &b, &key).await;
+    for store in [&a, &b] {
+        assert!(issues(store, &key).await.is_empty());
+        let visible = store.item_query(&key, &query, "", 10).await.unwrap();
+        assert_eq!(visible.entries.len(), 1);
+        assert_eq!(&visible.entries[0].item.id, w2);
+        store.item_rebuild(&key).await.unwrap();
+        assert!(issues(store, &key).await.is_empty());
+    }
+    let before = b.item_state(&key).await.unwrap();
+    assert_eq!(
+        b.item_mutate(
+            &key,
+            "conflicting-restore",
+            None,
+            &[ItemMutation::Restore {
+                item: ItemRef::Id(w1.clone())
+            }]
+        )
+        .await,
+        Err(ItemError::SchemaViolation)
+    );
+    assert_eq!(b.item_state(&key).await.unwrap(), before);
+    assert!(!b.item_get(&key, w1).await.unwrap().unwrap().summary.alive);
+    // Both local restorations are legal while the other fact is hidden. Their
+    // merged visibility must converge to the same precise Cardinality issues.
+    mutate(
+        &a,
+        &key,
+        "hide-second-edge",
+        &[ItemMutation::Unlink {
+            edge_id: second_edge.clone(),
+        }],
+    )
+    .await;
+    sync(&a, &b, &key).await;
+    mutate(
+        &a,
+        &key,
+        "restore-first",
+        &[ItemMutation::Restore {
+            item: ItemRef::Id(w1.clone()),
+        }],
+    )
+    .await;
+    mutate(
+        &b,
+        &key,
+        "restore-second-edge",
+        &[ItemMutation::RestoreEdge {
+            edge_id: second_edge,
+        }],
+    )
+    .await;
+    assert!(issues(&a, &key).await.is_empty());
+    assert!(issues(&b, &key).await.is_empty());
+    sync(&a, &b, &key).await;
+    for store in [&a, &b] {
+        assert_eq!(issues(store, &key).await, problems);
+        assert_eq!(store.item_query(&key, &query, "", 10).await.unwrap(), facts);
+        store.item_rebuild(&key).await.unwrap();
+        assert_eq!(issues(store, &key).await, problems);
+    }
+    // An unrelated edit remains possible while a conflict is visible.
+    mutate(
+        &a,
+        &key,
+        "unrelated",
+        &[ItemMutation::SetTitle {
+            item: ItemRef::Id(person.clone()),
+            title: "updated".into(),
+        }],
+    )
+    .await;
+    mutate(
+        &a,
+        &key,
+        "repair",
+        &[set(
+            &made.created_items["relation"],
+            "definition",
+            relation("authors", "many"),
+        )],
+    )
+    .await;
+    sync(&a, &b, &key).await;
+    assert!(issues(&a, &key).await.is_empty());
+}
+
+#[tokio::test]
+async fn concurrent_schema_value_and_endpoint_changes_reopen_with_identical_issues() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("graph.sqlite").display()
+    );
+    let a = Store::open(&url).await.unwrap();
+    let b = Store::open("sqlite::memory:").await.unwrap();
+    let key = space();
+    let made = mutate(
+        &a,
+        &key,
+        "seed",
+        &[
+            schema("score", PROPERTY_SCHEMA_TYPE, property("score", "integer")),
+            schema(
+                "relation",
+                RELATION_SCHEMA_TYPE,
+                relation("authors", "many"),
+            ),
+            create("person", &["person"], json!({"score": 1})),
+            create("work", &["work"], json!({})),
+        ],
+    )
+    .await;
+    item_support::forward(&a, &b, &key).await;
+    let person = &made.created_items["person"];
+    mutate(
+        &a,
+        &key,
+        "change-rule-and-types",
+        &[
+            set(
+                &made.created_items["score"],
+                "definition",
+                property("score", "unsigned"),
+            ),
+            ItemMutation::RemoveType {
+                item: ItemRef::Id(person.clone()),
+                type_id: "person".into(),
+            },
+        ],
+    )
+    .await;
+    mutate(
+        &b,
+        &key,
+        "offline-value-and-edge",
+        &[
+            set(person, "score", json!(-1)),
+            link("edge", person, &made.created_items["work"], "authors"),
+        ],
+    )
+    .await;
+    sync(&a, &b, &key).await;
+    let expected = issues(&a, &key).await;
+    assert!(
+        expected
+            .iter()
+            .any(|v| v.code == ItemSchemaIssueCode::ValueType)
+    );
+    assert!(
+        expected
+            .iter()
+            .any(|v| v.code == ItemSchemaIssueCode::SourceTypes)
+    );
+    drop(a);
+    let reopened = Store::open(&url).await.unwrap();
+    assert_eq!(issues(&reopened, &key).await, expected);
+    reopened.item_rebuild(&key).await.unwrap();
+    assert_eq!(issues(&reopened, &key).await, expected);
+    mutate(
+        &reopened,
+        &key,
+        "repair",
+        &[
+            set(person, "score", json!(2)),
+            ItemMutation::AddType {
+                item: ItemRef::Id(person.clone()),
+                type_id: "person".into(),
+            },
+        ],
+    )
+    .await;
+    sync(&reopened, &b, &key).await;
+    assert!(issues(&reopened, &key).await.is_empty());
+}
+
+#[tokio::test]
+async fn concurrent_duplicate_definitions_and_deleted_definitions_are_explicit() {
+    let a = Store::open("sqlite::memory:").await.unwrap();
+    let b = Store::open("sqlite::memory:").await.unwrap();
+    let key = space();
+    mutate(&a, &key, "origin", &[create("root", &[], json!({}))]).await;
+    item_support::forward(&a, &b, &key).await;
+    mutate(
+        &a,
+        &key,
+        "register-a",
+        &[schema("kind", TYPE_SCHEMA_TYPE, json!({"name":"work"}))],
+    )
+    .await;
+    mutate(
+        &b,
+        &key,
+        "register-b",
+        &[schema("kind", TYPE_SCHEMA_TYPE, json!({"name":"work"}))],
+    )
+    .await;
+    sync(&a, &b, &key).await;
+    assert_eq!(
+        issues(&a, &key)
+            .await
+            .iter()
+            .filter(|v| v.code == ItemSchemaIssueCode::DuplicateDefinition)
+            .count(),
+        2
+    );
+    let made = mutate(
+        &a,
+        &key,
+        "property-schema",
+        &[schema(
+            "score",
+            PROPERTY_SCHEMA_TYPE,
+            property("score", "unsigned"),
+        )],
+    )
+    .await;
+    sync(&a, &b, &key).await;
+    mutate(
+        &a,
+        &key,
+        "delete-unused-schema",
+        &[ItemMutation::Delete {
+            item: ItemRef::Id(made.created_items["score"].clone()),
+        }],
+    )
+    .await;
+    mutate(
+        &b,
+        &key,
+        "concurrent-first-use",
+        &[create("work", &["work"], json!({"score": 3}))],
+    )
+    .await;
+    sync(&a, &b, &key).await;
+    assert!(
+        issues(&a, &key)
+            .await
+            .iter()
+            .any(|v| v.code == ItemSchemaIssueCode::MissingDefinition)
+    );
+    let before = issues(&a, &key).await;
+    a.item_rebuild(&key).await.unwrap();
+    assert_eq!(issues(&a, &key).await, before);
+}
+
+#[tokio::test]
+async fn causal_schema_dependency_waits_without_disabling_validation() {
+    let source = Store::open("sqlite::memory:").await.unwrap();
+    let target = Store::open("sqlite::memory:").await.unwrap();
+    let key = space();
+    mutate(
+        &source,
+        &key,
+        "schema",
+        &[schema(
+            "score",
+            PROPERTY_SCHEMA_TYPE,
+            property("score", "unsigned"),
+        )],
+    )
+    .await;
+    mutate(
+        &source,
+        &key,
+        "use",
+        &[create("item", &["work"], json!({"score": 4}))],
+    )
+    .await;
+    let page = source.item_page(&key, None, 0, 10).await.unwrap();
+    assert_eq!(page.entries.len(), 2);
+    let result = item_support::transfer(&source, &target, &key, &page.entries[1].manifest).await;
+    assert!(!result.receipts[0].applied);
+    assert!(result.receipts[0].durable);
+    assert_eq!(target.item_state(&key).await.unwrap().item_count, 0);
+    item_support::transfer(&source, &target, &key, &page.entries[0].manifest).await;
+    target.item_recover(&key, 128).await.unwrap();
+    assert_eq!(target.item_state(&key).await.unwrap().pending, 0);
+    assert_eq!(target.item_state(&key).await.unwrap().item_count, 2);
+    assert!(issues(&target, &key).await.is_empty());
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "requires a fresh isolated WEFT_TEST_DATABASE_URL PostgreSQL database"]
+async fn postgres_schema_validation_and_rebuild() {
+    let url = std::env::var("WEFT_TEST_DATABASE_URL").expect("isolated PostgreSQL fixture");
+    assert!(url.starts_with("postgres://") || url.starts_with("postgresql://"));
+    Store::migrate(&url).await.unwrap();
+    let store = Store::open(&url).await.unwrap();
+    local_contract(&store, &space()).await;
+    linked_endpoint_lifecycle(&store, &space()).await;
+    store.close().await.unwrap();
+}

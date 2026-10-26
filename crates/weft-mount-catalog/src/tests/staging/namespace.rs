@@ -190,9 +190,9 @@ async fn only_real_page_marks_empty_directories_observed_and_published_children_
         let f = Fixture::open(100).await;
         let made = f
             .mutate(&[
-                create("empty", ItemKind::Folder, None),
-                create("unvisited", ItemKind::Folder, None),
-                create("nested", ItemKind::Folder, None),
+                create("empty", ItemContentKind::Metadata, None),
+                create("unvisited", ItemContentKind::Metadata, None),
+                create("nested", ItemContentKind::Metadata, None),
                 link("empty", reference(&f.items["root"]), temp("empty"), "Empty"),
                 link(
                     "unvisited",

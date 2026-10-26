@@ -45,7 +45,7 @@ async fn title(owner: &Owner, key: &ItemBodyKey) -> Result<()> {
         })
         .await?;
     assert_eq!(item.summary.id, key.item_id);
-    assert_eq!(item.summary.kind, ItemKind::Document);
+    assert_eq!(item.summary.kind, ItemContentKind::Text);
     assert!(item.summary.alive);
     assert_eq!(item.summary.title, "Footprint");
     assert_eq!(item.body_ref.as_deref(), Some(key.item_id.as_str()));
@@ -77,7 +77,8 @@ async fn main() -> Result<()> {
             expected_version: None,
             mutations: vec![ItemMutation::Create {
                 temp_id: "large".into(),
-                kind: ItemKind::Document,
+                kind: ItemContentKind::Text,
+                types: vec!["weft:document".into()],
                 title: "Footprint".into(),
                 properties: Default::default(),
                 file: None,

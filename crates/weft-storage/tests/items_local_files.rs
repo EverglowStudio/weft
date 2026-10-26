@@ -23,7 +23,8 @@ async fn stores(url: &str) -> (Store, Store, ItemSpaceKey, String, ItemFile) {
             None,
             &[ItemMutation::Create {
                 temp_id: "file".into(),
-                kind: ItemKind::File,
+                kind: ItemContentKind::File,
+                types: vec![],
                 title: "file".into(),
                 properties: Default::default(),
 

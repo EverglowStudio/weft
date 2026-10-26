@@ -320,8 +320,9 @@ async fn failed_ready_postwrite_rolls_back_item_and_command_receipt() {
     let file = p.target.intent.as_ref().unwrap().file.clone().unwrap();
     let command_id = uuid::Uuid::new_v4().to_string();
     let mutations = vec![ItemMutation::Create {
+        types: vec!["weft:file".into()],
         temp_id: "item".into(),
-        kind: ItemKind::File,
+        kind: ItemContentKind::File,
         title: "rollback probe".into(),
         properties: Default::default(),
         file: Some(file),

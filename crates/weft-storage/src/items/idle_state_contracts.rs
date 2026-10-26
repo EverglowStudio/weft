@@ -39,7 +39,8 @@ async fn fresh_work_contract(reader: &Store, writer: &Store) -> (ItemSpaceKey, I
             None,
             &[ItemMutation::Create {
                 temp_id: "new".into(),
-                kind: ItemKind::Folder,
+                kind: ItemContentKind::Metadata,
+                types: vec![DIRECTORY_TYPE.into()],
                 title: "committed after idle".into(),
                 properties: Default::default(),
                 file: None,

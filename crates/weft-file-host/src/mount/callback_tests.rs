@@ -3,7 +3,7 @@
 use super::*;
 use crate::{Config, FileHost, mount::MountOptions};
 use std::time::Duration;
-use weft_storage::items::{ItemKind, ItemMutation, ItemSpaceKey};
+use weft_storage::items::{ItemContentKind, ItemMutation, ItemSpaceKey};
 
 #[cfg(target_os = "macos")]
 #[path = "close_tests.rs"]
@@ -57,8 +57,9 @@ async fn host() -> (
             &id(),
             None,
             &[ItemMutation::Create {
+                types: vec![weft_storage::items::DIRECTORY_TYPE.into()],
                 temp_id: "root".into(),
-                kind: ItemKind::Folder,
+                kind: ItemContentKind::Metadata,
                 title: "Root".into(),
                 properties: Default::default(),
                 file: None,
@@ -506,6 +507,8 @@ async fn reproject_retirement_delivers_the_actual_tombstone_not_the_receipt_inod
             &id(),
             None,
             &[ItemMutation::Link {
+                relation: weft_storage::items::DIRECTORY_RELATION.into(),
+                types: vec![],
                 temp_id: "back".into(),
                 parent: ItemRef::Id(b.canonical_item_id.clone()),
                 child: ItemRef::Id(a.canonical_item_id.clone()),

@@ -34,7 +34,8 @@ pub async fn create(owner: &Owner, app: &str, name: &str) -> ItemBodyKey {
             expected_version: None,
             mutations: vec![ItemMutation::Create {
                 temp_id: "document".into(),
-                kind: ItemKind::Document,
+                kind: ItemContentKind::Text,
+                types: vec!["weft:document".into()],
                 title: name.into(),
                 properties: Default::default(),
                 file: None,

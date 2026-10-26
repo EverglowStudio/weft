@@ -474,6 +474,7 @@ impl Store {
                 projection::project(tx, key, row, c).await?;
             }
         }
+        graph_schema::reconcile(tx, key, candidates.values().map(|c| &c.changes), false).await?;
         self.item_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())

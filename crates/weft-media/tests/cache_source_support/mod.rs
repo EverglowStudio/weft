@@ -32,7 +32,8 @@ use weft_media::{CacheSource, CancellationToken, MediaResult, Representation};
 use weft_storage::{
     Store,
     items::{
-        ItemFile, ItemKind, ItemMutation, ItemRef, ItemSpaceKey, LocalFileFact, LocalFileStatus,
+        ItemContentKind, ItemFile, ItemMutation, ItemRef, ItemSpaceKey, LocalFileFact,
+        LocalFileStatus,
     },
 };
 
@@ -85,8 +86,9 @@ impl Fixture {
                 "import",
                 None,
                 &[ItemMutation::Create {
+                    types: vec!["weft:file".into()],
                     temp_id: "file".into(),
-                    kind: ItemKind::File,
+                    kind: ItemContentKind::File,
                     title: "media".into(),
                     properties: Default::default(),
                     file: Some(item_file(&manifest)),

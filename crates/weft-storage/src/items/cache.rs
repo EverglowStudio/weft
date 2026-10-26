@@ -20,6 +20,7 @@ pub(super) struct Candidate {
     pub allocation_full: bool,
     pub created_items: BTreeMap<String, String>,
     pub created_edges: BTreeMap<String, String>,
+    pub changes: super::graph_schema::Changes,
     pub projected_items: u64,
     pub projected_edges: u64,
 }
@@ -222,6 +223,7 @@ pub(super) fn fresh(
         allocation_full: false,
         created_items: BTreeMap::new(),
         created_edges: BTreeMap::new(),
+        changes: super::graph_schema::Changes::default(),
         projected_items: 0,
         projected_edges: 0,
     })
@@ -335,6 +337,7 @@ impl Store {
             allocation_full: false,
             created_items: BTreeMap::new(),
             created_edges: BTreeMap::new(),
+            changes: super::graph_schema::Changes::default(),
             projected_items: 0,
             projected_edges: 0,
         };

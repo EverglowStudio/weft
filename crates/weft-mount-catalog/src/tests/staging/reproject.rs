@@ -240,9 +240,9 @@ async fn actual_directory_cycle_reprojection_keeps_old_ids_fds_and_retires_posto
         let f = Fixture::open(200).await;
         let graph = f
             .mutate(&[
-                create("a", ItemKind::Folder, None),
-                create("b", ItemKind::Folder, None),
-                create("c", ItemKind::Folder, None),
+                create("a", ItemContentKind::Metadata, None),
+                create("b", ItemContentKind::Metadata, None),
+                create("c", ItemContentKind::Metadata, None),
                 link("a", reference(&f.items["root"]), temp("a"), "A"),
                 link("b", temp("a"), temp("b"), "B"),
                 link("back", temp("b"), temp("a"), "back"),

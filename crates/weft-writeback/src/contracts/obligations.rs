@@ -232,8 +232,9 @@ async fn all_roots_spaces_and_uncommitted_projection_are_visible_in_the_supplied
             &id(),
             None,
             &[ItemMutation::Create {
+                types: vec!["weft:file".into()],
                 temp_id: "file".into(),
-                kind: ItemKind::File,
+                kind: ItemContentKind::File,
                 title: "other".into(),
                 properties: Default::default(),
                 file: Some(other.initial_file.clone()),

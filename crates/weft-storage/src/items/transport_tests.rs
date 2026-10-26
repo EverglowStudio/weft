@@ -14,7 +14,8 @@ fn key() -> ItemSpaceKey {
 fn create(n: &str) -> ItemMutation {
     ItemMutation::Create {
         temp_id: n.into(),
-        kind: ItemKind::Folder,
+        kind: ItemContentKind::Metadata,
+        types: vec![DIRECTORY_TYPE.into()],
         title: n.into(),
         properties: Default::default(),
         file: None,

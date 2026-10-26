@@ -7,6 +7,8 @@ service ItemService {
   rpc Get(ItemKey) returns (Item);
   rpc Snapshot(ItemKey) returns (ItemSnapshot);
   rpc Children(ListRequest) returns (ItemList);
+  rpc Query(QueryRequest) returns (ItemList);
+  rpc SchemaIssues(SchemaIssuesRequest) returns (SchemaIssueList);
   rpc ChildrenWindow(ChildrenWindowRequest) returns (ItemList);
   rpc Parents(ListRequest) returns (ItemList);
   rpc State(ItemSpaceKey) returns (SpaceState);
@@ -55,7 +57,7 @@ message SpaceState {
   uint32 pending = 5;
   // Alive canonical Item records.
   uint64 item_count = 6;
-  // Alive Entry records, including entries hidden by a deleted canonical endpoint.
+  // Alive graph edges, including edges hidden by a deleted canonical endpoint.
   // Children/Parents visibility additionally requires both canonical endpoints alive.
   uint64 edge_count = 7;
   // Local database identity and applied-change journal, independent of raw head.
@@ -63,12 +65,25 @@ message SpaceState {
   uint64 change_head = 9;
 }
 message ItemFile { string hash = 1; uint64 size = 2; string media_type = 3; }
-message ItemSummary { string id = 1; string kind = 2; string title = 3; ItemFile file = 4; bool alive = 5; }
+message ItemSummary { string id = 1; string kind = 2; string title = 3; ItemFile file = 4; bool alive = 5; repeated string types = 6; }
 message Item { ItemSummary summary = 1; string properties_json = 2; optional string body_ref = 3; }
-message ItemEdge { string id = 1; string parent = 2; string child = 3; bool alive = 4; bool visible = 5; string properties_json = 6; string position = 7; string name = 8; }
+message ItemEdge { string id = 1; string parent = 2; string child = 3; bool alive = 4; bool visible = 5; string properties_json = 6; string position = 7; string name = 8; string relation = 9; repeated string types = 10; }
 message ItemEntry { ItemSummary item = 1; ItemEdge edge = 2; }
 message ItemList { repeated ItemEntry entries = 1; string through = 2; bool has_more = 3; }
 message ListRequest { ItemSpaceKey space = 1; string item_id = 2; string after = 3; uint32 limit = 4; }
+// query_json encodes the typed Rust ItemQuery union, including lossless scalar values.
+// SQL applies every filter before LIMIT; after is scoped to this exact query.
+message QueryRequest { ItemSpaceKey space = 1; string query_json = 2; string after = 3; uint32 limit = 4; }
+message SchemaIssuesRequest { ItemSpaceKey space = 1; string after = 2; uint32 limit = 3; }
+message SchemaIssue {
+  oneof subject {
+    string item_id = 1;
+    string edge_id = 2;
+  }
+  string schema_id = 3;
+  string code = 4;
+}
+message SchemaIssueList { repeated SchemaIssue entries = 1; string through = 2; bool has_more = 3; }
 
 // Inclusive live point anchor; the response reuses the existing exclusive Children cursor.
 message ChildrenWindowRequest {
@@ -192,7 +207,7 @@ message BodyState {
   string availability = 6;
   bool selected = 7;
 }
-// Ready has exactly one projection: document text or a typed Message tree.
+// Ready has exactly one projection: Text content or a typed Structured tree.
 message BodySnapshot { BodyState state = 1; optional string text = 2; optional string structured_json = 3; }
 message BodyEditRequest {
   BodyKey key = 1;

@@ -41,6 +41,7 @@ fn storage_rpc_mapping_keeps_local_safe_causes_out_of_serialization() {
 fn item_rpc_mapping_preserves_classification_and_local_database_causes() {
     for (error, expected) in [
         (ItemError::InvalidKey, ErrorCode::InvalidArgument),
+        (ItemError::SchemaViolation, ErrorCode::InvalidArgument),
         (ItemError::NotFound, ErrorCode::NotFound),
         (ItemError::Conflict, ErrorCode::Aborted),
         (ItemError::Capacity, ErrorCode::ResourceExhausted),

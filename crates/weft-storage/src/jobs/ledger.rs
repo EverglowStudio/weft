@@ -5,7 +5,7 @@ use super::{
     types::{decode, encode},
     *,
 };
-use crate::items::ItemKind;
+use crate::items::ItemContentKind;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, Set,
     sea_query::{Expr, OnConflict},
@@ -127,7 +127,7 @@ impl JobStore {
                         return Err(JobError::Conflict);
                     }
                     let (object, baseline) = records::object(&row)?;
-                    if (object.kind == ItemKind::Folder) != value.source.directory {
+                    if (object.kind == ItemContentKind::Metadata) != value.source.directory {
                         return Err(JobError::Conflict);
                     }
                     PublicationBase::Existing {

@@ -10,8 +10,10 @@ precise same-incarnation rejection; its reversal, old-reader and timeout checks
 are unchanged. Historical freezes and reports remain unchanged. Module evidence
 does not replace the pending production mounted verification.
 
-The crate projects existing Item storage Folder/File Items and Entry edges into lazily
-realized paths. It stores a node-local applied catalog, durable publication
+The generic metadata graph uses catalog schema 6. It projects File Items and
+Metadata Items carrying `weft:directory`, through `weft:directory_entry` edges,
+into lazily realized paths. Other relations and ordinary metadata nodes do not
+participate in directory lookup, name conflicts or emptiness checks. It stores a node-local applied catalog, durable publication
 intents and idempotent receipts on the existing platform Store connection. It
 does not mount a filesystem, serialize document bodies, read media bytes, own a
 storage actor, or run background work. Mount publisher supplies the actual OS publisher.
@@ -212,7 +214,7 @@ Both reject non-SQLite backends. NAS/cloud PostgreSQL nodes receive published
 business versions through Item storage/organization synchronization and the file pipeline; they do not initialize
 this local mount domain. The crate exports no API on `wasm32`.
 
-Schema version 5 owns thirteen tables: `weft_mount_metadata`, `weft_mount`,
+Schema version 6 owns thirteen tables: `weft_mount_metadata`, `weft_mount`,
 `weft_mount_entry`, `weft_mount_object`, `weft_mount_intent`,
 `weft_mount_receipt`, `weft_mount_name_binding`, `weft_mount_stage`,
 `weft_mount_native`, `weft_mount_attributes`, `weft_mount_xattr`,
@@ -222,14 +224,14 @@ repaired or migrated. Strict open
 checks the version, required columns and exact definitions of all twenty-three required
 indexes. A missing, partial, old or differently indexed layout returns `Schema`.
 Ordinary reads never create tables or indexes.
-Versions 1, 2, 3 and 4 are explicitly rejected by this candidate. There
+Previous schema versions are explicitly rejected. There
 is no upgrade path that rewrites an existing catalog during open.
 
 The two additional indexes on the existing Item storage edge projection are explicitly
 constructed with SeaQuery:
 
-- `weft_mount_graph_name`: `(app_id, workspace_id, parent_id, alive, name, edge_id)`.
-- `weft_mount_graph_id`: `(app_id, workspace_id, parent_id, alive, edge_id)`.
+- `weft_mount_graph_name`: `(app_id, workspace_id, parent_id, relation, alive, name, edge_id)`.
+- `weft_mount_graph_id`: `(app_id, workspace_id, parent_id, relation, alive, edge_id)`.
 
 Queries select bounded metadata from real Item storage Item/Entry projections. This crate
 does not copy platform schema, CRDT checkpoints or the full graph. Public

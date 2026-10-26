@@ -10,7 +10,8 @@ pub fn space(workspace: &str) -> ItemSpaceKey {
 pub fn create(temp: &str, title: &str) -> ItemMutation {
     ItemMutation::Create {
         temp_id: temp.into(),
-        kind: ItemKind::Document,
+        kind: ItemContentKind::Text,
+        types: vec!["weft:document".into()],
         title: title.into(),
         properties: Default::default(),
         file: None,

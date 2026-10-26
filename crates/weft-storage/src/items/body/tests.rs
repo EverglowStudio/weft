@@ -16,7 +16,8 @@ pub(super) async fn document(store: &Store, name: &str) -> ItemBodyKey {
             None,
             &[ItemMutation::Create {
                 temp_id: "doc".into(),
-                kind: ItemKind::Document,
+                kind: ItemContentKind::Text,
+                types: vec![],
                 title: "title".into(),
                 properties: Default::default(),
                 file: None,
@@ -426,10 +427,11 @@ async fn organization_and_all_new_bodies_rollback_when_body_sql_fails() {
         .map(|n| ItemMutation::Create {
             temp_id: format!("d{n}"),
             kind: if n == 0 {
-                ItemKind::Document
+                ItemContentKind::Text
             } else {
-                ItemKind::Message
+                ItemContentKind::Structured
             },
+            types: vec![],
             title: String::new(),
             properties: Default::default(),
             file: None,

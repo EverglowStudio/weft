@@ -154,11 +154,19 @@ async fn create(owner: &Owner, space: &ItemSpaceKey, count: usize) -> Vec<ItemBo
             expected_version: None,
             mutations: (0..count)
                 .map(|i| ItemMutation::Create {
+                    types: vec![
+                        if i == count - 1 {
+                            "test:message"
+                        } else {
+                            "test:document"
+                        }
+                        .into(),
+                    ],
                     temp_id: i.to_string(),
                     kind: if i == count - 1 {
-                        ItemKind::Message
+                        ItemContentKind::Structured
                     } else {
-                        ItemKind::Document
+                        ItemContentKind::Text
                     },
                     title: i.to_string(),
                     properties: Default::default(),

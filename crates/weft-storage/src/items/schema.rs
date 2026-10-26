@@ -6,7 +6,7 @@ use sea_orm::{
     sea_query::{Alias, ColumnDef, Expr, ExprTrait, Func, Index, Query, Table},
 };
 
-pub(super) const SCHEMA_VERSION: i32 = 6;
+pub(super) const SCHEMA_VERSION: i32 = 7;
 
 pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
     let mut tables = Query::select();
@@ -135,6 +135,7 @@ pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
                 "app_id",
                 "workspace_id",
                 "parent_id",
+                "relation",
                 "alive",
                 "position",
                 "edge_sort",
@@ -144,7 +145,20 @@ pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
         (
             "weft_item_parents",
             "weft_item_edge",
-            vec!["app_id", "workspace_id", "child_id", "alive", "edge_id"],
+            vec![
+                "app_id",
+                "workspace_id",
+                "child_id",
+                "relation",
+                "alive",
+                "edge_id",
+            ],
+            false,
+        ),
+        (
+            "weft_item_relation",
+            "weft_item_edge",
+            vec!["app_id", "workspace_id", "relation", "edge_id"],
             false,
         ),
         (
@@ -218,10 +232,14 @@ pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
         }
         db!(tx.execute(&index))?;
     }
+    super::graph_index::create_schema(tx).await?;
+    super::graph_schema::create_schema(tx).await?;
     Ok(())
 }
 
 pub async fn validate_schema(conn: &impl ConnectionTrait) -> ItemResult<()> {
+    super::graph_index::validate_schema(conn).await?;
+    super::graph_schema::validate_schema(conn).await?;
     // LIMIT 0 checks column existence without loading a checkpoint or body payload.
     macro_rules! check { ($($entity:ident),+) => { $(
         db!($entity::Entity::find().limit(0).all(conn)).map_err(|_| ItemError::Schema)?;

@@ -28,8 +28,17 @@ fn reference(id: &str) -> ItemRef {
 fn temp(id: &str) -> ItemRef {
     ItemRef::Temp(id.to_owned())
 }
-fn create(name: &str, kind: ItemKind, file: Option<ItemFile>) -> ItemMutation {
+fn create(name: &str, kind: ItemContentKind, file: Option<ItemFile>) -> ItemMutation {
     ItemMutation::Create {
+        types: vec![
+            match kind {
+                ItemContentKind::Metadata => weft_storage::items::DIRECTORY_TYPE,
+                ItemContentKind::Text => "weft:document",
+                ItemContentKind::Structured => "weft:message",
+                ItemContentKind::File => "weft:file",
+            }
+            .into(),
+        ],
         temp_id: name.into(),
         kind,
         title: name.into(),
@@ -39,6 +48,8 @@ fn create(name: &str, kind: ItemKind, file: Option<ItemFile>) -> ItemMutation {
 }
 fn link(name: &str, parent: ItemRef, child: ItemRef, display: &str) -> ItemMutation {
     ItemMutation::Link {
+        relation: weft_storage::items::DIRECTORY_RELATION.into(),
+        types: vec![],
         temp_id: name.into(),
         parent,
         child,
@@ -90,12 +101,12 @@ impl Fixture {
                 &id(),
                 None,
                 &[
-                    create("root", ItemKind::Folder, None),
-                    create("p1", ItemKind::Folder, None),
-                    create("p2", ItemKind::Folder, None),
-                    create("shared", ItemKind::Folder, None),
-                    create("old", ItemKind::File, Some(old.clone())),
-                    create("new", ItemKind::File, Some(new.clone())),
+                    create("root", ItemContentKind::Metadata, None),
+                    create("p1", ItemContentKind::Metadata, None),
+                    create("p2", ItemContentKind::Metadata, None),
+                    create("shared", ItemContentKind::Metadata, None),
+                    create("old", ItemContentKind::File, Some(old.clone())),
+                    create("new", ItemContentKind::File, Some(new.clone())),
                     link("p1", temp("root"), temp("p1"), "P1"),
                     link("p2", temp("root"), temp("p2"), "P2"),
                     link("shared1", temp("p1"), temp("shared"), "Shared"),
@@ -277,6 +288,7 @@ async fn strict_schema_open_rejects_missing_old_partial_and_wrong_indexes() {
             .col(sea_orm::sea_query::Alias::new("app_id"))
             .col(sea_orm::sea_query::Alias::new("workspace_id"))
             .col(sea_orm::sea_query::Alias::new("parent_id"))
+            .col(sea_orm::sea_query::Alias::new("relation"))
             .col(sea_orm::sea_query::Alias::new("alive"))
             .col(sea_orm::sea_query::Alias::new("edge_id"))
             .to_owned();

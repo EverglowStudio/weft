@@ -120,6 +120,8 @@ pub(super) mod item {
         pub native_id: String,
         pub created_by: String,
         pub kind: String,
+        #[sea_orm(column_type = "Text")]
+        pub types: String,
         pub alive: bool,
         pub file_hash: Option<String>,
         pub file_size: Option<i64>,
@@ -155,6 +157,9 @@ pub(super) mod edge {
         pub created_by: String,
         pub parent_id: String,
         pub child_id: String,
+        pub relation: String,
+        #[sea_orm(column_type = "Text")]
+        pub types: String,
         pub position: Vec<u8>,
         pub edge_sort: Vec<u8>,
         pub alive: bool,

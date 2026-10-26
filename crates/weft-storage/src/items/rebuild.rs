@@ -30,6 +30,8 @@ impl Store {
                 .filter(item::Column::AppId.eq(&key.app_id))
                 .filter(item::Column::WorkspaceId.eq(&key.workspace_id))
                 .exec(&tx))?;
+            graph_index::clear(&tx, key).await?;
+            graph_schema::clear(&tx, key).await?;
             row.item_records = 0;
             row.edge_records = 0;
             row.item_count = 0;
@@ -119,6 +121,7 @@ impl Store {
                     }
                 }
             }
+            graph_schema::rebuild(&tx, key).await?;
             persistence::save(&tx, &row).await?;
             crate::notify_changed(&tx).await.map_err(ItemError::from)?;
             Ok((persistence::state(&row)?, vec![]))

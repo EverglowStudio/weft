@@ -76,20 +76,24 @@ impl Fixture {
                 None,
                 &[
                     ItemMutation::Create {
+                        types: vec![weft_storage::items::DIRECTORY_TYPE.into()],
                         temp_id: "root".into(),
-                        kind: ItemKind::Folder,
+                        kind: ItemContentKind::Metadata,
                         title: "root".into(),
                         properties: Default::default(),
                         file: None,
                     },
                     ItemMutation::Create {
+                        types: vec!["weft:file".into()],
                         temp_id: "file".into(),
-                        kind: ItemKind::File,
+                        kind: ItemContentKind::File,
                         title: "file".into(),
                         properties: Default::default(),
                         file: Some(initial.clone()),
                     },
                     ItemMutation::Link {
+                        relation: weft_storage::items::DIRECTORY_RELATION.into(),
+                        types: vec![],
                         temp_id: "edge".into(),
                         parent: ItemRef::Temp("root".into()),
                         child: ItemRef::Temp("file".into()),
@@ -98,6 +102,8 @@ impl Fixture {
                         order: ItemOrderTarget::End,
                     },
                     ItemMutation::Link {
+                        relation: weft_storage::items::DIRECTORY_RELATION.into(),
+                        types: vec![],
                         temp_id: "alias".into(),
                         parent: ItemRef::Temp("root".into()),
                         child: ItemRef::Temp("file".into()),
@@ -929,13 +935,16 @@ async fn catalog_temp_replace_and_unlink_never_retarget_existing_handle() {
             None,
             &[
                 ItemMutation::Create {
+                    types: vec!["weft:file".into()],
                     temp_id: "new".into(),
-                    kind: ItemKind::File,
+                    kind: ItemContentKind::File,
                     title: "temp".into(),
                     properties: Default::default(),
                     file: Some(new_file.clone()),
                 },
                 ItemMutation::Link {
+                    relation: weft_storage::items::DIRECTORY_RELATION.into(),
+                    types: vec![],
                     temp_id: "new-edge".into(),
                     parent: ItemRef::Id(root.canonical_item_id),
                     child: ItemRef::Temp("new".into()),

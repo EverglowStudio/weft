@@ -131,7 +131,8 @@ async fn publication_lifecycle(url: &str) {
         &r.space,
         ItemMutation::Create {
             temp_id: "unrelated".into(),
-            kind: ItemKind::Folder,
+            kind: ItemContentKind::Metadata,
+            types: vec![DIRECTORY_TYPE.into()],
             title: "Unrelated".into(),
             properties: Default::default(),
             file: None,
@@ -261,7 +262,8 @@ async fn user_projection_and_entry_edits_are_conflicts_without_restore() {
         &r.space,
         ItemMutation::Create {
             temp_id: "parent".into(),
-            kind: ItemKind::Folder,
+            kind: ItemContentKind::Metadata,
+            types: vec![DIRECTORY_TYPE.into()],
             title: "Parent".into(),
             properties: Default::default(),
             file: None,

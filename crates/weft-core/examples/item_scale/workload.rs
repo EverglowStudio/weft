@@ -18,10 +18,20 @@ pub(super) struct Seed {
     edges: BTreeMap<String, (String, String)>,
 }
 
-fn create(name: &str, kind: ItemKind, file: Option<ItemFile>) -> ItemMutation {
+fn fixture_types(kind: ItemContentKind) -> Vec<String> {
+    match kind {
+        ItemContentKind::Metadata => vec![DIRECTORY_TYPE.into()],
+        ItemContentKind::Text => vec!["weft:document".into()],
+        ItemContentKind::Structured => vec!["weft:message".into()],
+        ItemContentKind::File => vec!["weft:file".into()],
+    }
+}
+
+fn create(name: &str, kind: ItemContentKind, file: Option<ItemFile>) -> ItemMutation {
     ItemMutation::Create {
         temp_id: name.into(),
         kind,
+        types: fixture_types(kind),
         title: name.into(),
         properties: BTreeMap::new(),
         file,
@@ -30,6 +40,8 @@ fn create(name: &str, kind: ItemKind, file: Option<ItemFile>) -> ItemMutation {
 
 fn link(name: &str, parent: ItemRef, child: ItemRef) -> ItemMutation {
     ItemMutation::Link {
+        relation: DIRECTORY_RELATION.into(),
+        types: Vec::new(),
         name: name.into(),
         order: ItemOrderTarget::End,
         temp_id: name.into(),
@@ -171,9 +183,9 @@ pub(super) async fn seed(client: &Client, size: usize) -> Result<Seed> {
             command_id: "seed-roots".into(),
             expected_version: Some(vec![]),
             mutations: vec![
-                create("wide", ItemKind::Folder, None),
-                create("alternate-a", ItemKind::Folder, None),
-                create("alternate-b", ItemKind::Folder, None),
+                create("wide", ItemContentKind::Metadata, None),
+                create("alternate-a", ItemContentKind::Metadata, None),
+                create("alternate-b", ItemContentKind::Metadata, None),
                 link(
                     "cycle-a-b",
                     ItemRef::Temp("alternate-a".into()),
@@ -199,7 +211,8 @@ pub(super) async fn seed(client: &Client, size: usize) -> Result<Seed> {
             id.clone(),
             ItemSummary {
                 id: id.clone(),
-                kind: ItemKind::Folder,
+                kind: ItemContentKind::Metadata,
+                types: fixture_types(ItemContentKind::Metadata),
                 title: name.clone(),
                 file: None,
                 alive: true,
@@ -232,9 +245,9 @@ pub(super) async fn seed(client: &Client, size: usize) -> Result<Seed> {
         for index in start..end {
             let name = format!("child-{index:05}");
             let (kind, description) = match index {
-                0 => (ItemKind::Document, None),
-                1 => (ItemKind::File, Some(file.clone())),
-                _ => (ItemKind::Folder, None),
+                0 => (ItemContentKind::Text, None),
+                1 => (ItemContentKind::File, Some(file.clone())),
+                _ => (ItemContentKind::Metadata, None),
             };
             mutations.push(create(&name, kind, description));
             mutations.push(link(
@@ -255,14 +268,16 @@ pub(super) async fn seed(client: &Client, size: usize) -> Result<Seed> {
         for index in start..end {
             let name = format!("child-{index:05}");
             let id = created(&value.created_items, &name)?;
+            let kind = match index {
+                0 => ItemContentKind::Text,
+                1 => ItemContentKind::File,
+                _ => ItemContentKind::Metadata,
+            };
             let summary = ItemSummary {
                 id: id.clone(),
                 title: name,
-                kind: match index {
-                    0 => ItemKind::Document,
-                    1 => ItemKind::File,
-                    _ => ItemKind::Folder,
-                },
+                kind,
+                types: fixture_types(kind),
                 file: (index == 1).then(|| file.clone()),
                 alive: true,
             };

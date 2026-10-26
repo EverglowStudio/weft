@@ -7,7 +7,10 @@ use sea_orm::{
 use std::collections::BTreeMap;
 use weft_storage::{
     Store,
-    items::{ItemKind, ItemMutation, ItemOrderTarget, ItemRef, LocalFileFact, LocalFileStatus},
+    items::{
+        DIRECTORY_RELATION, DIRECTORY_TYPE, ItemContentKind, ItemMutation, ItemOrderTarget,
+        ItemRef, LocalFileFact, LocalFileStatus,
+    },
 };
 
 impl CatalogStore {
@@ -22,12 +25,12 @@ impl CatalogStore {
         sql::uuid(&request.operation_id)?;
         sql::uuid(&request.mount_id)?;
         let name = names::normalize_name(&request.name)?;
-        let kind = match (request.kind, &request.file) {
+        let (kind, type_id) = match (request.kind, &request.file) {
             (EntryKind::File, Some(file)) if file.size == 0 => {
                 sql::file(file)?;
-                ItemKind::File
+                (ItemContentKind::File, "weft:file")
             }
-            (EntryKind::Directory, None) => ItemKind::Folder,
+            (EntryKind::Directory, None) => (ItemContentKind::Metadata, DIRECTORY_TYPE),
             (EntryKind::CycleLink, _) => return Err(CatalogError::Unsupported),
             _ => return Err(CatalogError::Invalid),
         };
@@ -84,6 +87,7 @@ impl CatalogStore {
                     None,
                     &[
                         ItemMutation::Create {
+                            types: vec![type_id.into()],
                             temp_id: "created".into(),
                             kind,
                             title: name.clone(),
@@ -91,6 +95,8 @@ impl CatalogStore {
                             file: request.file.clone(),
                         },
                         ItemMutation::Link {
+                            relation: DIRECTORY_RELATION.into(),
+                            types: vec![],
                             temp_id: "entry".into(),
                             parent: ItemRef::Id(parent.canonical_item_id.clone()),
                             child: ItemRef::Temp("created".into()),

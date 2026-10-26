@@ -19,7 +19,8 @@ fn entry(parent_id: &str, entry_id: &str) -> ItemChildrenAnchor {
 fn create(name: &str) -> ItemMutation {
     ItemMutation::Create {
         temp_id: name.into(),
-        kind: ItemKind::Folder,
+        kind: ItemContentKind::Metadata,
+        types: vec![DIRECTORY_TYPE.into()],
         title: name.into(),
         properties: Default::default(),
         file: None,
@@ -28,6 +29,8 @@ fn create(name: &str) -> ItemMutation {
 
 fn link(name: &str, parent: ItemRef, child: ItemRef) -> ItemMutation {
     ItemMutation::Link {
+        relation: DIRECTORY_RELATION.into(),
+        types: vec![],
         temp_id: name.into(),
         parent,
         child,

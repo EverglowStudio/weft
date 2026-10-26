@@ -83,13 +83,19 @@ fn key() -> ItemSpaceKey {
         workspace_id: uuid::Uuid::new_v4().to_string(),
     }
 }
-fn create(temp: &str, kind: ItemKind, title: &str) -> ItemMutation {
+fn create(temp: &str, kind: ItemContentKind, title: &str) -> ItemMutation {
     ItemMutation::Create {
         temp_id: temp.into(),
         kind,
+        types: match kind {
+            ItemContentKind::Metadata => vec![DIRECTORY_TYPE.into()],
+            ItemContentKind::Text => vec!["weft:document".into()],
+            ItemContentKind::Structured => vec!["weft:message".into()],
+            ItemContentKind::File => vec!["weft:file".into()],
+        },
         title: title.into(),
         properties: BTreeMap::new(),
-        file: (kind == ItemKind::File).then(|| ItemFile {
+        file: (kind == ItemContentKind::File).then(|| ItemFile {
             hash: blake3::hash(b"content").to_hex().to_string(),
             size: 7,
             media_type: "text/plain".into(),
@@ -101,6 +107,8 @@ fn temp(id: &str) -> ItemRef {
 }
 fn link(id: &str, parent: ItemRef, child: ItemRef) -> ItemMutation {
     ItemMutation::Link {
+        relation: DIRECTORY_RELATION.into(),
+        types: Vec::new(),
         name: id.into(),
         order: ItemOrderTarget::End,
         temp_id: id.into(),
@@ -154,10 +162,10 @@ async fn http_commands_queries_relations_versions_and_dormant_watch_cleanup() {
         &key,
         "seed",
         vec![
-            create("root", ItemKind::Folder, "导入目录"),
-            create("other", ItemKind::Folder, "另一个父"),
-            create("doc", ItemKind::Document, "笔记"),
-            create("file", ItemKind::File, "example.txt"),
+            create("root", ItemContentKind::Metadata, "导入目录"),
+            create("other", ItemContentKind::Metadata, "另一个父"),
+            create("doc", ItemContentKind::Text, "笔记"),
+            create("file", ItemContentKind::File, "example.txt"),
             link("rd", temp("root"), temp("doc")),
             link("rf", temp("root"), temp("file")),
             link("of", temp("other"), temp("file")),
@@ -291,7 +299,7 @@ async fn http_property_null_and_removal_have_distinct_values_and_receipts() {
         .item_apply(command(
             &key,
             "seed-null",
-            vec![create("doc", ItemKind::Document, "null")],
+            vec![create("doc", ItemContentKind::Text, "null")],
         ))
         .await
         .unwrap();
@@ -360,8 +368,8 @@ async fn persistent_pairing_merges_offline_items_properties_and_edges_then_reope
             &key,
             "seed",
             vec![
-                create("root", ItemKind::Folder, "root"),
-                create("doc", ItemKind::Document, "shared"),
+                create("root", ItemContentKind::Metadata, "root"),
+                create("doc", ItemContentKind::Text, "shared"),
                 link("edge", temp("root"), temp("doc")),
             ],
         ))
@@ -392,7 +400,7 @@ async fn persistent_pairing_merges_offline_items_properties_and_edges_then_reope
                 key: "local".into(),
                 value: Some(serde_json::json!(7)),
             },
-            create("folder", ItemKind::Folder, "offline folder"),
+            create("folder", ItemContentKind::Metadata, "offline folder"),
             link("parent", temp("folder"), ItemRef::Id(document.clone())),
         ],
     ))
@@ -494,12 +502,12 @@ async fn message_port_large_item_batch_keeps_stream_frames_bounded_and_closes() 
     });
     let client = Client::port(caller.clone());
     let key = key();
-    let mut mutations = vec![create("root", ItemKind::Folder, "root")];
+    let mut mutations = vec![create("root", ItemContentKind::Metadata, "root")];
     for i in 0..300 {
         let id = format!("f{i}");
         mutations.push(create(
             &id,
-            ItemKind::Folder,
+            ItemContentKind::Metadata,
             &format!("{i}{}", "长标题".repeat(50)),
         ));
         mutations.push(link(&format!("e{i}"), temp("root"), temp(&id)));
@@ -564,8 +572,8 @@ async fn postgres_item_pairing_notifies_a_second_owner_and_sqlite_converges() {
             &key,
             "sqlite",
             vec![
-                create("root", ItemKind::Folder, "shared"),
-                create("doc", ItemKind::Document, "PG"),
+                create("root", ItemContentKind::Metadata, "shared"),
+                create("doc", ItemContentKind::Text, "PG"),
                 link("edge", temp("root"), temp("doc")),
             ],
         ))

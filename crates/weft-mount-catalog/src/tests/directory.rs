@@ -2,6 +2,82 @@ use super::*;
 use std::collections::BTreeSet;
 
 #[tokio::test]
+async fn metadata_roles_and_relations_bound_the_filesystem_namespace() {
+    tokio::time::timeout(WAIT, async {
+        let f = Fixture::open(100).await;
+        let made = f
+            .mutate(&[
+                ItemMutation::Create {
+                    temp_id: "person".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec!["sample:person".into()],
+                    title: "Person".into(),
+                    properties: BTreeMap::new(),
+                    file: None,
+                },
+                ItemMutation::Link {
+                    temp_id: "authored".into(),
+                    parent: reference(&f.items["root"]),
+                    child: reference(&f.items["old"]),
+                    relation: "sample:authored".into(),
+                    types: vec!["sample:assertion".into()],
+                    name: "P1".into(),
+                    properties: BTreeMap::new(),
+                    order: ItemOrderTarget::End,
+                },
+                link(
+                    "person-entry",
+                    reference(&f.items["root"]),
+                    temp("person"),
+                    "Person",
+                ),
+            ])
+            .await;
+        // A semantic edge with the same display name cannot cause a directory-name suffix.
+        assert_eq!(f.path(&["P1"]).await.canonical_item_id, f.items["p1"]);
+        let page = f
+            .catalog
+            .page(&f.config.mount_id, OccurrenceId::ROOT, "", 8)
+            .await
+            .unwrap();
+        let names: BTreeSet<_> = page
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(names, BTreeSet::from(["P1", "P2", "save.tmp"]));
+        assert!(matches!(
+            f.catalog
+                .lookup(&f.config.mount_id, OccurrenceId::ROOT, "Person")
+                .await,
+            Err(CatalogError::NotFound)
+        ));
+        let config = MountConfig {
+            mount_id: id(),
+            root_item_id: made.created_items["person"].clone(),
+            ..f.config.clone()
+        };
+        assert!(matches!(
+            f.catalog.create_mount(&config).await,
+            Err(CatalogError::NotDirectory)
+        ));
+        f.mutate(&[ItemMutation::AddType {
+            item: reference(&made.created_items["person"]),
+            type_id: DIRECTORY_TYPE.into(),
+        }])
+        .await;
+        assert_eq!(
+            f.catalog.create_mount(&config).await.unwrap().kind,
+            EntryKind::Directory
+        );
+        assert_eq!(f.path(&["Person"]).await.kind, EntryKind::Directory);
+        f.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn multi_parent_directories_have_distinct_occurrences_and_cycles_are_links() {
     tokio::time::timeout(WAIT, async {
         let f = Fixture::open(100).await;

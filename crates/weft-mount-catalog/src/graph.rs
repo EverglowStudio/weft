@@ -6,9 +6,11 @@ use crate::{
 };
 use sea_orm::{
     ConnectionTrait, QueryResult,
-    sea_query::{Alias, Cond, Expr, ExprTrait, JoinType, Order, Query, SelectStatement},
+    sea_query::{
+        Alias, Cond, Expr, ExprTrait, JoinType, Order, Query, SelectStatement, SimpleExpr,
+    },
 };
-use weft_storage::items::{ItemFile, ItemSpaceKey};
+use weft_storage::items::{DIRECTORY_RELATION, DIRECTORY_TYPE, ItemFile, ItemSpaceKey};
 
 #[derive(Clone, Debug)]
 pub(crate) struct GraphEntry {
@@ -33,6 +35,20 @@ fn join(from: &str, column: &str, to: &str) -> Cond {
         .add(col(from, column).eq(col(to, "item_id")))
 }
 
+/// Content-less entities become filesystem directories only through this explicit role.
+fn directory(table: &str) -> SimpleExpr {
+    let role = Query::select()
+        .expr(Expr::val(1))
+        .from_as(Alias::new("weft_item_type"), Alias::new("directory_type"))
+        .and_where(col("directory_type", "app_id").eq(col(table, "app_id")))
+        .and_where(col("directory_type", "workspace_id").eq(col(table, "workspace_id")))
+        .and_where(col("directory_type", "owner_kind").eq("item"))
+        .and_where(col("directory_type", "owner_id").eq(col(table, "item_id")))
+        .and_where(col("directory_type", "type_id").eq(DIRECTORY_TYPE))
+        .to_owned();
+    col(table, "kind").eq("metadata").and(Expr::exists(role))
+}
+
 pub(crate) fn edges(key: &ItemSpaceKey, parent: &str) -> SelectStatement {
     let mut query = Query::select();
     query
@@ -50,11 +66,16 @@ pub(crate) fn edges(key: &ItemSpaceKey, parent: &str) -> SelectStatement {
             join("e", "parent_id", "p"),
         )
         .and_where(col("e", "parent_id").eq(parent))
+        .and_where(col("e", "relation").eq(DIRECTORY_RELATION))
         .and_where(col("e", "alive").eq(true))
         .and_where(col("i", "alive").eq(true))
         .and_where(col("p", "alive").eq(true))
-        .and_where(col("p", "kind").eq("folder"))
-        .and_where(col("i", "kind").is_in(["folder", "file"]));
+        .and_where(directory("p"))
+        .cond_where(
+            Cond::any()
+                .add(directory("i"))
+                .add(col("i", "kind").eq("file")),
+        );
     scope(&mut query, key, "e");
     query
 }
@@ -88,7 +109,7 @@ fn read_file(row: &QueryResult) -> CatalogResult<Option<ItemFile>> {
 }
 
 fn row(row: QueryResult) -> CatalogResult<GraphEntry> {
-    let directory = row.try_get::<String>("", "kind")? == "folder";
+    let directory = row.try_get::<String>("", "kind")? == "metadata";
     let file = read_file(&row)?;
     if directory == file.is_some() {
         return Err(CatalogError::Schema);
@@ -179,7 +200,7 @@ pub(crate) async fn root(
                 .add(col("s", "workspace_id").eq(col("i", "workspace_id"))),
         )
         .and_where(col("i", "item_id").eq(id))
-        .and_where(col("i", "kind").eq("folder"))
+        .and_where(directory("i"))
         .and_where(col("i", "alive").eq(true));
     scope(&mut query, key, "i");
     Ok(db

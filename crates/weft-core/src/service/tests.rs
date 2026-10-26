@@ -63,8 +63,9 @@ async fn seed(owner: &Owner, id: &str) -> ItemBodyKey {
             command_id: "create".into(),
             expected_version: None,
             mutations: vec![ItemMutation::Create {
+                types: vec!["weft:document".into()],
                 temp_id: "document".into(),
-                kind: ItemKind::Document,
+                kind: ItemContentKind::Text,
                 title: "Actor Item".into(),
                 properties: Default::default(),
                 file: None,

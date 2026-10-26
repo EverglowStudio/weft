@@ -23,7 +23,7 @@ use weft_core::{
     file_http::FileHttp,
     files::{CHECKPOINT_BYTES, CHUNK_SIZE, FileStore, Manifest},
     items::{
-        ApplyItems, GetItem, ItemFile, ItemKind, ItemMutation, ItemRef, ItemSpaceKey,
+        ApplyItems, GetItem, ItemContentKind, ItemFile, ItemMutation, ItemRef, ItemSpaceKey,
         LocalFileState, LocalFileStatus,
     },
     proto::weft::files::v1 as wire,
@@ -342,7 +342,8 @@ async fn create_file(owner: &Owner, file: ItemFile) -> String {
             expected_version: None,
             mutations: vec![ItemMutation::Create {
                 temp_id: "file".into(),
-                kind: ItemKind::File,
+                kind: ItemContentKind::File,
+                types: vec!["weft:file".into()],
                 title: "file".into(),
                 properties: Default::default(),
                 file: Some(file),

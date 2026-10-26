@@ -23,7 +23,8 @@ async fn committed_notify_rollback_and_listener_gap_resync() {
             None,
             &[ItemMutation::Create {
                 temp_id: "doc".into(),
-                kind: ItemKind::Document,
+                kind: ItemContentKind::Text,
+                types: vec![],
                 title: "notifications".into(),
                 properties: Default::default(),
                 file: None,

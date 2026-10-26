@@ -43,7 +43,8 @@ async fn message(client: &Client) -> ItemBodyKey {
             expected_version: None,
             mutations: vec![ItemMutation::Create {
                 temp_id: "message".into(),
-                kind: ItemKind::Message,
+                kind: ItemContentKind::Structured,
+                types: vec!["weft:message".into()],
                 title: "turn".into(),
                 properties: Default::default(),
                 file: None,
@@ -100,7 +101,7 @@ async fn structured_http_json_watch_protobuf_replication_and_restart() {
         .unwrap()
         .summary
         .kind,
-        ItemKind::Message
+        ItemContentKind::Structured
     );
     let text = nonrepeating_text(1024 * 1024);
     let json = pb::ItemServiceClient::new(

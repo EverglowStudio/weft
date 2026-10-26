@@ -63,14 +63,16 @@ async fn seed(store: &Store, key: &ItemSpaceKey) -> String {
             &[
                 ItemMutation::Create {
                     temp_id: "folder".into(),
-                    kind: ItemKind::Folder,
+                    kind: ItemContentKind::Metadata,
+                    types: vec![DIRECTORY_TYPE.into()],
                     title: "folder".into(),
                     properties: Default::default(),
                     file: None,
                 },
                 ItemMutation::Create {
                     temp_id: "file".into(),
-                    kind: ItemKind::File,
+                    kind: ItemContentKind::File,
+                    types: vec![],
                     title: "file".into(),
                     properties: Default::default(),
                     file: Some(ItemFile {
@@ -81,12 +83,15 @@ async fn seed(store: &Store, key: &ItemSpaceKey) -> String {
                 },
                 ItemMutation::Create {
                     temp_id: "document".into(),
-                    kind: ItemKind::Document,
+                    kind: ItemContentKind::Text,
+                    types: vec![],
                     title: "document".into(),
                     properties: Default::default(),
                     file: None,
                 },
                 ItemMutation::Link {
+                    relation: DIRECTORY_RELATION.into(),
+                    types: vec![],
                     temp_id: "entry".into(),
                     parent: ItemRef::Temp("folder".into()),
                     child: ItemRef::Temp("file".into()),
@@ -232,6 +237,9 @@ async fn sql_orphans_unknown_states_and_ready_mismatches_are_not_repaired() {
         ("weft_item", "doc_id", Expr::val("missing-shard")),
         ("weft_item", "created_by", Expr::val("missing-operation")),
         ("weft_item", "kind", Expr::val("future-kind")),
+        ("weft_item", "kind", Expr::val("folder")),
+        ("weft_item", "kind", Expr::val("document")),
+        ("weft_item", "kind", Expr::val("message")),
         (
             "weft_item_edge",
             "parent_id",
@@ -289,7 +297,8 @@ async fn ready_pages_cross_namespace_boundaries_without_offsets_or_losing_duplic
         let mutations = (0..44)
             .map(|index| ItemMutation::Create {
                 temp_id: format!("f{index}"),
-                kind: ItemKind::File,
+                kind: ItemContentKind::File,
+                types: vec![],
                 title: "file".into(),
                 properties: Default::default(),
                 file: Some(ItemFile {
@@ -490,7 +499,8 @@ async fn body_before_organization_is_valid_but_a_durable_body_dependency_gap_is_
             None,
             &[ItemMutation::Create {
                 temp_id: "document".into(),
-                kind: ItemKind::Document,
+                kind: ItemContentKind::Text,
+                types: vec![],
                 title: "body first".into(),
                 file: None,
                 properties: Default::default(),

@@ -2,9 +2,11 @@
 use super::*;
 mod body;
 mod discovery;
+mod graph;
 mod organization;
 pub use body::*;
 pub use discovery::*;
+pub use graph::*;
 pub use organization::*;
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -273,12 +275,13 @@ fn summary(value: ItemSummary) -> pb::ItemSummary {
     pb::ItemSummary {
         id: value.id,
         kind: match value.kind {
-            ItemKind::Folder => "folder",
-            ItemKind::Document => "document",
-            ItemKind::Message => "message",
-            ItemKind::File => "file",
+            ItemContentKind::Metadata => "metadata",
+            ItemContentKind::Text => "text",
+            ItemContentKind::Structured => "structured",
+            ItemContentKind::File => "file",
         }
         .into(),
+        types: value.types,
         title: value.title,
         file: value.file.map(file).into(),
         alive: value.alive,
@@ -289,12 +292,13 @@ fn from_summary(value: pb::ItemSummary) -> Result<ItemSummary, ConnectError> {
     Ok(ItemSummary {
         id: value.id,
         kind: match value.kind.as_str() {
-            "folder" => ItemKind::Folder,
-            "document" => ItemKind::Document,
-            "message" => ItemKind::Message,
-            "file" => ItemKind::File,
+            "metadata" => ItemContentKind::Metadata,
+            "text" => ItemContentKind::Text,
+            "structured" => ItemContentKind::Structured,
+            "file" => ItemContentKind::File,
             _ => return Err(malformed()),
         },
+        types: value.types,
         title: value.title,
         file: value.file.into_option().map(from_file),
         alive: value.alive,
@@ -326,6 +330,8 @@ fn edge(value: ItemEdge) -> Result<pb::ItemEdge, ConnectError> {
         id: value.id,
         parent: value.parent,
         child: value.child,
+        relation: value.relation,
+        types: value.types,
         alive: value.alive,
         visible: value.visible,
         properties_json: json(&value.properties)?,
@@ -335,7 +341,8 @@ fn edge(value: ItemEdge) -> Result<pb::ItemEdge, ConnectError> {
     })
 }
 fn from_edge(value: pb::ItemEdge) -> Result<ItemEdge, ConnectError> {
-    if value.position.len() > MAX_ITEM_POSITION_BYTES * 2
+    if value.relation.is_empty()
+        || value.position.len() > MAX_ITEM_POSITION_BYTES * 2
         || !value.position.len().is_multiple_of(2)
         || !value.position.ends_with("80")
         || !value
@@ -349,6 +356,8 @@ fn from_edge(value: pb::ItemEdge) -> Result<ItemEdge, ConnectError> {
         id: value.id,
         parent: value.parent,
         child: value.child,
+        relation: value.relation,
+        types: value.types,
         alive: value.alive,
         visible: value.visible,
         properties: parse(&value.properties_json)?,

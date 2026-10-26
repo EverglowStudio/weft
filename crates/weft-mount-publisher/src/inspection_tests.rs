@@ -17,7 +17,7 @@ use std::{
 use tokio::sync::Notify;
 use weft_core::files::FileStore;
 use weft_mount_catalog::{CatalogStore, Entry, EntryStamp, FileId, RenameEntry};
-use weft_storage::items::{ItemFile, ItemKind, ItemMutation};
+use weft_storage::items::{ItemContentKind, ItemFile, ItemMutation};
 
 const DATA: &[u8] = b"01234567890123456789";
 
@@ -43,8 +43,9 @@ impl InspectionFixture {
         let sql = Fixture::new(vec![
             folder("root"),
             ItemMutation::Create {
+                types: vec!["weft:file".into()],
                 temp_id: "source".into(),
-                kind: ItemKind::File,
+                kind: ItemContentKind::File,
                 title: "Source".into(),
                 properties: Default::default(),
                 file: Some(ItemFile {

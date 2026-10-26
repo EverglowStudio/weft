@@ -13,7 +13,8 @@ fn key() -> ItemSpaceKey {
 fn create(name: &str) -> ItemMutation {
     ItemMutation::Create {
         temp_id: name.into(),
-        kind: ItemKind::Folder,
+        kind: ItemContentKind::Metadata,
+        types: vec![DIRECTORY_TYPE.into()],
         title: name.into(),
         properties: BTreeMap::new(),
 
@@ -22,6 +23,8 @@ fn create(name: &str) -> ItemMutation {
 }
 fn link(name: &str, parent: ItemRef, child: ItemRef, order: ItemOrderTarget) -> ItemMutation {
     ItemMutation::Link {
+        relation: DIRECTORY_RELATION.into(),
+        types: vec![],
         name: name.into(),
         temp_id: name.into(),
         parent,

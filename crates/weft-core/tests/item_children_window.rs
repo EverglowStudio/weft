@@ -109,14 +109,16 @@ async fn seed(owner: &Owner) -> ItemMutationResult {
     let mut mutations = vec![
         ItemMutation::Create {
             temp_id: "p".into(),
-            kind: ItemKind::Folder,
+            kind: ItemContentKind::Metadata,
+            types: vec![DIRECTORY_TYPE.into()],
             title: "parent".into(),
             properties: Default::default(),
             file: None,
         },
         ItemMutation::Create {
             temp_id: "a".into(),
-            kind: ItemKind::File,
+            kind: ItemContentKind::File,
+            types: vec!["weft:file".into()],
             title: "original".into(),
             properties: Default::default(),
             file: Some(ItemFile {
@@ -128,6 +130,8 @@ async fn seed(owner: &Owner) -> ItemMutationResult {
     ];
     for name in ["first", "parallel"] {
         mutations.push(ItemMutation::Link {
+            relation: DIRECTORY_RELATION.into(),
+            types: Vec::new(),
             temp_id: name.into(),
             parent: ItemRef::Temp("p".into()),
             child: ItemRef::Temp("a".into()),
@@ -292,7 +296,8 @@ async fn authenticated_http_window_returns_current_exact_entry_and_root_metadata
         fresh.entries[0].item,
         ItemSummary {
             id: seeded.created_items["a"].clone(),
-            kind: ItemKind::File,
+            kind: ItemContentKind::File,
+            types: vec!["weft:file".into()],
             title: "current title".into(),
             file: Some(fresh_file),
             alive: true

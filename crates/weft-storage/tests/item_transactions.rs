@@ -13,7 +13,8 @@ fn key() -> ItemSpaceKey {
 fn create() -> ItemMutation {
     ItemMutation::Create {
         temp_id: "file".into(),
-        kind: ItemKind::File,
+        kind: ItemContentKind::File,
+        types: vec![],
         title: "durable".into(),
         properties: Default::default(),
         file: Some(ItemFile {
@@ -40,7 +41,8 @@ async fn caller_transaction_rolls_back_body_receipts_facts_and_cache_then_retrie
             None,
             &[ItemMutation::Create {
                 temp_id: "p".into(),
-                kind: ItemKind::Folder,
+                kind: ItemContentKind::Metadata,
+                types: vec![DIRECTORY_TYPE.into()],
                 title: "parent".into(),
                 properties: Default::default(),
                 file: None,
@@ -52,6 +54,8 @@ async fn caller_transaction_rolls_back_body_receipts_facts_and_cache_then_retrie
     let mutations = [
         create(),
         ItemMutation::Link {
+            relation: DIRECTORY_RELATION.into(),
+            types: vec![],
             temp_id: "entry".into(),
             parent: ItemRef::Id(parent.clone()),
             child: ItemRef::Temp("file".into()),
@@ -61,7 +65,8 @@ async fn caller_transaction_rolls_back_body_receipts_facts_and_cache_then_retrie
         },
         ItemMutation::Create {
             temp_id: "body".into(),
-            kind: ItemKind::Message,
+            kind: ItemContentKind::Structured,
+            types: vec![],
             title: "message".into(),
             properties: Default::default(),
             file: None,

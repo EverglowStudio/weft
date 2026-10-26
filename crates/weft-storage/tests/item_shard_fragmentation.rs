@@ -35,7 +35,8 @@ fn noise(label: &str, size: usize) -> String {
 fn create(name: &str, payload: usize) -> ItemMutation {
     ItemMutation::Create {
         temp_id: name.into(),
-        kind: ItemKind::File,
+        kind: ItemContentKind::File,
+        types: vec![],
         title: format!("{name}.bin"),
         properties: ItemProperties::from([("payload".into(), noise(name, payload).into())]),
         // Metadata only: this fixture never publishes CAS or local Ready facts.
@@ -529,6 +530,7 @@ async fn assert_created(
         let ItemMutation::Create {
             temp_id,
             kind,
+            types,
             title,
             properties,
             file,
@@ -544,6 +546,7 @@ async fn assert_created(
                 summary: ItemSummary {
                     id,
                     kind: *kind,
+                    types: types.clone(),
                     title: title.clone(),
                     file: file.clone(),
                     alive: true

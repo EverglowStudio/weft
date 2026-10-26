@@ -14,7 +14,8 @@ fn key() -> ItemSpaceKey {
 fn create(size: u64) -> ItemMutation {
     ItemMutation::Create {
         temp_id: size.to_string(),
-        kind: ItemKind::File,
+        kind: ItemContentKind::File,
+        types: vec![],
         title: "metadata only".into(),
         properties: Default::default(),
 

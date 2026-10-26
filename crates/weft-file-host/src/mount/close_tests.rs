@@ -404,10 +404,16 @@ async fn closed_acquisition_still_joins_reader_and_full_mount_cleanup() {
     assert!(matches!(result, Err(crate::Error::Closed)));
     assert_eq!(fixture.mount.inner.cache.snapshot().pins, 0);
     assert_eq!(fixture.mount.inner.active.stats().leases, leases - 1);
-    assert!(matches!(
-        fixture.mount.inner.close_handle(reader).await,
-        Err(crate::Error::Closed)
-    ));
+    // Keep the original close failure and the new acquisition failure separately.
+    match fixture.mount.inner.close_handle(reader).await {
+        Err(crate::Error::Cleanup { cause, cleanup }) => {
+            assert!(matches!(cause.as_ref(), crate::Error::Closed));
+            assert!(matches!(cleanup.as_ref(), crate::Error::Closed));
+        }
+        other => panic!("lost typed close/acquisition errors: {other:?}"),
+    }
+    assert_eq!(fixture.mount.inner.cache.snapshot().pins, 0);
+    assert_eq!(fixture.mount.inner.active.stats().leases, leases - 1);
     // A repeated Closed acquisition during drain must still close every lane.
     assert!(
         fixture

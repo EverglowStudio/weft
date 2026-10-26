@@ -3,7 +3,7 @@ use super::*;
 use crate::Config;
 use bytes::Bytes;
 use std::time::Duration;
-use weft_storage::items::{ItemFile, ItemKind, ItemMutation, ItemOrderTarget, ItemRef};
+use weft_storage::items::{ItemContentKind, ItemFile, ItemMutation, ItemOrderTarget, ItemRef};
 use weft_writeback::{OpenWrite, Phase, Source, WriteHandle};
 
 mod external_cas;
@@ -71,20 +71,24 @@ impl Fixture {
                 None,
                 &[
                     ItemMutation::Create {
+                        types: vec![weft_storage::items::DIRECTORY_TYPE.into()],
                         temp_id: "root".into(),
-                        kind: ItemKind::Folder,
+                        kind: ItemContentKind::Metadata,
                         title: "root".into(),
                         properties: Default::default(),
                         file: None,
                     },
                     ItemMutation::Create {
+                        types: vec!["weft:file".into()],
                         temp_id: "file".into(),
-                        kind: ItemKind::File,
+                        kind: ItemContentKind::File,
                         title: "file".into(),
                         properties: Default::default(),
                         file: Some(initial.clone()),
                     },
                     ItemMutation::Link {
+                        relation: weft_storage::items::DIRECTORY_RELATION.into(),
+                        types: vec![],
                         temp_id: "link".into(),
                         parent: ItemRef::Temp("root".into()),
                         child: ItemRef::Temp("file".into()),

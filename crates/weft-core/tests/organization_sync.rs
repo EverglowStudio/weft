@@ -12,10 +12,16 @@ use weft_core::{ErrorCode, client::Client, items::*, proto::weft::items::v1 as p
 fn space() -> ItemSpaceKey {
     support::space(&uuid::Uuid::new_v4().to_string())
 }
-fn create(temp: &str, kind: ItemKind) -> ItemMutation {
+fn create(temp: &str, kind: ItemContentKind) -> ItemMutation {
     ItemMutation::Create {
         temp_id: temp.into(),
         kind,
+        types: match kind {
+            ItemContentKind::Metadata => vec![DIRECTORY_TYPE.into()],
+            ItemContentKind::Text => vec!["weft:document".into()],
+            ItemContentKind::Structured => vec!["weft:message".into()],
+            ItemContentKind::File => vec!["weft:file".into()],
+        },
         title: temp.into(),
         properties: BTreeMap::new(),
         file: None,
@@ -35,10 +41,12 @@ async fn seed(client: &Client, key: &ItemSpaceKey) -> ItemMutationResult {
             key,
             "seed",
             vec![
-                create("root", ItemKind::Folder),
-                create("destination", ItemKind::Folder),
-                create("document", ItemKind::Document),
+                create("root", ItemContentKind::Metadata),
+                create("destination", ItemContentKind::Metadata),
+                create("document", ItemContentKind::Text),
                 ItemMutation::Link {
+                    relation: DIRECTORY_RELATION.into(),
+                    types: Vec::new(),
                     temp_id: "entry".into(),
                     name: "before".into(),
                     parent: ItemRef::Temp("root".into()),
@@ -423,7 +431,7 @@ async fn lost_manifest_and_fragment_acks_replay_only_durable_sql_facts() {
         .item_apply(command(
             &key,
             "one",
-            vec![create("folder", ItemKind::Folder)],
+            vec![create("folder", ItemContentKind::Metadata)],
         ))
         .await
         .unwrap();
@@ -508,12 +516,12 @@ async fn pairing_resumes_old_sequence_blocks_and_concurrent_writers_after_close(
         right.item_apply(command(
             &key,
             "local",
-            vec![create("local", ItemKind::Folder)]
+            vec![create("local", ItemContentKind::Metadata)]
         )),
         left.item_apply(command(
             &key,
             "remote",
-            vec![create("remote", ItemKind::Folder)]
+            vec![create("remote", ItemContentKind::Metadata)]
         )),
     );
     let local = local.unwrap();
@@ -563,7 +571,7 @@ async fn cancelling_inflight_fragment_wait_does_not_undo_its_commit() {
         .item_apply(command(
             &key,
             "one",
-            vec![create("folder", ItemKind::Folder)],
+            vec![create("folder", ItemContentKind::Metadata)],
         ))
         .await
         .unwrap();
@@ -638,7 +646,7 @@ async fn empty_database_epochs_reject_old_journal_and_change_cursors() {
         .item_apply(command(
             &key,
             "one",
-            vec![create("folder", ItemKind::Folder)],
+            vec![create("folder", ItemContentKind::Metadata)],
         ))
         .await
         .unwrap();
@@ -709,7 +717,8 @@ async fn multi_megabyte_native_fragment_uses_bounded_protobuf_and_json_blocks() 
     let mutations = (0..240)
         .map(|index| ItemMutation::Create {
             temp_id: format!("item-{index}"),
-            kind: ItemKind::Folder,
+            kind: ItemContentKind::Metadata,
+            types: vec![DIRECTORY_TYPE.into()],
             title: format!("item-{index}"),
             properties: BTreeMap::from([(
                 "metadata".into(),

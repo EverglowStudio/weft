@@ -64,6 +64,8 @@ pub(crate) async fn publication_edge(
         id: row.edge_id,
         parent: row.parent_id,
         child: row.child_id,
+        relation: row.relation,
+        types: serde_json::from_str(&row.types).map_err(|_| ItemError::Schema)?,
         name: row.name,
         position: loro::GraphPosition::try_from_bytes(row.position)
             .map_err(|_| ItemError::Schema)?

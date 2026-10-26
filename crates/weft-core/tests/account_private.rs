@@ -652,7 +652,8 @@ async fn real_pair_bootstraps_pushes_and_stops_only_revoked_scope() {
             expected_version: None,
             mutations: vec![weft_core::items::ItemMutation::Create {
                 temp_id: "doc".into(),
-                kind: weft_core::items::ItemKind::Document,
+                kind: weft_core::items::ItemContentKind::Text,
+                types: vec!["weft:document".into()],
                 title: "ordinary Library still runs".into(),
                 properties: Default::default(),
                 file: None,

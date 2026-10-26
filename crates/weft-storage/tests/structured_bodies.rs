@@ -36,7 +36,7 @@ fn root(key: &ItemBodyKey) -> String {
     ))
     .unwrap()
 }
-async fn create(store: &Store, kind: ItemKind) -> ItemBodyKey {
+async fn create(store: &Store, kind: ItemContentKind) -> ItemBodyKey {
     let space = ItemSpaceKey {
         app_id: "structured".into(),
         workspace_id: uuid::Uuid::new_v4().to_string(),
@@ -49,6 +49,7 @@ async fn create(store: &Store, kind: ItemKind) -> ItemBodyKey {
             &[ItemMutation::Create {
                 temp_id: "body".into(),
                 kind,
+                types: vec![],
                 title: "title".into(),
                 properties: BTreeMap::new(),
                 file: None,
@@ -140,7 +141,7 @@ fn pseudorandom_text(bytes: usize) -> String {
 }
 
 async fn tree_contract(store: &Store) {
-    let key = create(store, ItemKind::Message).await;
+    let key = create(store, ItemContentKind::Structured).await;
     let empty = store.item_body_get(&key).await.unwrap();
     assert_eq!(empty.state.availability, ItemBodyAvailability::Ready);
     assert_eq!(empty.text, None);
@@ -311,7 +312,7 @@ async fn message_trees_atomic_receipts_and_unicode_edits() {
 async fn concurrent_map_list_text_deltas_converge_and_metadata_may_arrive_last() {
     let a = Store::open("sqlite::memory:").await.unwrap();
     let b = Store::open("sqlite::memory:").await.unwrap();
-    let key = create(&a, ItemKind::Message).await;
+    let key = create(&a, ItemContentKind::Structured).await;
     a.item_body_mutate(
         &key,
         "seed",
@@ -410,10 +411,10 @@ async fn four_mib_nonrepeating_multibyte_body_splits_raw_and_reopens() {
             > 950
     );
     let mut saved = Vec::new();
-    for kind in [ItemKind::Document, ItemKind::Message] {
+    for kind in [ItemContentKind::Text, ItemContentKind::Structured] {
         let key = create(&source, kind).await;
         let mutations = [set("output", ItemBodyValue::Text(text.clone()))];
-        let result = if kind == ItemKind::Document {
+        let result = if kind == ItemContentKind::Text {
             source
                 .item_body_edit(&key, "large", None, &text)
                 .await
@@ -444,7 +445,7 @@ async fn four_mib_nonrepeating_multibyte_body_splits_raw_and_reopens() {
             source.item_body_rebuild(&key).await.unwrap(),
             result.snapshot
         );
-        let retry = if kind == ItemKind::Document {
+        let retry = if kind == ItemContentKind::Text {
             source
                 .item_body_edit(&key, "large", None, &text)
                 .await
@@ -493,7 +494,7 @@ async fn split_frontiers_reject_temporary_overflow_and_valid_replacement_reopens
     let dir = tempfile::tempdir().unwrap();
     let target_url = format!("sqlite:{}", dir.path().join("one-piece.db").display());
     let source = Store::open("sqlite::memory:").await.unwrap();
-    let key = create(&source, ItemKind::Message).await;
+    let key = create(&source, ItemContentKind::Structured).await;
     let original = pseudorandom_text(MAX_ITEM_BODY_BYTES);
     let replacement: String = original.chars().rev().collect();
     assert_ne!(replacement, original);
@@ -598,7 +599,7 @@ async fn split_frontiers_reject_temporary_overflow_and_valid_replacement_reopens
 #[tokio::test]
 async fn depth_text_projection_and_mutation_capacity_roll_back_without_receipts() {
     let store = Store::open("sqlite::memory:").await.unwrap();
-    let key = create(&store, ItemKind::Message).await;
+    let key = create(&store, ItemContentKind::Structured).await;
     let before = store.item_body_get(&key).await.unwrap();
     let mut nested = ItemBodyValue::Null;
     for _ in 0..MAX_ITEM_BODY_DEPTH {
@@ -641,7 +642,7 @@ async fn depth_text_projection_and_mutation_capacity_roll_back_without_receipts(
 #[tokio::test]
 async fn invalid_import_rolls_back_tree_raw_projection_and_schema_is_explicit() {
     let store = Store::open("sqlite::memory:").await.unwrap();
-    let key = create(&store, ItemKind::Message).await;
+    let key = create(&store, ItemContentKind::Structured).await;
     let initial = store.item_body_get(&key).await.unwrap();
     let entries = batches(&store, &key).await;
     let mut old = imports(&entries);
@@ -690,7 +691,7 @@ async fn postgres_structured_transactions_and_conditional_writers() {
     let a = Store::open(&url).await.unwrap();
     let b = Store::open(&url).await.unwrap();
     tree_contract(&a).await;
-    let key = create(&a, ItemKind::Message).await;
+    let key = create(&a, ItemContentKind::Structured).await;
     let initial = a.item_body_get(&key).await.unwrap();
     let mutations = [set("writer", ItemBodyValue::Bool(true))];
     let (left, right) = tokio::join!(

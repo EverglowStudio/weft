@@ -109,6 +109,8 @@ async fn title_reorder_and_other_body_changes_do_not_invalidate_body_draft() {
         "link",
         vec![
             ItemMutation::Link {
+                relation: DIRECTORY_RELATION.into(),
+                types: Vec::new(),
                 temp_id: "edge".into(),
                 parent: ItemRef::Id(other.item_id.clone()),
                 child: ItemRef::Id(key.item_id.clone()),
@@ -117,6 +119,8 @@ async fn title_reorder_and_other_body_changes_do_not_invalidate_body_draft() {
                 order: ItemOrderTarget::End,
             },
             ItemMutation::Link {
+                relation: DIRECTORY_RELATION.into(),
+                types: Vec::new(),
                 temp_id: "parallel-edge".into(),
                 parent: ItemRef::Id(other.item_id.clone()),
                 child: ItemRef::Id(key.item_id.clone()),
@@ -1018,7 +1022,8 @@ async fn invalid_or_folder_keys_are_rejected_before_creating_watches() {
         "folder",
         vec![ItemMutation::Create {
             temp_id: "folder".into(),
-            kind: ItemKind::Folder,
+            kind: ItemContentKind::Metadata,
+            types: vec![DIRECTORY_TYPE.into()],
             title: "folder".into(),
             properties: Default::default(),
             file: None,

@@ -466,7 +466,8 @@ async fn sqlite_item_tombstone_selected_and_stale_local_hash_are_independent() {
             space,
             ItemMutation::Create {
                 temp_id: "file".into(),
-                kind: ItemKind::File,
+                kind: ItemContentKind::File,
+                types: vec![],
                 title: "file".into(),
                 properties: Default::default(),
                 file: Some(a.clone()),

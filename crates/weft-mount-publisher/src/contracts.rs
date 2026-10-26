@@ -26,8 +26,9 @@ fn reference(value: &str) -> ItemRef {
 }
 pub(crate) fn folder(value: &str) -> ItemMutation {
     ItemMutation::Create {
+        types: vec![weft_storage::items::DIRECTORY_TYPE.into()],
         temp_id: value.into(),
-        kind: ItemKind::Folder,
+        kind: ItemContentKind::Metadata,
         title: value.into(),
         properties: BTreeMap::new(),
         file: None,
@@ -35,6 +36,8 @@ pub(crate) fn folder(value: &str) -> ItemMutation {
 }
 pub(crate) fn link(value: &str, parent: ItemRef, child: ItemRef) -> ItemMutation {
     ItemMutation::Link {
+        relation: weft_storage::items::DIRECTORY_RELATION.into(),
+        types: vec![],
         temp_id: value.into(),
         parent,
         child,

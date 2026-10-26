@@ -178,7 +178,7 @@ async fn references(connection: &impl ConnectionTrait) -> Result<(), StoreError>
 }
 
 async fn states(connection: &impl ConnectionTrait) -> Result<(), StoreError> {
-    let unknown_kind = col("r", "kind").is_not_in(["folder", "document", "message", "file"]);
+    let unknown_kind = col("r", "kind").is_not_in(["metadata", "text", "structured", "file"]);
     let invalid_file = col("r", "kind").eq("file").and(
         col("r", "file_hash")
             .is_null()
@@ -192,13 +192,13 @@ async fn states(connection: &impl ConnectionTrait) -> Result<(), StoreError> {
             .or(col("r", "file_size").is_not_null())
             .or(col("r", "media_type").is_not_null()),
     );
-    let invalid_body = col("r", "kind").is_in(["document", "message"]).and(
+    let invalid_body = col("r", "kind").is_in(["text", "structured"]).and(
         col("r", "body_ref")
             .is_null()
             .or(col("r", "body_ref").ne(col("r", "item_id"))),
     );
     let unexpected_body = col("r", "kind")
-        .is_in(["folder", "file"])
+        .is_in(["metadata", "file"])
         .and(col("r", "body_ref").is_not_null());
     reject(
         connection,

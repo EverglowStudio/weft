@@ -4,7 +4,10 @@ use super::{
     types::{decode, encode, valid_digest, validate_name, validate_text, validate_uuid},
     *,
 };
-use crate::items::{Item, ItemEdge, ItemFile, ItemKind, ItemMutation, ItemPeerVersion};
+use crate::items::{
+    DIRECTORY_RELATION, DIRECTORY_TYPE, Item, ItemContentKind, ItemEdge, ItemFile, ItemMutation,
+    ItemPeerVersion,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -186,20 +189,22 @@ fn object_checked(row: &object::Model) -> JobResult<(PublicationObject, Item)> {
     let baseline: Item = decode(&row.baseline)?;
     let file: Option<ItemFile> = row.file.as_deref().map(decode).transpose()?;
     let kind = match row.kind.as_str() {
-        "file" => ItemKind::File,
-        "folder" => ItemKind::Folder,
+        "file" => ItemContentKind::File,
+        "metadata" => ItemContentKind::Metadata,
         _ => return Err(JobError::Schema),
     };
     if row.revision < 1
         || row.source_version.len() > 4096
-        || (kind == ItemKind::File && row.source_version.is_empty())
+        || (kind == ItemContentKind::File && row.source_version.is_empty())
         || blake3::hash(row.canonical_id.as_bytes()).to_hex().as_str() != row.target_key
         || baseline.summary.id != row.item_id
         || baseline.summary.kind != kind
+        || (kind == ItemContentKind::Metadata)
+            != baseline.summary.types.iter().any(|t| t == DIRECTORY_TYPE)
         || row.file_hash.as_deref() != file.as_ref().map(|file| file.hash.as_str())
         || baseline.summary.file != file
         || !baseline.summary.alive
-        || (kind == ItemKind::File) != file.is_some()
+        || (kind == ItemContentKind::File) != file.is_some()
     {
         return Err(JobError::Schema);
     }
@@ -254,9 +259,9 @@ fn target_checked(row: target::Model) -> JobResult<TargetSnapshot> {
         object.reference.validate().map_err(|_| JobError::Schema)?;
         validate_uuid(&object.item_id).map_err(|_| JobError::Schema)?;
         let expected_kind = if source.directory {
-            ItemKind::Folder
+            ItemContentKind::Metadata
         } else {
-            ItemKind::File
+            ItemContentKind::File
         };
         if object.reference.namespace != row.namespace
             || object.reference.target_key != row.target_key
@@ -265,10 +270,11 @@ fn target_checked(row: target::Model) -> JobResult<TargetSnapshot> {
             || object.source_version.len() > 4096
             || baseline.summary.id != object.item_id
             || baseline.summary.kind != object.kind
+            || source.directory != baseline.summary.types.iter().any(|t| t == DIRECTORY_TYPE)
             || baseline.summary.file != object.file
             || !baseline.summary.alive
             || object.kind != expected_kind
-            || (object.kind == ItemKind::File) != object.file.is_some()
+            || (object.kind == ItemContentKind::File) != object.file.is_some()
         {
             return Err(JobError::Schema);
         }
@@ -315,9 +321,9 @@ fn target_checked(row: target::Model) -> JobResult<TargetSnapshot> {
         if v.object.reference.namespace != row.namespace
             || v.object.kind
                 != if source.directory {
-                    ItemKind::Folder
+                    ItemContentKind::Metadata
                 } else {
-                    ItemKind::File
+                    ItemContentKind::File
                 }
             || v.object.revision > i64::MAX as u64
             || (v.effect == PublicationEffect::Created
@@ -351,21 +357,23 @@ fn target_checked(row: target::Model) -> JobResult<TargetSnapshot> {
         // Target plans can only publish this exact file (plus a placement).
         // A second embedded hash must not evade the target's indexed projection.
         let expected_kind = if source.directory {
-            ItemKind::Folder
+            ItemContentKind::Metadata
         } else {
-            ItemKind::File
+            ItemContentKind::File
         };
         for mutation in &plan.mutations {
             match mutation {
-                ItemMutation::Create { kind, file, .. }
-                    if *kind == expected_kind
-                        && file.as_ref() == intent.as_ref().and_then(|i| i.file.as_ref()) => {}
+                ItemMutation::Create {
+                    kind, types, file, ..
+                } if *kind == expected_kind
+                    && source.directory == types.iter().any(|t| t == DIRECTORY_TYPE)
+                    && file.as_ref() == intent.as_ref().and_then(|i| i.file.as_ref()) => {}
                 ItemMutation::SetFile {
                     item: crate::items::ItemRef::Id(id),
                     file,
                 } if Some(id) == row.item_id.as_ref()
                     && Some(file) == intent.as_ref().and_then(|i| i.file.as_ref()) => {}
-                ItemMutation::Link { .. } => {}
+                ItemMutation::Link { relation, .. } if relation == DIRECTORY_RELATION => {}
                 _ => return Err(JobError::Schema),
             }
         }
@@ -449,7 +457,7 @@ pub(super) fn edge_baseline(bytes: &[u8]) -> JobResult<ItemEdge> {
     for id in [&edge.id, &edge.parent, &edge.child] {
         validate_uuid(id)?;
     }
-    if !edge.alive || !edge.visible {
+    if !edge.alive || !edge.visible || edge.relation != DIRECTORY_RELATION {
         return Err(JobError::Schema);
     }
     Ok(edge)

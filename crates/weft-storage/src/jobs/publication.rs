@@ -57,9 +57,9 @@ impl Store {
                 return Err(JobError::Conflict);
             }
             let kind = if value.source.directory {
-                ItemKind::Folder
+                ItemContentKind::Metadata
             } else {
-                ItemKind::File
+                ItemContentKind::File
             };
             let state = publication_state(&tx, &request.space).await?;
             let (effect, revision) = match (&base, &current) {
@@ -70,7 +70,7 @@ impl Store {
                         || object.kind != kind
                         || object.source_version != value.source.version
                         || object.file != intent.file
-                        || (kind == ItemKind::File && value.source.version.is_empty())
+                        || (kind == ItemContentKind::File && value.source.version.is_empty())
                     {
                         return Err(JobError::Conflict);
                     }
@@ -124,6 +124,11 @@ impl Store {
                 mutations.push(ItemMutation::Create {
                     temp_id: "item".into(),
                     kind,
+                    types: if kind == ItemContentKind::Metadata {
+                        vec![DIRECTORY_TYPE.into()]
+                    } else {
+                        vec![]
+                    },
                     title: value.name.clone(),
                     properties: Default::default(),
                     file: intent.file.clone(),
@@ -190,10 +195,10 @@ impl Store {
                     item_id: Set(item_id.clone()),
                     revision: Set(revision as i64),
                     source_version: Set(value.source.version),
-                    kind: Set(if kind == ItemKind::File {
+                    kind: Set(if kind == ItemContentKind::File {
                         "file"
                     } else {
-                        "folder"
+                        "metadata"
                     }
                     .into()),
                     file: Set(intent.file.as_ref().map(encode).transpose()?),
@@ -416,6 +421,8 @@ impl Store {
 }
 fn link(parent: &str, child: ItemRef, name: &str) -> ItemMutation {
     ItemMutation::Link {
+        relation: DIRECTORY_RELATION.into(),
+        types: vec![],
         temp_id: "entry".into(),
         parent: ItemRef::Id(parent.to_owned()),
         child,

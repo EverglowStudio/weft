@@ -30,7 +30,8 @@ pub struct FileSnapshot {
 pub struct MountConfig {
     pub mount_id: String,
     pub space: ItemSpaceKey,
-    /// One canonical folder is the root; its outgoing edges can span all shards.
+    /// A Metadata Item carrying DIRECTORY_TYPE is the root.
+    /// Only DIRECTORY_RELATION edges enter the native filesystem projection.
     pub root_item_id: String,
     /// Bounds visited occurrences, not the authoritative graph's Item count.
     /// Durable IDs are never evicted or reused to make room.

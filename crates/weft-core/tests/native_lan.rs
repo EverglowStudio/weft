@@ -37,7 +37,8 @@ fn edit(id: &str, text: &str) -> ApplyRequest {
         command_id: id.into(),
         mutations_json: serde_json::to_string(&vec![ItemMutation::Create {
             temp_id: "document".into(),
-            kind: ItemKind::Document,
+            kind: ItemContentKind::Text,
+            types: vec!["weft:document".into()],
             title: text.into(),
             properties: Default::default(),
             file: None,

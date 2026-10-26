@@ -3,7 +3,7 @@ use super::{ItemBatchReceipt, ItemPeerVersion, ItemSpaceKey, ItemSpaceState, Ite
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const ITEM_ORGANIZATION_SCHEMA_VERSION: u32 = 1;
+pub const ITEM_ORGANIZATION_SCHEMA_VERSION: u32 = 2;
 pub const MAX_ITEM_SHARD_RECORDS: usize = 4096;
 pub const MAX_ITEM_SHARD_DOCS: usize = 8;
 pub const MAX_ITEM_SHARD_BYTES: usize = 8 * 1024 * 1024;

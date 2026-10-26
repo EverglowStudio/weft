@@ -22,7 +22,8 @@ fn space() -> ItemSpaceKey {
 fn create(temp: &str) -> ItemMutation {
     ItemMutation::Create {
         temp_id: temp.into(),
-        kind: ItemKind::Document,
+        kind: ItemContentKind::Text,
+        types: vec![],
         title: temp.into(),
         properties: Default::default(),
         file: None,

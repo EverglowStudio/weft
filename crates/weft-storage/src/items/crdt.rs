@@ -203,20 +203,20 @@ impl Watch {
     }
 }
 
-pub(super) fn kind_name(kind: ItemKind) -> &'static str {
+pub(super) fn kind_name(kind: ItemContentKind) -> &'static str {
     match kind {
-        ItemKind::Folder => "folder",
-        ItemKind::Document => "document",
-        ItemKind::Message => "message",
-        ItemKind::File => "file",
+        ItemContentKind::Metadata => "metadata",
+        ItemContentKind::Text => "text",
+        ItemContentKind::Structured => "structured",
+        ItemContentKind::File => "file",
     }
 }
-pub(super) fn parse_kind(kind: &str) -> ItemResult<ItemKind> {
+pub(super) fn parse_kind(kind: &str) -> ItemResult<ItemContentKind> {
     match kind {
-        "folder" => Ok(ItemKind::Folder),
-        "document" => Ok(ItemKind::Document),
-        "message" => Ok(ItemKind::Message),
-        "file" => Ok(ItemKind::File),
+        "metadata" => Ok(ItemContentKind::Metadata),
+        "text" => Ok(ItemContentKind::Text),
+        "structured" => Ok(ItemContentKind::Structured),
+        "file" => Ok(ItemContentKind::File),
         _ => Err(ItemError::Schema),
     }
 }
@@ -227,44 +227,76 @@ pub(super) fn scalar_string(map: &LoroMap, key: &str) -> ItemResult<Option<Strin
         _ => Err(ItemError::Schema),
     }
 }
-pub(super) fn property_map(meta: &LoroMap) -> ItemResult<LoroMap> {
-    match meta.get("properties") {
-        Some(ValueOrContainer::Container(Container::Map(map))) => Ok(map),
-        _ => Err(ItemError::Schema),
-    }
-}
 pub(super) fn write_properties(meta: &LoroMap, values: &ItemProperties) -> ItemResult<()> {
-    properties_json(values)?;
-    let props = meta
-        .ensure_mergeable_map("properties")
+    super::properties::write(meta, values)
+}
+pub(super) fn read_properties(meta: &LoroMap) -> ItemResult<ItemProperties> {
+    super::properties::read(meta)
+}
+
+pub(super) fn identifier(value: &str) -> ItemResult<String> {
+    use unicode_normalization::UnicodeNormalization;
+    let value: String = value.nfc().collect();
+    if !valid_id(&value) {
+        return Err(ItemError::InvalidMutation);
+    }
+    Ok(value)
+}
+pub(super) fn normalize_types(values: &[String]) -> ItemResult<Vec<String>> {
+    let types = values
+        .iter()
+        .map(|v| identifier(v))
+        .collect::<ItemResult<BTreeSet<_>>>()?;
+    if types.len() > 64 {
+        return Err(ItemError::Capacity);
+    }
+    Ok(types.into_iter().collect())
+}
+pub(super) fn write_types(meta: &LoroMap, values: &[String]) -> ItemResult<()> {
+    let types = meta
+        .ensure_mergeable_map("types")
         .map_err(|_| ItemError::Crdt)?;
-    for (key, value) in values {
-        // Each value is an atomic JSON value, encoded losslessly (including large integers).
-        props
-            .insert(
-                key,
-                serde_json::to_string(value).map_err(|_| ItemError::InvalidMutation)?,
-            )
-            .map_err(|_| ItemError::Crdt)?;
+    for value in normalize_types(values)? {
+        types.insert(&value, true).map_err(|_| ItemError::Crdt)?;
     }
     Ok(())
 }
-pub(super) fn read_properties(meta: &LoroMap) -> ItemResult<ItemProperties> {
-    let LoroValue::Map(values) = property_map(meta)?.get_value() else {
+pub(super) fn edit_type(meta: &LoroMap, value: &str, add: bool) -> ItemResult<()> {
+    let value = identifier(value)?;
+    let types = meta
+        .ensure_mergeable_map("types")
+        .map_err(|_| ItemError::Crdt)?;
+    if add {
+        types.insert(&value, true).map_err(|_| ItemError::Crdt)?;
+    } else {
+        types.delete(&value).map_err(|_| ItemError::Crdt)?;
+    }
+    read_types(meta)?;
+    Ok(())
+}
+pub(super) fn read_types(meta: &LoroMap) -> ItemResult<Vec<String>> {
+    let Some(ValueOrContainer::Container(Container::Map(map))) = meta.get("types") else {
         return Err(ItemError::Schema);
     };
-    let mut result = ItemProperties::new();
+    let LoroValue::Map(values) = map.get_value() else {
+        return Err(ItemError::Schema);
+    };
+    let mut types = Vec::with_capacity(values.len());
     for (key, value) in values.iter() {
-        let LoroValue::String(value) = value else {
+        if value != &LoroValue::Bool(true) || identifier(key)? != *key {
             return Err(ItemError::Schema);
-        };
-        result.insert(
-            key.clone(),
-            serde_json::from_str(value.as_ref()).map_err(|_| ItemError::Schema)?,
-        );
+        }
+        types.push(key.clone());
     }
-    properties_json(&result)?;
-    Ok(result)
+    normalize_types(&types)
+}
+pub(super) fn edge_name(relation: &str, value: &str) -> ItemResult<String> {
+    if relation == DIRECTORY_RELATION {
+        name(value)
+    } else {
+        validate_text(value, MAX_ITEM_TITLE_BYTES)?;
+        Ok(value.to_owned())
+    }
 }
 pub(super) fn check_keys(meta: &LoroMap, keys: &[&str]) -> ItemResult<()> {
     let LoroValue::Map(values) = meta.get_value() else {
@@ -287,6 +319,8 @@ pub(super) fn read_item(graph: &LoroGraph, id: GraphNodeId) -> ItemResult<Option
             "id",
             "created_by",
             "kind",
+            "types",
+            "schema_registration",
             "title",
             "properties",
             "body_ref",
@@ -298,6 +332,7 @@ pub(super) fn read_item(graph: &LoroGraph, id: GraphNodeId) -> ItemResult<Option
     let kind = parse_kind(&scalar_string(&meta, "kind")?.ok_or(ItemError::Schema)?)?;
     let title = scalar_string(&meta, "title")?.ok_or(ItemError::Schema)?;
     validate_text(&title, MAX_ITEM_TITLE_BYTES)?;
+    let types = read_types(&meta)?;
     let properties = read_properties(&meta)?;
     let body_ref = scalar_string(&meta, "body_ref")?;
     if (kind.has_body() && body_ref.as_deref() != Some(public_id.as_str()))
@@ -305,7 +340,7 @@ pub(super) fn read_item(graph: &LoroGraph, id: GraphNodeId) -> ItemResult<Option
     {
         return Err(ItemError::Schema);
     }
-    let file = if kind == ItemKind::File {
+    let file = if kind == ItemContentKind::File {
         let file: ItemFile =
             serde_json::from_str(&scalar_string(&meta, "file")?.ok_or(ItemError::Schema)?)
                 .map_err(|_| ItemError::Schema)?;
@@ -321,6 +356,7 @@ pub(super) fn read_item(graph: &LoroGraph, id: GraphNodeId) -> ItemResult<Option
         summary: ItemSummary {
             id: public_id,
             kind,
+            types,
             title,
             file,
             alive: record.alive,

@@ -1,4 +1,5 @@
 //! The serialized Item storage contract. Public identities are canonical UUID strings.
+use super::ItemPropertyMutation;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -28,16 +29,16 @@ pub struct ItemSpaceKey {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ItemKind {
-    Folder,
-    Document,
-    Message,
+pub enum ItemContentKind {
+    Metadata,
+    Text,
+    Structured,
     File,
 }
 
-impl ItemKind {
+impl ItemContentKind {
     pub fn has_body(self) -> bool {
-        matches!(self, Self::Document | Self::Message)
+        matches!(self, Self::Text | Self::Structured)
     }
 }
 
@@ -76,7 +77,8 @@ pub struct ItemSpaceState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemSummary {
     pub id: String,
-    pub kind: ItemKind,
+    pub kind: ItemContentKind,
+    pub types: Vec<String>,
     pub title: String,
     pub file: Option<ItemFile>,
     pub alive: bool,
@@ -94,6 +96,8 @@ pub struct ItemEdge {
     pub id: String,
     pub parent: String,
     pub child: String,
+    pub relation: String,
+    pub types: Vec<String>,
     pub name: String,
     /// Canonical hexadecimal fractional position within this parent's outgoing edges.
     pub position: String,
@@ -149,10 +153,35 @@ pub enum ItemOrderTarget {
 pub enum ItemMutation {
     Create {
         temp_id: String,
-        kind: ItemKind,
+        kind: ItemContentKind,
+        types: Vec<String>,
         title: String,
         properties: ItemProperties,
         file: Option<ItemFile>,
+    },
+    AddType {
+        item: ItemRef,
+        type_id: String,
+    },
+    RemoveType {
+        item: ItemRef,
+        type_id: String,
+    },
+    EditProperties {
+        item: ItemRef,
+        mutations: Vec<ItemPropertyMutation>,
+    },
+    EditEdgeProperties {
+        edge_id: String,
+        mutations: Vec<ItemPropertyMutation>,
+    },
+    AddEdgeType {
+        edge_id: String,
+        type_id: String,
+    },
+    RemoveEdgeType {
+        edge_id: String,
+        type_id: String,
     },
     SetTitle {
         item: ItemRef,
@@ -178,6 +207,8 @@ pub enum ItemMutation {
         temp_id: String,
         parent: ItemRef,
         child: ItemRef,
+        relation: String,
+        types: Vec<String>,
         name: String,
         properties: ItemProperties,
         order: ItemOrderTarget,
@@ -335,6 +366,8 @@ pub enum ItemError {
     Capacity,
     #[error("item storage schema or projection is inconsistent")]
     Schema,
+    #[error("metadata schema constraint violated")]
+    SchemaViolation,
     #[error("CRDT operation failed")]
     Crdt,
     #[error("database operation failed")]
@@ -375,9 +408,9 @@ pub struct ItemBodyState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemBodySnapshot {
     pub state: ItemBodyState,
-    /// Document text. Ready bodies have exactly one of text and structured.
+    /// Plain text. Ready bodies have exactly one of text and structured.
     pub text: Option<String>,
-    /// Message content, rooted at a Map. SQL/JSON are projections of Loro containers.
+    /// Structured content, rooted at a Map. SQL/JSON are projections of Loro containers.
     pub structured: Option<ItemBodyValue>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

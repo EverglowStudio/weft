@@ -319,8 +319,9 @@ async fn operation(
             .map(|index| {
                 let size = payload.saturating_sub(index * 15 * 1024).min(15 * 1024);
                 ItemMutation::Create {
+                    types: vec![weft_storage::items::DIRECTORY_TYPE.into()],
                     temp_id: format!("item-{index}"),
-                    kind: ItemKind::Folder,
+                    kind: ItemContentKind::Metadata,
                     title: "native scheduling contract".into(),
                     properties: if size == 0 {
                         BTreeMap::new()
