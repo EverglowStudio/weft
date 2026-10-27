@@ -1,4 +1,5 @@
 use super::{
+    apply_timing::timed,
     cache::{Candidate, Candidates},
     crdt,
     entities::{operation, shard, space},
@@ -233,24 +234,27 @@ pub(super) async fn save_candidates(
             heads: serde_json::to_vec(&candidate.heads).map_err(|_| ItemError::Crdt)?,
             snapshot: bytes.clone(),
         };
-        db!(shard::Entity::insert(model.into_active_model())
-            .on_conflict(
-                OnConflict::columns([
-                    shard::Column::AppId,
-                    shard::Column::WorkspaceId,
-                    shard::Column::DocId
-                ])
-                .update_columns([
-                    shard::Column::Records,
-                    shard::Column::Revision,
-                    shard::Column::SnapshotBytes,
-                    shard::Column::SnapshotHash,
-                    shard::Column::Heads,
-                    shard::Column::Snapshot
-                ])
-                .to_owned()
-            )
-            .exec_without_returning(tx))?;
+        timed!(
+            ShardSnapshotPersist,
+            db!(shard::Entity::insert(model.into_active_model())
+                .on_conflict(
+                    OnConflict::columns([
+                        shard::Column::AppId,
+                        shard::Column::WorkspaceId,
+                        shard::Column::DocId
+                    ])
+                    .update_columns([
+                        shard::Column::Records,
+                        shard::Column::Revision,
+                        shard::Column::SnapshotBytes,
+                        shard::Column::SnapshotHash,
+                        shard::Column::Heads,
+                        shard::Column::Snapshot
+                    ])
+                    .to_owned()
+                )
+                .exec_without_returning(tx))
+        )?;
         result.push(Committed {
             candidate,
             snapshot: bytes,
@@ -316,12 +320,12 @@ impl Store {
     ) -> ItemResult<T> {
         match result {
             Ok((value, candidates)) => {
-                db!(tx.commit())?;
+                timed!(TransactionCommit, db!(tx.commit()))?;
                 self.publish_items(key, candidates);
                 Ok(value)
             }
             Err(e) => {
-                db!(tx.rollback())?;
+                timed!(TransactionRollback, db!(tx.rollback()))?;
                 Err(e)
             }
         }

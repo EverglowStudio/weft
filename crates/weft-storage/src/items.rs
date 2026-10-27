@@ -1,4 +1,5 @@
 //! Workspace-scoped Items backed by UUID-sharded native Loro graphs and incremental SQL projections.
+pub mod apply_timing;
 mod body;
 mod cache;
 mod crdt;

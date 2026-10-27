@@ -1,5 +1,9 @@
 //! Rebuildable, owner-scoped type and lossless property search projections.
-use super::{ItemError, ItemProperties, ItemResult, ItemScalar, ItemSpaceKey, crdt};
+use super::{
+    ItemError, ItemProperties, ItemResult, ItemScalar, ItemSpaceKey,
+    apply_timing::{Phase, Timer, timed},
+    crdt,
+};
 use crate::repository::db;
 use sea_orm::{
     ConnectionTrait, DatabaseTransaction, DbBackend,
@@ -178,6 +182,7 @@ pub(super) async fn project(
     types: &[String],
     properties: &ItemProperties,
 ) -> ItemResult<()> {
+    let _timer = Timer::start(Phase::IndexMaintenance);
     if !matches!(owner_kind, "item" | "edge") {
         return Err(ItemError::Schema);
     }
@@ -196,7 +201,7 @@ pub(super) async fn project(
                 .and_where(Expr::col(Alias::new("owner_kind")).eq(owner_kind))
                 .and_where(Expr::col(Alias::new("owner_id")).eq(owner_id))
                 .to_owned();
-            db!(tx.execute(&delete))?;
+            timed!(IndexDelete, db!(tx.execute(&delete)))?;
         }
     }
     if !types.is_empty() {
@@ -215,7 +220,7 @@ pub(super) async fn project(
                 ])
                 .map_err(|_| ItemError::Schema)?;
         }
-        db!(tx.execute(&insert))?;
+        timed!(IndexTypeInsert, db!(tx.execute(&insert)))?;
     }
     // Stay below SQLite's traditional 999-parameter limit, including all eleven columns.
     let rows: Vec<_> = rows.into_iter().collect();
@@ -242,7 +247,7 @@ pub(super) async fn project(
                 ])
                 .map_err(|_| ItemError::Schema)?;
         }
-        db!(tx.execute(&insert))?;
+        timed!(IndexPropertyInsert, db!(tx.execute(&insert)))?;
     }
     Ok(())
 }

@@ -4883,9 +4883,11 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
+ "tracing",
  "unicode-normalization",
  "uniffi_core",
  "uuid",
+ "web-time",
 ]
 
 [[package]]

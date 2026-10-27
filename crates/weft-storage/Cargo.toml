@@ -11,6 +11,8 @@ postgres = ["sea-orm/sqlx-postgres", "sea-orm/runtime-tokio-rustls", "dep:tokio"
 
 [dependencies]
 thiserror.workspace = true
+tracing.workspace = true
+web-time = "1"
 blake3 = "1"
 subtle = "2"
 loro.workspace = true

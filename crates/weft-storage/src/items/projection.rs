@@ -1,5 +1,6 @@
 //! Incremental projection of native graph events. No whole-space graph or adjacency rewrite.
 use super::{
+    apply_timing::{Phase, Timer, timed},
     cache::Candidate,
     crdt,
     entities::{edge, item, local_file, space},
@@ -29,6 +30,7 @@ pub(super) async fn project(
                 return Err(ItemError::InvalidBatch);
             }
             for id in dirty.nodes {
+                let _timer = Timer::start(Phase::OwnerProjection);
                 let value = crdt::read_item(&graph, id)?.ok_or(ItemError::InvalidBatch)?;
                 let meta = graph.node_meta(id).map_err(|_| ItemError::Crdt)?;
                 let created_by = crdt::text(&meta, "created_by")?;
@@ -38,7 +40,7 @@ pub(super) async fn project(
                     key.workspace_id.clone(),
                     value.summary.id.clone(),
                 );
-                let old = db!(item::Entity::find_by_id(pk.clone()).one(tx))?;
+                let old = timed!(OwnerRead, db!(item::Entity::find_by_id(pk.clone()).one(tx)))?;
                 if let Some(old) = &old {
                     if old.doc_id != candidate.id
                         || old.native_id != id.to_string()
@@ -108,26 +110,29 @@ pub(super) async fn project(
                     media_type: file.map(|f| f.media_type.clone()),
                     projected_bytes: size,
                 };
-                db!(item::Entity::insert(model.into_active_model())
-                    .on_conflict(
-                        OnConflict::columns([
-                            item::Column::AppId,
-                            item::Column::WorkspaceId,
-                            item::Column::ItemId
-                        ])
-                        .update_columns([
-                            item::Column::Title,
-                            item::Column::Types,
-                            item::Column::Properties,
-                            item::Column::Alive,
-                            item::Column::FileHash,
-                            item::Column::FileSize,
-                            item::Column::MediaType,
-                            item::Column::ProjectedBytes
-                        ])
-                        .to_owned()
-                    )
-                    .exec_without_returning(tx))?;
+                timed!(
+                    OwnerWrite,
+                    db!(item::Entity::insert(model.into_active_model())
+                        .on_conflict(
+                            OnConflict::columns([
+                                item::Column::AppId,
+                                item::Column::WorkspaceId,
+                                item::Column::ItemId
+                            ])
+                            .update_columns([
+                                item::Column::Title,
+                                item::Column::Types,
+                                item::Column::Properties,
+                                item::Column::Alive,
+                                item::Column::FileHash,
+                                item::Column::FileSize,
+                                item::Column::MediaType,
+                                item::Column::ProjectedBytes
+                            ])
+                            .to_owned()
+                        )
+                        .exec_without_returning(tx))
+                )?;
                 if let Some(file) = file
                     && let Some(local) = db!(local_file::Entity::find_by_id(pk).one(tx))?
                     && (local.hash != file.hash
@@ -153,20 +158,24 @@ pub(super) async fn project(
                 covered.insert(record.target);
             }
             for id in dirty.nodes.difference(&covered) {
-                let rows = db!(edge::Entity::find()
-                    .filter(edge::Column::AppId.eq(&key.app_id))
-                    .filter(edge::Column::WorkspaceId.eq(&key.workspace_id))
-                    .filter(edge::Column::DocId.eq(&candidate.id))
-                    .filter(
-                        Cond::any()
-                            .add(edge::Column::AnchorId.eq(id.to_string()))
-                            .add(edge::Column::ReferenceId.eq(id.to_string()))
-                    )
-                    .one(tx))?;
+                let rows = timed!(
+                    OwnerRead,
+                    db!(edge::Entity::find()
+                        .filter(edge::Column::AppId.eq(&key.app_id))
+                        .filter(edge::Column::WorkspaceId.eq(&key.workspace_id))
+                        .filter(edge::Column::DocId.eq(&candidate.id))
+                        .filter(
+                            Cond::any()
+                                .add(edge::Column::AnchorId.eq(id.to_string()))
+                                .add(edge::Column::ReferenceId.eq(id.to_string()))
+                        )
+                        .one(tx))
+                )?;
                 let mapping = rows.ok_or(ItemError::InvalidBatch)?;
                 dirty.edges.insert(crdt::native_edge(&mapping.native_id)?);
             }
             for id in dirty.edges {
+                let _timer = Timer::start(Phase::OwnerProjection);
                 let record = graph.edge_record(id).ok_or(ItemError::InvalidBatch)?;
                 let meta = graph.edge_meta(id).map_err(|_| ItemError::Crdt)?;
                 crdt::check_keys(
@@ -225,12 +234,15 @@ pub(super) async fn project(
                 }
                 let property_values = crdt::read_properties(&meta)?;
                 let properties = crdt::properties_json(&property_values)?;
-                let old = db!(edge::Entity::find_by_id((
-                    key.app_id.clone(),
-                    key.workspace_id.clone(),
-                    public_id.clone()
-                ))
-                .one(tx))?;
+                let old = timed!(
+                    OwnerRead,
+                    db!(edge::Entity::find_by_id((
+                        key.app_id.clone(),
+                        key.workspace_id.clone(),
+                        public_id.clone()
+                    ))
+                    .one(tx))
+                )?;
                 if let Some(old) = &old {
                     if old.doc_id != candidate.id
                         || old.native_id != id.to_string()
@@ -258,15 +270,18 @@ pub(super) async fn project(
                 }
                 // Both UUID endpoints must exist; their liveness is evaluated at query time.
                 for endpoint in [&placement.parent_id, &child_id] {
-                    if db!(item::Entity::find_by_id((
-                        key.app_id.clone(),
-                        key.workspace_id.clone(),
-                        endpoint.clone()
-                    ))
-                    .select_only()
-                    .column(item::Column::ItemId)
-                    .into_tuple::<String>()
-                    .one(tx))?
+                    if timed!(
+                        EndpointRead,
+                        db!(item::Entity::find_by_id((
+                            key.app_id.clone(),
+                            key.workspace_id.clone(),
+                            endpoint.clone()
+                        ))
+                        .select_only()
+                        .column(item::Column::ItemId)
+                        .into_tuple::<String>()
+                        .one(tx))
+                    )?
                     .is_none()
                     {
                         return Err(ItemError::InvalidBatch);
@@ -323,25 +338,28 @@ pub(super) async fn project(
                     properties,
                     projected_bytes: size,
                 };
-                db!(edge::Entity::insert(model.into_active_model())
-                    .on_conflict(
-                        OnConflict::columns([
-                            edge::Column::AppId,
-                            edge::Column::WorkspaceId,
-                            edge::Column::EdgeId
-                        ])
-                        .update_columns([
-                            edge::Column::ParentId,
-                            edge::Column::Name,
-                            edge::Column::Types,
-                            edge::Column::Position,
-                            edge::Column::Alive,
-                            edge::Column::Properties,
-                            edge::Column::ProjectedBytes
-                        ])
-                        .to_owned()
-                    )
-                    .exec_without_returning(tx))?;
+                timed!(
+                    OwnerWrite,
+                    db!(edge::Entity::insert(model.into_active_model())
+                        .on_conflict(
+                            OnConflict::columns([
+                                edge::Column::AppId,
+                                edge::Column::WorkspaceId,
+                                edge::Column::EdgeId
+                            ])
+                            .update_columns([
+                                edge::Column::ParentId,
+                                edge::Column::Name,
+                                edge::Column::Types,
+                                edge::Column::Position,
+                                edge::Column::Alive,
+                                edge::Column::Properties,
+                                edge::Column::ProjectedBytes
+                            ])
+                            .to_owned()
+                        )
+                        .exec_without_returning(tx))
+                )?;
                 candidate.projected_edges += 1;
             }
         }

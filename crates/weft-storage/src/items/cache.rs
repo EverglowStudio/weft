@@ -1,5 +1,10 @@
 //! Only committed shard documents enter this bounded cache. Every hit checks SQL revision and hash.
-use super::{crdt, entities::shard, *};
+use super::{
+    apply_timing::{Phase, Timer, timed},
+    crdt,
+    entities::shard,
+    *,
+};
 use crate::{Store, repository::db};
 use loro::{ExportMode, LoroDoc, LoroGraph, VersionVector};
 use sea_orm::{DatabaseTransaction, EntityTrait, QuerySelect};
@@ -38,15 +43,18 @@ impl Candidate {
         }
         let mut count = count.min(MAX_ITEM_SHARD_RECORDS - self.records);
         while count > 0 {
+            let _timer = Timer::start(Phase::ShardAppendTrial);
             let doc = self.doc.fork();
             doc.set_peer_id(self.doc.peer_id())
                 .map_err(|_| ItemError::Crdt)?;
             let watch = crdt::Watch::new(&doc, self.kind);
             write(&doc.get_graph(self.kind.name()), count)?;
             doc.commit();
-            let bytes = doc
-                .export(ExportMode::Snapshot)
-                .map_err(|_| ItemError::Crdt)?;
+            let bytes = timed!(
+                ShardTrialSnapshotEncode,
+                doc.export(ExportMode::Snapshot)
+                    .map_err(|_| ItemError::Crdt)
+            )?;
             if bytes.len() <= MAX_ITEM_SHARD_BYTES {
                 self.doc = doc;
                 self.watch = watch;
@@ -63,6 +71,7 @@ impl Candidate {
         self.doc.get_graph(self.kind.name())
     }
     pub fn snapshot(&self) -> ItemResult<Vec<u8>> {
+        let _timer = Timer::start(Phase::ShardSnapshotEncode);
         let bytes = self
             .doc
             .export(ExportMode::Snapshot)

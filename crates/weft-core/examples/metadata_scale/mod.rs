@@ -1,9 +1,11 @@
 mod audit;
 mod fixture;
 mod probe;
+mod timing;
 
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, error::Error, path::PathBuf, time::Instant};
+use tracing::instrument::WithSubscriber;
 use weft_storage::Store;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -31,11 +33,12 @@ pub(super) struct Options {
     page_size: u32,
     rebuild: bool,
     sync_target: Option<PathBuf>,
+    apply_timing: bool,
 }
 
 impl Options {
     fn parse() -> Result<Option<Self>> {
-        let usage = "metadata_scale seed|probe|reopen|audit --data-root NEW_DIRECTORY [--count 1000000] [--seed metadata-graph-v1] [--batch-size 128] [--samples 100] [--warmup 5] [--page-size 128] [--rebuild] [--sync-target NEW_DIRECTORY]";
+        let usage = "metadata_scale seed|probe|reopen|audit --data-root NEW_DIRECTORY [--count 1000000] [--seed metadata-graph-v1] [--batch-size 128] [--samples 100] [--warmup 5] [--page-size 128] [--rebuild] [--sync-target NEW_DIRECTORY] [--apply-timing]";
         let mut args = std::env::args().skip(1);
         let phase = args.next().ok_or(usage)?;
         if matches!(phase.as_str(), "--help" | "-h") {
@@ -57,12 +60,17 @@ impl Options {
             page_size: 128,
             rebuild: false,
             sync_target: None,
+            apply_timing: false,
         };
         let mut seen = std::collections::BTreeSet::new();
         while let Some(flag) = args.next() {
             require(seen.insert(flag.clone()), "duplicate option")?;
             if flag == "--rebuild" {
                 result.rebuild = true;
+                continue;
+            }
+            if flag == "--apply-timing" {
+                result.apply_timing = true;
                 continue;
             }
             let value = args.next().ok_or(usage)?;
@@ -115,6 +123,17 @@ pub async fn run() -> Result<()> {
     let Some(options) = Options::parse()? else {
         return Ok(());
     };
+    if options.apply_timing {
+        let timing = timing::Collector::default();
+        run_with_options(options, Some(&timing))
+            .with_subscriber(timing.subscriber())
+            .await
+    } else {
+        run_with_options(options, None).await
+    }
+}
+
+async fn run_with_options(options: Options, timing: Option<&timing::Collector>) -> Result<()> {
     let started = Instant::now();
     let mut fixture = fixture::Fixture::open(&options)?;
     let mut phases = BTreeMap::new();
@@ -146,6 +165,7 @@ pub async fn run() -> Result<()> {
         "input": fixture.manifest, "result": outcome.as_ref().ok(),
         "error": outcome.as_ref().err().map(ToString::to_string),
         "phases_ms": phases, "elapsed_ms": millis(started),
+        "apply_timing": timing::report(timing),
         "resources": {"store_closed": close.is_ok(), "identity_map_closed": map_close.is_ok(),
             "close_error": close.err().map(|e| e.to_string()),
             "map_close_error": map_close.err().map(|e| e.to_string()),

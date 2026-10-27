@@ -1,4 +1,5 @@
 use super::{
+    apply_timing::{Phase, Timer, timed},
     cache::Candidates,
     crdt,
     entities::{edge, item, operation, space},
@@ -77,7 +78,8 @@ impl Store {
         expected_version: Option<&[ItemPeerVersion]>,
         mutations: &[ItemMutation],
     ) -> ItemResult<ItemMutationResult> {
-        let tx = persistence::begin(self).await?;
+        let _timer = Timer::start(Phase::Apply);
+        let tx = timed!(TransactionBegin, persistence::begin(self).await)?;
         let result = self
             .mutate_items(&tx, key, command_id, expected_version, mutations)
             .await;
@@ -96,6 +98,7 @@ impl Store {
         expected_version: Option<&[ItemPeerVersion]>,
         mutations: &[ItemMutation],
     ) -> ItemResult<ItemMutationResult> {
+        let _timer = Timer::start(Phase::ApplyInTransaction);
         self.mutate_items(tx, key, command_id, expected_version, mutations)
             .await
             .map(|(result, _)| result)
@@ -280,8 +283,8 @@ impl Store {
                     }
                     let parent = resolve(parent, &created_items)?.to_owned();
                     let child = resolve(child, &created_items)?.to_owned();
-                    let p = item_row(tx, key, &parent).await?;
-                    let c = item_row(tx, key, &child).await?;
+                    let p = timed!(EndpointRead, item_row(tx, key, &parent).await)?;
+                    let c = timed!(EndpointRead, item_row(tx, key, &child).await)?;
                     if !p.alive || !c.alive {
                         return Err(ItemError::NotFound);
                     }
@@ -397,13 +400,13 @@ impl Store {
                             };
                             // End links cannot change any endpoint's liveness.
                             if next_parent != parent {
-                                match item_row(tx, key, next_parent).await {
+                                match timed!(EndpointRead, item_row(tx, key, next_parent).await) {
                                     Ok(p) if p.alive => {}
                                     Ok(_) | Err(ItemError::NotFound) => break,
                                     Err(error) => return Err(error),
                                 }
                             }
-                            let c = match item_row(tx, key, child).await {
+                            let c = match timed!(EndpointRead, item_row(tx, key, child).await) {
                                 Ok(c) => c,
                                 Err(ItemError::NotFound) => break,
                                 Err(error) => return Err(error),
@@ -528,7 +531,10 @@ impl Store {
                 | ItemMutation::SetFile { item: r, .. }
                 | ItemMutation::Delete { item: r }
                 | ItemMutation::Restore { item: r } => {
-                    let item = item_row(tx, key, resolve(r, &created_items)?).await?;
+                    let item = timed!(
+                        OwnerRead,
+                        item_row(tx, key, resolve(r, &created_items)?).await
+                    )?;
                     self.load_shard(tx, key, peer, &mut candidates, &item.doc_id)
                         .await?;
                     let graph = candidates[&item.doc_id].graph();
@@ -576,12 +582,15 @@ impl Store {
                 | ItemMutation::Unlink { edge_id }
                 | ItemMutation::RestoreEdge { edge_id } => {
                     crdt::edge_id(edge_id)?;
-                    let old = db!(edge::Entity::find_by_id((
-                        key.app_id.clone(),
-                        key.workspace_id.clone(),
-                        edge_id.clone()
-                    ))
-                    .one(tx))?
+                    let old = timed!(
+                        OwnerRead,
+                        db!(edge::Entity::find_by_id((
+                            key.app_id.clone(),
+                            key.workspace_id.clone(),
+                            edge_id.clone()
+                        ))
+                        .one(tx))
+                    )?
                     .ok_or(ItemError::NotFound)?;
                     self.load_shard(tx, key, peer, &mut candidates, &old.doc_id)
                         .await?;
@@ -626,7 +635,7 @@ impl Store {
                                 return Err(ItemError::NotFound);
                             }
                             let parent = resolve(parent, &created_items)?.to_owned();
-                            if !item_row(tx, key, &parent).await?.alive {
+                            if !timed!(EndpointRead, item_row(tx, key, &parent).await)?.alive {
                                 return Err(ItemError::NotFound);
                             }
                             let position = self
@@ -651,8 +660,10 @@ impl Store {
                         }
                         ItemMutation::ReorderEdge { order, .. } => {
                             if !old.alive
-                                || !item_row(tx, key, &old.parent_id).await?.alive
-                                || !item_row(tx, key, &old.child_id).await?.alive
+                                || !timed!(EndpointRead, item_row(tx, key, &old.parent_id).await)?
+                                    .alive
+                                || !timed!(EndpointRead, item_row(tx, key, &old.child_id).await)?
+                                    .alive
                             {
                                 return Err(ItemError::NotFound);
                             }
@@ -691,7 +702,10 @@ impl Store {
             }
             flush(tx, key, &mut row, &mut candidates).await?;
         }
-        graph_schema::reconcile(tx, key, candidates.values().map(|c| &c.changes), true).await?;
+        timed!(
+            SchemaReconcile,
+            graph_schema::reconcile(tx, key, candidates.values().map(|c| &c.changes), true).await
+        )?;
         candidates.retain(|_, candidate| candidate.doc.oplog_vv() != candidate.base);
         if candidates.is_empty() {
             // Persist command identity without inventing a replicated operation or writer prefix.
