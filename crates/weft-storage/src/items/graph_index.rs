@@ -39,6 +39,9 @@ const BINARY_PROPERTY_COLUMNS: [&str; 5] = [
     "value_data",
 ];
 const VALUE_PREFIX_BYTES: usize = 64;
+// Each statement stays below SQLite's traditional 999 bound parameters:
+// 80 * 5 type columns or 80 * 11 property columns. Buffers never span projections.
+const INSERT_ROWS: usize = 80;
 
 pub(super) async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
     // Byte ordering must be identical on SQLite and databases with a locale collation.
@@ -171,85 +174,130 @@ pub(super) async fn clear(tx: &DatabaseTransaction, key: &ItemSpaceKey) -> ItemR
     Ok(())
 }
 
-/// Project one owner's search state in the same transaction as its canonical projection.
-/// Skip deletion only when the canonical owner is known to be new.
-pub(super) async fn project(
-    tx: &DatabaseTransaction,
-    key: &ItemSpaceKey,
-    owner_kind: &str,
-    owner_id: &str,
-    replace_existing: bool,
-    types: &[String],
-    properties: &ItemProperties,
-) -> ItemResult<()> {
-    let _timer = Timer::start(Phase::IndexMaintenance);
-    if !matches!(owner_kind, "item" | "edge") {
-        return Err(ItemError::Schema);
-    }
-    let types = crdt::normalize_types(types)?;
-    crdt::properties_json(properties)?;
-    let mut rows = BTreeSet::new();
-    for (name, value) in properties {
-        collect(&mut vec![name.clone()], value, &mut rows)?;
-    }
-    if replace_existing {
-        for table in ["weft_item_type", "weft_item_property"] {
-            let delete = Query::delete()
-                .from_table(Alias::new(table))
-                .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
-                .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
-                .and_where(Expr::col(Alias::new("owner_kind")).eq(owner_kind))
-                .and_where(Expr::col(Alias::new("owner_id")).eq(owner_id))
-                .to_owned();
-            timed!(IndexDelete, db!(tx.execute(&delete)))?;
+/// Bounded INSERTs for distinct dirty owners in one shard projection.
+/// The caller must flush before returning or reading these indexes; errors
+/// abandon the buffers and require the same transaction rollback as projection.
+pub(super) struct Batch<'a> {
+    tx: &'a DatabaseTransaction,
+    key: &'a ItemSpaceKey,
+    types: Vec<[Expr; TYPE_COLUMNS.len()]>,
+    properties: Vec<[Expr; PROPERTY_COLUMNS.len()]>,
+}
+
+impl<'a> Batch<'a> {
+    pub(super) fn new(tx: &'a DatabaseTransaction, key: &'a ItemSpaceKey) -> Self {
+        Self {
+            tx,
+            key,
+            types: Vec::new(),
+            properties: Vec::new(),
         }
     }
-    if !types.is_empty() {
+
+    /// Remove stale rows immediately, even when the replacement is empty.
+    /// Only a canonically new owner may skip deletion. Projection visits each
+    /// dirty owner once, so a later DELETE cannot erase this batch's queued rows.
+    pub(super) async fn project(
+        &mut self,
+        owner_kind: &str,
+        owner_id: &str,
+        replace_existing: bool,
+        types: &[String],
+        properties: &ItemProperties,
+    ) -> ItemResult<()> {
+        let _timer = Timer::start(Phase::IndexMaintenance);
+        if !matches!(owner_kind, "item" | "edge") {
+            return Err(ItemError::Schema);
+        }
+        let types = crdt::normalize_types(types)?;
+        crdt::properties_json(properties)?;
+        // Deduplication is still per owner, including repeated list values and
+        // container markers. Only this bounded owner's properties are collected.
+        let mut rows = BTreeSet::new();
+        for (name, value) in properties {
+            collect(&mut vec![name.clone()], value, &mut rows)?;
+        }
+        if replace_existing {
+            for table in ["weft_item_type", "weft_item_property"] {
+                let delete = Query::delete()
+                    .from_table(Alias::new(table))
+                    .and_where(Expr::col(Alias::new("app_id")).eq(&self.key.app_id))
+                    .and_where(Expr::col(Alias::new("workspace_id")).eq(&self.key.workspace_id))
+                    .and_where(Expr::col(Alias::new("owner_kind")).eq(owner_kind))
+                    .and_where(Expr::col(Alias::new("owner_id")).eq(owner_id))
+                    .to_owned();
+                timed!(IndexDelete, db!(self.tx.execute(&delete)))?;
+            }
+        }
+        for type_id in types {
+            self.types.push([
+                self.key.app_id.clone().into(),
+                self.key.workspace_id.clone().into(),
+                owner_kind.into(),
+                owner_id.into(),
+                type_id.into(),
+            ]);
+            if self.types.len() == INSERT_ROWS {
+                self.flush_types().await?;
+            }
+        }
+        for (path, kind, value) in rows {
+            let entry =
+                serde_json::to_vec(&(&path, &kind, &value)).map_err(|_| ItemError::Schema)?;
+            self.properties.push([
+                self.key.app_id.clone().into(),
+                self.key.workspace_id.clone().into(),
+                owner_kind.into(),
+                owner_id.into(),
+                value_hash_bytes(&entry).into(),
+                value_hash(&path).into(),
+                path.into(),
+                kind.into(),
+                key_prefix(&value).into(),
+                value_hash(&value).into(),
+                value.as_bytes().into(),
+            ]);
+            if self.properties.len() == INSERT_ROWS {
+                self.flush_properties().await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn flush_types(&mut self) -> ItemResult<()> {
+        if self.types.is_empty() {
+            return Ok(());
+        }
         let mut insert = Query::insert();
         insert
             .into_table(Alias::new("weft_item_type"))
             .columns(TYPE_COLUMNS.map(Alias::new));
-        for type_id in types {
-            insert
-                .values([
-                    key.app_id.clone().into(),
-                    key.workspace_id.clone().into(),
-                    owner_kind.into(),
-                    owner_id.into(),
-                    type_id.into(),
-                ])
-                .map_err(|_| ItemError::Schema)?;
+        for values in self.types.drain(..) {
+            insert.values(values).map_err(|_| ItemError::Schema)?;
         }
-        timed!(IndexTypeInsert, db!(tx.execute(&insert)))?;
+        timed!(IndexTypeInsert, db!(self.tx.execute(&insert)))?;
+        Ok(())
     }
-    // Stay below SQLite's traditional 999-parameter limit, including all eleven columns.
-    let rows: Vec<_> = rows.into_iter().collect();
-    for chunk in rows.chunks(80) {
+
+    async fn flush_properties(&mut self) -> ItemResult<()> {
+        if self.properties.is_empty() {
+            return Ok(());
+        }
         let mut insert = Query::insert();
         insert
             .into_table(Alias::new("weft_item_property"))
             .columns(PROPERTY_COLUMNS.map(Alias::new));
-        for (path, kind, value) in chunk {
-            let entry = serde_json::to_vec(&(path, kind, value)).map_err(|_| ItemError::Schema)?;
-            insert
-                .values([
-                    key.app_id.clone().into(),
-                    key.workspace_id.clone().into(),
-                    owner_kind.into(),
-                    owner_id.into(),
-                    value_hash_bytes(&entry).into(),
-                    value_hash(path).into(),
-                    path.clone().into(),
-                    kind.clone().into(),
-                    key_prefix(value).into(),
-                    value_hash(value).into(),
-                    value.as_bytes().into(),
-                ])
-                .map_err(|_| ItemError::Schema)?;
+        for values in self.properties.drain(..) {
+            insert.values(values).map_err(|_| ItemError::Schema)?;
         }
-        timed!(IndexPropertyInsert, db!(tx.execute(&insert)))?;
+        timed!(IndexPropertyInsert, db!(self.tx.execute(&insert)))?;
+        Ok(())
     }
-    Ok(())
+
+    pub(super) async fn flush(mut self) -> ItemResult<()> {
+        self.flush_types().await?;
+        self.flush_properties().await
+    }
 }
 
 /// Index the canonical JSON key path; callers also compare the original `path` column.

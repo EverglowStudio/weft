@@ -18,13 +18,13 @@
 //! | `apply` | `Store::item_mutate`, including transaction begin and finish |
 //! | `apply_in_transaction` | Caller-owned transaction entry; excludes its outer COMMIT/ROLLBACK |
 //! | `endpoint_read` | One mutation endpoint lookup or projection endpoint existence query |
-//! | `owner_projection` | One dirty Item/Edge, including owner SQL, endpoint checks and index maintenance |
+//! | `owner_projection` | One dirty Item/Edge, including owner SQL, endpoint checks and per-owner index maintenance; excludes the projection's final index flush |
 //! | `owner_read` | One canonical Item/Edge read, also used for mutation targets or dirty-node mapping |
 //! | `owner_write` | One canonical Item/Edge upsert |
-//! | `index_maintenance` | One owner's generic type/property projection, including the three index SQL phases |
+//! | `index_maintenance` | One owner's index preparation, DELETE and enqueue; includes full-buffer INSERTs triggered here, possibly containing earlier owners; excludes the final flush |
 //! | `index_delete` | One type/property owner DELETE |
-//! | `index_type_insert` | One type INSERT statement |
-//! | `index_property_insert` | One bounded property INSERT statement |
+//! | `index_type_insert` | One bounded, possibly multi-owner type INSERT statement, including final flushes outside owner timers |
+//! | `index_property_insert` | One bounded, possibly multi-owner property INSERT statement, including final flushes outside owner timers |
 //! | `shard_append_trial` | One attempted prefix, including fork, write, commit, trial snapshot and admission |
 //! | `shard_trial_snapshot_encode` | The trial snapshot export inside `shard_append_trial` |
 //! | `shard_snapshot_encode` | Final `Candidate::snapshot` export and size check |
@@ -33,6 +33,11 @@
 //! | `transaction_begin` | Local apply's transaction begin and lifecycle fence |
 //! | `transaction_commit` | `finish_items` COMMIT; excludes cache publication |
 //! | `transaction_rollback` | `finish_items` ROLLBACK |
+//!
+//! Index INSERTs are batched within one shard projection. Their SQL timers cover
+//! every flush, but `owner_projection` and `index_maintenance` exclude final
+//! flushes after the owner loop. These two parent totals no longer have the same
+//! boundary as eager per-owner INSERTs; do not compare their shares as if they did.
 //!
 //! Projection, index, snapshot and transaction-finish helpers are also used by
 //! recovery/import/rebuild. Collect only the intended host operation, and keep

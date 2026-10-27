@@ -145,9 +145,12 @@ async fn assert_index_rows(
     store: &Store,
     key: &ItemSpaceKey,
     owners: &[(&str, &str)],
-    expected: usize,
+    expected: [usize; 2],
 ) {
-    for table in ["weft_item_type", "weft_item_property"] {
+    for (table, expected) in ["weft_item_type", "weft_item_property"]
+        .into_iter()
+        .zip(expected)
+    {
         for &(kind, id) in owners {
             let query = Query::select()
                 .column(Alias::new("owner_id"))
@@ -212,7 +215,7 @@ async fn clearing_last_metadata_values_removes_item_and_edge_indexes() {
     let owners = [("item", item_id.as_str()), ("edge", edge_id.as_str())];
     item_support::forward(&store, &remote, &key).await;
     for current in [&store, &remote] {
-        assert_index_rows(current, &key, &owners, 1).await;
+        assert_index_rows(current, &key, &owners, [1, 1]).await;
     }
 
     // Empty incoming metadata must still replace every existing index row.
@@ -248,10 +251,261 @@ async fn clearing_last_metadata_values_removes_item_and_edge_indexes() {
         .unwrap();
     item_support::forward(&store, &remote, &key).await;
     for current in [&store, &remote] {
-        assert_index_rows(current, &key, &owners, 0).await;
+        assert_index_rows(current, &key, &owners, [0, 0]).await;
         current.item_rebuild(&key).await.unwrap();
-        assert_index_rows(current, &key, &owners, 0).await;
+        assert_index_rows(current, &key, &owners, [0, 0]).await;
     }
     remote.close().await.unwrap();
+    store.close().await.unwrap();
+}
+
+fn metadata_item(name: &str, types: Vec<String>, properties: ItemProperties) -> ItemMutation {
+    ItemMutation::Create {
+        temp_id: name.into(),
+        kind: ItemContentKind::Metadata,
+        types,
+        title: name.into(),
+        properties,
+        file: None,
+    }
+}
+
+fn projection_batch() -> Vec<ItemMutation> {
+    let mut mutations = vec![metadata_item("parent", vec![], ItemProperties::new())];
+    let mut links = Vec::new();
+    // Each kind has 96 distinct type rows. The three small owners contribute
+    // 96 property rows together; the wide owner contributes another 100.
+    for ordinal in 0..4 {
+        let name = format!("owner-{ordinal}");
+        let mut types: Vec<_> = (0..24).map(|i| format!("test:batch-{i}")).collect();
+        types.push(types[0].clone());
+        let members: Vec<_> = (0..if ordinal == 3 { 96 } else { 28 })
+            .flat_map(|i| {
+                let value = format!("member-{i}");
+                [value.clone(), value]
+            })
+            .collect();
+        let properties = |kind: &str| {
+            ItemProperties::from([
+                ("nested".into(), json!({"members/~": members})),
+                ("empty_object".into(), json!({})),
+                (format!("{kind}_empty"), json!([])),
+            ])
+        };
+        mutations.push(metadata_item(&name, types.clone(), properties("item")));
+        links.push(ItemMutation::Link {
+            temp_id: name.clone(),
+            parent: ItemRef::Temp("parent".into()),
+            child: ItemRef::Temp(name.clone()),
+            relation: "test:batch".into(),
+            types,
+            name,
+            properties: properties("edge"),
+            order: ItemOrderTarget::End,
+        });
+    }
+    mutations.extend(links);
+    mutations
+}
+
+#[tokio::test]
+async fn batched_item_and_edge_indexes_are_complete_before_returning() {
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    let key = ItemSpaceKey {
+        app_id: "metadata-projection-test".into(),
+        workspace_id: "batch-boundaries".into(),
+    };
+    let made = store
+        .item_mutate(&key, "seed", None, &projection_batch())
+        .await
+        .unwrap();
+    for (kind, owners) in [("item", &made.created_items), ("edge", &made.created_edges)] {
+        for ordinal in 0..4 {
+            let id = &owners[&format!("owner-{ordinal}")];
+            let properties = if ordinal == 3 { 100 } else { 32 };
+            assert_index_rows(&store, &key, &[(kind, id)], [24, properties]).await;
+            let query = Query::select()
+                .columns(["path", "value_kind"].map(Alias::new))
+                .from(Alias::new("weft_item_property"))
+                .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
+                .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
+                .and_where(Expr::col(Alias::new("owner_kind")).eq(kind))
+                .and_where(Expr::col(Alias::new("owner_id")).eq(id))
+                .and_where(Expr::col(Alias::new("value_kind")).is_in(["array", "object"]))
+                .to_owned();
+            let mut actual: Vec<(String, String)> = store
+                .connection()
+                .query_all(&query)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|row| {
+                    (
+                        row.try_get("", "path").unwrap(),
+                        row.try_get("", "value_kind").unwrap(),
+                    )
+                })
+                .collect();
+            let mut expected: Vec<(String, String)> = vec![
+                (json!([format!("{kind}_empty")]).to_string(), "array".into()),
+                (json!(["empty_object"]).to_string(), "object".into()),
+                (json!(["nested"]).to_string(), "object".into()),
+                (json!(["nested", "members/~"]).to_string(), "array".into()),
+            ];
+            actual.sort();
+            expected.sort();
+            assert_eq!(actual, expected, "container markers for {kind} {ordinal}");
+        }
+        for (member, ordinals) in [
+            (27, vec![0, 1, 2, 3]),
+            (79, vec![3]),
+            (80, vec![3]),
+            (95, vec![3]),
+            (96, vec![]),
+        ] {
+            let filter = ItemFilter {
+                types: vec!["test:batch-23".into()],
+                properties: vec![ItemPropertyFilter {
+                    path: vec!["nested".into(), "members/~".into()],
+                    operator: ItemPropertyOperator::Eq,
+                    value: ItemScalar::String(format!("member-{member}")),
+                }],
+            };
+            let query = if kind == "item" {
+                ItemQuery {
+                    scope: ItemQueryScope::All,
+                    filter,
+                    edge_filter: ItemFilter::default(),
+                }
+            } else {
+                ItemQuery {
+                    scope: ItemQueryScope::Children {
+                        parent: made.created_items["parent"].clone(),
+                        relation: "test:batch".into(),
+                    },
+                    filter: ItemFilter::default(),
+                    edge_filter: filter,
+                }
+            };
+            let mut after = String::new();
+            let mut actual = Vec::new();
+            for page_index in 0..4 {
+                let page = store.item_query(&key, &query, &after, 2).await.unwrap();
+                assert!(page.entries.len() <= 2);
+                actual.extend(
+                    page.entries
+                        .into_iter()
+                        .map(|entry| entry.edge.map_or(entry.item.id, |edge| edge.id)),
+                );
+                if !page.has_more {
+                    break;
+                }
+                assert!(page_index < 3, "bounded fixture did not finish pagination");
+                assert_ne!(after, page.through);
+                after = page.through;
+            }
+            let mut expected: Vec<_> = ordinals
+                .into_iter()
+                .map(|i| owners[&format!("owner-{i}")].clone())
+                .collect();
+            actual.sort();
+            expected.sort();
+            assert_eq!(actual, expected, "exact {kind} query for {member}");
+        }
+
+        // Only the new definition is dirty. Reconcile must discover these
+        // existing Item/Edge users through their freshly projected array markers.
+        let before = store.item_state(&key).await.unwrap();
+        let incompatible = metadata_item(
+            "incompatible",
+            vec![PROPERTY_SCHEMA_TYPE.into()],
+            ItemProperties::from([(
+                "definition".into(),
+                json!({"name": format!("{kind}_empty"), "value_type": "string",
+                    "cardinality": "one", "ref_types": []}),
+            )]),
+        );
+        assert_eq!(
+            store
+                .item_mutate(&key, &format!("schema-{kind}"), None, &[incompatible])
+                .await,
+            Err(ItemError::SchemaViolation)
+        );
+        assert_eq!(store.item_state(&key).await.unwrap(), before);
+    }
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn later_mutation_failure_rolls_back_batched_projection() {
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    let key = ItemSpaceKey {
+        app_id: "metadata-projection-test".into(),
+        workspace_id: "batch-rollback".into(),
+    };
+    let seed = store
+        .item_mutate(
+            &key,
+            "seed",
+            None,
+            &[metadata_item(
+                "existing",
+                vec!["test:existing".into()],
+                ItemProperties::from([("flag".into(), json!(true))]),
+            )],
+        )
+        .await
+        .unwrap();
+    let id = &seed.created_items["existing"];
+    let before = store.item_get(&key, id).await.unwrap();
+    let mut mutations = vec![
+        ItemMutation::RemoveType {
+            item: ItemRef::Id(id.clone()),
+            type_id: "test:existing".into(),
+        },
+        ItemMutation::SetProperty {
+            item: ItemRef::Id(id.clone()),
+            key: "flag".into(),
+            value: None,
+        },
+    ];
+    mutations.extend(projection_batch());
+    // The missing owner is resolved only after the valid create/link prefix
+    // has projected full batches and tails inside this same transaction.
+    mutations.push(ItemMutation::Delete {
+        item: ItemRef::Id(uuid::Uuid::new_v4().to_string()),
+    });
+    assert_eq!(
+        store.item_mutate(&key, "attempt", None, &mutations).await,
+        Err(ItemError::NotFound)
+    );
+    assert_eq!(store.item_state(&key).await.unwrap(), seed.state);
+    assert_eq!(store.item_get(&key, id).await.unwrap(), before);
+    assert_index_rows(&store, &key, &[("item", id)], [1, 1]).await;
+    for table in ["weft_item_type", "weft_item_property"] {
+        let query = Query::select()
+            .column(Alias::new("owner_id"))
+            .from(Alias::new(table))
+            .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
+            .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
+            .and_where(Expr::col(Alias::new("owner_id")).ne(id))
+            .to_owned();
+        assert!(
+            store
+                .connection()
+                .query_all(&query)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    mutations.pop();
+    let retried = store
+        .item_mutate(&key, "attempt", None, &mutations)
+        .await
+        .unwrap();
+    assert_eq!(retried.created_items.len(), 5);
+    assert_eq!(retried.created_edges.len(), 4);
+    assert_index_rows(&store, &key, &[("item", id)], [0, 0]).await;
     store.close().await.unwrap();
 }

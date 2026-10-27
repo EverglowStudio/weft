@@ -24,6 +24,10 @@ pub(super) async fn project(
     candidate.validate_header()?;
     let graph = candidate.graph();
     let mut dirty = candidate.watch.take(&graph)?;
+    // Only canonical rows and schema registrations are read inside this loop.
+    // Generic index users (including schema reconciliation) run after we return.
+    // Keep INSERT buffers local to this projection and flush its tail below.
+    let mut indexes = super::graph_index::Batch::new(tx, key);
     match candidate.kind {
         ItemShardKind::Items => {
             if !dirty.edges.is_empty() {
@@ -71,16 +75,15 @@ pub(super) async fn project(
                     &mut candidate.changes,
                 )
                 .await?;
-                super::graph_index::project(
-                    tx,
-                    key,
-                    "item",
-                    &value.summary.id,
-                    old.is_some(),
-                    &value.summary.types,
-                    &value.properties,
-                )
-                .await?;
+                indexes
+                    .project(
+                        "item",
+                        &value.summary.id,
+                        old.is_some(),
+                        &value.summary.types,
+                        &value.properties,
+                    )
+                    .await?;
                 let types =
                     serde_json::to_string(&value.summary.types).map_err(|_| ItemError::Schema)?;
                 let properties = crdt::properties_json(&value.properties)?;
@@ -298,16 +301,9 @@ pub(super) async fn project(
                         .relation_sources
                         .insert((old.relation.clone(), old.parent_id.clone()));
                 }
-                super::graph_index::project(
-                    tx,
-                    key,
-                    "edge",
-                    &public_id,
-                    old.is_some(),
-                    &types,
-                    &property_values,
-                )
-                .await?;
+                indexes
+                    .project("edge", &public_id, old.is_some(), &types, &property_values)
+                    .await?;
                 let types = serde_json::to_string(&types).map_err(|_| ItemError::Schema)?;
                 row.edge_count +=
                     i64::from(record.alive) - i64::from(old.as_ref().is_some_and(|v| v.alive));
@@ -367,5 +363,5 @@ pub(super) async fn project(
     if candidate.records > MAX_ITEM_SHARD_RECORDS {
         return Err(ItemError::Capacity);
     }
-    Ok(())
+    indexes.flush().await
 }
