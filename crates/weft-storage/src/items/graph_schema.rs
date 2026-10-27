@@ -15,6 +15,9 @@ use sea_orm::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod validation;
+use validation::{IssueMode, owner_query, owner_rows, owner_table, validate_ids, validate_page};
+
 const MAX_DEFINITIONS: usize = 1024;
 #[derive(Default)]
 pub(super) struct Changes {
@@ -351,168 +354,6 @@ fn scope(query: &mut SelectStatement, table: &str, key: &ItemSpaceKey) {
         .and_where(col(table, "app_id").eq(&key.app_id))
         .and_where(col(table, "workspace_id").eq(&key.workspace_id));
 }
-async fn endpoint(
-    tx: &DatabaseTransaction,
-    key: &ItemSpaceKey,
-    id: &str,
-) -> ItemResult<Option<item::Model>> {
-    db!(
-        item::Entity::find_by_id((key.app_id.clone(), key.workspace_id.clone(), id.to_owned()))
-            .one(tx)
-    )
-    .map_err(ItemError::from)
-}
-fn has_types(encoded: &str, required: &[String]) -> ItemResult<bool> {
-    let values: Vec<String> = serde_json::from_str(encoded).map_err(|_| ItemError::Schema)?;
-    Ok(required.iter().all(|r| values.contains(r)))
-}
-type Issues = BTreeSet<(String, ItemSchemaIssueCode)>;
-fn ready<'a>(selected: &'a Selected, issues: &mut Issues) -> Option<&'a Rule> {
-    if !selected.active {
-        issues.insert((selected.id.clone(), ItemSchemaIssueCode::MissingDefinition));
-        None
-    } else if selected.rule.is_none() {
-        issues.insert((selected.id.clone(), ItemSchemaIssueCode::InvalidDefinition));
-        None
-    } else {
-        selected.rule.as_ref()
-    }
-}
-async fn property_issues(
-    tx: &DatabaseTransaction,
-    key: &ItemSpaceKey,
-    values: &ItemProperties,
-    reg: &Registry,
-    issues: &mut Issues,
-) -> ItemResult<()> {
-    for (name, value) in values {
-        if name == SCHEMA_DEFINITION_PROPERTY {
-            continue;
-        }
-        let Some(selected) = reg.properties.get(name) else {
-            continue;
-        };
-        let Some(Rule::Property(rule)) = ready(selected, issues) else {
-            continue;
-        };
-        let members: Vec<_> = match rule.cardinality {
-            ItemSchemaCardinality::One => vec![value],
-            ItemSchemaCardinality::Many => match value.as_array() {
-                Some(v) => v.iter().collect(),
-                None => {
-                    issues.insert((selected.id.clone(), ItemSchemaIssueCode::Cardinality));
-                    continue;
-                }
-            },
-        };
-        for value in members {
-            let valid = match rule.value_type {
-                ItemSchemaValueType::Any => true,
-                ItemSchemaValueType::Null => value.is_null(),
-                ItemSchemaValueType::Bool => value.is_boolean(),
-                ItemSchemaValueType::Integer => value.as_i64().is_some(),
-                ItemSchemaValueType::Unsigned => value.as_u64().is_some(),
-                ItemSchemaValueType::Float => value.is_f64(),
-                ItemSchemaValueType::String => value.is_string(),
-                ItemSchemaValueType::Object => value.is_object(),
-                ItemSchemaValueType::Array => value.is_array(),
-                ItemSchemaValueType::Ref => {
-                    value.as_str().is_some_and(|s| crdt::node_id(s).is_ok())
-                }
-            };
-            if !valid {
-                issues.insert((selected.id.clone(), ItemSchemaIssueCode::ValueType));
-                continue;
-            }
-            if rule.value_type == ItemSchemaValueType::Ref {
-                let id = value.as_str().ok_or(ItemError::Schema)?;
-                match endpoint(tx, key, id).await? {
-                    Some(row) if row.alive => {
-                        if !has_types(&row.types, &rule.ref_types)? {
-                            issues
-                                .insert((selected.id.clone(), ItemSchemaIssueCode::ReferenceTypes));
-                        }
-                    }
-                    _ => {
-                        issues.insert((selected.id.clone(), ItemSchemaIssueCode::MissingReference));
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-async fn relation_issues(
-    tx: &DatabaseTransaction,
-    key: &ItemSpaceKey,
-    row: &edge::Model,
-    reg: &Registry,
-    issues: &mut Issues,
-) -> ItemResult<()> {
-    let Some(selected) = reg.relations.get(&row.relation) else {
-        return Ok(());
-    };
-    let source = endpoint(tx, key, &row.parent_id)
-        .await?
-        .ok_or(ItemError::Schema)?;
-    let target = endpoint(tx, key, &row.child_id)
-        .await?
-        .ok_or(ItemError::Schema)?;
-    // Canonical endpoint tombstones hide a relation without deleting its facts.
-    // Its schema applies again when both endpoints become query-visible.
-    if !source.alive || !target.alive {
-        return Ok(());
-    }
-    let Some(Rule::Relation(rule)) = ready(selected, issues) else {
-        return Ok(());
-    };
-    for (item, required, code) in [
-        (
-            &source,
-            &rule.source_types,
-            ItemSchemaIssueCode::SourceTypes,
-        ),
-        (
-            &target,
-            &rule.target_types,
-            ItemSchemaIssueCode::TargetTypes,
-        ),
-    ] {
-        if !has_types(&item.types, required)? {
-            issues.insert((selected.id.clone(), code));
-        }
-    }
-    if rule.cardinality == ItemSchemaCardinality::One {
-        // Every candidate has the already-live source above; only live targets
-        // contribute to the same visibility predicate as the relation query.
-        let visible_target = Query::select()
-            .expr(Expr::val(1))
-            .from_as(item::Entity, Alias::new("target"))
-            .and_where(col("target", "app_id").eq(col("weft_item_edge", "app_id")))
-            .and_where(col("target", "workspace_id").eq(col("weft_item_edge", "workspace_id")))
-            .and_where(col("target", "item_id").eq(col("weft_item_edge", "child_id")))
-            .and_where(col("target", "alive").eq(true))
-            .to_owned();
-        let count = db!(edge::Entity::find()
-            .select_only()
-            .column(edge::Column::EdgeId)
-            .filter(edge::Column::AppId.eq(&key.app_id))
-            .filter(edge::Column::WorkspaceId.eq(&key.workspace_id))
-            .filter(edge::Column::ParentId.eq(&row.parent_id))
-            .filter(edge::Column::Relation.eq(&row.relation))
-            .filter(edge::Column::Alive.eq(true))
-            .filter(Expr::exists(visible_target))
-            .limit(2)
-            .into_tuple::<String>()
-            .all(tx))?
-        .len();
-        if count > 1 {
-            issues.insert((selected.id.clone(), ItemSchemaIssueCode::Cardinality));
-        }
-    }
-    Ok(())
-}
-
 async fn one_target_users(
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,
@@ -573,100 +414,6 @@ fn code_text(code: ItemSchemaIssueCode) -> ItemResult<String> {
 fn parse_code(code: &str) -> ItemResult<ItemSchemaIssueCode> {
     serde_json::from_value(serde_json::Value::String(code.into())).map_err(|_| ItemError::Schema)
 }
-async fn validate_owner(
-    tx: &DatabaseTransaction,
-    key: &ItemSpaceKey,
-    kind: &str,
-    id: &str,
-    reg: &Registry,
-    reject_new: bool,
-) -> ItemResult<()> {
-    let mut issues = Issues::new();
-    if kind == "item" {
-        let row = endpoint(tx, key, id).await?.ok_or(ItemError::Schema)?;
-        if row.alive {
-            issues.extend(reg.definition_issues.get(id).into_iter().flatten().cloned());
-            type_issues(&row.types, reg, &mut issues)?;
-            let properties =
-                serde_json::from_str(&row.properties).map_err(|_| ItemError::Schema)?;
-            property_issues(tx, key, &properties, reg, &mut issues).await?;
-        }
-    } else if kind == "edge" {
-        let row = db!(edge::Entity::find_by_id((
-            key.app_id.clone(),
-            key.workspace_id.clone(),
-            id.to_owned()
-        ))
-        .one(tx))?
-        .ok_or(ItemError::Schema)?;
-        if row.alive {
-            type_issues(&row.types, reg, &mut issues)?;
-            let properties =
-                serde_json::from_str(&row.properties).map_err(|_| ItemError::Schema)?;
-            property_issues(tx, key, &properties, reg, &mut issues).await?;
-            relation_issues(tx, key, &row, reg, &mut issues).await?;
-        }
-    } else {
-        return Err(ItemError::Schema);
-    }
-    let existing = db!(issue::Entity::find()
-        .filter(issue::Column::AppId.eq(&key.app_id))
-        .filter(issue::Column::WorkspaceId.eq(&key.workspace_id))
-        .filter(issue::Column::OwnerKind.eq(kind))
-        .filter(issue::Column::OwnerId.eq(id))
-        .all(tx))?;
-    if reject_new {
-        let before = existing
-            .iter()
-            .map(|v| Ok((v.schema_id.clone(), parse_code(&v.code)?)))
-            .collect::<ItemResult<Issues>>()?;
-        if !issues.is_subset(&before) {
-            return Err(ItemError::SchemaViolation);
-        }
-    }
-    let after = issues
-        .iter()
-        .map(|(schema, code)| Ok((schema.clone(), code_text(*code)?)))
-        .collect::<ItemResult<BTreeSet<_>>>()?;
-    let before: BTreeSet<_> = existing
-        .into_iter()
-        .map(|v| (v.schema_id, v.code))
-        .collect();
-    if before == after {
-        return Ok(());
-    }
-    db!(issue::Entity::delete_many()
-        .filter(issue::Column::AppId.eq(&key.app_id))
-        .filter(issue::Column::WorkspaceId.eq(&key.workspace_id))
-        .filter(issue::Column::OwnerKind.eq(kind))
-        .filter(issue::Column::OwnerId.eq(id))
-        .exec(tx))?;
-    for (schema_id, code) in after {
-        db!(issue::Entity::insert(
-            issue::Model {
-                app_id: key.app_id.clone(),
-                workspace_id: key.workspace_id.clone(),
-                owner_kind: kind.into(),
-                owner_id: id.into(),
-                schema_id,
-                code
-            }
-            .into_active_model()
-        )
-        .exec_without_returning(tx))?;
-    }
-    Ok(())
-}
-
-fn type_issues(encoded: &str, reg: &Registry, issues: &mut Issues) -> ItemResult<()> {
-    let types: Vec<String> = serde_json::from_str(encoded).map_err(|_| ItemError::Schema)?;
-    for type_id in types {
-        if let Some(selected) = reg.types.get(&type_id) {
-            ready(selected, issues);
-        }
-    }
-    Ok(())
-}
 async fn type_users(
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,
@@ -690,10 +437,20 @@ async fn type_users(
             if rows.is_empty() {
                 break;
             }
-            for row in rows {
-                after = row.try_get("", "owner_id")?;
-                validate_owner(tx, key, kind, &after, reg, reject_new).await?;
-            }
+            let ids = rows
+                .into_iter()
+                .map(|row| row.try_get::<String>("", "owner_id"))
+                .collect::<Result<Vec<_>, _>>()?;
+            after = ids.last().ok_or(ItemError::Schema)?.clone();
+            validate_ids(
+                tx,
+                key,
+                kind,
+                ids.iter().map(String::as_str),
+                reg,
+                reject_new,
+            )
+            .await?;
         }
     }
     Ok(())
@@ -731,10 +488,20 @@ async fn property_users(
             if rows.is_empty() {
                 break;
             }
-            for row in rows {
-                after = row.try_get("", "owner_id")?;
-                validate_owner(tx, key, kind, &after, reg, reject_new).await?;
-            }
+            let ids = rows
+                .into_iter()
+                .map(|row| row.try_get::<String>("", "owner_id"))
+                .collect::<Result<Vec<_>, _>>()?;
+            after = ids.last().ok_or(ItemError::Schema)?.clone();
+            validate_ids(
+                tx,
+                key,
+                kind,
+                ids.iter().map(String::as_str),
+                reg,
+                reject_new,
+            )
+            .await?;
         }
     }
     Ok(())
@@ -750,35 +517,38 @@ async fn relation_users(
 ) -> ItemResult<()> {
     let mut after = String::new();
     loop {
-        let mut q = edge::Entity::find()
-            .select_only()
-            .column(edge::Column::EdgeId)
-            .filter(edge::Column::AppId.eq(&key.app_id))
-            .filter(edge::Column::WorkspaceId.eq(&key.workspace_id))
-            .filter(edge::Column::EdgeId.gt(&after))
-            .order_by_asc(edge::Column::EdgeId)
+        let mut query = owner_query(key, "edge")?;
+        query
+            .and_where(col("weft_item_edge", "edge_id").gt(&after))
+            .order_by(Alias::new("edge_id"), Order::Asc)
             .limit(MAX_ITEM_PAGE as u64);
         if let Some(relation) = relation {
-            q = q.filter(edge::Column::Relation.eq(relation));
+            query.and_where(col("weft_item_edge", "relation").eq(relation));
         }
         if let Some(source) = source {
-            q = q.filter(edge::Column::ParentId.eq(source));
+            query.and_where(col("weft_item_edge", "parent_id").eq(source));
         }
         if let Some(endpoint) = endpoint {
-            q = q.filter(
+            query.cond_where(
                 Cond::any()
-                    .add(edge::Column::ParentId.eq(endpoint))
-                    .add(edge::Column::ChildId.eq(endpoint)),
+                    .add(col("weft_item_edge", "parent_id").eq(endpoint))
+                    .add(col("weft_item_edge", "child_id").eq(endpoint)),
             );
         }
-        let rows = db!(q.into_tuple::<String>().all(tx))?;
-        if rows.is_empty() {
+        let owners = owner_rows(db!(tx.query_all(&query))?, "edge")?;
+        let Some(last) = owners.last() else {
             break;
-        }
-        for id in rows {
-            validate_owner(tx, key, "edge", &id, reg, reject_new).await?;
-            after = id;
-        }
+        };
+        after = last.id.clone();
+        validate_page(
+            tx,
+            key,
+            "edge",
+            &owners,
+            reg,
+            IssueMode::Reconcile { reject_new },
+        )
+        .await?;
     }
     Ok(())
 }
@@ -801,16 +571,34 @@ pub(super) async fn reconcile<'a>(
         all.relation_sources
             .extend(c.relation_sources.iter().cloned());
     }
-    for id in &all.items {
-        validate_owner(tx, key, "item", id, &reg, reject_new).await?;
-    }
-    for id in &all.edges {
-        validate_owner(tx, key, "edge", id, &reg, reject_new).await?;
-    }
+    validate_ids(
+        tx,
+        key,
+        "item",
+        all.items.iter().map(String::as_str),
+        &reg,
+        reject_new,
+    )
+    .await?;
+    validate_ids(
+        tx,
+        key,
+        "edge",
+        all.edges.iter().map(String::as_str),
+        &reg,
+        reject_new,
+    )
+    .await?;
     if !all.definitions.is_empty() {
-        for id in reg.definition_issues.keys() {
-            validate_owner(tx, key, "item", id, &reg, reject_new).await?;
-        }
+        validate_ids(
+            tx,
+            key,
+            "item",
+            reg.definition_issues.keys().map(String::as_str),
+            &reg,
+            reject_new,
+        )
+        .await?;
     }
     for (kind, name) in all.definitions {
         if kind == "type" {
@@ -855,30 +643,23 @@ pub(super) async fn rebuild(tx: &DatabaseTransaction, key: &ItemSpaceKey) -> Ite
     if reg.types.is_empty() && reg.properties.is_empty() && reg.relations.is_empty() {
         return Ok(());
     }
+    // item_rebuild cleared issues in this transaction before reconstructing the
+    // canonical owners and definitions. Read each owner's validation fields once.
     for kind in ["item", "edge"] {
-        let table = if kind == "item" {
-            "weft_item"
-        } else {
-            "weft_item_edge"
-        };
-        let field = if kind == "item" { "item_id" } else { "edge_id" };
+        let (table, field) = owner_table(kind)?;
         let mut after = String::new();
         loop {
-            let mut query = Query::select();
-            query.column(Alias::new(field)).from(Alias::new(table));
-            scope(&mut query, table, key);
+            let mut query = owner_query(key, kind)?;
             query
                 .and_where(col(table, field).gt(&after))
                 .order_by(Alias::new(field), Order::Asc)
                 .limit(MAX_ITEM_PAGE as u64);
-            let rows = db!(tx.query_all(&query))?;
-            if rows.is_empty() {
+            let owners = owner_rows(db!(tx.query_all(&query))?, kind)?;
+            let Some(last) = owners.last() else {
                 break;
-            }
-            for row in rows {
-                after = row.try_get("", field)?;
-                validate_owner(tx, key, kind, &after, &reg, false).await?;
-            }
+            };
+            after = last.id.clone();
+            validate_page(tx, key, kind, &owners, &reg, IssueMode::Cleared).await?;
         }
     }
     Ok(())
