@@ -3,7 +3,7 @@ use super::{ItemError, ItemProperties, ItemResult, ItemScalar, ItemSpaceKey, crd
 use crate::repository::db;
 use sea_orm::{
     ConnectionTrait, DatabaseTransaction, DbBackend,
-    sea_query::{Alias, ColumnDef, Expr, ExprTrait, Index, Query, Table},
+    sea_query::{Alias, ColumnDef, Expr, ExprTrait, Func, Index, Query, Table},
 };
 use std::collections::BTreeSet;
 
@@ -27,7 +27,14 @@ const PROPERTY_COLUMNS: [&str; 11] = [
     "value_hash",
     "value_data",
 ];
-const VALUE_PREFIX_BYTES: usize = 128;
+const BINARY_PROPERTY_COLUMNS: [&str; 5] = [
+    "entry_id",
+    "path_key",
+    "value_key",
+    "value_hash",
+    "value_data",
+];
+const VALUE_PREFIX_BYTES: usize = 64;
 
 pub(super) async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
     // Byte ordering must be identical on SQLite and databases with a locale collation.
@@ -44,12 +51,13 @@ pub(super) async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
         create.table(Alias::new(table));
         let mut primary = Index::create();
         for column in columns {
-            create.col(
-                ColumnDef::new(Alias::new(*column))
-                    .text()
-                    .not_null()
-                    .extra(collation),
-            );
+            let mut definition = ColumnDef::new(Alias::new(*column));
+            if BINARY_PROPERTY_COLUMNS.contains(column) {
+                definition.blob();
+            } else {
+                definition.text().extra(collation);
+            }
+            create.col(definition.not_null());
         }
         // Full paths/values are deliberately absent from every B-tree, including the PK.
         for column in &columns[..5] {
@@ -106,6 +114,43 @@ pub(super) async fn validate_schema(conn: &impl ConnectionTrait) -> ItemResult<(
             query.column(Alias::new(*column));
         }
         db!(conn.query_all(&query)).map_err(|_| ItemError::Schema)?;
+    }
+    // An empty old Item layout has no space version row. Check the declared
+    // binary columns as well, without reading property payloads or changing DDL.
+    let mut query = Query::select();
+    let (name, data_type) = if conn.get_database_backend() == DbBackend::Sqlite {
+        query
+            .column(Alias::new("name"))
+            .expr_as(Expr::col(Alias::new("type")), Alias::new("data_type"))
+            .from_function(
+                Func::cust(Alias::new("pragma_table_info")).arg("weft_item_property"),
+                Alias::new("columns"),
+            );
+        ("name", "blob")
+    } else {
+        query
+            .expr_as(Expr::col(Alias::new("column_name")), Alias::new("name"))
+            .column(Alias::new("data_type"))
+            .from((Alias::new("information_schema"), Alias::new("columns")))
+            .and_where(
+                Expr::col(Alias::new("table_schema")).eq(Func::cust(Alias::new("current_schema"))),
+            )
+            .and_where(Expr::col(Alias::new("table_name")).eq("weft_item_property"));
+        ("column_name", "bytea")
+    };
+    query.and_where(Expr::col(Alias::new(name)).is_in(BINARY_PROPERTY_COLUMNS));
+    let rows = db!(conn.query_all(&query)).map_err(|_| ItemError::Schema)?;
+    if rows.len() != BINARY_PROPERTY_COLUMNS.len() {
+        return Err(ItemError::Schema);
+    }
+    for row in rows {
+        if !row
+            .try_get::<String>("", "data_type")
+            .map_err(|_| ItemError::Schema)?
+            .eq_ignore_ascii_case(data_type)
+        {
+            return Err(ItemError::Schema);
+        }
     }
     Ok(())
 }
@@ -193,7 +238,7 @@ pub(super) async fn project(
                     kind.clone().into(),
                     key_prefix(value).into(),
                     value_hash(value).into(),
-                    value.clone().into(),
+                    value.as_bytes().into(),
                 ])
                 .map_err(|_| ItemError::Schema)?;
         }
@@ -203,22 +248,22 @@ pub(super) async fn project(
 }
 
 /// Index the canonical JSON key path; callers also compare the original `path` column.
-pub(super) fn path_key(path: &[String]) -> ItemResult<String> {
+pub(super) fn path_key(path: &[String]) -> ItemResult<Vec<u8>> {
     let path = serde_json::to_string(path).map_err(|_| ItemError::InvalidPage)?;
     Ok(value_hash(&path))
 }
 
-pub(super) fn value_hash(value: &str) -> String {
+pub(super) fn value_hash(value: &str) -> Vec<u8> {
     value_hash_bytes(value.as_bytes())
 }
 
-fn value_hash_bytes(value: &[u8]) -> String {
-    blake3::hash(value).to_hex().to_string()
+fn value_hash_bytes(value: &[u8]) -> Vec<u8> {
+    blake3::hash(value).as_bytes().to_vec()
 }
 
-/// Scalar encodings are ASCII. A bounded prefix narrows ranges without excluding ties.
-pub(super) fn key_prefix(data: &str) -> &str {
-    &data[..data.len().min(VALUE_PREFIX_BYTES)]
+/// A bounded byte prefix narrows ranges without excluding ties. UTF-8 may split mid-character.
+pub(super) fn key_prefix(data: &str) -> &[u8] {
+    &data.as_bytes()[..data.len().min(VALUE_PREFIX_BYTES)]
 }
 
 fn collect(
@@ -231,7 +276,7 @@ fn collect(
         serde_json::Value::Array(_) => ("array".to_owned(), String::new()),
         serde_json::Value::Null => scalar_key(&ItemScalar::Null)?,
         serde_json::Value::Bool(value) => scalar_key(&ItemScalar::Bool(*value))?,
-        serde_json::Value::String(value) => ("string".to_owned(), string_key(value)),
+        serde_json::Value::String(value) => ("string".to_owned(), value.clone()),
         serde_json::Value::Number(value) => {
             let scalar = if let Some(value) = value.as_i64() {
                 ItemScalar::Integer(value)
@@ -297,18 +342,7 @@ pub(super) fn scalar_key(value: &ItemScalar) -> ItemResult<(String, String)> {
             };
             ("float", format!("{ordered:016x}"))
         }
-        ItemScalar::String(value) => ("string", string_key(value)),
+        ItemScalar::String(value) => ("string", value.clone()),
     };
     Ok((kind.to_owned(), key))
-}
-
-/// Hex encodes UTF-8 bytes so every JSON string, including NUL, is legal PostgreSQL TEXT.
-fn string_key(value: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut result = String::with_capacity(value.len() * 2);
-    for byte in value.bytes() {
-        result.push(HEX[usize::from(byte >> 4)] as char);
-        result.push(HEX[usize::from(byte & 15)] as char);
-    }
-    result
 }

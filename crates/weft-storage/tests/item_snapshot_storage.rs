@@ -410,28 +410,33 @@ async fn postgres_current_layout_keeps_storage_and_old_layout_is_rejected() {
         reopened.close().await.unwrap();
     }
     let db = Database::connect(&url).await.unwrap();
-    let old = Query::update()
-        .table(Alias::new("weft_item_space"))
-        .value(Alias::new("schema_version"), 1)
-        .to_owned();
-    db.execute(&old).await.unwrap();
-    assert!(matches!(
-        Store::open_existing(&url).await,
-        Err(StoreError::Schema)
-    ));
-    assert!(matches!(
-        Store::migrate(&url).await,
-        Err(StoreError::Schema)
-    ));
-    assert_eq!(storage(&db, "weft_item_shard").await, existing_modes);
-    assert_eq!(snapshots(&db, &key).await, before);
-    let query = Query::select()
-        .column(Alias::new("schema_version"))
-        .from(Alias::new("weft_item_space"))
-        .to_owned();
-    let rows = db.query_all(&query).await.unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].try_get::<i32>("", "schema_version").unwrap(), 1);
+    for version in [1, 7] {
+        let old = Query::update()
+            .table(Alias::new("weft_item_space"))
+            .value(Alias::new("schema_version"), version)
+            .to_owned();
+        db.execute(&old).await.unwrap();
+        assert!(matches!(
+            Store::open_existing(&url).await,
+            Err(StoreError::Schema)
+        ));
+        assert!(matches!(
+            Store::migrate(&url).await,
+            Err(StoreError::Schema)
+        ));
+        assert_eq!(storage(&db, "weft_item_shard").await, existing_modes);
+        assert_eq!(snapshots(&db, &key).await, before);
+        let query = Query::select()
+            .column(Alias::new("schema_version"))
+            .from(Alias::new("weft_item_space"))
+            .to_owned();
+        let rows = db.query_all(&query).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].try_get::<i32>("", "schema_version").unwrap(),
+            version
+        );
+    }
     db.close().await.unwrap();
 }
 

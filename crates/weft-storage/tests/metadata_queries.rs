@@ -10,7 +10,7 @@ use weft_storage::{
     items::*,
     sea_orm::{
         ConnectionTrait, DbBackend,
-        sea_query::{Alias, Expr, ExprTrait, Order, Query},
+        sea_query::{Alias, Expr, ExprTrait, Order, Query, Value as SqlValue},
     },
 };
 
@@ -132,8 +132,19 @@ async fn scalar_contract(store: &Store) {
         ("float-one", json!(1.0)),
         ("null", Value::Null),
         ("bool", json!(true)),
-        ("string", json!("A\0é")),
-        ("string-lower", json!("a")),
+    ];
+    let strings = [
+        ("string-empty", ""),
+        ("string-nul", "\0"),
+        ("string-prefix", "A"),
+        ("string", "A\0é"),
+        ("string-extension", "A\0éx"),
+        ("string-ascii", "Aa"),
+        ("string-lower", "a"),
+        ("string-decomposed", "e\u{301}"),
+        ("string-accent", "é"),
+        ("string-chinese", "中文"),
+        ("string-emoji", "😀"),
     ];
     let mut mutations: Vec<_> = values
         .into_iter()
@@ -146,6 +157,14 @@ async fn scalar_contract(store: &Store) {
             )
         })
         .collect();
+    mutations.extend(strings.iter().map(|(name, value)| {
+        create(
+            name,
+            ItemContentKind::Metadata,
+            &["test:scalar"],
+            json!({"value": value}),
+        )
+    }));
     mutations.push(create(
         "missing",
         ItemContentKind::Metadata,
@@ -228,11 +247,6 @@ async fn scalar_contract(store: &Store) {
             ItemScalar::String("A\0é".into()),
             vec!["string"],
         ),
-        (
-            ItemPropertyOperator::Gt,
-            ItemScalar::String("A\0é".into()),
-            vec!["string-lower"],
-        ),
     ] {
         let mut query = base.clone();
         query
@@ -240,6 +254,34 @@ async fn scalar_contract(store: &Store) {
             .properties
             .push(property(&["value"], operator, value));
         assert_titles(store, &key, &query, &expected).await;
+    }
+    for (_, value) in strings {
+        for operator in [
+            ItemPropertyOperator::Eq,
+            ItemPropertyOperator::Lt,
+            ItemPropertyOperator::Lte,
+            ItemPropertyOperator::Gt,
+            ItemPropertyOperator::Gte,
+        ] {
+            let expected: Vec<_> = strings
+                .iter()
+                .filter(|(_, candidate)| match operator {
+                    ItemPropertyOperator::Eq => candidate.as_bytes() == value.as_bytes(),
+                    ItemPropertyOperator::Lt => candidate.as_bytes() < value.as_bytes(),
+                    ItemPropertyOperator::Lte => candidate.as_bytes() <= value.as_bytes(),
+                    ItemPropertyOperator::Gt => candidate.as_bytes() > value.as_bytes(),
+                    ItemPropertyOperator::Gte => candidate.as_bytes() >= value.as_bytes(),
+                })
+                .map(|(name, _)| *name)
+                .collect();
+            let mut filtered = base.clone();
+            filtered.filter.properties.push(property(
+                &["value"],
+                operator,
+                ItemScalar::String(value.into()),
+            ));
+            assert_titles(store, &key, &filtered, &expected).await;
+        }
     }
     let mut nested = base.clone();
     nested.filter.types = vec!["test:a".into(), "test:b".into()];
@@ -270,19 +312,26 @@ async fn scalar_contract(store: &Store) {
             .item,
         item
     );
-    for (path, kind) in [("empty_object", "object"), ("empty_array", "array")] {
+    for (owner, path, kind) in [
+        (&item.summary.id, "empty_object", "object"),
+        (&item.summary.id, "empty_array", "array"),
+        (&created.created_items["null"], "value", "null"),
+        (&created.created_items["string-empty"], "value", "string"),
+    ] {
         let select = Query::select()
-            .column(Alias::new("value_key"))
+            .columns(["value_key", "value_data"].map(Alias::new))
             .from(Alias::new("weft_item_property"))
             .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
             .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
-            .and_where(Expr::col(Alias::new("owner_id")).eq(&item.summary.id))
+            .and_where(Expr::col(Alias::new("owner_id")).eq(owner))
             .and_where(Expr::col(Alias::new("path")).eq(serde_json::to_string(&[path]).unwrap()))
             .and_where(Expr::col(Alias::new("value_kind")).eq(kind))
             .to_owned();
         let rows = store.connection().query_all(&select).await.unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].try_get::<String>("", "value_key").unwrap(), "");
+        for column in ["value_key", "value_data"] {
+            assert!(rows[0].try_get::<Vec<u8>>("", column).unwrap().is_empty());
+        }
     }
     // Choose the last two UUIDs so nonmatching rows precede every filtered result.
     let all = all_pages(store, &key, &base).await;
@@ -804,7 +853,7 @@ async fn relation_contract(store: &Store) {
     assert!(all_pages(store, &key, &parents).await.is_empty());
 }
 
-async fn index_rows(store: &Store, key: &ItemSpaceKey) -> Vec<Vec<String>> {
+async fn index_rows(store: &Store, key: &ItemSpaceKey) -> Vec<Vec<SqlValue>> {
     let mut result = Vec::new();
     for (table, columns) in [
         ("weft_item_type", vec!["owner_kind", "owner_id", "type_id"]),
@@ -834,12 +883,17 @@ async fn index_rows(store: &Store, key: &ItemSpaceKey) -> Vec<Vec<String>> {
                 .order_by(Alias::new(*column), Order::Asc);
         }
         for row in store.connection().query_all(&select).await.unwrap() {
-            let mut values = vec![table.to_owned()];
-            values.extend(
-                columns
-                    .iter()
-                    .map(|column| row.try_get::<String>("", column).unwrap()),
-            );
+            let mut values = vec![SqlValue::from(table)];
+            values.extend(columns.iter().map(|column| {
+                if matches!(
+                    *column,
+                    "entry_id" | "path_key" | "value_key" | "value_hash" | "value_data"
+                ) {
+                    SqlValue::from(row.try_get::<Vec<u8>>("", column).unwrap())
+                } else {
+                    SqlValue::from(row.try_get::<String>("", column).unwrap())
+                }
+            }));
             result.push(values);
         }
     }
@@ -1060,15 +1114,16 @@ fn nested_property(key: &str, value: Value) -> Value {
 
 async fn long_property_contract(store: &Store) {
     let key = space("long-properties");
-    // Both the path and the hex scalar exceed a PostgreSQL B-tree entry's size budget.
+    // Both the path and the UTF-8 scalar exceed a PostgreSQL B-tree entry's size budget.
     // The data varies throughout so TOAST/index compression cannot hide the old defect.
-    let field = varied_text("path", 6000);
+    let field = format!("{}\0路径🙂", varied_text("path", 6000));
     let other_field = format!("{field}x");
-    let common = varied_text("scalar", 8000);
+    // The 64-byte search prefix ends inside é, and the full value also contains NUL.
+    let common = format!("{}é🙂\0{}", "u".repeat(63), varied_text("scalar", 8000));
     let smaller = format!("{common}a");
     let middle = format!("{common}m");
     let greater = format!("{common}z");
-    let array_prefix = varied_text("members", 2000);
+    let array_prefix = format!("{}é🙂\0{}", "u".repeat(63), varied_text("members", 2000));
     let member_a = format!("{array_prefix}a");
     let member_b = format!("{array_prefix}b");
     let member_c = format!("{array_prefix}c");
@@ -1172,7 +1227,17 @@ async fn long_property_contract(store: &Store) {
         created.created_edges["matching"]
     );
     let select = Query::select()
-        .columns(["path", "path_key", "value_key", "value_hash", "value_data"].map(Alias::new))
+        .columns(
+            [
+                "entry_id",
+                "path",
+                "path_key",
+                "value_key",
+                "value_hash",
+                "value_data",
+            ]
+            .map(Alias::new),
+        )
         .from(Alias::new("weft_item_property"))
         .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
         .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
@@ -1182,10 +1247,20 @@ async fn long_property_contract(store: &Store) {
     assert!(!rows.is_empty());
     for row in rows {
         assert!(row.try_get::<String>("", "path").unwrap().len() > 6000);
-        assert_eq!(row.try_get::<String>("", "path_key").unwrap().len(), 64);
-        assert!(row.try_get::<String>("", "value_key").unwrap().len() <= 128);
-        assert_eq!(row.try_get::<String>("", "value_hash").unwrap().len(), 64);
-        assert!(row.try_get::<String>("", "value_data").unwrap().len() > 4000);
+        for column in ["entry_id", "path_key", "value_hash"] {
+            assert_eq!(row.try_get::<Vec<u8>>("", column).unwrap().len(), 32);
+        }
+        let prefix = row.try_get::<Vec<u8>>("", "value_key").unwrap();
+        let data = row.try_get::<Vec<u8>>("", "value_data").unwrap();
+        assert_eq!(prefix.len(), 64);
+        assert!(std::str::from_utf8(&prefix).is_err());
+        assert_eq!(prefix.as_slice(), &data[..64]);
+        assert!(data.len() > 2000);
+        assert!(
+            [&smaller, &middle, &greater, &member_a, &member_b, &member_c]
+                .iter()
+                .any(|value| value.as_bytes() == data.as_slice())
+        );
     }
     let before = index_rows(store, &key).await;
     store.item_rebuild(&key).await.unwrap();

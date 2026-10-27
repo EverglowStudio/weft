@@ -834,24 +834,37 @@ async fn old_item_schema_is_rejected_without_migration() {
         ConnectionTrait,
         sea_query::{Alias, Expr, Query},
     };
-    let dir = tempfile::tempdir().unwrap();
-    let url = format!("sqlite://{}?mode=rwc", dir.path().join("old.db").display());
-    let store = Store::open(&url).await.unwrap();
-    store
-        .item_mutate(&key(), "seed", None, &[create("p")])
-        .await
-        .unwrap();
-    store
-        .connection()
-        .execute(
-            Query::update()
-                .table(Alias::new("weft_item_space"))
-                .value(Alias::new("schema_version"), Expr::val(1)),
-        )
-        .await
-        .unwrap();
-    store.close().await.unwrap();
-    assert!(Store::open(&url).await.is_err());
+    for version in [1, 7] {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}?mode=rwc", dir.path().join("old.db").display());
+        let store = Store::open(&url).await.unwrap();
+        store
+            .item_mutate(&key(), "seed", None, &[create("p")])
+            .await
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                Query::update()
+                    .table(Alias::new("weft_item_space"))
+                    .value(Alias::new("schema_version"), Expr::val(version)),
+            )
+            .await
+            .unwrap();
+        store.close().await.unwrap();
+        assert!(matches!(
+            Store::open(&url).await,
+            Err(weft_storage::StoreError::Schema)
+        ));
+        assert!(matches!(
+            Store::open_existing(&url).await,
+            Err(weft_storage::StoreError::Schema)
+        ));
+        assert!(matches!(
+            Store::migrate(&url).await,
+            Err(weft_storage::StoreError::Schema)
+        ));
+    }
 }
 
 #[cfg(feature = "postgres")]

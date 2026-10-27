@@ -67,6 +67,7 @@ fn property_condition(
         }
     });
     let value = col(alias, "value_data");
+    let data = data.into_bytes();
     Ok(condition.add(match property.operator {
         ItemPropertyOperator::Eq => value.eq(data),
         ItemPropertyOperator::Lt => value.lt(data),

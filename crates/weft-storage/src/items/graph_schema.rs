@@ -482,7 +482,7 @@ async fn property_users(
                 let (kind, value) = graph_index::scalar_key(&ItemScalar::String(reference.into()))?;
                 q.and_where(col("p", "value_kind").eq(kind))
                     .and_where(col("p", "value_hash").eq(graph_index::value_hash(&value)))
-                    .and_where(col("p", "value_data").eq(value));
+                    .and_where(col("p", "value_data").eq(value.into_bytes()));
             }
             let rows = db!(tx.query_all(&q))?;
             if rows.is_empty() {
