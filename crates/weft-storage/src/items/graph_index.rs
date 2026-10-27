@@ -83,19 +83,6 @@ pub(super) async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
                 "owner_id",
             ],
         ),
-        (
-            "weft_item_property_reference",
-            "weft_item_property",
-            vec![
-                "app_id",
-                "workspace_id",
-                "path_key",
-                "value_kind",
-                "value_key",
-                "owner_kind",
-                "owner_id",
-            ],
-        ),
     ] {
         let mut index = Index::create();
         index.name(name).table(Alias::new(table));
