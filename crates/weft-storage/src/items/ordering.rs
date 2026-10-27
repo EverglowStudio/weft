@@ -6,6 +6,13 @@ use sea_orm::{
     sea_query::{Alias, Cond, Expr, ExprTrait, JoinType, Order, Query, SelectStatement},
 };
 
+#[cfg(test)]
+#[path = "ordering_tests.rs"]
+mod tests;
+
+const POSITION_BLOCK_BYTES: usize = 16;
+const POSITION_GAP_BYTES: usize = 2;
+
 #[derive(FromQueryResult)]
 struct Entry {
     edge_id: String,
@@ -99,6 +106,87 @@ fn checked(bytes: Vec<u8>) -> ItemResult<Vec<u8>> {
         Ok(bytes)
     }
 }
+
+fn open_position(bound: Option<&[u8]>, after: bool) -> ItemResult<Vec<u8>> {
+    let Some(bound) = bound else {
+        let mut position = vec![0; POSITION_BLOCK_BYTES];
+        position[0] = 0x80;
+        position[POSITION_BLOCK_BYTES - 1] = 0x80;
+        return Ok(position);
+    };
+    if bound.len() > MAX_ITEM_POSITION_BYTES {
+        return Err(ItemError::Capacity);
+    }
+    if bound.last() != Some(&0x80) {
+        return Err(ItemError::InvalidMutation);
+    }
+
+    // Endpoints advance a big-endian integer, reserving two zero bytes before
+    // the terminator. The 65,536 spacing leaves room for between-insertion even
+    // at the 256-byte limit. FractionalIndex's open-end allocation instead grows
+    // prefixes too quickly for large append runs.
+    let mut width = bound.len().div_ceil(POSITION_BLOCK_BYTES) * POSITION_BLOCK_BYTES;
+    loop {
+        if width > MAX_ITEM_POSITION_BYTES {
+            return Err(ItemError::Capacity);
+        }
+        let mut position = bound.to_vec();
+        position.resize(width, 0);
+        position[width - 1] = 0x80;
+        // When extending, the old terminator becomes an integer digit. Carry
+        // or borrow therefore stays strictly beyond the complete original key.
+        let data = &mut position[..width - 1];
+        let (integer, gap) = data.split_at_mut(width - 1 - POSITION_GAP_BYTES);
+        let limit = if after { u8::MAX } else { u8::MIN };
+        if let Some(index) = integer.iter().rposition(|&byte| byte != limit) {
+            if after {
+                integer[index] += 1;
+                integer[index + 1..].fill(0);
+            } else {
+                integer[index] -= 1;
+                integer[index + 1..].fill(u8::MAX);
+            }
+            gap.fill(0);
+            return Ok(position);
+        }
+        if width == MAX_ITEM_POSITION_BYTES {
+            // Use the remaining boundary slot if less than one full gap fits.
+            // Only the absolute minimum/maximum canonical key is exhausted.
+            data.fill(limit);
+            if (after && position.as_slice() > bound) || (!after && position.as_slice() < bound) {
+                return Ok(position);
+            }
+            return Err(ItemError::Capacity);
+        }
+        // A full block can still extend until the storage limit is reached.
+        // Never wrap an exhausted integer to the opposite end of the ordering.
+        width += POSITION_BLOCK_BYTES;
+    }
+}
+
+fn positions(lower: Option<&[u8]>, upper: Option<&[u8]>, count: usize) -> ItemResult<Vec<Vec<u8>>> {
+    if let (Some(lower), Some(upper)) = (lower, upper) {
+        let lower = FractionalIndex::from_bytes(lower.to_vec());
+        let upper = FractionalIndex::from_bytes(upper.to_vec());
+        return FractionalIndex::generate_n_evenly(Some(&lower), Some(&upper), count)
+            .ok_or(ItemError::InvalidMutation)?
+            .into_iter()
+            .map(|p| checked(p.as_bytes().to_vec()))
+            .collect();
+    }
+    let after = upper.is_none();
+    let mut positions = Vec::with_capacity(count);
+    for _ in 0..count {
+        let bound = positions.last().map(Vec::as_slice).or(lower.or(upper));
+        let position = open_position(bound, after)?;
+        positions.push(position);
+    }
+    if !after {
+        positions.reverse();
+    }
+    Ok(positions)
+}
+
 pub(super) async fn append_positions(
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,
@@ -108,12 +196,8 @@ pub(super) async fn append_positions(
 ) -> ItemResult<Vec<Vec<u8>>> {
     let tail = neighbor(tx, key, parent, relation, "", None, false)
         .await?
-        .map(|e| FractionalIndex::from_bytes(e.position));
-    FractionalIndex::generate_n_evenly(tail.as_ref(), None, count)
-        .ok_or(ItemError::InvalidMutation)?
-        .into_iter()
-        .map(|v| checked(v.as_bytes().to_vec()))
-        .collect()
+        .map(|e| e.position);
+    positions(tail.as_deref(), None, count)
 }
 impl Store {
     pub(super) async fn order_position(
@@ -164,6 +248,15 @@ impl Store {
                 }
             }
         };
+        if lower.is_none() || upper.is_none() {
+            return open_position(
+                lower
+                    .as_ref()
+                    .or(upper.as_ref())
+                    .map(|e| e.position.as_slice()),
+                upper.is_none(),
+            );
+        }
         let lo = lower
             .as_ref()
             .map(|e| FractionalIndex::from_bytes(e.position.clone()));
@@ -197,24 +290,15 @@ impl Store {
         let next = db!(tx.query_one(&next))?
             .map(|r| Entry::from_query_result(&r, ""))
             .transpose()?
-            .map(|e| FractionalIndex::from_bytes(e.position));
-        let lower = FractionalIndex::from_bytes(lower.position);
-        let positions =
-            FractionalIndex::generate_n_evenly(Some(&lower), next.as_ref(), group.len() + 1)
-                .ok_or(ItemError::Capacity)?;
+            .map(|e| e.position);
+        let positions = positions(Some(&lower.position), next.as_deref(), group.len() + 1)?;
         let mut positions = positions.into_iter();
         let mut result = None;
         for entry in group {
             if entry.edge_id == upper.edge_id {
-                result = positions.next().map(|p| p.as_bytes().to_vec());
+                result = positions.next();
             }
-            let position = checked(
-                positions
-                    .next()
-                    .ok_or(ItemError::Schema)?
-                    .as_bytes()
-                    .to_vec(),
-            )?;
+            let position = positions.next().ok_or(ItemError::Schema)?;
             self.load_shard(tx, key, peer, candidates, &entry.doc_id)
                 .await?;
             crdt::set_placement(
