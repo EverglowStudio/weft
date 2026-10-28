@@ -27,7 +27,7 @@ pub(super) async fn project(
     // Only canonical rows and schema registrations are read inside this loop.
     // Generic index users (including schema reconciliation) run after we return.
     // Keep INSERT buffers local to this projection and flush its tail below.
-    let mut indexes = super::graph_index::Batch::new(tx, key);
+    let mut indexes = super::graph_index::Batch::new(tx, key).await?;
     match candidate.kind {
         ItemShardKind::Items => {
             if !dirty.edges.is_empty() {
@@ -105,6 +105,7 @@ pub(super) async fn project(
                     kind: crdt::kind_name(value.summary.kind).into(),
                     types,
                     alive: value.summary.alive,
+                    title_sort: value.summary.title.as_bytes().to_vec(),
                     title: value.summary.title,
                     properties,
                     body_ref: value.body_ref,
@@ -124,6 +125,7 @@ pub(super) async fn project(
                             ])
                             .update_columns([
                                 item::Column::Title,
+                                item::Column::TitleSort,
                                 item::Column::Types,
                                 item::Column::Properties,
                                 item::Column::Alive,

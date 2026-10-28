@@ -1,5 +1,28 @@
 use weft_storage::{Store, items::*};
 
+/// Opt only the named field into value queries without constraining its JSON shape.
+#[allow(dead_code)]
+pub fn indexed_property(name: &str) -> ItemMutation {
+    ItemMutation::Create {
+        temp_id: format!("index-{name}"),
+        kind: ItemContentKind::Metadata,
+        types: vec![PROPERTY_SCHEMA_TYPE.into()],
+        title: format!("index-{name}"),
+        properties: ItemProperties::from([(
+            SCHEMA_DEFINITION_PROPERTY.into(),
+            serde_json::to_value(ItemPropertyDefinition {
+                name: name.into(),
+                value_index: true,
+                value_type: ItemSchemaValueType::Any,
+                cardinality: ItemSchemaCardinality::One,
+                ref_types: vec![],
+            })
+            .unwrap(),
+        )]),
+        file: None,
+    }
+}
+
 pub async fn transfer(
     source: &Store,
     target: &Store,

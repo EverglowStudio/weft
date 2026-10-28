@@ -129,6 +129,7 @@ pub(super) mod item {
         pub projected_bytes: i64,
         #[sea_orm(column_type = "Text")]
         pub title: String,
+        pub title_sort: Vec<u8>,
         #[sea_orm(column_type = "Text")]
         pub properties: String,
         #[sea_orm(column_type = "Text")]

@@ -47,6 +47,12 @@ fn item_rpc_mapping_preserves_classification_and_local_database_causes() {
         (ItemError::Capacity, ErrorCode::ResourceExhausted),
         (ItemError::Schema, ErrorCode::FailedPrecondition),
         (
+            ItemError::PropertyNotIndexed {
+                property: "rating".into(),
+            },
+            ErrorCode::FailedPrecondition,
+        ),
+        (
             ItemError::from(DbErr::Query(RuntimeErr::Internal(SECRET.into()))),
             ErrorCode::Unavailable,
         ),

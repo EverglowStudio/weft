@@ -168,7 +168,31 @@ mod tests {
                 app_id: "apply-timing".into(),
                 workspace_id: "collector-contract".into(),
             };
-            let mutations = [create("parent"), create("child"), link("parent", "child")];
+            let definition = ItemMutation::Create {
+                temp_id: "schema-score".into(),
+                kind: ItemContentKind::Metadata,
+                types: vec![PROPERTY_SCHEMA_TYPE.into()],
+                title: "Score schema".into(),
+                properties: [(
+                    SCHEMA_DEFINITION_PROPERTY.into(),
+                    serde_json::to_value(ItemPropertyDefinition {
+                        name: "score".into(),
+                        value_index: true,
+                        value_type: ItemSchemaValueType::Unsigned,
+                        cardinality: ItemSchemaCardinality::One,
+                        ref_types: vec![],
+                    })
+                    .unwrap(),
+                )]
+                .into(),
+                file: None,
+            };
+            let mutations = [
+                definition,
+                create("parent"),
+                create("child"),
+                link("parent", "child"),
+            ];
             let created = store
                 .item_mutate(&key, "create", None, &mutations)
                 .await
@@ -176,7 +200,7 @@ mod tests {
             assert!(
                 created.receipt.durable && created.receipt.applied && !created.receipt.duplicate
             );
-            assert_eq!(created.state.item_count, 2);
+            assert_eq!(created.state.item_count, 3);
             assert_eq!(created.state.edge_count, 1);
             let first = collector.snapshot();
             for name in [

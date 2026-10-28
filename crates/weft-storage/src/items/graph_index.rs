@@ -11,6 +11,8 @@ use sea_orm::{
 };
 use std::collections::BTreeSet;
 
+mod auxiliary;
+
 const TYPE_COLUMNS: [&str; 5] = [
     "app_id",
     "workspace_id",
@@ -44,6 +46,7 @@ const VALUE_PREFIX_BYTES: usize = 64;
 const INSERT_ROWS: usize = 80;
 
 pub(super) async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
+    auxiliary::create_schema(tx).await?;
     // Byte ordering must be identical on SQLite and databases with a locale collation.
     let collation = if tx.get_database_backend() == DbBackend::Postgres {
         "COLLATE \"C\""
@@ -111,6 +114,7 @@ pub(super) async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
 }
 
 pub(super) async fn validate_schema(conn: &impl ConnectionTrait) -> ItemResult<()> {
+    auxiliary::validate_schema(conn).await?;
     for (table, columns) in [
         ("weft_item_type", TYPE_COLUMNS.as_slice()),
         ("weft_item_property", PROPERTY_COLUMNS.as_slice()),
@@ -163,6 +167,7 @@ pub(super) async fn validate_schema(conn: &impl ConnectionTrait) -> ItemResult<(
 }
 
 pub(super) async fn clear(tx: &DatabaseTransaction, key: &ItemSpaceKey) -> ItemResult<()> {
+    auxiliary::clear(tx, key).await?;
     for table in ["weft_item_type", "weft_item_property"] {
         let query = Query::delete()
             .from_table(Alias::new(table))
@@ -182,15 +187,34 @@ pub(super) struct Batch<'a> {
     key: &'a ItemSpaceKey,
     types: Vec<[Expr; TYPE_COLUMNS.len()]>,
     properties: Vec<[Expr; PROPERTY_COLUMNS.len()]>,
+    indexed: BTreeSet<String>,
+    auxiliary: auxiliary::Batch,
 }
 
 impl<'a> Batch<'a> {
-    pub(super) fn new(tx: &'a DatabaseTransaction, key: &'a ItemSpaceKey) -> Self {
+    pub(super) async fn new(
+        tx: &'a DatabaseTransaction,
+        key: &'a ItemSpaceKey,
+    ) -> ItemResult<Self> {
+        Ok(Self::with_policy(
+            tx,
+            key,
+            super::graph_schema::value_indexes(tx, key).await?,
+        ))
+    }
+
+    pub(super) fn with_policy(
+        tx: &'a DatabaseTransaction,
+        key: &'a ItemSpaceKey,
+        indexed: BTreeSet<String>,
+    ) -> Self {
         Self {
             tx,
             key,
             types: Vec::new(),
             properties: Vec::new(),
+            indexed,
+            auxiliary: auxiliary::Batch::new(),
         }
     }
 
@@ -211,24 +235,18 @@ impl<'a> Batch<'a> {
         }
         let types = crdt::normalize_types(types)?;
         crdt::properties_json(properties)?;
-        // Deduplication is still per owner, including repeated list values and
-        // container markers. Only this bounded owner's properties are collected.
-        let mut rows = BTreeSet::new();
-        for (name, value) in properties {
-            collect(&mut vec![name.clone()], value, &mut rows)?;
-        }
         if replace_existing {
-            for table in ["weft_item_type", "weft_item_property"] {
-                let delete = Query::delete()
-                    .from_table(Alias::new(table))
-                    .and_where(Expr::col(Alias::new("app_id")).eq(&self.key.app_id))
-                    .and_where(Expr::col(Alias::new("workspace_id")).eq(&self.key.workspace_id))
-                    .and_where(Expr::col(Alias::new("owner_kind")).eq(owner_kind))
-                    .and_where(Expr::col(Alias::new("owner_id")).eq(owner_id))
-                    .to_owned();
-                timed!(IndexDelete, db!(self.tx.execute(&delete)))?;
+            for table in [
+                "weft_item_type",
+                "weft_item_presence",
+                "weft_item_reference",
+            ] {
+                self.delete_owner(table, owner_kind, owner_id).await?;
             }
         }
+        self.auxiliary
+            .project_dependencies(self.tx, self.key, owner_kind, owner_id, properties)
+            .await?;
         for type_id in types {
             self.types.push([
                 self.key.app_id.clone().into(),
@@ -241,6 +259,45 @@ impl<'a> Batch<'a> {
                 self.flush_types().await?;
             }
         }
+        self.project_values(owner_kind, owner_id, replace_existing, properties)
+            .await
+    }
+
+    async fn delete_owner(&self, table: &str, owner_kind: &str, owner_id: &str) -> ItemResult<()> {
+        let delete = Query::delete()
+            .from_table(Alias::new(table))
+            .and_where(Expr::col(Alias::new("app_id")).eq(&self.key.app_id))
+            .and_where(Expr::col(Alias::new("workspace_id")).eq(&self.key.workspace_id))
+            .and_where(Expr::col(Alias::new("owner_kind")).eq(owner_kind))
+            .and_where(Expr::col(Alias::new("owner_id")).eq(owner_id))
+            .to_owned();
+        timed!(IndexDelete, db!(self.tx.execute(&delete)))?;
+        Ok(())
+    }
+
+    /// Reconcile an owner's value projection under a final effective registry.
+    /// Presence and reference dependencies remain independent of this policy.
+    pub(super) async fn project_values(
+        &mut self,
+        owner_kind: &str,
+        owner_id: &str,
+        replace_existing: bool,
+        properties: &ItemProperties,
+    ) -> ItemResult<()> {
+        if replace_existing {
+            for table in ["weft_item_property", "weft_item_time"] {
+                self.delete_owner(table, owner_kind, owner_id).await?;
+            }
+        }
+        let mut rows = BTreeSet::new();
+        for (name, value) in properties {
+            if self.indexed.contains(name) {
+                collect(&mut vec![name.clone()], value, &mut rows)?;
+            }
+        }
+        self.auxiliary
+            .project_times(self.tx, self.key, owner_kind, owner_id, &rows)
+            .await?;
         for (path, kind, value) in rows {
             let entry =
                 serde_json::to_vec(&(&path, &kind, &value)).map_err(|_| ItemError::Schema)?;
@@ -296,7 +353,8 @@ impl<'a> Batch<'a> {
 
     pub(super) async fn flush(mut self) -> ItemResult<()> {
         self.flush_types().await?;
-        self.flush_properties().await
+        self.flush_properties().await?;
+        self.auxiliary.flush(self.tx).await
     }
 }
 
@@ -325,8 +383,20 @@ fn collect(
     rows: &mut BTreeSet<(String, String, String)>,
 ) -> ItemResult<()> {
     let (kind, key) = match value {
-        serde_json::Value::Object(_) => ("object".to_owned(), String::new()),
-        serde_json::Value::Array(_) => ("array".to_owned(), String::new()),
+        serde_json::Value::Object(values) => {
+            for (key, value) in values {
+                path.push(key.clone());
+                collect(path, value, rows)?;
+                path.pop();
+            }
+            return Ok(());
+        }
+        serde_json::Value::Array(values) => {
+            for value in values {
+                collect(path, value, rows)?;
+            }
+            return Ok(());
+        }
         serde_json::Value::Null => scalar_key(&ItemScalar::Null)?,
         serde_json::Value::Bool(value) => scalar_key(&ItemScalar::Bool(*value))?,
         serde_json::Value::String(value) => ("string".to_owned(), value.clone()),
@@ -346,21 +416,6 @@ fn collect(
         kind,
         key,
     ));
-    match value {
-        serde_json::Value::Object(values) => {
-            for (key, value) in values {
-                path.push(key.clone());
-                collect(path, value, rows)?;
-                path.pop();
-            }
-        }
-        serde_json::Value::Array(values) => {
-            for value in values {
-                collect(path, value, rows)?;
-            }
-        }
-        _ => {}
-    }
     Ok(())
 }
 

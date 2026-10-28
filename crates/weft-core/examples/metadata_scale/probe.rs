@@ -1,12 +1,17 @@
-use super::{Options, Result, fixture::*, millis, require};
+use super::{
+    Options, Result,
+    fixture::*,
+    millis,
+    oracle::{Oracle, Scope, Selection},
+    require,
+};
+pub(super) use super::{
+    edit::{local_edit, verify_indexed_edits},
+    oracle::Case,
+};
 use serde_json::{Value, json};
-use std::time::Instant;
+use std::{collections::BTreeMap, fs::File, time::Instant};
 use weft_storage::{Store, items::*};
-
-pub(super) struct Case {
-    pub name: &'static str,
-    pub query: ItemQuery,
-}
 
 fn property(
     path: &[&str],
@@ -20,444 +25,1016 @@ fn property(
     }
 }
 
-fn query(scope: ItemQueryScope, types: &[&str], properties: Vec<ItemPropertyFilter>) -> ItemQuery {
-    ItemQuery {
-        scope,
-        filter: ItemFilter {
-            types: types.iter().map(|s| (*s).into()).collect(),
-            properties,
-        },
-        edge_filter: ItemFilter::default(),
-    }
-}
-
-pub(super) fn cases(fixture: &mut Fixture) -> Result<Vec<Case>> {
-    let mut author_tag = query(
-        ItemQueryScope::Children {
-            parent: fixture.id(AUTHOR_START + 17)?,
-            relation: AUTHORED.into(),
-        },
-        &[WORK, "fixture:media-2"],
-        vec![property(
-            &["tag_ordinals"],
+fn evidence(author: bool) -> ItemFilter {
+    let mut properties = vec![
+        property(
+            &["source"],
             ItemPropertyOperator::Eq,
-            ItemScalar::Unsigned(131),
-        )],
-    );
-    author_tag.edge_filter = ItemFilter {
-        types: vec![ASSERTION.into()],
-        properties: vec![property(
+            ItemScalar::String("primary".into()),
+        ),
+        property(
+            &["confirmed"],
+            ItemPropertyOperator::Eq,
+            ItemScalar::Bool(true),
+        ),
+    ];
+    if author {
+        properties.push(property(
             &["role"],
             ItemPropertyOperator::Eq,
             ItemScalar::String("creator".into()),
-        )],
-    };
-    Ok(vec![
-        Case {
-            name: "all",
-            query: query(ItemQueryScope::All, &[ENTITY], vec![]),
-        },
-        Case {
-            name: "type",
-            query: query(ItemQueryScope::All, &[WORK, "fixture:media-2"], vec![]),
-        },
-        Case {
-            name: "unique_property",
-            query: query(
-                ItemQueryScope::All,
-                &[WORK],
-                vec![property(
-                    &["ordinal"],
-                    ItemPropertyOperator::Eq,
-                    ItemScalar::Unsigned(WORK_START + fixture.work_count() / 2),
-                )],
-            ),
-        },
-        Case {
-            name: "range",
-            query: query(
-                ItemQueryScope::All,
-                &[WORK],
-                vec![
-                    property(
-                        &["rating"],
-                        ItemPropertyOperator::Gte,
-                        ItemScalar::Unsigned(50),
-                    ),
-                    property(
-                        &["rating"],
-                        ItemPropertyOperator::Lt,
-                        ItemScalar::Unsigned(60),
-                    ),
-                ],
-            ),
-        },
-        Case {
-            name: "nested",
-            query: query(
-                ItemQueryScope::All,
-                &[WORK],
-                vec![property(
-                    &["nested", "rank"],
-                    ItemPropertyOperator::Eq,
-                    ItemScalar::Unsigned(3),
-                )],
-            ),
-        },
-        Case {
-            name: "author_type_tag",
-            query: author_tag,
-        },
-        Case {
-            name: "tag_reverse",
-            query: query(
-                ItemQueryScope::Parents {
-                    child: fixture.id(TAG_START + 131)?,
-                    relation: TAGGED.into(),
-                },
-                &[WORK],
-                vec![],
-            ),
-        },
-        Case {
-            name: "directory_children",
-            query: query(
-                ItemQueryScope::Children {
-                    parent: fixture.id(0)?,
-                    relation: DIRECTORY_RELATION.into(),
-                },
-                &[],
-                vec![],
-            ),
-        },
-        Case {
-            name: "directory_parents",
-            query: query(
-                ItemQueryScope::Parents {
-                    child: fixture.id(WORK_START)?,
-                    relation: DIRECTORY_RELATION.into(),
-                },
-                &[DIRECTORY_TYPE],
-                vec![],
-            ),
-        },
-        Case {
-            name: "directory_roots",
-            query: query(
-                ItemQueryScope::Roots {
-                    relation: DIRECTORY_RELATION.into(),
-                },
-                &[DIRECTORY_TYPE],
-                vec![],
-            ),
-        },
-        Case {
-            name: "relation_roots",
-            query: query(
-                ItemQueryScope::Roots {
-                    relation: DIRECTORY_RELATION.into(),
-                },
-                &[ENTITY],
-                vec![],
-            ),
-        },
-    ])
-}
-
-impl Case {
-    pub fn matches(&self, index: u64) -> bool {
-        let work = index.checked_sub(WORK_START);
-        match self.name {
-            "all" => true,
-            "type" => work.is_some_and(|w| w % 3 == 2),
-            "unique_property" => self.query.filter.properties.first().is_some_and(
-                |filter| matches!(filter.value, ItemScalar::Unsigned(value) if value == index),
-            ),
-            "range" => work.is_some_and(|w| (50..60).contains(&(w % 101))),
-            "nested" => work.is_some_and(|w| w % 13 == 3),
-            "author_type_tag" => {
-                work.is_some_and(|w| w % AUTHORS == 17 && w % 3 == 2 && tags(w).contains(&131))
-            }
-            "tag_reverse" => work.is_some_and(|w| tags(w).contains(&131)),
-            "directory_children" => {
-                (1..AUTHOR_START).contains(&index) || work.is_some_and(|w| w.is_multiple_of(2))
-            }
-            "directory_parents" | "directory_roots" => index == 0,
-            "relation_roots" => index == 0 || (AUTHOR_START..WORK_START).contains(&index),
-            _ => false,
-        }
+        ));
     }
-
-    pub fn validate(&self, page: &ItemList, limit: u32, count: u64) -> Result<()> {
-        require(
-            page.entries.len() <= limit as usize,
-            "query exceeded page limit",
-        )?;
-        require(
-            !page.has_more || (!page.entries.is_empty() && !page.through.is_empty()),
-            "nonprogressing query cursor",
-        )?;
-        for entry in &page.entries {
-            let index = ordinal(&entry.item)?;
-            require(
-                index < count && self.matches(index),
-                "database filter returned an unexpected item",
-            )?;
-            match &self.query.scope {
-                ItemQueryScope::All | ItemQueryScope::Roots { .. } => require(
-                    entry.edge.is_none(),
-                    "root/all entry unexpectedly carries an edge",
-                )?,
-                ItemQueryScope::Children { parent, relation } => {
-                    let edge = entry.edge.as_ref().ok_or("child entry has no edge")?;
-                    require(
-                        edge.parent == *parent
-                            && edge.child == entry.item.id
-                            && edge.relation == *relation
-                            && edge.alive
-                            && edge.visible,
-                        "child relation projection differs",
-                    )?;
-                    if self.name == "author_type_tag" {
-                        require(
-                            edge.types.contains(&ASSERTION.into())
-                                && edge.properties.get("role") == Some(&json!("creator")),
-                            "edge filter did not run before pagination",
-                        )?;
-                    }
-                }
-                ItemQueryScope::Parents { child, relation } => {
-                    let edge = entry.edge.as_ref().ok_or("parent entry has no edge")?;
-                    require(
-                        edge.child == *child
-                            && edge.parent == entry.item.id
-                            && edge.relation == *relation
-                            && edge.alive
-                            && edge.visible,
-                        "reverse relation projection differs",
-                    )?;
-                }
-            }
-        }
-        Ok(())
+    ItemFilter {
+        types: vec![ASSERTION.into()],
+        properties,
     }
 }
 
-pub(super) async fn local_edit(store: &Store, fixture: &mut Fixture, sync: bool) -> Result<Value> {
-    let id = fixture.id(WORK_START)?;
-    let before = store
-        .item_get(&space(), &id)
-        .await?
-        .ok_or("sample item missing")?;
-    let counter = if sync { 2 } else { 1 };
-    let command = if sync {
-        "metadata-v1-incremental-edit"
-    } else {
-        "metadata-v1-local-edit"
+fn relation(
+    fixture: &mut Fixture,
+    authored: bool,
+    targets: &[u64],
+    mode: ItemRelationMatch,
+) -> Result<ItemRelationFilter> {
+    Ok(ItemRelationFilter {
+        relation: if authored { AUTHORED } else { TAGGED }.into(),
+        direction: if authored {
+            ItemRelationDirection::Incoming
+        } else {
+            ItemRelationDirection::Outgoing
+        },
+        targets: targets
+            .iter()
+            .map(|index| {
+                fixture.id(if authored {
+                    AUTHOR_START + index
+                } else {
+                    TAG_START + index
+                })
+            })
+            .collect::<Result<_>>()?,
+        mode,
+        edge_filter: evidence(authored),
+    })
+}
+
+fn case(
+    fixture: &mut Fixture,
+    name: &'static str,
+    scope: Scope,
+    selection: Selection,
+    order: ItemQueryOrder,
+    full: bool,
+) -> Result<Case> {
+    let node_scope = match scope {
+        Scope::All => ItemQueryScope::All,
+        Scope::DeletedRoot => ItemQueryScope::Reachable {
+            root: fixture
+                .manifest
+                .scope_items
+                .get(DELETED_BRIDGE)
+                .ok_or("deleted scope root missing")?
+                .clone(),
+            relation: DIRECTORY_RELATION.into(),
+            direction: ItemRelationDirection::Outgoing,
+            depth: ItemQueryDepth::All,
+            include_self: true,
+        },
+        Scope::Descendants {
+            root,
+            hops,
+            include_self,
+        } => ItemQueryScope::Reachable {
+            root: fixture.id(root)?,
+            relation: DIRECTORY_RELATION.into(),
+            direction: ItemRelationDirection::Outgoing,
+            depth: hops.map_or(ItemQueryDepth::All, |hops| ItemQueryDepth::UpTo { hops }),
+            include_self,
+        },
     };
-    let prefix = if sync { "sync:" } else { "local:" };
-    let path = vec![ItemPropertyPathSegment::Key("nested".into())];
-    let mut labels = path.clone();
-    labels.push(ItemPropertyPathSegment::Key("labels".into()));
-    let mut note = path.clone();
-    note.push(ItemPropertyPathSegment::Key("note".into()));
-    let mutations = vec![ItemMutation::EditProperties {
-        item: ItemRef::Id(id.clone()),
-        mutations: vec![
-            ItemPropertyMutation::MapSet {
-                path,
-                key: "counter".into(),
-                value: ItemPropertyValue::Json(json!(counter)),
-            },
-            ItemPropertyMutation::ListInsert {
-                path: labels,
-                index: 0,
-                values: vec![ItemPropertyValue::Json(json!(prefix))],
-            },
-            ItemPropertyMutation::TextInsert {
-                path: note,
-                index: 0,
-                text: prefix.into(),
-            },
+    let mut filter = ItemFilter {
+        types: vec![
+            if matches!(selection, Selection::Business | Selection::Exact(_)) {
+                ENTITY
+            } else {
+                WORK
+            }
+            .into(),
         ],
-    }];
-    let started = Instant::now();
-    let result = store
-        .item_mutate(&space(), command, None, &mutations)
-        .await?;
-    let elapsed = millis(started);
-    require(
-        result.receipt.applied && result.receipt.durable,
-        "local property update did not apply",
-    )?;
-    let after = store
-        .item_get(&space(), &id)
-        .await?
-        .ok_or("updated item missing")?;
-    require(
-        after.summary == before.summary,
-        "property edit changed item identity or types",
-    )?;
-    for key in [
-        "ordinal",
-        "rating",
-        "published",
-        "tag_ordinals",
-        "author_ordinal",
-        "featured",
+        properties: vec![],
+    };
+    let mut relations = vec![];
+    match selection {
+        Selection::Unique(ordinal) | Selection::Exact(ordinal) => filter.properties.push(property(
+            &["ordinal"],
+            ItemPropertyOperator::Eq,
+            ItemScalar::Unsigned(ordinal),
+        )),
+        Selection::Range => filter.properties.extend([
+            property(
+                &["rating"],
+                ItemPropertyOperator::Gte,
+                ItemScalar::Unsigned(50),
+            ),
+            property(
+                &["rating"],
+                ItemPropertyOperator::Lt,
+                ItemScalar::Unsigned(60),
+            ),
+        ]),
+        Selection::Nested => filter.properties.push(property(
+            &["nested", "rank"],
+            ItemPropertyOperator::Eq,
+            ItemScalar::Unsigned(3),
+        )),
+        Selection::AuthorTags => {
+            filter.types.push("fixture:media-2".into());
+            filter.properties.extend([
+                property(
+                    &["rating"],
+                    ItemPropertyOperator::Gte,
+                    ItemScalar::Unsigned(20),
+                ),
+                property(
+                    &["rating"],
+                    ItemPropertyOperator::Lt,
+                    ItemScalar::Unsigned(90),
+                ),
+            ]);
+            relations.push(relation(fixture, true, &[0, 0], ItemRelationMatch::Any)?);
+            relations.push(relation(
+                fixture,
+                false,
+                &[0, 1, 1],
+                ItemRelationMatch::All,
+            )?);
+            relations.push(relation(fixture, false, &[2], ItemRelationMatch::None)?);
+        }
+        Selection::HotTag => {
+            relations.push(relation(fixture, false, &[0], ItemRelationMatch::Any)?)
+        }
+        Selection::SparseAuthor => {
+            relations.push(relation(fixture, true, &[255], ItemRelationMatch::Any)?)
+        }
+        Selection::SparseTag => {
+            relations.push(relation(fixture, false, &[255], ItemRelationMatch::All)?)
+        }
+        _ => {}
+    }
+    Ok(Case {
+        name,
+        scope,
+        selection,
+        full,
+        query: ItemQuery {
+            scope: node_scope,
+            filter,
+            edge_filter: ItemFilter::default(),
+            relations,
+            order,
+        },
+    })
+}
+
+pub(super) fn cases(fixture: &mut Fixture) -> Result<Vec<Case>> {
+    let midpoint = WORK_START + fixture.work_count() / 2;
+    let descendants = |root| Scope::Descendants {
+        root,
+        hops: None,
+        include_self: false,
+    };
+    let title = |direction| ItemQueryOrder::Title { direction };
+    let time = |direction| ItemQueryOrder::Time {
+        path: vec!["published".into()],
+        direction,
+    };
+    let mut cases = vec![
+        case(
+            fixture,
+            "all",
+            Scope::All,
+            Selection::Business,
+            ItemQueryOrder::ScopeDefault,
+            true,
+        )?,
+        case(
+            fixture,
+            "unique_property",
+            Scope::All,
+            Selection::Unique(midpoint),
+            ItemQueryOrder::ScopeDefault,
+            true,
+        )?,
+        case(
+            fixture,
+            "range",
+            Scope::All,
+            Selection::Range,
+            title(ItemSortDirection::Asc),
+            false,
+        )?,
+        case(
+            fixture,
+            "nested",
+            Scope::All,
+            Selection::Nested,
+            time(ItemSortDirection::Asc),
+            false,
+        )?,
+        case(
+            fixture,
+            "deep_all_beyond_64",
+            descendants(0),
+            Selection::Unique(WORK_START + 8),
+            title(ItemSortDirection::Asc),
+            true,
+        )?,
+        case(
+            fixture,
+            "deep_up_to_64",
+            Scope::Descendants {
+                root: 0,
+                hops: Some(64),
+                include_self: false,
+            },
+            Selection::Unique(WORK_START + 8),
+            title(ItemSortDirection::Asc),
+            true,
+        )?,
+        case(
+            fixture,
+            "cycle_subtree",
+            descendants(48),
+            Selection::Unique(WORK_START + 8),
+            ItemQueryOrder::ScopeDefault,
+            true,
+        )?,
+        case(
+            fixture,
+            "hot_tag_title",
+            Scope::All,
+            Selection::HotTag,
+            title(ItemSortDirection::Asc),
+            false,
+        )?,
+        case(
+            fixture,
+            "sparse_author_time",
+            Scope::All,
+            Selection::SparseAuthor,
+            time(ItemSortDirection::Asc),
+            true,
+        )?,
+        case(
+            fixture,
+            "sparse_tag_shuffle",
+            Scope::All,
+            Selection::SparseTag,
+            ItemQueryOrder::Shuffle { seed: 42 },
+            false,
+        )?,
+        case(
+            fixture,
+            "author_tags_title",
+            descendants(LARGE),
+            Selection::AuthorTags,
+            title(ItemSortDirection::Asc),
+            false,
+        )?,
+        case(
+            fixture,
+            "author_tags_time",
+            descendants(LARGE),
+            Selection::AuthorTags,
+            time(ItemSortDirection::Desc),
+            false,
+        )?,
+        case(
+            fixture,
+            "author_tags_shuffle",
+            descendants(LARGE),
+            Selection::AuthorTags,
+            ItemQueryOrder::Shuffle { seed: 42 },
+            false,
+        )?,
+        case(
+            fixture,
+            "small_author_tags",
+            descendants(SMALL),
+            Selection::AuthorTags,
+            title(ItemSortDirection::Asc),
+            true,
+        )?,
+    ];
+    for (name, scope, selection) in [
+        (
+            "finite_depth_one_hit",
+            Scope::Descendants {
+                root: WIDE_START,
+                hops: Some(1),
+                include_self: false,
+            },
+            Selection::Unique(WORK_START + 1),
+        ),
+        (
+            "finite_depth_two_hit",
+            Scope::Descendants {
+                root: LARGE,
+                hops: Some(2),
+                include_self: false,
+            },
+            Selection::Unique(WORK_START + 1),
+        ),
+        (
+            "finite_depth_one_miss",
+            Scope::Descendants {
+                root: LARGE,
+                hops: Some(1),
+                include_self: false,
+            },
+            Selection::Unique(WORK_START + 1),
+        ),
+        (
+            "depth_zero_include_root",
+            Scope::Descendants {
+                root: 0,
+                hops: Some(0),
+                include_self: true,
+            },
+            Selection::Exact(0),
+        ),
+        (
+            "depth_zero_exclude_root",
+            Scope::Descendants {
+                root: 0,
+                hops: Some(0),
+                include_self: false,
+            },
+            Selection::Exact(0),
+        ),
+        (
+            "cycle_include_root",
+            Scope::Descendants {
+                root: 48,
+                hops: None,
+                include_self: true,
+            },
+            Selection::Exact(48),
+        ),
+        (
+            "cycle_exclude_root",
+            Scope::Descendants {
+                root: 48,
+                hops: None,
+                include_self: false,
+            },
+            Selection::Exact(48),
+        ),
+        (
+            "other_relation_bridge_excluded",
+            descendants(SCOPE_ROOT),
+            Selection::Unique(WORK_START + 1),
+        ),
+        (
+            "deleted_node_bridge_excluded",
+            descendants(SCOPE_ROOT),
+            Selection::Unique(WORK_START + 2),
+        ),
+        (
+            "deleted_edge_bridge_excluded",
+            descendants(SCOPE_ROOT),
+            Selection::Unique(WORK_START + 3),
+        ),
+        (
+            "deleted_root_empty",
+            Scope::DeletedRoot,
+            Selection::Business,
+        ),
     ] {
+        cases.push(case(
+            fixture,
+            name,
+            scope,
+            selection,
+            ItemQueryOrder::ScopeDefault,
+            true,
+        )?);
+    }
+    for (name, root, order, full) in [
+        (
+            "small_title_asc",
+            SMALL,
+            title(ItemSortDirection::Asc),
+            true,
+        ),
+        (
+            "small_title_desc",
+            SMALL,
+            title(ItemSortDirection::Desc),
+            true,
+        ),
+        ("small_time_asc", SMALL, time(ItemSortDirection::Asc), true),
+        (
+            "small_time_desc",
+            SMALL,
+            time(ItemSortDirection::Desc),
+            true,
+        ),
+        (
+            "small_shuffle_zero",
+            SMALL,
+            ItemQueryOrder::Shuffle { seed: 0 },
+            true,
+        ),
+        (
+            "small_shuffle_max",
+            SMALL,
+            ItemQueryOrder::Shuffle { seed: u64::MAX },
+            true,
+        ),
+        (
+            "large_title_asc",
+            LARGE,
+            title(ItemSortDirection::Asc),
+            false,
+        ),
+        (
+            "large_title_desc",
+            LARGE,
+            title(ItemSortDirection::Desc),
+            false,
+        ),
+        ("large_time_asc", LARGE, time(ItemSortDirection::Asc), false),
+        (
+            "large_time_desc",
+            LARGE,
+            time(ItemSortDirection::Desc),
+            false,
+        ),
+        (
+            "large_shuffle_zero",
+            LARGE,
+            ItemQueryOrder::Shuffle { seed: 0 },
+            false,
+        ),
+        (
+            "large_shuffle_max",
+            LARGE,
+            ItemQueryOrder::Shuffle { seed: u64::MAX },
+            false,
+        ),
+    ] {
+        cases.push(case(
+            fixture,
+            name,
+            descendants(root),
+            Selection::Work,
+            order,
+            full,
+        )?);
+    }
+    Ok(cases)
+}
+
+pub(super) async fn validate_first(
+    store: &Store,
+    fixture: &mut Fixture,
+    case: &Case,
+    page_size: u32,
+) -> Result<ItemList> {
+    let oracle = Oracle::prepare(case, fixture)?;
+    let page = store
+        .item_query(&space(), &case.query, "", page_size)
+        .await?;
+    oracle.validate(&page, 0, page_size)?;
+    Ok(page)
+}
+
+async fn complete(store: &Store, case: &Case, oracle: &Oracle, page_size: u32) -> Result<Value> {
+    eprintln!("metadata_scale traversal {}", case.name);
+    let mut after = String::new();
+    let mut rows = 0;
+    let mut pages = 0;
+    let mut query_ms = 0.0;
+    let started = Instant::now();
+    let mut observed = blake3::Hasher::new();
+    loop {
+        // Varying limits exercise that page size is not part of cursor identity.
+        let limit = if pages % 3 == 1 {
+            page_size.div_ceil(2)
+        } else {
+            page_size
+        };
+        let before = Instant::now();
+        let page = store
+            .item_query(&space(), &case.query, &after, limit)
+            .await?;
+        query_ms += millis(before);
+        oracle.validate(&page, rows, limit)?;
+        for entry in &page.entries {
+            observed.update(uuid::Uuid::parse_str(&entry.item.id)?.as_bytes());
+        }
+        rows += page.entries.len();
+        pages += 1;
+        if !page.has_more {
+            if page.entries.is_empty() {
+                require(
+                    page.through == after,
+                    "empty page fabricated a cursor anchor",
+                )?;
+            } else {
+                let before = Instant::now();
+                let tail = store
+                    .item_query(&space(), &case.query, &page.through, page_size)
+                    .await?;
+                query_ms += millis(before);
+                pages += 1;
+                oracle.validate(&tail, rows, page_size)?;
+                require(
+                    tail.through == page.through,
+                    "terminal empty page changed cursor",
+                )?;
+            }
+            break;
+        }
+        require(page.through != after, "continuation did not advance")?;
+        after = page.through;
+    }
+    require(rows == oracle.len(), "incomplete oracle traversal")?;
+    Ok(
+        json!({"query": case.name, "rows": rows, "pages": pages, "query_ms": query_ms,
+        "duration_ms": millis(started), "observed_ordered_ids_blake3": observed.finalize().to_hex().to_string(),
+        "oracle": oracle.report(), "complete_strict_order": true, "unique_ids": true,
+        "timing_scope": "Query-call sum excludes oracle and page validation. Duration includes traversal validation, excludes oracle preparation.",
+        "query_cost": "SQL repeats the candidate/recursive/sort work on each requested page; keyset is not a cached permutation"}),
+    )
+}
+
+fn witness(fixture: &Fixture, entries: BTreeMap<String, Value>) -> Value {
+    json!({"format": 1, "input_fingerprint": fixture.manifest.input_fingerprint,
+        "identity_blake3": fixture.manifest.identity_blake3,
+        "recorded_process_id": std::process::id(), "queries": entries})
+}
+
+fn save_witness(fixture: &Fixture, entries: BTreeMap<String, Value>) -> Result<()> {
+    let path = fixture.root().join("query-witness-v2.json");
+    let current = witness(fixture, entries);
+    if path.exists() {
+        let existing: Value = serde_json::from_reader(File::open(&path)?)?;
         require(
-            after.properties.get(key) == before.properties.get(key),
-            "local edit changed unrelated fields",
+            existing["format"] == current["format"]
+                && existing["input_fingerprint"] == current["input_fingerprint"]
+                && existing["identity_blake3"] == current["identity_blake3"],
+            "query witness belongs to another input",
+        )?;
+        // Later audits may explicitly cover more cases, but never replace a different
+        // result for a case already verified in an earlier process.
+        for (name, old) in existing["queries"]
+            .as_object()
+            .ok_or("invalid witness queries")?
+        {
+            if let Some(next) = current["queries"].get(name) {
+                require(old == next, "persisted query witness changed")?;
+            }
+        }
+        return Ok(());
+    }
+    let temporary = path.with_extension("next.json");
+    let file = File::create(&temporary)?;
+    serde_json::to_writer(&file, &current)?;
+    file.sync_all()?;
+    std::fs::rename(&temporary, &path)?;
+    File::open(fixture.root())?.sync_all()?;
+    Ok(())
+}
+
+pub(super) async fn traversal(
+    store: &Store,
+    fixture: &mut Fixture,
+    page_size: u32,
+    all_cases: bool,
+) -> Result<Value> {
+    let mut results = Vec::new();
+    let mut witnesses = BTreeMap::new();
+    for case in cases(fixture)? {
+        if !all_cases && !case.full {
+            continue;
+        }
+        eprintln!("metadata_scale traversal_prepare {}", case.name);
+        let oracle = Oracle::prepare(&case, fixture)?;
+        let result = complete(store, &case, &oracle, page_size).await?;
+        witnesses.insert(case.name.into(), json!({"query": case.query, "oracle": oracle.witness(), "observed_ordered_ids_blake3": result["observed_ordered_ids_blake3"]}));
+        results.push(result);
+    }
+    save_witness(fixture, witnesses)?;
+    Ok(
+        json!({"selection": if all_cases { "all" } else { "representative" }, "queries": results,
+        "scope": "Full identity/strict order compared row by row with formula/map oracle. Default fully traverses all business IDs, small subtrees for both title/time directions and seeds 0/u64::MAX, sparse author, true author+All/None tags, deep-chain boundary and cycle. Large low-selectivity sorts get first/continuation sampling; --full-traversal opts into their repeated candidate cost."}),
+    )
+}
+
+async fn reject_changed_cursors(store: &Store, fixture: &mut Fixture) -> Result<Value> {
+    let original = case(
+        fixture,
+        "cursor",
+        Scope::All,
+        Selection::Work,
+        ItemQueryOrder::Title {
+            direction: ItemSortDirection::Asc,
+        },
+        false,
+    )?;
+    let first = store.item_query(&space(), &original.query, "", 1).await?;
+    Oracle::prepare(&original, fixture)?.validate(&first, 0, 1)?;
+    require(first.has_more, "fixture too small for cursor checks")?;
+    let mut changed = Vec::new();
+    let mut q = original.query.clone();
+    q.scope = ItemQueryScope::Reachable {
+        root: fixture.id(SMALL)?,
+        relation: DIRECTORY_RELATION.into(),
+        direction: ItemRelationDirection::Outgoing,
+        depth: ItemQueryDepth::All,
+        include_self: false,
+    };
+    changed.push(("scope", q));
+    let mut q = original.query.clone();
+    q.filter.types.push("fixture:media-2".into());
+    changed.push(("filter", q));
+    let mut q = original.query.clone();
+    q.relations
+        .push(relation(fixture, false, &[1], ItemRelationMatch::Any)?);
+    changed.push(("relations", q));
+    let mut q = original.query.clone();
+    q.order = ItemQueryOrder::Title {
+        direction: ItemSortDirection::Desc,
+    };
+    changed.push(("order", q));
+    let mut q = original.query.clone();
+    q.order = ItemQueryOrder::Time {
+        path: vec!["published".into()],
+        direction: ItemSortDirection::Asc,
+    };
+    changed.push(("time_path", q));
+    for (_, query) in &changed {
+        require(
+            matches!(
+                store.item_query(&space(), query, &first.through, 1).await,
+                Err(ItemError::InvalidPage)
+            ),
+            "changed query did not reject old cursor as InvalidPage",
         )?;
     }
-    let nested = after
-        .properties
-        .get("nested")
-        .ok_or("nested properties missing")?;
+    let shuffle = case(
+        fixture,
+        "seed_cursor",
+        Scope::All,
+        Selection::Work,
+        ItemQueryOrder::Shuffle { seed: 0 },
+        false,
+    )?;
+    let page = store.item_query(&space(), &shuffle.query, "", 1).await?;
+    let mut other_seed = shuffle.query.clone();
+    other_seed.order = ItemQueryOrder::Shuffle { seed: u64::MAX };
     require(
-        nested
-            .get("counter")
-            .and_then(Value::as_u64)
-            .is_some_and(|n| n >= counter),
-        "nested scalar update missing",
+        matches!(
+            store
+                .item_query(&space(), &other_seed, &page.through, 1)
+                .await,
+            Err(ItemError::InvalidPage)
+        ),
+        "shuffle seed change accepted old cursor",
+    )?;
+    let mut time_query = original.query.clone();
+    time_query.order = ItemQueryOrder::Time {
+        path: vec!["published".into()],
+        direction: ItemSortDirection::Asc,
+    };
+    let time_page = store.item_query(&space(), &time_query, "", 1).await?;
+    time_query.order = ItemQueryOrder::Time {
+        path: vec!["rating".into()],
+        direction: ItemSortDirection::Asc,
+    };
+    require(
+        matches!(
+            store
+                .item_query(&space(), &time_query, &time_page.through, 1)
+                .await,
+            Err(ItemError::InvalidPage)
+        ),
+        "time path change accepted old cursor",
+    )?;
+    let wrong_space = ItemSpaceKey {
+        app_id: space().app_id,
+        workspace_id: "another-library".into(),
+    };
+    require(
+        matches!(
+            store
+                .item_query(&wrong_space, &original.query, &first.through, 1)
+                .await,
+            Err(ItemError::InvalidPage)
+        ),
+        "another space accepted old cursor",
     )?;
     require(
-        nested
-            .get("labels")
-            .and_then(Value::as_array)
-            .is_some_and(|labels| labels.contains(&json!(prefix))),
-        "nested list update missing",
+        matches!(
+            store
+                .item_query(
+                    &space(),
+                    &original.query,
+                    "{\"fingerprint\":\"old\",\"id\":\"old\",\"position\":\"\"}",
+                    1
+                )
+                .await,
+            Err(ItemError::InvalidPage)
+        ),
+        "legacy cursor accepted",
     )?;
+    let mut too_deep = original.query.clone();
+    too_deep.scope = ItemQueryScope::Reachable {
+        root: fixture.id(0)?,
+        relation: DIRECTORY_RELATION.into(),
+        direction: ItemRelationDirection::Outgoing,
+        depth: ItemQueryDepth::UpTo { hops: 65 },
+        include_self: false,
+    };
     require(
-        nested
-            .get("note")
-            .and_then(Value::as_str)
-            .is_some_and(|text| text.contains(prefix)),
-        "LoroText update missing",
+        store.item_query(&space(), &too_deep, "", 1).await.is_err(),
+        "depth 65 accepted",
+    )?;
+    let mut unindexed = original.query.clone();
+    unindexed.filter.properties.push(property(
+        &["fixture_seed"],
+        ItemPropertyOperator::Eq,
+        ItemScalar::String(fixture.manifest.seed.clone()),
+    ));
+    require(
+        matches!(
+            store.item_query(&space(), &unindexed, "", 1).await,
+            Err(ItemError::PropertyNotIndexed { .. })
+        ),
+        "disabled value index did not fail with PropertyNotIndexed",
     )?;
     Ok(
-        json!({"duration_ms": elapsed, "duplicate": result.receipt.duplicate, "durable": true, "map_list_text_verified": true}),
+        json!({"scope": true, "filter": true, "relations": true, "order": true, "time": true, "seed": true, "space": true, "legacy_cursor": true, "depth_65": true, "disabled_value_index": true}),
     )
 }
 
 pub(super) async fn run(store: &Store, fixture: &mut Fixture, options: &Options) -> Result<Value> {
     let state = fixture.state(store).await?;
     let mut results = Vec::new();
+    let mut traversals = Vec::new();
+    let mut witnesses = BTreeMap::new();
+    let mut seed_first_ids = BTreeMap::new();
     for case in cases(fixture)? {
+        eprintln!("metadata_scale probe {}", case.name);
+        let oracle = Oracle::prepare(&case, fixture)?;
         let first = store
             .item_query(&space(), &case.query, "", options.page_size)
             .await?;
-        case.validate(&first, options.page_size, fixture.manifest.count)?;
-        let mut requests = vec![("first", String::new(), first.clone())];
+        oracle.validate(&first, 0, options.page_size)?;
+        let mut requests = vec![("first", String::new(), 0usize)];
         if first.has_more {
-            let next = store
-                .item_query(&space(), &case.query, &first.through, options.page_size)
-                .await?;
-            case.validate(&next, options.page_size, fixture.manifest.count)?;
-            require(
-                !next.entries.is_empty() && next.through != first.through,
-                "continuation cursor did not advance",
-            )?;
-            requests.push(("continuation", first.through.clone(), next));
+            requests.push(("continuation", first.through.clone(), first.entries.len()));
         }
-        for (position, after, expected) in requests {
+        for (position, after, offset) in requests {
             let mut samples = Vec::with_capacity(options.samples);
             for sample in 0..options.warmup + options.samples {
-                let started = Instant::now();
+                let before = Instant::now();
                 let actual = store
                     .item_query(&space(), &case.query, &after, options.page_size)
                     .await?;
-                let elapsed = millis(started);
-                require(actual == expected, "stable repeated query changed")?;
+                let elapsed = millis(before);
+                oracle.validate(&actual, offset, options.page_size)?;
                 if sample >= options.warmup {
                     samples.push(elapsed);
                 }
             }
-            results.push(
-                json!({"query": case.name, "position": position, "samples_ms": samples,
-                "returned": expected.entries.len(), "has_more": expected.has_more,
-                "warmup": options.warmup, "filter": case.query}),
-            );
+            results.push(json!({"query": case.name, "position": position, "samples_ms": samples,
+                "returned": (oracle.len() - offset).min(options.page_size as usize),
+                "has_more": oracle.len() > offset + options.page_size as usize,
+                "warmup": options.warmup, "filter": case.query, "oracle": oracle.report(),
+                "cache_condition": "Warm Store/OS caches after oracle and one untimed production page; not independent startup measurements"}));
+        }
+        if case.name.starts_with("large_shuffle_") {
+            seed_first_ids.insert(case.name, oracle.first_ids(16));
+        }
+        if case.full || options.full_traversal {
+            let result = complete(store, &case, &oracle, options.page_size).await?;
+            witnesses.insert(case.name.into(), json!({"query": case.query, "oracle": oracle.witness(), "observed_ordered_ids_blake3": result["observed_ordered_ids_blake3"]}));
+            traversals.push(result);
         }
     }
-    let stable = fixture.state(store).await?;
-    require(stable == state, "query phase modified the logical library")?;
-    // A real cursor is bound to its filter and space; failed calls must not mutate state.
-    let mut all_cases = cases(fixture)?;
-    let all = all_cases.remove(0);
-    let first = store.item_query(&space(), &all.query, "", 1).await?;
-    require(first.has_more, "fixture too small for cursor checks")?;
     require(
-        store
-            .item_query(&space(), &all_cases[0].query, &first.through, 1)
-            .await
-            .is_err(),
-        "query accepted another filter's cursor",
+        seed_first_ids.get("large_shuffle_zero") != seed_first_ids.get("large_shuffle_max"),
+        "different full-width shuffle seeds produced the same first IDs",
     )?;
-    let wrong_space = ItemSpaceKey {
-        app_id: "metadata-scale".into(),
-        workspace_id: "another-library".into(),
-    };
+    save_witness(fixture, witnesses)?;
     require(
-        store
-            .item_query(&wrong_space, &all.query, &first.through, 1)
-            .await
-            .is_err(),
-        "query accepted another space's cursor",
+        fixture.state(store).await? == state,
+        "queries modified logical library",
     )?;
+    let rejected = reject_changed_cursors(store, fixture).await?;
     let edit = local_edit(store, fixture, false).await?;
     Ok(
-        json!({"queries": results, "query_samples_per_position": options.samples,
-        "local_update": edit, "cursor_scope_rejected": true,
-        "percentiles": "external runner emits p50 only at n>=20 and p95 only at n>=100; repeated warm-cache queries in one process, not independent startup samples",
-        "expected": fixture.expected(), "state": fixture.state(store).await?}),
+        json!({"queries": results, "query_samples_per_position": options.samples, "traversals": traversals,
+        "local_update": edit, "cursor_scope_rejected": true, "rejections": rejected,
+        "seed_first_ids": seed_first_ids, "expected": fixture.expected(), "state": fixture.state(store).await?,
+        "percentiles": "External runner emits p50 only at n>=20 and p95 only at n>=100; default n=3 deliberately makes no percentile claim. Large Shuffle repeats all-candidate work; no latency SLA."}),
     )
 }
 
 pub(super) async fn reopen(store: &Store, fixture: &mut Fixture, page_size: u32) -> Result<Value> {
     let started = Instant::now();
     let state = fixture.state(store).await?;
+    let indexed_edits = verify_indexed_edits(store, fixture).await?;
+    let saved: Value =
+        serde_json::from_reader(File::open(fixture.root().join("query-witness-v2.json"))?)?;
+    require(
+        saved["format"] == 1
+            && saved["input_fingerprint"] == fixture.manifest.input_fingerprint
+            && saved["identity_blake3"] == json!(fixture.manifest.identity_blake3),
+        "reopen query witness input differs",
+    )?;
     let mut checked = 0;
-    for index in [
+    let mut indices = vec![
         0,
+        CHAIN_END,
+        SMALL,
         AUTHOR_START + 17,
-        TAG_START + 131,
+        TAG_START + 255,
         WORK_START,
         fixture.manifest.count / 2,
         fixture.manifest.count - 1,
-    ] {
+    ];
+    // Read every time category as exact JSON as well as checking SQL order.
+    indices.extend((0..12).map(|kind| WORK_START + (kind + 12 - fixture.salt() % 12) % 12));
+    indices.sort_unstable();
+    indices.dedup();
+    for index in indices {
+        let id = fixture.id(index)?;
         let item = store
-            .item_get(&space(), &fixture.id(index)?)
+            .item_get(&space(), &id)
             .await?
-            .ok_or("reopened sample missing")?;
+            .ok_or("reopened source item missing")?;
         require(
-            ordinal(&item.summary)? == index
+            item.summary.id == id
+                && item.summary.title == title(index, fixture.salt())
+                && item.summary.types == types(index)
                 && item.properties.get("ordinal").and_then(Value::as_u64) == Some(index),
-            "reopened sample identity or property differs",
+            "reopened identity/title/type/ordinal differs",
         )?;
+        if index >= WORK_START {
+            require(
+                item.properties.get("published")
+                    == published(index - WORK_START, fixture.salt()).as_ref(),
+                "exact time property changed during persistence",
+            )?;
+        }
         checked += 1;
     }
+    let mut verified = Vec::new();
     for case in cases(fixture)? {
-        let page = store
-            .item_query(&space(), &case.query, "", page_size)
-            .await?;
-        case.validate(&page, page_size, fixture.manifest.count)?;
+        eprintln!("metadata_scale reopen {}", case.name);
+        let oracle = Oracle::prepare(&case, fixture)?;
+        if case.full {
+            let observed = complete(store, &case, &oracle, page_size).await?;
+            let expected = json!({"query": case.query, "oracle": oracle.witness(), "observed_ordered_ids_blake3": observed["observed_ordered_ids_blake3"]});
+            require(
+                saved["queries"].get(case.name) == Some(&expected),
+                "reopen full traversal differs from prior process witness",
+            )?;
+            verified.push(observed);
+        } else {
+            let first = store
+                .item_query(&space(), &case.query, "", page_size)
+                .await?;
+            oracle.validate(&first, 0, page_size)?;
+            if first.has_more {
+                let next = store
+                    .item_query(&space(), &case.query, &first.through, page_size)
+                    .await?;
+                oracle.validate(&next, first.entries.len(), page_size)?;
+            }
+        }
     }
-    // The public directory wrapper excludes authors/tags, while generic Roots stays open.
     let roots = store.item_children(&space(), None, "", page_size).await?;
     require(
         roots.entries.len() == 1 && roots.entries[0].item.id == fixture.id(0)? && !roots.has_more,
-        "catalog metadata polluted the directory roots",
+        "catalog metadata polluted directory roots",
     )?;
     let issues = store.item_schema_issues(&space(), "", 1).await?;
     require(
         issues.entries.is_empty() && !issues.has_more,
-        "registered synthetic fixture has schema issues",
+        "fixture schema issues remain",
     )?;
     Ok(
-        json!({"state": state, "sampled_items": checked, "reads_ms": millis(started),
-        "directory_isolation": true, "schema_issues": 0,
-        "cache_condition": "new Store in a new process; operating-system caches retained"}),
+        json!({"state": state, "sampled_items": checked, "reads_ms": millis(started), "traversals": verified,
+        "directory_isolation": true, "schema_issues": 0, "indexed_edits": indexed_edits,
+        "witness_process_id": saved["recorded_process_id"], "current_process_id": std::process::id(),
+        "independent_process": saved["recorded_process_id"].as_u64() != Some(u64::from(std::process::id())),
+        "cache_condition": "New Store; phase reopen is intended as a separate binary invocation. OS caches retained. Same-process replica reopen is separately identified."}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn scope_witnesses_reject_empty_depth_and_leaked_bridges() {
+        // Only a formula source and ordinal map: no Store, database or production SQL.
+        let directory = tempfile::tempdir().unwrap();
+        let options = Options {
+            phase: "seed".into(),
+            root: directory.path().join("source"),
+            count: 1000,
+            seed: "metadata-graph-v2".into(),
+            batch: 512,
+            samples: 1,
+            warmup: 0,
+            page_size: 2,
+            rebuild: false,
+            sync_target: None,
+            apply_timing: false,
+            full_traversal: false,
+        };
+        let mut fixture = Fixture::open(&options).unwrap();
+        let mut map = File::create(options.root.join("identities.bin")).unwrap();
+        for index in 0..options.count {
+            write!(map, "{}", uuid::Uuid::from_u128(u128::from(index + 1))).unwrap();
+        }
+        drop(map);
+        fixture.manifest.items_through = options.count;
+        fixture.manifest.scope_items.insert(
+            DELETED_BRIDGE.into(),
+            uuid::Uuid::from_u128(10_000).to_string(),
+        );
+        for case in cases(&mut fixture).unwrap() {
+            let expected = match case.name {
+                "finite_depth_one_hit" | "finite_depth_two_hit" => Some(Some(WORK_START + 1)),
+                "depth_zero_include_root" => Some(Some(0)),
+                "cycle_include_root" => Some(Some(48)),
+                "finite_depth_one_miss"
+                | "depth_zero_exclude_root"
+                | "cycle_exclude_root"
+                | "other_relation_bridge_excluded"
+                | "deleted_node_bridge_excluded"
+                | "deleted_edge_bridge_excluded"
+                | "deleted_root_empty" => Some(None),
+                _ => None,
+            };
+            let Some(expected) = expected else {
+                continue;
+            };
+            let oracle = Oracle::prepare(&case, &fixture).unwrap();
+            let ids: Vec<_> = expected
+                .into_iter()
+                .map(|i| uuid::Uuid::from_u128(u128::from(i + 1)).to_string())
+                .collect();
+            assert_eq!(
+                oracle.first_ids(128),
+                ids,
+                "{} source expectation",
+                case.name
+            );
+            let empty = ItemList {
+                entries: vec![],
+                through: String::new(),
+                has_more: false,
+            };
+            if expected.is_some() {
+                assert!(
+                    oracle.validate(&empty, 0, 2).is_err(),
+                    "{} must reject all-empty depth/root bugs",
+                    case.name
+                );
+            } else {
+                let ordinal = WORK_START + 1;
+                let leaked = ItemList {
+                    entries: vec![ItemEntry {
+                        item: ItemSummary {
+                            id: uuid::Uuid::from_u128(u128::from(ordinal + 1)).to_string(),
+                            kind: ItemContentKind::Metadata,
+                            types: types(ordinal),
+                            title: title(ordinal, fixture.salt()),
+                            file: None,
+                            alive: true,
+                        },
+                        edge: None,
+                    }],
+                    through: "injected".into(),
+                    has_more: false,
+                };
+                assert!(
+                    oracle.validate(&leaked, 0, 2).is_err(),
+                    "{} must reject relation/liveness/root leaks",
+                    case.name
+                );
+            }
+        }
+        fixture.close().unwrap();
+    }
 }

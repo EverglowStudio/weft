@@ -115,6 +115,8 @@ async fn seed(store: &Store, name: &str) -> Fixture {
         &key,
         "seed",
         &[
+            item_support::indexed_property("profile"),
+            item_support::indexed_property("metadata"),
             create("source", &["test:source"], json!({"label": "source"})),
             create(
                 "target",
@@ -181,6 +183,8 @@ fn query(scope: ItemQueryScope) -> ItemQuery {
         scope,
         filter: ItemFilter::default(),
         edge_filter: ItemFilter::default(),
+        relations: vec![],
+        order: ItemQueryOrder::ScopeDefault,
     }
 }
 

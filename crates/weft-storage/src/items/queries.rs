@@ -423,6 +423,7 @@ impl Store {
             "kind",
             "types",
             "title",
+            "title_sort",
             "properties",
             "body_ref",
             "file_hash",

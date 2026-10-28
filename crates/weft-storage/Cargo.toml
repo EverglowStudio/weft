@@ -14,6 +14,7 @@ thiserror.workspace = true
 tracing.workspace = true
 web-time = "1"
 blake3 = "1"
+md-5 = { version = "=0.11.0", default-features = false }
 subtle = "2"
 loro.workspace = true
 fractional_index = { package = "loro_fractional_index", path = "../../loro/crates/fractional_index" }
@@ -25,6 +26,9 @@ sea-orm-macros = { version = "=2.0.2", default-features = false }
 uuid = { version = "1", features = ["v4", "js"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Keep the raw handle's SQLite ABI aligned with SQLx when updating either dependency.
+libsqlite3-sys = { version = "=0.36.0", default-features = false }
+sqlx = { version = "=0.9.0", default-features = false, features = ["sqlite", "runtime-tokio"] }
 sea-orm = { version = "=2.0.2", default-features = false, features = ["macros", "sqlx-sqlite", "runtime-tokio", "sqlite-use-returning-for-3_35"] }
 tokio = { workspace = true, optional = true, features = ["time"] }
 

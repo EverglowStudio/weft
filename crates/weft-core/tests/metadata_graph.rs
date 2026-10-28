@@ -3,7 +3,7 @@
 
 use connectrpc::client::{ClientConfig, HttpClient};
 use serde_json::json;
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, error::Error, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
 use weft_core::{
     CancellationToken, ErrorCode,
@@ -113,6 +113,19 @@ fn create(id: &str, types: &[&str], properties: serde_json::Value) -> ItemMutati
         file: None,
     }
 }
+fn indexed_property(name: &str) -> ItemMutation {
+    create(
+        &format!("index-{name}"),
+        &[PROPERTY_SCHEMA_TYPE],
+        json!({"definition": ItemPropertyDefinition {
+            name: name.into(),
+            value_index: true,
+            value_type: ItemSchemaValueType::Any,
+            cardinality: ItemSchemaCardinality::One,
+            ref_types: vec![],
+        }}),
+    )
+}
 fn link(id: &str, parent: &str, child: &str, relation: &str) -> ItemMutation {
     ItemMutation::Link {
         temp_id: id.into(),
@@ -143,6 +156,8 @@ fn query(scope: ItemQueryScope, filter: ItemFilter, edge_filter: ItemFilter) -> 
             scope,
             filter,
             edge_filter,
+            relations: vec![],
+            order: ItemQueryOrder::ScopeDefault,
         },
         after: String::new(),
         limit: 128,
@@ -176,6 +191,7 @@ async fn float_equality_and_cursors_match_sql_readback_and_connect() {
         .item_apply(command(
             "seed-float",
             vec![
+                indexed_property("score"),
                 create("a", &["sample:measure"], json!({"score": value})),
                 create("b", &["sample:measure"], json!({"score": value})),
                 create("neighbor", &["sample:measure"], json!({"score": neighbor})),
@@ -251,6 +267,11 @@ async fn queries_filter_before_paging_and_local_property_edits_cross_connect() {
             json!({"definition": ItemTypeDefinition { name: "sample:work".into() }}),
         ),
     ];
+    mutations.extend(
+        ["profile", "tags", "serial", "source"]
+            .into_iter()
+            .map(indexed_property),
+    );
     for (name, score, published) in [
         ("a", 10, true),
         ("b", 0, true),
@@ -284,10 +305,48 @@ async fn queries_filter_before_paging_and_local_property_edits_cross_connect() {
         ItemPropertyOperator::Eq,
         ItemScalar::String("sample:work".into()),
     ));
+    let unindexed = query(ItemQueryScope::All, definitions, ItemFilter::default());
+    let error = node.direct.item_query(unindexed.clone()).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::FailedPrecondition);
+    assert_eq!(
+        error.source().unwrap().downcast_ref::<ItemError>(),
+        Some(&ItemError::PropertyNotIndexed {
+            property: SCHEMA_DEFINITION_PROPERTY.into(),
+        })
+    );
+    assert_eq!(
+        node.http
+            .item_query(unindexed.clone())
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::FailedPrecondition
+    );
+    let json_client = pb::ItemServiceClient::new(
+        HttpClient::plaintext(),
+        ClientConfig::new(node.url.parse().unwrap())
+            .json()
+            .with_default_header("authorization", format!("Bearer {TOKEN}")),
+    );
+    let json_error = json_client
+        .query(pb::QueryRequest {
+            space: Some(pb::ItemSpaceKey {
+                app_id: unindexed.space.app_id,
+                workspace_id: unindexed.space.workspace_id,
+                ..Default::default()
+            })
+            .into(),
+            query_json: serde_json::to_string(&unindexed.query).unwrap(),
+            limit: unindexed.limit,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(json_error.code, ErrorCode::FailedPrecondition);
     let definitions = node
         .page(query(
             ItemQueryScope::All,
-            definitions,
+            item_filter(&[TYPE_SCHEMA_TYPE]),
             ItemFilter::default(),
         ))
         .await;
@@ -295,6 +354,19 @@ async fn queries_filter_before_paging_and_local_property_edits_cross_connect() {
     assert_eq!(
         definitions.entries[0].item.id,
         seeded.created_items["work-type"]
+    );
+    let definition_key = GetItem {
+        space: space(),
+        item_id: definitions.entries[0].item.id.clone(),
+    };
+    let definition = node.direct.item_get(definition_key.clone()).await.unwrap();
+    assert_eq!(
+        node.http.item_get(definition_key).await.unwrap(),
+        definition
+    );
+    assert_eq!(
+        definition.properties[SCHEMA_DEFINITION_PROPERTY],
+        json!({"name": "sample:work"})
     );
     let mut filter = item_filter(&["sample:work", "sample:published"]);
     filter.properties = vec![

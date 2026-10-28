@@ -85,6 +85,8 @@ async fn related(
         },
         filter: ItemFilter::default(),
         edge_filter: ItemFilter::default(),
+        relations: vec![],
+        order: ItemQueryOrder::ScopeDefault,
     };
     let mut after = String::new();
     let mut edges = Vec::new();

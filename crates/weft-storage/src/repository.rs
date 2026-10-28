@@ -6,6 +6,8 @@ use sea_orm::{
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
+pub(crate) mod shuffle;
+
 // The official async and sync packages share the same ORM API; only whether execution needs await varies by target.
 #[cfg(not(target_arch = "wasm32"))]
 macro_rules! db {
@@ -71,7 +73,11 @@ impl Store {
             return Err(StoreError::InvalidDatabase);
         }
         #[cfg(target_arch = "wasm32")]
-        let lease = crate::browser::Lease::acquire().await?;
+        let lease = {
+            // Register before acquiring OPFS so a registration failure owns no lease.
+            shuffle::register_auto_extension()?;
+            crate::browser::Lease::acquire().await?
+        };
         let url = url.to_owned();
         #[cfg(not(target_arch = "wasm32"))]
         let url = if sqlite && !url.contains('?') && !url.contains(":memory:") {
@@ -91,6 +97,10 @@ impl Store {
         if sqlite && !create_sqlite {
             // Apply after SQLx parses the URL, overriding even an explicit mode=rwc.
             options.map_sqlx_sqlite_opts(|options| options.create_if_missing(false));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if sqlite {
+            shuffle::configure(&mut options);
         }
         let connection = db!(Database::connect(options))?;
         Ok(Self {

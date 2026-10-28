@@ -77,29 +77,98 @@ pub enum ItemPropertyOperator {
 }
 /// Object-key path; array scalar members share their array's path.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ItemPropertyFilter {
     pub path: Vec<String>,
     pub operator: ItemPropertyOperator,
     pub value: ItemScalar,
 }
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ItemFilter {
     pub types: Vec<String>,
     pub properties: Vec<ItemPropertyFilter>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ItemQueryScope {
     All,
-    Roots { relation: String },
-    Children { parent: String, relation: String },
-    Parents { child: String, relation: String },
+    Roots {
+        relation: String,
+    },
+    Children {
+        parent: String,
+        relation: String,
+    },
+    Parents {
+        child: String,
+        relation: String,
+    },
+    Reachable {
+        root: String,
+        relation: String,
+        direction: ItemRelationDirection,
+        depth: ItemQueryDepth,
+        include_self: bool,
+    },
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemRelationDirection {
+    Outgoing,
+    Incoming,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ItemQueryDepth {
+    UpTo { hops: u32 },
+    All,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemRelationMatch {
+    Any,
+    All,
+    None,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemSortDirection {
+    Asc,
+    Desc,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ItemRelationFilter {
+    pub relation: String,
+    pub direction: ItemRelationDirection,
+    pub targets: Vec<String>,
+    pub mode: ItemRelationMatch,
+    pub edge_filter: ItemFilter,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ItemQueryOrder {
+    ScopeDefault,
+    Title {
+        direction: ItemSortDirection,
+    },
+    Time {
+        path: Vec<String>,
+        direction: ItemSortDirection,
+    },
+    Shuffle {
+        seed: u64,
+    },
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ItemQuery {
     pub scope: ItemQueryScope,
     pub filter: ItemFilter,
     pub edge_filter: ItemFilter,
+    pub relations: Vec<ItemRelationFilter>,
+    pub order: ItemQueryOrder,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -125,6 +194,7 @@ pub enum ItemSchemaCardinality {
 #[serde(deny_unknown_fields)]
 pub struct ItemPropertyDefinition {
     pub name: String,
+    pub value_index: bool,
     pub value_type: ItemSchemaValueType,
     pub cardinality: ItemSchemaCardinality,
     pub ref_types: Vec<String>,

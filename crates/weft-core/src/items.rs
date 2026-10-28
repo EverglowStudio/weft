@@ -103,7 +103,9 @@ pub(crate) fn error(value: ItemError) -> ConnectError {
         NotFound => ConnectError::not_found(value.to_string()),
         Conflict | StaleVersion => ConnectError::aborted(value.to_string()),
         Capacity => ConnectError::resource_exhausted(value.to_string()),
-        Schema | Crdt | BodyNotReady => ConnectError::failed_precondition(value.to_string()),
+        Schema | Crdt | BodyNotReady | PropertyNotIndexed { .. } => {
+            ConnectError::failed_precondition(value.to_string())
+        }
         Database(_) => ConnectError::unavailable("item database operation failed"),
     };
     mapped.with_source(value)

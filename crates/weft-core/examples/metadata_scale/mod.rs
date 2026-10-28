@@ -1,5 +1,8 @@
 mod audit;
+mod edit;
 mod fixture;
+mod model;
+mod oracle;
 mod probe;
 mod timing;
 
@@ -34,11 +37,12 @@ pub(super) struct Options {
     rebuild: bool,
     sync_target: Option<PathBuf>,
     apply_timing: bool,
+    full_traversal: bool,
 }
 
 impl Options {
     fn parse() -> Result<Option<Self>> {
-        let usage = "metadata_scale seed|probe|reopen|audit --data-root NEW_DIRECTORY [--count 1000000] [--seed metadata-graph-v1] [--batch-size 128] [--samples 100] [--warmup 5] [--page-size 128] [--rebuild] [--sync-target NEW_DIRECTORY] [--apply-timing]";
+        let usage = "metadata_scale seed|probe|reopen|audit --data-root 新目录 [--count 1000000] [--seed metadata-graph-v2] [--batch-size 512] [--samples 3] [--warmup 1] [--page-size 128] [--rebuild] [--sync-target 新目录] [--apply-timing] [--full-traversal]\n批次按实际 mutation 数（2..1024）与完整命令 4MiB 先到者截断。默认完整遍历代表查询；--full-traversal 遍历全部场景，百万随机续页可能重复扫描所有候选，请显式评估成本。重开前须先运行 probe 或 audit 生成独立 oracle 回执。";
         let mut args = std::env::args().skip(1);
         let phase = args.next().ok_or(usage)?;
         if matches!(phase.as_str(), "--help" | "-h") {
@@ -53,14 +57,15 @@ impl Options {
             phase,
             root: PathBuf::new(),
             count: 1_000_000,
-            seed: "metadata-graph-v1".into(),
-            batch: 128,
-            samples: 100,
-            warmup: 5,
+            seed: "metadata-graph-v2".into(),
+            batch: 512,
+            samples: 3,
+            warmup: 1,
             page_size: 128,
             rebuild: false,
             sync_target: None,
             apply_timing: false,
+            full_traversal: false,
         };
         let mut seen = std::collections::BTreeSet::new();
         while let Some(flag) = args.next() {
@@ -71,6 +76,10 @@ impl Options {
             }
             if flag == "--apply-timing" {
                 result.apply_timing = true;
+                continue;
+            }
+            if flag == "--full-traversal" {
+                result.full_traversal = true;
                 continue;
             }
             let value = args.next().ok_or(usage)?;
@@ -92,8 +101,8 @@ impl Options {
             "count must be 1000..10000000",
         )?;
         require(
-            (1..=128).contains(&result.batch),
-            "batch-size must be 1..128",
+            (2..=1024).contains(&result.batch),
+            "batch-size must be 2..1024 actual mutations",
         )?;
         require(
             (1..=128).contains(&result.page_size),
@@ -170,7 +179,7 @@ async fn run_with_options(options: Options, timing: Option<&timing::Collector>) 
             "close_error": close.err().map(|e| e.to_string()),
             "map_close_error": map_close.err().map(|e| e.to_string()),
             "owner_instances": 0, "background_workers_started": 0},
-        "measurement": "Native production Store, one logical SQLite space. Instant wall milliseconds; CPU/RSS supplied by the external runner. Query construction and validation excluded from individual query timings; open/operation/close are separate. No OS cache flush, HTTP, PG, NAS, body or CAS claim.",
+        "measurement": "Native production Store, one logical SQLite space. Instant wall milliseconds; external runner must retain whole-process CPU/RSS, including oracle preparation, validation, and map reads. Individual query-call timers exclude oracle/construction/validation; open/operation/close are separate. Fixed seeds can scan every candidate again on continuation. Reopen means a fresh process/Store with OS caches retained; no cold-cache, HTTP, PG, NAS, body or CAS claim.",
     });
     println!("{}", serde_json::to_string(&report)?);
     require(passed, "metadata scale phase failed; see structured result")

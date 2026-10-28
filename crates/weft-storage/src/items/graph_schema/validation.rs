@@ -19,7 +19,7 @@ pub(super) struct Owner {
     pub id: String,
     alive: bool,
     types: String,
-    properties: ItemProperties,
+    pub(super) properties: ItemProperties,
     relation: Option<Relation>,
 }
 
@@ -61,12 +61,8 @@ pub(super) fn owner_rows(rows: Vec<QueryResult>, kind: &str) -> ItemResult<Vec<O
                 id: row.try_get("", "owner_id")?,
                 alive,
                 types: row.try_get("", "types")?,
-                properties: if alive {
-                    serde_json::from_str(&row.try_get::<String>("", "properties")?)
-                        .map_err(|_| ItemError::Schema)?
-                } else {
-                    ItemProperties::default()
-                },
+                properties: serde_json::from_str(&row.try_get::<String>("", "properties")?)
+                    .map_err(|_| ItemError::Schema)?,
                 relation: if kind == "edge" {
                     Some(Relation {
                         name: row.try_get("", "relation")?,

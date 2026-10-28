@@ -1,39 +1,33 @@
+pub(super) use super::model::*;
 use super::{Options, Result, millis, require};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{BufReader, Read, Seek, SeekFrom, Write},
     path::PathBuf,
     time::Instant,
 };
 use weft_storage::{Store, items::*};
 
-pub(super) const FOLDERS: u64 = 32;
-pub(super) const AUTHORS: u64 = 256;
-pub(super) const TAGS: u64 = 256;
-pub(super) const AUTHOR_START: u64 = 1 + FOLDERS;
-pub(super) const TAG_START: u64 = AUTHOR_START + AUTHORS;
-pub(super) const WORK_START: u64 = TAG_START + TAGS;
-pub(super) const WORK: &str = "fixture:work";
-pub(super) const AUTHOR: &str = "fixture:author";
-pub(super) const TAG: &str = "fixture:tag";
-pub(super) const AUTHORED: &str = "fixture:authored";
-pub(super) const TAGGED: &str = "fixture:tagged";
-pub(super) const ASSERTION: &str = "fixture:assertion";
-pub(super) const ENTITY: &str = "fixture:entity";
-
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Manifest {
     pub format: u32,
+    pub input_version: String,
+    pub input_fingerprint: String,
     pub count: u64,
     pub seed: String,
     pub batch_size: usize,
     pub schema_ids: BTreeMap<String, String>,
+    pub scope_items: BTreeMap<String, String>,
+    pub scope_edges: BTreeMap<String, String>,
+    pub scope_finalized: bool,
     pub items_through: u64,
     pub edges_through: u64,
     pub complete: bool,
+    pub identity_blake3: Option<String>,
 }
 
 pub(super) struct Fixture {
@@ -49,78 +43,19 @@ pub(super) fn space() -> ItemSpaceKey {
     }
 }
 
-pub(super) fn types(index: u64) -> Vec<String> {
-    let mut result = if index < AUTHOR_START {
-        vec![DIRECTORY_TYPE.into(), "fixture:folder".into()]
-    } else if index < TAG_START {
-        vec![AUTHOR.into()]
-    } else if index < WORK_START {
-        vec![TAG.into()]
-    } else {
-        vec![
-            WORK.into(),
-            format!("fixture:media-{}", (index - WORK_START) % 3),
-        ]
-    };
-    result.push(ENTITY.into());
-    result.sort();
-    result
-}
-
-pub(super) fn tags(work: u64) -> [u64; 2] {
-    [work % 128, 128 + work / AUTHORS % 128]
-}
-
-pub(super) fn title(index: u64) -> String {
-    format!("fixture-{index:09}")
-}
-
-pub(super) fn ordinal(summary: &ItemSummary) -> Result<u64> {
-    let index = summary
-        .title
-        .strip_prefix("fixture-")
-        .ok_or("unexpected synthetic title")?
-        .parse()?;
-    require(
-        summary.alive && summary.kind == ItemContentKind::Metadata && summary.types == types(index),
-        "unexpected item content/type/alive projection",
-    )?;
-    Ok(index)
-}
-
-fn properties(index: u64, seed: &str) -> ItemProperties {
-    let mut props = BTreeMap::from([
-        ("ordinal".into(), json!(index)),
-        ("fixture_seed".into(), json!(seed)),
-    ]);
-    if index >= WORK_START {
-        let work = index - WORK_START;
-        props.extend(BTreeMap::from([
-            ("rating".into(), json!(work % 101)),
-            ("published".into(), json!(1_700_000_000u64 + work)),
-            ("featured".into(), json!(work.is_multiple_of(7))),
-            ("author_ordinal".into(), json!(work % AUTHORS)),
-            ("tag_ordinals".into(), json!(tags(work))),
-            ("nested".into(), json!({"rank": work % 13, "counter": 0, "labels": ["seed", format!("bucket-{}", work % 17)]})),
-        ]));
-    }
-    props
-}
-
 fn create(index: u64, seed: &str) -> Vec<ItemMutation> {
-    let temp_id = title(index);
+    let temp = temp_id(index);
     let mut mutations = vec![ItemMutation::Create {
-        temp_id: temp_id.clone(),
+        temp_id: temp.clone(),
         kind: ItemContentKind::Metadata,
         types: types(index),
-        title: temp_id.clone(),
+        title: title(index, salt(seed)),
         properties: properties(index, seed),
         file: None,
     }];
-    // Exercise actual LoroText in addition to the recursive Map/List initializer.
     if index >= WORK_START && (index - WORK_START).is_multiple_of(100) {
         mutations.push(ItemMutation::EditProperties {
-            item: ItemRef::Temp(temp_id),
+            item: ItemRef::Temp(temp),
             mutations: vec![ItemPropertyMutation::MapSet {
                 path: vec![ItemPropertyPathSegment::Key("nested".into())],
                 key: "note".into(),
@@ -131,7 +66,7 @@ fn create(index: u64, seed: &str) -> Vec<ItemMutation> {
     mutations
 }
 
-fn schema_mutations() -> Result<Vec<ItemMutation>> {
+fn schema_groups() -> Result<Vec<Vec<ItemMutation>>> {
     let mut definitions = Vec::new();
     for name in [AUTHOR, WORK, TAG, ASSERTION] {
         definitions.push((
@@ -140,19 +75,82 @@ fn schema_mutations() -> Result<Vec<ItemMutation>> {
             serde_json::to_value(ItemTypeDefinition { name: name.into() })?,
         ));
     }
-    for (name, cardinality) in [
-        ("ordinal", ItemSchemaCardinality::One),
-        ("rating", ItemSchemaCardinality::One),
-        ("published", ItemSchemaCardinality::One),
-        ("tag_ordinals", ItemSchemaCardinality::Many),
+    for (name, value_type, cardinality, value_index) in [
+        (
+            "ordinal",
+            ItemSchemaValueType::Unsigned,
+            ItemSchemaCardinality::One,
+            true,
+        ),
+        (
+            "rating",
+            ItemSchemaValueType::Unsigned,
+            ItemSchemaCardinality::One,
+            true,
+        ),
+        (
+            "published",
+            ItemSchemaValueType::Any,
+            ItemSchemaCardinality::One,
+            true,
+        ),
+        (
+            "tag_ordinals",
+            ItemSchemaValueType::Unsigned,
+            ItemSchemaCardinality::Many,
+            true,
+        ),
+        (
+            "nested",
+            ItemSchemaValueType::Object,
+            ItemSchemaCardinality::One,
+            true,
+        ),
+        (
+            "role",
+            ItemSchemaValueType::String,
+            ItemSchemaCardinality::One,
+            true,
+        ),
+        (
+            "source",
+            ItemSchemaValueType::String,
+            ItemSchemaCardinality::One,
+            true,
+        ),
+        (
+            "confirmed",
+            ItemSchemaValueType::Bool,
+            ItemSchemaCardinality::One,
+            true,
+        ),
+        (
+            "fixture_seed",
+            ItemSchemaValueType::String,
+            ItemSchemaCardinality::One,
+            false,
+        ),
+        (
+            "author_ordinal",
+            ItemSchemaValueType::Unsigned,
+            ItemSchemaCardinality::One,
+            false,
+        ),
+        (
+            "featured",
+            ItemSchemaValueType::Bool,
+            ItemSchemaCardinality::One,
+            false,
+        ),
     ] {
         definitions.push((
             PROPERTY_SCHEMA_TYPE,
             name,
             serde_json::to_value(ItemPropertyDefinition {
                 name: name.into(),
-                value_type: ItemSchemaValueType::Unsigned,
+                value_type,
                 cardinality,
+                value_index,
                 ref_types: vec![],
             })?,
         ));
@@ -169,47 +167,211 @@ fn schema_mutations() -> Result<Vec<ItemMutation>> {
             })?,
         ));
     }
-    let mut mutations = Vec::new();
-    for (kind, name, definition) in definitions {
-        let temp = format!("schema-{kind}-{name}");
-        mutations.push(ItemMutation::Create {
-            temp_id: temp.clone(),
-            kind: ItemContentKind::Metadata,
-            types: vec![kind.into()],
-            title: format!("Fixture schema {name}"),
-            properties: BTreeMap::from([(SCHEMA_DEFINITION_PROPERTY.into(), definition.clone())]),
-            file: None,
-        });
-        mutations.push(ItemMutation::EditProperties {
-            item: ItemRef::Temp(temp),
-            mutations: vec![ItemPropertyMutation::MapSet {
-                path: vec![],
-                key: SCHEMA_DEFINITION_PROPERTY.into(),
-                value: ItemPropertyValue::Atomic(definition),
-            }],
-        });
+    Ok(definitions
+        .into_iter()
+        .map(|(kind, name, definition)| {
+            let temp = format!("schema-{kind}-{name}");
+            vec![
+                ItemMutation::Create {
+                    temp_id: temp.clone(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![kind.into()],
+                    title: format!("Fixture schema {name}"),
+                    properties: [(SCHEMA_DEFINITION_PROPERTY.into(), definition.clone())].into(),
+                    file: None,
+                },
+                ItemMutation::EditProperties {
+                    item: ItemRef::Temp(temp),
+                    mutations: vec![ItemPropertyMutation::MapSet {
+                        path: vec![],
+                        key: SCHEMA_DEFINITION_PROPERTY.into(),
+                        value: ItemPropertyValue::Atomic(definition),
+                    }],
+                },
+            ]
+        })
+        .collect())
+}
+
+/// Exact storage command envelope; only the mutation-array elements vary while batching.
+pub(super) fn command_bytes(command: &str, mutations: &[ItemMutation]) -> Result<usize> {
+    Ok(serde_json::to_vec(&(space(), command, None::<&[ItemPeerVersion]>, mutations))?.len())
+}
+
+struct Batch {
+    command: String,
+    mutations: Vec<ItemMutation>,
+    bytes: usize,
+    target: usize,
+}
+
+impl Batch {
+    fn new(phase: &str, start: u64, target: usize) -> Result<Self> {
+        let command = format!("metadata-query-v3-{phase}-{start}");
+        let bytes = command_bytes(&command, &[])?;
+        Ok(Self {
+            command,
+            mutations: vec![],
+            bytes,
+            target,
+        })
     }
-    Ok(mutations)
+
+    fn push(&mut self, mutations: Vec<ItemMutation>) -> Result<bool> {
+        let count = mutations.len();
+        let added = mutations
+            .iter()
+            .map(serde_json::to_vec)
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            .iter()
+            .map(Vec::len)
+            .sum::<usize>()
+            + count.saturating_sub(usize::from(self.mutations.is_empty()));
+        if self.mutations.len() + count > self.target || self.bytes + added > MAX_ITEM_COMMAND_BYTES
+        {
+            require(
+                !self.mutations.is_empty(),
+                "one source row exceeds the command budget; input is not splittable",
+            )?;
+            return Ok(false);
+        }
+        self.bytes += added;
+        self.mutations.extend(mutations);
+        Ok(true)
+    }
+
+    async fn apply(&self, store: &Store) -> Result<(ItemMutationResult, f64)> {
+        require(
+            !self.mutations.is_empty()
+                && self.mutations.len() <= MAX_ITEM_MUTATIONS
+                && self.bytes <= MAX_ITEM_COMMAND_BYTES
+                && self.bytes == command_bytes(&self.command, &self.mutations)?,
+            "invalid complete command budget",
+        )?;
+        let before = Instant::now();
+        // Storage still enforces native shard/assembly limits. Capacity is an error,
+        // never a retry with a different payload under an already used command ID.
+        let result = store
+            .item_mutate(&space(), &self.command, None, &self.mutations)
+            .await?;
+        let elapsed = millis(before);
+        require(
+            result.receipt.durable && result.receipt.applied,
+            "command was not durably applied",
+        )?;
+        Ok((result, elapsed))
+    }
+}
+
+#[derive(Default, Serialize)]
+struct Interval {
+    phase: String,
+    ordinal_start: u64,
+    ordinal_end: u64,
+    batches: u64,
+    duplicate_batches: u64,
+    effective_mutations: u64,
+    submitted_mutations: u64,
+    command_bytes: u64,
+    max_mutations: usize,
+    max_command_bytes: usize,
+    active_items_after: Option<u64>,
+    active_edges_after: Option<u64>,
+    apply_ms: f64,
+    effective_apply_ms: f64,
+    wall_ms: f64,
+}
+
+impl Interval {
+    fn record(&mut self, batch: &Batch, result: &ItemMutationResult, apply_ms: f64, wall_ms: f64) {
+        self.batches += 1;
+        self.submitted_mutations += batch.mutations.len() as u64;
+        self.command_bytes += batch.bytes as u64;
+        self.max_mutations = self.max_mutations.max(batch.mutations.len());
+        self.max_command_bytes = self.max_command_bytes.max(batch.bytes);
+        self.active_items_after = Some(result.state.item_count);
+        self.active_edges_after = Some(result.state.edge_count);
+        self.apply_ms += apply_ms;
+        self.wall_ms += wall_ms;
+        if result.receipt.duplicate {
+            self.duplicate_batches += 1;
+        } else {
+            self.effective_mutations += batch.mutations.len() as u64;
+            self.effective_apply_ms += apply_ms;
+        }
+    }
+
+    fn report(&self) -> Value {
+        let mut value = serde_json::to_value(self).expect("finite durations and counts");
+        let obj = value.as_object_mut().unwrap();
+        let divide = |n: f64, d: f64| if d > 0.0 { Some(n / d) } else { None };
+        obj.insert(
+            "mean_mutations".into(),
+            json!(divide(self.submitted_mutations as f64, self.batches as f64)),
+        );
+        obj.insert(
+            "mean_command_bytes".into(),
+            json!(divide(self.command_bytes as f64, self.batches as f64)),
+        );
+        obj.insert(
+            "effective_mutations_per_apply_second".into(),
+            json!(divide(
+                self.effective_mutations as f64 * 1000.0,
+                self.effective_apply_ms
+            )),
+        );
+        obj.insert(
+            "effective_mutations_per_wall_second".into(),
+            json!(divide(
+                self.effective_mutations as f64 * 1000.0,
+                self.wall_ms
+            )),
+        );
+        value
+    }
 }
 
 impl Fixture {
     pub fn open(options: &Options) -> Result<Self> {
         let path = options.root.join("fixture.json");
+        let fingerprint = blake3::hash(&serde_json::to_vec(&(
+            MANIFEST_FORMAT,
+            INPUT_VERSION,
+            options.count,
+            &options.seed,
+            FOLDERS,
+            CHAIN_END,
+            AUTHORS,
+            TAGS,
+            schema_groups()?,
+        ))?)
+        .to_hex()
+        .to_string();
         let manifest: Manifest = if path.exists() {
-            serde_json::from_reader(File::open(&path)?)?
+            let raw: Value = serde_json::from_reader(File::open(&path)?)?;
+            require(
+                raw["format"].as_u64() == Some(MANIFEST_FORMAT.into()),
+                "old fixture format rejected; use a new directory",
+            )?;
+            serde_json::from_value(raw)?
         } else {
             require(options.phase == "seed", "seed this fixture first")?;
-            // Never adopt an existing directory without our exact manifest.
             std::fs::create_dir(&options.root)?;
             let manifest = Manifest {
-                format: 2,
+                format: MANIFEST_FORMAT,
+                input_version: INPUT_VERSION.into(),
+                input_fingerprint: fingerprint.clone(),
                 count: options.count,
                 seed: options.seed.clone(),
                 batch_size: options.batch,
                 schema_ids: BTreeMap::new(),
+                scope_items: BTreeMap::new(),
+                scope_edges: BTreeMap::new(),
+                scope_finalized: false,
                 items_through: 0,
                 edges_through: 0,
                 complete: false,
+                identity_blake3: None,
             };
             let file = OpenOptions::new()
                 .write(true)
@@ -217,21 +379,26 @@ impl Fixture {
                 .open(&path)?;
             serde_json::to_writer(&file, &manifest)?;
             file.sync_all()?;
+            File::open(&options.root)?.sync_all()?;
             manifest
         };
         require(
-            manifest.format == 2
+            manifest.format == MANIFEST_FORMAT
+                && manifest.input_version == INPUT_VERSION
+                && manifest.input_fingerprint == fingerprint
                 && manifest.count == options.count
                 && manifest.seed == options.seed
                 && manifest.batch_size == options.batch,
-            "fixture identity/configuration differs; do not resume with changed input",
+            "fixture input/configuration differs; use the original input to resume",
         )?;
         require(
             options.phase == "seed" || manifest.complete,
             "fixture seed is incomplete",
         )?;
         require(
-            manifest.items_through <= manifest.count && manifest.edges_through <= manifest.count,
+            manifest.items_through <= manifest.count
+                && manifest.edges_through <= manifest.count
+                && (manifest.edges_through == 0 || manifest.items_through == manifest.count),
             "invalid fixture progress",
         )?;
         let mut map_options = OpenOptions::new();
@@ -246,15 +413,33 @@ impl Fixture {
         )?;
         if manifest.complete {
             require(
-                map.metadata()?.len() == manifest.count * 36,
-                "identity map length differs",
+                manifest.items_through == manifest.count
+                    && manifest.edges_through == manifest.count
+                    && map.metadata()?.len() == manifest.count * 36
+                    && manifest.identity_blake3.is_some()
+                    && manifest.scope_finalized,
+                "invalid complete fixture",
             )?;
         }
-        Ok(Self {
+        let fixture = Self {
             manifest,
             root: options.root.clone(),
             map: Some(map),
-        })
+        };
+        if fixture.manifest.complete {
+            require(
+                fixture.identity_hash()? == *fixture.manifest.identity_blake3.as_ref().unwrap(),
+                "identity map fingerprint differs",
+            )?;
+        }
+        Ok(fixture)
+    }
+
+    pub fn salt(&self) -> u64 {
+        salt(&self.manifest.seed)
+    }
+    pub fn root(&self) -> &std::path::Path {
+        &self.root
     }
 
     pub fn id(&mut self, index: u64) -> Result<String> {
@@ -267,8 +452,41 @@ impl Fixture {
         let mut bytes = [0; 36];
         map.read_exact(&mut bytes)?;
         let id = String::from_utf8(bytes.to_vec())?;
-        uuid::Uuid::parse_str(&id)?;
+        require(
+            uuid::Uuid::parse_str(&id)?.hyphenated().to_string() == id,
+            "noncanonical map UUID",
+        )?;
         Ok(id)
+    }
+
+    /// Sequential source-map access for the oracle; it does not inspect a database.
+    pub fn identities(&self) -> Result<impl Iterator<Item = Result<(u64, String)>> + use<>> {
+        let mut reader = BufReader::new(File::open(self.root.join("identities.bin"))?);
+        let count = self.manifest.count;
+        Ok((0..count).map(move |index| {
+            let mut bytes = [0; 36];
+            reader.read_exact(&mut bytes)?;
+            let id = String::from_utf8(bytes.to_vec())?;
+            require(
+                uuid::Uuid::parse_str(&id)?.hyphenated().to_string() == id,
+                "noncanonical map UUID",
+            )?;
+            Ok((index, id))
+        }))
+    }
+
+    fn identity_hash(&self) -> Result<String> {
+        let mut file = BufReader::new(File::open(self.root.join("identities.bin"))?);
+        let mut digest = blake3::Hasher::new();
+        let mut buffer = [0; 65536];
+        loop {
+            let n = file.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            digest.update(&buffer[..n]);
+        }
+        Ok(digest.finalize().to_hex().to_string())
     }
 
     fn save(&self) -> Result<()> {
@@ -284,29 +502,58 @@ impl Fixture {
     pub fn work_count(&self) -> u64 {
         self.manifest.count - WORK_START
     }
+
     pub fn edge_count(&self) -> u64 {
-        FOLDERS + self.work_count() * 4
+        let salt = self.salt();
+        (0..self.manifest.count)
+            .map(|index| {
+                let directory = directory_parents(index).len() as u64;
+                if index < WORK_START {
+                    directory
+                } else {
+                    let work = index - WORK_START;
+                    directory + authors(work, salt).len() as u64 + tags(work, salt).len() as u64
+                }
+            })
+            .sum::<u64>()
+            + 3
+    }
+
+    pub fn type_memberships(&self) -> u64 {
+        let salt = self.salt();
+        let item_types = (0..self.manifest.count)
+            .map(|index| types(index).len() as u64)
+            .sum::<u64>();
+        let assertions = (0..self.work_count())
+            .map(|work| (authors(work, salt).len() + tags(work, salt).len()) as u64)
+            .sum::<u64>();
+        // Tombstones retain their owner-scoped type projections.
+        item_types + assertions + self.manifest.schema_ids.len() as u64 + types(0).len() as u64
     }
 
     pub fn expected(&self) -> Value {
-        json!({"active_business_items": self.manifest.count,
-            "schema_items": self.manifest.schema_ids.len(),
+        json!({"active_business_items": self.manifest.count, "schema_items": self.manifest.schema_ids.len(),
             "active_items": self.manifest.count + self.manifest.schema_ids.len() as u64, "active_edges": self.edge_count(),
             "folders": FOLDERS + 1, "authors": AUTHORS, "tags": TAGS, "works": self.work_count(),
-            "business_item_type_memberships": self.manifest.count + 2 * (FOLDERS + 1) + AUTHORS + TAGS + self.work_count() * 2,
-            "edge_type_memberships": self.work_count() * 3,
-            "top_level_item_properties_at_seed": WORK_START * 2 + self.work_count() * 8,
-            "loro_text_properties_at_seed": self.work_count().div_ceil(100),
-            "mapping_bytes": self.manifest.count * 36,
-            "content_kind": "metadata", "cas_bytes": 0,
-            "schema_contract": "registered author/work/tag/assertion types, unsigned ordinal/rating/published, unsigned-many tag_ordinals, Many authored/tagged with typed endpoints; schema writes and validation included in seed",
-            "tag_query_contract": "author relation + indexed tag_ordinals array; real tagged edges are independently audited; this is not an arbitrary graph-join benchmark"})
+            "chain_hops": CHAIN_END, "loro_text_properties_at_seed": self.work_count().div_ceil(100),
+            "scope_witnesses": {"deleted_items": 1, "deleted_edges": 1,
+                "alive_edges_to_deleted_endpoints": 2, "wrong_relation_bridges": 1,
+                "physical_item_records": self.manifest.count + self.manifest.schema_ids.len() as u64 + 1,
+                "physical_edge_records": self.edge_count() + 1},
+            "mapping_bytes": self.manifest.count * 36, "content_kind": "metadata", "cas_bytes": 0,
+            "query_contract": "One SQL scope + Item filters + real authored/tagged All/None evidence + order/cursor; no tag_ordinals proxy",
+            "source_geometry": "96-hop chain and back-edge 96->48; root->large->94 wide folders; small sparse subtree; parallel and multiple-parent edges; nonmatching folder intermediates",
+            "source_distribution": "hot/sparse authors; tag 0 all works, tag 1 three quarters, tag 2 exclusions, 253 sparse tags; deliberate same-edge role/source/confirmed counterexamples",
+            "time_contract": "epoch-ms i64, ties, signed extremes, >2^53 exact values, multi-value minimum, missing/null/string/u64::MAX last"})
     }
 
     pub async fn state(&self, store: &Store) -> Result<ItemSpaceState> {
         let state = store.item_state(&space()).await?;
         require(
-            !self.manifest.schema_ids.is_empty()
+            self.manifest.schema_ids.len() == schema_groups()?.len()
+                && self.manifest.scope_finalized
+                && self.manifest.scope_items.len() == 1
+                && self.manifest.scope_edges.len() == 4
                 && state.item_count == self.manifest.count + self.manifest.schema_ids.len() as u64
                 && state.edge_count == self.edge_count()
                 && state.pending == 0,
@@ -343,170 +590,384 @@ impl Fixture {
         })
     }
 
-    pub async fn seed(&mut self, store: &Store) -> Result<Value> {
-        let started = Instant::now();
-        let mut mutation_ms = 0.0;
-        let mut new_batches = 0;
-        let mut duplicate_batches = 0;
-        let definitions = schema_mutations()?;
-        let schema_count = definitions
-            .iter()
-            .filter(|mutation| matches!(mutation, ItemMutation::Create { .. }))
-            .count();
-        if self.manifest.schema_ids.is_empty() {
-            let before = Instant::now();
-            let result = store
-                .item_mutate(&space(), "metadata-v2-schema", None, &definitions)
-                .await?;
-            mutation_ms += millis(before);
-            require(
-                result.receipt.durable
-                    && result.receipt.applied
-                    && result.created_items.len() == schema_count,
-                "fixture schema did not durably apply",
-            )?;
-            if result.receipt.duplicate {
-                duplicate_batches += 1;
-            } else {
-                new_batches += 1;
-            }
-            self.manifest.schema_ids = result.created_items;
-            self.save()?;
+    fn edges(&mut self, index: u64) -> Result<Vec<ItemMutation>> {
+        let mut result = Vec::new();
+        for (slot, parent) in directory_parents(index).into_iter().enumerate() {
+            result.push(self.link(
+                format!("directory-{index}-{slot}"),
+                parent,
+                index,
+                DIRECTORY_RELATION,
+                ItemProperties::new(),
+            )?);
         }
-        require(
-            self.manifest.schema_ids.len() == schema_count,
-            "registered fixture schema count changed",
-        )?;
-        while self.manifest.items_through < self.manifest.count {
-            let start = self.manifest.items_through;
-            let end = (start + self.manifest.batch_size as u64).min(self.manifest.count);
-            let mutations: Vec<_> = (start..end)
-                .flat_map(|i| create(i, &self.manifest.seed))
-                .collect();
-            let before = Instant::now();
-            let result = store
-                .item_mutate(
-                    &space(),
-                    &format!("metadata-v1-items-{start}"),
-                    None,
-                    &mutations,
-                )
-                .await?;
-            mutation_ms += millis(before);
-            require(
-                result.receipt.durable
-                    && result.receipt.applied
-                    && result.created_items.len() == (end - start) as usize,
-                "item batch did not durably apply",
-            )?;
-            if result.receipt.duplicate {
-                duplicate_batches += 1;
-            } else {
-                new_batches += 1;
-            }
-            let map = self.map.as_mut().ok_or("identity map closed")?;
-            map.seek(SeekFrom::Start(start * 36))?;
-            for index in start..end {
-                let id = result
-                    .created_items
-                    .get(&title(index))
-                    .ok_or("creation receipt missing identity")?;
-                require(id.len() == 36, "noncanonical item UUID")?;
-                map.write_all(id.as_bytes())?;
-            }
-            map.sync_data()?;
-            self.manifest.items_through = end;
-            self.save()?;
-        }
-        while self.manifest.edges_through < self.manifest.count {
-            let start = self.manifest.edges_through;
-            let end = (start + self.manifest.batch_size as u64).min(self.manifest.count);
-            let mut mutations = Vec::new();
-            for index in start..end {
-                if (1..AUTHOR_START).contains(&index) {
-                    mutations.push(self.link(
-                        format!("folder-{index}"),
-                        0,
-                        index,
-                        DIRECTORY_RELATION,
-                        BTreeMap::new(),
-                    )?);
-                } else if index >= WORK_START {
-                    let work = index - WORK_START;
-                    let parent = if work.is_multiple_of(2) {
-                        0
-                    } else {
-                        1 + work / 2 % FOLDERS
-                    };
-                    mutations.push(self.link(
-                        format!("work-{work}"),
-                        parent,
-                        index,
-                        DIRECTORY_RELATION,
-                        BTreeMap::new(),
-                    )?);
-                    mutations.push(self.link(
-                        format!("author-{work}"),
-                        AUTHOR_START + work % AUTHORS,
+        if index >= WORK_START {
+            let work = index - WORK_START;
+            for (slot, fact) in authors(work, self.salt()).into_iter().enumerate() {
+                result.push(
+                    self.link(
+                        format!("author-{work}-{slot}"),
+                        AUTHOR_START + fact.author,
                         index,
                         AUTHORED,
-                        BTreeMap::from([
-                            ("role".into(), json!("creator")),
-                            ("source".into(), json!("fixture")),
+                        [
+                            ("role".into(), json!(fact.role)),
+                            ("source".into(), json!(fact.source)),
+                            ("confirmed".into(), json!(fact.confirmed)),
+                        ]
+                        .into(),
+                    )?,
+                );
+            }
+            for (slot, tag) in tags(work, self.salt()).into_iter().enumerate() {
+                result.push(
+                    self.link(
+                        format!("tag-{work}-{slot}"),
+                        index,
+                        TAG_START + tag,
+                        TAGGED,
+                        [
+                            ("source".into(), json!("primary")),
                             ("confirmed".into(), json!(true)),
-                        ]),
-                    )?);
-                    for (slot, tag) in tags(work).into_iter().enumerate() {
-                        mutations.push(self.link(
-                            format!("tag-{work}-{slot}"),
-                            index,
-                            TAG_START + tag,
-                            TAGGED,
-                            BTreeMap::from([
-                                ("source".into(), json!("fixture")),
-                                ("confirmed".into(), json!(true)),
-                            ]),
-                        )?);
-                    }
-                }
+                        ]
+                        .into(),
+                    )?,
+                );
             }
-            if !mutations.is_empty() {
-                let before = Instant::now();
-                let result = store
-                    .item_mutate(
-                        &space(),
-                        &format!("metadata-v1-edges-{start}"),
-                        None,
-                        &mutations,
-                    )
-                    .await?;
-                mutation_ms += millis(before);
-                require(
-                    result.receipt.durable
-                        && result.receipt.applied
-                        && result.created_edges.len() == mutations.len(),
-                    "edge batch did not durably apply",
-                )?;
-                if result.receipt.duplicate {
-                    duplicate_batches += 1;
-                } else {
-                    new_batches += 1;
-                }
-            }
-            self.manifest.edges_through = end;
-            self.save()?;
         }
+        Ok(result)
+    }
+
+    async fn seed_scope_witnesses(&mut self, store: &Store) -> Result<Value> {
+        let mut interval = Interval {
+            phase: "scope_witnesses".into(),
+            ..Interval::default()
+        };
+        if self.manifest.scope_items.is_empty() {
+            let started = Instant::now();
+            let root = self.id(SCOPE_ROOT)?;
+            let mut batch = Batch::new("scope-create", 0, self.manifest.batch_size)?;
+            let mut mutations = vec![ItemMutation::Create {
+                temp_id: DELETED_BRIDGE.into(),
+                kind: ItemContentKind::Metadata,
+                types: types(0),
+                title: "Deleted scope bridge".into(),
+                properties: ItemProperties::new(),
+                file: None,
+            }];
+            for (name, parent, child, relation) in [
+                (
+                    "scope-wrong-relation",
+                    ItemRef::Id(root.clone()),
+                    ItemRef::Id(self.id(WIDE_START)?),
+                    WRONG_RELATION,
+                ),
+                (
+                    "scope-deleted-node-in",
+                    ItemRef::Id(root.clone()),
+                    ItemRef::Temp(DELETED_BRIDGE.into()),
+                    DIRECTORY_RELATION,
+                ),
+                (
+                    "scope-deleted-node-out",
+                    ItemRef::Temp(DELETED_BRIDGE.into()),
+                    ItemRef::Id(self.id(WORK_START + 2)?),
+                    DIRECTORY_RELATION,
+                ),
+                (
+                    DELETED_EDGE,
+                    ItemRef::Id(root),
+                    ItemRef::Id(self.id(WORK_START + 3)?),
+                    DIRECTORY_RELATION,
+                ),
+            ] {
+                mutations.push(ItemMutation::Link {
+                    temp_id: name.into(),
+                    parent,
+                    child,
+                    relation: relation.into(),
+                    types: vec![],
+                    name: name.into(),
+                    properties: ItemProperties::new(),
+                    order: ItemOrderTarget::End,
+                });
+            }
+            require(
+                batch.push(mutations)?,
+                "scope witnesses exceed command capacity",
+            )?;
+            let (result, elapsed) = batch.apply(store).await?;
+            require(
+                result.created_items.len() == 1 && result.created_edges.len() == 4,
+                "scope witness receipt differs",
+            )?;
+            self.manifest.scope_items = result.created_items.clone();
+            self.manifest.scope_edges = result.created_edges.clone();
+            self.save()?;
+            interval.record(&batch, &result, elapsed, millis(started));
+        }
+        if !self.manifest.scope_finalized {
+            let started = Instant::now();
+            let node = self
+                .manifest
+                .scope_items
+                .get(DELETED_BRIDGE)
+                .ok_or("deleted bridge identity missing")?
+                .clone();
+            let edge = self
+                .manifest
+                .scope_edges
+                .get(DELETED_EDGE)
+                .ok_or("deleted edge identity missing")?
+                .clone();
+            let mut batch = Batch::new("scope-delete", 0, self.manifest.batch_size)?;
+            require(
+                batch.push(vec![
+                    ItemMutation::Delete {
+                        item: ItemRef::Id(node),
+                    },
+                    ItemMutation::Unlink { edge_id: edge },
+                ])?,
+                "scope deletions exceed command capacity",
+            )?;
+            let (result, elapsed) = batch.apply(store).await?;
+            self.manifest.scope_finalized = true;
+            self.save()?;
+            interval.record(&batch, &result, elapsed, millis(started));
+        }
+        Ok(interval.report())
+    }
+
+    pub async fn seed(&mut self, store: &Store) -> Result<Value> {
+        let started = Instant::now();
+        let initial_items = self.manifest.items_through;
+        let initial_edges = self.manifest.edges_through;
+        let mut intervals = Vec::new();
+        let groups = schema_groups()?;
+        let mut schema = Interval {
+            phase: "schema".into(),
+            ordinal_end: groups.len() as u64,
+            ..Interval::default()
+        };
+        while self.manifest.schema_ids.len() < groups.len() {
+            let before = Instant::now();
+            let start = self.manifest.schema_ids.len();
+            let mut end = start;
+            let mut batch = Batch::new("schema", start as u64, self.manifest.batch_size)?;
+            while end < groups.len() && batch.push(groups[end].clone())? {
+                end += 1;
+            }
+            let (result, elapsed) = batch.apply(store).await?;
+            require(
+                result.created_items.len() == end - start,
+                "schema receipt count differs",
+            )?;
+            self.manifest
+                .schema_ids
+                .extend(result.created_items.clone());
+            self.save()?;
+            schema.record(&batch, &result, elapsed, millis(before));
+        }
+        intervals.push(schema.report());
+        // A source row is an independent ordinal. The fixed 128-row source pages
+        // do not flush commands: the command budget and fixed decile barriers do.
+        for phase in ["items", "edges"] {
+            for decile in 0..10u64 {
+                let lower = self.manifest.count * decile / 10;
+                let upper = self.manifest.count * (decile + 1) / 10;
+                let mut interval = Interval {
+                    phase: phase.into(),
+                    ordinal_start: lower,
+                    ordinal_end: upper,
+                    ..Interval::default()
+                };
+                loop {
+                    let start = if phase == "items" {
+                        self.manifest.items_through
+                    } else {
+                        self.manifest.edges_through
+                    };
+                    if start >= upper {
+                        break;
+                    }
+                    let before = Instant::now();
+                    let mut end = start;
+                    let mut batch = Batch::new(phase, start, self.manifest.batch_size)?;
+                    while end < upper {
+                        let source_page_end = ((end / 128 + 1) * 128).min(upper);
+                        let mut full = false;
+                        while end < source_page_end {
+                            let row = if phase == "items" {
+                                create(end, &self.manifest.seed)
+                            } else {
+                                self.edges(end)?
+                            };
+                            if !row.is_empty() && !batch.push(row)? {
+                                full = true;
+                                break;
+                            }
+                            end += 1;
+                        }
+                        if full {
+                            break;
+                        }
+                    }
+                    require(end > start, "source ordinal did not advance")?;
+                    if batch.mutations.is_empty() {
+                        self.manifest.edges_through = end;
+                        self.save()?;
+                        interval.wall_ms += millis(before);
+                        continue;
+                    }
+                    let (result, elapsed) = batch.apply(store).await?;
+                    if phase == "items" {
+                        require(
+                            result.created_items.len() == (end - start) as usize,
+                            "item receipt count differs",
+                        )?;
+                        let map = self.map.as_mut().ok_or("identity map closed")?;
+                        map.seek(SeekFrom::Start(start * 36))?;
+                        for index in start..end {
+                            let id = result
+                                .created_items
+                                .get(&temp_id(index))
+                                .ok_or("receipt missing item identity")?;
+                            require(id.len() == 36, "noncanonical item UUID")?;
+                            map.write_all(id.as_bytes())?;
+                        }
+                        map.sync_data()?;
+                        self.manifest.items_through = end;
+                    } else {
+                        require(
+                            result.created_edges.len() == batch.mutations.len(),
+                            "edge receipt count differs",
+                        )?;
+                        self.manifest.edges_through = end;
+                    }
+                    self.save()?;
+                    interval.record(&batch, &result, elapsed, millis(before));
+                }
+                intervals.push(interval.report());
+            }
+        }
+        intervals.push(self.seed_scope_witnesses(store).await?);
         let state = self.state(store).await?;
+        self.manifest.identity_blake3 = Some(self.identity_hash()?);
         self.manifest.complete = true;
         self.save()?;
-        Ok(json!({"expected": self.expected(), "state": state,
-            "new_batches": new_batches, "duplicate_batches": duplicate_batches,
-            "mutations_ms": mutation_ms, "seed_wall_ms": millis(started),
-            "resume": "fixed command payload, durable receipt, fsynced fixed-width UUID map, then atomic progress replacement"}))
+        let new_batches: u64 = intervals
+            .iter()
+            .map(|v| v["batches"].as_u64().unwrap() - v["duplicate_batches"].as_u64().unwrap())
+            .sum();
+        let duplicate_batches: u64 = intervals
+            .iter()
+            .map(|v| v["duplicate_batches"].as_u64().unwrap())
+            .sum();
+        let mutation_ms: f64 = intervals
+            .iter()
+            .map(|v| v["apply_ms"].as_f64().unwrap())
+            .sum();
+        Ok(
+            json!({"expected": self.expected(), "state": state, "new_batches": new_batches, "duplicate_batches": duplicate_batches,
+            "mutations_ms": mutation_ms, "seed_wall_ms": millis(started), "write_intervals": intervals,
+            "initial_progress": {"items": initial_items, "edges": initial_edges},
+            "continuous_fresh": initial_items == 0 && initial_edges == 0 && duplicate_batches == 0,
+            "batch_contract": {"target_actual_mutations": self.manifest.batch_size, "max_actual_mutations": MAX_ITEM_MUTATIONS,
+                "max_complete_command_bytes": MAX_ITEM_COMMAND_BYTES, "source_page_ordinals": 128,
+                "max_shard_docs": MAX_ITEM_SHARD_DOCS, "max_shard_bytes": MAX_ITEM_SHARD_BYTES, "max_assembly_bytes": MAX_ITEM_ASSEMBLY_BYTES},
+            "interval_contract": "Fixed deciles separately for entity growth and relationship growth, including early 0-10%, middle 40-60%, late 90-100%. Counts/bytes are actual command payloads. Effective rates exclude duplicate mutations; apply-rate also excludes duplicate apply time; wall-rate includes source construction, map/progress fsync. Missing resumed windows remain zero, never reconstructed as fresh measurements.",
+            "resume": "Deterministic versioned command payload/boundaries, durable receipt, fsynced ordinal UUID map, atomic progress; storage Capacity remains an error, original shard limits unchanged"}),
+        )
     }
 
     pub fn close(&mut self) -> Result<()> {
         drop(self.map.take());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_fixture_revision_rejects_pre_review_manifest_before_database_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("old-source");
+        std::fs::create_dir(&root).unwrap();
+        serde_json::to_writer(
+            File::create(root.join("fixture.json")).unwrap(),
+            &json!({"format": 3}),
+        )
+        .unwrap();
+        let options = Options {
+            phase: "seed".into(),
+            root,
+            count: 1000,
+            seed: "metadata-graph-v2".into(),
+            batch: 512,
+            samples: 1,
+            warmup: 0,
+            page_size: 2,
+            rebuild: false,
+            sync_target: None,
+            apply_timing: false,
+            full_traversal: false,
+        };
+        assert!(
+            matches!(Fixture::open(&options), Err(error) if error.to_string().contains("old fixture format rejected"))
+        );
+    }
+
+    #[test]
+    fn complete_command_budget_counts_real_mutations_and_utf8_bytes() {
+        let mut batch = Batch::new("test", 0, 512).unwrap();
+        let mut rows = 0;
+        while batch
+            .push(create(WORK_START + rows, "metadata-graph-v2"))
+            .unwrap()
+        {
+            rows += 1;
+        }
+        assert!(rows < 512);
+        assert!(batch.mutations.len() <= 512);
+        assert_eq!(
+            batch.bytes,
+            command_bytes(&batch.command, &batch.mutations).unwrap()
+        );
+        assert!(batch.bytes < MAX_ITEM_COMMAND_BYTES);
+    }
+
+    #[test]
+    fn byte_limit_flushes_before_mutation_limit_and_single_oversize_fails() {
+        let large = ItemMutation::Create {
+            temp_id: "large".into(),
+            kind: ItemContentKind::Metadata,
+            types: vec![],
+            title: "作品".into(),
+            properties: [("padding".into(), json!("x".repeat(12_000)))].into(),
+            file: None,
+        };
+        let mut batch = Batch::new("bytes", 0, 1024).unwrap();
+        let mut rows = 0;
+        while batch.push(vec![large.clone()]).unwrap() {
+            rows += 1;
+        }
+        assert!(rows > 1 && rows < 512);
+        assert!(batch.bytes <= MAX_ITEM_COMMAND_BYTES);
+        assert_eq!(
+            batch.bytes,
+            command_bytes(&batch.command, &batch.mutations).unwrap()
+        );
+        let mut empty = Batch::new("oversized", 0, 1024).unwrap();
+        let oversized = ItemMutation::Create {
+            temp_id: "oversized".into(),
+            kind: ItemContentKind::Metadata,
+            types: vec![],
+            title: String::new(),
+            properties: [("padding".into(), json!("x".repeat(MAX_ITEM_COMMAND_BYTES)))].into(),
+            file: None,
+        };
+        assert!(empty.push(vec![oversized]).is_err());
     }
 }

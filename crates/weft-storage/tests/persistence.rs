@@ -38,6 +38,9 @@ async fn assert_platform_tables_only(store: &Store) {
         "weft_item_body_update",
         "weft_item_type",
         "weft_item_property",
+        "weft_item_presence",
+        "weft_item_reference",
+        "weft_item_time",
         "weft_item_definition",
         "weft_item_schema_issue",
     ];

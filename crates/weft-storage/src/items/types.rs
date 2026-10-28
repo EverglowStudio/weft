@@ -368,6 +368,8 @@ pub enum ItemError {
     Schema,
     #[error("metadata schema constraint violated")]
     SchemaViolation,
+    #[error("metadata property has no enabled value index")]
+    PropertyNotIndexed { property: String },
     #[error("CRDT operation failed")]
     Crdt,
     #[error("database operation failed")]

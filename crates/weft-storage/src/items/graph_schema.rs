@@ -288,7 +288,7 @@ fn parse_rule(row: &definition::Model) -> Option<Rule> {
         None
     }
 }
-async fn registry(tx: &DatabaseTransaction, key: &ItemSpaceKey) -> ItemResult<Registry> {
+async fn registry(tx: &impl ConnectionTrait, key: &ItemSpaceKey) -> ItemResult<Registry> {
     let rows = db!(definition::Entity::find()
         .filter(definition::Column::AppId.eq(&key.app_id))
         .filter(definition::Column::WorkspaceId.eq(&key.workspace_id))
@@ -345,6 +345,58 @@ async fn registry(tx: &DatabaseTransaction, key: &ItemSpaceKey) -> ItemResult<Re
         }
     }
     Ok(result)
+}
+
+fn indexed_properties(reg: &Registry) -> BTreeSet<String> {
+    reg.properties
+        .iter()
+        .filter_map(|(name, selected)| {
+            (selected.active
+                && matches!(&selected.rule, Some(Rule::Property(rule)) if rule.value_index))
+            .then(|| name.clone())
+        })
+        .collect()
+}
+
+pub(super) async fn value_indexes(
+    conn: &impl ConnectionTrait,
+    key: &ItemSpaceKey,
+) -> ItemResult<BTreeSet<String>> {
+    Ok(indexed_properties(&registry(conn, key).await?))
+}
+
+/// The caller uses the same read transaction for admission and the final SELECT.
+pub(super) async fn require_value_indexes(
+    conn: &impl ConnectionTrait,
+    key: &ItemSpaceKey,
+    query: &ItemQuery,
+) -> ItemResult<()> {
+    let requested: BTreeSet<&str> = [&query.filter, &query.edge_filter]
+        .into_iter()
+        .chain(query.relations.iter().map(|relation| &relation.edge_filter))
+        .flat_map(|filter| {
+            filter
+                .properties
+                .iter()
+                .filter_map(|property| property.path.first().map(String::as_str))
+        })
+        .chain(match &query.order {
+            ItemQueryOrder::Time { path, .. } => path.first().map(String::as_str),
+            _ => None,
+        })
+        .collect();
+    if requested.is_empty() {
+        return Ok(());
+    }
+    let indexed = value_indexes(conn, key).await?;
+    for property in requested {
+        if !indexed.contains(property) {
+            return Err(ItemError::PropertyNotIndexed {
+                property: property.into(),
+            });
+        }
+    }
+    Ok(())
 }
 fn col(table: &str, name: &str) -> Expr {
     Expr::col((Alias::new(table), Alias::new(name)))
@@ -463,26 +515,28 @@ async fn property_users(
     reg: &Registry,
     reject_new: bool,
 ) -> ItemResult<()> {
-    let encoded_path = serde_json::to_string(&vec![path]).map_err(|_| ItemError::Schema)?;
     for kind in ["item", "edge"] {
         let mut after = String::new();
         loop {
             let mut q = Query::select();
             q.column((Alias::new("p"), Alias::new("owner_id")))
                 .distinct()
-                .from_as(Alias::new("weft_item_property"), Alias::new("p"));
+                .from_as(
+                    Alias::new(if reference.is_some() {
+                        "weft_item_reference"
+                    } else {
+                        "weft_item_presence"
+                    }),
+                    Alias::new("p"),
+                );
             scope(&mut q, "p", key);
             q.and_where(col("p", "owner_kind").eq(kind))
-                .and_where(col("p", "path_key").eq(graph_index::value_hash(&encoded_path)))
-                .and_where(col("p", "path").eq(&encoded_path))
+                .and_where(col("p", "property_name").eq(path))
                 .and_where(col("p", "owner_id").gt(&after))
                 .order_by((Alias::new("p"), Alias::new("owner_id")), Order::Asc)
                 .limit(MAX_ITEM_PAGE as u64);
             if let Some(reference) = reference {
-                let (kind, value) = graph_index::scalar_key(&ItemScalar::String(reference.into()))?;
-                q.and_where(col("p", "value_kind").eq(kind))
-                    .and_where(col("p", "value_hash").eq(graph_index::value_hash(&value)))
-                    .and_where(col("p", "value_data").eq(value.into_bytes()));
+                q.and_where(col("p", "target_id").eq(reference));
             }
             let rows = db!(tx.query_all(&q))?;
             if rows.is_empty() {
@@ -493,6 +547,19 @@ async fn property_users(
                 .map(|row| row.try_get::<String>("", "owner_id"))
                 .collect::<Result<Vec<_>, _>>()?;
             after = ids.last().ok_or(ItemError::Schema)?.clone();
+            if reference.is_none() {
+                let (table, field) = owner_table(kind)?;
+                let mut owners = owner_query(key, kind)?;
+                owners.and_where(col(table, field).is_in(ids.iter().map(String::as_str)));
+                let owners = owner_rows(db!(tx.query_all(&owners))?, kind)?;
+                let mut indexes = graph_index::Batch::with_policy(tx, key, indexed_properties(reg));
+                for owner in &owners {
+                    indexes
+                        .project_values(kind, &owner.id, true, &owner.properties)
+                        .await?;
+                }
+                indexes.flush().await?;
+            }
             validate_ids(
                 tx,
                 key,
@@ -659,6 +726,13 @@ pub(super) async fn rebuild(tx: &DatabaseTransaction, key: &ItemSpaceKey) -> Ite
                 break;
             };
             after = last.id.clone();
+            let mut indexes = graph_index::Batch::with_policy(tx, key, indexed_properties(&reg));
+            for owner in &owners {
+                indexes
+                    .project_values(kind, &owner.id, true, &owner.properties)
+                    .await?;
+            }
+            indexes.flush().await?;
             validate_page(tx, key, kind, &owners, &reg, IssueMode::Cleared).await?;
         }
     }

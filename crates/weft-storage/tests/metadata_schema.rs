@@ -23,8 +23,8 @@ fn create(temp: &str, types: &[&str], properties: Value) -> ItemMutation {
 fn schema(temp: &str, schema_type: &str, definition: Value) -> ItemMutation {
     create(temp, &[schema_type], json!({"definition": definition}))
 }
-fn property(name: &str, kind: &str) -> Value {
-    json!({"name": name, "value_type": kind, "cardinality": "one", "ref_types": []})
+fn property(name: &str, kind: &str, value_index: bool) -> Value {
+    json!({"name": name, "value_index": value_index, "value_type": kind, "cardinality": "one", "ref_types": []})
 }
 fn relation(name: &str, cardinality: &str) -> Value {
     json!({"name": name, "source_types": ["person"], "target_types": ["work"], "cardinality": cardinality})
@@ -87,9 +87,9 @@ async fn sync(a: &Store, b: &Store, key: &ItemSpaceKey) {
 async fn local_contract(store: &Store, key: &ItemSpaceKey) {
     let made = mutate(store, key, "seed", &[
         schema("person_type", TYPE_SCHEMA_TYPE, json!({"name": "person"})),
-        schema("score", PROPERTY_SCHEMA_TYPE, property("score", "unsigned")),
+        schema("score", PROPERTY_SCHEMA_TYPE, property("score", "unsigned", true)),
         schema("authors", RELATION_SCHEMA_TYPE, relation("authors", "one")),
-        schema("owner", PROPERTY_SCHEMA_TYPE, json!({"name": "owner", "value_type": "ref", "cardinality": "many", "ref_types": ["person"]})),
+        schema("owner", PROPERTY_SCHEMA_TYPE, json!({"name": "owner", "value_index": false, "value_type": "ref", "cardinality": "many", "ref_types": ["person"]})),
         create("person", &["person"], json!({"score": u64::MAX})),
         create("work", &["work"], json!({})),
     ]).await;
@@ -127,7 +127,11 @@ async fn local_contract(store: &Store, key: &ItemSpaceKey) {
         ("bad-one", vec![link("other", person, work, "authors")]),
         (
             "bad-rule-change",
-            vec![set(score_schema, "definition", property("score", "string"))],
+            vec![set(
+                score_schema,
+                "definition",
+                property("score", "string", true),
+            )],
         ),
         (
             "bad-rule-delete",
@@ -159,7 +163,7 @@ async fn local_contract(store: &Store, key: &ItemSpaceKey) {
             vec![schema(
                 "again",
                 PROPERTY_SCHEMA_TYPE,
-                property("score", "unsigned"),
+                property("score", "unsigned", true),
             )],
         ),
         (
@@ -167,7 +171,7 @@ async fn local_contract(store: &Store, key: &ItemSpaceKey) {
             vec![schema(
                 "bad",
                 PROPERTY_SCHEMA_TYPE,
-                json!({"name":"malformed","value_type":"integer","cardinality":"one","ref_types":[],"unknown":true}),
+                json!({"name":"malformed","value_index":false,"value_type":"integer","cardinality":"one","ref_types":[],"unknown":true}),
             )],
         ),
     ] {
@@ -194,6 +198,8 @@ async fn local_contract(store: &Store, key: &ItemSpaceKey) {
             }],
         },
         edge_filter: ItemFilter::default(),
+        relations: vec![],
+        order: ItemQueryOrder::ScopeDefault,
     };
     let first = store.item_query(key, &query, "", 10).await.unwrap();
     assert_eq!(first.entries.len(), 1);
@@ -256,7 +262,7 @@ async fn paged_raw_rebuild_contract(store: &Store, key: &ItemSpaceKey) {
         schema(
             "owner",
             PROPERTY_SCHEMA_TYPE,
-            json!({"name": "owner", "value_type": "ref", "cardinality": "many", "ref_types": ["ref-target"]}),
+            json!({"name": "owner", "value_index": false, "value_type": "ref", "cardinality": "many", "ref_types": ["ref-target"]}),
         ),
     ];
     // One more business Item than a page guarantees a later-page endpoint,
@@ -327,6 +333,8 @@ async fn paged_raw_rebuild_contract(store: &Store, key: &ItemSpaceKey) {
         },
         filter: ItemFilter::default(),
         edge_filter: ItemFilter::default(),
+        relations: vec![],
+        order: ItemQueryOrder::ScopeDefault,
     };
     assert_paged_schema_rebuild(store, key, &query, &[]).await;
 
@@ -394,6 +402,8 @@ async fn linked_endpoint_lifecycle(store: &Store, key: &ItemSpaceKey) {
         },
         filter: ItemFilter::default(),
         edge_filter: ItemFilter::default(),
+        relations: vec![],
+        order: ItemQueryOrder::ScopeDefault,
     };
     let tagged = ItemQuery {
         scope: ItemQueryScope::Parents {
@@ -402,6 +412,8 @@ async fn linked_endpoint_lifecycle(store: &Store, key: &ItemSpaceKey) {
         },
         filter: ItemFilter::default(),
         edge_filter: ItemFilter::default(),
+        relations: vec![],
+        order: ItemQueryOrder::ScopeDefault,
     };
     let before_author = store.item_query(key, &authored, "", 10).await.unwrap();
     let before_tagged = store.item_query(key, &tagged, "", 10).await.unwrap();
@@ -522,6 +534,8 @@ async fn concurrent_one_relations_preserve_both_facts_and_converge_with_issues()
         },
         filter: ItemFilter::default(),
         edge_filter: ItemFilter::default(),
+        relations: vec![],
+        order: ItemQueryOrder::ScopeDefault,
     };
     let facts = a.item_query(&key, &query, "", 10).await.unwrap();
     assert_eq!(facts.entries.len(), 2);
@@ -662,7 +676,11 @@ async fn concurrent_schema_value_and_endpoint_changes_reopen_with_identical_issu
         &key,
         "seed",
         &[
-            schema("score", PROPERTY_SCHEMA_TYPE, property("score", "integer")),
+            schema(
+                "score",
+                PROPERTY_SCHEMA_TYPE,
+                property("score", "integer", false),
+            ),
             schema(
                 "relation",
                 RELATION_SCHEMA_TYPE,
@@ -683,7 +701,7 @@ async fn concurrent_schema_value_and_endpoint_changes_reopen_with_identical_issu
             set(
                 &made.created_items["score"],
                 "definition",
-                property("score", "unsigned"),
+                property("score", "unsigned", false),
             ),
             ItemMutation::RemoveType {
                 item: ItemRef::Id(person.clone()),
@@ -752,7 +770,7 @@ async fn concurrent_duplicate_definitions_and_deleted_definitions_are_explicit()
             schema(
                 "choice",
                 PROPERTY_SCHEMA_TYPE,
-                property("choice", "unsigned"),
+                property("choice", "unsigned", false),
             ),
             create("user", &["work"], json!({"choice": 1})),
         ],
@@ -764,7 +782,11 @@ async fn concurrent_duplicate_definitions_and_deleted_definitions_are_explicit()
         "register-b",
         &[
             schema("kind", TYPE_SCHEMA_TYPE, json!({"name":"work"})),
-            schema("choice", PROPERTY_SCHEMA_TYPE, property("choice", "string")),
+            schema(
+                "choice",
+                PROPERTY_SCHEMA_TYPE,
+                property("choice", "string", false),
+            ),
             create("user", &["work"], json!({"choice": "text"})),
         ],
     )
@@ -810,7 +832,7 @@ async fn concurrent_duplicate_definitions_and_deleted_definitions_are_explicit()
         &[schema(
             "score",
             PROPERTY_SCHEMA_TYPE,
-            property("score", "unsigned"),
+            property("score", "unsigned", false),
         )],
     )
     .await;
@@ -855,7 +877,7 @@ async fn causal_schema_dependency_waits_without_disabling_validation() {
         &[schema(
             "score",
             PROPERTY_SCHEMA_TYPE,
-            property("score", "unsigned"),
+            property("score", "unsigned", false),
         )],
     )
     .await;

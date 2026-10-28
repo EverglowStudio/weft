@@ -6,7 +6,7 @@ use sea_orm::{
     sea_query::{Alias, ColumnDef, Expr, ExprTrait, Func, Index, Query, Table},
 };
 
-pub(super) const SCHEMA_VERSION: i32 = 8;
+pub(super) const SCHEMA_VERSION: i32 = 9;
 
 pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
     let mut tables = Query::select();
@@ -103,6 +103,12 @@ pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
             "weft_item",
             vec!["app_id", "workspace_id", "doc_id", "native_id"],
             true,
+        ),
+        (
+            "weft_item_title",
+            "weft_item",
+            vec!["app_id", "workspace_id", "alive", "title_sort", "item_id"],
+            false,
         ),
         (
             "weft_item_visible",

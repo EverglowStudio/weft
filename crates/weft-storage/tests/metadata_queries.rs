@@ -65,6 +65,8 @@ fn query(scope: ItemQueryScope) -> ItemQuery {
         scope,
         filter: ItemFilter::default(),
         edge_filter: ItemFilter::default(),
+        relations: vec![],
+        order: ItemQueryOrder::ScopeDefault,
     }
 }
 
@@ -180,6 +182,11 @@ async fn scalar_contract(store: &Store) {
             "a.b": 9, "a": {"b": 11}, "empty_object": {}, "empty_array": [],
         }),
     ));
+    mutations.extend(
+        ["value", "tags", "nested", "a.b", "a", "selected"]
+            .into_iter()
+            .map(item_support::indexed_property),
+    );
     let created = store
         .item_mutate(&key, "seed", None, &mutations)
         .await
@@ -312,9 +319,39 @@ async fn scalar_contract(store: &Store) {
             .item,
         item
     );
+    for name in ["empty_object", "empty_array"] {
+        let select = Query::select()
+            .column(Alias::new("property_name"))
+            .from(Alias::new("weft_item_presence"))
+            .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
+            .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
+            .and_where(Expr::col(Alias::new("owner_kind")).eq("item"))
+            .and_where(Expr::col(Alias::new("owner_id")).eq(&item.summary.id))
+            .and_where(Expr::col(Alias::new("property_name")).eq(name))
+            .to_owned();
+        let rows = store.connection().query_all(&select).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].try_get::<String>("", "property_name").unwrap(),
+            name
+        );
+    }
+    let markers = Query::select()
+        .column(Alias::new("owner_id"))
+        .from(Alias::new("weft_item_property"))
+        .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
+        .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
+        .and_where(Expr::col(Alias::new("value_kind")).is_in(["object", "array"]))
+        .to_owned();
+    assert!(
+        store
+            .connection()
+            .query_all(&markers)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     for (owner, path, kind) in [
-        (&item.summary.id, "empty_object", "object"),
-        (&item.summary.id, "empty_array", "array"),
         (&created.created_items["null"], "value", "null"),
         (&created.created_items["string-empty"], "value", "string"),
     ] {
@@ -423,6 +460,7 @@ async fn float_roundtrip_contract(url: &str) {
             "seed",
             None,
             &[
+                item_support::indexed_property("score"),
                 create("parent", ItemContentKind::Metadata, &[], json!({})),
                 create(
                     "item",
@@ -541,6 +579,7 @@ async fn invalid_queries(store: &Store, key: &ItemSpaceKey, original: &ItemQuery
 async fn relation_contract(store: &Store) {
     let key = space("relations");
     let mut mutations = vec![
+        item_support::indexed_property("rank"),
         create(
             "parent",
             ItemContentKind::Metadata,
@@ -774,7 +813,14 @@ async fn relation_contract(store: &Store) {
         store,
         &key,
         &custom_roots,
-        &["parent", "other-parent", "file", "folder", "structured"],
+        &[
+            "parent",
+            "other-parent",
+            "file",
+            "folder",
+            "structured",
+            "index-rank",
+        ],
     )
     .await;
     store
@@ -804,6 +850,7 @@ async fn relation_contract(store: &Store) {
             "file",
             "folder",
             "structured",
+            "index-rank",
         ],
     )
     .await;
@@ -858,6 +905,10 @@ async fn index_rows(store: &Store, key: &ItemSpaceKey) -> Vec<Vec<SqlValue>> {
     for (table, columns) in [
         ("weft_item_type", vec!["owner_kind", "owner_id", "type_id"]),
         (
+            "weft_item_presence",
+            vec!["owner_kind", "owner_id", "property_name"],
+        ),
+        (
             "weft_item_property",
             vec![
                 "owner_kind",
@@ -908,6 +959,7 @@ async fn projection_contract(store: &Store) {
             "seed",
             None,
             &[
+                item_support::indexed_property("tags"),
                 create(
                     "parent",
                     ItemContentKind::Metadata,
@@ -1041,6 +1093,7 @@ async fn dto_only_contract(store: &Store) {
             "seed",
             None,
             &[
+                item_support::indexed_property("find"),
                 create(
                     "parent",
                     ItemContentKind::Metadata,
@@ -1135,6 +1188,7 @@ async fn long_property_contract(store: &Store) {
             "seed",
             None,
             &[
+                item_support::indexed_property("data"),
                 create(
                     "parent",
                     ItemContentKind::Metadata,
@@ -1303,6 +1357,24 @@ async fn query_input_limits(store: &Store) {
     });
     max.filter.properties = vec![null.clone(); 64];
     max.edge_filter.properties = vec![null.clone(); 64];
+    assert_eq!(
+        store.item_query(&key, &max, "", 1).await,
+        Err(ItemError::PropertyNotIndexed {
+            property: "value".into()
+        })
+    );
+    store
+        .item_mutate(
+            &key,
+            "schema",
+            None,
+            &[
+                item_support::indexed_property("value"),
+                item_support::indexed_property("key"),
+            ],
+        )
+        .await
+        .unwrap();
     // Parsing/executing the maximum admitted conjunction also checks the SQL parameter budget.
     assert!(
         store
@@ -1376,6 +1448,11 @@ async fn query_input_limits(store: &Store) {
 async fn explain_contract(store: &Store) {
     let key = space("explain");
     let mut mutations = vec![create("source", ItemContentKind::Metadata, &[], json!({}))];
+    mutations.extend(
+        ["rank", "confirmed"]
+            .into_iter()
+            .map(item_support::indexed_property),
+    );
     for (name, rank) in [("first", 1), ("second", 2)] {
         mutations.push(create(
             name,
@@ -1455,6 +1532,11 @@ async fn explain_contract(store: &Store) {
 async fn candidate_query_contract(store: &Store) {
     let key = space("candidate-query");
     let mut mutations = vec![create("parent", ItemContentKind::Metadata, &[], json!({}))];
+    mutations.extend(
+        ["ordinal", "members", "ranks"]
+            .into_iter()
+            .map(item_support::indexed_property),
+    );
     for ordinal in 0..12 {
         let types = if ordinal % 2 == 0 {
             vec!["test:planned", "test:even"]
