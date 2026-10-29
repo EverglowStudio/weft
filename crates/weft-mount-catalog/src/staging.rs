@@ -191,6 +191,9 @@ async fn desired_current(
     desired: &crate::DesiredEntry,
 ) -> CatalogResult<crate::DesiredEntry> {
     names::normalize_name(&desired.name)?;
+    if desired.kind == crate::EntryKind::GenerationLink {
+        return crate::generation::desired_current(tx, &mount.mount_id, desired).await;
+    }
     let chain = graph::ancestors(tx, &mount.mount_id, desired.parent).await?;
     if subtree_barrier(tx, &mount.mount_id, &chain).await? {
         return Err(CatalogError::Conflict);

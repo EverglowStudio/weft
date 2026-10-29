@@ -127,6 +127,8 @@ pub(super) mod item {
         pub file_size: Option<i64>,
         pub media_type: Option<String>,
         pub projected_bytes: i64,
+        #[sea_orm(default_value = 0)]
+        pub valid_from: i64,
         #[sea_orm(column_type = "Text")]
         pub title: String,
         pub title_sort: Vec<u8>,
@@ -165,6 +167,8 @@ pub(super) mod edge {
         pub edge_sort: Vec<u8>,
         pub alive: bool,
         pub projected_bytes: i64,
+        #[sea_orm(default_value = 0)]
+        pub valid_from: i64,
         #[sea_orm(column_type = "Text")]
         pub name: String,
         #[sea_orm(column_type = "Text")]

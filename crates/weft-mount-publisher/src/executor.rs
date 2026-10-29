@@ -112,13 +112,88 @@ impl Executor {
             Ok((observation, before))
         })
         .await?;
-        let ticket = self.gate.arm(operation, callback)?;
+        let generation = if matches!(callback, PublicationCallback::Rename { .. }) {
+            let op = operation.to_owned();
+            self.repository
+                .catalog(move |catalog, mount| {
+                    use futures::FutureExt;
+                    async move {
+                        match catalog.generation_publication(&mount, &op).await {
+                            Ok(_) => Ok(true),
+                            Err(weft_mount_catalog::CatalogError::NotFound) => Ok(false),
+                            Err(error) => Err(error),
+                        }
+                    }
+                    .boxed()
+                })
+                .await?
+        } else {
+            false
+        };
+        let ticket = self.gate.arm(operation, callback.clone())?;
+        if generation {
+            use futures::FutureExt;
+            let op = operation.to_owned();
+            let issued = weft_mount_catalog::GenerationStep {
+                session_id: ticket.session_id.clone(),
+                step: ticket.step,
+                callback,
+            };
+            if let Err(error) = self
+                .repository
+                .catalog(move |catalog, mount| {
+                    async move { catalog.generation_issued(&mount, &op, &issued).await }.boxed()
+                })
+                .await
+            {
+                self.gate.seal(&ticket)?;
+                // No syscall was issued; still release the armed step.
+                let drained = self.gate.drain(&ticket).await.map(|_| ());
+                return Error::combine(Err(error), drained);
+            }
+        }
         // Neither Owner, SQL nor an admission mutex is held here. Keep the
         // blocking task owned until the actual filesystem call returns.
-        let called = native::blocking(move || call.run()).await;
+        let (called, timing) = if generation {
+            match native::blocking(move || {
+                let started = generation_time()?;
+                let result = call.run();
+                let returned = generation_time()?;
+                Ok((result, started, returned))
+            })
+            .await
+            {
+                Ok((result, started, returned)) => (result, Some((started, returned))),
+                Err(error) => (Err(error), None),
+            }
+        } else {
+            (native::blocking(move || call.run()).await, None)
+        };
         self.gate.seal(&ticket)?;
         let callbacks = self.gate.drain(&ticket).await;
+        let drained = if generation {
+            Some(generation_time()?)
+        } else {
+            None
+        };
         let disposition = joined_step(called, callbacks)?;
+        if let Some((started, returned)) = timing {
+            use futures::FutureExt;
+            let op = operation.to_owned();
+            let execution = weft_mount_catalog::GenerationExecution {
+                session_id: ticket.session_id.clone(),
+                step: ticket.step,
+                syscall_started_ns: started,
+                syscall_returned_ns: returned,
+                callbacks_drained_ns: drained.ok_or(Error::ReconciliationRequired)?,
+            };
+            self.repository
+                .catalog(move |catalog, mount| {
+                    async move { catalog.generation_executed(&mount, &op, &execution).await }
+                        .boxed()
+                })
+                .await?;
+        }
         if let Disposition::Rejected(reason) = disposition {
             let unchanged = native::blocking(move || {
                 let after = observation.observe()?;
@@ -530,6 +605,25 @@ impl Executor {
         Ok(true)
     }
 
+    /// Discovery has issued no intent. A normal native namespace mutation may
+    /// retire the planner's sample before or during stat; rediscover that row.
+    /// Publication verification below still requires its exact durable identity.
+    pub(crate) async fn inspect_namespace(&self, entry: Entry) -> Result<bool> {
+        if self.repository.entry(entry.occurrence_id).await? != entry {
+            return Ok(false);
+        }
+        let checked = self.verify_entry(entry.clone()).await;
+        match &checked {
+            Ok(()) | Err(Error::ReconciliationRequired) => {}
+            // A changed sample cannot acknowledge an unrelated I/O/SQL failure.
+            Err(_) => return checked.map(|()| true),
+        }
+        if self.repository.entry(entry.occurrence_id).await? != entry {
+            return Ok(false);
+        }
+        checked.map(|()| true)
+    }
+
     pub(crate) async fn verify_entry(&self, entry: Entry) -> Result<()> {
         let directory = self.directory(entry.parent).await?;
         native::blocking(move || {
@@ -766,3 +860,13 @@ fn joined_step(called: Result<()>, callbacks: Result<Disposition>) -> Result<Dis
 #[cfg(test)]
 #[path = "executor_tests.rs"]
 mod tests;
+
+fn generation_time() -> Result<u64> {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| Error::Invalid("publication clock"))?
+            .as_nanos(),
+    )
+    .map_err(|_| Error::Invalid("publication clock overflow"))
+}

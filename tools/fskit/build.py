@@ -7,11 +7,13 @@ import json
 import os
 from pathlib import Path
 import platform
+import plistlib
 import shutil
 import sys
 
-from common import (APPLE, EXT, MODULE, ROOT, command, digest, fresh_directory,
-                    hashes, read_json, require, write_json)
+from common import (APPLE, DEFAULT_IDENTITY, EXT, MODULE, ROOT, PackageIdentity,
+                    bundle_info, command, digest, fresh_directory, hashes,
+                    read_json, require, verify_bundle_info, write_json)
 
 BRIDGE = ROOT / "crates/weft-mount-bridge/Cargo.toml"
 GENERATOR = ROOT / "tools/weft-bindgen/Cargo.toml"
@@ -110,6 +112,7 @@ def bindings(args, env):
 
 
 def bundle(args, env):
+    identity = PackageIdentity(args.app_id, args.filesystem_type, args.app_name, args.display_name)
     bindings_dir = Path(args.bindings).expanduser().resolve()
     receipt = read_json(bindings_dir / "bindings.json")
     artifacts = {name: value for name, value in hashes(bindings_dir).items() if name != "bindings.json"}
@@ -117,11 +120,12 @@ def bundle(args, env):
     before = sources(env)
     require(before == receipt["sources"], "生成绑定对应源码已变化；请先重新生成")
     output = fresh_directory(args.output)
-    app = output / "WeftFiles.app"
+    app = output / identity.app_name
     extension = app / EXT
-    for path, info in ((app, "Host-Info.plist"), (extension, "Extension-Info.plist")):
+    for path, role in ((app, "Host"), (extension, "Extension")):
         (path / "Contents/MacOS").mkdir(parents=True)
-        shutil.copy2(APPLE / info, path / "Contents/Info.plist")
+        with (path / "Contents/Info.plist").open("xb") as output_info:
+            plistlib.dump(bundle_info(identity, role), output_info)
     module = output / "module"
     module.mkdir()
     sdk = command(["xcrun", "--sdk", "macosx", "--show-sdk-path"])
@@ -145,7 +149,8 @@ def bundle(args, env):
                                   *swift, module / (MODULE + ".o"), bindings_dir / "libweft_mount_bridge.a",
                                   "-o", extension / "Contents/MacOS/WeftFSKit"])
     require(before == sources(env), "打包期间源码变化；本次制品不能验收")
-    write_json(output / "bundle.json", dict(sources=before, bindings_receipt_sha256=digest(bindings_dir / "bindings.json"),
+    verify_bundle_info(app, identity)
+    write_json(output / "bundle.json", dict(identity=identity.receipt(), sources=before, bindings_receipt_sha256=digest(bindings_dir / "bindings.json"),
                                             bundle_sha256=hashes(app), sdk=sdk, sdk_version=sdk_version,
                                             xcode=command(["xcodebuild", "-version"]),
                                             swift=command(["xcrun", "swiftc", "--version"]),
@@ -159,6 +164,10 @@ def main():
     parser.add_argument("--target-dir", required=True, help="已存在的中央 Cargo 共享缓存目录")
     parser.add_argument("--output", required=True, help="当前源码树 .artifacts 内尚不存在的输出目录")
     parser.add_argument("--bindings", help="bundle 使用的正式 bindings 输出目录")
+    parser.add_argument("--app-id", default=DEFAULT_IDENTITY.app_id, help="bundle 宿主标识；扩展派生为 .fs")
+    parser.add_argument("--filesystem-type", default=DEFAULT_IDENTITY.filesystem_type, help="bundle 的 FSKit type 与 URL scheme")
+    parser.add_argument("--app-name", default=DEFAULT_IDENTITY.app_name, help="bundle 输出的单个 .app 文件名")
+    parser.add_argument("--display-name", default=DEFAULT_IDENTITY.display_name, help="bundle 显示名称")
     args = parser.parse_args()
     require(args.action != "bundle" or args.bindings, "bundle 需要 --bindings")
     env = environment(args)

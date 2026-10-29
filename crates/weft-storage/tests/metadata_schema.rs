@@ -189,17 +189,19 @@ async fn local_contract(store: &Store, key: &ItemSpaceKey) {
     assert!(issues(store, key).await.is_empty());
     let query = ItemQuery {
         scope: ItemQueryScope::All,
-        filter: ItemFilter {
-            types: vec!["person".into()],
-            properties: vec![ItemPropertyFilter {
-                path: vec!["score".into()],
-                operator: ItemPropertyOperator::Eq,
-                value: ItemScalar::Unsigned(u64::MAX),
+        predicate: ItemPredicate::And {
+            predicates: vec![ItemPredicate::Filter {
+                filter: ItemFilter {
+                    types: vec!["person".into()],
+                    properties: vec![ItemPropertyFilter {
+                        path: vec!["score".into()],
+                        operator: ItemPropertyOperator::Eq,
+                        value: ItemScalar::Unsigned(u64::MAX),
+                    }],
+                },
             }],
         },
-        edge_filter: ItemFilter::default(),
-        relations: vec![],
-        order: ItemQueryOrder::ScopeDefault,
+        order: vec![],
     };
     let first = store.item_query(key, &query, "", 10).await.unwrap();
     assert_eq!(first.entries.len(), 1);
@@ -331,10 +333,12 @@ async fn paged_raw_rebuild_contract(store: &Store, key: &ItemSpaceKey) {
             child: last_item.clone(),
             relation: "authors".into(),
         },
-        filter: ItemFilter::default(),
-        edge_filter: ItemFilter::default(),
-        relations: vec![],
-        order: ItemQueryOrder::ScopeDefault,
+        predicate: ItemPredicate::And {
+            predicates: vec![ItemPredicate::Filter {
+                filter: ItemFilter::default(),
+            }],
+        },
+        order: vec![],
     };
     assert_paged_schema_rebuild(store, key, &query, &[]).await;
 
@@ -400,20 +404,24 @@ async fn linked_endpoint_lifecycle(store: &Store, key: &ItemSpaceKey) {
             parent: person.clone(),
             relation: "authors".into(),
         },
-        filter: ItemFilter::default(),
-        edge_filter: ItemFilter::default(),
-        relations: vec![],
-        order: ItemQueryOrder::ScopeDefault,
+        predicate: ItemPredicate::And {
+            predicates: vec![ItemPredicate::Filter {
+                filter: ItemFilter::default(),
+            }],
+        },
+        order: vec![],
     };
     let tagged = ItemQuery {
         scope: ItemQueryScope::Parents {
             child: tag.clone(),
             relation: "tagged".into(),
         },
-        filter: ItemFilter::default(),
-        edge_filter: ItemFilter::default(),
-        relations: vec![],
-        order: ItemQueryOrder::ScopeDefault,
+        predicate: ItemPredicate::And {
+            predicates: vec![ItemPredicate::Filter {
+                filter: ItemFilter::default(),
+            }],
+        },
+        order: vec![],
     };
     let before_author = store.item_query(key, &authored, "", 10).await.unwrap();
     let before_tagged = store.item_query(key, &tagged, "", 10).await.unwrap();
@@ -532,10 +540,12 @@ async fn concurrent_one_relations_preserve_both_facts_and_converge_with_issues()
             parent: person.clone(),
             relation: "authors".into(),
         },
-        filter: ItemFilter::default(),
-        edge_filter: ItemFilter::default(),
-        relations: vec![],
-        order: ItemQueryOrder::ScopeDefault,
+        predicate: ItemPredicate::And {
+            predicates: vec![ItemPredicate::Filter {
+                filter: ItemFilter::default(),
+            }],
+        },
+        order: vec![],
     };
     let facts = a.item_query(&key, &query, "", 10).await.unwrap();
     assert_eq!(facts.entries.len(), 2);

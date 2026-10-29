@@ -30,12 +30,21 @@ impl Worker {
         }))
     }
 
+    #[cfg(test)]
     pub(crate) fn submit<T, F>(&self, work: F) -> Result<Task<T>>
     where
         T: Send + 'static,
         F: FnOnce() -> BoxFuture<'static, Result<T>> + Send + 'static,
     {
         self.0.syscalls.submit(work)
+    }
+
+    pub(crate) fn submit_owned<T, F>(&self, work: F) -> Result<Task<T>>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> BoxFuture<'static, CallbackCompletion<T>> + Send + 'static,
+    {
+        self.0.syscalls.submit_owned(work)
     }
 
     #[cfg(test)]

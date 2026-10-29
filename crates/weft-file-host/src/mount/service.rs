@@ -214,7 +214,11 @@ impl Inner {
         };
         if !attached {
             let mount_path = path.clone();
-            tokio::task::spawn_blocking(move || process::verify_mount(&mount_path)).await??;
+            let filesystem_type = self.options.filesystem_type.clone();
+            tokio::task::spawn_blocking(move || {
+                process::verify_mount(&mount_path, &filesystem_type)
+            })
+            .await??;
             // No catalog/snapshot/admission mutex is held over actual mounted I/O.
             let mounted = self.publisher.attach(path.clone())?.wait().await?;
             {
@@ -369,27 +373,59 @@ impl MountService for MountHost {
     }
 
     fn lookup(&self, request: wire::LookupRequest) -> MountFuture<'_, wire::Snapshot> {
-        call(self.inner.clone(), Some(request.session), move |inner| {
-            async move {
-                let file_use = inner.acquire_writeback_use().await?;
-                let mut order = inner.snapshots.lock().await;
-                let entry = inner
-                    .catalog
-                    .lookup(
-                        &inner.options.catalog.mount_id,
-                        catalog::OccurrenceId(request.parent),
-                        &request.name,
-                    )
-                    .await?;
-                let id = entry.occurrence_id.0;
-                let mut snapshot = inner
-                    .snapshot_at(id, entry.native_incarnation, &mut order, &file_use)
-                    .await?;
-                snapshot.retain_id = Some(inner.retain_item(entry)?);
-                Ok(snapshot)
-            }
-            .boxed()
-        })
+        call(
+            self.inner.clone(),
+            Some(request.target.session.clone()),
+            move |inner| {
+                async move {
+                    let file_use = inner.acquire_writeback_use().await?;
+                    let mut order = inner.snapshots.lock().await;
+                    let directory = inner.native_attributes(&request.target).await?.entry;
+                    if directory.kind != catalog::EntryKind::Directory {
+                        return Err(catalog::CatalogError::NotDirectory.into());
+                    }
+                    let entry = if request.name == "." || request.name == ".." {
+                        // Parent identity belongs to the admitted immutable
+                        // occurrence, even when its logical FileId is shared
+                        // by another generation. This does not expand a tree.
+                        inner
+                            .catalog
+                            .get(
+                                &inner.options.catalog.mount_id,
+                                if request.name == "." {
+                                    directory.occurrence_id
+                                } else {
+                                    directory.parent
+                                },
+                            )
+                            .await?
+                    } else {
+                        inner
+                            .catalog
+                            .directory_generation(
+                                &inner.options.catalog.mount_id,
+                                catalog::OccurrenceId(request.target.item.occurrence_id),
+                            )
+                            .await?;
+                        inner
+                            .catalog
+                            .lookup(
+                                &inner.options.catalog.mount_id,
+                                catalog::OccurrenceId(request.target.item.occurrence_id),
+                                &request.name,
+                            )
+                            .await?
+                    };
+                    let id = entry.occurrence_id.0;
+                    let mut snapshot = inner
+                        .snapshot_at(id, entry.native_incarnation, &mut order, &file_use)
+                        .await?;
+                    snapshot.retain_id = Some(inner.retain_item(entry)?);
+                    Ok(snapshot)
+                }
+                .boxed()
+            },
+        )
     }
 
     fn get(&self, request: wire::ItemRequest) -> MountFuture<'_, wire::Snapshot> {
@@ -407,42 +443,62 @@ impl MountService for MountHost {
     }
 
     fn page(&self, request: wire::PageRequest) -> MountFuture<'_, wire::DirectoryPage> {
-        call(self.inner.clone(), Some(request.session), move |inner| {
-            async move {
-                let file_use = inner.acquire_writeback_use().await?;
-                let mut order = inner.snapshots.lock().await;
-                let page = inner
-                    .catalog
-                    .page(
-                        &inner.options.catalog.mount_id,
-                        catalog::OccurrenceId(request.parent),
-                        &request.through,
-                        request.limit,
-                    )
-                    .await?;
-                let mut entries = Vec::with_capacity(page.entries.len());
-                // Enumeration does not retain FSItems; lookup/open own explicit leases.
-                for entry in page.entries {
-                    entries.push(
-                        inner
-                            .snapshot_at(
-                                entry.occurrence_id.0,
-                                entry.native_incarnation,
-                                &mut order,
-                                &file_use,
-                            )
-                            .await?,
-                    );
+        call(
+            self.inner.clone(),
+            Some(request.target.session.clone()),
+            move |inner| {
+                async move {
+                    let file_use = inner.acquire_writeback_use().await?;
+                    let mut order = inner.snapshots.lock().await;
+                    let generation = inner.directory_page_target(&request).await?;
+                    let page = inner
+                        .catalog
+                        .page_with_generation(
+                            &inner.options.catalog.mount_id,
+                            catalog::OccurrenceId(request.target.item.occurrence_id),
+                            &request.through,
+                            request.limit,
+                            generation.as_deref(),
+                        )
+                        .await?;
+                    let mut entries = Vec::with_capacity(page.entries.len());
+                    // Enumeration does not retain FSItems; lookup/open own explicit leases.
+                    for entry in page.entries {
+                        entries.push(
+                            inner
+                                .snapshot_at(
+                                    entry.occurrence_id.0,
+                                    entry.native_incarnation,
+                                    &mut order,
+                                    &file_use,
+                                )
+                                .await?,
+                        );
+                    }
+                    inner.wake.notify_one();
+                    Ok(wire::DirectoryPage {
+                        entries,
+                        through: page.through,
+                        has_more: page.has_more,
+                    })
                 }
-                inner.wake.notify_one();
-                Ok(wire::DirectoryPage {
-                    entries,
-                    through: page.through,
-                    has_more: page.has_more,
-                })
-            }
-            .boxed()
-        })
+                .boxed()
+            },
+        )
+    }
+
+    fn begin_directory(
+        &self,
+        request: wire::BeginDirectoryRequest,
+    ) -> MountFuture<'_, wire::DirectoryLease> {
+        call(
+            self.inner.clone(),
+            Some(request.target.session.clone()),
+            move |inner| async move { inner.begin_directory(request).await }.boxed(),
+        )
+    }
+    fn end_directory(&self, request: wire::EndDirectoryRequest) -> MountFuture<'_, ()> {
+        async move { self.inner.end_directory(request).map_err(snapshot::error) }.boxed()
     }
 
     fn readlink(&self, request: wire::ItemRequest) -> MountFuture<'_, String> {
@@ -452,7 +508,7 @@ impl MountService for MountHost {
                     .checked(&request)
                     .await?
                     .link_target
-                    .ok_or(Error::Invalid("not a cycle link"))
+                    .ok_or(Error::Invalid("not a symbolic link"))
             }
             .boxed()
         })

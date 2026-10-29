@@ -110,15 +110,29 @@ impl Publisher {
             + Send
             + 'static,
     {
+        self.submit_owned(move |state, repository, gate| {
+            async move { CallbackCompletion::ordinary(work(state, repository, gate).await) }.boxed()
+        })
+    }
+
+    fn submit_owned<T, F>(&self, work: F) -> Result<Task<T>>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(
+                &'a mut State,
+                &'a Repository,
+                &'a Gate,
+            ) -> BoxFuture<'a, CallbackCompletion<T>>
+            + Send
+            + 'static,
+    {
         let inner = self.0.clone();
-        self.0.worker.submit(move || {
+        self.0.worker.submit_owned(move || {
             async move {
-                let mut state = inner
-                    .state
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .take()
-                    .ok_or(Error::ReplyLost)?;
+                let state = inner.state.lock().unwrap_or_else(|p| p.into_inner()).take();
+                let Some(mut state) = state else {
+                    return CallbackCompletion::ordinary(Err(Error::ReplyLost));
+                };
                 let result = work(&mut state, &inner.repository, &inner.gate).await;
                 *inner.state.lock().unwrap_or_else(|p| p.into_inner()) = Some(state);
                 result
@@ -146,6 +160,66 @@ impl Publisher {
                 state.restart();
                 state.binding = Some(Binding { native });
                 Ok(session)
+            }
+            .boxed()
+        })
+    }
+
+    /// Publish one prepared immutable group through the existing syscall owner.
+    /// A dropped observer never cancels Create, rename-over, callbacks or settlement.
+    pub fn publish_generation(
+        &self,
+        request: weft_mount_catalog::GenerationSwitch,
+    ) -> Result<Task<weft_mount_catalog::GenerationPublication>> {
+        self.submit_owned(move |state, repository, gate| {
+            async move {
+                let executor = match state.executor(repository, gate) {
+                    Ok(executor) => executor,
+                    Err(error) => return CallbackCompletion::ordinary(Err(error)),
+                };
+                let publication = match repository
+                    .catalog(move |catalog, _| {
+                        async move { catalog.prepare_generation_switch(&request).await }.boxed()
+                    })
+                    .await
+                {
+                    Ok(publication) => publication,
+                    Err(error @ Error::Catalog(CatalogError::Conflict)) => {
+                        // This request has not issued a syscall. Its rejected
+                        // preparation must not poison normal publisher close.
+                        // Existing intents still belong to ordinary recovery.
+                        return CallbackCompletion {
+                            logical: Err(error),
+                            fatal: Ok(()),
+                        };
+                    }
+                    Err(error) => return CallbackCompletion::ordinary(Err(error)),
+                };
+                CallbackCompletion::ordinary(
+                    async {
+                        let operation = publication.intent.operation_id.clone();
+                        let stage = repository.staging(operation.clone()).await?;
+                        match executor.publish(stage).await? {
+                            crate::executor::Forward::Advanced(stage)
+                                if stage.phase == PublicationStagePhase::Applied => {}
+                            _ => return Err(Error::ReconciliationRequired),
+                        }
+                        let (session, step) = gate.quiescent()?;
+                        let result = repository
+                            .catalog(move |catalog, mount| {
+                                async move {
+                                    catalog
+                                        .settle_generation(&mount, &operation, &session, step)
+                                        .await
+                                }
+                                .boxed()
+                            })
+                            .await?;
+                        state.restart();
+                        Ok(result)
+                    }
+                    .await,
+                )
             }
             .boxed()
         })
@@ -358,6 +432,33 @@ async fn round_inner(
     }
     let mut executor = state.executor(repository, gate)?;
     executor.inspector = inspector.cloned();
+    let generations = repository
+        .catalog(|catalog, mount| async move { catalog.pending_generations(&mount).await }.boxed())
+        .await?;
+    for generation in generations.into_iter().take(1) {
+        let operation = generation.intent.operation_id.clone();
+        let stage = repository.staging(operation.clone()).await?;
+        match executor.publish(stage).await? {
+            crate::executor::Forward::Advanced(stage)
+                if stage.phase == PublicationStagePhase::Applied => {}
+            _ => return Err(Error::ReconciliationRequired),
+        }
+        let (session, step) = gate.quiescent()?;
+        repository
+            .catalog(move |catalog, mount| {
+                async move {
+                    catalog
+                        .settle_generation(&mount, &operation, &session, step)
+                        .await
+                        .map(|_| ())
+                }
+                .boxed()
+            })
+            .await?;
+        state.restart();
+        progress.published += 1;
+        return Ok(progress);
+    }
     while progress.scanned < MAX_WORK_PER_ROUND && progress.published < MAX_PUBLICATIONS_PER_ROUND {
         progress.scanned += 1;
         if let Some(publication) = state.publication.as_mut() {
@@ -406,8 +507,11 @@ async fn round_inner(
                         state.restart();
                         return Ok(progress);
                     }
-                } else {
-                    executor.verify_entry(entry).await?;
+                } else if !executor.inspect_namespace(entry).await? {
+                    // A local namespace callback changed this unissued sample.
+                    // No cursor advance or publication acknowledges the old row.
+                    state.restart();
+                    return Ok(progress);
                 }
             }
             Tick::Publish(intent) => match repository.prepare(intent).await {

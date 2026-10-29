@@ -21,6 +21,10 @@ impl Store {
         let tx = persistence::begin(self).await?;
         let result = async {
             let mut row = persistence::lock_space(&tx, key).await?;
+            retained_inputs::require_unretained(&tx, key).await?;
+            // Maintenance reconstructs the committed input without applying an
+            // operation or advancing its head. No retained reader can observe it.
+            let next = row.change_head;
             let peer = row.peer_id.parse().map_err(|_| ItemError::Schema)?;
             db!(edge::Entity::delete_many()
                 .filter(edge::Column::AppId.eq(&key.app_id))
@@ -113,7 +117,7 @@ impl Store {
                         {
                             return Err(ItemError::Schema);
                         }
-                        projection::project(&tx, key, &mut row, &mut candidate).await?;
+                        projection::project(&tx, key, &mut row, &mut candidate, next).await?;
                         if candidate.records != checkpoint.records {
                             return Err(ItemError::Schema);
                         }
@@ -121,7 +125,7 @@ impl Store {
                     }
                 }
             }
-            graph_schema::rebuild(&tx, key).await?;
+            graph_schema::rebuild(&tx, key, next).await?;
             persistence::save(&tx, &row).await?;
             crate::notify_changed(&tx).await.map_err(ItemError::from)?;
             Ok((persistence::state(&row)?, vec![]))

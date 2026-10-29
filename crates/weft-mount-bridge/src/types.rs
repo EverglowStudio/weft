@@ -3,6 +3,8 @@ use futures::future::BoxFuture;
 
 pub const MAX_BLOCK_BYTES: usize = 256 * 1024;
 pub const MAX_PAGE_ENTRIES: u32 = 128;
+/// A bounded product cursor (64 KiB), JSON escaping and catalog identity envelope.
+pub const MAX_DIRECTORY_CURSOR_BYTES: usize = 6 * 64 * 1024 + 4096;
 pub const MAX_XATTR_BYTES: usize = 64 * 1024;
 pub const MAX_XATTR_NAMES: usize = 128;
 pub const MAX_NATIVE_ITEMS: usize = 4096;
@@ -98,6 +100,7 @@ pub enum EntryKind {
     File,
     Directory,
     CycleLink,
+    GenerationLink,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -210,17 +213,33 @@ pub struct ReclaimRequest {
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct LookupRequest {
-    pub session: MountSession,
-    pub parent: u64,
+    pub target: ItemRequest,
     pub name: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct PageRequest {
-    pub session: MountSession,
-    pub parent: u64,
+    pub target: ItemRequest,
     pub through: String,
     pub limit: u32,
+    /// None is a single independent page; FSKit callbacks always own a lease.
+    pub lease_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct BeginDirectoryRequest {
+    pub target: ItemRequest,
+    pub lease_id: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct DirectoryLease {
+    pub lease_id: String,
+    pub generation: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct EndDirectoryRequest {
+    pub session: MountSession,
+    pub lease_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -483,6 +502,8 @@ pub trait MountService: Send + Sync + 'static {
     fn statistics(&self, session: MountSession) -> MountFuture<'_, VolumeStatistics>;
     fn lookup(&self, request: LookupRequest) -> MountFuture<'_, Snapshot>;
     fn get(&self, request: ItemRequest) -> MountFuture<'_, Snapshot>;
+    fn begin_directory(&self, request: BeginDirectoryRequest) -> MountFuture<'_, DirectoryLease>;
+    fn end_directory(&self, request: EndDirectoryRequest) -> MountFuture<'_, ()>;
     fn page(&self, request: PageRequest) -> MountFuture<'_, DirectoryPage>;
     fn readlink(&self, request: ItemRequest) -> MountFuture<'_, String>;
     fn set_attributes(&self, request: SetAttributesRequest) -> MountFuture<'_, Snapshot>;

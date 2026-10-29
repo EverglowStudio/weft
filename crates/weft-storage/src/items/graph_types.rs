@@ -144,12 +144,11 @@ pub struct ItemRelationFilter {
     pub direction: ItemRelationDirection,
     pub targets: Vec<String>,
     pub mode: ItemRelationMatch,
-    pub edge_filter: ItemFilter,
+    pub edge_predicate: ItemEdgePredicate,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ItemQueryOrder {
-    ScopeDefault,
     Title {
         direction: ItemSortDirection,
     },
@@ -161,14 +160,117 @@ pub enum ItemQueryOrder {
         seed: u64,
     },
 }
+/// Presence is independent of value indexing and includes empty containers.
+/// Null is an explicit ItemScalar::Null filter; application unknown markers
+/// are explicit scalar values, never inferred from absence or null.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemPropertyState {
+    Present,
+    Missing,
+}
+
+/// Boolean conditions on a single assertion, never on separate parallel edges.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ItemEdgePredicate {
+    And {
+        predicates: Vec<Self>,
+    },
+    Or {
+        predicates: Vec<Self>,
+    },
+    Not {
+        predicate: Box<Self>,
+    },
+    Filter {
+        filter: ItemFilter,
+    },
+    PropertyState {
+        property: String,
+        state: ItemPropertyState,
+    },
+}
+impl Default for ItemEdgePredicate {
+    fn default() -> Self {
+        Self::And { predicates: vec![] }
+    }
+}
+impl From<ItemFilter> for ItemEdgePredicate {
+    fn from(filter: ItemFilter) -> Self {
+        Self::Filter { filter }
+    }
+}
+
+/// Bounded declarative matching, compiled directly into the production SQL.
+/// And([]) is true, Or([]) and Ids([]) are false. Not is a set complement.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ItemPredicate {
+    And {
+        predicates: Vec<Self>,
+    },
+    Or {
+        predicates: Vec<Self>,
+    },
+    Not {
+        predicate: Box<Self>,
+    },
+    Filter {
+        filter: ItemFilter,
+    },
+    Ids {
+        ids: Vec<String>,
+    },
+    PropertyState {
+        property: String,
+        state: ItemPropertyState,
+    },
+    /// Node membership only, without inheriting ordering or assertion identity.
+    Scope {
+        scope: ItemQueryScope,
+    },
+    /// The selected assertion in a top-level Children/Parents result.
+    /// Invalid in node scopes or inside an Exists target predicate.
+    ScopeEdge {
+        predicate: ItemEdgePredicate,
+    },
+    /// ANY/ALL/NONE over a bounded explicit target set.
+    Relation {
+        filter: ItemRelationFilter,
+    },
+    /// One explicit relation step; every edge and endpoint must be alive.
+    Exists {
+        relation: String,
+        direction: ItemRelationDirection,
+        edge_predicate: ItemEdgePredicate,
+        target_predicate: Box<Self>,
+    },
+}
+impl Default for ItemPredicate {
+    fn default() -> Self {
+        Self::And { predicates: vec![] }
+    }
+}
+impl From<ItemFilter> for ItemPredicate {
+    fn from(filter: ItemFilter) -> Self {
+        Self::Filter { filter }
+    }
+}
+impl From<ItemRelationFilter> for ItemPredicate {
+    fn from(filter: ItemRelationFilter) -> Self {
+        Self::Relation { filter }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ItemQuery {
     pub scope: ItemQueryScope,
-    pub filter: ItemFilter,
-    pub edge_filter: ItemFilter,
-    pub relations: Vec<ItemRelationFilter>,
-    pub order: ItemQueryOrder,
+    pub predicate: ItemPredicate,
+    /// Empty means scope default; otherwise up to four distinct ordered keys.
+    /// Explicit keys currently apply to node scopes only.
+    pub order: Vec<ItemQueryOrder>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -66,9 +66,15 @@ async fn empty_text_layout_contract(url: &str) {
             .is_empty()
     );
     let columns = property_column_types(store.connection()).await;
-    assert_eq!(columns.len(), 11);
+    assert_eq!(columns.len(), 12);
     for (column, data_type) in &columns {
-        let expected = if matches!(
+        let expected = if column == "valid_from" {
+            if store.connection().get_database_backend() == DbBackend::Sqlite {
+                "integer"
+            } else {
+                "bigint"
+            }
+        } else if matches!(
             column.as_str(),
             "entry_id" | "path_key" | "value_key" | "value_hash" | "value_data"
         ) {
@@ -389,10 +395,10 @@ async fn batched_item_and_edge_indexes_are_complete_before_returning() {
             let query = if kind == "item" {
                 ItemQuery {
                     scope: ItemQueryScope::All,
-                    filter,
-                    edge_filter: ItemFilter::default(),
-                    relations: vec![],
-                    order: ItemQueryOrder::ScopeDefault,
+                    predicate: ItemPredicate::And {
+                        predicates: vec![ItemPredicate::Filter { filter }],
+                    },
+                    order: vec![],
                 }
             } else {
                 ItemQuery {
@@ -400,10 +406,10 @@ async fn batched_item_and_edge_indexes_are_complete_before_returning() {
                         parent: made.created_items["parent"].clone(),
                         relation: "test:batch".into(),
                     },
-                    filter: ItemFilter::default(),
-                    edge_filter: filter,
-                    relations: vec![],
-                    order: ItemQueryOrder::ScopeDefault,
+                    predicate: ItemPredicate::ScopeEdge {
+                        predicate: filter.into(),
+                    },
+                    order: vec![],
                 }
             };
             let mut after = String::new();

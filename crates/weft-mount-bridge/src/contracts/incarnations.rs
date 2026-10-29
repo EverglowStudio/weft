@@ -571,9 +571,35 @@ fn nonzero_incarnations_and_paired_over_operands_are_required() {
     let mut snapshot = snapshot(50, 51, 20);
     snapshot.native_incarnation = 0;
     assert!(snapshot.validate().is_err());
-    snapshot.entry.kind = EntryKind::Directory;
     snapshot.native_incarnation = 71;
+    assert!(snapshot.validate().is_ok());
+
+    // Lazy generations keep the logical DirectoryKey's FileId while assigning
+    // a fresh native incarnation. Both identifiers must still be nonzero.
+    snapshot.entry.kind = EntryKind::Directory;
+    snapshot.native_incarnation = 0;
     assert!(snapshot.validate().is_err());
+    snapshot.native_incarnation = 71;
+    assert!(snapshot.validate().is_ok());
     snapshot.native_incarnation = 50;
     assert!(snapshot.validate().is_ok());
+
+    // Links retain their original identity rule; allowing independent file
+    // and directory incarnations must not widen either link kind's contract.
+    for (kind, target) in [
+        (EntryKind::CycleLink, ".."),
+        (
+            EntryKind::GenerationLink,
+            ".weft-publish-generation-00000000-0000-0000-0000-000000000001",
+        ),
+    ] {
+        snapshot.entry.link_target = Some(target.into());
+        snapshot.entry.kind = kind;
+        snapshot.native_incarnation = 0;
+        assert!(snapshot.validate().is_err());
+        snapshot.native_incarnation = 71;
+        assert!(snapshot.validate().is_err());
+        snapshot.native_incarnation = 50;
+        assert!(snapshot.validate().is_ok());
+    }
 }

@@ -1,14 +1,22 @@
 //! Protobuf conversion stays in Rust; hosts only transport bytes.
 use super::*;
 mod body;
+mod date;
 mod discovery;
 mod graph;
 mod organization;
+mod property_reads;
+mod selection;
+mod source_path;
 pub use body::*;
+pub use date::*;
 pub use discovery::*;
 pub use graph::*;
 pub use organization::*;
+pub use property_reads::*;
+pub use selection::*;
 use serde::{Serialize, de::DeserializeOwned};
+pub use source_path::*;
 
 impl TryFrom<LocalFileState> for pb::LocalFileState {
     type Error = ConnectError;

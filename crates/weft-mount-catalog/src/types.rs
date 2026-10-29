@@ -43,6 +43,8 @@ pub enum EntryKind {
     Directory,
     File,
     CycleLink,
+    /// A publisher-only link to a prepared immutable root in this mount.
+    GenerationLink,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

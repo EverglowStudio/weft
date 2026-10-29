@@ -1,6 +1,13 @@
 //! The query/index contract runs unchanged on SQLite and an isolated real PostgreSQL store.
 #![cfg(not(target_arch = "wasm32"))]
 
+mod item_query_support;
+use item_query_support::*;
+#[path = "metadata_query_index/bounded_reach.rs"]
+mod bounded_reach;
+#[path = "metadata_query_index/composition.rs"]
+mod composition;
+
 use md5::{Digest, Md5};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -16,10 +23,12 @@ fn space(name: &str) -> ItemSpaceKey {
 fn query(scope: ItemQueryScope) -> ItemQuery {
     ItemQuery {
         scope,
-        filter: ItemFilter::default(),
-        edge_filter: ItemFilter::default(),
-        relations: vec![],
-        order: ItemQueryOrder::ScopeDefault,
+        predicate: ItemPredicate::And {
+            predicates: vec![ItemPredicate::Filter {
+                filter: ItemFilter::default(),
+            }],
+        },
+        order: vec![],
     }
 }
 
@@ -77,7 +86,7 @@ fn clause(
         direction,
         targets,
         mode,
-        edge_filter: ItemFilter::default(),
+        edge_predicate: ItemEdgePredicate::default(),
     }
 }
 
@@ -341,12 +350,11 @@ async fn reachable_contract(store: &Store) {
                     };
                     digest(a_id).cmp(&digest(b_id))
                 }
-                _ => unreachable!(),
             };
             primary.then_with(|| a_id.cmp(b_id))
         });
         let mut ordered = scope.clone();
-        ordered.order = order;
+        ordered.order = vec![order];
         assert_eq!(
             nodes(store, &key, &ordered, &[1, 7, 128]).await,
             expected
@@ -355,8 +363,8 @@ async fn reachable_contract(store: &Store) {
                 .collect::<Vec<_>>()
         );
     }
-    scope.filter.types = vec!["leaf".into()];
-    scope.filter.properties = vec![eq(&["score"], ItemScalar::Integer(70))];
+    query_filter(&mut scope).types = vec!["leaf".into()];
+    query_filter(&mut scope).properties = vec![eq(&["score"], ItemScalar::Integer(70))];
     assert_set(store, &key, &scope, vec![made.created_items["n70"].clone()]).await;
     if let ItemQueryScope::Reachable { depth, .. } = &mut scope.scope {
         *depth = ItemQueryDepth::UpTo { hops: 64 };
@@ -425,31 +433,34 @@ async fn relation_contract(store: &Store) {
         .unwrap();
     let ids = &made.created_items;
     let mut base = query(ItemQueryScope::All);
-    base.filter.types = vec!["work".into()];
-    base.filter.properties = vec![eq(&["rating"], ItemScalar::Integer(1))];
+    query_filter(&mut base).types = vec!["work".into()];
+    query_filter(&mut base).properties = vec![eq(&["rating"], ItemScalar::Integer(1))];
     let all: Vec<_> = works.iter().map(|name| ids[*name].clone()).collect();
     assert_set(store, &key, &base, all.clone()).await;
     let mut combined = base.clone();
     let mut author = clause("authored", Incoming, vec![ids["a1"].clone()], Any);
-    author.edge_filter.types = vec!["proof".into()];
-    author.edge_filter.properties = vec![
+    relation_edge_filter(&mut author).types = vec!["proof".into()];
+    relation_edge_filter(&mut author).properties = vec![
         eq(&["role"], ItemScalar::String("main".into())),
         eq(&["confirmed"], ItemScalar::Bool(true)),
     ];
-    combined.relations = vec![
-        author,
-        clause(
-            "tagged",
-            Outgoing,
-            vec![ids["t2"].clone(), ids["t1"].clone(), ids["t1"].clone()],
-            All,
-        ),
-        clause("tagged", Outgoing, vec![ids["ban"].clone()], NoTargets),
-    ];
+    query_set_relations(
+        &mut combined,
+        vec![
+            author,
+            clause(
+                "tagged",
+                Outgoing,
+                vec![ids["t2"].clone(), ids["t1"].clone(), ids["t1"].clone()],
+                All,
+            ),
+            clause("tagged", Outgoing, vec![ids["ban"].clone()], NoTargets),
+        ],
+    );
     assert_set(store, &key, &combined, vec![ids["good"].clone()]).await;
     for mode in [Any, All, NoTargets] {
         let mut q = base.clone();
-        q.relations = vec![clause("tagged", Outgoing, vec![], mode)];
+        query_set_relations(&mut q, vec![clause("tagged", Outgoing, vec![], mode)]);
         assert_set(
             store,
             &key,
@@ -458,7 +469,7 @@ async fn relation_contract(store: &Store) {
         )
         .await;
         for target in [ids["deleted"].clone(), uuid::Uuid::new_v4().to_string()] {
-            q.relations[0].targets = vec![target];
+            query_relation(&mut q, 0).targets = vec![target];
             assert_set(
                 store,
                 &key,
@@ -473,12 +484,15 @@ async fn relation_contract(store: &Store) {
         }
     }
     let mut all_authors = base.clone();
-    all_authors.relations = vec![clause(
-        "authored",
-        Incoming,
-        vec![ids["a1"].clone(), ids["a2"].clone()],
-        All,
-    )];
+    query_set_relations(
+        &mut all_authors,
+        vec![clause(
+            "authored",
+            Incoming,
+            vec![ids["a1"].clone(), ids["a2"].clone()],
+            All,
+        )],
+    );
     assert_set(store, &key, &all_authors, vec![ids["good"].clone()]).await;
     let mut children = query(ItemQueryScope::Children {
         parent: ids["a1"].clone(),
@@ -494,9 +508,9 @@ async fn relation_contract(store: &Store) {
             .count(),
         2
     );
-    children.order = ItemQueryOrder::Title {
+    children.order = vec![ItemQueryOrder::Title {
         direction: ItemSortDirection::Asc,
-    };
+    }];
     assert_eq!(
         store.item_query(&key, &children, "", 1).await,
         Err(ItemError::InvalidPage)
@@ -506,12 +520,12 @@ async fn relation_contract(store: &Store) {
         relation: "authored".into(),
     });
     assert_eq!(pages(store, &key, &parents, &[1]).await.len(), 2);
-    parents.order = ItemQueryOrder::Shuffle { seed: 0 };
+    parents.order = vec![ItemQueryOrder::Shuffle { seed: 0 }];
     assert_eq!(
         store.item_query(&key, &parents, "", 1).await,
         Err(ItemError::InvalidPage)
     );
-    base.edge_filter.types.push("proof".into());
+    query_edge_filter(&mut base).types.push("proof".into());
     assert_eq!(
         store.item_query(&key, &base, "", 1).await,
         Err(ItemError::InvalidPage)
@@ -589,17 +603,17 @@ async fn ordering_contract(store: &Store) {
         })
         .collect();
     let mut base = query(ItemQueryScope::All);
-    base.filter.types = vec!["sort".into(), "common".into()];
-    base.filter.properties = vec![eq(&["rating"], ItemScalar::Integer(1))];
-    let mut orders = vec![ItemQueryOrder::ScopeDefault];
+    query_filter(&mut base).types = vec!["sort".into(), "common".into()];
+    query_filter(&mut base).properties = vec![eq(&["rating"], ItemScalar::Integer(1))];
+    let mut orders = vec![None];
     for direction in [ItemSortDirection::Asc, ItemSortDirection::Desc] {
-        orders.push(ItemQueryOrder::Title { direction });
-        orders.push(ItemQueryOrder::Time {
+        orders.push(Some(ItemQueryOrder::Title { direction }));
+        orders.push(Some(ItemQueryOrder::Time {
             path: vec!["when".into(), "at".into()],
             direction,
-        });
+        }));
     }
-    orders.extend([0, 1, u64::MAX, 100_000_001].map(|seed| ItemQueryOrder::Shuffle { seed }));
+    orders.extend([0, 1, u64::MAX, 100_000_001].map(|seed| Some(ItemQueryOrder::Shuffle { seed })));
     for order in orders {
         let mut expected = source.clone();
         expected.sort_by(|a, b| {
@@ -611,19 +625,19 @@ async fn ordering_contract(store: &Store) {
                 }
             };
             let primary = match &order {
-                ItemQueryOrder::ScopeDefault => std::cmp::Ordering::Equal,
-                ItemQueryOrder::Title { direction: sort } => {
+                None => std::cmp::Ordering::Equal,
+                Some(ItemQueryOrder::Title { direction: sort }) => {
                     direction(a.1.as_bytes().cmp(b.1.as_bytes()), *sort)
                 }
-                ItemQueryOrder::Time {
+                Some(ItemQueryOrder::Time {
                     direction: sort, ..
-                } => match (a.2, b.2) {
+                }) => match (a.2, b.2) {
                     (None, None) => std::cmp::Ordering::Equal,
                     (None, Some(_)) => std::cmp::Ordering::Greater,
                     (Some(_), None) => std::cmp::Ordering::Less,
                     (Some(a), Some(b)) => direction(a.cmp(&b), *sort),
                 },
-                ItemQueryOrder::Shuffle { seed } => {
+                Some(ItemQueryOrder::Shuffle { seed }) => {
                     // Independent from the SQL function, query builder and stored projections.
                     let digest = |id: &str| {
                         Md5::digest(format!("weft-item-shuffle-v1:{seed:016x}:{id}")).to_vec()
@@ -635,7 +649,7 @@ async fn ordering_contract(store: &Store) {
         });
         let expected: Vec<_> = expected.into_iter().map(|row| row.0).collect();
         let mut q = base.clone();
-        q.order = order;
+        q.order = order.into_iter().collect();
         assert_eq!(
             nodes(store, &key, &q, &[1, 2, 128]).await,
             expected,
@@ -679,9 +693,9 @@ async fn ordering_contract(store: &Store) {
         )
         .await
         .unwrap();
-    base.order = ItemQueryOrder::Title {
+    base.order = vec![ItemQueryOrder::Title {
         direction: ItemSortDirection::Asc,
-    };
+    }];
     let page = store.item_query(&key, &base, "", 128).await.unwrap();
     assert!(page.through.len() <= 4096);
     assert_eq!(
@@ -737,8 +751,8 @@ async fn cursor_and_admission_contract(store: &Store) {
         .await
         .unwrap();
     let mut q = query(ItemQueryScope::All);
-    q.filter.types = vec!["node".into(), "other".into(), "node".into()];
-    q.filter.properties = vec![
+    query_filter(&mut q).types = vec!["node".into(), "other".into(), "node".into()];
+    query_filter(&mut q).properties = vec![
         eq(&["rating"], ItemScalar::Unsigned(1)),
         eq(&["rating"], ItemScalar::Integer(1)),
     ];
@@ -750,19 +764,23 @@ async fn cursor_and_admission_contract(store: &Store) {
         vec![target2.clone(), target1.clone(), target1.clone()],
         NoTargets,
     );
-    evidence.edge_filter.properties = vec![eq(&["role"], ItemScalar::String("main".into()))];
-    q.relations = vec![
-        evidence.clone(),
-        clause("another", Incoming, vec![], NoTargets),
-        evidence,
-    ];
+    relation_edge_filter(&mut evidence).properties =
+        vec![eq(&["role"], ItemScalar::String("main".into()))];
+    query_set_relations(
+        &mut q,
+        vec![
+            evidence.clone(),
+            clause("another", Incoming, vec![], NoTargets),
+            evidence,
+        ],
+    );
     let first = store.item_query(&key, &q, "", 1).await.unwrap();
     let mut normalized = q.clone();
-    normalized.filter.types = vec!["other".into(), "node".into()];
-    normalized.filter.properties = vec![eq(&["rating"], ItemScalar::Integer(1))];
-    normalized.relations.pop();
-    normalized.relations[0].targets = vec![target1, target2];
-    normalized.relations.reverse();
+    query_filter(&mut normalized).types = vec!["other".into(), "node".into()];
+    query_filter(&mut normalized).properties = vec![eq(&["rating"], ItemScalar::Integer(1))];
+    query_pop_relation(&mut normalized);
+    query_relation(&mut normalized, 0).targets = vec![target1, target2];
+    query_reverse_relations(&mut normalized);
     let remaining = store
         .item_query(&key, &normalized, &first.through, 128)
         .await
@@ -776,32 +794,33 @@ async fn cursor_and_admission_contract(store: &Store) {
     );
     let mut changed = vec![];
     let mut value = q.clone();
-    value.filter.types = vec!["node".into()];
+    query_filter(&mut value).types = vec!["node".into()];
     changed.push(value);
     let mut value = q.clone();
-    value.filter.properties[0].value = ItemScalar::Integer(2);
+    query_filter(&mut value).properties[0].value = ItemScalar::Integer(2);
     changed.push(value);
     let mut value = q.clone();
-    value.relations[0].mode = Any;
+    query_relation(&mut value, 0).mode = Any;
     changed.push(value);
     let mut value = q.clone();
-    value.relations[0].direction = Incoming;
+    query_relation(&mut value, 0).direction = Incoming;
     changed.push(value);
     let mut value = q.clone();
-    value.relations[0].relation = "other".into();
+    query_relation(&mut value, 0).relation = "other".into();
     changed.push(value);
     let mut value = q.clone();
-    value.relations[0]
+    query_relation(&mut value, 0)
         .targets
         .push(uuid::Uuid::new_v4().to_string());
     changed.push(value);
     let mut value = q.clone();
-    value.relations[0].edge_filter.properties[0].value = ItemScalar::String("backup".into());
+    relation_edge_filter(query_relation(&mut value, 0)).properties[0].value =
+        ItemScalar::String("backup".into());
     changed.push(value);
     let mut value = q.clone();
-    value.order = ItemQueryOrder::Title {
+    value.order = vec![ItemQueryOrder::Title {
         direction: ItemSortDirection::Asc,
-    };
+    }];
     changed.push(value);
     let mut value = q.clone();
     value.scope = ItemQueryScope::Roots {
@@ -831,9 +850,9 @@ async fn cursor_and_admission_contract(store: &Store) {
         Err(ItemError::InvalidPage)
     );
     let mut shuffled = q.clone();
-    shuffled.order = ItemQueryOrder::Shuffle { seed: u64::MAX };
+    shuffled.order = vec![ItemQueryOrder::Shuffle { seed: u64::MAX }];
     let anchor = store.item_query(&key, &shuffled, "", 1).await.unwrap();
-    shuffled.order = ItemQueryOrder::Shuffle { seed: u64::MAX - 1 };
+    shuffled.order = vec![ItemQueryOrder::Shuffle { seed: u64::MAX - 1 }];
     assert_eq!(
         store.item_query(&key, &shuffled, &anchor.through, 1).await,
         Err(ItemError::InvalidPage)
@@ -848,17 +867,17 @@ async fn cursor_and_admission_contract(store: &Store) {
         },
     ] {
         let mut ordered = q.clone();
-        ordered.order = order;
+        ordered.order = vec![order];
         let anchor = store.item_query(&key, &ordered, "", 1).await.unwrap();
         let mut invalid: Value = serde_json::from_str(&anchor.through).unwrap();
-        invalid["key"]["bytes"] = json!("ff");
+        invalid["keys"][0]["bytes"] = json!("ff");
         assert_eq!(
             store
                 .item_query(&key, &ordered, &invalid.to_string(), 1)
                 .await,
             Err(ItemError::InvalidPage)
         );
-        match &mut ordered.order {
+        match &mut ordered.order[0] {
             ItemQueryOrder::Title { direction } | ItemQueryOrder::Time { direction, .. } => {
                 *direction = ItemSortDirection::Desc
             }
@@ -868,7 +887,7 @@ async fn cursor_and_admission_contract(store: &Store) {
             store.item_query(&key, &ordered, &anchor.through, 1).await,
             Err(ItemError::InvalidPage)
         );
-        if let ItemQueryOrder::Time { path, direction } = &mut ordered.order {
+        if let ItemQueryOrder::Time { path, direction } = &mut ordered.order[0] {
             *direction = ItemSortDirection::Asc;
             path.push("different".into());
             assert_eq!(
@@ -926,39 +945,42 @@ async fn cursor_and_admission_contract(store: &Store) {
     }
     let mut invalid = vec![];
     let mut value = q.clone();
-    value.relations = vec![q.relations[0].clone(); 17];
+    query_set_relations(&mut value, vec![query_relation(&mut q, 0).clone(); 17]);
     invalid.push(value);
     let mut value = query(ItemQueryScope::All);
-    value.relations = vec![clause(
-        "tagged",
-        Outgoing,
-        vec![root.clone(); 129],
-        NoTargets,
-    )];
+    query_set_relations(
+        &mut value,
+        vec![clause(
+            "tagged",
+            Outgoing,
+            vec![root.clone(); 129],
+            NoTargets,
+        )],
+    );
     invalid.push(value);
     let mut value = q.clone();
-    value.filter.properties = vec![eq(&["rating"], ItemScalar::Integer(1)); 65];
+    query_filter(&mut value).properties = vec![eq(&["rating"], ItemScalar::Integer(1)); 65];
     invalid.push(value);
     let mut value = q.clone();
-    value.filter.types = vec!["node".into(); 129];
+    query_filter(&mut value).types = vec!["node".into(); 129];
     invalid.push(value);
     let mut value = q.clone();
-    value.relations[0].targets = vec!["not-a-uuid".into()];
+    query_relation(&mut value, 0).targets = vec!["not-a-uuid".into()];
     invalid.push(value);
     let mut value = q.clone();
-    value.relations[0].relation = "e\u{301}".into();
+    query_relation(&mut value, 0).relation = "e\u{301}".into();
     invalid.push(value);
     let mut value = q.clone();
-    value.filter.properties[0].path = vec![];
+    query_filter(&mut value).properties[0].path = vec![];
     invalid.push(value);
     let mut value = q.clone();
-    value.filter.properties[0].path = vec!["x".into(); 33];
+    query_filter(&mut value).properties[0].path = vec!["x".into(); 33];
     invalid.push(value);
     let mut value = q.clone();
-    value.filter.properties[0].value = ItemScalar::Float(f64::NAN);
+    query_filter(&mut value).properties[0].value = ItemScalar::Float(f64::NAN);
     invalid.push(value);
     let mut value = q.clone();
-    value.filter.properties[0].value = ItemScalar::String("x".repeat(4 * 1024 * 1024));
+    query_filter(&mut value).properties[0].value = ItemScalar::String("x".repeat(4 * 1024 * 1024));
     invalid.push(value);
     for value in invalid {
         assert_eq!(
@@ -968,37 +990,46 @@ async fn cursor_and_admission_contract(store: &Store) {
     }
     // Repetitions count before deduplication, but exactly 128 raw targets are admitted.
     let mut boundary = query(ItemQueryScope::All);
-    boundary.filter.types = vec!["node".into()];
-    boundary.relations = vec![clause(
-        "tagged",
-        Outgoing,
-        vec![root.clone(); 128],
-        NoTargets,
-    )];
+    query_filter(&mut boundary).types = vec!["node".into()];
+    query_set_relations(
+        &mut boundary,
+        vec![clause(
+            "tagged",
+            Outgoing,
+            vec![root.clone(); 128],
+            NoTargets,
+        )],
+    );
     assert_eq!(nodes(store, &key, &boundary, &[128]).await.len(), 3);
-    boundary.relations = (0..16)
-        .map(|index| {
-            clause(
-                &format!("relation-{index}"),
-                Outgoing,
-                vec![root.clone(); 8],
-                NoTargets,
-            )
-        })
-        .collect();
+    query_set_relations(
+        &mut boundary,
+        (0..16)
+            .map(|index| {
+                clause(
+                    &format!("relation-{index}"),
+                    Outgoing,
+                    vec![root.clone(); 8],
+                    NoTargets,
+                )
+            })
+            .collect(),
+    );
     assert_eq!(nodes(store, &key, &boundary, &[128]).await.len(), 3);
-    boundary.relations[0].targets.push(root.clone());
+    query_relation(&mut boundary, 0).targets.push(root.clone());
     assert_eq!(
         store.item_query(&key, &boundary, "", 1).await,
         Err(ItemError::InvalidPage)
     );
     boundary = query(ItemQueryScope::All);
-    boundary.filter.properties = vec![eq(&["rating"], ItemScalar::Integer(1)); 64];
+    query_filter(&mut boundary).properties = vec![eq(&["rating"], ItemScalar::Integer(1)); 64];
     let mut evidence = clause("tagged", Outgoing, vec![root.clone()], NoTargets);
-    evidence.edge_filter.properties = vec![eq(&["rating"], ItemScalar::Integer(1)); 64];
-    boundary.relations = vec![evidence];
+    relation_edge_filter(&mut evidence).properties =
+        vec![eq(&["rating"], ItemScalar::Integer(1)); 64];
+    query_set_relations(&mut boundary, vec![evidence]);
     assert_eq!(nodes(store, &key, &boundary, &[128]).await.len(), 3);
-    boundary.relations[0].edge_filter.types.push("proof".into());
+    relation_edge_filter(query_relation(&mut boundary, 0))
+        .types
+        .push("proof".into());
     assert_eq!(
         store.item_query(&key, &boundary, "", 1).await,
         Err(ItemError::InvalidPage)
@@ -1006,7 +1037,7 @@ async fn cursor_and_admission_contract(store: &Store) {
     // 128 distinct predicates pass the semantic count but exceed the final SQL
     // binding budget. Admission must reject rather than truncate either filter.
     let mut bindings = query(ItemQueryScope::All);
-    bindings.filter.properties = (0..64)
+    query_filter(&mut bindings).properties = (0..64)
         .map(|value| eq(&["rating"], ItemScalar::Integer(value)))
         .collect();
     let mut evidence = clause(
@@ -1015,10 +1046,10 @@ async fn cursor_and_admission_contract(store: &Store) {
         (0..128).map(|_| uuid::Uuid::new_v4().to_string()).collect(),
         ItemRelationMatch::All,
     );
-    evidence.edge_filter.properties = (64..128)
+    relation_edge_filter(&mut evidence).properties = (64..128)
         .map(|value| eq(&["rating"], ItemScalar::Integer(value)))
         .collect();
-    bindings.relations = vec![evidence];
+    query_set_relations(&mut bindings, vec![evidence]);
     assert_eq!(
         store.item_query(&key, &bindings, "", 1).await,
         Err(ItemError::InvalidPage)
@@ -1051,7 +1082,7 @@ async fn cursor_and_admission_contract(store: &Store) {
 async fn unindexed_contract(store: &Store) {
     let key = space("unindexed-empty");
     let mut q = query(ItemQueryScope::All);
-    q.filter.properties = vec![eq(&["missing"], ItemScalar::Integer(1))];
+    query_filter(&mut q).properties = vec![eq(&["missing"], ItemScalar::Integer(1))];
     let expected = Err(ItemError::PropertyNotIndexed {
         property: "missing".into(),
     });
@@ -1063,36 +1094,40 @@ async fn unindexed_contract(store: &Store) {
         })
     );
     let mut time = query(ItemQueryScope::All);
-    time.order = ItemQueryOrder::Time {
+    time.order = vec![ItemQueryOrder::Time {
         path: vec!["missing".into()],
         direction: ItemSortDirection::Asc,
-    };
+    }];
     assert_eq!(store.item_query(&key, &time, "", 1).await, expected);
     store
         .item_mutate(&key, "disabled", None, &[definition("missing", false)])
         .await
         .unwrap();
     assert_eq!(store.item_query(&key, &q, "", 1).await, expected);
-    q.filter.properties.clear();
-    q.order = ItemQueryOrder::Time {
+    query_filter(&mut q).properties.clear();
+    q.order = vec![ItemQueryOrder::Time {
         path: vec!["missing".into(), "at".into()],
         direction: ItemSortDirection::Desc,
-    };
+    }];
     assert_eq!(store.item_query(&key, &q, "", 1).await, expected);
-    q.order = ItemQueryOrder::ScopeDefault;
-    q.relations = vec![clause(
-        "tagged",
-        ItemRelationDirection::Outgoing,
-        vec![],
-        ItemRelationMatch::All,
-    )];
-    q.relations[0].edge_filter.properties = vec![eq(&["missing"], ItemScalar::Null)];
+    q.order = vec![];
+    query_set_relations(
+        &mut q,
+        vec![clause(
+            "tagged",
+            ItemRelationDirection::Outgoing,
+            vec![],
+            ItemRelationMatch::All,
+        )],
+    );
+    relation_edge_filter(query_relation(&mut q, 0)).properties =
+        vec![eq(&["missing"], ItemScalar::Null)];
     for mode in [
         ItemRelationMatch::Any,
         ItemRelationMatch::All,
         ItemRelationMatch::None,
     ] {
-        q.relations[0].mode = mode;
+        query_relation(&mut q, 0).mode = mode;
         assert_eq!(
             store.item_query(&key, &q, "", 1).await,
             expected,
@@ -1105,12 +1140,12 @@ async fn unindexed_contract(store: &Store) {
             })
         );
     }
-    q.relations.clear();
+    query_set_relations(&mut q, vec![]);
     q.scope = ItemQueryScope::Children {
         parent: uuid::Uuid::new_v4().to_string(),
         relation: "tagged".into(),
     };
-    q.edge_filter.properties = vec![eq(&["missing"], ItemScalar::Null)];
+    query_edge_filter(&mut q).properties = vec![eq(&["missing"], ItemScalar::Null)];
     assert_eq!(store.item_query(&key, &q, "", 1).await, expected);
 }
 
@@ -1134,6 +1169,66 @@ fn assert_sqlite_adjacency(plan: &[String], direction: ItemRelationDirection, ca
         "{case}: expected candidate adjacency via {index} ({source}): {plan:#?}"
     );
     edge
+}
+
+fn assert_sqlite_reverse_candidate(
+    plan: &[String],
+    direction: ItemRelationDirection,
+    expected: bool,
+    case: &str,
+) {
+    if !expected {
+        assert!(
+            !plan.iter().any(|line| line.contains(" rc ")),
+            "{case}: unexpected reverse candidate: {plan:#?}"
+        );
+        return;
+    }
+    let (index, endpoint) = match direction {
+        ItemRelationDirection::Outgoing => ("weft_item_parents", "child_id=?"),
+        ItemRelationDirection::Incoming => ("weft_item_children", "parent_id=?"),
+    };
+    let edge = sqlite_plan_position(plan, "SEARCH", "rc", case);
+    assert!(
+        plan[edge].split_whitespace().any(|word| word == index),
+        "{case}: {plan:#?}"
+    );
+    for bound in [
+        "app_id=?",
+        "workspace_id=?",
+        endpoint,
+        "relation=?",
+        "alive=?",
+    ] {
+        assert!(
+            plan[edge].contains(bound),
+            "{case}: missing reverse bound {bound}: {plan:#?}"
+        );
+    }
+    let target = sqlite_plan_position(plan, "SEARCH", "rct", case);
+    let item = sqlite_plan_position(plan, "SEARCH", "i", case);
+    assert!(
+        edge < target,
+        "{case}: reverse adjacency must precede target: {plan:#?}"
+    );
+    for row in [target, item] {
+        for bound in ["app_id=?", "workspace_id=?", "item_id=?"] {
+            assert!(
+                plan[row].contains(bound),
+                "{case}: missing Item point bound {bound}: {plan:#?}"
+            );
+        }
+    }
+    assert!(
+        plan.iter().any(|line| line.starts_with("LIST SUBQUERY ")),
+        "{case}: expected uncorrelated IN: {plan:#?}"
+    );
+    assert!(
+        !plan
+            .iter()
+            .any(|line| line.contains("CORRELATED LIST SUBQUERY")),
+        "{case}: {plan:#?}"
+    );
 }
 
 async fn report_sqlite_plan_version(store: &Store) {
@@ -1194,10 +1289,10 @@ async fn sqlite_recursive_query_plan_uses_frontier_adjacency() {
             )
             .await;
             for order in [
-                ItemQueryOrder::ScopeDefault,
-                ItemQueryOrder::Title {
+                vec![],
+                vec![ItemQueryOrder::Title {
                     direction: ItemSortDirection::Asc,
-                },
+                }],
             ] {
                 q.order = order;
                 let first = store.item_query(&key, &q, "", 1).await.unwrap();
@@ -1212,7 +1307,22 @@ async fn sqlite_recursive_query_plan_uses_frontier_adjacency() {
                         .unwrap_or_else(|| panic!("{case}: missing recursive step: {plan:#?}"));
                     let step = &plan[step + 1..];
                     let frontier = sqlite_plan_position(step, "SCAN", "r", &case);
-                    let edge = assert_sqlite_adjacency(step, direction, &case);
+                    let reverse = !q.order.is_empty() && (phase == "first" || count == 3);
+                    assert_eq!(
+                        plan.iter()
+                            .any(|line| line.starts_with("WEFT PLAN: ordered prefix selected")),
+                        reverse,
+                        "{case}: {plan:#?}"
+                    );
+                    let traversal = if reverse {
+                        match direction {
+                            ItemRelationDirection::Outgoing => ItemRelationDirection::Incoming,
+                            ItemRelationDirection::Incoming => ItemRelationDirection::Outgoing,
+                        }
+                    } else {
+                        direction
+                    };
+                    let edge = assert_sqlite_adjacency(step, traversal, &case);
                     let target = sqlite_plan_position(step, "SEARCH", "rn", &case);
                     assert!(
                         frontier < edge && edge < target,
@@ -1232,9 +1342,25 @@ async fn sqlite_relation_query_plan_uses_candidate_adjacency() {
     let store = Store::open("sqlite::memory:").await.unwrap();
     report_sqlite_plan_version(&store).await;
     let key = space("relation-plan");
-    let mut mutations = vec![definition("role", true), definition("confirmed", true)];
+    let mut mutations = vec![
+        definition("role", true),
+        definition("confirmed", true),
+        definition("published", true),
+    ];
+    let time = |name: &str| match name {
+        "linked0" => 40,
+        "linked1" => 10,
+        "none0" => 20,
+        "none1" => 30,
+        _ => unreachable!(),
+    };
     for name in ["linked0", "linked1", "none0", "none1"] {
-        mutations.push(create(name, name, &["work"], json!({})));
+        mutations.push(create(
+            name,
+            name,
+            &["work"],
+            json!({"published": time(name)}),
+        ));
     }
     for target in ["t1", "t2"] {
         mutations.push(create(target, target, &["target"], json!({})));
@@ -1266,14 +1392,41 @@ async fn sqlite_relation_query_plan_uses_candidate_adjacency() {
         .await
         .unwrap();
     let ids = &made.created_items;
-    // Two matches and two nonmatches keep every first/resume case nonempty.
-    // The shared relation_contract retains the full same-edge/deleted-target semantics.
+    let ordered_ids = |names: &[&str], order: &[ItemQueryOrder]| {
+        let mut names = names.to_vec();
+        names.sort_by(|a, b| {
+            let primary = match order.first() {
+                None => std::cmp::Ordering::Equal,
+                Some(ItemQueryOrder::Title { .. }) => a.as_bytes().cmp(b.as_bytes()),
+                Some(ItemQueryOrder::Time { .. }) => time(a).cmp(&time(b)),
+                Some(ItemQueryOrder::Shuffle { seed }) => {
+                    Md5::digest(format!("weft-item-shuffle-v1:{seed:016x}:{}", ids[*a])).cmp(
+                        &Md5::digest(format!("weft-item-shuffle-v1:{seed:016x}:{}", ids[*b])),
+                    )
+                }
+            };
+            primary.then_with(|| ids[*a].cmp(&ids[*b]))
+        });
+        names
+            .into_iter()
+            .map(|name| ids[name].clone())
+            .collect::<Vec<_>>()
+    };
+    let sorted_orders = [
+        ItemQueryOrder::Time {
+            path: vec!["published".into()],
+            direction: ItemSortDirection::Asc,
+        },
+        ItemQueryOrder::Shuffle { seed: u64::MAX },
+    ];
+    // Nonempty targets retain the original two matches/two nonmatches.
+    // Empty targets additionally exercise the explicit set identities.
     for direction in [Outgoing, Incoming] {
-        for count in [1, 2] {
+        for count in [0, 1, 2] {
             for mode in [Any, All, NoTargets] {
                 for filtered in [false, true] {
                     let mut q = query(ItemQueryScope::All);
-                    q.filter.types = vec!["work".into()];
+                    query_filter(&mut q).types = vec!["work".into()];
                     let mut evidence = clause(
                         "tagged",
                         direction,
@@ -1284,17 +1437,23 @@ async fn sqlite_relation_query_plan_uses_candidate_adjacency() {
                         mode,
                     );
                     if filtered {
-                        evidence.edge_filter.types = vec!["proof".into()];
-                        evidence.edge_filter.properties = vec![
+                        relation_edge_filter(&mut evidence).types = vec!["proof".into()];
+                        relation_edge_filter(&mut evidence).properties = vec![
                             eq(&["role"], ItemScalar::String("main".into())),
                             eq(&["confirmed"], ItemScalar::Bool(true)),
                         ];
                     }
-                    q.relations = vec![evidence];
-                    let expected = if mode == NoTargets {
-                        ["none0", "none1"]
+                    query_set_relations(&mut q, vec![evidence]);
+                    let expected: &[&str] = if count == 0 {
+                        if mode == Any {
+                            &[]
+                        } else {
+                            &["linked0", "linked1", "none0", "none1"]
+                        }
+                    } else if mode == NoTargets {
+                        &["none0", "none1"]
                     } else {
-                        ["linked0", "linked1"]
+                        &["linked0", "linked1"]
                     };
                     assert_set(
                         &store,
@@ -1304,26 +1463,381 @@ async fn sqlite_relation_query_plan_uses_candidate_adjacency() {
                     )
                     .await;
                     for order in [
-                        ItemQueryOrder::ScopeDefault,
-                        ItemQueryOrder::Title {
+                        vec![],
+                        vec![ItemQueryOrder::Title {
                             direction: ItemSortDirection::Asc,
-                        },
+                        }],
+                        vec![sorted_orders[0].clone()],
+                        vec![sorted_orders[1].clone()],
                     ] {
                         q.order = order;
+                        assert_eq!(
+                            nodes(&store, &key, &q, &[1, 2]).await,
+                            ordered_ids(expected, &q.order)
+                        );
                         let first = store.item_query(&key, &q, "", 1).await.unwrap();
-                        assert!(first.has_more && !first.through.is_empty());
+                        assert_eq!(first.has_more, expected.len() > 1);
+                        assert_eq!(!first.through.is_empty(), !expected.is_empty());
                         for (phase, after) in [("first", ""), ("resume", first.through.as_str())] {
                             let case = format!(
                                 "relation {direction:?} {mode:?} targets={count} filtered={filtered} {:?} {phase}",
                                 q.order
                             );
                             let plan = store.item_query_explain(&key, &q, after, 1).await.unwrap();
-                            let edge = assert_sqlite_adjacency(&plan, direction, &case);
-                            let target = sqlite_plan_position(&plan, "SEARCH", "rt", &case);
-                            assert!(edge < target, "{case}: expected edge -> target: {plan:#?}");
+                            let reverse = count > 0
+                                && mode != NoTargets
+                                && matches!(
+                                    q.order.first(),
+                                    Some(
+                                        ItemQueryOrder::Time { .. }
+                                            | ItemQueryOrder::Shuffle { .. }
+                                    )
+                                );
+                            assert_sqlite_reverse_candidate(&plan, direction, reverse, &case);
+                            if count > 0 {
+                                let edge = assert_sqlite_adjacency(&plan, direction, &case);
+                                let target = sqlite_plan_position(&plan, "SEARCH", "rt", &case);
+                                assert!(
+                                    edge < target,
+                                    "{case}: expected edge -> target: {plan:#?}"
+                                );
+                            }
                         }
                     }
                 }
+            }
+        }
+    }
+    for direction in [Outgoing, Incoming] {
+        let positive =
+            ItemPredicate::from(clause("tagged", direction, vec![ids["t1"].clone()], Any));
+        let reverse = if direction == Outgoing {
+            Incoming
+        } else {
+            Outgoing
+        };
+        for order in [
+            vec![
+                sorted_orders[0].clone(),
+                ItemQueryOrder::Title {
+                    direction: ItemSortDirection::Asc,
+                },
+            ],
+            vec![
+                sorted_orders[1].clone(),
+                ItemQueryOrder::Title {
+                    direction: ItemSortDirection::Asc,
+                },
+            ],
+            vec![
+                ItemQueryOrder::Title {
+                    direction: ItemSortDirection::Asc,
+                },
+                sorted_orders[0].clone(),
+            ],
+        ] {
+            let q = ItemQuery {
+                scope: ItemQueryScope::All,
+                predicate: ItemPredicate::And {
+                    predicates: vec![
+                        ItemFilter {
+                            types: vec!["work".into()],
+                            properties: vec![],
+                        }
+                        .into(),
+                        positive.clone(),
+                    ],
+                },
+                order,
+            };
+            assert_eq!(
+                nodes(&store, &key, &q, &[1]).await,
+                ordered_ids(&["linked0", "linked1"], &q.order)
+            );
+            let first = store.item_query(&key, &q, "", 1).await.unwrap();
+            for after in ["", first.through.as_str()] {
+                let plan = store.item_query_explain(&key, &q, after, 1).await.unwrap();
+                assert_sqlite_reverse_candidate(
+                    &plan,
+                    direction,
+                    !matches!(q.order.first(), Some(ItemQueryOrder::Title { .. })),
+                    "leading sort key policy",
+                );
+            }
+        }
+        for order in &sorted_orders {
+            for (predicate, expected) in [
+                (
+                    ItemPredicate::Or {
+                        predicates: vec![
+                            positive.clone(),
+                            ItemPredicate::Ids {
+                                ids: vec![ids["none0"].clone()],
+                            },
+                        ],
+                    },
+                    vec!["linked0", "linked1", "none0"],
+                ),
+                (
+                    ItemPredicate::Not {
+                        predicate: Box::new(positive.clone()),
+                    },
+                    vec!["none0", "none1"],
+                ),
+                (
+                    ItemPredicate::Exists {
+                        relation: "tagged".into(),
+                        direction,
+                        edge_predicate: ItemEdgePredicate::default(),
+                        target_predicate: Box::new(ItemPredicate::from(clause(
+                            "tagged",
+                            reverse,
+                            vec![ids["linked0"].clone()],
+                            Any,
+                        ))),
+                    },
+                    vec!["linked0", "linked1"],
+                ),
+            ] {
+                let q = ItemQuery {
+                    scope: ItemQueryScope::All,
+                    predicate: ItemPredicate::And {
+                        predicates: vec![
+                            ItemFilter {
+                                types: vec!["work".into()],
+                                properties: vec![],
+                            }
+                            .into(),
+                            predicate,
+                        ],
+                    },
+                    order: vec![order.clone()],
+                };
+                assert_eq!(
+                    nodes(&store, &key, &q, &[1]).await,
+                    ordered_ids(&expected, &q.order)
+                );
+                let plan = store.item_query_explain(&key, &q, "", 1).await.unwrap();
+                assert_sqlite_reverse_candidate(
+                    &plan,
+                    direction,
+                    false,
+                    "Or/Not/Exists extraction boundary",
+                );
+            }
+            let q = ItemQuery {
+                scope: ItemQueryScope::All,
+                predicate: ItemPredicate::And {
+                    predicates: vec![
+                        positive.clone(),
+                        ItemFilter {
+                            types: vec!["work".into()],
+                            properties: vec![eq(&["published"], ItemScalar::Integer(40))],
+                        }
+                        .into(),
+                    ],
+                },
+                order: vec![order.clone()],
+            };
+            assert_eq!(
+                nodes(&store, &key, &q, &[1]).await,
+                vec![ids["linked0"].clone()]
+            );
+            let plan = store.item_query_explain(&key, &q, "", 1).await.unwrap();
+            assert_sqlite_reverse_candidate(
+                &plan,
+                direction,
+                false,
+                "property equality takes precedence",
+            );
+            sqlite_plan_position(
+                &plan,
+                "SEARCH",
+                "candidate",
+                "property equality takes precedence",
+            );
+        }
+    }
+
+    // Reuse the four works for a second relation: one complete proof, one
+    // partial proof, split properties, a deleted edge/target and a deleted owner.
+    let extra = store
+        .item_mutate(
+            &key,
+            "extra",
+            None,
+            &[
+                create("dead-target", "dead-target", &["target"], json!({})),
+                create("dead-work", "dead-work", &["work"], json!({})),
+            ],
+        )
+        .await
+        .unwrap();
+    let mut extra_edges = vec![];
+    for (name, work, target, role, confirmed) in [
+        ("full1", &ids["linked0"], &ids["t1"], "main", true),
+        ("parallel", &ids["linked0"], &ids["t1"], "main", true),
+        ("full2", &ids["linked0"], &ids["t2"], "main", true),
+        ("partial", &ids["linked1"], &ids["t1"], "main", true),
+        ("split-role", &ids["none0"], &ids["t1"], "main", false),
+        ("split-confirmed", &ids["none0"], &ids["t1"], "other", true),
+        ("deleted-edge", &ids["none1"], &ids["t1"], "main", true),
+        (
+            "deleted-target",
+            &ids["none1"],
+            &extra.created_items["dead-target"],
+            "main",
+            true,
+        ),
+        (
+            "deleted-work",
+            &extra.created_items["dead-work"],
+            &ids["t1"],
+            "main",
+            true,
+        ),
+    ] {
+        for (direction, parent, child) in [("out", work, target), ("in", target, work)] {
+            extra_edges.push(ItemMutation::Link {
+                temp_id: format!("{name}-{direction}"),
+                parent: ItemRef::Id(parent.clone()),
+                child: ItemRef::Id(child.clone()),
+                relation: "reverse-case".into(),
+                types: vec!["proof".into()],
+                name: name.into(),
+                properties: serde_json::from_value(json!({"role": role, "confirmed": confirmed}))
+                    .unwrap(),
+                order: ItemOrderTarget::End,
+            });
+        }
+    }
+    let edges = store
+        .item_mutate(&key, "extra-edges", None, &extra_edges)
+        .await
+        .unwrap();
+    store
+        .item_mutate(
+            &key,
+            "delete",
+            None,
+            &[
+                ItemMutation::Unlink {
+                    edge_id: edges.created_edges["deleted-edge-out"].clone(),
+                },
+                ItemMutation::Unlink {
+                    edge_id: edges.created_edges["deleted-edge-in"].clone(),
+                },
+                ItemMutation::Delete {
+                    item: ItemRef::Id(extra.created_items["dead-target"].clone()),
+                },
+                ItemMutation::Delete {
+                    item: ItemRef::Id(extra.created_items["dead-work"].clone()),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    for direction in [Outgoing, Incoming] {
+        for order in &sorted_orders {
+            for (mode, targets, expected) in [
+                (Any, vec!["t1", "t2"], vec!["linked0", "linked1"]),
+                (All, vec!["t1", "t2"], vec!["linked0"]),
+                (NoTargets, vec!["t1", "t2"], vec!["none0", "none1"]),
+                (Any, vec!["dead-target"], vec![]),
+                (All, vec!["t1", "dead-target"], vec![]),
+                (Any, vec![], vec![]),
+                (All, vec![], vec!["linked0", "linked1", "none0", "none1"]),
+                (
+                    NoTargets,
+                    vec![],
+                    vec!["linked0", "linked1", "none0", "none1"],
+                ),
+            ] {
+                let mut evidence = clause(
+                    "reverse-case",
+                    direction,
+                    targets
+                        .iter()
+                        .map(|name| {
+                            if *name == "dead-target" {
+                                extra.created_items[*name].clone()
+                            } else {
+                                ids[*name].clone()
+                            }
+                        })
+                        .collect(),
+                    mode,
+                );
+                evidence.edge_predicate = ItemEdgePredicate::And {
+                    predicates: vec![
+                        ItemFilter {
+                            types: vec!["proof".into()],
+                            properties: vec![eq(&["role"], ItemScalar::String("main".into()))],
+                        }
+                        .into(),
+                        ItemEdgePredicate::Or {
+                            predicates: vec![
+                                ItemFilter {
+                                    types: vec![],
+                                    properties: vec![eq(&["confirmed"], ItemScalar::Bool(true))],
+                                }
+                                .into(),
+                                ItemEdgePredicate::Or { predicates: vec![] },
+                            ],
+                        },
+                    ],
+                };
+                let mut q = ItemQuery {
+                    scope: ItemQueryScope::All,
+                    predicate: ItemPredicate::And {
+                        predicates: vec![
+                            ItemFilter {
+                                types: vec!["work".into()],
+                                properties: vec![],
+                            }
+                            .into(),
+                            ItemPredicate::And {
+                                predicates: vec![evidence.into()],
+                            },
+                        ],
+                    },
+                    order: vec![order.clone()],
+                };
+                assert_eq!(
+                    nodes(&store, &key, &q, &[1, 2]).await,
+                    ordered_ids(&expected, &q.order)
+                );
+                let first = store.item_query(&key, &q, "", 1).await.unwrap();
+                for after in ["", first.through.as_str()] {
+                    let plan = store.item_query_explain(&key, &q, after, 1).await.unwrap();
+                    assert_sqlite_reverse_candidate(
+                        &plan,
+                        direction,
+                        !targets.is_empty() && mode != NoTargets,
+                        "same-edge/deleted/partial proof",
+                    );
+                }
+                // Candidate construction cannot bypass admission of edge paths,
+                // even for an empty target set or a branch with no results.
+                let ItemPredicate::And { predicates } = &mut q.predicate else {
+                    unreachable!()
+                };
+                let ItemPredicate::And { predicates } = &mut predicates[1] else {
+                    unreachable!()
+                };
+                let ItemPredicate::Relation { filter } = &mut predicates[0] else {
+                    unreachable!()
+                };
+                filter.edge_predicate = ItemFilter {
+                    types: vec![],
+                    properties: vec![eq(&["undeclared-edge-path"], ItemScalar::Bool(true))],
+                }
+                .into();
+                let error = ItemError::PropertyNotIndexed {
+                    property: "undeclared-edge-path".into(),
+                };
+                assert_eq!(store.item_query(&key, &q, "", 1).await, Err(error.clone()));
+                assert_eq!(store.item_query_explain(&key, &q, "", 1).await, Err(error));
             }
         }
     }
@@ -1347,6 +1861,17 @@ async fn sqlite_total_order_cursor_and_admission_contract() {
     store.close().await.unwrap();
 }
 
+#[tokio::test]
+async fn sqlite_composable_predicate_and_multikey_contract() {
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    composition::heterogeneous_contract(&store).await;
+    composition::boolean_missing_contract(&store).await;
+    composition::multi_order_contract(&store).await;
+    composition::ordered_candidate_plans(&store).await;
+    composition::ordered_prefix_contract(&store).await;
+    store.close().await.unwrap();
+}
+
 #[cfg(feature = "postgres")]
 #[tokio::test]
 #[ignore = "requires an isolated WEFT_TEST_DATABASE_URL PostgreSQL fixture"]
@@ -1360,5 +1885,10 @@ async fn postgres_metadata_query_index_contract() {
     ordering_contract(&store).await;
     cursor_and_admission_contract(&store).await;
     unindexed_contract(&store).await;
+    composition::heterogeneous_contract(&store).await;
+    composition::boolean_missing_contract(&store).await;
+    composition::multi_order_contract(&store).await;
+    composition::ordered_prefix_contract(&store).await;
+    bounded_reach::reachability_contract(&store, false).await;
     store.close().await.unwrap();
 }

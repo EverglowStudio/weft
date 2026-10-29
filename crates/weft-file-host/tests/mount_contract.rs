@@ -10,6 +10,9 @@ use weft_mount_bridge::{self as wire, MountService};
 use weft_mount_catalog::{CatalogStore, MountConfig};
 use weft_storage::items::{ItemContentKind, ItemMutation, ItemSpaceKey};
 
+#[path = "mount_contract/derived.rs"]
+mod derived;
+
 fn id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
@@ -33,6 +36,12 @@ struct Fixture {
 }
 impl Fixture {
     async fn new() -> Self {
+        Self::with_namespace(None).await
+    }
+
+    async fn with_namespace(
+        namespace: Option<Arc<dyn weft_mount_catalog::DerivedNamespace>>,
+    ) -> Self {
         let temporary = tempfile::tempdir().unwrap();
         let host = FileHost::initialize(config(&temporary.path().join("library")))
             .await
@@ -59,6 +68,8 @@ impl Fixture {
             .await
             .unwrap();
         let options = MountOptions {
+            filesystem_type: weft_mount_bridge::FileSystemType::parse("weftfs".into()).unwrap(),
+            derived_namespace: namespace,
             catalog: MountConfig {
                 mount_id: id(),
                 space,

@@ -66,7 +66,9 @@ async fn path(repository: &Repository, disk: &Path, entry: &Entry) -> PathBuf {
 fn create_disk(path: &Path, entry: &Entry) {
     match entry.kind {
         EntryKind::Directory => fs::create_dir(path).unwrap(),
-        EntryKind::CycleLink => symlink(entry.link_target.as_ref().unwrap(), path).unwrap(),
+        EntryKind::CycleLink | EntryKind::GenerationLink => {
+            symlink(entry.link_target.as_ref().unwrap(), path).unwrap()
+        }
         EntryKind::File => fs::write(path, DATA).unwrap(),
     }
 }

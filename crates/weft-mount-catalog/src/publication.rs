@@ -129,8 +129,10 @@ pub(crate) async fn preconditions(
 ) -> CatalogResult<()> {
     if let Some((expected, desired, replace)) = placement(&value.change) {
         let chain = graph::ancestors(tx, &value.mount_id, desired.parent).await?;
+        crate::generation::writable(chain.first().ok_or(CatalogError::Schema)?)?;
         if let Some(expected) = expected {
             let old = checked(tx, &value.mount_id, expected).await?;
+            crate::generation::writable(&old)?;
             if old.reserved
                 || old.bound_entry_id.as_deref() != Some(&desired.entry_id)
                 || old.canonical_item_id != desired.canonical_item_id
@@ -153,10 +155,12 @@ pub(crate) async fn preconditions(
         if let Some(old) =
             sql::occurrence(tx, &value.mount_id, desired.parent, &desired.entry_id).await?
             && expected.map(|v| v.occurrence_id.0) != Some(old.occurrence_id as u64)
+            && !(desired.kind == crate::EntryKind::GenerationLink
+                && replace == Some(sql::snapshot(&old)?.stamp()))
         {
             return Err(CatalogError::Conflict);
         }
-        target(
+        let destination = target(
             tx,
             &value.mount_id,
             desired.parent,
@@ -165,8 +169,18 @@ pub(crate) async fn preconditions(
             replace,
         )
         .await?;
+        if let Some(destination) = destination {
+            if desired.kind == crate::EntryKind::GenerationLink {
+                if destination.kind != "generation_link" || destination.generation_id.is_some() {
+                    return Err(CatalogError::Conflict);
+                }
+            } else {
+                crate::generation::writable(&destination)?;
+            }
+        }
     } else if let PublicationChange::Remove { expected } = &value.change {
         let row = checked(tx, &value.mount_id, *expected).await?;
+        crate::generation::writable(&row)?;
         if row.reserved || row.live_name.is_none() || expected.occurrence_id == OccurrenceId::ROOT {
             return Err(CatalogError::Conflict);
         }
@@ -231,16 +245,21 @@ pub(crate) async fn prepare_in_transaction(
     overlay_guard(tx, value).await?;
     let (source, parent, name) = if let Some((expected, desired, _)) = placement(&value.change) {
         let parent = sql::entry(tx, &value.mount_id, desired.parent).await?;
-        let graph = graph::edge(
-            tx,
-            &sql::space(&mount),
-            &parent.canonical_item_id,
-            &desired.entry_id,
-        )
-        .await?
-        .ok_or(CatalogError::Conflict)?;
-        if graph::desired(tx, &mount, &parent, &graph).await? != *desired {
-            return Err(CatalogError::Conflict);
+        if desired.kind == crate::EntryKind::GenerationLink {
+            crate::generation::validate_intent(tx, value).await?;
+            crate::generation::desired_current(tx, &value.mount_id, desired).await?;
+        } else {
+            let graph = graph::edge(
+                tx,
+                &sql::space(&mount),
+                &parent.canonical_item_id,
+                &desired.entry_id,
+            )
+            .await?
+            .ok_or(CatalogError::Conflict)?;
+            if graph::desired(tx, &mount, &parent, &graph).await? != *desired {
+                return Err(CatalogError::Conflict);
+            }
         }
         (
             expected
@@ -420,6 +439,11 @@ impl CatalogStore {
                 return sql::decode(&receipt);
             }
             let value: PublicationIntent = sql::decode(&row.payload)?;
+            if placement(&value.change)
+                .is_some_and(|(_, desired, _)| desired.kind == crate::EntryKind::GenerationLink)
+            {
+                return Err(CatalogError::Conflict);
+            }
             preconditions(&tx, &value).await?;
             overlay_guard(&tx, &value).await?;
             if staging::pending_slots(&tx, &value).await? != 1 {

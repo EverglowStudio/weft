@@ -2,6 +2,8 @@
 //! The bridge is kept alive until actual native replies and publisher calls drain.
 
 mod callbacks;
+mod derived;
+mod generation;
 mod handles;
 mod inspection;
 mod process;
@@ -25,7 +27,7 @@ use tokio::sync::{Notify, Semaphore, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use weft_core::{client::Client, files::FileStore, service::Owner};
 use weft_file_cache::{CacheLimits, FileCache};
-use weft_mount_bridge::{ExtensionProcess, MountSession};
+use weft_mount_bridge::{ExtensionProcess, FileSystemType, MountSession};
 use weft_mount_catalog::{ActiveEntries, CatalogStore, EntryLease, MountConfig};
 use weft_mount_publisher::{MountedSession, Publisher};
 use weft_storage::Store;
@@ -41,6 +43,8 @@ pub const MAX_ITEMS: usize = 4096;
 /// Explicit node-local configuration. The catalog root Item must already exist.
 #[derive(Clone)]
 pub struct MountOptions {
+    /// Must match the selected extension package and actual OS mount type.
+    pub filesystem_type: FileSystemType,
     pub catalog: MountConfig,
     pub cache: CacheLimits,
     pub writeback: Limits,
@@ -49,6 +53,9 @@ pub struct MountOptions {
     pub volume_name: String,
     /// The existing authenticated connection, used only for non-local fixed versions.
     pub remote: Option<Client>,
+    /// The fixed product adapter on this mount's Owner/Store; None for an
+    /// authoritative-only mount. Required again when reopening derived state.
+    pub derived_namespace: Option<Arc<dyn weft_mount_catalog::DerivedNamespace>>,
 }
 
 struct NativeSession {
@@ -89,6 +96,11 @@ struct Inner {
     handles: Mutex<BTreeMap<String, Arc<handles::Handle>>>,
     items: Mutex<BTreeMap<String, NativeRetain>>,
     root_pin: Mutex<Option<EntryLease>>,
+    directory_leases: Mutex<BTreeMap<String, generation::DirectoryLease>>,
+    generation_readers: Mutex<BTreeMap<String, weft_core::files::FileReader>>,
+    derived_work: tokio::sync::Mutex<()>,
+    derived_failure: watch::Sender<Option<Error>>,
+    derived_blocked: Mutex<BTreeMap<String, weft_mount_catalog::CatalogCursor>>,
     /// Ordinary snapshots and dirty mutations share one ordering point. No
     /// publisher syscall or native completion wait ever acquires this gate.
     snapshots: Arc<tokio::sync::Mutex<snapshot::Ordering>>,
@@ -180,6 +192,7 @@ impl MountHost {
             weft_writeback::validate_schema(store.connection()).await?;
             catalog
         };
+        let catalog = catalog.with_derived_namespace(options.derived_namespace.clone());
         let file_use = Arc::new(
             services
                 .files
@@ -261,6 +274,11 @@ impl MountHost {
             handles: Mutex::new(BTreeMap::new()),
             items: Mutex::new(BTreeMap::new()),
             root_pin: Mutex::new(None),
+            directory_leases: Mutex::new(BTreeMap::new()),
+            generation_readers: Mutex::new(BTreeMap::new()),
+            derived_work: tokio::sync::Mutex::new(()),
+            derived_failure: watch::channel(None).0,
+            derived_blocked: Mutex::new(BTreeMap::new()),
             snapshots: Arc::new(tokio::sync::Mutex::new(snapshot::Ordering::default())),
             lifecycle: tokio::sync::Mutex::new(()),
             wake: Notify::new(),
@@ -274,6 +292,17 @@ impl MountHost {
             preparing_unmount: Mutex::new(None),
             closing: Mutex::new(None),
         });
+        // Open all durable frozen-generation pins before admitting native work.
+        let inputs = async {
+            inner.pin_existing_generations().await?;
+            inner.recover_derived().await
+        }
+        .await;
+        if let Err(error) = inputs {
+            inner.fail(error.clone());
+            let cleanup = inner.begin_close().await;
+            return Error::combine(Err(error), cleanup);
+        }
         let scheduler = inner.clone();
         inner.background.spawn(async move { scheduler.run().await });
         Ok(Arc::new(Self { inner }))
@@ -417,6 +446,7 @@ impl Inner {
                 | Error::Catalog(
                     weft_mount_catalog::CatalogError::NotFound
                         | weft_mount_catalog::CatalogError::Conflict
+                        | weft_mount_catalog::CatalogError::StaleDirectory
                         | weft_mount_catalog::CatalogError::Invalid
                         | weft_mount_catalog::CatalogError::Capacity
                         | weft_mount_catalog::CatalogError::NotDirectory
@@ -428,6 +458,12 @@ impl Inner {
                         | weft_mount_catalog::CatalogError::NameTooLong
                         | weft_mount_catalog::CatalogError::PermissionDenied
                         | weft_mount_catalog::CatalogError::Unsupported
+                        | weft_mount_catalog::CatalogError::Item(
+                            weft_storage::items::ItemError::Capacity
+                                | weft_storage::items::ItemError::Conflict
+                                | weft_storage::items::ItemError::StaleVersion
+                                | weft_storage::items::ItemError::InvalidVersion
+                        )
                 )
                 | Error::Cache(
                     weft_file_cache::CacheError::Busy | weft_file_cache::CacheError::Cancelled
@@ -473,10 +509,24 @@ impl Inner {
                     Err(error) => Err(error),
                 };
                 match result {
-                    Ok(progress) if progress.more && progress.mounted => {
-                        tokio::task::yield_now().await
+                    Ok(progress) => {
+                        let derived_more = if progress.mounted {
+                            match self.refresh_derived().await {
+                                Ok(more) => more,
+                                Err(error) => {
+                                    self.derived_failure.send_replace(Some(error));
+                                    false
+                                }
+                            }
+                        } else {
+                            false
+                        };
+                        if progress.mounted && (progress.more || derived_more) {
+                            tokio::task::yield_now().await;
+                        } else {
+                            break;
+                        }
                     }
-                    Ok(_) => break,
                     Err(error) => {
                         self.fail(error.into());
                         return;
@@ -557,6 +607,20 @@ impl Inner {
         result = Error::combine(result, self.close_handles(&file_use).await);
         self.items.lock().expect("native items").clear();
         self.root_pin.lock().expect("session root").take();
+        self.directory_leases
+            .lock()
+            .expect("directory leases")
+            .clear();
+        self.generation_readers
+            .lock()
+            .expect("generation readers")
+            .clear();
+        if file_use.is_ok() {
+            // Native leases have drained. Release their retired owners now;
+            // bounded pruning can continue on the next open/refresh.
+            let retirement = self.retire_derived().await.map(|_| ());
+            result = Error::combine(result, retirement);
+        }
         result = Error::combine(result, self.active.close().await.map_err(Into::into));
         result = Error::combine(result, self.writeback.close().await.map_err(Into::into));
         result = Error::combine(result, self.cache.close().await.map_err(Into::into));

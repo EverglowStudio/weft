@@ -3,6 +3,8 @@
 
 mod item_support;
 
+mod item_query_support;
+use item_query_support::*;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use weft_storage::{
@@ -63,10 +65,12 @@ fn link(
 fn query(scope: ItemQueryScope) -> ItemQuery {
     ItemQuery {
         scope,
-        filter: ItemFilter::default(),
-        edge_filter: ItemFilter::default(),
-        relations: vec![],
-        order: ItemQueryOrder::ScopeDefault,
+        predicate: ItemPredicate::And {
+            predicates: vec![ItemPredicate::Filter {
+                filter: ItemFilter::default(),
+            }],
+        },
+        order: vec![],
     }
 }
 
@@ -256,8 +260,7 @@ async fn scalar_contract(store: &Store) {
         ),
     ] {
         let mut query = base.clone();
-        query
-            .filter
+        query_filter(&mut query)
             .properties
             .push(property(&["value"], operator, value));
         assert_titles(store, &key, &query, &expected).await;
@@ -282,7 +285,7 @@ async fn scalar_contract(store: &Store) {
                 .map(|(name, _)| *name)
                 .collect();
             let mut filtered = base.clone();
-            filtered.filter.properties.push(property(
+            query_filter(&mut filtered).properties.push(property(
                 &["value"],
                 operator,
                 ItemScalar::String(value.into()),
@@ -291,7 +294,7 @@ async fn scalar_contract(store: &Store) {
         }
     }
     let mut nested = base.clone();
-    nested.filter.types = vec!["test:a".into(), "test:b".into()];
+    query_filter(&mut nested).types = vec!["test:a".into(), "test:b".into()];
     for (path, value) in [
         (vec!["tags"], ItemScalar::String("red".into())),
         (vec!["tags"], ItemScalar::String("blue".into())),
@@ -299,8 +302,7 @@ async fn scalar_contract(store: &Store) {
         (vec!["a.b"], ItemScalar::Integer(9)),
         (vec!["a", "b"], ItemScalar::Integer(11)),
     ] {
-        nested
-            .filter
+        query_filter(&mut nested)
             .properties
             .push(property(&path, ItemPropertyOperator::Eq, value));
     }
@@ -394,8 +396,10 @@ async fn scalar_contract(store: &Store) {
         .await
         .unwrap();
     let mut filtered = base.clone();
-    filtered.filter.types.push("test:selected".into());
-    filtered.filter.properties.push(property(
+    query_filter(&mut filtered)
+        .types
+        .push("test:selected".into());
+    query_filter(&mut filtered).properties.push(property(
         &["selected"],
         ItemPropertyOperator::Eq,
         ItemScalar::Bool(true),
@@ -432,12 +436,12 @@ async fn assert_float_roundtrip(
 
     // Both the original scalar and the SQL readback must match the exact index keys.
     for (item_value, edge_value) in [(original, original), (item_float, edge_float)] {
-        children.filter.properties = vec![property(
+        query_filter(&mut children).properties = vec![property(
             &["score"],
             ItemPropertyOperator::Eq,
             ItemScalar::Float(item_value),
         )];
-        children.edge_filter.properties = vec![property(
+        query_edge_filter(&mut children).properties = vec![property(
             &["score"],
             ItemPropertyOperator::Eq,
             ItemScalar::Float(edge_value),
@@ -492,19 +496,19 @@ async fn float_roundtrip_contract(url: &str) {
 
 async fn invalid_queries(store: &Store, key: &ItemSpaceKey, original: &ItemQuery, cursor: &str) {
     let mut changed = original.clone();
-    changed.filter.types.push("test:other".into());
+    query_filter(&mut changed).types.push("test:other".into());
     assert_eq!(
         store.item_query(key, &changed, cursor, 1).await,
         Err(ItemError::InvalidPage)
     );
     changed = original.clone();
-    changed.filter.properties[0].value = ItemScalar::Bool(false);
+    query_filter(&mut changed).properties[0].value = ItemScalar::Bool(false);
     assert_eq!(
         store.item_query(key, &changed, cursor, 1).await,
         Err(ItemError::InvalidPage)
     );
     changed = original.clone();
-    changed.filter.properties[0].path = vec!["other".into()];
+    query_filter(&mut changed).properties[0].path = vec!["other".into()];
     assert_eq!(
         store.item_query(key, &changed, cursor, 1).await,
         Err(ItemError::InvalidPage)
@@ -535,8 +539,7 @@ async fn invalid_queries(store: &Store, key: &ItemSpaceKey, original: &ItemQuery
         (ItemPropertyOperator::Eq, ItemScalar::Float(f64::INFINITY)),
     ] {
         let mut invalid = query(ItemQueryScope::All);
-        invalid
-            .filter
+        query_filter(&mut invalid)
             .properties
             .push(property(&["value"], operator, value));
         assert_eq!(
@@ -551,13 +554,15 @@ async fn invalid_queries(store: &Store, key: &ItemSpaceKey, original: &ItemQuery
         },
     ] {
         let mut invalid = query(scope);
-        invalid.edge_filter.types.push("test:edge".into());
+        query_edge_filter(&mut invalid)
+            .types
+            .push("test:edge".into());
         assert_eq!(
             store.item_query(key, &invalid, "", 1).await,
             Err(ItemError::InvalidPage)
         );
-        invalid.edge_filter.types.clear();
-        invalid.edge_filter.properties.push(property(
+        query_edge_filter(&mut invalid).types.clear();
+        query_edge_filter(&mut invalid).properties.push(property(
             &["value"],
             ItemPropertyOperator::Eq,
             ItemScalar::Null,
@@ -675,9 +680,9 @@ async fn relation_contract(store: &Store) {
         parent: parent.clone(),
         relation: "test:authored".into(),
     });
-    custom.filter.types.push("test:content".into());
-    custom.edge_filter.types = vec!["test:edge".into(), "test:selected".into()];
-    custom.edge_filter.properties.push(property(
+    query_filter(&mut custom).types.push("test:content".into());
+    query_edge_filter(&mut custom).types = vec!["test:edge".into(), "test:selected".into()];
+    query_edge_filter(&mut custom).properties.push(property(
         &["rank"],
         ItemPropertyOperator::Gte,
         ItemScalar::Integer(3),
@@ -702,12 +707,12 @@ async fn relation_contract(store: &Store) {
     for changed in [
         {
             let mut q = custom.clone();
-            q.edge_filter.types.pop();
+            query_edge_filter(&mut q).types.pop();
             q
         },
         {
             let mut q = custom.clone();
-            q.edge_filter.properties[0].operator = ItemPropertyOperator::Gt;
+            query_edge_filter(&mut q).properties[0].operator = ItemPropertyOperator::Gt;
             q
         },
         {
@@ -1026,10 +1031,10 @@ async fn projection_contract(store: &Store) {
         .await
         .unwrap();
     let mut old = query(ItemQueryScope::All);
-    old.filter.types.push("test:old".into());
+    query_filter(&mut old).types.push("test:old".into());
     assert!(all_pages(store, &key, &old).await.is_empty());
-    old.filter.types.clear();
-    old.filter.properties.push(property(
+    query_filter(&mut old).types.clear();
+    query_filter(&mut old).properties.push(property(
         &["tags"],
         ItemPropertyOperator::Eq,
         ItemScalar::String("old".into()),
@@ -1047,8 +1052,8 @@ async fn projection_contract(store: &Store) {
             ItemScalar::String("new".into()),
         )],
     };
-    current.filter = filter.clone();
-    current.edge_filter = filter;
+    *query_filter(&mut current) = filter.clone();
+    *query_edge_filter(&mut current) = filter;
     assert_titles(store, &key, &current, &["item"]).await;
     let before = index_rows(store, &key).await;
     store.item_rebuild(&key).await.unwrap();
@@ -1119,8 +1124,8 @@ async fn dto_only_contract(store: &Store) {
         .await
         .unwrap();
     let mut filter = query(ItemQueryScope::All);
-    filter.filter.types.push("test:dto".into());
-    filter.filter.properties.push(property(
+    query_filter(&mut filter).types.push("test:dto".into());
+    query_filter(&mut filter).properties.push(property(
         &["find"],
         ItemPropertyOperator::Eq,
         ItemScalar::Bool(true),
@@ -1239,7 +1244,7 @@ async fn long_property_contract(store: &Store) {
         .await
         .unwrap();
     let mut all = query(ItemQueryScope::All);
-    all.filter.types.push("test:long".into());
+    query_filter(&mut all).types.push("test:long".into());
     for (operator, expected) in [
         (ItemPropertyOperator::Eq, vec!["equal"]),
         (ItemPropertyOperator::Lt, vec!["smaller"]),
@@ -1248,7 +1253,7 @@ async fn long_property_contract(store: &Store) {
         (ItemPropertyOperator::Gte, vec!["equal", "greater"]),
     ] {
         let mut filtered = all.clone();
-        filtered.filter.properties.push(property(
+        query_filter(&mut filtered).properties.push(property(
             &["data", &field],
             operator,
             ItemScalar::String(middle.clone()),
@@ -1256,9 +1261,9 @@ async fn long_property_contract(store: &Store) {
         assert_titles(store, &key, &filtered, &expected).await;
     }
     let mut multi = query(ItemQueryScope::All);
-    multi.filter.types.push("test:multi".into());
+    query_filter(&mut multi).types.push("test:multi".into());
     for value in [&member_a, &member_b, &member_c] {
-        multi.filter.properties.push(property(
+        query_filter(&mut multi).properties.push(property(
             &["data", &field],
             ItemPropertyOperator::Eq,
             ItemScalar::String(value.clone()),
@@ -1269,7 +1274,7 @@ async fn long_property_contract(store: &Store) {
         parent: created.created_items["parent"].clone(),
         relation: "test:long".into(),
     });
-    edges.edge_filter.properties.push(property(
+    query_edge_filter(&mut edges).properties.push(property(
         &["data", &field],
         ItemPropertyOperator::Eq,
         ItemScalar::String(middle.clone()),
@@ -1340,7 +1345,7 @@ async fn long_property_contract(store: &Store) {
         )
         .await
         .unwrap();
-    all.filter.properties.push(property(
+    query_filter(&mut all).properties.push(property(
         &["data", &field],
         ItemPropertyOperator::Eq,
         ItemScalar::String(middle),
@@ -1355,8 +1360,8 @@ async fn query_input_limits(store: &Store) {
         parent: uuid::Uuid::new_v4().to_string(),
         relation: "test:bounded".into(),
     });
-    max.filter.properties = vec![null.clone(); 64];
-    max.edge_filter.properties = vec![null.clone(); 64];
+    query_filter(&mut max).properties = vec![null.clone(); 64];
+    query_edge_filter(&mut max).properties = vec![null.clone(); 64];
     assert_eq!(
         store.item_query(&key, &max, "", 1).await,
         Err(ItemError::PropertyNotIndexed {
@@ -1385,18 +1390,20 @@ async fn query_input_limits(store: &Store) {
             .is_empty()
     );
     let mut invalid = max.clone();
-    invalid.filter.types.push("test:overflow".into());
+    query_filter(&mut invalid)
+        .types
+        .push("test:overflow".into());
     assert_eq!(
         store.item_query(&key, &invalid, "", 1).await,
         Err(ItemError::InvalidPage)
     );
     invalid = query(ItemQueryScope::All);
-    invalid.filter.properties = vec![null.clone(); 65];
+    query_filter(&mut invalid).properties = vec![null.clone(); 65];
     assert_eq!(
         store.item_query(&key, &invalid, "", 1).await,
         Err(ItemError::InvalidPage)
     );
-    invalid.filter.properties = vec![ItemPropertyFilter {
+    query_filter(&mut invalid).properties = vec![ItemPropertyFilter {
         path: vec!["key".into(); 33],
         ..null.clone()
     }];
@@ -1404,7 +1411,7 @@ async fn query_input_limits(store: &Store) {
         store.item_query(&key, &invalid, "", 1).await,
         Err(ItemError::InvalidPage)
     );
-    invalid.filter.properties[0].path.truncate(32);
+    query_filter(&mut invalid).properties[0].path.truncate(32);
     assert!(
         store
             .item_query(&key, &invalid, "", 1)
@@ -1413,19 +1420,19 @@ async fn query_input_limits(store: &Store) {
             .entries
             .is_empty()
     );
-    invalid.filter.properties[0].path.clear();
+    query_filter(&mut invalid).properties[0].path.clear();
     assert_eq!(
         store.item_query(&key, &invalid, "", 1).await,
         Err(ItemError::InvalidPage)
     );
-    invalid.filter.properties.clear();
-    invalid.filter.types = vec!["test:duplicate".into(); 129];
+    query_filter(&mut invalid).properties.clear();
+    query_filter(&mut invalid).types = vec!["test:duplicate".into(); 129];
     assert_eq!(
         store.item_query(&key, &invalid, "", 1).await,
         Err(ItemError::InvalidPage)
     );
     let mut large = query(ItemQueryScope::All);
-    large.filter.properties.push(property(
+    query_filter(&mut large).properties.push(property(
         &["value"],
         ItemPropertyOperator::Eq,
         ItemScalar::String("v".repeat(MAX_ITEM_PROPERTIES_BYTES)),
@@ -1438,7 +1445,8 @@ async fn query_input_limits(store: &Store) {
             .entries
             .is_empty()
     );
-    large.filter.properties[0].value = ItemScalar::String("v".repeat(MAX_ITEM_COMMAND_BYTES));
+    query_filter(&mut large).properties[0].value =
+        ItemScalar::String("v".repeat(MAX_ITEM_COMMAND_BYTES));
     assert_eq!(
         store.item_query(&key, &large, "", 1).await,
         Err(ItemError::InvalidPage)
@@ -1477,14 +1485,16 @@ async fn explain_contract(store: &Store) {
         parent: created.created_items["source"].clone(),
         relation: "test:planned-relation".into(),
     });
-    planned.filter.types.push("test:planned".into());
-    planned.filter.properties.push(property(
+    query_filter(&mut planned).types.push("test:planned".into());
+    query_filter(&mut planned).properties.push(property(
         &["rank"],
         ItemPropertyOperator::Gte,
         ItemScalar::Integer(1),
     ));
-    planned.edge_filter.types.push("test:assertion".into());
-    planned.edge_filter.properties.push(property(
+    query_edge_filter(&mut planned)
+        .types
+        .push("test:assertion".into());
+    query_edge_filter(&mut planned).properties.push(property(
         &["confirmed"],
         ItemPropertyOperator::Eq,
         ItemScalar::Bool(true),
@@ -1512,7 +1522,7 @@ async fn explain_contract(store: &Store) {
         }
     }
     let mut other = planned.clone();
-    other.filter.types.push("test:other".into());
+    query_filter(&mut other).types.push("test:other".into());
     for (query, after, limit) in [
         (&planned, "invalid-cursor", 1),
         (&other, page.through.as_str(), 1),
@@ -1570,8 +1580,8 @@ async fn candidate_query_contract(store: &Store) {
         .await
         .unwrap();
     let mut equality = query(ItemQueryScope::All);
-    equality.filter.types = vec!["test:planned".into(), "test:even".into()];
-    equality.filter.properties = vec![
+    query_filter(&mut equality).types = vec!["test:planned".into(), "test:even".into()];
+    query_filter(&mut equality).properties = vec![
         property(
             &["members"],
             ItemPropertyOperator::Eq,
@@ -1589,17 +1599,17 @@ async fn candidate_query_contract(store: &Store) {
         ),
     ];
     let mut unique = equality.clone();
-    unique.filter.properties = vec![property(
+    query_filter(&mut unique).properties = vec![property(
         &["ordinal"],
         ItemPropertyOperator::Eq,
         ItemScalar::Integer(4),
     )];
     let mut typed = equality.clone();
-    typed.filter.properties.clear();
+    query_filter(&mut typed).properties.clear();
     let mut range = typed.clone();
     // A broad range and a multivalue field must keep one result per owner and
     // cannot materialize the entire matching population ahead of each page.
-    range.filter.properties = vec![
+    query_filter(&mut range).properties = vec![
         property(
             &["ranks"],
             ItemPropertyOperator::Gte,
@@ -1612,7 +1622,7 @@ async fn candidate_query_contract(store: &Store) {
         ),
     ];
     let mut untyped_range = range.clone();
-    untyped_range.filter.types.clear();
+    query_filter(&mut untyped_range).types.clear();
     let mut roots = equality.clone();
     roots.scope = ItemQueryScope::Roots {
         relation: "test:root".into(),
@@ -1684,6 +1694,14 @@ async fn candidate_query_contract(store: &Store) {
                 if !after.is_empty() {
                     assert!(plan[driver_position].contains("owner_id>?"), "{plan:?}");
                 }
+            }
+            for line in plan.iter().filter(|line| line.contains("SEARCH ft ")) {
+                assert!(
+                    line.contains("owner_kind=?")
+                        && line.contains("owner_id=?")
+                        && line.contains("type_id=?"),
+                    "type probe must bind the complete owner and type: {plan:?}"
+                );
             }
             for line in plan.iter().filter(|line| line.contains("SEARCH fp ")) {
                 assert!(

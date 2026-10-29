@@ -1,7 +1,15 @@
 //! A process exit observation is distinct from a dead socket or a timeout.
 use crate::{Error, Result};
 use std::path::Path;
-use weft_mount_bridge::{ExtensionProcess, VolumeStatistics};
+use weft_mount_bridge::{ExtensionProcess, FileSystemType, VolumeStatistics};
+
+#[cfg(any(target_os = "macos", test))]
+fn verify_mount_type(actual: &[u8], expected: &FileSystemType) -> Result<()> {
+    if actual != expected.as_str().as_bytes() {
+        return Err(Error::Invalid("OS mount filesystem type mismatch"));
+    }
+    Ok(())
+}
 
 pub(super) fn statistics(path: &Path) -> Result<VolumeStatistics> {
     let stat = nix::sys::statvfs::statvfs(path).map_err(std::io::Error::from)?;
@@ -181,7 +189,7 @@ mod macos {
         }
     }
 
-    pub(crate) fn verify_mount(path: &Path) -> Result<()> {
+    pub(crate) fn verify_mount(path: &Path, expected: &FileSystemType) -> Result<()> {
         if !path.is_absolute()
             || std::fs::symlink_metadata(path)?.file_type().is_symlink()
             || std::fs::canonicalize(path)? != path
@@ -205,12 +213,7 @@ mod macos {
         }
         let bytes: Vec<u8> = stat.f_fstypename.iter().map(|c| *c as u8).collect();
         let kind = CStr::from_bytes_until_nul(&bytes).map_err(|_| Error::ProcessIdentity)?;
-        if kind.to_bytes() != b"weftfs" {
-            return Err(Error::Invalid(
-                "mount is not the production weftfs filesystem",
-            ));
-        }
-        Ok(())
+        verify_mount_type(kind.to_bytes(), expected)
     }
 }
 
@@ -229,8 +232,29 @@ impl ProcessWatch {
     }
 }
 #[cfg(not(target_os = "macos"))]
-pub(super) fn verify_mount(_: &Path) -> Result<()> {
+pub(super) fn verify_mount(_: &Path, _: &FileSystemType) -> Result<()> {
     Err(Error::Invalid("FSKit requires macOS"))
+}
+
+#[cfg(test)]
+mod type_tests {
+    use super::*;
+
+    #[test]
+    fn mount_type_must_match_the_explicit_host_configuration() {
+        for name in ["weftfs", "weftvq3"] {
+            let expected = FileSystemType::parse(name.into()).unwrap();
+            assert!(verify_mount_type(name.as_bytes(), &expected).is_ok());
+            for other in ["weftfs", "weftvq3", "apfs", "WEFTVQ3", ""] {
+                if other != name {
+                    assert!(matches!(
+                        verify_mount_type(other.as_bytes(), &expected),
+                        Err(Error::Invalid("OS mount filesystem type mismatch"))
+                    ));
+                }
+            }
+        }
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]

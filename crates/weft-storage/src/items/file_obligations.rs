@@ -6,7 +6,9 @@ use super::{
 };
 use crate::Store;
 use sea_orm::{
-    ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
+    QuerySelect,
+    sea_query::{Alias, Expr, ExprTrait, Query},
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -29,6 +31,10 @@ pub struct ItemFileObligations {
     pub hash: String,
     pub items: Vec<ItemHashReference>,
     pub local: Vec<LocalHashReference>,
+    /// A live durable input can still expose this hash. Hosts must reject local
+    /// release independently of current Item/selected/local facts. This protects
+    /// the entire retained ItemSpace, not only a particular view's matched files.
+    pub retained: bool,
 }
 
 impl Store {
@@ -91,6 +97,7 @@ impl Store {
             hash: hash.to_owned(),
             items: Vec::new(),
             local: Vec::new(),
+            retained: retained_hash(tx, hash).await?,
         };
         for row in items {
             let space = checked_key(&row.app_id, &row.workspace_id, &row.item_id)?;
@@ -133,6 +140,50 @@ impl Store {
         }
         Ok(result)
     }
+}
+
+/// One indexed existence check per current/history relation, without enumerating
+/// views, copying bytes, or opening file readers. The outer lifecycle fence makes
+/// this participate in the same release decision as acquisition and capture.
+async fn retained_hash(tx: &DatabaseTransaction, hash: &str) -> ItemResult<bool> {
+    fn field(table: &str, name: &str) -> Expr {
+        Expr::col((Alias::new(table), Alias::new(name)))
+    }
+    for (table, historical) in [("weft_item", false), ("weft_item_history", true)] {
+        let mut pins = Query::select();
+        pins.expr(Expr::val(1))
+            .from_as(
+                Alias::new(super::retained_inputs::OWNERS),
+                Alias::new("pin"),
+            )
+            .and_where(field("pin", "app_id").eq(field("f", "app_id")))
+            .and_where(field("pin", "workspace_id").eq(field("f", "workspace_id")))
+            .and_where(field("pin", "change_head").gte(field("f", "valid_from")));
+        if historical {
+            pins.and_where(field("pin", "epoch").eq(field("f", "input_epoch")))
+                .and_where(field("pin", "change_head").lt(field("f", "valid_to")));
+        } else {
+            let epoch = Query::select()
+                .column(Alias::new("epoch"))
+                .from_as(Alias::new("weft_item_space"), Alias::new("s"))
+                .and_where(field("s", "app_id").eq(field("f", "app_id")))
+                .and_where(field("s", "workspace_id").eq(field("f", "workspace_id")))
+                .to_owned();
+            pins.and_where(field("pin", "epoch").eq(Expr::SubQuery(None, Box::new(epoch.into()))));
+        }
+        let select = Query::select()
+            .expr(Expr::val(1))
+            .from_as(Alias::new(table), Alias::new("f"))
+            .and_where(field("f", "file_hash").eq(hash))
+            .and_where(field("f", "alive").eq(true))
+            .and_where(Expr::exists(pins))
+            .limit(1)
+            .to_owned();
+        if tx.query_one(&select).await?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn checked_key(app: &str, workspace: &str, item: &str) -> ItemResult<ItemSpaceKey> {

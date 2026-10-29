@@ -3,12 +3,14 @@ mod window;
 use super::{
     crdt,
     entities::{item, local_file},
-    persistence, *,
+    persistence,
+    query_source::{QuerySource, QueryTable},
+    *,
 };
 use crate::{Store, repository::db};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
-    QueryResult, QuerySelect, Set,
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, FromQueryResult, QueryFilter,
+    QueryOrder, QueryResult, QuerySelect, Set,
     sea_query::{
         Alias, Cond, Expr, ExprTrait, JoinType, OnConflict, Order, Query, SelectStatement,
         SimpleExpr,
@@ -22,6 +24,34 @@ fn eq_col(left_table: &str, left: &str, right_table: &str, right: &str) -> Simpl
     col(left_table, left).eq(col(right_table, right))
 }
 
+/// Query identity binds the explicit read point, including the durable owner token.
+/// Current cursors retain live keyset semantics rather than binding a moving head.
+pub(super) fn read_point_binding(
+    point: &ItemReadPoint,
+    context: &impl serde::Serialize,
+) -> ItemResult<String> {
+    let bytes = serde_json::to_vec(&("weft-item-read-point-v1", point, context))
+        .map_err(|_| ItemError::InvalidPage)?;
+    Ok(blake3::hash(&bytes).to_hex().to_string())
+}
+
+/// Close every owned short read explicitly, including validation failures on OPFS.
+pub(super) async fn finish_read<T>(
+    tx: DatabaseTransaction,
+    result: ItemResult<T>,
+) -> ItemResult<T> {
+    match result {
+        Ok(value) => {
+            db!(tx.commit())?;
+            Ok(value)
+        }
+        Err(error) => {
+            db!(tx.rollback())?;
+            Err(error)
+        }
+    }
+}
+
 fn encode_cursor(
     key: &ItemSpaceKey,
     direction: &str,
@@ -29,6 +59,17 @@ fn encode_cursor(
     id: &str,
 ) -> ItemResult<String> {
     serde_json::to_string(&(key, direction, anchor, id)).map_err(|_| ItemError::InvalidPage)
+}
+
+fn encode_cursor_at(
+    point: &ItemReadPoint,
+    key: &ItemSpaceKey,
+    direction: &str,
+    anchor: Option<&str>,
+    id: &str,
+) -> ItemResult<String> {
+    serde_json::to_string(&(read_point_binding(point, &())?, key, direction, anchor, id))
+        .map_err(|_| ItemError::InvalidPage)
 }
 fn decode_cursor(
     key: &ItemSpaceKey,
@@ -55,6 +96,42 @@ fn decode_cursor(
     }
     Ok(id)
 }
+
+fn decode_cursor_at(
+    point: &ItemReadPoint,
+    key: &ItemSpaceKey,
+    direction: &str,
+    anchor: Option<&str>,
+    after: &str,
+) -> ItemResult<String> {
+    if after.is_empty() {
+        return Ok(String::new());
+    }
+    // Allow JSON escaping of both bounded scope strings plus the anchor and row ID.
+    if after.len() > 2048 {
+        return Err(ItemError::InvalidPage);
+    }
+    let (binding, scope, saved_direction, saved_anchor, id): (
+        String,
+        ItemSpaceKey,
+        String,
+        Option<String>,
+        String,
+    ) = serde_json::from_str(after).map_err(|_| ItemError::InvalidPage)?;
+    if binding != read_point_binding(point, &())?
+        || &scope != key
+        || saved_direction != direction
+        || saved_anchor.as_deref() != anchor
+    {
+        return Err(ItemError::InvalidPage);
+    }
+    if anchor.is_some() && direction != "local" {
+        crdt::edge_id(&id).map_err(|_| ItemError::InvalidPage)?;
+    } else {
+        crdt::node_id(&id).map_err(|_| ItemError::InvalidPage)?;
+    }
+    Ok(id)
+}
 fn validate_page(key: &ItemSpaceKey, limit: u32) -> ItemResult<()> {
     crdt::validate_key(key)?;
     if !(1..=MAX_ITEM_PAGE).contains(&limit) {
@@ -64,17 +141,26 @@ fn validate_page(key: &ItemSpaceKey, limit: u32) -> ItemResult<()> {
     }
 }
 
-fn ordered_cursor(
+fn ordered_cursor_at(
+    point: &ItemReadPoint,
     key: &ItemSpaceKey,
     parent: &str,
     position: &str,
     id: &str,
 ) -> ItemResult<String> {
-    serde_json::to_string(&(key, "ordered_children", parent, position, id))
-        .map_err(|_| ItemError::InvalidPage)
+    serde_json::to_string(&(
+        read_point_binding(point, &())?,
+        key,
+        "ordered_children",
+        parent,
+        position,
+        id,
+    ))
+    .map_err(|_| ItemError::InvalidPage)
 }
 
-fn decode_ordered_cursor(
+fn decode_ordered_cursor_at(
+    point: &ItemReadPoint,
     key: &ItemSpaceKey,
     parent: &str,
     after: &str,
@@ -86,14 +172,19 @@ fn decode_ordered_cursor(
     if after.len() > 4 * 1024 {
         return Err(ItemError::InvalidPage);
     }
-    let (scope, direction, saved_parent, position, id): (
+    let (binding, scope, direction, saved_parent, position, id): (
+        String,
         ItemSpaceKey,
         String,
         String,
         String,
         String,
     ) = serde_json::from_str(after).map_err(|_| ItemError::InvalidPage)?;
-    if &scope != key || direction != "ordered_children" || saved_parent != parent {
+    if binding != read_point_binding(point, &())?
+        || &scope != key
+        || direction != "ordered_children"
+        || saved_parent != parent
+    {
         return Err(ItemError::InvalidPage);
     }
     let position = crdt::position(&position)?.as_bytes().to_vec();
@@ -143,18 +234,21 @@ pub(super) fn summary(row: &QueryResult) -> ItemResult<ItemSummary> {
 
 // A root has no alive incoming edge whose canonical parent is alive.
 fn root_visible(alias: &str, relation: &str) -> SimpleExpr {
+    root_visible_at(&QuerySource::current(), alias, relation)
+}
+
+fn root_visible_at(input: &QuerySource, alias: &str, relation: &str) -> SimpleExpr {
     let incoming = Query::select()
         .expr(Expr::val(1))
-        .from_as(Alias::new("weft_item_edge"), Alias::new("e"))
+        .from(input.table_as(QueryTable::Edge, "e"))
         .and_where(eq_col("e", "app_id", alias, "app_id"))
         .and_where(eq_col("e", "workspace_id", alias, "workspace_id"))
         .and_where(eq_col("e", "child_id", alias, "item_id"))
         .and_where(col("e", "alive").eq(true))
         .and_where(col("e", "relation").eq(relation))
-        .join_as(
+        .join(
             JoinType::InnerJoin,
-            Alias::new("weft_item"),
-            Alias::new("p"),
+            input.table_as(QueryTable::Item, "p"),
             Cond::all()
                 .add(eq_col("p", "app_id", "e", "app_id"))
                 .add(eq_col("p", "workspace_id", "e", "workspace_id"))
@@ -167,6 +261,16 @@ fn root_visible(alias: &str, relation: &str) -> SimpleExpr {
 
 // Shared visibility, explicit projection and ordering for ordinary pages and point windows.
 fn list_query(
+    key: &ItemSpaceKey,
+    direction: &str,
+    anchor: Option<&str>,
+    limit: u32,
+) -> SelectStatement {
+    list_query_at(&QuerySource::current(), key, direction, anchor, limit)
+}
+
+fn list_query_at(
+    input: &QuerySource,
     key: &ItemSpaceKey,
     direction: &str,
     anchor: Option<&str>,
@@ -185,15 +289,19 @@ fn list_query(
             relation: DIRECTORY_RELATION.to_owned(),
         },
     };
-    let mut query = select_query(key, &scope, limit);
-    query.and_where(directory_visible("i"));
+    let mut query = select_query(input, key, &scope, limit);
+    query.and_where(directory_visible_at(input, "i"));
     query
 }
 
 fn directory_visible(alias: &str) -> SimpleExpr {
+    directory_visible_at(&QuerySource::current(), alias)
+}
+
+fn directory_visible_at(input: &QuerySource, alias: &str) -> SimpleExpr {
     let typed = Query::select()
         .expr(Expr::val(1))
-        .from_as(Alias::new("weft_item_type"), Alias::new("dt"))
+        .from(input.table_as(QueryTable::Type, "dt"))
         .and_where(eq_col("dt", "app_id", alias, "app_id"))
         .and_where(eq_col("dt", "workspace_id", alias, "workspace_id"))
         .and_where(col("dt", "owner_kind").eq("item"))
@@ -203,12 +311,13 @@ fn directory_visible(alias: &str) -> SimpleExpr {
     col(alias, "kind").ne("metadata").or(Expr::exists(typed))
 }
 
-pub(super) fn select_query(
+/// Scope visibility only, without projection, order or pagination.
+/// Reachable membership is applied by the graph query compiler.
+pub(super) fn scope_query(
+    input: &QuerySource,
     key: &ItemSpaceKey,
     scope: &ItemQueryScope,
-    limit: u32,
 ) -> SelectStatement {
-    let ordered = matches!(scope, ItemQueryScope::Children { .. });
     let neighbor = match scope {
         ItemQueryScope::Children { parent, relation } => {
             Some((parent, relation, "parent_id", "child_id"))
@@ -219,6 +328,46 @@ pub(super) fn select_query(
         _ => None,
     };
     let mut query = Query::select();
+    query
+        .from(input.table_as(QueryTable::Item, "i"))
+        .and_where(col("i", "app_id").eq(&key.app_id))
+        .and_where(col("i", "workspace_id").eq(&key.workspace_id))
+        .and_where(col("i", "alive").eq(true));
+    if let Some((anchor, relation, anchor_column, neighbor_column)) = neighbor {
+        query
+            .join(
+                JoinType::InnerJoin,
+                input.table_as(QueryTable::Edge, "e"),
+                Cond::all()
+                    .add(eq_col("e", "app_id", "i", "app_id"))
+                    .add(eq_col("e", "workspace_id", "i", "workspace_id"))
+                    .add(eq_col("e", neighbor_column, "i", "item_id")),
+            )
+            .and_where(col("e", anchor_column).eq(anchor.as_str()))
+            .and_where(col("e", "relation").eq(relation.as_str()))
+            .and_where(col("e", "alive").eq(true))
+            .join(
+                JoinType::InnerJoin,
+                input.table_as(QueryTable::Item, "a"),
+                Cond::all()
+                    .add(eq_col("a", "app_id", "e", "app_id"))
+                    .add(eq_col("a", "workspace_id", "e", "workspace_id"))
+                    .add(eq_col("a", "item_id", "e", anchor_column)),
+            )
+            .and_where(col("a", "alive").eq(true));
+    } else if let ItemQueryScope::Roots { relation } = scope {
+        query.and_where(root_visible_at(input, "i", relation));
+    }
+    query
+}
+
+pub(super) fn select_query(
+    input: &QuerySource,
+    key: &ItemSpaceKey,
+    scope: &ItemQueryScope,
+    limit: u32,
+) -> SelectStatement {
+    let mut query = scope_query(input, key, scope);
     // Explicit columns exclude Item properties, bodies and CRDT checkpoints from listings.
     for column in [
         "item_id",
@@ -232,37 +381,12 @@ pub(super) fn select_query(
     ] {
         query.expr_as(col("i", column), Alias::new(column));
     }
-    query
-        .from_as(Alias::new("weft_item"), Alias::new("i"))
-        .and_where(col("i", "app_id").eq(&key.app_id))
-        .and_where(col("i", "workspace_id").eq(&key.workspace_id))
-        .and_where(col("i", "alive").eq(true))
-        .limit(u64::from(limit) + 1);
-    if let Some((anchor, relation, anchor_column, neighbor_column)) = neighbor {
-        query
-            .join_as(
-                JoinType::InnerJoin,
-                Alias::new("weft_item_edge"),
-                Alias::new("e"),
-                Cond::all()
-                    .add(eq_col("e", "app_id", "i", "app_id"))
-                    .add(eq_col("e", "workspace_id", "i", "workspace_id"))
-                    .add(eq_col("e", neighbor_column, "i", "item_id")),
-            )
-            .and_where(col("e", anchor_column).eq(anchor.as_str()))
-            .and_where(col("e", "relation").eq(relation.as_str()))
-            .and_where(col("e", "alive").eq(true))
-            .join_as(
-                JoinType::InnerJoin,
-                Alias::new("weft_item"),
-                Alias::new("a"),
-                Cond::all()
-                    .add(eq_col("a", "app_id", "e", "app_id"))
-                    .add(eq_col("a", "workspace_id", "e", "workspace_id"))
-                    .add(eq_col("a", "item_id", "e", anchor_column)),
-            )
-            .and_where(col("a", "alive").eq(true));
-        if ordered {
+    query.limit(u64::from(limit) + 1);
+    if matches!(
+        scope,
+        ItemQueryScope::Children { .. } | ItemQueryScope::Parents { .. }
+    ) {
+        if matches!(scope, ItemQueryScope::Children { .. }) {
             // Full bounded positions and UUID byte keys share the covering index.
             for column in ["position", "edge_sort"] {
                 query.order_by((Alias::new("e"), Alias::new(column)), Order::Asc);
@@ -283,15 +407,32 @@ pub(super) fn select_query(
             query.expr_as(col("e", column), Alias::new(format!("edge_{column}")));
         }
     } else {
-        if let ItemQueryScope::Roots { relation } = scope {
-            query.and_where(root_visible("i", relation));
-        }
         query.order_by((Alias::new("i"), Alias::new("item_id")), Order::Asc);
     }
     query
 }
 
 fn decode_list(
+    rows: Vec<QueryResult>,
+    key: &ItemSpaceKey,
+    direction: &str,
+    anchor: Option<&str>,
+    after: &str,
+    limit: u32,
+) -> ItemResult<ItemList> {
+    decode_list_at(
+        &ItemReadPoint::Current,
+        rows,
+        key,
+        direction,
+        anchor,
+        after,
+        limit,
+    )
+}
+
+fn decode_list_at(
+    point: &ItemReadPoint,
     mut rows: Vec<QueryResult>,
     key: &ItemSpaceKey,
     direction: &str,
@@ -312,13 +453,19 @@ fn decode_list(
                 .map_err(|_| ItemError::Schema)?
                 .to_string();
             through = if ordered {
-                ordered_cursor(key, anchor.ok_or(ItemError::InvalidPage)?, &position, &id)?
+                ordered_cursor_at(
+                    point,
+                    key,
+                    anchor.ok_or(ItemError::InvalidPage)?,
+                    &position,
+                    &id,
+                )?
             } else {
-                encode_cursor(key, direction, anchor, &id)?
+                encode_cursor_at(point, key, direction, anchor, &id)?
             };
             Some(edge_value(&row)?)
         } else {
-            through = encode_cursor(key, direction, anchor, &item.id)?;
+            through = encode_cursor_at(point, key, direction, anchor, &item.id)?;
             None
         };
         entries.push(ItemEntry { item, edge });
@@ -390,18 +537,86 @@ impl Store {
     }
 
     pub async fn item_get(&self, key: &ItemSpaceKey, item_id: &str) -> ItemResult<Option<Item>> {
+        self.item_get_at(key, &ItemReadPoint::Current, item_id)
+            .await
+    }
+
+    pub async fn item_get_at(
+        &self,
+        key: &ItemSpaceKey,
+        point: &ItemReadPoint,
+        item_id: &str,
+    ) -> ItemResult<Option<Item>> {
         crdt::validate_key(key)?;
         crdt::node_id(item_id)?;
-        let Some(row) = db!(item::Entity::find_by_id((
-            key.app_id.clone(),
-            key.workspace_id.clone(),
-            item_id.to_owned()
-        ))
-        .one(&self.connection))?
-        else {
-            return Ok(None);
-        };
-        item_value(row).map(Some)
+        let tx = self.item_query_snapshot().await?;
+        let result = async {
+            let input = QuerySource::resolve(&tx, key, point).await?;
+            let query = Query::select()
+                .columns(
+                    QueryTable::Item
+                        .columns()
+                        .iter()
+                        .map(|column| Alias::new(*column)),
+                )
+                .from(input.table(QueryTable::Item))
+                .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
+                .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
+                .and_where(Expr::col(Alias::new("item_id")).eq(item_id))
+                .to_owned();
+            let row = db!(tx.query_one(&query))?;
+            row.map(|row| item_value(item::Model::from_query_result(&row, "")?))
+                .transpose()
+        }
+        .await;
+        finish_read(tx, result).await
+    }
+
+    /// Read only the metadata header, including the retained file identity.
+    pub async fn item_summary(
+        &self,
+        key: &ItemSpaceKey,
+        item_id: &str,
+    ) -> ItemResult<Option<ItemSummary>> {
+        self.item_summary_at(key, &ItemReadPoint::Current, item_id)
+            .await
+    }
+
+    pub async fn item_summary_at(
+        &self,
+        key: &ItemSpaceKey,
+        point: &ItemReadPoint,
+        item_id: &str,
+    ) -> ItemResult<Option<ItemSummary>> {
+        crdt::validate_key(key)?;
+        crdt::node_id(item_id)?;
+        let tx = self.item_query_snapshot().await?;
+        let result = async {
+            let input = QuerySource::resolve(&tx, key, point).await?;
+            let query = Query::select()
+                .columns(
+                    [
+                        "item_id",
+                        "kind",
+                        "types",
+                        "title",
+                        "file_hash",
+                        "file_size",
+                        "media_type",
+                        "alive",
+                    ]
+                    .map(Alias::new),
+                )
+                .from(input.table(QueryTable::Item))
+                .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
+                .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
+                .and_where(Expr::col(Alias::new("item_id")).eq(item_id))
+                .to_owned();
+            let row = db!(tx.query_one(&query))?;
+            row.as_ref().map(summary).transpose()
+        }
+        .await;
+        finish_read(tx, result).await
     }
 
     pub async fn item_snapshot(
@@ -431,6 +646,7 @@ impl Store {
             "media_type",
             "alive",
             "projected_bytes",
+            "valid_from",
         ] {
             query.column((Alias::new("weft_item"), Alias::new(column)));
         }
@@ -490,8 +706,22 @@ impl Store {
         after: &str,
         limit: u32,
     ) -> ItemResult<ItemList> {
-        self.item_list(key, "children", parent, after, limit).await
+        self.item_children_at(key, &ItemReadPoint::Current, parent, after, limit)
+            .await
     }
+
+    pub async fn item_children_at(
+        &self,
+        key: &ItemSpaceKey,
+        point: &ItemReadPoint,
+        parent: Option<&str>,
+        after: &str,
+        limit: u32,
+    ) -> ItemResult<ItemList> {
+        self.item_list_at(key, point, "children", parent, after, limit)
+            .await
+    }
+
     pub async fn item_parents(
         &self,
         key: &ItemSpaceKey,
@@ -499,13 +729,26 @@ impl Store {
         after: &str,
         limit: u32,
     ) -> ItemResult<ItemList> {
-        self.item_list(key, "parents", Some(child), after, limit)
+        self.item_parents_at(key, &ItemReadPoint::Current, child, after, limit)
             .await
     }
 
-    async fn item_list(
+    pub async fn item_parents_at(
         &self,
         key: &ItemSpaceKey,
+        point: &ItemReadPoint,
+        child: &str,
+        after: &str,
+        limit: u32,
+    ) -> ItemResult<ItemList> {
+        self.item_list_at(key, point, "parents", Some(child), after, limit)
+            .await
+    }
+
+    async fn item_list_at(
+        &self,
+        key: &ItemSpaceKey,
+        point: &ItemReadPoint,
         direction: &str,
         anchor: Option<&str>,
         after: &str,
@@ -515,34 +758,46 @@ impl Store {
         if let Some(id) = anchor {
             crdt::node_id(id)?;
         }
-        let ordered = direction == "children" && anchor.is_some();
-        let (after_id, after_order) = if let Some(parent) = anchor.filter(|_| ordered) {
-            (String::new(), decode_ordered_cursor(key, parent, after)?)
-        } else {
-            (decode_cursor(key, direction, anchor, after)?, None)
-        };
-        let mut query = list_query(key, direction, anchor, limit);
-        if ordered {
-            if let Some((position, edge_sort)) = after_order {
-                query
-                    .and_where(col("e", "position").gte(position.clone()))
-                    .cond_where(
-                        Cond::any()
-                            .add(col("e", "position").gt(position.clone()))
-                            .add(
-                                Cond::all()
-                                    .add(col("e", "position").eq(position))
-                                    .add(col("e", "edge_sort").gt(edge_sort)),
-                            ),
-                    );
+        let tx = self.item_query_snapshot().await?;
+        let result = async {
+            let input = QuerySource::resolve(&tx, key, point).await?;
+            let ordered = direction == "children" && anchor.is_some();
+            let (after_id, after_order) = if let Some(parent) = anchor.filter(|_| ordered) {
+                (
+                    String::new(),
+                    decode_ordered_cursor_at(point, key, parent, after)?,
+                )
+            } else {
+                (
+                    decode_cursor_at(point, key, direction, anchor, after)?,
+                    None,
+                )
+            };
+            let mut query = list_query_at(&input, key, direction, anchor, limit);
+            if ordered {
+                if let Some((position, edge_sort)) = after_order {
+                    query
+                        .and_where(col("e", "position").gte(position.clone()))
+                        .cond_where(
+                            Cond::any()
+                                .add(col("e", "position").gt(position.clone()))
+                                .add(
+                                    Cond::all()
+                                        .add(col("e", "position").eq(position))
+                                        .add(col("e", "edge_sort").gt(edge_sort)),
+                                ),
+                        );
+                }
+            } else if anchor.is_some() {
+                query.and_where(col("e", "edge_id").gt(after_id));
+            } else {
+                query.and_where(col("i", "item_id").gt(after_id));
             }
-        } else if anchor.is_some() {
-            query.and_where(col("e", "edge_id").gt(after_id));
-        } else {
-            query.and_where(col("i", "item_id").gt(after_id));
+            let rows = db!(tx.query_all(&query))?;
+            decode_list_at(point, rows, key, direction, anchor, after, limit)
         }
-        let rows = db!(self.connection.query_all(&query))?;
-        decode_list(rows, key, direction, anchor, after, limit)
+        .await;
+        finish_read(tx, result).await
     }
 
     pub async fn item_local_file(
@@ -948,4 +1203,57 @@ pub(super) fn item_value(row: item::Model) -> ItemResult<Item> {
         properties,
         body_ref: row.body_ref,
     })
+}
+
+#[cfg(test)]
+mod read_point_cursor_tests {
+    use super::*;
+
+    #[test]
+    fn directory_pages_reject_other_read_points_and_retained_owners() {
+        let key = ItemSpaceKey {
+            app_id: "cursor-test".into(),
+            workspace_id: "space".into(),
+        };
+        let parent = "00000000-0000-4000-8000-000000000001";
+        let id = "00000000-0000-4000-8000-000000000002";
+        let retained = |owner: &str| {
+            ItemReadPoint::Retained(RetainedItemInput {
+                database_id: "00000000-0000-4000-8000-000000000003".into(),
+                space: key.clone(),
+                version: ItemReadVersion {
+                    epoch: "00000000-0000-4000-8000-000000000004".into(),
+                    change_head: 7,
+                },
+                retention_id: owner.into(),
+            })
+        };
+        // Two owners may retain the same revision, but a page belongs to its owner.
+        let points = [
+            ItemReadPoint::Current,
+            retained("00000000-0000-4000-8000-000000000005"),
+            retained("00000000-0000-4000-8000-000000000006"),
+        ];
+        let position = loro::GraphPosition::try_from_bytes(vec![0x80])
+            .unwrap()
+            .to_string();
+        for point in &points {
+            let ordered = ordered_cursor_at(point, &key, parent, &position, id).unwrap();
+            for other in &points {
+                assert_eq!(
+                    decode_ordered_cursor_at(other, &key, parent, &ordered).is_ok(),
+                    point == other,
+                );
+            }
+            for (direction, anchor) in [("children", None), ("parents", Some(parent))] {
+                let cursor = encode_cursor_at(point, &key, direction, anchor, id).unwrap();
+                for other in &points {
+                    assert_eq!(
+                        decode_cursor_at(other, &key, direction, anchor, &cursor).is_ok(),
+                        point == other,
+                    );
+                }
+            }
+        }
+    }
 }

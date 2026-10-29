@@ -253,3 +253,61 @@ fn same_inode_alias_requires_actual_unlink_instead_of_rename_noop() {
         b"shared bytes"
     );
 }
+
+#[test]
+fn generation_link_uses_real_single_rename_over_and_keeps_old_directory_fd() {
+    use std::io::Read;
+    let temporary = tempfile::tempdir().unwrap();
+    let native = root(temporary.path());
+    let top = native.directory(&[]).unwrap();
+    let g0 = format!(".weft-publish-generation-{}", uuid::Uuid::new_v4());
+    let g1 = format!(".weft-publish-generation-{}", uuid::Uuid::new_v4());
+    top.create(&g0, EntryKind::Directory, None).unwrap();
+    top.create(&g1, EntryKind::Directory, None).unwrap();
+    std::fs::write(temporary.path().join(&g0).join("old"), b"old bytes").unwrap();
+    std::fs::write(temporary.path().join(&g1).join("new"), b"new bytes").unwrap();
+    top.create("current", EntryKind::GenerationLink, Some(&g0))
+        .unwrap();
+    let mut held = std::fs::File::open(temporary.path().join("current/old")).unwrap();
+    let old_directory = std::fs::File::open(temporary.path().join("current")).unwrap();
+    let old = top.observe("current").unwrap().unwrap();
+    assert!(
+        top.create("escape", EntryKind::GenerationLink, Some("../elsewhere"))
+            .is_err()
+    );
+    assert!(
+        top.create(
+            "missing",
+            EntryKind::GenerationLink,
+            Some(&format!(
+                ".weft-publish-generation-{}",
+                uuid::Uuid::new_v4()
+            ))
+        )
+        .is_err()
+    );
+    top.create("pending", EntryKind::GenerationLink, Some(&g1))
+        .unwrap();
+    top.rename("pending", &top, "current", true).unwrap();
+    assert_ne!(
+        top.observe("current").unwrap().unwrap().file_id,
+        old.file_id
+    );
+    assert_eq!(
+        top.observe("current")
+            .unwrap()
+            .unwrap()
+            .link_target
+            .as_deref(),
+        Some(g1.as_str())
+    );
+    assert_eq!(
+        std::fs::read(temporary.path().join("current/new")).unwrap(),
+        b"new bytes"
+    );
+    let mut bytes = Vec::new();
+    held.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, b"old bytes");
+    assert!(old_directory.metadata().unwrap().is_dir());
+    assert!(top.observe("pending").unwrap().is_none());
+}

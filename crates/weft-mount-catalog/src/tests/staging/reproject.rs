@@ -70,7 +70,9 @@ async fn project_plan(f: &Fixture, source: &Entry) -> PublicationIntent {
 fn create_disk(path: &std::path::Path, entry: &Entry) {
     match entry.kind {
         EntryKind::Directory => std::fs::create_dir(path).unwrap(),
-        EntryKind::CycleLink => symlink(entry.link_target.as_ref().unwrap(), path).unwrap(),
+        EntryKind::CycleLink | EntryKind::GenerationLink => {
+            symlink(entry.link_target.as_ref().unwrap(), path).unwrap()
+        }
         EntryKind::File => panic!("Reproject cannot replace ordinary files"),
     }
 }

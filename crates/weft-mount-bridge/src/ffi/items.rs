@@ -401,17 +401,10 @@ impl MountBridge {
 
     pub async fn lookup_item(&self, parent_native_id: u64, name: String) -> Result<Snapshot> {
         let inner = self.inner.clone();
-        let parent = inner.item(parent_native_id)?.identity.occurrence_id;
+        let target = inner.item(parent_native_id)?.target(inner.session());
         self.owned(async move {
             let reservation = inner.reserve_retain()?;
-            let snapshot = inner
-                .client
-                .lookup(LookupRequest {
-                    session: inner.session(),
-                    parent,
-                    name,
-                })
-                .await?;
+            let snapshot = inner.client.lookup(LookupRequest { target, name }).await?;
             reservation.receive(&snapshot)?;
             Ok(snapshot)
         })
@@ -659,6 +652,19 @@ impl MountBridge {
         kind: EntryKind,
         link_target: Option<String>,
     ) -> Result<ActualCallback> {
+        // Classification only: host ticket + catalog prepared-root validation
+        // authorize this target. Ordinary symlink creation remains unsupported.
+        let kind = if kind == EntryKind::CycleLink
+            && link_target
+                .as_deref()
+                .and_then(|target| target.strip_prefix(".weft-publish-generation-"))
+                .is_some_and(|id| {
+                    uuid::Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == id)
+                }) {
+            EntryKind::GenerationLink
+        } else {
+            kind
+        };
         let actual = ActualCallback::Create {
             parent: self.inner.item(parent_native_id)?.identity.occurrence_id,
             name,
@@ -727,7 +733,7 @@ impl MountBridge {
     ) -> Result<MutationResult> {
         let inner = self.inner.clone();
         let parent = inner.item(parent_native_id)?.identity.occurrence_id;
-        if kind == EntryKind::CycleLink {
+        if matches!(kind, EntryKind::CycleLink | EntryKind::GenerationLink) {
             return Err(MountError::new(
                 FailureCode::Unsupported,
                 "ordinary symlink creation is unsupported",
@@ -770,11 +776,15 @@ impl MountBridge {
             over_native_id,
         )?;
         let inner = self.inner.clone();
+        let source_target = inner.item(source_parent_native_id)?.target(inner.session());
+        let destination_target = inner
+            .item(destination_parent_native_id)?
+            .target(inner.session());
         self.owned(async move {
             let ActualCallback::Rename {
                 file_id,
                 native_incarnation,
-                source_parent,
+                source_parent: _,
                 source_name,
                 destination_parent,
                 destination_name,
@@ -790,8 +800,7 @@ impl MountBridge {
             let source = inner
                 .client
                 .lookup(LookupRequest {
-                    session: inner.session(),
-                    parent: source_parent,
+                    target: source_target,
                     name: source_name,
                 })
                 .await?;
@@ -806,8 +815,7 @@ impl MountBridge {
                 let entry = inner
                     .client
                     .lookup(LookupRequest {
-                        session: inner.session(),
-                        parent: destination_parent,
+                        target: destination_target,
                         name: destination_name.clone(),
                     })
                     .await?;
@@ -861,25 +869,19 @@ impl MountBridge {
     ) -> Result<MutationResult> {
         let actual = self.remove_actual(native_id, parent_native_id, name)?;
         let inner = self.inner.clone();
+        let target = inner.item(parent_native_id)?.target(inner.session());
         self.owned(async move {
             let ActualCallback::Remove {
                 file_id,
                 native_incarnation,
-                parent,
+                parent: _,
                 name,
             } = actual
             else {
                 unreachable!()
             };
             let lookup_retain = inner.reserve_retain()?;
-            let entry = inner
-                .client
-                .lookup(LookupRequest {
-                    session: inner.session(),
-                    parent,
-                    name,
-                })
-                .await?;
+            let entry = inner.client.lookup(LookupRequest { target, name }).await?;
             lookup_retain.receive(&entry)?;
             inner.release_snapshot(&entry);
             inner.drain_retains().await?;

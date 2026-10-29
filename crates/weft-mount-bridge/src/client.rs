@@ -102,6 +102,13 @@ impl MountClient {
     method!(lookup, LookupRequest, Snapshot, false);
     method!(get, ItemRequest, Snapshot, false);
     method!(page, PageRequest, DirectoryPage, false);
+    method!(
+        begin_directory,
+        BeginDirectoryRequest,
+        DirectoryLease,
+        false
+    );
+    method!(end_directory, EndDirectoryRequest, (), true);
     method!(readlink, ItemRequest, String, false);
     method!(set_attributes, SetAttributesRequest, Snapshot, false);
     method!(get_xattr, XattrRequest, Vec<u8>, false);
@@ -247,7 +254,7 @@ impl Validate for Snapshot {
             self.entry.file_id != 0
                 && self.entry.occurrence_id != 0
                 && self.native_incarnation != 0
-                && (self.entry.kind == EntryKind::File
+                && (matches!(self.entry.kind, EntryKind::File | EntryKind::Directory)
                     || self.native_incarnation == self.entry.file_id)
                 && self.sequence != 0
                 && self.entry.name.len() <= 255
@@ -283,27 +290,50 @@ impl Validate for ReclaimRequest {
 }
 impl Validate for LookupRequest {
     fn validate(&self) -> Result<()> {
-        self.session.validate()?;
-        bound(self.parent != 0)?;
-        name(&self.name)
+        self.target.validate()?;
+        if self.name == "." || self.name == ".." {
+            Ok(())
+        } else {
+            name(&self.name)
+        }
     }
 }
 impl Validate for PageRequest {
     fn validate(&self) -> Result<()> {
-        self.session.validate()?;
+        self.target.validate()?;
+        if let Some(id) = &self.lease_id {
+            operation(id)?;
+        }
         bound(
-            self.parent != 0
-                && (1..=MAX_PAGE_ENTRIES).contains(&self.limit)
-                && self.through.len() <= 4096,
+            (1..=MAX_PAGE_ENTRIES).contains(&self.limit)
+                && self.through.len() <= MAX_DIRECTORY_CURSOR_BYTES,
         )
+    }
+}
+impl Validate for BeginDirectoryRequest {
+    fn validate(&self) -> Result<()> {
+        self.target.validate()?;
+        operation(&self.lease_id)
+    }
+}
+impl Validate for EndDirectoryRequest {
+    fn validate(&self) -> Result<()> {
+        self.session.validate()?;
+        operation(&self.lease_id)
+    }
+}
+impl Validate for DirectoryLease {
+    fn validate(&self) -> Result<()> {
+        operation(&self.lease_id)?;
+        bound(self.generation.len() <= 128)
     }
 }
 impl Validate for DirectoryPage {
     fn validate(&self) -> Result<()> {
         bound(
             self.entries.len() <= MAX_PAGE_ENTRIES as usize
-                && self.through.len() <= 4096
-                && (!self.has_more || !self.entries.is_empty()),
+                && self.through.len() <= MAX_DIRECTORY_CURSOR_BYTES
+                && (!self.has_more || !self.through.is_empty()),
         )?;
         self.entries.iter().try_for_each(Validate::validate)
     }
@@ -410,7 +440,10 @@ impl Validate for CreateRequest {
         self.session.validate()?;
         operation(&self.operation_id)?;
         name(&self.name)?;
-        bound(self.parent != 0 && self.kind != EntryKind::CycleLink)
+        bound(
+            self.parent != 0
+                && !matches!(self.kind, EntryKind::CycleLink | EntryKind::GenerationLink),
+        )
     }
 }
 impl Validate for RenameRequest {

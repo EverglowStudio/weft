@@ -3,24 +3,27 @@ use super::{
     ItemError, ItemProperties, ItemResult, ItemScalar, ItemSpaceKey,
     apply_timing::{Phase, Timer, timed},
     crdt,
+    query_source::QueryTable,
+    retained_inputs,
 };
 use crate::repository::db;
 use sea_orm::{
     ConnectionTrait, DatabaseTransaction, DbBackend,
-    sea_query::{Alias, ColumnDef, Expr, ExprTrait, Func, Index, Query, Table},
+    sea_query::{Alias, ColumnDef, Cond, Expr, ExprTrait, Func, Index, Query, Table},
 };
 use std::collections::BTreeSet;
 
 mod auxiliary;
 
-const TYPE_COLUMNS: [&str; 5] = [
+const TYPE_COLUMNS: [&str; 6] = [
     "app_id",
     "workspace_id",
     "owner_kind",
     "owner_id",
     "type_id",
+    "valid_from",
 ];
-const PROPERTY_COLUMNS: [&str; 11] = [
+const PROPERTY_COLUMNS: [&str; 12] = [
     "app_id",
     "workspace_id",
     "owner_kind",
@@ -32,6 +35,7 @@ const PROPERTY_COLUMNS: [&str; 11] = [
     "value_key",
     "value_hash",
     "value_data",
+    "valid_from",
 ];
 const BINARY_PROPERTY_COLUMNS: [&str; 5] = [
     "entry_id",
@@ -42,7 +46,7 @@ const BINARY_PROPERTY_COLUMNS: [&str; 5] = [
 ];
 const VALUE_PREFIX_BYTES: usize = 64;
 // Each statement stays below SQLite's traditional 999 bound parameters:
-// 80 * 5 type columns or 80 * 11 property columns. Buffers never span projections.
+// 80 * 6 type columns or 80 * 12 property columns. Buffers never span projections.
 const INSERT_ROWS: usize = 80;
 
 pub(super) async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
@@ -62,7 +66,9 @@ pub(super) async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
         let mut primary = Index::create();
         for column in columns {
             let mut definition = ColumnDef::new(Alias::new(*column));
-            if BINARY_PROPERTY_COLUMNS.contains(column) {
+            if *column == "valid_from" {
+                definition.big_integer().default(0);
+            } else if BINARY_PROPERTY_COLUMNS.contains(column) {
                 definition.blob();
             } else {
                 definition.text().extra(collation);
@@ -185,6 +191,7 @@ pub(super) async fn clear(tx: &DatabaseTransaction, key: &ItemSpaceKey) -> ItemR
 pub(super) struct Batch<'a> {
     tx: &'a DatabaseTransaction,
     key: &'a ItemSpaceKey,
+    next: i64,
     types: Vec<[Expr; TYPE_COLUMNS.len()]>,
     properties: Vec<[Expr; PROPERTY_COLUMNS.len()]>,
     indexed: BTreeSet<String>,
@@ -195,10 +202,12 @@ impl<'a> Batch<'a> {
     pub(super) async fn new(
         tx: &'a DatabaseTransaction,
         key: &'a ItemSpaceKey,
+        next: i64,
     ) -> ItemResult<Self> {
         Ok(Self::with_policy(
             tx,
             key,
+            next,
             super::graph_schema::value_indexes(tx, key).await?,
         ))
     }
@@ -206,15 +215,17 @@ impl<'a> Batch<'a> {
     pub(super) fn with_policy(
         tx: &'a DatabaseTransaction,
         key: &'a ItemSpaceKey,
+        next: i64,
         indexed: BTreeSet<String>,
     ) -> Self {
         Self {
             tx,
             key,
+            next,
             types: Vec::new(),
             properties: Vec::new(),
             indexed,
-            auxiliary: auxiliary::Batch::new(),
+            auxiliary: auxiliary::Batch::new(next),
         }
     }
 
@@ -237,9 +248,9 @@ impl<'a> Batch<'a> {
         crdt::properties_json(properties)?;
         if replace_existing {
             for table in [
-                "weft_item_type",
-                "weft_item_presence",
-                "weft_item_reference",
+                QueryTable::Type,
+                QueryTable::Presence,
+                QueryTable::Reference,
             ] {
                 self.delete_owner(table, owner_kind, owner_id).await?;
             }
@@ -254,6 +265,7 @@ impl<'a> Batch<'a> {
                 owner_kind.into(),
                 owner_id.into(),
                 type_id.into(),
+                self.next.into(),
             ]);
             if self.types.len() == INSERT_ROWS {
                 self.flush_types().await?;
@@ -263,13 +275,21 @@ impl<'a> Batch<'a> {
             .await
     }
 
-    async fn delete_owner(&self, table: &str, owner_kind: &str, owner_id: &str) -> ItemResult<()> {
+    async fn delete_owner(
+        &self,
+        table: QueryTable,
+        owner_kind: &str,
+        owner_id: &str,
+    ) -> ItemResult<()> {
+        let owner = Cond::all()
+            .add(Expr::col(Alias::new("owner_kind")).eq(owner_kind))
+            .add(Expr::col(Alias::new("owner_id")).eq(owner_id));
+        retained_inputs::capture(self.tx, self.key, table, owner.clone(), self.next).await?;
         let delete = Query::delete()
-            .from_table(Alias::new(table))
+            .from_table(Alias::new(table.name()))
             .and_where(Expr::col(Alias::new("app_id")).eq(&self.key.app_id))
             .and_where(Expr::col(Alias::new("workspace_id")).eq(&self.key.workspace_id))
-            .and_where(Expr::col(Alias::new("owner_kind")).eq(owner_kind))
-            .and_where(Expr::col(Alias::new("owner_id")).eq(owner_id))
+            .cond_where(owner)
             .to_owned();
         timed!(IndexDelete, db!(self.tx.execute(&delete)))?;
         Ok(())
@@ -285,7 +305,7 @@ impl<'a> Batch<'a> {
         properties: &ItemProperties,
     ) -> ItemResult<()> {
         if replace_existing {
-            for table in ["weft_item_property", "weft_item_time"] {
+            for table in [QueryTable::Property, QueryTable::Time] {
                 self.delete_owner(table, owner_kind, owner_id).await?;
             }
         }
@@ -313,6 +333,7 @@ impl<'a> Batch<'a> {
                 key_prefix(&value).into(),
                 value_hash(&value).into(),
                 value.as_bytes().into(),
+                self.next.into(),
             ]);
             if self.properties.len() == INSERT_ROWS {
                 self.flush_properties().await?;

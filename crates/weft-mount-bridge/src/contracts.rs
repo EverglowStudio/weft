@@ -108,6 +108,9 @@ struct Fixture {
     begins: AtomicUsize,
     completes: AtomicUsize,
     pages: AtomicUsize,
+    empty_pages: AtomicUsize,
+    directory_generation: AtomicUsize,
+    directory_leases: Mutex<BTreeMap<String, ItemRequest>>,
     drained: Arc<AtomicUsize>,
     changed: Arc<Notify>,
     complete_unavailable: AtomicBool,
@@ -142,6 +145,9 @@ impl Fixture {
             begins: AtomicUsize::new(0),
             completes: AtomicUsize::new(0),
             pages: AtomicUsize::new(0),
+            empty_pages: AtomicUsize::new(0),
+            directory_generation: AtomicUsize::new(0),
+            directory_leases: Mutex::new(BTreeMap::new()),
             drained: Arc::new(AtomicUsize::new(0)),
             changed: Arc::new(Notify::new()),
             complete_unavailable: AtomicBool::new(false),
@@ -313,7 +319,10 @@ impl MountService for Fixture {
     unsupported!(statistics, MountSession, VolumeStatistics);
     fn lookup(&self, request: LookupRequest) -> MountFuture<'_, Snapshot> {
         async move {
-            assert_eq!(request.session, self.info.session);
+            assert_eq!(request.target.session, self.info.session);
+            if request.name == ".." {
+                return Ok(self.pin(self.info.root.clone()));
+            }
             Ok(self.pin(snapshot(10, 11, 2)))
         }
         .boxed()
@@ -330,10 +339,57 @@ impl MountService for Fixture {
         }
         .boxed()
     }
+    fn begin_directory(&self, request: BeginDirectoryRequest) -> MountFuture<'_, DirectoryLease> {
+        async move {
+            assert_eq!(request.target.session, self.info.session);
+            assert_eq!(request.target.item, self.info.root.entry.identity());
+            assert_eq!(
+                request.target.native_incarnation,
+                self.info.root.native_incarnation
+            );
+            self.directory_leases
+                .lock()
+                .unwrap()
+                .insert(request.lease_id.clone(), request.target);
+            Ok(DirectoryLease {
+                lease_id: request.lease_id,
+                generation: self.directory_generation.load(Ordering::SeqCst).to_string(),
+            })
+        }
+        .boxed()
+    }
+    fn end_directory(&self, request: EndDirectoryRequest) -> MountFuture<'_, ()> {
+        async move {
+            assert_eq!(request.session, self.info.session);
+            self.directory_leases
+                .lock()
+                .unwrap()
+                .remove(&request.lease_id);
+            Ok(())
+        }
+        .boxed()
+    }
     fn page(&self, request: PageRequest) -> MountFuture<'_, DirectoryPage> {
         async move {
+            assert_eq!(
+                self.directory_leases
+                    .lock()
+                    .unwrap()
+                    .get(request.lease_id.as_ref().unwrap()),
+                Some(&request.target)
+            );
             self.pages.fetch_add(1, Ordering::SeqCst);
-            let after = if request.through.is_empty() {
+            if let Ok(left) =
+                self.empty_pages
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            {
+                return Ok(DirectoryPage {
+                    entries: vec![],
+                    through: format!("empty-{left}"),
+                    has_more: true,
+                });
+            }
+            let after = if request.through.is_empty() || request.through.starts_with("empty-") {
                 0
             } else {
                 request
@@ -757,40 +813,151 @@ async fn directory_partial_packer_replays_same_page_and_rejects_retired_cookies(
     let root = bridge
         .retain_item(bridge.root_item().await.unwrap())
         .unwrap();
-    let first = bridge.enumerate_item(root, 0, 0, false).await.unwrap();
+    let lease = bridge.begin_directory(root, 0, 0).await.unwrap();
+    let first = bridge
+        .enumerate_item(root, lease.clone(), 0, 0, false)
+        .await
+        .unwrap();
     assert_eq!(first.entries.len(), 128);
     assert!(first.has_more);
     let partial = bridge
-        .enumerate_item(root, 3, first.verifier, false)
+        .enumerate_item(root, lease.clone(), 3, first.verifier, false)
         .await
         .unwrap();
     assert_eq!(partial.entries.as_slice(), &first.entries[3..]);
     assert_eq!(fixture.pages.load(Ordering::SeqCst), 1);
     let next = bridge
-        .enumerate_item(root, 128, first.verifier, false)
+        .enumerate_item(root, lease.clone(), 128, first.verifier, false)
         .await
         .unwrap();
     assert_eq!(next.entries.len(), 2);
     assert!(!next.has_more);
     assert!(matches!(
-        bridge.enumerate_item(root, 3, first.verifier, false).await,
+        bridge
+            .enumerate_item(root, lease.clone(), 3, first.verifier, false)
+            .await,
         Err(MountError::Failure {
             code: FailureCode::InvalidDirectoryCookie,
             ..
         })
     ));
-    let with_dots = bridge.enumerate_item(root, 0, 0, true).await.unwrap();
+    bridge.end_directory(lease).await.unwrap();
+    let lease = bridge.begin_directory(root, 0, 0).await.unwrap();
+    let with_dots = bridge
+        .enumerate_item(root, lease.clone(), 0, 0, true)
+        .await
+        .unwrap();
     assert_eq!(with_dots.entries.len(), 128);
     assert_eq!(with_dots.entries[0].snapshot.entry.name, ".");
     assert_eq!(with_dots.entries[1].snapshot.entry.name, "..");
     assert_ne!(with_dots.verifier, first.verifier);
     let remaining = bridge
-        .enumerate_item(root, 128, with_dots.verifier, true)
+        .enumerate_item(root, lease.clone(), 128, with_dots.verifier, true)
         .await
         .unwrap();
     assert_eq!(remaining.entries.len(), 4);
     assert!(!remaining.has_more);
+    bridge.end_directory(lease).await.unwrap();
     bridge.detach().await.unwrap();
+    server.close().await;
+}
+
+#[tokio::test]
+async fn derived_directory_identity_and_empty_progress_keep_exact_parent_and_cursor() {
+    let mut fixture = Fixture::new(delivery());
+    Arc::get_mut(&mut fixture)
+        .unwrap()
+        .info
+        .root
+        .native_incarnation = 42;
+    fixture.empty_pages.store(2, Ordering::SeqCst);
+    let server = Server::start(fixture.clone()).await;
+    let bridge = MountBridge::new(server.client(), fixture.info.clone());
+    let root = bridge
+        .retain_item(bridge.root_item().await.unwrap())
+        .unwrap();
+    let lease = bridge.begin_directory(root, 0, 0).await.unwrap();
+    let first = bridge
+        .enumerate_item(root, lease.clone(), 0, 0, true)
+        .await
+        .unwrap();
+    assert_eq!(first.entries.len(), 128);
+    assert_eq!(first.entries[1].snapshot.native_incarnation, 42);
+    assert_eq!(first.entries[1].snapshot.entry.file_id, 2);
+    assert_eq!(fixture.pages.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        fixture.reclaimed.lock().unwrap().len(),
+        1,
+        "temporary parent retain released"
+    );
+    let replay = bridge
+        .enumerate_item(root, lease.clone(), 3, first.verifier, false)
+        .await
+        .unwrap();
+    assert_eq!(replay.entries.as_slice(), &first.entries[3..]);
+    assert_eq!(fixture.pages.load(Ordering::SeqCst), 3);
+    bridge.end_directory(lease).await.unwrap();
+    bridge.detach().await.unwrap();
+    server.close().await;
+}
+
+#[test]
+fn derived_cursor_envelope_is_bounded_and_empty_progress_is_not_eof() {
+    use crate::client::Validate;
+    let mut page = DirectoryPage {
+        entries: vec![],
+        through: "x".repeat(MAX_DIRECTORY_CURSOR_BYTES),
+        has_more: true,
+    };
+    page.validate().unwrap();
+    page.through.push('x');
+    assert!(page.validate().is_err());
+    page.through.clear();
+    assert!(page.validate().is_err());
+    page.has_more = false;
+    page.validate().unwrap();
+}
+
+#[tokio::test]
+async fn directory_callback_admission_fences_even_cached_partial_page_replay() {
+    let fixture = Fixture::new(delivery());
+    let server = Server::start(fixture.clone()).await;
+    let bridge = MountBridge::new(server.client(), fixture.info.clone());
+    let root = bridge
+        .retain_item(bridge.root_item().await.unwrap())
+        .unwrap();
+    let lease = bridge.begin_directory(root, 0, 0).await.unwrap();
+    let first = bridge
+        .enumerate_item(root, lease.clone(), 0, 0, false)
+        .await
+        .unwrap();
+    fixture.directory_generation.store(1, Ordering::SeqCst);
+    // One already admitted callback can finish, including a cached suffix.
+    let suffix = bridge
+        .enumerate_item(root, lease.clone(), 3, first.verifier, false)
+        .await
+        .unwrap();
+    assert_eq!(suffix.entries.as_slice(), &first.entries[3..]);
+    bridge.end_directory(lease.clone()).await.unwrap();
+    bridge.end_directory(lease).await.unwrap();
+    // A new callback may not replay an old cached page after cutover.
+    assert!(matches!(
+        bridge.begin_directory(root, 3, first.verifier).await,
+        Err(MountError::Failure {
+            code: FailureCode::InvalidDirectoryCookie,
+            ..
+        })
+    ));
+    assert!(fixture.directory_leases.lock().unwrap().is_empty());
+    assert_eq!(fixture.pages.load(Ordering::SeqCst), 1);
+    let current = bridge.begin_directory(root, 0, 0).await.unwrap();
+    bridge
+        .enumerate_item(root, current, 0, 0, false)
+        .await
+        .unwrap();
+    // Detach owns a successfully admitted lease whose caller never ended it.
+    bridge.detach().await.unwrap();
+    assert!(fixture.directory_leases.lock().unwrap().is_empty());
     server.close().await;
 }
 

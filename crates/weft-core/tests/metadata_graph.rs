@@ -1,7 +1,10 @@
 //! Direct, protobuf Connect and JSON Connect observe the same real metadata projection.
 #![cfg(not(target_arch = "wasm32"))]
 
+#[path = "../../weft-storage/tests/item_query_support/mod.rs"]
+mod item_query_support;
 use connectrpc::client::{ClientConfig, HttpClient};
+use item_query_support::*;
 use serde_json::json;
 use std::{collections::BTreeMap, error::Error, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
@@ -154,10 +157,16 @@ fn query(scope: ItemQueryScope, filter: ItemFilter, edge_filter: ItemFilter) -> 
         space: space(),
         query: ItemQuery {
             scope,
-            filter,
-            edge_filter,
-            relations: vec![],
-            order: ItemQueryOrder::ScopeDefault,
+            predicate: {
+                let mut predicates = vec![ItemPredicate::Filter { filter }];
+                if edge_filter != ItemFilter::default() {
+                    predicates.push(ItemPredicate::ScopeEdge {
+                        predicate: edge_filter.into(),
+                    });
+                }
+                ItemPredicate::And { predicates }
+            },
+            order: vec![],
         },
         after: String::new(),
         limit: 128,
@@ -230,7 +239,7 @@ async fn float_equality_and_cursors_match_sql_readback_and_connect() {
     assert!(!first.through.is_empty());
 
     let mut readback_request = request.clone();
-    readback_request.query.filter.properties[0].value = ItemScalar::Float(readback);
+    query_filter(&mut readback_request.query).properties[0].value = ItemScalar::Float(readback);
     assert_eq!(node.page(readback_request.clone()).await, first);
 
     request.after = first.through.clone();
@@ -437,7 +446,9 @@ async fn queries_filter_before_paging_and_local_property_edits_cross_connect() {
     assert_eq!(parents.entries[0].item.id, seeded.created_items["person"]);
 
     first_request.after = first.through;
-    first_request.query.filter.types.push("sample:other".into());
+    query_filter(&mut first_request.query)
+        .types
+        .push("sample:other".into());
     for client in [&node.direct, &node.http] {
         assert_eq!(
             client
@@ -849,5 +860,159 @@ async fn concurrent_schema_issues_page_over_connect_without_hiding_graph_facts()
         .await
         .unwrap()
         .unwrap();
+    node.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn canonical_composition_and_multikey_cursor_cross_direct_and_both_connect_codecs() {
+    let node = Node::open().await;
+    let seeded = node
+        .direct
+        .item_apply(command(
+            "composition",
+            vec![
+                indexed_property("published"),
+                indexed_property("source"),
+                create("team", &["sample:team"], json!({})),
+                create("account", &["sample:account"], json!({})),
+                create("first", &["sample:work"], json!({"published": i64::MAX})),
+                create("second", &["sample:work"], json!({"published": i64::MIN})),
+                create("unknown", &["sample:work"], json!({})),
+                link("member", "team", "account", "sample:member"),
+                link("author-a", "account", "first", "sample:authored"),
+                link("author-b", "account", "second", "sample:authored"),
+                link("author-c", "account", "unknown", "sample:authored"),
+                link("parallel", "account", "first", "sample:authored"),
+            ],
+        ))
+        .await
+        .unwrap();
+    let mut request = QueryItems {
+        space: space(),
+        after: String::new(),
+        limit: 1,
+        query: ItemQuery {
+            scope: ItemQueryScope::All,
+            predicate: ItemPredicate::And {
+                predicates: vec![
+                    item_filter(&["sample:work"]).into(),
+                    ItemPredicate::Exists {
+                        relation: "sample:authored".into(),
+                        direction: ItemRelationDirection::Incoming,
+                        edge_predicate: ItemFilter {
+                            types: vec![],
+                            properties: vec![property(
+                                &["source", "provider"],
+                                ItemPropertyOperator::Eq,
+                                ItemScalar::String("fixture".into()),
+                            )],
+                        }
+                        .into(),
+                        target_predicate: Box::new(ItemPredicate::Exists {
+                            relation: "sample:member".into(),
+                            direction: ItemRelationDirection::Incoming,
+                            edge_predicate: ItemEdgePredicate::default(),
+                            target_predicate: Box::new(ItemPredicate::Ids {
+                                ids: vec![seeded.created_items["team"].clone()],
+                            }),
+                        }),
+                    },
+                    ItemPredicate::Or {
+                        predicates: vec![
+                            ItemPredicate::PropertyState {
+                                property: "published".into(),
+                                state: ItemPropertyState::Missing,
+                            },
+                            ItemPredicate::Not {
+                                predicate: Box::new(
+                                    ItemFilter {
+                                        types: vec![],
+                                        properties: vec![property(
+                                            &["published"],
+                                            ItemPropertyOperator::Eq,
+                                            ItemScalar::Null,
+                                        )],
+                                    }
+                                    .into(),
+                                ),
+                            },
+                        ],
+                    },
+                ],
+            },
+            order: vec![
+                ItemQueryOrder::Time {
+                    path: vec!["published".into()],
+                    direction: ItemSortDirection::Desc,
+                },
+                ItemQueryOrder::Title {
+                    direction: ItemSortDirection::Asc,
+                },
+            ],
+        },
+    };
+    let first = node.page(request.clone()).await;
+    assert_eq!(first.entries[0].item.id, seeded.created_items["first"]);
+    assert!(first.has_more);
+    assert!(first.entries[0].edge.is_none());
+    request.after = first.through.clone();
+    request.limit = 2;
+    let rest = node.page(request.clone()).await;
+    assert_eq!(
+        rest.entries.iter().map(|e| &e.item.id).collect::<Vec<_>>(),
+        vec![
+            &seeded.created_items["second"],
+            &seeded.created_items["unknown"]
+        ]
+    );
+    assert!(!rest.has_more);
+    request.query.order.swap(0, 1);
+    for client in [&node.direct, &node.http] {
+        assert_eq!(
+            client.item_query(request.clone()).await.unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+    }
+
+    let mut excessive = request.clone();
+    excessive.after.clear();
+    excessive.query.predicate = ItemPredicate::default();
+    for _ in 0..8 {
+        excessive.query.predicate = ItemPredicate::Not {
+            predicate: Box::new(excessive.query.predicate),
+        };
+    }
+    for client in [&node.direct, &node.http] {
+        assert_eq!(
+            client.item_query(excessive.clone()).await.unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+    }
+    // The protobuf request still carries exactly the canonical JSON object;
+    // retired top-level fields fail on the real JSON Connect endpoint.
+    let json_client = pb::ItemServiceClient::new(
+        HttpClient::plaintext(),
+        ClientConfig::new(node.url.parse().unwrap())
+            .json()
+            .with_default_header("authorization", format!("Bearer {TOKEN}")),
+    );
+    let mut invalid = serde_json::to_value(&request.query).unwrap();
+    invalid["filter"] = json!({"types":[],"properties":[]});
+    let error = json_client
+        .query(pb::QueryRequest {
+            space: Some(pb::ItemSpaceKey {
+                app_id: space().app_id,
+                workspace_id: space().workspace_id,
+                ..Default::default()
+            })
+            .into(),
+            query_json: invalid.to_string(),
+            limit: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidArgument);
+    drop(json_client);
     node.close().await;
 }

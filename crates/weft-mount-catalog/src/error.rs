@@ -36,6 +36,8 @@ pub enum CatalogError {
     Unsupported,
     #[error("catalog or graph precondition changed")]
     Conflict,
+    #[error("directory generation or cursor has retired")]
+    StaleDirectory,
     /// Returned at the callback boundary only after the transaction rolled back.
     /// A Rollback containing this cause is fatal, not an obsolete disposition.
     #[error("publication callback rejected obsolete content: {reason:?}")]

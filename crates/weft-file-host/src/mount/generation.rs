@@ -1,0 +1,218 @@
+//! Immutable namespace admission. All lease ownership stays in Rust.
+use super::{Inner, MountHost};
+use crate::{Error, Result};
+use futures::FutureExt;
+use weft_mount_bridge as wire;
+use weft_mount_catalog::{
+    EntryLease, FrozenGeneration, GenerationPublication, GenerationRootRef, GenerationSwitch,
+    OccurrenceId,
+};
+
+pub(super) struct DirectoryLease {
+    pub target: wire::ItemRequest,
+    pub generation: String,
+    pub input_generation: Option<String>,
+    pub _pin: EntryLease,
+}
+
+impl MountHost {
+    /// Frozen inputs are bounded and explicit; no live graph query is relabeled
+    /// as an old generation. CAS bytes must exist before this preparation.
+    pub async fn prepare_generation(&self, input: FrozenGeneration) -> Result<GenerationRootRef> {
+        self.inner
+            .owned(None, move |inner| {
+                async move {
+                    if input.mount_id != inner.options.catalog.mount_id {
+                        return Err(Error::Conflict);
+                    }
+                    if input.nodes.len() > weft_mount_catalog::MAX_GENERATION_NODES {
+                        return Err(Error::Capacity);
+                    }
+                    let _file_use = inner.acquire_writeback_use().await?;
+                    let files: Vec<_> = input
+                        .nodes
+                        .iter()
+                        .filter_map(|node| match &node.kind {
+                            weft_mount_catalog::FrozenNodeKind::File(file) => Some(file.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    let pins = inner.pin_generation_files(files).await?;
+                    let prepared = inner.catalog.prepare_generation(&input).await?;
+                    inner
+                        .generation_readers
+                        .lock()
+                        .expect("generation readers")
+                        .extend(pins);
+                    Ok(prepared)
+                }
+                .boxed()
+            })
+            .await
+    }
+
+    /// One accepted task owns the actual publisher Create, single rename-over,
+    /// callback/reply completion, verification and durable settlement.
+    pub async fn publish_generation(
+        &self,
+        request: GenerationSwitch,
+    ) -> Result<GenerationPublication> {
+        self.inner
+            .owned(None, move |inner| {
+                async move {
+                    if request.next.mount_id != inner.options.catalog.mount_id {
+                        return Err(Error::Conflict);
+                    }
+                    let _serial = inner.derived_work.lock().await;
+                    let published = inner.publisher.publish_generation(request)?.wait().await?;
+                    if inner.options.derived_namespace.is_some() {
+                        inner.retire_derived().await?;
+                    }
+                    inner.wake.notify_one();
+                    Ok(published)
+                }
+                .boxed()
+            })
+            .await
+    }
+}
+
+impl Inner {
+    pub(super) async fn begin_directory(
+        &self,
+        request: wire::BeginDirectoryRequest,
+    ) -> Result<wire::DirectoryLease> {
+        let _order = self.snapshots.lock().await;
+        let observed = self.native_attributes(&request.target).await?;
+        if observed.entry.kind != weft_mount_catalog::EntryKind::Directory {
+            return Err(Error::Catalog(
+                weft_mount_catalog::CatalogError::NotDirectory,
+            ));
+        }
+        let generation = self
+            .catalog
+            .directory_generation(&self.options.catalog.mount_id, observed.entry.occurrence_id)
+            .await?;
+        let input_generation = match self
+            .catalog
+            .directory_source(&self.options.catalog.mount_id, observed.entry.occurrence_id)
+            .await?
+        {
+            weft_mount_catalog::DirectorySource::Current => None,
+            weft_mount_catalog::DirectorySource::Derived { binding, .. } => {
+                Some(binding.generation_id)
+            }
+        };
+        let mut leases = self.directory_leases.lock().expect("directory leases");
+        if let Some(existing) = leases.get(&request.lease_id) {
+            if existing.target != request.target {
+                return Err(Error::Conflict);
+            }
+            return Ok(wire::DirectoryLease {
+                lease_id: request.lease_id,
+                generation: existing.generation.clone(),
+            });
+        }
+        if leases.len() >= 64 {
+            return Err(Error::Capacity);
+        }
+        leases.insert(
+            request.lease_id.clone(),
+            DirectoryLease {
+                target: request.target,
+                generation: generation.clone(),
+                input_generation,
+                _pin: self.active.retain(observed.entry)?,
+            },
+        );
+        Ok(wire::DirectoryLease {
+            lease_id: request.lease_id,
+            generation,
+        })
+    }
+
+    /// Independent completion lane; remains available during publisher drain.
+    pub(super) fn end_directory(&self, request: wire::EndDirectoryRequest) -> Result<()> {
+        let admission = self.admission.lock().expect("mount admission");
+        let native = admission.session.as_ref().ok_or(Error::Stale)?;
+        if native.session != request.session || native.drained {
+            return Err(Error::Stale);
+        }
+        let mut leases = self.directory_leases.lock().expect("directory leases");
+        if let Some(lease) = leases.get(&request.lease_id) {
+            if lease.target.session != request.session {
+                return Err(Error::Stale);
+            }
+            leases.remove(&request.lease_id);
+            self.wake.notify_one();
+        }
+        Ok(())
+    }
+
+    pub(super) async fn directory_page_target(
+        &self,
+        request: &wire::PageRequest,
+    ) -> Result<Option<String>> {
+        self.native_attributes(&request.target).await?;
+        if let Some(id) = &request.lease_id {
+            let leases = self.directory_leases.lock().expect("directory leases");
+            let lease = leases.get(id).ok_or(Error::Stale)?;
+            if lease.target != request.target {
+                return Err(Error::Stale);
+            }
+            return Ok(Some(lease.generation.clone()));
+        }
+        self.catalog
+            .directory_generation(
+                &self.options.catalog.mount_id,
+                OccurrenceId(request.target.item.occurrence_id),
+            )
+            .await?;
+        Ok(None)
+    }
+}
+
+impl Inner {
+    async fn pin_generation_files(
+        &self,
+        files: Vec<weft_storage::items::ItemFile>,
+    ) -> Result<std::collections::BTreeMap<String, weft_core::files::FileReader>> {
+        let cas = self.files.clone();
+        Ok(tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut readers = std::collections::BTreeMap::new();
+            for file in files {
+                let reader = match readers.entry(file.hash.clone()) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(cas.open_reader(&file.hash)?)
+                    }
+                };
+                if reader.manifest().size != file.size {
+                    return Err(Error::Conflict);
+                }
+            }
+            Ok(readers)
+        })
+        .await??)
+    }
+
+    pub(super) async fn pin_existing_generations(&self) -> Result<()> {
+        let mut after = OccurrenceId(0);
+        loop {
+            let entries = self
+                .catalog
+                .generation_files(&self.options.catalog.mount_id, after)
+                .await?;
+            if entries.is_empty() {
+                return Ok(());
+            }
+            after = entries.last().ok_or(Error::Conflict)?.occurrence_id;
+            let files = entries.into_iter().filter_map(|entry| entry.file).collect();
+            let readers = self.pin_generation_files(files).await?;
+            self.generation_readers
+                .lock()
+                .expect("generation readers")
+                .extend(readers);
+        }
+    }
+}

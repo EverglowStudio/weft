@@ -2,6 +2,8 @@
 #![cfg(not(target_arch = "wasm32"))]
 mod item_support;
 
+mod item_query_support;
+use item_query_support::*;
 use serde_json::{Value, json};
 use weft_storage::{
     Store, StoreError,
@@ -61,17 +63,19 @@ fn declare(
 fn query(path: &[&str], value: ItemScalar) -> ItemQuery {
     ItemQuery {
         scope: ItemQueryScope::All,
-        filter: ItemFilter {
-            types: vec![],
-            properties: vec![ItemPropertyFilter {
-                path: path.iter().map(|p| (*p).into()).collect(),
-                operator: ItemPropertyOperator::Eq,
-                value,
+        predicate: ItemPredicate::And {
+            predicates: vec![ItemPredicate::Filter {
+                filter: ItemFilter {
+                    types: vec![],
+                    properties: vec![ItemPropertyFilter {
+                        path: path.iter().map(|p| (*p).into()).collect(),
+                        operator: ItemPropertyOperator::Eq,
+                        value,
+                    }],
+                },
             }],
         },
-        edge_filter: ItemFilter::default(),
-        relations: vec![],
-        order: ItemQueryOrder::ScopeDefault,
+        order: vec![],
     }
 }
 async fn apply(
@@ -258,14 +262,14 @@ async fn selective_contract(store: &Store) {
     .await;
     assert_eq!(projection(store, &key).await, enabled);
     let mut time = q.clone();
-    time.filter = ItemFilter {
+    *query_filter(&mut time) = ItemFilter {
         types: vec!["business".into()],
         properties: vec![],
     };
-    time.order = ItemQueryOrder::Time {
+    time.order = vec![ItemQueryOrder::Time {
         path: vec!["data".into(), "rank".into()],
         direction: ItemSortDirection::Asc,
-    };
+    }];
     assert_eq!(
         store
             .item_query(&key, &time, "", 128)
@@ -675,7 +679,7 @@ fn definitions_and_queries_require_the_new_fields() {
     definition.as_object_mut().unwrap().remove("value_index");
     assert!(serde_json::from_value::<ItemPropertyDefinition>(definition).is_err());
     let q = query(&["rank"], ItemScalar::Integer(1));
-    for field in ["relations", "order"] {
+    for field in ["predicate", "order"] {
         let mut value = json!(q);
         value.as_object_mut().unwrap().remove(field);
         assert!(serde_json::from_value::<ItemQuery>(value).is_err());

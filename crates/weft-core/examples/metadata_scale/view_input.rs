@@ -1,0 +1,1257 @@
+//! Bounded view input and edit witnesses, using ordinary Store mutations.
+use super::{
+    Result,
+    fixture::{Fixture, space},
+    millis, require, view_oracle as source,
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{File, OpenOptions},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+    sync::OnceLock,
+    time::Instant,
+};
+use weft_storage::{Store, items::*};
+
+const INPUT: &str = "views-input.json";
+const EDIT: &str = "views-edit.json";
+const RECEIPTS: &str = "views-input-receipts.jsonl";
+const MAX_WITNESS_BYTES: u64 = (MAX_ITEM_COMMAND_BYTES * 3) as u64;
+
+fn invocation_id() -> &'static str {
+    static ID: OnceLock<String> = OnceLock::new();
+    ID.get_or_init(|| uuid::Uuid::new_v4().to_string())
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(super) struct Stamp {
+    revision: u64,
+    previous_sha256: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Binding {
+    format: u32,
+    formula_id: String,
+    formula_sha256: String,
+    fixture_sha256: String,
+    input_fingerprint: String,
+    identity_blake3: String,
+    count: u64,
+    batch: usize,
+}
+
+fn sha(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn binding(fixture: &Fixture) -> Result<Binding> {
+    let mut digest = Sha256::new();
+    for bytes in [
+        include_bytes!("view_input.rs").as_slice(),
+        include_bytes!("view_oracle.rs").as_slice(),
+    ] {
+        digest.update(bytes);
+    }
+    Ok(Binding {
+        format: 1,
+        formula_id: source::FORMULA.into(),
+        formula_sha256: format!("{:x}", digest.finalize()),
+        fixture_sha256: sha(&std::fs::read(fixture.root().join("fixture.json"))?),
+        input_fingerprint: fixture.manifest.input_fingerprint.clone(),
+        identity_blake3: fixture
+            .manifest
+            .identity_blake3
+            .clone()
+            .ok_or("view input requires the complete source map")?,
+        count: fixture.manifest.count,
+        batch: fixture.manifest.batch_size,
+    })
+}
+
+fn bytes(path: &Path) -> Result<Vec<u8>> {
+    let file = File::open(path)?;
+    require(
+        file.metadata()?.len() <= MAX_WITNESS_BYTES,
+        "view witness exceeds bounded size",
+    )?;
+    let mut data = Vec::new();
+    file.take(MAX_WITNESS_BYTES + 1).read_to_end(&mut data)?;
+    require(
+        data.len() as u64 <= MAX_WITNESS_BYTES,
+        "view witness grew beyond bound",
+    )?;
+    Ok(data)
+}
+
+fn load<T: DeserializeOwned>(root: &Path, name: &str) -> Result<Option<T>> {
+    let path = root.join(name);
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::from_slice(&bytes(&path)?)?))
+}
+
+fn temporary(root: &Path, name: &str) -> PathBuf {
+    root.join(name).with_extension("next.json")
+}
+
+fn save<T: Serialize>(root: &Path, name: &str, value: &T) -> Result<()> {
+    let path = root.join(name);
+    let old = if path.try_exists()? {
+        Some(bytes(&path)?)
+    } else {
+        None
+    };
+    let revision = old
+        .as_ref()
+        .map(|b| -> Result<u64> {
+            Ok(serde_json::from_slice::<Value>(b)?["revision"]
+                .as_u64()
+                .ok_or("view revision missing")?)
+        })
+        .transpose()?
+        .unwrap_or(0);
+    let mut value = serde_json::to_value(value)?;
+    value["revision"] = json!(revision.checked_add(1).ok_or("view revision overflow")?);
+    value["previous_sha256"] = json!(old.as_ref().map(|b| sha(b)));
+    let encoded = serde_json::to_vec(&value)?;
+    require(
+        encoded.len() as u64 <= MAX_WITNESS_BYTES,
+        "view witness exceeds bounded size",
+    )?;
+    let temporary = temporary(root, name);
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    serde_json::to_writer(&file, &value)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(temporary, path)?;
+    File::open(root)?.sync_all()?;
+    Ok(())
+}
+
+fn settle_next(root: &Path, name: &str, expected: &Binding) -> Result<()> {
+    let path = temporary(root, name);
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let next: Value = serde_json::from_slice(&bytes(&path)?)?;
+    require(
+        next["binding"] == serde_json::to_value(expected)?,
+        "view next witness binding differs",
+    )?;
+    let current_path = root.join(name);
+    let current = if current_path.try_exists()? {
+        Some(bytes(&current_path)?)
+    } else {
+        None
+    };
+    let revision = current
+        .as_ref()
+        .map(|b| -> Result<u64> {
+            Ok(serde_json::from_slice::<Value>(b)?["revision"]
+                .as_u64()
+                .ok_or("view revision missing")?)
+        })
+        .transpose()?
+        .unwrap_or(0);
+    require(
+        next["revision"].as_u64() == revision.checked_add(1)
+            && next["previous_sha256"] == json!(current.as_ref().map(|b| sha(b))),
+        "view next witness is not the exact adjacent atomic replacement",
+    )?;
+    // Type-check before promoting a surviving fsynced replacement. The caller
+    // then validates its command/input invariants before accessing Store.
+    if name == INPUT {
+        let _: Input = serde_json::from_value(next)?;
+    } else {
+        let _: Edits = serde_json::from_value(next)?;
+    }
+    std::fs::rename(path, current_path)?;
+    File::open(root)?.sync_all()?;
+    Ok(())
+}
+
+pub(super) fn resume(
+    fixture: &Fixture,
+    phase: &str,
+    report: Option<&Path>,
+    required: bool,
+) -> Result<Option<Value>> {
+    let Some(path) = report else {
+        require(
+            !required,
+            "interrupted view phase requires explicit --resume-from closed original process report",
+        )?;
+        return Ok(None);
+    };
+    require(path.is_absolute(), "view resume report must be absolute")?;
+    let data = std::fs::read(path)?;
+    let report: Value = serde_json::from_slice(&data)?;
+    require(
+        report["process"]["exit_code"].is_i64()
+            && report["configuration"]["data_root"].as_str() == fixture.root().to_str(),
+        "view resume requires terminal original process and the exact data root",
+    )?;
+    let measurement = &report["measurement"];
+    require(
+        measurement.is_null()
+            || (measurement["phase"] == phase
+                && measurement["suite"] == "metadata_scale"
+                && measurement["input"] == serde_json::to_value(&fixture.manifest)?),
+        "view resume report belongs to another phase or fixture",
+    )?;
+    require(
+        measurement["phase"] == phase || report["phase"] == phase,
+        "view resume phase cannot be established",
+    )?;
+    Ok(Some(
+        json!({"report": path, "sha256": sha(&data), "original_status": report["status"]}),
+    ))
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Command {
+    pub name: String,
+    pub before: ItemSpaceState,
+    pub end: u64,
+    mutations: Vec<ItemMutation>,
+    payload_sha256: String,
+    command_bytes: usize,
+}
+
+fn payload(name: &str, before: &ItemSpaceState, mutations: &[ItemMutation]) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&(
+        space(),
+        name,
+        Some(&before.applied_version),
+        mutations,
+    ))?)
+}
+
+impl Command {
+    fn new(
+        name: String,
+        before: ItemSpaceState,
+        end: u64,
+        mutations: Vec<ItemMutation>,
+    ) -> Result<Self> {
+        let payload = payload(&name, &before, &mutations)?;
+        require(
+            !mutations.is_empty()
+                && mutations.len() <= MAX_ITEM_MUTATIONS
+                && payload.len() <= MAX_ITEM_COMMAND_BYTES,
+            "view command exceeds actual mutation/byte bound",
+        )?;
+        Ok(Self {
+            name,
+            before,
+            end,
+            mutations,
+            payload_sha256: sha(&payload),
+            command_bytes: payload.len(),
+        })
+    }
+
+    fn validate(&self) -> Result<()> {
+        let bytes = payload(&self.name, &self.before, &self.mutations)?;
+        require(
+            !self.mutations.is_empty()
+                && self.mutations.len() <= MAX_ITEM_MUTATIONS
+                && bytes.len() == self.command_bytes
+                && bytes.len() <= MAX_ITEM_COMMAND_BYTES
+                && sha(&bytes) == self.payload_sha256
+                && self.before.pending == 0,
+            "view intent payload, bounds or state differs",
+        )
+    }
+
+    pub async fn apply(&self, store: &Store) -> Result<(Applied, f64)> {
+        self.validate()?;
+        let started = Instant::now();
+        let result = store
+            .item_mutate(
+                &space(),
+                &self.name,
+                Some(&self.before.applied_version),
+                &self.mutations,
+            )
+            .await?;
+        let elapsed = millis(started);
+        require(
+            result.receipt.durable
+                && result.receipt.applied
+                && result.created_items.is_empty()
+                && result.created_edges.is_empty(),
+            "view command did not durably apply only property edits",
+        )?;
+        require(
+            follows(&self.before, &result.state) && result.receipt.sequence == result.state.head,
+            "view pending receipt does not explain the exact next source state",
+        )?;
+        Ok((
+            Applied {
+                command: self.clone(),
+                result,
+            },
+            elapsed,
+        ))
+    }
+}
+
+fn follows(before: &ItemSpaceState, after: &ItemSpaceState) -> bool {
+    let counter = |s: &ItemSpaceState| {
+        s.applied_version
+            .iter()
+            .find(|v| v.peer_id == s.peer_id)
+            .map(|v| v.counter)
+            .unwrap_or(0)
+    };
+    let others = |s: &ItemSpaceState| {
+        s.applied_version
+            .iter()
+            .filter(|v| v.peer_id != s.peer_id)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    before.key == after.key
+        && before.epoch == after.epoch
+        && before.peer_id == after.peer_id
+        && before.head.checked_add(1) == Some(after.head)
+        && before.change_head.checked_add(1) == Some(after.change_head)
+        && counter(before).checked_add(1) == Some(counter(after))
+        && others(before) == others(after)
+        && before.item_count == after.item_count
+        && before.edge_count == after.edge_count
+        && after.pending == 0
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Applied {
+    pub command: Command,
+    pub result: ItemMutationResult,
+}
+
+pub(super) async fn duplicate(store: &Store, applied: &Applied) -> Result<Value> {
+    let before = store.item_state(&space()).await?;
+    let cmd = &applied.command;
+    cmd.validate()?;
+    let started = Instant::now();
+    let result = store
+        .item_mutate(
+            &space(),
+            &cmd.name,
+            Some(&cmd.before.applied_version),
+            &cmd.mutations,
+        )
+        .await?;
+    let duration = millis(started);
+    let mut normalized = result.receipt.clone();
+    normalized.duplicate = false;
+    let mut original = applied.result.receipt.clone();
+    original.duplicate = false;
+    require(
+        result.receipt.duplicate
+            && result.receipt.durable
+            && result.receipt.applied
+            && normalized == original
+            && result.created_items.is_empty()
+            && result.created_edges.is_empty()
+            && result.state == before
+            && store.item_state(&space()).await? == before,
+        "view duplicate replay changed receipt or source state",
+    )?;
+    Ok(
+        json!({"command": cmd.name, "receipt": result.receipt, "duration_ms": duration, "state_unchanged": true}),
+    )
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Input {
+    #[serde(flatten)]
+    stamp: Stamp,
+    binding: Binding,
+    initial_state: ItemSpaceState,
+    state: ItemSpaceState,
+    committed: u64,
+    pending: Option<Command>,
+    last: Option<Applied>,
+    receipts_bytes: u64,
+    receipts_count: u64,
+    receipts_sha256: String,
+    complete: bool,
+    closed: bool,
+    successful: bool,
+    attempt_id: String,
+    invocation_id: String,
+}
+
+fn map_set(item: String, key: &str, value: Value) -> ItemMutation {
+    ItemMutation::EditProperties {
+        item: ItemRef::Id(item),
+        mutations: vec![ItemPropertyMutation::MapSet {
+            path: vec![ItemPropertyPathSegment::Key("nested".into())],
+            key: key.into(),
+            value: ItemPropertyValue::Json(value),
+        }],
+    }
+}
+
+fn input_batch(fixture: &mut Fixture, input: &Input) -> Result<Command> {
+    let start = input.committed;
+    let name = format!("views-input-v1-{start}");
+    let mut end = start;
+    let mut mutations = Vec::new();
+    let mut command_bytes = payload(&name, &input.state, &[])?.len();
+    while end < fixture.work_count() && mutations.len() < input.binding.batch {
+        let ordinal = super::model::WORK_START + end;
+        let mut edits = Vec::new();
+        if let Some(value) = source::input_date(end) {
+            edits.push(ItemPropertyMutation::MapSet {
+                path: vec![ItemPropertyPathSegment::Key("nested".into())],
+                key: "vq_date".into(),
+                value: ItemPropertyValue::Json(value),
+            });
+        }
+        if [source::FIRST_TAIL, source::SECOND_TAIL].contains(&ordinal) {
+            edits.push(ItemPropertyMutation::MapSet {
+                path: vec![ItemPropertyPathSegment::Key("nested".into())],
+                key: "vq_visible".into(),
+                value: ItemPropertyValue::Json(json!(false)),
+            });
+        }
+        if !edits.is_empty() {
+            let mutation = ItemMutation::EditProperties {
+                item: ItemRef::Id(fixture.id(ordinal)?),
+                mutations: edits,
+            };
+            let added = serde_json::to_vec(&mutation)?.len() + usize::from(!mutations.is_empty());
+            if command_bytes + added > MAX_ITEM_COMMAND_BYTES {
+                require(
+                    !mutations.is_empty(),
+                    "one view item exceeds complete command budget",
+                )?;
+                break;
+            }
+            command_bytes += added;
+            mutations.push(mutation);
+        }
+        end += 1;
+    }
+    Command::new(name, input.state.clone(), end, mutations)
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InputReceipt {
+    start: u64,
+    end: u64,
+    payload_sha256: String,
+    receipt: ItemBatchReceipt,
+    state: ItemSpaceState,
+}
+
+fn receipt_record(start: u64, applied: &Applied) -> InputReceipt {
+    let mut receipt = applied.result.receipt.clone();
+    receipt.duplicate = false;
+    InputReceipt {
+        start,
+        end: applied.command.end,
+        payload_sha256: applied.command.payload_sha256.clone(),
+        receipt,
+        state: applied.result.state.clone(),
+    }
+}
+
+fn receipt_chain(previous: &str, record: &[u8]) -> String {
+    let mut digest = Sha256::new();
+    digest.update(previous.as_bytes());
+    digest.update(record);
+    format!("{:x}", digest.finalize())
+}
+
+fn append_receipt(fixture: &Fixture, input: &mut Input, applied: &Applied) -> Result<()> {
+    let mut line = serde_json::to_vec(&receipt_record(input.committed, applied))?;
+    line.push(b'\n');
+    require(line.len() < 65_536, "input receipt row exceeds fixed bound")?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .open(fixture.root().join(RECEIPTS))?;
+    let size = file.metadata()?.len();
+    if size == input.receipts_bytes {
+        file.write_all(&line)?;
+        file.sync_all()?;
+    } else {
+        // A crash after receipt fsync but before the checkpoint can leave just
+        // this one exact pending receipt. Never truncate unexplained log bytes.
+        require(
+            size == input.receipts_bytes + line.len() as u64,
+            "unexpected view receipt tail",
+        )?;
+        file.seek(SeekFrom::Start(input.receipts_bytes))?;
+        let mut tail = Vec::new();
+        file.read_to_end(&mut tail)?;
+        require(
+            tail == line,
+            "view receipt tail does not match the recovered original command",
+        )?;
+    }
+    input.receipts_bytes += line.len() as u64;
+    input.receipts_count += 1;
+    input.receipts_sha256 = receipt_chain(&input.receipts_sha256, &line);
+    Ok(())
+}
+
+fn validate_input(input: &Input, fixture: &Fixture) -> Result<()> {
+    require(
+        input.binding == binding(fixture)?
+            && input.committed <= fixture.work_count()
+            && input.complete
+                == (input.committed == fixture.work_count() && input.pending.is_none()),
+        "view input binding or prefix differs",
+    )?;
+    if let Some(pending) = &input.pending {
+        pending.validate()?;
+        require(
+            pending.before == input.state
+                && pending.end > input.committed
+                && pending.end <= fixture.work_count(),
+            "view input pending range differs",
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) async fn input(
+    store: &Store,
+    fixture: &mut Fixture,
+    max_batches: Option<u64>,
+    resume_from: Option<&Path>,
+) -> Result<Value> {
+    guard(fixture, "view-input")?;
+    require(
+        [10_000, 1_000_000].contains(&fixture.manifest.count) && max_batches != Some(0),
+        "views input requires the fixed 10k/1m fixture and a positive window",
+    )?;
+    let expected = binding(fixture)?;
+    let old: Option<Input> = load(fixture.root(), INPUT)?;
+    let needs_resume = old
+        .as_ref()
+        .is_some_and(|p| !p.complete || !p.closed || !p.successful)
+        || temporary(fixture.root(), INPUT).try_exists()?;
+    let resumed = resume(fixture, "view-input", resume_from, needs_resume)?;
+    if resumed.is_some() {
+        settle_next(fixture.root(), INPUT, &expected)?;
+    }
+    let initial_state = fixture.state(store).await?;
+    let mut progress = match load::<Input>(fixture.root(), INPUT)? {
+        Some(value) => {
+            validate_input(&value, fixture)?;
+            value
+        }
+        None => {
+            require(
+                !fixture.root().join(RECEIPTS).try_exists()?,
+                "orphan view input receipts require investigation",
+            )?;
+            Input {
+                stamp: Stamp::default(),
+                binding: expected,
+                initial_state: initial_state.clone(),
+                state: initial_state.clone(),
+                committed: 0,
+                pending: None,
+                last: None,
+                receipts_bytes: 0,
+                receipts_count: 0,
+                receipts_sha256: sha(b"views-input-receipts-v1"),
+                complete: false,
+                closed: false,
+                successful: false,
+                attempt_id: String::new(),
+                invocation_id: String::new(),
+            }
+        }
+    };
+    // A complete old input may coexist with declared growth or other completed
+    // fixture edits. A partial input accepts only its pending command's next state.
+    if !progress.complete && progress.pending.is_none() {
+        require(
+            initial_state == progress.state,
+            "external writer changed partial view input",
+        )?;
+        let receipt_size = match std::fs::metadata(fixture.root().join(RECEIPTS)) {
+            Ok(metadata) => metadata.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(error.into()),
+        };
+        require(
+            receipt_size == progress.receipts_bytes,
+            "unexpected receipt tail before a new input command",
+        )?;
+    }
+    progress.attempt_id = uuid::Uuid::new_v4().to_string();
+    progress.invocation_id = invocation_id().into();
+    progress.closed = false;
+    progress.successful = false;
+    save(fixture.root(), INPUT, &progress)?;
+    let mut intervals = Vec::new();
+    let (mut new_batches, mut duplicate_batches) = (0u64, 0u64);
+    while !progress.complete && max_batches.is_none_or(|n| new_batches + duplicate_batches < n) {
+        let wall = Instant::now();
+        if progress.pending.is_none() {
+            // A final missing-only ordinal needs no mutation, but its source
+            // prefix still advances under the same durable checkpoint.
+            if progress.committed + 1 == fixture.work_count()
+                && source::input_date(progress.committed).is_none()
+            {
+                progress.committed += 1;
+                progress.complete = true;
+                save(fixture.root(), INPUT, &progress)?;
+                break;
+            }
+            progress.pending = Some(input_batch(fixture, &progress)?);
+            save(fixture.root(), INPUT, &progress)?;
+        }
+        let cmd = progress
+            .pending
+            .as_ref()
+            .ok_or("view input pending missing")?
+            .clone();
+        let start = progress.committed;
+        let (applied, apply_ms) = cmd.apply(store).await?;
+        let is_duplicate = applied.result.receipt.duplicate;
+        if is_duplicate {
+            duplicate_batches += 1;
+        } else {
+            new_batches += 1;
+        }
+        append_receipt(fixture, &mut progress, &applied)?;
+        progress.committed = cmd.end;
+        progress.state = applied.result.state.clone();
+        intervals.push(json!({"phase": "view-input", "ordinal_start": start, "ordinal_end": cmd.end,
+            "batches": 1, "duplicate_batches": u64::from(is_duplicate),
+            "submitted_mutations": cmd.mutations.len(), "effective_mutations": if is_duplicate { 0 } else { cmd.mutations.len() },
+            "command_bytes": cmd.command_bytes, "duplicate": is_duplicate, "apply_ms": apply_ms,
+            "effective_apply_ms": if is_duplicate { 0.0 } else { apply_ms },
+            "max_mutations": cmd.mutations.len(), "max_command_bytes": cmd.command_bytes,
+            "receipt": applied.result.receipt}));
+        progress.last = Some(applied);
+        progress.pending = None;
+        progress.complete = progress.committed == fixture.work_count();
+        save(fixture.root(), INPUT, &progress)?;
+        intervals.last_mut().ok_or("view interval missing")?["wall_ms"] = json!(millis(wall));
+        // Keep report memory bounded independently of N/batch size.
+        if intervals.len() == 128 {
+            let compact = compact_intervals(&intervals);
+            intervals.clear();
+            intervals.push(compact);
+        }
+    }
+    let proof = if progress.complete {
+        duplicate_batches += 1;
+        Some(
+            duplicate(
+                store,
+                progress
+                    .last
+                    .as_ref()
+                    .ok_or("complete view input has no original receipt")?,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    Ok(
+        json!({"views": summary(fixture)?, "initial_state": initial_state, "state": fixture.state(store).await?,
+        "new_batches": new_batches, "duplicate_batches": duplicate_batches, "write_intervals": intervals,
+        "duplicate_proof": proof, "identity_unchanged": binding(fixture)? == progress.binding, "resume_from": resumed}),
+    )
+}
+
+fn compact_intervals(rows: &[Value]) -> Value {
+    let total = |key| {
+        rows.iter()
+            .map(|r| r[key].as_u64().unwrap_or(0))
+            .sum::<u64>()
+    };
+    let ms = |key| {
+        rows.iter()
+            .map(|r| r[key].as_f64().unwrap_or(0.0))
+            .sum::<f64>()
+    };
+    json!({"phase": "view-input", "compacted": true, "ordinal_start": rows[0]["ordinal_start"],
+        "batches": total("batches"), "duplicate_batches": total("duplicate_batches"),
+        "ordinal_end": rows[rows.len()-1]["ordinal_end"], "submitted_mutations": total("submitted_mutations"),
+        "effective_mutations": total("effective_mutations"), "command_bytes": total("command_bytes"),
+        "max_mutations": rows.iter().filter_map(|r| r["max_mutations"].as_u64()).max(),
+        "max_command_bytes": rows.iter().filter_map(|r| r["max_command_bytes"].as_u64()).max(),
+        "effective_apply_ms": ms("effective_apply_ms"), "apply_ms": ms("apply_ms"), "wall_ms": ms("wall_ms")})
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Edits {
+    #[serde(flatten)]
+    stamp: Stamp,
+    binding: Binding,
+    pub attempt_id: String,
+    close_id: String,
+    invocation_id: String,
+    pub initial_state: ItemSpaceState,
+    pub state: ItemSpaceState,
+    pub completed: u8,
+    pending: Option<Command>,
+    pub last: Option<Applied>,
+    pub applied: Vec<Applied>,
+    pub evidence: Option<Value>,
+    pub token: Option<RetainedItemInput>,
+    pub acquisition_committed: bool,
+    pub releasing: bool,
+    pub finished: bool,
+    closed: bool,
+    successful: bool,
+}
+
+impl Edits {
+    pub fn save(&self, fixture: &Fixture) -> Result<()> {
+        save(fixture.root(), EDIT, self)
+    }
+
+    pub fn create(fixture: &Fixture, state: ItemSpaceState) -> Result<Self> {
+        require(
+            fixture.growth.is_none(),
+            "the first view edit cycle must precede growth",
+        )?;
+        let input: Input = load(fixture.root(), INPUT)?.ok_or("view input witness missing")?;
+        require(
+            input.complete && input.closed && input.successful && input.state == state,
+            "view probe must start immediately after its settled view input; unknown intervening writer",
+        )?;
+        let result = Self {
+            stamp: Stamp::default(),
+            binding: binding(fixture)?,
+            attempt_id: uuid::Uuid::new_v4().to_string(),
+            close_id: uuid::Uuid::new_v4().to_string(),
+            invocation_id: invocation_id().into(),
+            initial_state: state.clone(),
+            state,
+            completed: 0,
+            pending: None,
+            last: None,
+            applied: vec![],
+            evidence: None,
+            token: None,
+            acquisition_committed: false,
+            releasing: false,
+            finished: false,
+            closed: false,
+            successful: false,
+        };
+        result.save(fixture)?;
+        Ok(result)
+    }
+
+    pub fn load(fixture: &Fixture, resumed: bool) -> Result<Option<Self>> {
+        if resumed {
+            settle_next(fixture.root(), EDIT, &binding(fixture)?)?;
+        }
+        let result: Option<Self> = load(fixture.root(), EDIT)?;
+        if let Some(value) = &result {
+            require(
+                value.binding == binding(fixture)?
+                    && value.completed <= 6
+                    && value.applied.len() == usize::from(value.completed),
+                "view edit input or step differs",
+            )?;
+            if let Some(cmd) = &value.pending {
+                cmd.validate()?;
+                require(
+                    cmd.before == value.state && cmd.end == u64::from(value.completed) + 1,
+                    "view pending edit does not follow the fixed sequence",
+                )?;
+            }
+        }
+        Ok(result)
+    }
+
+    pub fn needs_resume(&self) -> bool {
+        !self.finished || !self.closed || !self.successful
+    }
+
+    pub fn begin_recovery(&mut self, fixture: &Fixture) -> Result<()> {
+        self.close_id = uuid::Uuid::new_v4().to_string();
+        self.invocation_id = invocation_id().into();
+        self.closed = false;
+        self.successful = false;
+        self.save(fixture)
+    }
+
+    pub async fn step(&mut self, store: &Store, fixture: &mut Fixture) -> Result<Value> {
+        require(
+            self.completed < 6 && !self.finished,
+            "view edit sequence already complete",
+        )?;
+        let wall = Instant::now();
+        if self.pending.is_none() {
+            require(
+                store.item_state(&space()).await? == self.state,
+                "external writer changed view edits",
+            )?;
+            let (ordinal, key, value) = match self.completed {
+                0 => (source::FIRST_TAIL, "vq_visible", json!(true)),
+                1 => (source::SECOND_TAIL, "vq_visible", json!(true)),
+                2 => (
+                    super::model::WORK_START + source::DATE_EDIT_WORK,
+                    "vq_date",
+                    json!(
+                        source::instant(source::DATE_EDIT_WORK)
+                            .ok_or("date edit source missing")?
+                            + 32 * source::DAY_MS
+                    ),
+                ),
+                3 => (
+                    super::model::WORK_START + source::DATE_EDIT_WORK,
+                    "vq_date",
+                    source::input_date(source::DATE_EDIT_WORK)
+                        .ok_or("date restore source missing")?,
+                ),
+                4 => (source::SECOND_TAIL, "vq_visible", json!(false)),
+                _ => (source::FIRST_TAIL, "vq_visible", json!(false)),
+            };
+            self.pending = Some(Command::new(
+                format!("views-edit-v1-{}-{}", self.attempt_id, self.completed),
+                self.state.clone(),
+                u64::from(self.completed) + 1,
+                vec![map_set(fixture.id(ordinal)?, key, value)],
+            )?);
+            self.save(fixture)?;
+        }
+        let (applied, apply_ms) = self
+            .pending
+            .as_ref()
+            .ok_or("view edit intent missing")?
+            .apply(store)
+            .await?;
+        self.state = applied.result.state.clone();
+        self.completed += 1;
+        let report = json!({"step": self.completed, "receipt": applied.result.receipt,
+            "command_bytes": applied.command.command_bytes, "submitted_mutations": 1,
+            "effective_mutations": u64::from(!applied.result.receipt.duplicate), "apply_ms": apply_ms});
+        self.applied.push(applied.clone());
+        self.last = Some(applied);
+        self.pending = None;
+        self.save(fixture)?;
+        let mut report = report;
+        report["wall_ms"] = json!(millis(wall));
+        Ok(report)
+    }
+
+    pub fn done(&mut self, fixture: &Fixture) -> Result<()> {
+        require(
+            self.completed == 6 && self.pending.is_none() && self.token.is_none(),
+            "view cleanup is incomplete",
+        )?;
+        self.finished = true;
+        self.save(fixture)
+    }
+}
+
+pub(super) fn guard(fixture: &Fixture, phase: &str) -> Result<()> {
+    require(
+        phase != "view-input" || fixture.growth.is_none(),
+        "view input must precede growth",
+    )?;
+    if let Some(input) = load::<Input>(fixture.root(), INPUT)? {
+        validate_input(&input, fixture)?;
+        require(
+            phase == "view-input"
+                || (input.complete
+                    && input.closed
+                    && input.successful
+                    && !temporary(fixture.root(), INPUT).try_exists()?),
+            "view input must explicitly finish before another phase",
+        )?;
+    } else {
+        require(
+            phase != "view-probe",
+            "view-input must complete before view-probe",
+        )?;
+    }
+    require(
+        phase == "view-input" || !temporary(fixture.root(), INPUT).try_exists()?,
+        "pending view input replacement requires explicit resume",
+    )?;
+    if let Some(edits) = Edits::load(fixture, false)? {
+        require(
+            phase == "view-probe" || !edits.needs_resume(),
+            "view edits must explicitly finish before another phase",
+        )?;
+    }
+    require(
+        phase == "view-probe" || !temporary(fixture.root(), EDIT).try_exists()?,
+        "pending view edit replacement requires explicit resume",
+    )
+}
+
+pub(super) fn summary(fixture: &Fixture) -> Result<Value> {
+    let input: Option<Input> = load(fixture.root(), INPUT)?;
+    let edits: Option<Edits> = load(fixture.root(), EDIT)?;
+    Ok(
+        json!({"formula_id": source::FORMULA, "input_complete": input.as_ref().is_some_and(|v| v.complete),
+        "committed_works": input.as_ref().map(|v| v.committed).unwrap_or(0), "total_works": fixture.work_count(),
+        "input_pending": input.as_ref().and_then(|v| v.pending.as_ref()).map(|c| json!({"command": c.name, "end": c.end, "payload_sha256": c.payload_sha256})),
+        "edit_pending": edits.as_ref().is_some_and(|v| !v.finished),
+        "input_closed": input.as_ref().is_some_and(|v| v.closed), "edit_closed": edits.as_ref().is_none_or(|v| v.closed),
+        "attempt_id": edits.as_ref().map(|v| &v.attempt_id).or_else(|| input.as_ref().map(|v| &v.attempt_id)),
+        "invocation_attempt_id": edits.as_ref().filter(|v| v.invocation_id == invocation_id()).map(|v| &v.close_id)
+            .or_else(|| input.as_ref().filter(|v| v.invocation_id == invocation_id()).map(|v| &v.attempt_id)),
+        "retained_token": edits.as_ref().and_then(|v| v.token.as_ref()),
+        "input_witness_sha256": if fixture.root().join(INPUT).try_exists()? { Some(sha(&bytes(&fixture.root().join(INPUT))?)) } else { None }}),
+    )
+}
+
+pub(super) fn close(
+    fixture: &Fixture,
+    phase: &str,
+    operation_passed: bool,
+    store_closed: bool,
+    map_closed: bool,
+) -> Result<Value> {
+    let closed = store_closed && map_closed;
+    let attempt = if phase == "view-input" {
+        if let Some(mut input) = load::<Input>(fixture.root(), INPUT)? {
+            if input.invocation_id != invocation_id() {
+                return summary(fixture);
+            }
+            input.closed = closed;
+            input.successful = operation_passed && closed;
+            save(fixture.root(), INPUT, &input)?;
+            Some(input.attempt_id)
+        } else {
+            None
+        }
+    } else if phase == "view-probe" {
+        if let Some(mut edits) = load::<Edits>(fixture.root(), EDIT)? {
+            if edits.invocation_id != invocation_id() {
+                return summary(fixture);
+            }
+            if edits.finished && edits.closed && edits.successful {
+                return summary(fixture);
+            }
+            edits.closed = closed;
+            edits.successful = operation_passed && closed && edits.finished;
+            edits.save(fixture)?;
+            Some(edits.close_id)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let summary = summary(fixture)?;
+    if let Some(attempt) = attempt.filter(|id| !id.is_empty()) {
+        let path = fixture.root().join(format!("views-attempt-{attempt}.json"));
+        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+        serde_json::to_writer(
+            &file,
+            &json!({"phase": phase, "attempt_id": attempt, "operation_passed": operation_passed,
+            "store_closed": store_closed, "identity_map_closed": map_closed, "views": summary}),
+        )?;
+        file.sync_all()?;
+        drop(file);
+        File::open(fixture.root())?.sync_all()?;
+    }
+    Ok(summary)
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct SettledViews {
+    pub initial_state: ItemSpaceState,
+    pub state: ItemSpaceState,
+    pub new_batches: u64,
+    pub input_batches: u64,
+    pub edit_batches: u64,
+    pub receipt_chain_sha256: String,
+    pub projection_delta: Value,
+}
+
+fn expected_input_mutation(id: String, work: u64) -> Option<ItemMutation> {
+    let mut mutations = vec![];
+    if let Some(value) = source::input_date(work) {
+        mutations.push(ItemPropertyMutation::MapSet {
+            path: vec![ItemPropertyPathSegment::Key("nested".into())],
+            key: "vq_date".into(),
+            value: ItemPropertyValue::Json(value),
+        });
+    }
+    if [799, 800].contains(&work) {
+        mutations.push(ItemPropertyMutation::MapSet {
+            path: vec![ItemPropertyPathSegment::Key("nested".into())],
+            key: "vq_visible".into(),
+            value: ItemPropertyValue::Json(json!(false)),
+        });
+    }
+    (!mutations.is_empty()).then_some(ItemMutation::EditProperties {
+        item: ItemRef::Id(id),
+        mutations,
+    })
+}
+
+pub(super) fn projection_delta(works: u64) -> Value {
+    let kinds: Vec<_> = (0..17)
+        .map(|kind| {
+            if works <= kind {
+                0
+            } else {
+                (works - 1 - kind) / 17 + 1
+            }
+        })
+        .collect();
+    json!({"weft_item": 0, "weft_item_edge": 0, "weft_item_type": 0, "weft_item_definition": 0,
+        "weft_item_reference": 0, "weft_item_presence": 0,
+        "weft_item_property": works - kinds[0] + 2,
+        "weft_item_time": works - kinds[..3].iter().sum::<u64>(),
+        "date_kind_counts": kinds, "visible_scalar_rows": 2,
+        "basis": "one scalar/null at nested.vq_date except kind0; two Bool visible rows; existing nested top-level presence remains; six probe edits restore original values",
+        "schema_issue_delta": 0})
+}
+
+pub(super) fn settled(
+    fixture: &Fixture,
+    expected_start: &ItemSpaceState,
+) -> Result<Option<SettledViews>> {
+    let Some(input) = load::<Input>(fixture.root(), INPUT)? else {
+        require(
+            !fixture.root().join(RECEIPTS).try_exists()?
+                && !fixture.root().join(EDIT).try_exists()?
+                && !temporary(fixture.root(), INPUT).try_exists()?
+                && !temporary(fixture.root(), EDIT).try_exists()?,
+            "orphan view witnesses cannot be ignored",
+        )?;
+        return Ok(None);
+    };
+    validate_input(&input, fixture)?;
+    require(
+        input.complete
+            && input.closed
+            && input.successful
+            && input.pending.is_none()
+            && input.initial_state == *expected_start
+            && !temporary(fixture.root(), INPUT).try_exists()?
+            && !temporary(fixture.root(), EDIT).try_exists()?,
+        "view input is not settled at the caller's exact source state",
+    )?;
+    let file = File::open(fixture.root().join(RECEIPTS))?;
+    require(
+        file.metadata()?.len() == input.receipts_bytes,
+        "view input receipt length differs",
+    )?;
+    let mut reader = BufReader::new(file);
+    let mut identities = fixture
+        .identities()?
+        .skip(super::model::WORK_START as usize);
+    let mut current = expected_start.clone();
+    let mut committed = 0;
+    let mut chain = sha(b"views-input-receipts-v1");
+    let mut last_command = None;
+    let mut last_receipt = None;
+    for _ in 0..input.receipts_count {
+        let mut line = Vec::new();
+        (&mut reader).take(65_537).read_until(b'\n', &mut line)?;
+        require(
+            line.last() == Some(&b'\n') && line.len() < 65_536,
+            "view input receipt is incomplete or oversized",
+        )?;
+        let row: InputReceipt = serde_json::from_slice(&line)?;
+        require(
+            row.start == committed && row.end > row.start && row.end <= fixture.work_count(),
+            "view input receipt prefix is not contiguous",
+        )?;
+        let mut mutations = vec![];
+        for work in row.start..row.end {
+            let (ordinal, id) = identities.next().ok_or("view source map ended early")??;
+            require(
+                ordinal == work + super::model::WORK_START,
+                "view source map ordinal differs",
+            )?;
+            if let Some(mutation) = expected_input_mutation(id, work) {
+                mutations.push(mutation);
+            }
+        }
+        let command = Command::new(
+            format!("views-input-v1-{}", row.start),
+            current.clone(),
+            row.end,
+            mutations,
+        )?;
+        require(
+            command.payload_sha256 == row.payload_sha256
+                && command.mutations.len() <= input.binding.batch
+                && (command.mutations.len() == input.binding.batch
+                    || row.end == fixture.work_count())
+                && row.receipt.durable
+                && row.receipt.applied
+                && !row.receipt.duplicate
+                && row.receipt.sequence == row.state.head
+                && !row.receipt.batch_id.is_empty()
+                && follows(&current, &row.state),
+            "view input command/receipt/state chain differs",
+        )?;
+        current = row.state;
+        last_receipt = Some(row.receipt);
+        committed = row.end;
+        chain = receipt_chain(&chain, &line);
+        last_command = Some(command);
+    }
+    require(
+        reader.fill_buf()?.is_empty() && chain == input.receipts_sha256 && current == input.state,
+        "view input receipt stream tail, digest or final state differs",
+    )?;
+    require(
+        committed == fixture.work_count()
+            || (committed + 1 == fixture.work_count() && source::input_date(committed).is_none()),
+        "view receipt stream does not cover the declared source prefix",
+    )?;
+    let last = input
+        .last
+        .as_ref()
+        .ok_or("view input final receipt missing")?;
+    let mut original_receipt = last.result.receipt.clone();
+    original_receipt.duplicate = false;
+    require(
+        last_command
+            .as_ref()
+            .is_some_and(|cmd| cmd.payload_sha256 == last.command.payload_sha256)
+            && last.result.state == input.state
+            && last_receipt.as_ref() == Some(&original_receipt),
+        "view input last command differs from receipt stream",
+    )?;
+    let edits = Edits::load(fixture, false)?
+        .ok_or("view probe must restore and close its fixed edit cycle before growth")?;
+    require(
+        !edits.needs_resume()
+            && edits.completed == 6
+            && edits.pending.is_none()
+            && edits.token.is_none()
+            && edits.initial_state == current,
+        "view probe has not settled from the completed input state",
+    )?;
+    for (index, applied) in edits.applied.iter().enumerate() {
+        applied.command.validate()?;
+        require(
+            applied.command.before == current
+                && applied.command.end == index as u64 + 1
+                && applied.command.name == format!("views-edit-v1-{}-{index}", edits.attempt_id)
+                && applied.result.receipt.applied
+                && applied.result.receipt.durable
+                && applied.result.receipt.sequence == applied.result.state.head
+                && follows(&current, &applied.result.state),
+            "view probe receipt state chain differs",
+        )?;
+        let work = match index {
+            0 | 5 => 799,
+            1 | 4 => 800,
+            _ => source::DATE_EDIT_WORK,
+        };
+        let id = fixture
+            .identities()?
+            .nth((super::model::WORK_START + work) as usize)
+            .ok_or("view edit map identity missing")??
+            .1;
+        let (key, value) = match index {
+            0 | 1 => ("vq_visible", json!(true)),
+            2 => (
+                "vq_date",
+                json!(
+                    source::instant(work).ok_or("known edit date missing")? + 32 * source::DAY_MS
+                ),
+            ),
+            3 => (
+                "vq_date",
+                source::input_date(work).ok_or("known restore date missing")?,
+            ),
+            _ => ("vq_visible", json!(false)),
+        };
+        require(
+            applied.command.mutations == [map_set(id, key, value)],
+            "view probe command is not its fixed source edit",
+        )?;
+        current = applied.result.state.clone();
+        chain = receipt_chain(&chain, &serde_json::to_vec(applied)?);
+    }
+    require(current == edits.state, "view probe final state differs")?;
+    Ok(Some(SettledViews {
+        initial_state: expected_start.clone(),
+        state: current,
+        new_batches: input.receipts_count + 6,
+        input_batches: input.receipts_count,
+        edit_batches: 6,
+        receipt_chain_sha256: chain,
+        projection_delta: projection_delta(fixture.work_count()),
+    }))
+}
+
+pub(super) fn settled_for_repeat(fixture: &Fixture) -> Result<SettledViews> {
+    let input: Input = load(fixture.root(), INPUT)?.ok_or("view input witness missing")?;
+    // The saved source anchor is checked against growth.origin by A's getter.
+    // No live Store state may replace this anchor or any receipt successor.
+    settled(fixture, &input.initial_state)?.ok_or("settled view witnesses missing".into())
+}
+
+pub(super) async fn verify_settled_duplicates(
+    store: &Store,
+    fixture: &Fixture,
+    settled: &SettledViews,
+) -> Result<Value> {
+    let checked = self::settled(fixture, &settled.initial_state)?.ok_or("settled views missing")?;
+    require(
+        checked.state == settled.state
+            && checked.receipt_chain_sha256 == settled.receipt_chain_sha256,
+        "settled view source evidence changed",
+    )?;
+    let input: Input = load(fixture.root(), INPUT)?.ok_or("view input missing")?;
+    let edits = Edits::load(fixture, false)?.ok_or("view edits missing")?;
+    let mut proofs = vec![
+        duplicate(
+            store,
+            input.last.as_ref().ok_or("view last receipt missing")?,
+        )
+        .await?,
+    ];
+    for applied in &edits.applied {
+        proofs.push(duplicate(store, applied).await?);
+    }
+    Ok(json!({"proofs": proofs, "new_batches": 0, "duplicate_batches": 7, "state_unchanged": true}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_atomic_replace_requires_the_exact_previous_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let value = json!({"binding": {"count": 10000}, "revision": 0, "previous_sha256": null});
+        save(root.path(), INPUT, &value).unwrap();
+        let first = bytes(&root.path().join(INPUT)).unwrap();
+        save(root.path(), INPUT, &value).unwrap();
+        let second: Value = load(root.path(), INPUT).unwrap().unwrap();
+        assert_eq!(second["revision"], 2);
+        assert_eq!(second["previous_sha256"], sha(&first));
+        std::fs::write(temporary(root.path(), INPUT), b"unknown").unwrap();
+        assert!(save(root.path(), INPUT, &value).is_err());
+        assert_eq!(load::<Value>(root.path(), INPUT).unwrap().unwrap(), second);
+    }
+}

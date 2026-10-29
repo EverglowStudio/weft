@@ -794,7 +794,8 @@ async fn long_position_contract(store: &Store) -> String {
         Err(ItemError::InvalidPage)
     );
     let mut bad: serde_json::Value = serde_json::from_str(&first.through).unwrap();
-    bad[3] = "80".repeat(MAX_ITEM_POSITION_BYTES + 1).into();
+    // Read-point binding precedes scope/direction/parent in the ordered cursor.
+    bad[4] = "80".repeat(MAX_ITEM_POSITION_BYTES + 1).into();
     assert_eq!(
         store
             .item_children(&key(), Some(&parent), &bad.to_string(), 1)

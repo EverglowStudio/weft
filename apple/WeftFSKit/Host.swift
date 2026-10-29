@@ -1,16 +1,18 @@
 import FSKit
+import Foundation
 import SwiftUI
 
 @main
 struct WeftFilesHost: App {
     @State private var settingsFailed = false
+    private let displayName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as! String
     var body: some Scene {
-        WindowGroup("Weft Files") {
+        WindowGroup(displayName) {
             VStack(alignment: .leading, spacing: 16) {
-                Label("Weft Files", systemImage: "externaldrive.connected.to.line.below")
+                Label(displayName, systemImage: "externaldrive.connected.to.line.below")
                     .font(.title2)
                 Text("Browse and edit your connected file library in Finder.")
-                Text("Enable Weft Files in System Settings → General → Login Items & Extensions → File System Extensions. Your library host manages the connection and mount.")
+                Text("Enable \(displayName) in System Settings → General → Login Items & Extensions → File System Extensions. Your library host manages the connection and mount.")
                     .foregroundStyle(.secondary)
                 Button("Open File System Extensions") {
                     settingsFailed = !FSClient.shared.openFileSystemExtensionsSettings()

@@ -83,10 +83,12 @@ async fn related(
             parent: parent.into(),
             relation: relation.into(),
         },
-        filter: ItemFilter::default(),
-        edge_filter: ItemFilter::default(),
-        relations: vec![],
-        order: ItemQueryOrder::ScopeDefault,
+        predicate: ItemPredicate::And {
+            predicates: vec![ItemPredicate::Filter {
+                filter: ItemFilter::default(),
+            }],
+        },
+        order: vec![],
     };
     let mut after = String::new();
     let mut edges = Vec::new();

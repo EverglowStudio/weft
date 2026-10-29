@@ -1,4 +1,4 @@
-//! Admission precedes deduplication; query identity uses the normalized conjunction.
+//! Admission bounds the raw tree before normalization, cloning or SQL construction.
 use super::*;
 
 pub(super) const MAX_BINDINGS: usize = 900;
@@ -35,8 +35,6 @@ fn filter(filter: &mut ItemFilter) -> ItemResult<()> {
         {
             return Err(ItemError::InvalidPage);
         }
-        // Signed/unsigned values in the shared range and floating negative zero
-        // have identical predicates, so they also have identical cursor identity.
         property.value = match property.value {
             ItemScalar::Unsigned(value) if value <= i64::MAX as u64 => {
                 ItemScalar::Integer(value as i64)
@@ -48,102 +46,212 @@ fn filter(filter: &mut ItemFilter) -> ItemResult<()> {
     canonical_set(&mut filter.properties)
 }
 
-fn relation(value: &str) -> ItemResult<()> {
+fn identifier(value: &str) -> ItemResult<()> {
     if crdt::identifier(value).map_err(|_| ItemError::InvalidPage)? != value {
         return Err(ItemError::InvalidPage);
     }
     Ok(())
 }
-
-pub(super) fn query(query: &ItemQuery) -> ItemResult<ItemQuery> {
-    // Bound the original request, including repetitions, before cloning or SQL construction.
-    transport::bounded_json(query, MAX_ITEM_COMMAND_BYTES).map_err(|_| ItemError::InvalidPage)?;
-    if query.relations.len() > 16
-        || query
-            .relations
-            .iter()
-            .map(|clause| clause.targets.len())
-            .sum::<usize>()
-            > 128
-    {
-        return Err(ItemError::InvalidPage);
+fn ids(ids: &mut Vec<String>) -> ItemResult<()> {
+    for id in ids.iter() {
+        crdt::node_id(id).map_err(|_| ItemError::InvalidPage)?;
     }
-    let mut predicates = 0_usize;
-    for filter in [&query.filter, &query.edge_filter]
-        .into_iter()
-        .chain(query.relations.iter().map(|clause| &clause.edge_filter))
-    {
-        predicates = predicates
-            .saturating_add(filter.types.len())
-            .saturating_add(filter.properties.len());
-        if filter.properties.len() > 64 {
-            return Err(ItemError::InvalidPage);
-        }
-    }
-    if predicates > 128 {
-        return Err(ItemError::InvalidPage);
-    }
-    let has_edge = matches!(
-        query.scope,
-        ItemQueryScope::Children { .. } | ItemQueryScope::Parents { .. }
-    );
-    if (!has_edge
-        && (!query.edge_filter.types.is_empty() || !query.edge_filter.properties.is_empty()))
-        || (has_edge && query.order != ItemQueryOrder::ScopeDefault)
-    {
-        return Err(ItemError::InvalidPage);
-    }
-    match &query.scope {
+    ids.sort();
+    ids.dedup();
+    Ok(())
+}
+fn scope(scope: &ItemQueryScope) -> ItemResult<()> {
+    match scope {
         ItemQueryScope::All => {}
-        ItemQueryScope::Roots { relation: value } => relation(value)?,
-        ItemQueryScope::Children {
-            parent,
-            relation: value,
-        } => {
+        ItemQueryScope::Roots { relation } => identifier(relation)?,
+        ItemQueryScope::Children { parent, relation } => {
             crdt::node_id(parent).map_err(|_| ItemError::InvalidPage)?;
-            relation(value)?;
+            identifier(relation)?;
         }
-        ItemQueryScope::Parents {
-            child,
-            relation: value,
-        } => {
+        ItemQueryScope::Parents { child, relation } => {
             crdt::node_id(child).map_err(|_| ItemError::InvalidPage)?;
-            relation(value)?;
+            identifier(relation)?;
         }
         ItemQueryScope::Reachable {
             root,
-            relation: value,
+            relation,
             depth,
             ..
         } => {
             crdt::node_id(root).map_err(|_| ItemError::InvalidPage)?;
-            relation(value)?;
+            identifier(relation)?;
             if matches!(depth, ItemQueryDepth::UpTo { hops } if *hops > 64) {
                 return Err(ItemError::InvalidPage);
             }
         }
     }
-    if let ItemQueryOrder::Time { path: value, .. } = &query.order {
-        path(value)?;
+    Ok(())
+}
+
+// Stop at the first excessive level/node; even a deeply nested Rust request is
+// rejected before recursive serde/clone. Edge and target branches share budgets.
+fn budget(query: &ItemQuery) -> ItemResult<()> {
+    enum Node<'a> {
+        Item(&'a ItemPredicate),
+        Edge(&'a ItemEdgePredicate),
+    }
+    let mut pending = vec![(Node::Item(&query.predicate), 1)];
+    let (mut nodes, mut relations, mut targets, mut scalars) = (0, 0, 0, 0);
+    while let Some((node, depth)) = pending.pop() {
+        nodes += 1;
+        if nodes > 256 || depth > 8 {
+            return Err(ItemError::InvalidPage);
+        }
+        let mut leaf = None;
+        match node {
+            Node::Item(value) => match value {
+                ItemPredicate::And { predicates } | ItemPredicate::Or { predicates } => {
+                    if predicates.len() > 256 {
+                        return Err(ItemError::InvalidPage);
+                    }
+                    pending.extend(predicates.iter().map(|p| (Node::Item(p), depth + 1)));
+                }
+                ItemPredicate::Not { predicate } => {
+                    pending.push((Node::Item(predicate), depth + 1))
+                }
+                ItemPredicate::Filter { filter } => leaf = Some(filter),
+                ItemPredicate::Ids { ids } => targets += ids.len(),
+                ItemPredicate::PropertyState { .. } => scalars += 1,
+                ItemPredicate::Scope { .. } => relations += 1,
+                ItemPredicate::ScopeEdge { predicate } => {
+                    pending.push((Node::Edge(predicate), depth + 1))
+                }
+                ItemPredicate::Relation { filter } => {
+                    relations += 1;
+                    targets += filter.targets.len();
+                    pending.push((Node::Edge(&filter.edge_predicate), depth + 1));
+                }
+                ItemPredicate::Exists {
+                    edge_predicate,
+                    target_predicate,
+                    ..
+                } => {
+                    relations += 1;
+                    pending.push((Node::Edge(edge_predicate), depth + 1));
+                    pending.push((Node::Item(target_predicate), depth + 1));
+                }
+            },
+            Node::Edge(value) => match value {
+                ItemEdgePredicate::And { predicates } | ItemEdgePredicate::Or { predicates } => {
+                    if predicates.len() > 256 {
+                        return Err(ItemError::InvalidPage);
+                    }
+                    pending.extend(predicates.iter().map(|p| (Node::Edge(p), depth + 1)));
+                }
+                ItemEdgePredicate::Not { predicate } => {
+                    pending.push((Node::Edge(predicate), depth + 1))
+                }
+                ItemEdgePredicate::Filter { filter } => leaf = Some(filter),
+                ItemEdgePredicate::PropertyState { .. } => scalars += 1,
+            },
+        }
+        if let Some(filter) = leaf {
+            if filter.properties.len() > 64 {
+                return Err(ItemError::InvalidPage);
+            }
+            scalars += filter.types.len() + filter.properties.len();
+        }
+        if relations > 16 || targets > 128 || scalars > 128 {
+            return Err(ItemError::InvalidPage);
+        }
+    }
+    Ok(())
+}
+
+fn edge(value: &mut ItemEdgePredicate) -> ItemResult<()> {
+    match value {
+        ItemEdgePredicate::And { predicates } | ItemEdgePredicate::Or { predicates } => {
+            for predicate in predicates.iter_mut() {
+                edge(predicate)?;
+            }
+            canonical_set(predicates)?;
+        }
+        ItemEdgePredicate::Not { predicate } => edge(predicate)?,
+        ItemEdgePredicate::Filter { filter: value } => filter(value)?,
+        ItemEdgePredicate::PropertyState { property, .. } => identifier(property)?,
+    }
+    Ok(())
+}
+fn predicate(value: &mut ItemPredicate, has_edge: bool) -> ItemResult<()> {
+    match value {
+        ItemPredicate::And { predicates } | ItemPredicate::Or { predicates } => {
+            for value in predicates.iter_mut() {
+                predicate(value, has_edge)?;
+            }
+            canonical_set(predicates)?;
+        }
+        ItemPredicate::Not { predicate: value } => predicate(value, has_edge)?,
+        ItemPredicate::Filter { filter: value } => filter(value)?,
+        ItemPredicate::Ids { ids: value } => ids(value)?,
+        ItemPredicate::PropertyState { property, .. } => identifier(property)?,
+        ItemPredicate::Scope { scope: value } => scope(value)?,
+        ItemPredicate::ScopeEdge { predicate } => {
+            if !has_edge {
+                return Err(ItemError::InvalidPage);
+            }
+            edge(predicate)?;
+        }
+        ItemPredicate::Relation { filter: value } => {
+            identifier(&value.relation)?;
+            ids(&mut value.targets)?;
+            edge(&mut value.edge_predicate)?;
+        }
+        ItemPredicate::Exists {
+            relation,
+            edge_predicate,
+            target_predicate,
+            ..
+        } => {
+            identifier(relation)?;
+            edge(edge_predicate)?;
+            predicate(target_predicate, false)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn query(query: &ItemQuery) -> ItemResult<ItemQuery> {
+    budget(query)?;
+    transport::bounded_json(query, MAX_ITEM_COMMAND_BYTES).map_err(|_| ItemError::InvalidPage)?;
+    scope(&query.scope)?;
+    let has_edge = matches!(
+        query.scope,
+        ItemQueryScope::Children { .. } | ItemQueryScope::Parents { .. }
+    );
+    if query.order.len() > 4 || (has_edge && !query.order.is_empty()) {
+        return Err(ItemError::InvalidPage);
+    }
+    for (index, order) in query.order.iter().enumerate() {
+        if let ItemQueryOrder::Time { path: value, .. } = order {
+            path(value)?;
+        }
+        if query.order[..index]
+            .iter()
+            .any(|other| match (other, order) {
+                (ItemQueryOrder::Title { .. }, ItemQueryOrder::Title { .. })
+                | (ItemQueryOrder::Shuffle { .. }, ItemQueryOrder::Shuffle { .. }) => true,
+                (ItemQueryOrder::Time { path: a, .. }, ItemQueryOrder::Time { path: b, .. }) => {
+                    a == b
+                }
+                _ => false,
+            })
+        {
+            return Err(ItemError::InvalidPage);
+        }
     }
     let mut query = query.clone();
-    filter(&mut query.filter)?;
-    filter(&mut query.edge_filter)?;
-    for clause in &mut query.relations {
-        relation(&clause.relation)?;
-        for target in &clause.targets {
-            crdt::node_id(target).map_err(|_| ItemError::InvalidPage)?;
-        }
-        clause.targets.sort();
-        clause.targets.dedup();
-        filter(&mut clause.edge_filter)?;
-    }
-    canonical_set(&mut query.relations)?;
+    predicate(&mut query.predicate, has_edge)?;
+    budget(&query)?;
     Ok(query)
 }
 
 pub(super) fn fingerprint(key: &ItemSpaceKey, query: &ItemQuery) -> ItemResult<String> {
-    let json = serde_json::to_vec(&("weft-item-query-v2", "weft-item-shuffle-v1", key, query))
+    let json = serde_json::to_vec(&("weft-item-query-v3", "weft-item-shuffle-v1", key, query))
         .map_err(|_| ItemError::InvalidPage)?;
     Ok(blake3::hash(&json).to_hex().to_string())
 }

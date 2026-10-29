@@ -43,6 +43,16 @@ async fn assert_platform_tables_only(store: &Store) {
         "weft_item_time",
         "weft_item_definition",
         "weft_item_schema_issue",
+        "weft_item_retainer",
+        "weft_item_retention_budget",
+        "weft_item_history",
+        "weft_item_edge_history",
+        "weft_item_type_history",
+        "weft_item_property_history",
+        "weft_item_presence_history",
+        "weft_item_reference_history",
+        "weft_item_time_history",
+        "weft_item_definition_history",
     ];
     assert_eq!(
         names

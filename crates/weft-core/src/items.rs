@@ -1,13 +1,21 @@
 //! Typed Item commands and SQL queries share one actor and one Connect service.
 mod body;
+mod date;
 mod organization;
+mod property_reads;
+mod selection;
+mod source_path;
 mod wire;
 pub(crate) use body::BodyActivities;
 pub use body::{
     EditItemBody, ImportItemBody, ItemBodyActivity, ListItemBodies, MutateItemBody, PageItemBody,
     PageItemBodyChanges, ReadItemBodyStates, SelectItemBody,
 };
+pub use date::*;
 pub use organization::*;
+pub use property_reads::*;
+pub use selection::*;
+pub use source_path::*;
 
 use crate::{
     ConnectError,
@@ -372,10 +380,61 @@ macro_rules! owner_method {
 }
 impl Owner {
     owner_method!(item_apply, ApplyItems, ItemMutationResult);
+    owner_method!(item_first_related, FirstRelated, ItemFirstRelatedPage);
+    owner_method!(item_source_children, SourceChildren, ItemSourceChildrenPage);
+    owner_method!(
+        item_source_children_explain,
+        ExplainSourceChildren,
+        Vec<String>
+    );
+    owner_method!(
+        item_selection_group_lookup,
+        LookupSelectionGroup,
+        ItemGroupLookupResult
+    );
+    owner_method!(
+        item_selection_date_groups,
+        SelectionDateGroups,
+        ItemSelectionDateGroupPage
+    );
+    owner_method!(item_selection_groups, SelectionGroups, ItemGroupPage);
+    owner_method!(
+        item_selection_members,
+        SelectionMembers,
+        ItemSelectionMemberPage
+    );
+    owner_method!(item_selection_count, CountSelectionMembers, DateCount);
+    owner_method!(
+        item_selection_assertions,
+        SelectionAssertions,
+        ItemAssertionPage
+    );
+    owner_method!(
+        item_selection_assertion_count,
+        CountSelectionAssertions,
+        DateCount
+    );
+    owner_method!(item_assertion_groups, AssertionGroups, ItemGroupPage);
+    owner_method!(
+        item_assertion_group_lookup,
+        LookupAssertionGroup,
+        ItemGroupLookupResult
+    );
+    owner_method!(
+        item_assertion_date_groups,
+        AssertionDateGroups,
+        ItemSelectionDateGroupPage
+    );
+    owner_method!(item_selection_explain, ExplainSelectionQuery, Vec<String>);
     owner_method!(item_get, GetItem, Item);
     owner_method!(item_snapshot, GetItem, ItemSnapshot);
     owner_method!(item_children, ListItems, ItemList);
     owner_method!(item_query, QueryItems, ItemList);
+    owner_method!(item_properties, ReadItemProperties, ItemPropertiesPage);
+    owner_method!(item_date_groups, DateGroups, DateGroupPage);
+    owner_method!(item_date_members, DateMembers, DateMemberPage);
+    owner_method!(item_date_count, CountDateMembers, DateCount);
+    owner_method!(item_date_explain, ExplainDateQuery, Vec<String>);
     owner_method!(
         item_schema_issues,
         PageItemSchemaIssues,
@@ -512,6 +571,140 @@ impl Client {
         list
     );
     client_method!(item_query, QueryItems, ItemList, query_with_options, query);
+    client_method!(
+        item_source_children,
+        SourceChildren,
+        ItemSourceChildrenPage,
+        source_children_with_options,
+        source_children
+    );
+    client_method!(
+        item_source_children_explain,
+        ExplainSourceChildren,
+        Vec<String>,
+        source_children_explain_with_options,
+        source_children_explain
+    );
+    client_method!(
+        item_first_related,
+        FirstRelated,
+        ItemFirstRelatedPage,
+        first_related_with_options,
+        first_related
+    );
+    client_method!(
+        item_selection_group_lookup,
+        LookupSelectionGroup,
+        ItemGroupLookupResult,
+        selection_group_lookup_with_options,
+        selection_group_lookup
+    );
+    client_method!(
+        item_selection_date_groups,
+        SelectionDateGroups,
+        ItemSelectionDateGroupPage,
+        selection_date_groups_with_options,
+        selection_date_groups
+    );
+
+    client_method!(
+        item_selection_groups,
+        SelectionGroups,
+        ItemGroupPage,
+        selection_groups_with_options,
+        selection_groups
+    );
+    client_method!(
+        item_selection_members,
+        SelectionMembers,
+        ItemSelectionMemberPage,
+        selection_members_with_options,
+        selection_members
+    );
+    client_method!(
+        item_selection_count,
+        CountSelectionMembers,
+        DateCount,
+        selection_count_with_options,
+        selection_count
+    );
+    client_method!(
+        item_selection_assertions,
+        SelectionAssertions,
+        ItemAssertionPage,
+        selection_assertions_with_options,
+        selection_assertions
+    );
+    client_method!(
+        item_selection_assertion_count,
+        CountSelectionAssertions,
+        DateCount,
+        selection_assertion_count_with_options,
+        selection_assertion_count
+    );
+    client_method!(
+        item_assertion_groups,
+        AssertionGroups,
+        ItemGroupPage,
+        assertion_groups_with_options,
+        assertion_groups
+    );
+    client_method!(
+        item_assertion_group_lookup,
+        LookupAssertionGroup,
+        ItemGroupLookupResult,
+        assertion_group_lookup_with_options,
+        assertion_group_lookup
+    );
+    client_method!(
+        item_assertion_date_groups,
+        AssertionDateGroups,
+        ItemSelectionDateGroupPage,
+        assertion_date_groups_with_options,
+        assertion_date_groups
+    );
+    client_method!(
+        item_selection_explain,
+        ExplainSelectionQuery,
+        Vec<String>,
+        selection_explain_with_options,
+        selection_explain
+    );
+    client_method!(
+        item_properties,
+        ReadItemProperties,
+        ItemPropertiesPage,
+        properties_with_options,
+        properties
+    );
+    client_method!(
+        item_date_groups,
+        DateGroups,
+        DateGroupPage,
+        date_groups_with_options,
+        date_groups
+    );
+    client_method!(
+        item_date_members,
+        DateMembers,
+        DateMemberPage,
+        date_members_with_options,
+        date_members
+    );
+    client_method!(
+        item_date_count,
+        CountDateMembers,
+        DateCount,
+        date_count_with_options,
+        date_count
+    );
+    client_method!(
+        item_date_explain,
+        ExplainDateQuery,
+        Vec<String>,
+        date_explain_with_options,
+        date_explain
+    );
     client_method!(
         item_schema_issues,
         PageItemSchemaIssues,
@@ -785,6 +978,121 @@ impl pb::ItemService for Handler {
     handler_method!(snapshot, pb::ItemKey, pb::ItemSnapshot, item_snapshot);
     handler_method!(children, pb::ListRequest, pb::ItemList, item_children);
     handler_method!(query, pb::QueryRequest, pb::ItemList, item_query);
+    handler_method!(
+        source_children,
+        pb::SourceChildrenRequest,
+        pb::SourceChildrenPage,
+        item_source_children
+    );
+    handler_method!(
+        source_children_explain,
+        pb::SourceChildrenExplainRequest,
+        pb::SourceChildrenExplainResult,
+        item_source_children_explain
+    );
+    handler_method!(
+        first_related,
+        pb::FirstRelatedRequest,
+        pb::FirstRelatedPage,
+        item_first_related
+    );
+    handler_method!(
+        selection_group_lookup,
+        pb::SelectionGroupLookupRequest,
+        pb::SelectionGroupLookupResult,
+        item_selection_group_lookup
+    );
+    handler_method!(
+        selection_date_groups,
+        pb::SelectionDateGroupsRequest,
+        pb::SelectionDateGroupPage,
+        item_selection_date_groups
+    );
+
+    handler_method!(
+        selection_groups,
+        pb::SelectionGroupsRequest,
+        pb::SelectionGroupPage,
+        item_selection_groups
+    );
+    handler_method!(
+        selection_members,
+        pb::SelectionMembersRequest,
+        pb::SelectionMemberPage,
+        item_selection_members
+    );
+    handler_method!(
+        selection_count,
+        pb::SelectionCountRequest,
+        pb::SelectionCountResult,
+        item_selection_count
+    );
+    handler_method!(
+        selection_assertions,
+        pb::SelectionAssertionsRequest,
+        pb::SelectionAssertionPage,
+        item_selection_assertions
+    );
+    handler_method!(
+        selection_assertion_count,
+        pb::SelectionAssertionCountRequest,
+        pb::SelectionCountResult,
+        item_selection_assertion_count
+    );
+    handler_method!(
+        assertion_groups,
+        pb::AssertionGroupsRequest,
+        pb::SelectionGroupPage,
+        item_assertion_groups
+    );
+    handler_method!(
+        assertion_group_lookup,
+        pb::AssertionGroupLookupRequest,
+        pb::SelectionGroupLookupResult,
+        item_assertion_group_lookup
+    );
+    handler_method!(
+        assertion_date_groups,
+        pb::AssertionDateGroupsRequest,
+        pb::SelectionDateGroupPage,
+        item_assertion_date_groups
+    );
+    handler_method!(
+        selection_explain,
+        pb::SelectionExplainRequest,
+        pb::SelectionExplainResult,
+        item_selection_explain
+    );
+    handler_method!(
+        properties,
+        pb::PropertiesRequest,
+        pb::PropertiesPage,
+        item_properties
+    );
+    handler_method!(
+        date_groups,
+        pb::DateGroupsRequest,
+        pb::DateGroupPage,
+        item_date_groups
+    );
+    handler_method!(
+        date_members,
+        pb::DateMembersRequest,
+        pb::DateMemberPage,
+        item_date_members
+    );
+    handler_method!(
+        date_count,
+        pb::DateCountRequest,
+        pb::DateCountResult,
+        item_date_count
+    );
+    handler_method!(
+        date_explain,
+        pb::DateExplainRequest,
+        pb::DateExplainResult,
+        item_date_explain
+    );
     handler_method!(
         schema_issues,
         pb::SchemaIssuesRequest,

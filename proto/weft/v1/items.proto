@@ -8,6 +8,25 @@ service ItemService {
   rpc Snapshot(ItemKey) returns (ItemSnapshot);
   rpc Children(ListRequest) returns (ItemList);
   rpc Query(QueryRequest) returns (ItemList);
+  rpc FirstRelated(FirstRelatedRequest) returns (FirstRelatedPage);
+  rpc SourceChildren(SourceChildrenRequest) returns (SourceChildrenPage);
+  rpc SourceChildrenExplain(SourceChildrenExplainRequest) returns (SourceChildrenExplainResult);
+  rpc SelectionGroupLookup(SelectionGroupLookupRequest) returns (SelectionGroupLookupResult);
+  rpc SelectionDateGroups(SelectionDateGroupsRequest) returns (SelectionDateGroupPage);
+  rpc SelectionGroups(SelectionGroupsRequest) returns (SelectionGroupPage);
+  rpc SelectionMembers(SelectionMembersRequest) returns (SelectionMemberPage);
+  rpc SelectionCount(SelectionCountRequest) returns (SelectionCountResult);
+  rpc SelectionAssertions(SelectionAssertionsRequest) returns (SelectionAssertionPage);
+  rpc SelectionAssertionCount(SelectionAssertionCountRequest) returns (SelectionCountResult);
+  rpc AssertionGroups(AssertionGroupsRequest) returns (SelectionGroupPage);
+  rpc AssertionGroupLookup(AssertionGroupLookupRequest) returns (SelectionGroupLookupResult);
+  rpc AssertionDateGroups(AssertionDateGroupsRequest) returns (SelectionDateGroupPage);
+  rpc SelectionExplain(SelectionExplainRequest) returns (SelectionExplainResult);
+  rpc Properties(PropertiesRequest) returns (PropertiesPage);
+  rpc DateGroups(DateGroupsRequest) returns (DateGroupPage);
+  rpc DateMembers(DateMembersRequest) returns (DateMemberPage);
+  rpc DateCount(DateCountRequest) returns (DateCountResult);
+  rpc DateExplain(DateExplainRequest) returns (DateExplainResult);
   rpc SchemaIssues(SchemaIssuesRequest) returns (SchemaIssueList);
   rpc ChildrenWindow(ChildrenWindowRequest) returns (ItemList);
   rpc Parents(ListRequest) returns (ItemList);
@@ -74,6 +93,31 @@ message ListRequest { ItemSpaceKey space = 1; string item_id = 2; string after =
 // query_json encodes the typed Rust ItemQuery union, including lossless scalar values.
 // SQL applies every filter before LIMIT; after is scoped to this exact query.
 message QueryRequest { ItemSpaceKey space = 1; string query_json = 2; string after = 3; uint32 limit = 4; }
+// Bounded UTF-8 typed JSON; bytes preserve the 4 MiB budget in both codecs.
+message SelectionGroupsRequest { ItemSpaceKey space = 1; bytes request_json = 2; }
+message SelectionMembersRequest { ItemSpaceKey space = 1; bytes request_json = 2; }
+message SelectionCountRequest { ItemSpaceKey space = 1; bytes request_json = 2; }
+message SelectionAssertionsRequest { ItemSpaceKey space = 1; bytes request_json = 2; }
+message SelectionExplainRequest { ItemSpaceKey space = 1; bytes request_json = 2; }
+message SelectionGroupPage { bytes result_json = 1; }
+message SelectionMemberPage { bytes result_json = 1; }
+message SelectionCountResult { bytes result_json = 1; }
+message SelectionAssertionPage { bytes result_json = 1; }
+message SelectionExplainResult { bytes result_json = 1; }
+// Typed Rust property-read JSON, bounded to 4 MiB before transport encoding.
+// Bytes keep JSON Connect base64 overhead bounded without double-escaping values.
+message PropertiesRequest { ItemSpaceKey space = 1; bytes request_json = 2; }
+message PropertiesPage { bytes result_json = 1; }
+// Typed Rust date requests/results. Envelopes preserve exact i64 values in both
+// protobuf and Connect JSON; hosts do not parse or evaluate date expressions.
+message DateGroupsRequest { ItemSpaceKey space = 1; string request_json = 2; }
+message DateMembersRequest { ItemSpaceKey space = 1; string request_json = 2; }
+message DateCountRequest { ItemSpaceKey space = 1; string request_json = 2; }
+message DateExplainRequest { ItemSpaceKey space = 1; string request_json = 2; }
+message DateGroupPage { string result_json = 1; }
+message DateMemberPage { string result_json = 1; }
+message DateCountResult { string result_json = 1; }
+message DateExplainResult { string result_json = 1; }
 message SchemaIssuesRequest { ItemSpaceKey space = 1; string after = 2; uint32 limit = 3; }
 message SchemaIssue {
   oneof subject {
@@ -315,3 +359,25 @@ message PrivateAckRequest {
 }
 // A superseded receipt cannot acknowledge a newer current-state outbox entry.
 message PrivateAckResult { repeated bool current = 1; }
+
+message FirstRelatedRequest { ItemSpaceKey space = 1; bytes request_json = 2; }
+message FirstRelatedPage { bytes result_json = 1; }
+// Typed source namespace/path requests and same-witness page/lookup results.
+message SourceChildrenRequest { ItemSpaceKey space = 1; bytes request_json = 2; }
+message SourceChildrenPage { bytes result_json = 1; }
+message SourceChildrenExplainRequest { ItemSpaceKey space = 1; bytes request_json = 2; }
+message SourceChildrenExplainResult { bytes result_json = 1; }
+
+message SelectionGroupLookupRequest { ItemSpaceKey space = 1; bytes request_json = 2; }
+message SelectionGroupLookupResult { bytes result_json = 1; }
+
+message SelectionDateGroupsRequest { ItemSpaceKey space = 1; bytes request_json = 2; }
+message SelectionDateGroupPage { bytes result_json = 1; }
+
+message SelectionAssertionCountRequest { ItemSpaceKey space = 1; bytes request_json = 2; }
+
+message AssertionGroupsRequest { ItemSpaceKey space = 1; bytes request_json = 2; }
+
+message AssertionGroupLookupRequest { ItemSpaceKey space = 1; bytes request_json = 2; }
+
+message AssertionDateGroupsRequest { ItemSpaceKey space = 1; bytes request_json = 2; }

@@ -112,6 +112,71 @@ async fn selective_properties(store: &Store, fixture: &Fixture) -> Result<Value>
     Ok(json!(checks))
 }
 
+async fn edge_projection_counts(store: &Store, fixture: &Fixture) -> Result<Value> {
+    let salt = fixture.salt();
+    let (base_authored_edges, base_tagged_edges) =
+        (0..fixture.work_count()).fold((0u64, 0u64), |(authored, tagged), work| {
+            (
+                authored + authors(work, salt).len() as u64,
+                tagged + tags(work, salt).len() as u64,
+            )
+        });
+    let growth = fixture.growth_projection();
+    let (added_properties, added_types) = if let Some(growth) = &growth {
+        let count = |field: &str| -> Result<u64> {
+            growth[field]
+                .as_u64()
+                .ok_or_else(|| format!("missing unsigned growth projection count: {field}").into())
+        };
+        require(
+            count("base_authored_edges")? == base_authored_edges
+                && count("base_tagged_edges")? == base_tagged_edges,
+            "growth projection base differs from fixture authors/tags model",
+        )?;
+        let authored = count("added_authored_edges")?;
+        let tagged = count("added_tagged_edges")?;
+        let properties = 3 * authored + 2 * tagged;
+        let types = authored + tagged;
+        require(
+            count("added_scalar_properties")? == properties
+                && count("added_presence_rows")? == properties
+                && count("added_types")? == types,
+            "growth projection increments differ from assertion formula",
+        )?;
+        (properties, types)
+    } else {
+        (0, 0)
+    };
+    // Directory and scope-witness edges have no properties or type memberships.
+    // All base assertions come from authors/tags, including parallel assertions.
+    let properties = 3 * base_authored_edges + 2 * base_tagged_edges + added_properties;
+    let expected_rows = BTreeMap::from([
+        ("weft_item_property", properties),
+        ("weft_item_presence", properties),
+        (
+            "weft_item_type",
+            base_authored_edges + base_tagged_edges + added_types,
+        ),
+    ]);
+    let mut actual_rows = BTreeMap::new();
+    for (&table, &expected) in &expected_rows {
+        let mut query = count_query(table);
+        query.and_where(Expr::col(Alias::new("owner_kind")).eq("edge"));
+        let actual = count_rows(store, &query).await?;
+        if actual != expected {
+            return Err(format!(
+                "edge projection count differs for {table}: expected={expected}, actual={actual}"
+            )
+            .into());
+        }
+        actual_rows.insert(table, actual);
+    }
+    Ok(json!({"status": "passed", "owner_kind": "edge",
+        "expectation_source": "fixture authors/tags model and declared growth prefix",
+        "base_authored_edges": base_authored_edges, "base_tagged_edges": base_tagged_edges,
+        "growth_projection": growth, "expected_rows": expected_rows, "actual_rows": actual_rows}))
+}
+
 async fn projection_counts(store: &Store, fixture: &Fixture) -> Result<Value> {
     let mut counts = BTreeMap::new();
     for table in PROJECTION_TABLES.into_iter().chain([
@@ -151,6 +216,7 @@ async fn projection_counts(store: &Store, fixture: &Fixture) -> Result<Value> {
         "schema_property_index_rows": schema_properties,
         "business_property_index_rows": business_properties,
         "selective_properties": selective_properties(store, fixture).await?,
+        "edge_projection_audit": edge_projection_counts(store, fixture).await?,
         "property_row_definition": "distinct (owner,path,kind,value) scalar/null rows under effective value_index=true definitions; array members share their path; containers have no value row",
         "ordering_projection": "title_sort is stored on weft_item; exact earliest integer keys are counted in weft_item_time"}))
 }
@@ -178,15 +244,16 @@ async fn plans(store: &Store, fixture: &mut Fixture, page_size: u32) -> Result<V
     let mut coverage = BTreeMap::new();
     for case in probe::cases(fixture)? {
         if !matches!(&case.query.scope, ItemQueryScope::Reachable { .. })
-            || case.query.relations.is_empty()
+            || !matches!(&case.query.predicate, ItemPredicate::And { predicates } if predicates.iter().any(|p| matches!(p, ItemPredicate::Relation { .. })))
         {
             continue;
         }
-        let order = match &case.query.order {
-            ItemQueryOrder::Title { .. } => "title",
-            ItemQueryOrder::Time { .. } => "time",
-            ItemQueryOrder::Shuffle { .. } => "shuffle",
-            ItemQueryOrder::ScopeDefault => continue,
+        let order = match case.query.order.as_slice() {
+            [ItemQueryOrder::Title { .. }] => "title",
+            [ItemQueryOrder::Time { .. }] => "time",
+            [ItemQueryOrder::Shuffle { .. }] => "shuffle",
+            [] => continue,
+            _ => return Err("scale audit expects its declared single-key workloads".into()),
         };
         if coverage.get(order) == Some(&true) {
             continue;
@@ -358,6 +425,38 @@ async fn catch_up(
     )
 }
 
+fn verify_sync_edit_state(
+    before: &ItemSpaceState,
+    after: &ItemSpaceState,
+    duplicate: bool,
+) -> Result<()> {
+    if duplicate {
+        return require(before == after, "duplicate sync edit changed source state");
+    }
+    let mut expected = before.clone();
+    expected.head = expected
+        .head
+        .checked_add(1)
+        .ok_or("sync edit head overflow")?;
+    expected.change_head = expected
+        .change_head
+        .checked_add(1)
+        .ok_or("sync edit change head overflow")?;
+    let writer = expected
+        .applied_version
+        .iter_mut()
+        .find(|writer| writer.peer_id == before.peer_id)
+        .ok_or("sync edit source writer missing from applied version")?;
+    writer.counter = writer
+        .counter
+        .checked_add(1)
+        .ok_or("sync edit source writer counter overflow")?;
+    require(
+        after == &expected,
+        "new sync edit did not advance only head/change_head/source writer by one",
+    )
+}
+
 async fn synchronize(
     source: &Store,
     fixture: &mut Fixture,
@@ -373,7 +472,9 @@ async fn synchronize(
         "fixture input fingerprint is empty",
     )?;
     let marker = root.join("raw-sync.json");
-    let through = if root.exists() {
+    let target_reused = root.exists();
+    let mode = if target_reused { "catch-up" } else { "initial" };
+    let through = if target_reused {
         let saved: SyncProgress = serde_json::from_reader(File::open(&marker)?)?;
         require(
             saved.source_epoch == before.epoch && saved.input_fingerprint == input_fingerprint,
@@ -398,18 +499,18 @@ async fn synchronize(
     };
     let mut checks = BTreeMap::new();
     let outcome: Result<()> = async {
-        checks.insert(
-            "full",
-            catch_up(
-                source,
-                &target,
-                &before,
-                through,
-                &marker,
-                &input_fingerprint,
-            )
-            .await?,
-        );
+        let mut full = catch_up(
+            source,
+            &target,
+            &before,
+            through,
+            &marker,
+            &input_fingerprint,
+        )
+        .await?;
+        full["mode"] = json!(mode);
+        full["target_reused"] = json!(target_reused);
+        checks.insert("full", full);
         checks.insert(
             "full_indexed_edits",
             probe::verify_indexed_edits(&target, fixture).await?,
@@ -427,15 +528,18 @@ async fn synchronize(
             &checks["full_projection_counts"],
         )?;
         checks.insert("full_index_counts_equal", json!(true));
-        checks.insert(
-            "source_edit",
-            probe::local_edit(source, fixture, true).await?,
-        );
+        let mut source_edit = probe::local_edit(source, fixture, true).await?;
+        let duplicate = source_edit["duplicate"]
+            .as_bool()
+            .ok_or("sync edit report is missing duplicate status")?;
         let after = fixture.state(source).await?;
-        require(
-            after.epoch == before.epoch && after.head >= before.head,
-            "source raw history reset before incremental transfer",
-        )?;
+        let state_check = verify_sync_edit_state(&before, &after, duplicate);
+        source_edit["state_before"] = json!(before);
+        source_edit["state_after"] = json!(after);
+        source_edit["expected_state_delta"] = json!(u64::from(!duplicate));
+        source_edit["state_transition_verified"] = json!(state_check.is_ok());
+        checks.insert("source_edit", source_edit);
+        state_check?;
         checks.insert(
             "incremental",
             catch_up(
@@ -481,7 +585,8 @@ async fn synchronize(
     .await;
     let close = target.close().await;
     let passed = outcome.is_ok() && close.is_ok();
-    let result = json!({"status": if passed { "passed" } else { "failed" }, "result": checks,
+    let result = json!({"status": if passed { "passed" } else { "failed" }, "mode": mode,
+        "target_reused": target_reused, "result": checks,
         "error": outcome.err().map(|e| e.to_string()), "target_closed": close.is_ok(),
         "close_error": close.err().map(|e| e.to_string())});
     if !passed {
@@ -511,7 +616,8 @@ async fn synchronize(
             "closed": null, "close_error": null}),
     };
     let passed = reopened["status"] == "passed";
-    let report = json!({"transfer": result, "replica_reopen": reopened,
+    let report = json!({"mode": mode, "target_reused": target_reused,
+        "transfer": result, "replica_reopen": reopened,
         "reopen_scope": "target Store closed and opened again in this process; operating-system caches retained"});
     if !passed {
         return Err(format!("replica reopen failed: {report}").into());
@@ -588,4 +694,58 @@ pub(super) async fn run(store: &Store, fixture: &mut Fixture, options: &Options)
             "traversal_cases": if options.full_traversal { "all" } else { "representative" },
             "incremental_traversal_cases": "representative"}}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source_state() -> ItemSpaceState {
+        ItemSpaceState {
+            key: space(),
+            epoch: "source-epoch".into(),
+            peer_id: 17,
+            head: 40,
+            change_head: 40,
+            applied_version: vec![
+                ItemPeerVersion {
+                    peer_id: 5,
+                    counter: 11,
+                },
+                ItemPeerVersion {
+                    peer_id: 17,
+                    counter: 29,
+                },
+            ],
+            pending: 0,
+            item_count: 10_017,
+            edge_count: 100_000,
+        }
+    }
+
+    #[test]
+    fn duplicate_sync_edit_requires_complete_state_equality() {
+        let before = source_state();
+        assert!(verify_sync_edit_state(&before, &before, true).is_ok());
+        let mut changed = before.clone();
+        changed.applied_version[1].counter += 1;
+        assert!(verify_sync_edit_state(&before, &changed, true).is_err());
+        let mut changed = before.clone();
+        changed.edge_count += 1;
+        assert!(verify_sync_edit_state(&before, &changed, true).is_err());
+    }
+
+    #[test]
+    fn new_sync_edit_advances_only_the_source_writer_and_publication_heads() {
+        let before = source_state();
+        assert!(verify_sync_edit_state(&before, &before, false).is_err());
+        let mut after = before.clone();
+        after.head += 1;
+        after.change_head += 1;
+        after.applied_version[1].counter += 1;
+        assert!(verify_sync_edit_state(&before, &after, false).is_ok());
+        assert!(verify_sync_edit_state(&before, &after, true).is_err());
+        after.applied_version[0].counter += 1;
+        assert!(verify_sync_edit_state(&before, &after, false).is_err());
+    }
 }

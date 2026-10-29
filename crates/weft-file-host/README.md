@@ -15,6 +15,83 @@ PostgreSQL.
 
 ## Public lifetime
 
+`MountOptions.derived_namespace` explicitly selects the product's fixed
+`Arc<dyn DerivedNamespace>` on this host's Store/Owner, or `None` for ordinary
+mounts. `MountHost::prepare_derived(DerivedMount)` captures a real retained input
+before calling product preparation, persists the bounded plan and returns a
+lazy `GenerationRootRef`. Publish it through the existing `publish_generation`.
+Products should call `publish_derived(operation_id, DerivedMount, expected)` to
+own preparation, publication and failure cleanup in one host task. A dropped
+observer cannot strand a Ready candidate between the two operations; close
+waits for the accepted task. Only an exact Ready root with no durable publication
+intent can be discarded. Known preparation conflicts then remain retryable;
+existing intents and unknown outcomes retain their original recovery path, and
+cleanup failures remain in the error chain. The separate prepare/publish API
+still lets explicit low-level callers hold a Ready root across reopen.
+
+An explicit new definition version may change its digest at the same boundary
+and directory key. Current and candidate keep separate immutable plans until
+the ordinary expected-stamp publication settles. Candidate-internal plan checks
+and all ownership/page limits still apply.
+
+The product never retains or releases inputs and must keep every recursive
+read/count/hydration on the binding it receives. Preparation rejection preserves
+the current boundary and releases only the failed candidate's owner.
+
+The existing change scheduler coalesces dirty heads, prepares a candidate and
+publishes through the original native queue. `refresh_derived() -> Result<bool>`
+also drives one bounded maintenance step; true means more work. The
+`derived_failure()` watch receiver reports failed preparation/refresh without
+making an intact current boundary unreadable. A failed preparation is retried
+on a new dirty head or an explicit refresh, not on every completed page.
+
+Current and candidate each own one Store retainer; every lazy descendant shares
+it. The snapshot admission gate covers an ordinary accepted read and retirement,
+while enumeration leases cover multiple pages. No SQL transaction or Owner
+closure spans a product read or publisher syscall. A successful native
+settlement marks the old generation Retiring; release waits for its leases.
+Old open file readers retain their own bytes and native identity independently.
+Reopen validates the exact saved plan/input, releases incomplete unissued
+preparations and drained retiring owners, and leaves ambiguous native intents to
+publisher recovery. Startup and close each perform one bounded prune step;
+mounted maintenance or explicit refresh continues remaining work. Current and
+ready ownership persists across normal close. The host does not enumerate all
+members or open a file reader for each unvisited derived file.
+
+The frozen-generation source candidate exposes
+`MountHost::prepare_generation(FrozenGeneration)` and
+`MountHost::publish_generation(GenerationSwitch)`. Preparation verifies and pins
+the explicit CAS bytes in the same FileStore before creating bounded immutable
+catalog members. Mount startup rediscovers those pins; mount close releases them
+after accepted work and handles drain. Callers must retain required source bytes
+across host shutdown; this explicit fixture path does not acquire the production
+retained inputs described above. Publication uses the existing owned native publisher
+and returns its durable generation header only after the real syscall/replies
+and exact namespace verification complete.
+
+`tests/generation_mount.rs::actual_fskit_generation_800_801_800` is an ignored,
+central-only macOS capability gate. It creates a fresh isolated library/mount,
+freezes 800 flat and 801 grouped synthetic files, and follows the actual host,
+Connect, generated bridge, FSKit callback and rename path. A 512-byte Darwin
+directory syscall buffer exercises held directory cursors; concurrent complete
+traversals, positive/negative name caches, old file bytes, native close and same
+library reopen are checked. It writes bounded timing/identity observations to
+`.artifacts/generation-mount/<run>/events.jsonl`, never the resource bearer token.
+Business, cleanup and evidence outcomes remain separate. Failed unmount or
+unknown mount identity keeps the exact listener/host alive for central recovery.
+No forced unmount, deletion, per-entry fallback or fake callback can pass it.
+
+Run only with a signed/enabled extension built from the **same** bridge source,
+following [FSKit packaging](../../tools/fskit/README.md). The explicitly selected
+isolated package is `WeftVQ3Gate.app`, `studio.everglow.weft.p04.gate` / `.fs`,
+with type/scheme `weftvq3`. `WEFT_FSKIT_GATE_TYPE=weftvq3` is required before any
+run/library creation; missing or other values fail. One validated type supplies
+MountOptions, resource URL, mount command, exact mount-table ownership, statfs,
+normal close and strict reopen. Preserve the daily extension and old experiment
+package/container. The source worker has not compiled or run this gate. Passing it
+would establish the small OS capability only, not DerivedPlan integration or
+million-scale lazy snapshots.
+
 `FileHost::initialize(Config)` creates a **new** private root. Existing paths,
 including empty directories, are rejected. `FileHost::open(Config)` requires
 the current database and its `cas`, `staging`, and `logs` directories. Both
@@ -222,8 +299,12 @@ The daemon creates its root Item using the existing Item storage API, then calls
 `FileHost::initialize_mount(MountOptions)` once for a fresh domain, or
 `open_mount(options)` for an existing domain. Both return `Arc<MountHost>`
 implementing `weft_mount_bridge::MountService`. Options contain the existing
-`MountConfig`, explicit file cache/writeback budgets, local uid/gid, volume name and an
+`MountConfig`, required `filesystem_type: weft_mount_bridge::FileSystemType`,
+explicit file cache/writeback budgets, local uid/gid, volume name and an
 optional existing authenticated core Client for remote fixed versions.
+Parse the selected package type explicitly on both initialize and reopen;
+the default production caller uses `FileSystemType::parse("weftfs".into())?`.
+There is no implicit type or inference from a resource URL.
 There is no mount CLI in this crate.
 
 Initialization installs the catalog's schema 5 and writeback's schema explicitly.
@@ -267,7 +348,8 @@ Production startup is ordered as follows:
    `MountHost::attach_mounted(path: PathBuf) -> Result<weft_mount_bridge::MountInfo>`.
    This uses the complete process identity already registered by Bootstrap and
    NativeReady, through the existing strict `AttachRequest` path. The host checks
-   a canonical nonsymlink `weftfs` OS mount point and mount publisher verifies its root inode;
+   a canonical nonsymlink OS mount point whose type exactly matches MountOptions,
+   and mount publisher verifies its root inode;
    only successful `Publisher::attach` installs the mount publisher session and wakes
    reconciliation. Attach returns the same public bootstrap session. The mount publisher
    session in a callback ticket is a separate UUID and is preserved exactly.

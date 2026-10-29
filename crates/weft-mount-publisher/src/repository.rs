@@ -37,7 +37,7 @@ impl Repository {
     /// Preserve the catalog's typed error as the inner result. These futures
     /// must be retained by an owned queue: Owner skips a queued request when
     /// its observer disappears. The closure contains only SQL, never native I/O.
-    async fn catalog<T, F>(&self, work: F) -> Result<T>
+    pub(crate) async fn catalog<T, F>(&self, work: F) -> Result<T>
     where
         T: Send + 'static,
         F: FnOnce(CatalogStore, String) -> BoxFuture<'static, CatalogResult<T>> + Send + 'static,

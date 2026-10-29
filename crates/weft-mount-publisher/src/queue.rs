@@ -8,8 +8,9 @@ use tokio::sync::{mpsc, oneshot};
 
 type Work = Box<dyn FnOnce() -> BoxFuture<'static, Result<()>> + Send>;
 
-/// Only the callback owner can acknowledge a logical rejection after reply
-/// cleanup. The generic queue never classifies catalog errors as recoverable.
+/// The owner can acknowledge a logical rejection after callback reply cleanup
+/// or before a generation request issues any syscall. The generic queue never
+/// classifies catalog errors as recoverable.
 pub(crate) struct Completion<T> {
     pub logical: Result<T>,
     pub fatal: Result<()>,
@@ -43,6 +44,7 @@ impl Queue {
         }))
     }
 
+    #[cfg(test)]
     pub(crate) fn submit<T, F>(&self, work: F) -> Result<Task<T>>
     where
         T: Send + 'static,

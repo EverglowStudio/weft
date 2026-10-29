@@ -57,7 +57,7 @@ fn initial(owner: &native_mount::Model, value: &Entry, at: i64) -> attributes::M
         mode: match value.kind {
             EntryKind::Directory => 0o755,
             EntryKind::File => 0o644,
-            EntryKind::CycleLink => 0o777,
+            EntryKind::CycleLink | EntryKind::GenerationLink => 0o777,
         },
         flags: 0,
         access_time_ns: at,
@@ -333,6 +333,7 @@ impl CatalogStore {
             )
             .await?
             .entry;
+            crate::generation::writable_native(&tx, &request.mount_id, &value).await?;
             if let Some(saved) = sql::saved(&tx, &scope, &request.operation_id, &payload).await? {
                 return Ok(saved);
             }
@@ -371,6 +372,7 @@ impl CatalogStore {
         let payload = sql::encode(&(mount, occurrence))?;
         let tx = self.begin().await?;
         let result = async {
+            crate::generation::writable(&sql::entry(&tx, mount, occurrence).await?)?;
             if let Some(saved) = sql::saved(&tx, &scope, operation_id, &payload).await? {
                 return Ok(saved);
             }
@@ -419,7 +421,13 @@ impl CatalogStore {
         native_incarnation: u64,
     ) -> CatalogResult<AttributeSnapshot> {
         let tx = self.begin().await?;
-        let result = crate::incarnation::validate(&tx, mount, occurrence, native_incarnation).await;
+        let result = async {
+            let value =
+                crate::incarnation::validate(&tx, mount, occurrence, native_incarnation).await?;
+            crate::generation::writable_native(&tx, mount, &value.entry).await?;
+            Ok(value)
+        }
+        .await;
         sql::finish(tx, result).await
     }
 
@@ -441,6 +449,7 @@ impl CatalogStore {
             let value = crate::incarnation::validate(&tx, mount, occurrence, native_incarnation)
                 .await?
                 .entry;
+            crate::generation::writable_native(&tx, mount, &value).await?;
             if let Some(saved) = sql::saved(&tx, &scope, operation_id, &payload).await? {
                 return Ok(saved);
             }

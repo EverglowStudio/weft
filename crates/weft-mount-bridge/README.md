@@ -15,6 +15,32 @@ cookies. Actual business work and durable idempotency belong to the host.
 
 ## Transport and mount identity
 
+The generation-boundary candidate adds `GenerationLink`, exact `ItemRequest`
+parents to Lookup/Page, and BeginDirectory/EndDirectory callback leases. This
+requires regenerated Connect/UniFFI bindings and the matching host and extension;
+the old wire is not supported. GenerationLink is a native symlink, and Rust
+authorizes only the exact prepared-root target through publication callbacks.
+CycleLink retains its restricted ancestor-only semantics.
+
+Every actual FSKit enumeration callback obtains one Rust-owned lease before
+reading or replaying a cached page. It can finish immutable pages in that
+activation. A later callback revalidates the host generation even when all rows
+are locally cached; an old cookie returns InvalidDirectoryCookie. EndDirectory
+uses the independent completion connection. UUIDs are reserved before remote
+admission so observer loss leaves exact cleanup ownership with detach. Swift
+passes the lease without maintaining generation or cursor business state.
+
+Lazy directory generations may share a logical FileId while carrying different
+native incarnations. Dot entries resolve their exact parent with the existing
+Lookup operation (`..`), then release that lookup's temporary retain. They do
+not infer the parent's incarnation from FileId. Lookup alone accepts dot names;
+ordinary create/rename name validation is unchanged. The cursor envelope is
+bounded to `6 * 64 KiB + 4096` bytes, allowing a bounded product cursor plus JSON
+escaping and catalog identity. An empty progress page advances within the same
+lease; after 32 such pages in one native request the bridge returns Capacity,
+never a false EOF. No new RPC or UniFFI signature is introduced by this lazy
+source integration.
+
 Production FSKit uses
 `weftfs://127.0.0.1:<port>/?token=<bearer-token>&mount=<mount-id>` (numeric IPv6
 loopback is also accepted). Rust parses the resource and uses the existing
@@ -24,6 +50,15 @@ and enforce its paired token on every route. This reuses FSKit platform experime
 network-client path without reusing its JSON callback protocol. An explicit
 Unix constructor is available for already authorized private sockets; sandbox
 access to arbitrary UDS paths is not assumed.
+
+`FileSystemType::parse(String)` validates an explicit local package type against
+`[a-z][a-z0-9]{0,14}` (Darwin's 15-byte name plus NUL). It has no default and is
+not a new wire field. `MountBridge::connect(resource_url, filesystem_type,
+process)` validates the package's expected type before matching the URL scheme
+and opening the authenticated client. Swift supplies this expected value from
+the extension's Info.plist, never from the incoming URL. The isolated test package
+uses `weftvq3`; either package rejects the other's resource scheme. Existing
+numeric loopback, token, mount identity and process/session guards still apply.
 
 Ordinary calls and completion calls use independently constructed physical
 Connect clients. In particular, an occupied HTTP/2 pool or blocked callback

@@ -2,8 +2,8 @@
 use super::*;
 
 pub fn query(value: QueryItems) -> Result<pb::QueryRequest, ConnectError> {
-    let query_json =
-        serde_json::to_string(&value.query).map_err(|_| error(ItemError::InvalidPage))?;
+    let query_json = serde_json::to_string(&value.query.normalized().map_err(error)?)
+        .map_err(|_| error(ItemError::InvalidPage))?;
     if query_json.len() > MAX_ITEM_COMMAND_BYTES {
         return Err(error(ItemError::Capacity));
     }
@@ -23,8 +23,10 @@ impl TryFrom<pb::QueryRequest> for QueryItems {
         }
         Ok(Self {
             space: value.space.into_option().ok_or_else(missing)?.try_into()?,
-            query: serde_json::from_str(&value.query_json)
-                .map_err(|_| error(ItemError::InvalidPage))?,
+            query: serde_json::from_str::<ItemQuery>(&value.query_json)
+                .map_err(|_| error(ItemError::InvalidPage))?
+                .normalized()
+                .map_err(error)?,
             after: value.after,
             limit: value.limit,
         })

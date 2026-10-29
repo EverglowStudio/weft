@@ -69,6 +69,8 @@ async fn host() -> (
         .unwrap();
     let mount = host
         .initialize_mount(MountOptions {
+            filesystem_type: weft_mount_bridge::FileSystemType::parse("weftfs".into()).unwrap(),
+            derived_namespace: None,
             catalog: catalog::MountConfig {
                 mount_id: id(),
                 space,

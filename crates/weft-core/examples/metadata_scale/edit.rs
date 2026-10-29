@@ -119,24 +119,26 @@ async fn query_value(
 ) -> Result<()> {
     let query = ItemQuery {
         scope: ItemQueryScope::All,
-        filter: ItemFilter {
-            types: vec![WORK.into()],
-            properties: vec![
-                ItemPropertyFilter {
-                    path: vec!["ordinal".into()],
-                    operator: ItemPropertyOperator::Eq,
-                    value: ItemScalar::Unsigned(WORK_START),
+        predicate: ItemPredicate::And {
+            predicates: vec![ItemPredicate::Filter {
+                filter: ItemFilter {
+                    types: vec![WORK.into()],
+                    properties: vec![
+                        ItemPropertyFilter {
+                            path: vec!["ordinal".into()],
+                            operator: ItemPropertyOperator::Eq,
+                            value: ItemScalar::Unsigned(WORK_START),
+                        },
+                        ItemPropertyFilter {
+                            path: vec!["nested".into(), key.into()],
+                            operator: ItemPropertyOperator::Eq,
+                            value,
+                        },
+                    ],
                 },
-                ItemPropertyFilter {
-                    path: vec!["nested".into(), key.into()],
-                    operator: ItemPropertyOperator::Eq,
-                    value,
-                },
-            ],
+            }],
         },
-        edge_filter: ItemFilter::default(),
-        relations: vec![],
-        order: ItemQueryOrder::ScopeDefault,
+        order: vec![],
     };
     let page = store.item_query(&space(), &query, "", 2).await?;
     let ids: Vec<_> = page
@@ -198,6 +200,34 @@ async fn verify_witnesses(
     Ok(json!({"item_id": id, "markers": markers,
         "note": {"expected": note, "exact_ids": [id], "checked_values": NOTES},
         "expectation_source": "fixed seed and edit literals plus original durable command receipts; source fixture witnesses are shared with replicas"}))
+}
+
+/// Growth accepts only settled original edits; it never implicitly retries them.
+pub(super) fn settled_receipts(fixture: &mut Fixture) -> Result<Vec<ItemBatchReceipt>> {
+    let id = fixture.id(WORK_START)?;
+    for name in WITNESS_FILES {
+        require(
+            !fixture
+                .root()
+                .join(name)
+                .with_extension("next.json")
+                .try_exists()?,
+            "indexed edit replacement is unsettled; growth cannot recover it",
+        )?;
+    }
+    let witnesses = load_witnesses(fixture, &id)?;
+    receipt_sequences(&witnesses)?;
+    let mut receipts: Vec<_> = witnesses
+        .into_iter()
+        .flatten()
+        .filter_map(|w| w.receipt)
+        .collect();
+    receipts.sort_by_key(|r| r.sequence);
+    require(
+        receipts.windows(2).all(|r| r[0].sequence != r[1].sequence),
+        "indexed edit sequences collide",
+    )?;
+    Ok(receipts)
 }
 
 pub(super) async fn verify_indexed_edits(store: &Store, fixture: &mut Fixture) -> Result<Value> {
@@ -488,6 +518,12 @@ mod tests {
                 sync_target: Some(directory.path().join("replica")),
                 apply_timing: false,
                 full_traversal: false,
+                case: None,
+                target_edges: None,
+                max_batches: None,
+                resume_from: None,
+                seed_report: None,
+                build_report: None,
             };
             let mut fixture = Fixture::open(&options)?;
             let store = Store::open(&database_url(&options.root)).await?;

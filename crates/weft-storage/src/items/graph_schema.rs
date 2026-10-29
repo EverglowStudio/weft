@@ -3,13 +3,14 @@
 use super::{
     crdt,
     entities::{edge, item},
+    query_source::{QuerySource, QueryTable},
     *,
 };
 use crate::{Store, repository::db};
 use loro::LoroMap;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, IntoActiveModel, QueryFilter,
-    QueryOrder, QuerySelect, Schema,
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, FromQueryResult,
+    IntoActiveModel, QueryFilter, QueryOrder, QuerySelect, Schema,
     sea_query::{Alias, Cond, Expr, ExprTrait, Index, OnConflict, Order, Query, SelectStatement},
 };
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,8 @@ mod definition {
         pub active: bool,
         #[sea_orm(column_type = "Text")]
         pub definition: String,
+        #[sea_orm(default_value = 0)]
+        pub valid_from: i64,
     }
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
     pub enum Relation {}
@@ -172,6 +175,7 @@ pub(super) async fn project_item(
     value: &Item,
     old: Option<&item::Model>,
     changes: &mut Changes,
+    next: i64,
 ) -> ItemResult<()> {
     let id = &value.summary.id;
     changes.items.insert(id.clone());
@@ -224,11 +228,26 @@ pub(super) async fn project_item(
         name: registration.name,
         active: value.summary.alive,
         definition: serde_json::to_string(&body).map_err(|_| ItemError::Schema)?,
+        valid_from: next,
     };
-    if existing.as_ref() != Some(&model) {
-        changes
-            .definitions
-            .insert((model.kind.clone(), model.name.clone()));
+    if existing
+        .as_ref()
+        .is_some_and(|old| old.active == model.active && old.definition == model.definition)
+    {
+        return Ok(());
+    }
+    changes
+        .definitions
+        .insert((model.kind.clone(), model.name.clone()));
+    if existing.is_some() {
+        retained_inputs::capture(
+            tx,
+            key,
+            QueryTable::Definition,
+            Cond::all().add(definition::Column::ItemId.eq(id)),
+            next,
+        )
+        .await?;
     }
     db!(definition::Entity::insert(model.into_active_model())
         .on_conflict(
@@ -237,7 +256,11 @@ pub(super) async fn project_item(
                 definition::Column::WorkspaceId,
                 definition::Column::ItemId
             ])
-            .update_columns([definition::Column::Active, definition::Column::Definition])
+            .update_columns([
+                definition::Column::Active,
+                definition::Column::Definition,
+                definition::Column::ValidFrom,
+            ])
             .to_owned()
         )
         .exec_without_returning(tx))?;
@@ -295,6 +318,35 @@ async fn registry(tx: &impl ConnectionTrait, key: &ItemSpaceKey) -> ItemResult<R
         .order_by_asc(definition::Column::ItemId)
         .limit(MAX_DEFINITIONS as u64 + 1)
         .all(tx))?;
+    registry_rows(rows)
+}
+
+async fn registry_at(
+    conn: &impl ConnectionTrait,
+    key: &ItemSpaceKey,
+    input: &QuerySource,
+) -> ItemResult<Registry> {
+    let query = Query::select()
+        .columns(
+            QueryTable::Definition
+                .columns()
+                .iter()
+                .map(|column| Alias::new(*column)),
+        )
+        .from(input.table(QueryTable::Definition))
+        .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
+        .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
+        .order_by(Alias::new("item_id"), Order::Asc)
+        .limit(MAX_DEFINITIONS as u64 + 1)
+        .to_owned();
+    let rows = db!(conn.query_all(&query))?
+        .into_iter()
+        .map(|row| definition::Model::from_query_result(&row, "").map_err(ItemError::from))
+        .collect::<ItemResult<Vec<_>>>()?;
+    registry_rows(rows)
+}
+
+fn registry_rows(rows: Vec<definition::Model>) -> ItemResult<Registry> {
     if rows.len() > MAX_DEFINITIONS {
         return Err(ItemError::Capacity);
     }
@@ -365,30 +417,63 @@ pub(super) async fn value_indexes(
     Ok(indexed_properties(&registry(conn, key).await?))
 }
 
-/// The caller uses the same read transaction for admission and the final SELECT.
-pub(super) async fn require_value_indexes(
+pub(super) async fn value_indexes_at(
     conn: &impl ConnectionTrait,
     key: &ItemSpaceKey,
-    query: &ItemQuery,
-) -> ItemResult<()> {
-    let requested: BTreeSet<&str> = [&query.filter, &query.edge_filter]
-        .into_iter()
-        .chain(query.relations.iter().map(|relation| &relation.edge_filter))
-        .flat_map(|filter| {
-            filter
-                .properties
-                .iter()
-                .filter_map(|property| property.path.first().map(String::as_str))
-        })
-        .chain(match &query.order {
-            ItemQueryOrder::Time { path, .. } => path.first().map(String::as_str),
-            _ => None,
-        })
-        .collect();
-    if requested.is_empty() {
-        return Ok(());
+    input: &QuerySource,
+) -> ItemResult<BTreeSet<String>> {
+    if input.retention_id().is_none() {
+        return value_indexes(conn, key).await;
     }
-    let indexed = value_indexes(conn, key).await?;
+    Ok(indexed_properties(&registry_at(conn, key, input).await?))
+}
+
+/// Unit selection through the Ref projection must name an active, indexed Ref
+/// definition; arbitrary UUID-looking JSON strings are not a declared Ref.
+pub(super) async fn require_ref_value_index(
+    conn: &impl ConnectionTrait,
+    key: &ItemSpaceKey,
+    property: &str,
+) -> ItemResult<()> {
+    require_ref_definition(&registry(conn, key).await?, property)
+}
+
+pub(super) async fn require_ref_value_index_at(
+    conn: &impl ConnectionTrait,
+    key: &ItemSpaceKey,
+    property: &str,
+    input: &QuerySource,
+) -> ItemResult<()> {
+    if input.retention_id().is_none() {
+        return require_ref_value_index(conn, key, property).await;
+    }
+    require_ref_definition(&registry_at(conn, key, input).await?, property)
+}
+
+fn require_ref_definition(reg: &Registry, property: &str) -> ItemResult<()> {
+    match reg.properties.get(property) {
+        Some(selected)
+            if selected.active
+                && matches!(&selected.rule,
+            Some(Rule::Property(rule)) if rule.value_index && rule.value_type == ItemSchemaValueType::Ref) =>
+        {
+            Ok(())
+        }
+        _ => Err(ItemError::SchemaViolation),
+    }
+}
+
+fn requested_value_indexes(query: &ItemQuery) -> BTreeSet<&str> {
+    let mut requested = BTreeSet::new();
+    super::graph_queries::predicates::indexes(&query.predicate, &mut requested);
+    requested.extend(query.order.iter().filter_map(|order| match order {
+        ItemQueryOrder::Time { path, .. } => path.first().map(String::as_str),
+        _ => None,
+    }));
+    requested
+}
+
+fn require_indexed(requested: BTreeSet<&str>, indexed: BTreeSet<String>) -> ItemResult<()> {
     for property in requested {
         if !indexed.contains(property) {
             return Err(ItemError::PropertyNotIndexed {
@@ -397,6 +482,35 @@ pub(super) async fn require_value_indexes(
         }
     }
     Ok(())
+}
+
+/// The caller uses the same read transaction for admission and the final SELECT.
+pub(super) async fn require_value_indexes(
+    conn: &impl ConnectionTrait,
+    key: &ItemSpaceKey,
+    query: &ItemQuery,
+) -> ItemResult<()> {
+    let requested = requested_value_indexes(query);
+    if requested.is_empty() {
+        return Ok(());
+    }
+    require_indexed(requested, value_indexes(conn, key).await?)
+}
+
+pub(super) async fn require_value_indexes_at(
+    conn: &impl ConnectionTrait,
+    key: &ItemSpaceKey,
+    query: &ItemQuery,
+    input: &QuerySource,
+) -> ItemResult<()> {
+    if input.retention_id().is_none() {
+        return require_value_indexes(conn, key, query).await;
+    }
+    let requested = requested_value_indexes(query);
+    if requested.is_empty() {
+        return Ok(());
+    }
+    require_indexed(requested, value_indexes_at(conn, key, input).await?)
 }
 fn col(table: &str, name: &str) -> Expr {
     Expr::col((Alias::new(table), Alias::new(name)))
@@ -514,6 +628,7 @@ async fn property_users(
     reference: Option<&str>,
     reg: &Registry,
     reject_new: bool,
+    next: i64,
 ) -> ItemResult<()> {
     for kind in ["item", "edge"] {
         let mut after = String::new();
@@ -552,7 +667,8 @@ async fn property_users(
                 let mut owners = owner_query(key, kind)?;
                 owners.and_where(col(table, field).is_in(ids.iter().map(String::as_str)));
                 let owners = owner_rows(db!(tx.query_all(&owners))?, kind)?;
-                let mut indexes = graph_index::Batch::with_policy(tx, key, indexed_properties(reg));
+                let mut indexes =
+                    graph_index::Batch::with_policy(tx, key, next, indexed_properties(reg));
                 for owner in &owners {
                     indexes
                         .project_values(kind, &owner.id, true, &owner.properties)
@@ -624,6 +740,7 @@ pub(super) async fn reconcile<'a>(
     key: &ItemSpaceKey,
     changes: impl Iterator<Item = &'a Changes>,
     reject_new: bool,
+    next: i64,
 ) -> ItemResult<()> {
     let reg = registry(tx, key).await?;
     if reg.types.is_empty() && reg.properties.is_empty() && reg.relations.is_empty() {
@@ -671,7 +788,7 @@ pub(super) async fn reconcile<'a>(
         if kind == "type" {
             type_users(tx, key, &name, &reg, reject_new).await?;
         } else if kind == "property" {
-            property_users(tx, key, &name, None, &reg, reject_new).await?;
+            property_users(tx, key, &name, None, &reg, reject_new, next).await?;
         } else {
             relation_users(tx, key, Some(&name), None, None, &reg, reject_new).await?;
         }
@@ -680,7 +797,7 @@ pub(super) async fn reconcile<'a>(
         for (name, selected) in &reg.properties {
             if matches!(&selected.rule, Some(Rule::Property(rule)) if rule.value_type == ItemSchemaValueType::Ref)
             {
-                property_users(tx, key, name, Some(&id), &reg, reject_new).await?;
+                property_users(tx, key, name, Some(&id), &reg, reject_new, next).await?;
             }
         }
         if !reg.relations.is_empty() {
@@ -705,7 +822,11 @@ pub(super) async fn reconcile<'a>(
     }
     Ok(())
 }
-pub(super) async fn rebuild(tx: &DatabaseTransaction, key: &ItemSpaceKey) -> ItemResult<()> {
+pub(super) async fn rebuild(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+    next: i64,
+) -> ItemResult<()> {
     let reg = registry(tx, key).await?;
     if reg.types.is_empty() && reg.properties.is_empty() && reg.relations.is_empty() {
         return Ok(());
@@ -726,7 +847,8 @@ pub(super) async fn rebuild(tx: &DatabaseTransaction, key: &ItemSpaceKey) -> Ite
                 break;
             };
             after = last.id.clone();
-            let mut indexes = graph_index::Batch::with_policy(tx, key, indexed_properties(&reg));
+            let mut indexes =
+                graph_index::Batch::with_policy(tx, key, next, indexed_properties(&reg));
             for owner in &owners {
                 indexes
                     .project_values(kind, &owner.id, true, &owner.properties)

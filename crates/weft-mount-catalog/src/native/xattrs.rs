@@ -168,6 +168,7 @@ impl CatalogStore {
             )
             .await?
             .entry;
+            crate::generation::writable_native(&tx, &request.mount_id, &value).await?;
             if let Some(saved) = sql::saved(&tx, &scope, &request.operation_id, &payload).await? {
                 return Ok(saved);
             }

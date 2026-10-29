@@ -66,7 +66,7 @@ struct NativeAttributeRequest {
         switch kind {
         case .file: actual = .file
         case .directory: actual = .directory
-        case .cycleLink: actual = .symlink
+        case .cycleLink, .generationLink: actual = .symlink
         }
         guard requestedType == actual else { throw fsError(EINVAL) }
     }

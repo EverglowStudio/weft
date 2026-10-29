@@ -34,6 +34,10 @@ pub(super) struct Fixture {
     pub manifest: Manifest,
     root: PathBuf,
     map: Option<File>,
+    pub growth: Option<super::grow::Growth>,
+    pub growth_disk_sha256: Option<String>,
+    pub growth_attempt_id: Option<String>,
+    pub growth_initial_extra_edges: Option<u64>,
 }
 
 pub(super) fn space() -> ItemSpaceKey {
@@ -198,15 +202,18 @@ pub(super) fn command_bytes(command: &str, mutations: &[ItemMutation]) -> Result
     Ok(serde_json::to_vec(&(space(), command, None::<&[ItemPeerVersion]>, mutations))?.len())
 }
 
-struct Batch {
-    command: String,
-    mutations: Vec<ItemMutation>,
-    bytes: usize,
-    target: usize,
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Batch {
+    pub command: String,
+    pub mutations: Vec<ItemMutation>,
+    pub bytes: usize,
+    pub target: usize,
+    pub expected: Option<ItemVersion>,
 }
 
 impl Batch {
-    fn new(phase: &str, start: u64, target: usize) -> Result<Self> {
+    pub fn new(phase: &str, start: u64, target: usize) -> Result<Self> {
         let command = format!("metadata-query-v3-{phase}-{start}");
         let bytes = command_bytes(&command, &[])?;
         Ok(Self {
@@ -214,10 +221,26 @@ impl Batch {
             mutations: vec![],
             bytes,
             target,
+            expected: None,
         })
     }
 
-    fn push(&mut self, mutations: Vec<ItemMutation>) -> Result<bool> {
+    pub fn with_version(mut self, version: ItemVersion) -> Result<Self> {
+        self.expected = Some(version);
+        self.bytes = self.payload()?.len();
+        Ok(self)
+    }
+
+    pub fn payload(&self) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&(
+            space(),
+            &self.command,
+            self.expected.as_deref(),
+            &self.mutations,
+        ))?)
+    }
+
+    pub fn push(&mut self, mutations: Vec<ItemMutation>) -> Result<bool> {
         let count = mutations.len();
         let added = mutations
             .iter()
@@ -240,19 +263,24 @@ impl Batch {
         Ok(true)
     }
 
-    async fn apply(&self, store: &Store) -> Result<(ItemMutationResult, f64)> {
+    pub async fn apply(&self, store: &Store) -> Result<(ItemMutationResult, f64)> {
         require(
             !self.mutations.is_empty()
                 && self.mutations.len() <= MAX_ITEM_MUTATIONS
                 && self.bytes <= MAX_ITEM_COMMAND_BYTES
-                && self.bytes == command_bytes(&self.command, &self.mutations)?,
+                && self.bytes == self.payload()?.len(),
             "invalid complete command budget",
         )?;
         let before = Instant::now();
         // Storage still enforces native shard/assembly limits. Capacity is an error,
         // never a retry with a different payload under an already used command ID.
         let result = store
-            .item_mutate(&space(), &self.command, None, &self.mutations)
+            .item_mutate(
+                &space(),
+                &self.command,
+                self.expected.as_deref(),
+                &self.mutations,
+            )
             .await?;
         let elapsed = millis(before);
         require(
@@ -264,10 +292,10 @@ impl Batch {
 }
 
 #[derive(Default, Serialize)]
-struct Interval {
-    phase: String,
-    ordinal_start: u64,
-    ordinal_end: u64,
+pub(super) struct Interval {
+    pub phase: String,
+    pub ordinal_start: u64,
+    pub ordinal_end: u64,
     batches: u64,
     duplicate_batches: u64,
     effective_mutations: u64,
@@ -283,7 +311,21 @@ struct Interval {
 }
 
 impl Interval {
-    fn record(&mut self, batch: &Batch, result: &ItemMutationResult, apply_ms: f64, wall_ms: f64) {
+    pub fn new(phase: &str, ordinal_start: u64) -> Self {
+        Self {
+            phase: phase.into(),
+            ordinal_start,
+            ..Self::default()
+        }
+    }
+
+    pub fn record(
+        &mut self,
+        batch: &Batch,
+        result: &ItemMutationResult,
+        apply_ms: f64,
+        wall_ms: f64,
+    ) {
         self.batches += 1;
         self.submitted_mutations += batch.mutations.len() as u64;
         self.command_bytes += batch.bytes as u64;
@@ -301,7 +343,7 @@ impl Interval {
         }
     }
 
-    fn report(&self) -> Value {
+    pub fn report(&self) -> Value {
         let mut value = serde_json::to_value(self).expect("finite durations and counts");
         let obj = value.as_object_mut().unwrap();
         let divide = |n: f64, d: f64| if d > 0.0 { Some(n / d) } else { None };
@@ -425,6 +467,10 @@ impl Fixture {
             manifest,
             root: options.root.clone(),
             map: Some(map),
+            growth: None,
+            growth_disk_sha256: None,
+            growth_attempt_id: None,
+            growth_initial_extra_edges: None,
         };
         if fixture.manifest.complete {
             require(
@@ -433,6 +479,15 @@ impl Fixture {
             )?;
         }
         Ok(fixture)
+    }
+
+    pub fn lock_growth(&self) -> Result<()> {
+        self.map
+            .as_ref()
+            .ok_or("identity map closed")?
+            .try_lock()
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        Ok(())
     }
 
     pub fn salt(&self) -> u64 {
@@ -475,7 +530,7 @@ impl Fixture {
         }))
     }
 
-    fn identity_hash(&self) -> Result<String> {
+    pub fn identity_hash(&self) -> Result<String> {
         let mut file = BufReader::new(File::open(self.root.join("identities.bin"))?);
         let mut digest = blake3::Hasher::new();
         let mut buffer = [0; 65536];
@@ -503,7 +558,7 @@ impl Fixture {
         self.manifest.count - WORK_START
     }
 
-    pub fn edge_count(&self) -> u64 {
+    pub fn base_edge_count(&self) -> u64 {
         let salt = self.salt();
         (0..self.manifest.count)
             .map(|index| {
@@ -519,6 +574,17 @@ impl Fixture {
             + 3
     }
 
+    pub fn edge_count(&self) -> u64 {
+        self.growth.as_ref().map_or_else(
+            || self.base_edge_count(),
+            |g| g.formula.base_edges + g.committed_extra_edges,
+        )
+    }
+
+    pub fn growth_projection(&self) -> Option<Value> {
+        self.growth.as_ref().map(super::grow::Growth::projection)
+    }
+
     pub fn type_memberships(&self) -> u64 {
         let salt = self.salt();
         let item_types = (0..self.manifest.count)
@@ -528,18 +594,30 @@ impl Fixture {
             .map(|work| (authors(work, salt).len() + tags(work, salt).len()) as u64)
             .sum::<u64>();
         // Tombstones retain their owner-scoped type projections.
-        item_types + assertions + self.manifest.schema_ids.len() as u64 + types(0).len() as u64
+        item_types
+            + assertions
+            + self.manifest.schema_ids.len() as u64
+            + types(0).len() as u64
+            + self.growth.as_ref().map_or(0, |g| g.committed_extra_edges)
     }
 
     pub fn expected(&self) -> Value {
+        self.expected_edges(self.edge_count())
+    }
+
+    pub fn expected_base(&self) -> Value {
+        self.expected_edges(self.base_edge_count())
+    }
+
+    fn expected_edges(&self, edges: u64) -> Value {
         json!({"active_business_items": self.manifest.count, "schema_items": self.manifest.schema_ids.len(),
-            "active_items": self.manifest.count + self.manifest.schema_ids.len() as u64, "active_edges": self.edge_count(),
+            "active_items": self.manifest.count + self.manifest.schema_ids.len() as u64, "active_edges": edges,
             "folders": FOLDERS + 1, "authors": AUTHORS, "tags": TAGS, "works": self.work_count(),
             "chain_hops": CHAIN_END, "loro_text_properties_at_seed": self.work_count().div_ceil(100),
             "scope_witnesses": {"deleted_items": 1, "deleted_edges": 1,
                 "alive_edges_to_deleted_endpoints": 2, "wrong_relation_bridges": 1,
                 "physical_item_records": self.manifest.count + self.manifest.schema_ids.len() as u64 + 1,
-                "physical_edge_records": self.edge_count() + 1},
+                "physical_edge_records": edges + 1},
             "mapping_bytes": self.manifest.count * 36, "content_kind": "metadata", "cas_bytes": 0,
             "query_contract": "One SQL scope + Item filters + real authored/tagged All/None evidence + order/cursor; no tag_ordinals proxy",
             "source_geometry": "96-hop chain and back-edge 96->48; root->large->94 wide folders; small sparse subtree; parallel and multiple-parent edges; nonmatching folder intermediates",
@@ -562,7 +640,7 @@ impl Fixture {
         Ok(state)
     }
 
-    fn link(
+    pub fn link(
         &mut self,
         name: String,
         parent: u64,
@@ -913,6 +991,12 @@ mod tests {
             sync_target: None,
             apply_timing: false,
             full_traversal: false,
+            case: None,
+            target_edges: None,
+            max_batches: None,
+            resume_from: None,
+            seed_report: None,
+            build_report: None,
         };
         assert!(
             matches!(Fixture::open(&options), Err(error) if error.to_string().contains("old fixture format rejected"))

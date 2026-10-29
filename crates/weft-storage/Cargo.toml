@@ -15,6 +15,10 @@ tracing.workspace = true
 web-time = "1"
 blake3 = "1"
 md-5 = { version = "=0.11.0", default-features = false }
+# Dates never consult the host's timezone database. The direct tzdb pin also
+# supplies the TZif digest used by date-query cursors on every backend.
+jiff = { version = "=0.2.37", default-features = false, features = ["std", "tzdb-bundle-always"] }
+jiff-tzdb = "=0.1.9"
 subtle = "2"
 loro.workspace = true
 fractional_index = { package = "loro_fractional_index", path = "../../loro/crates/fractional_index" }

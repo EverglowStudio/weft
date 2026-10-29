@@ -8,7 +8,9 @@ use tempfile::TempDir;
 use weft_core::files::FileStore;
 use weft_storage::{Store, items::*};
 
+mod derived;
 mod directory;
+mod generation;
 mod native;
 mod publication;
 mod revision;

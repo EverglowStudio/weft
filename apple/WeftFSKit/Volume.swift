@@ -7,13 +7,15 @@ import WeftMountBridge
 final class WeftVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler,
                         FSVolume.DataCacheHandler, FSVolume.XattrHandler {
     let bridge: MountBridge
+    let filesystemType: String
     let items: WeftItems
     let callbacks = NativeCallbacks()
     private let log = Logger(subsystem: "studio.everglow.weft.fskit", category: "Lifecycle")
 
-    init(bridge: MountBridge, info: MountInfo) throws {
+    init(bridge: MountBridge, info: MountInfo, filesystemType: String) throws {
         let uuid = try required(UUID(uuidString: info.volumeUuid))
         self.bridge = bridge
+        self.filesystemType = filesystemType
         self.items = WeftItems(bridge)
         // Bootstrap's root is descriptive and has no native retain token.
         // The host's session-root pin is independent of any OS root FSItem.
@@ -46,7 +48,7 @@ final class WeftVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler,
 
     var volumeStatistics: FSStatFSResult {
         let source = bridge.cachedStatistics()
-        let result = FSStatFSResult(fileSystemTypeName: "weftfs")
+        let result = FSStatFSResult(fileSystemTypeName: filesystemType)
         result.blockSize = Int(source.blockSize)
         result.ioSize = 256 * 1024
         result.totalBytes = source.totalBytes
@@ -221,27 +223,44 @@ final class WeftVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler,
             let lease = try callbacks.admit()
             defer { lease.finish() }
             let nativeID = try id(directory)
-            var next = cookie.rawValue
-            var current = verifier.rawValue
-            while true {
-                let page = try await bridge.enumerateItem(nativeId: nativeID, cookie: next,
-                                                          verifier: current, includeDots: request == nil)
-                guard page.entries.count <= 128, page.verifier != 0 else { throw fsError(EIO) }
-                current = page.verifier
-                for entry in page.entries {
-                    guard entry.nextCookie != next else { throw fsError(EIO) }
-                    let packed = try items.synchronized {
-                        let attributes = try items.attributesLocked(entry.snapshot)
-                        return packer.packEntry(name: FSFileName(string: entry.snapshot.entry.name),
-                            itemType: attributes.type, itemID: attributes.fileID,
-                            nextCookie: FSDirectoryCookie(entry.nextCookie), attributes: request == nil ? nil : attributes)
-                    }
-                    if !packed { return try required(FSEnumerateDirectoryResult(verifier: current)) }
-                    next = entry.nextCookie
-                }
-                if !page.hasMore { return try required(FSEnumerateDirectoryResult(verifier: current)) }
-                guard !page.entries.isEmpty else { throw fsError(EIO) }
+            let generationLease = try await bridge.beginDirectory(nativeId: nativeID, cookie: cookie.rawValue, verifier: verifier.rawValue)
+            do {
+                let result = try await enumeratePages(nativeID: nativeID, generationLease: generationLease,
+                    cookie: cookie, verifier: verifier, request: request, packer: packer)
+                try await bridge.endDirectory(leaseId: generationLease)
+                return result
+            } catch {
+                let primary = error
+                // Rust retains cleanup failure independently of the primary error.
+                do { try await bridge.endDirectory(leaseId: generationLease) } catch { }
+                throw primary
             }
         } catch { throw nativeError(error) }
+    }
+
+    private func enumeratePages(nativeID: UInt64, generationLease: String, cookie: FSDirectoryCookie,
+                                verifier: FSDirectoryVerifier, request: FSItem.GetAttributesRequest?,
+                                packer: FSDirectoryEntryPacker) async throws -> FSEnumerateDirectoryResult {
+        var next = cookie.rawValue
+        var current = verifier.rawValue
+        while true {
+            let page = try await bridge.enumerateItem(nativeId: nativeID, leaseId: generationLease, cookie: next,
+                                                      verifier: current, includeDots: request == nil)
+            guard page.entries.count <= 128, page.verifier != 0 else { throw fsError(EIO) }
+            current = page.verifier
+            for entry in page.entries {
+                guard entry.nextCookie != next else { throw fsError(EIO) }
+                let packed = try items.synchronized {
+                    let attributes = try items.attributesLocked(entry.snapshot)
+                    return packer.packEntry(name: FSFileName(string: entry.snapshot.entry.name),
+                        itemType: attributes.type, itemID: attributes.fileID,
+                        nextCookie: FSDirectoryCookie(entry.nextCookie), attributes: request == nil ? nil : attributes)
+                }
+                if !packed { return try required(FSEnumerateDirectoryResult(verifier: current)) }
+                next = entry.nextCookie
+            }
+            if !page.hasMore { return try required(FSEnumerateDirectoryResult(verifier: current)) }
+            guard !page.entries.isEmpty else { throw fsError(EIO) }
+        }
     }
 }

@@ -1,0 +1,804 @@
+//! Bounded immutable namespaces and their single-link publication boundary.
+//! The frozen input is explicit. This is not a historical graph query engine.
+use crate::{
+    CatalogError, CatalogResult, CatalogStore, DesiredEntry, Entry, EntryKind, EntryStamp,
+    OccurrenceId, PublicationCallback, PublicationChange, PublicationIntent, PublicationReceipt,
+    catalog,
+    entities::{entry, generation, generation_publication},
+    graph, names, sql, staging,
+};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, IntoActiveModel,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+    sea_query::{Alias, Expr, ExprTrait, Query},
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use weft_storage::items::ItemFile;
+
+const MAX_GENERATIONS: u64 = 8;
+pub const MAX_GENERATION_NODES: usize = 4096;
+const PREFIX: &str = ".weft-publish-generation-";
+
+/// A component, never an arbitrary relative or absolute path.
+pub fn generation_target(target: &str) -> Option<String> {
+    let id = target.strip_prefix(PREFIX)?;
+    sql::uuid(id).ok()?;
+    Some(id.to_owned())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FrozenNodeKind {
+    Directory,
+    /// The caller must have durably imported and pinned these bytes first.
+    File(ItemFile),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrozenNode {
+    /// Zero is the generation root; N refers to nodes[N - 1]. Parents precede children.
+    pub parent: u32,
+    /// Unique member identity. The frozen catalog owns this UUID, not a graph edge.
+    pub id: String,
+    pub name: String,
+    pub kind: FrozenNodeKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrozenGeneration {
+    pub mount_id: String,
+    pub boundary_id: String,
+    pub generation_id: String,
+    pub parent: OccurrenceId,
+    pub name: String,
+    pub nodes: Vec<FrozenNode>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenerationRootRef {
+    pub mount_id: String,
+    pub boundary_id: String,
+    pub generation_id: String,
+    pub root: Entry,
+    pub parent: OccurrenceId,
+    pub name: String,
+    pub nodes: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenerationSwitch {
+    pub operation_id: String,
+    pub next: GenerationRootRef,
+    pub expected: Option<EntryStamp>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GenerationPublicationPhase {
+    Prepared,
+    Issued,
+    Installed,
+    Settled,
+}
+
+/// The real publisher session/step and exact expected callback, not an os_done flag.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenerationStep {
+    pub session_id: String,
+    pub step: u64,
+    pub callback: PublicationCallback,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenerationPublication {
+    pub request: GenerationSwitch,
+    pub previous: Option<Entry>,
+    pub intent: PublicationIntent,
+    pub phase: GenerationPublicationPhase,
+    pub issued: Option<GenerationStep>,
+    pub receipt: Option<PublicationReceipt>,
+    /// Set only after the actual syscall, callbacks and native replies drain.
+    /// On recovery it names the new attached session that verified the exact namespace.
+    pub settled_session: Option<String>,
+    pub recovered: bool,
+    /// Wall-clock observations, never used to authorize a state transition.
+    pub callback_transaction_ns: Option<u64>,
+    pub execution: Option<GenerationExecution>,
+    pub settled_ns: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenerationExecution {
+    pub session_id: String,
+    pub step: u64,
+    pub syscall_started_ns: u64,
+    pub syscall_returned_ns: u64,
+    pub callbacks_drained_ns: u64,
+}
+
+fn now_ns() -> CatalogResult<u64> {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| CatalogError::Invalid)?
+            .as_nanos(),
+    )
+    .map_err(|_| CatalogError::Capacity)
+}
+
+pub(crate) async fn root_ref(
+    db: &impl ConnectionTrait,
+    row: generation::Model,
+) -> CatalogResult<GenerationRootRef> {
+    Ok(GenerationRootRef {
+        root: sql::snapshot(&sql::entry(db, &row.mount_id, OccurrenceId(row.root as u64)).await?)?,
+        mount_id: row.mount_id,
+        boundary_id: row.boundary_id,
+        generation_id: row.generation_id,
+        parent: OccurrenceId(row.parent as u64),
+        name: row.name,
+        nodes: row.nodes as u32,
+    })
+}
+
+async fn load(
+    db: &impl ConnectionTrait,
+    mount: &str,
+    operation: &str,
+) -> CatalogResult<GenerationPublication> {
+    let row = generation_publication::Entity::find_by_id((mount.to_owned(), operation.to_owned()))
+        .one(db)
+        .await?
+        .ok_or(CatalogError::NotFound)?;
+    sql::decode(&row.state)
+}
+
+async fn save(tx: &DatabaseTransaction, value: &GenerationPublication) -> CatalogResult<()> {
+    let phase = match value.phase {
+        GenerationPublicationPhase::Prepared => "prepared",
+        GenerationPublicationPhase::Issued => "issued",
+        GenerationPublicationPhase::Installed => "installed",
+        GenerationPublicationPhase::Settled => "settled",
+    };
+    generation_publication::Entity::update_many()
+        .col_expr(generation_publication::Column::Phase, Expr::val(phase))
+        .col_expr(
+            generation_publication::Column::State,
+            Expr::val(sql::encode(value)?),
+        )
+        .filter(generation_publication::Column::MountId.eq(&value.intent.mount_id))
+        .filter(generation_publication::Column::OperationId.eq(&value.intent.operation_id))
+        .exec(tx)
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn desired_current(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    desired: &DesiredEntry,
+) -> CatalogResult<DesiredEntry> {
+    if desired.kind != EntryKind::GenerationLink || desired.file.is_some() {
+        return Err(CatalogError::Invalid);
+    }
+    let id = generation_target(
+        desired
+            .link_target
+            .as_deref()
+            .ok_or(CatalogError::Invalid)?,
+    )
+    .ok_or(CatalogError::Invalid)?;
+    let row = generation::Entity::find_by_id((mount.to_owned(), id.clone()))
+        .one(tx)
+        .await?
+        .ok_or(CatalogError::Conflict)?;
+    let root = sql::entry(tx, mount, OccurrenceId(row.root as u64)).await?;
+    if row.boundary_id != desired.entry_id
+        || id != desired.canonical_item_id
+        || row.parent as u64 != desired.parent.0
+        || row.name != desired.name
+        || root.live_name.as_deref() != desired.link_target.as_deref()
+        || root.generation_id.as_deref() != Some(id.as_str())
+        || root.reserved
+        || root.kind != "directory"
+    {
+        return Err(CatalogError::Conflict);
+    }
+    Ok(desired.clone())
+}
+
+pub(crate) async fn load_for_callback(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    operation: &str,
+) -> CatalogResult<GenerationStep> {
+    load(tx, mount, operation)
+        .await?
+        .issued
+        .ok_or(CatalogError::Conflict)
+}
+
+pub(crate) async fn validate_intent(
+    tx: &DatabaseTransaction,
+    intent: &PublicationIntent,
+) -> CatalogResult<()> {
+    let publication = load(tx, &intent.mount_id, &intent.operation_id).await?;
+    if publication.intent != *intent {
+        return Err(CatalogError::Conflict);
+    }
+    Ok(())
+}
+
+pub(crate) async fn installed(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    operation: &str,
+    receipt: &PublicationReceipt,
+) -> CatalogResult<()> {
+    let mut publication = load(tx, mount, operation).await?;
+    if publication.phase != GenerationPublicationPhase::Issued {
+        return Err(CatalogError::Conflict);
+    }
+    publication.phase = GenerationPublicationPhase::Installed;
+    publication.receipt = Some(receipt.clone());
+    publication.callback_transaction_ns = Some(now_ns()?);
+    save(tx, &publication).await
+}
+
+pub(crate) fn writable(row: &entry::Model) -> CatalogResult<()> {
+    if row.generation_id.is_some() || row.kind == "generation_link" {
+        Err(CatalogError::PermissionDenied)
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) async fn writable_native(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    value: &Entry,
+) -> CatalogResult<()> {
+    if let Some(row) =
+        entry::Entity::find_by_id((mount.to_owned(), sql::number(value.occurrence_id.0)?))
+            .one(tx)
+            .await?
+    {
+        return writable(&row);
+    }
+    // An installed ordinary temporary has no namespace row, but its exact
+    // native incarnation remains writable while canonical current. The caller
+    // has already validated that incarnation. Frozen nodes have no graph edge.
+    if value.kind == EntryKind::File && !value.present && value.entry_id.is_some() {
+        Ok(())
+    } else {
+        Err(CatalogError::NotFound)
+    }
+}
+
+impl CatalogStore {
+    /// Materialize a bounded, explicit immutable input in one transaction. Each
+    /// root has a distinct native identity; its logical boundary UUID is stable.
+    /// Capacity is permanent and bounded. This API does not retain arbitrary old trees.
+    pub async fn prepare_generation(
+        &self,
+        input: &FrozenGeneration,
+    ) -> CatalogResult<GenerationRootRef> {
+        sql::uuid(&input.mount_id)?;
+        sql::uuid(&input.boundary_id)?;
+        sql::uuid(&input.generation_id)?;
+        if names::normalize_name(&input.name)? != input.name
+            || input.boundary_id == input.generation_id
+        {
+            return Err(CatalogError::Invalid);
+        }
+        if input.nodes.len() > MAX_GENERATION_NODES {
+            return Err(CatalogError::Capacity);
+        }
+        let mut ids = BTreeSet::from([input.generation_id.clone(), input.boundary_id.clone()]);
+        let mut names = BTreeSet::new();
+        for (index, node) in input.nodes.iter().enumerate() {
+            sql::uuid(&node.id)?;
+            if node.parent as usize > index
+                || names::normalize_name(&node.name)? != node.name
+                || !ids.insert(node.id.clone())
+                || !names.insert((node.parent, node.name.clone()))
+            {
+                return Err(CatalogError::Invalid);
+            }
+            if node.parent > 0
+                && !matches!(
+                    input.nodes[node.parent as usize - 1].kind,
+                    FrozenNodeKind::Directory
+                )
+            {
+                return Err(CatalogError::NotDirectory);
+            }
+        }
+        let tx = self.begin().await?;
+        let result = async {
+            let mount = sql::mount(&tx, &input.mount_id).await?;
+            let parent = sql::entry(&tx, &input.mount_id, input.parent).await?;
+            writable(&parent)?;
+            let ancestors = graph::ancestors(&tx, &input.mount_id, input.parent).await?;
+            if generation::Entity::find_by_id((input.mount_id.clone(), input.generation_id.clone()))
+                .one(&tx)
+                .await?
+                .is_some()
+            {
+                // Use generation_root for reopen; never silently accept changed frozen input.
+                return Err(CatalogError::AlreadyExists);
+            }
+            // Frozen object IDs must not alias mutable catalog or graph objects.
+            // The stable boundary itself is intentionally shared by generations.
+            ids.remove(&input.boundary_id);
+            if entry::Entity::find()
+                .filter(entry::Column::MountId.eq(&input.mount_id))
+                .filter(entry::Column::CanonicalItemId.is_in(ids.iter().cloned()))
+                .one(&tx)
+                .await?
+                .is_some()
+            {
+                return Err(CatalogError::Conflict);
+            }
+            let query = Query::select()
+                .expr(Expr::val(1))
+                .from(Alias::new("weft_item"))
+                .and_where(sql::col("weft_item", "app_id").eq(&mount.app_id))
+                .and_where(sql::col("weft_item", "workspace_id").eq(&mount.workspace_id))
+                .and_where(sql::col("weft_item", "item_id").is_in(ids.iter().cloned()))
+                .limit(1)
+                .to_owned();
+            if tx.query_one(&query).await?.is_some() {
+                return Err(CatalogError::Conflict);
+            }
+            if generation::Entity::find()
+                .filter(generation::Column::MountId.eq(&input.mount_id))
+                .count(&tx)
+                .await?
+                >= MAX_GENERATIONS
+            {
+                return Err(CatalogError::Capacity);
+            }
+            if mount.max_realized_entries - mount.realized_entries < input.nodes.len() as i64 + 1 {
+                return Err(CatalogError::Capacity);
+            }
+            let root_name = format!("{PREFIX}{}", input.generation_id);
+            if sql::named(&tx, &input.mount_id, input.parent, &root_name)
+                .await?
+                .is_some()
+            {
+                return Err(CatalogError::Conflict);
+            }
+            let root = catalog::put(
+                &tx,
+                &input.mount_id,
+                None,
+                &DesiredEntry {
+                    parent: input.parent,
+                    entry_id: input.generation_id.clone(),
+                    canonical_item_id: input.generation_id.clone(),
+                    name: root_name,
+                    kind: EntryKind::Directory,
+                    file: None,
+                    link_target: None,
+                },
+                false,
+            )
+            .await?;
+            let mut entries = vec![root.clone()];
+            let mut depths = vec![0usize];
+            for node in &input.nodes {
+                let depth = depths[node.parent as usize] + 1;
+                if ancestors.len() + depth + 1 >= crate::MAX_DEPTH {
+                    return Err(CatalogError::Capacity);
+                }
+                let (kind, file) = match &node.kind {
+                    FrozenNodeKind::Directory => (EntryKind::Directory, None),
+                    FrozenNodeKind::File(file) => (EntryKind::File, Some(file.clone())),
+                };
+                let value = catalog::put(
+                    &tx,
+                    &input.mount_id,
+                    None,
+                    &DesiredEntry {
+                        parent: entries[node.parent as usize].occurrence_id,
+                        entry_id: node.id.clone(),
+                        canonical_item_id: node.id.clone(),
+                        name: node.name.clone(),
+                        kind,
+                        file,
+                        link_target: None,
+                    },
+                    false,
+                )
+                .await?;
+                depths.push(depth);
+                entries.push(value);
+            }
+            // All allocations belong to this transaction and this frozen input.
+            entry::Entity::update_many()
+                .col_expr(
+                    entry::Column::GenerationId,
+                    Expr::val(input.generation_id.clone()),
+                )
+                .filter(entry::Column::MountId.eq(&input.mount_id))
+                .filter(entry::Column::OccurrenceId.gte(sql::number(root.occurrence_id.0)?))
+                .filter(entry::Column::OccurrenceId.lte(sql::number(
+                    entries.last().ok_or(CatalogError::Schema)?.occurrence_id.0,
+                )?))
+                .exec(&tx)
+                .await?;
+            let row = generation::Model {
+                mount_id: input.mount_id.clone(),
+                boundary_id: input.boundary_id.clone(),
+                generation_id: input.generation_id.clone(),
+                root: sql::number(root.occurrence_id.0)?,
+                parent: sql::number(input.parent.0)?,
+                name: input.name.clone(),
+                nodes: input.nodes.len() as i64,
+            };
+            generation::Entity::insert(row.clone().into_active_model())
+                .exec(&tx)
+                .await?;
+            root_ref(&tx, row).await
+        }
+        .await;
+        sql::finish(tx, result).await
+    }
+
+    pub async fn generation_root(&self, mount: &str, id: &str) -> CatalogResult<GenerationRootRef> {
+        let row = generation::Entity::find_by_id((mount.to_owned(), id.to_owned()))
+            .one(&self.connection)
+            .await?
+            .ok_or(CatalogError::NotFound)?;
+        root_ref(&self.connection, row).await
+    }
+
+    pub async fn prepare_generation_switch(
+        &self,
+        request: &GenerationSwitch,
+    ) -> CatalogResult<GenerationPublication> {
+        sql::uuid(&request.operation_id)?;
+        let mount_id = &request.next.mount_id;
+        let tx = self.begin().await?;
+        let result = async {
+            if let Some(old) = generation_publication::Entity::find_by_id((
+                mount_id.clone(),
+                request.operation_id.clone(),
+            ))
+            .one(&tx)
+            .await?
+            {
+                let value: GenerationPublication = sql::decode(&old.state)?;
+                return if value.request == *request {
+                    Ok(value)
+                } else {
+                    Err(CatalogError::Conflict)
+                };
+            }
+            let row = generation::Entity::find_by_id((
+                mount_id.clone(),
+                request.next.generation_id.clone(),
+            ))
+            .one(&tx)
+            .await?
+            .ok_or(CatalogError::NotFound)?;
+            if root_ref(&tx, row).await? != request.next {
+                return Err(CatalogError::Conflict);
+            }
+            let next_derived = crate::entities::derived::Entity::find_by_id((
+                mount_id.clone(),
+                request.next.generation_id.clone(),
+            ))
+            .one(&tx)
+            .await?;
+            if let Some(derived) = &next_derived {
+                if derived.phase != "ready" {
+                    return Err(CatalogError::Conflict);
+                }
+            }
+            if generation_publication::Entity::find()
+                .filter(generation_publication::Column::MountId.eq(mount_id))
+                .filter(generation_publication::Column::BoundaryId.eq(&request.next.boundary_id))
+                .filter(generation_publication::Column::Phase.ne("settled"))
+                .one(&tx)
+                .await?
+                .is_some()
+            {
+                return Err(CatalogError::Conflict);
+            }
+            let previous = sql::named(&tx, mount_id, request.next.parent, &request.next.name)
+                .await?
+                .as_ref()
+                .map(sql::snapshot)
+                .transpose()?;
+            if next_derived.is_none() {
+                if let Some(previous) = &previous {
+                    if crate::entities::derived::Entity::find_by_id((
+                        mount_id.clone(),
+                        previous.canonical_item_id.clone(),
+                    ))
+                    .one(&tx)
+                    .await?
+                    .is_some()
+                    {
+                        // Frozen capability inputs cannot replace a retained
+                        // production owner without its retirement protocol.
+                        return Err(CatalogError::Unsupported);
+                    }
+                }
+            }
+            if previous.as_ref().map(Entry::stamp) != request.expected
+                || previous.as_ref().is_some_and(|e| {
+                    e.kind != EntryKind::GenerationLink
+                        || e.entry_id.as_ref() != Some(&request.next.boundary_id)
+                })
+            {
+                return Err(CatalogError::Conflict);
+            }
+            let mount = sql::mount(&tx, mount_id).await?;
+            // Reject a currently unseen authoritative graph occupant too.
+            let parent = sql::entry(&tx, mount_id, request.next.parent).await?;
+            if !graph::lookup(&tx, &mount, &parent, &request.next.name)
+                .await?
+                .is_empty()
+            {
+                return Err(CatalogError::Conflict);
+            }
+            let intent = PublicationIntent {
+                operation_id: request.operation_id.clone(),
+                mount_id: mount_id.clone(),
+                cursor: graph::cursor(&tx, &sql::space(&mount)).await?,
+                change: PublicationChange::Put {
+                    expected: None,
+                    replace: request.expected,
+                    desired: DesiredEntry {
+                        parent: request.next.parent,
+                        entry_id: request.next.boundary_id.clone(),
+                        canonical_item_id: request.next.generation_id.clone(),
+                        name: request.next.name.clone(),
+                        kind: EntryKind::GenerationLink,
+                        file: None,
+                        link_target: Some(request.next.root.name.clone()),
+                    },
+                },
+            };
+            let value = GenerationPublication {
+                request: request.clone(),
+                previous,
+                intent,
+                phase: GenerationPublicationPhase::Prepared,
+                issued: None,
+                receipt: None,
+                settled_session: None,
+                recovered: false,
+                callback_transaction_ns: None,
+                execution: None,
+                settled_ns: None,
+            };
+            generation_publication::Entity::insert(generation_publication::ActiveModel {
+                mount_id: Set(mount_id.clone()),
+                operation_id: Set(request.operation_id.clone()),
+                boundary_id: Set(request.next.boundary_id.clone()),
+                generation_id: Set(request.next.generation_id.clone()),
+                phase: Set("prepared".into()),
+                state: Set(sql::encode(&value)?),
+            })
+            .exec(&tx)
+            .await?;
+            staging::prepare_in_transaction(&tx, &value.intent).await?;
+            Ok(value)
+        }
+        .await;
+        sql::finish(tx, result).await
+    }
+
+    pub async fn generation_publication(
+        &self,
+        mount: &str,
+        operation: &str,
+    ) -> CatalogResult<GenerationPublication> {
+        load(&self.connection, mount, operation).await
+    }
+
+    /// Persist the ticket before issuing rename. A callback must match it exactly.
+    pub async fn generation_issued(
+        &self,
+        mount: &str,
+        operation: &str,
+        step: &GenerationStep,
+    ) -> CatalogResult<()> {
+        sql::uuid(&step.session_id)?;
+        if step.step == 0 || !matches!(step.callback, PublicationCallback::Rename { .. }) {
+            return Err(CatalogError::Invalid);
+        }
+        let tx = self.begin().await?;
+        let result = async {
+            let mut value = load(&tx, mount, operation).await?;
+            if !matches!(
+                value.phase,
+                GenerationPublicationPhase::Prepared | GenerationPublicationPhase::Issued
+            ) {
+                return Err(CatalogError::Conflict);
+            }
+            value.phase = GenerationPublicationPhase::Issued;
+            value.issued = Some(step.clone());
+            save(&tx, &value).await
+        }
+        .await;
+        sql::finish(tx, result).await
+    }
+
+    /// Publisher-only: the owned executor has joined every reply and verified
+    /// exact source absence / destination native identity with readlinkat.
+    pub async fn settle_generation(
+        &self,
+        mount: &str,
+        operation: &str,
+        session: &str,
+        step: u64,
+    ) -> CatalogResult<GenerationPublication> {
+        sql::uuid(session)?;
+        let tx = self.begin().await?;
+        let result = async {
+            let mut value = load(&tx, mount, operation).await?;
+            if value.phase == GenerationPublicationPhase::Settled {
+                return Ok(value);
+            }
+            if value.phase != GenerationPublicationPhase::Installed {
+                return Err(CatalogError::Conflict);
+            }
+            let issued = value.issued.as_ref().ok_or(CatalogError::Schema)?;
+            if issued.session_id == session && issued.step != step {
+                return Err(CatalogError::Conflict);
+            }
+            if issued.session_id == session
+                && value
+                    .execution
+                    .as_ref()
+                    .is_none_or(|e| e.step != step || e.session_id != session)
+            {
+                return Err(CatalogError::Conflict);
+            }
+            value.recovered = issued.session_id != session;
+            value.settled_ns = Some(now_ns()?);
+            value.phase = GenerationPublicationPhase::Settled;
+            value.settled_session = Some(session.into());
+            crate::derived::settled(&tx, &value).await?;
+            save(&tx, &value).await?;
+            Ok(value)
+        }
+        .await;
+        sql::finish(tx, result).await
+    }
+
+    /// Admission stamp for one callback. A held lease may finish reading its
+    /// immutable tree; the next callback must recheck this current activation.
+    pub async fn directory_generation(
+        &self,
+        mount: &str,
+        id: OccurrenceId,
+    ) -> CatalogResult<String> {
+        let tx = self.begin().await?;
+        let result = directory_generation(&tx, mount, id).await;
+        sql::finish(tx, result).await
+    }
+}
+
+impl CatalogStore {
+    /// Enumerate only unsettled group headers, including Installed after a lost
+    /// observer. Reopen must verify/settle forward, never revert that visible link.
+    pub async fn pending_generations(
+        &self,
+        mount: &str,
+    ) -> CatalogResult<Vec<GenerationPublication>> {
+        generation_publication::Entity::find()
+            .filter(generation_publication::Column::MountId.eq(mount))
+            .filter(generation_publication::Column::Phase.ne("settled"))
+            .order_by_asc(generation_publication::Column::OperationId)
+            .limit(crate::MAX_PAGE as u64)
+            .all(&self.connection)
+            .await?
+            .iter()
+            .map(|row| sql::decode(&row.state))
+            .collect()
+    }
+
+    pub async fn generation_executed(
+        &self,
+        mount: &str,
+        operation: &str,
+        execution: &GenerationExecution,
+    ) -> CatalogResult<()> {
+        let tx = self.begin().await?;
+        let result = async {
+            let mut value = load(&tx, mount, operation).await?;
+            let issued = value.issued.as_ref().ok_or(CatalogError::Conflict)?;
+            if value.phase != GenerationPublicationPhase::Installed
+                || issued.session_id != execution.session_id
+                || issued.step != execution.step
+            {
+                return Err(CatalogError::Conflict);
+            }
+            value.execution = Some(execution.clone());
+            save(&tx, &value).await
+        }
+        .await;
+        sql::finish(tx, result).await
+    }
+}
+
+pub(crate) async fn directory_generation(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    id: OccurrenceId,
+) -> CatalogResult<String> {
+    let row = sql::entry(tx, mount, id).await?;
+    if row.kind != "directory" || row.reserved {
+        return Err(CatalogError::NotDirectory);
+    }
+    let Some(generation_id) = row.generation_id else {
+        return Ok(String::new());
+    };
+    let root = generation::Entity::find_by_id((mount.to_owned(), generation_id.clone()))
+        .one(tx)
+        .await?
+        .ok_or(CatalogError::StaleDirectory)?;
+    let current = sql::named(tx, mount, OccurrenceId(root.parent as u64), &root.name)
+        .await?
+        .ok_or(CatalogError::StaleDirectory)?;
+    if current.kind != "generation_link" || current.canonical_item_id != generation_id {
+        return Err(CatalogError::StaleDirectory);
+    }
+    if generation_publication::Entity::find()
+        .filter(generation_publication::Column::MountId.eq(mount))
+        .filter(generation_publication::Column::BoundaryId.eq(&root.boundary_id))
+        .filter(generation_publication::Column::Phase.is_in(["issued", "installed"]))
+        .one(tx)
+        .await?
+        .is_some()
+    {
+        return Err(CatalogError::StaleDirectory);
+    }
+    Ok(current.occurrence_id.to_string())
+}
+
+impl CatalogStore {
+    /// Bounded startup pin discovery. These are frozen local objects, not a scan
+    /// of the live graph or every possible derived path.
+    pub async fn generation_files(
+        &self,
+        mount: &str,
+        after: OccurrenceId,
+    ) -> CatalogResult<Vec<Entry>> {
+        entry::Entity::find()
+            .filter(entry::Column::MountId.eq(mount))
+            .filter(entry::Column::GenerationId.is_not_null())
+            .filter(entry::Column::Kind.eq("file"))
+            .filter(
+                Expr::col(entry::Column::GenerationId).in_subquery(
+                    Query::select()
+                        .column(generation::Column::GenerationId)
+                        .from(generation::Entity)
+                        .and_where(Expr::col(generation::Column::MountId).eq(mount))
+                        .to_owned(),
+                ),
+            )
+            .filter(
+                Expr::col(entry::Column::GenerationId).not_in_subquery(
+                    Query::select()
+                        .column(crate::entities::derived::Column::GenerationId)
+                        .from(crate::entities::derived::Entity)
+                        .and_where(Expr::col(crate::entities::derived::Column::MountId).eq(mount))
+                        .to_owned(),
+                ),
+            )
+            .filter(entry::Column::OccurrenceId.gt(sql::number(after.0)?))
+            .order_by_asc(entry::Column::OccurrenceId)
+            .limit(crate::MAX_PAGE as u64)
+            .all(&self.connection)
+            .await?
+            .iter()
+            .map(sql::snapshot)
+            .collect()
+    }
+}

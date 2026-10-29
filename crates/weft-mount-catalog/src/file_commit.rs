@@ -54,6 +54,7 @@ impl CatalogStore {
             .and_where(Expr::col(entry::Column::MountId).in_subquery(mounts.clone()))
             .and_where(Expr::col(entry::Column::CanonicalItemId).eq(&request.canonical_item_id))
             .and_where(Expr::col(entry::Column::Kind).eq("file"))
+            .and_where(Expr::col(entry::Column::GenerationId).is_null())
             .cond_where(
                 sea_orm::sea_query::Cond::any()
                     .add(Expr::col(entry::Column::FileHash).ne(&request.expected_file.hash))
@@ -107,6 +108,7 @@ impl CatalogStore {
             .filter(Expr::col(entry::Column::MountId).in_subquery(mounts))
             .filter(entry::Column::CanonicalItemId.eq(&request.canonical_item_id))
             .filter(entry::Column::Kind.eq("file"))
+            .filter(entry::Column::GenerationId.is_null())
             .exec(tx)
             .await?;
         let receipt = FileReceipt {

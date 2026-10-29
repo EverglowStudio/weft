@@ -39,6 +39,7 @@ pub(super) fn entry(value: catalog::Entry) -> wire::Entry {
             catalog::EntryKind::File => wire::EntryKind::File,
             catalog::EntryKind::Directory => wire::EntryKind::Directory,
             catalog::EntryKind::CycleLink => wire::EntryKind::CycleLink,
+            catalog::EntryKind::GenerationLink => wire::EntryKind::GenerationLink,
         },
         file: value.file.map(|file| wire::ItemFile {
             hash: file.hash,
@@ -57,6 +58,7 @@ pub(super) fn kind(value: &wire::EntryKind) -> catalog::EntryKind {
         wire::EntryKind::File => catalog::EntryKind::File,
         wire::EntryKind::Directory => catalog::EntryKind::Directory,
         wire::EntryKind::CycleLink => catalog::EntryKind::CycleLink,
+        wire::EntryKind::GenerationLink => catalog::EntryKind::GenerationLink,
     }
 }
 
@@ -325,16 +327,19 @@ pub(super) fn error(error: Error) -> wire::MountError {
         other => other,
     };
     use catalog::CatalogError as C;
+    use weft_storage::items::ItemError as I;
     use wire::FailureCode as F;
     let code = match &error {
-        Error::Invalid(_) | Error::Catalog(C::Invalid) => F::InvalidArgument,
+        Error::Invalid(_) | Error::Catalog(C::Invalid | C::Item(I::InvalidVersion)) => {
+            F::InvalidArgument
+        }
         Error::Capacity
         | Error::Cache(weft_file_cache::CacheError::Busy)
         | Error::Writeback(weft_writeback::Error::Capacity | weft_writeback::Error::Busy)
         | Error::Publisher(weft_mount_publisher::Error::Capacity) => F::Capacity,
-        Error::Catalog(C::Capacity) => F::NoSpace,
+        Error::Catalog(C::Capacity | C::Item(I::Capacity)) => F::NoSpace,
         Error::Conflict
-        | Error::Catalog(C::Conflict | C::ObsoleteRejected { .. })
+        | Error::Catalog(C::Conflict | C::ObsoleteRejected { .. } | C::Item(I::Conflict))
         | Error::Writeback(weft_writeback::Error::Conflict) => F::Conflict,
         Error::Closed
         | Error::Catalog(C::Closed)
@@ -342,6 +347,7 @@ pub(super) fn error(error: Error) -> wire::MountError {
         Error::Catalog(C::NotFound) | Error::Writeback(weft_writeback::Error::NotFound) => {
             F::NotFound
         }
+        Error::Catalog(C::StaleDirectory | C::Item(I::StaleVersion)) => F::InvalidDirectoryCookie,
         Error::Catalog(C::NotDirectory) => F::NotDirectory,
         Error::Catalog(C::NotFile) => F::IsDirectory,
         Error::Catalog(C::NotEmpty) => F::NotEmpty,

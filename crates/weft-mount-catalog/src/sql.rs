@@ -159,6 +159,7 @@ pub(crate) fn snapshot(row: &entry::Model) -> CatalogResult<Entry> {
         "directory" => EntryKind::Directory,
         "file" => EntryKind::File,
         "cycle" => EntryKind::CycleLink,
+        "generation_link" => EntryKind::GenerationLink,
         _ => return Err(CatalogError::Schema),
     };
     let file = match (&row.file_hash, row.file_size, &row.media_type) {
@@ -170,16 +171,21 @@ pub(crate) fn snapshot(row: &entry::Model) -> CatalogResult<Entry> {
         (None, None, None) => None,
         _ => return Err(CatalogError::Schema),
     };
+    // Generation directories keep a logical FileId across distinct native
+    // incarnations. Ordinary directories and both link kinds keep one identity.
+    let separate_incarnation =
+        kind == EntryKind::File || (kind == EntryKind::Directory && row.generation_id.is_some());
     if row.occurrence_id < 2
         || row.file_id < 2
         || row.native_incarnation < 2
-        || (kind != EntryKind::File && row.native_incarnation != row.file_id)
+        || (!separate_incarnation && row.native_incarnation != row.file_id)
         || row.parent < 2
         || row.revision < 0
         || row.content_revision.is_some_and(|revision| revision < 0)
         || (kind == EntryKind::File) != file.is_some()
         || (kind == EntryKind::File) != row.content_revision.is_some()
-        || (kind == EntryKind::CycleLink) != row.link_target.is_some()
+        || matches!(kind, EntryKind::CycleLink | EntryKind::GenerationLink)
+            != row.link_target.is_some()
     {
         return Err(CatalogError::Schema);
     }

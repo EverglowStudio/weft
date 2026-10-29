@@ -32,3 +32,6 @@ incremental = false
 [profile.test]
 debug = 0
 incremental = false
+
+[patch.crates-io]
+tracing-core = { path = "../../vendor/tracing-core" }

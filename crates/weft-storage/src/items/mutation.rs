@@ -61,11 +61,12 @@ async fn flush(
     key: &ItemSpaceKey,
     row: &mut space::Model,
     candidates: &mut Candidates,
+    next: i64,
 ) -> ItemResult<()> {
     // Canonical items first: a cross-shard Entry may point to an Item from this same batch.
     for kind in [ItemShardKind::Items, ItemShardKind::Entries] {
         for candidate in candidates.values_mut().filter(|c| c.kind == kind) {
-            projection::project(tx, key, row, candidate).await?;
+            projection::project(tx, key, row, candidate, next).await?;
         }
     }
     Ok(())
@@ -163,6 +164,8 @@ impl Store {
         if expected.as_ref().is_some_and(|v| v != &row.applied_version) {
             return Err(ItemError::StaleVersion);
         }
+        // Every intermediate flush belongs to this one applied operation.
+        let next = row.change_head.checked_add(1).ok_or(ItemError::Capacity)?;
         let base_version = crdt::decode_version(&row.applied_version)?;
         let peer = row.peer_id.parse().map_err(|_| ItemError::Schema)?;
         let batch_id = uuid::Uuid::new_v4().to_string();
@@ -460,7 +463,7 @@ impl Store {
                     }
                     // Order repair may have changed an existing candidate. Drain
                     // its projection before the append's isolated encoding trial.
-                    flush(tx, key, &mut row, &mut candidates).await?;
+                    flush(tx, key, &mut row, &mut candidates, next).await?;
                     let accepted = self
                         .allocate_shard(
                             tx,
@@ -700,11 +703,12 @@ impl Store {
                     }
                 }
             }
-            flush(tx, key, &mut row, &mut candidates).await?;
+            flush(tx, key, &mut row, &mut candidates, next).await?;
         }
         timed!(
             SchemaReconcile,
-            graph_schema::reconcile(tx, key, candidates.values().map(|c| &c.changes), true).await
+            graph_schema::reconcile(tx, key, candidates.values().map(|c| &c.changes), true, next)
+                .await
         )?;
         candidates.retain(|_, candidate| candidate.doc.oplog_vv() != candidate.base);
         if candidates.is_empty() {

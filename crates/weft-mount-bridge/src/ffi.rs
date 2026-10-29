@@ -19,6 +19,8 @@ use tokio::sync::{Mutex as AsyncMutex, Notify};
 mod completion;
 mod directory;
 mod items;
+#[cfg(test)]
+mod resource_tests;
 
 use completion::{FailureStage, ReplyFailures};
 
@@ -140,7 +142,13 @@ struct ItemIo {
     reclaimed: bool,
 }
 
+struct DirectoryCallback {
+    native_id: u64,
+    generation: String,
+}
+
 struct Enumeration {
+    generation: String,
     native_id: u64,
     verifier: u64,
     start: u64,
@@ -167,6 +175,7 @@ struct State {
     retired_snapshot_floor: u64,
     enumeration_sequence: u64,
     enumerations: VecDeque<Enumeration>,
+    directory_callbacks: BTreeMap<String, DirectoryCallback>,
     pending: usize,
     cleanup_pending: usize,
     stopping: bool,
@@ -365,11 +374,11 @@ impl MountBridge {
 
 /// Resource URLs carry only a numeric loopback origin plus explicit credentials
 /// and mount identity. Credentials never become Debug output or a request path.
-fn resource(value: &str) -> Result<(String, String, String)> {
+fn resource(value: &str, expected: &FileSystemType) -> Result<(String, String, String)> {
     let parsed =
         url::Url::parse(value).map_err(|_| MountError::invalid("invalid mount resource URL"))?;
     bound(
-        parsed.scheme() == "weftfs"
+        parsed.scheme() == expected.as_str()
             && parsed.username().is_empty()
             && parsed.password().is_none()
             && parsed.fragment().is_none()
@@ -411,8 +420,13 @@ fn resource(value: &str) -> Result<(String, String, String)> {
 #[uniffi::export]
 impl MountBridge {
     #[uniffi::constructor]
-    pub async fn connect(resource_url: String, process: ExtensionProcess) -> Result<Arc<Self>> {
-        let (origin, token, mount_id) = resource(&resource_url)?;
+    pub async fn connect(
+        resource_url: String,
+        filesystem_type: String,
+        process: ExtensionProcess,
+    ) -> Result<Arc<Self>> {
+        let expected = FileSystemType::parse(filesystem_type)?;
+        let (origin, token, mount_id) = resource(&resource_url, &expected)?;
         let client = MountClient::authenticated_loopback(&origin, &token)?;
         // Construction also belongs to Rust once accepted; an observer cannot
         // interrupt bootstrap halfway through registration of the real process.
@@ -491,6 +505,29 @@ impl MountBridge {
                     // DTOs (including dropped observers) no longer need a pin.
                     inner.release_unclaimed_retains();
                     let _ = inner.drain_retains().await;
+                    let directory_leases: Vec<_> = lock(&inner.state)
+                        .directory_callbacks
+                        .keys()
+                        .cloned()
+                        .collect();
+                    for lease_id in directory_leases {
+                        let result = inner
+                            .client
+                            .end_directory(EndDirectoryRequest {
+                                session: inner.session(),
+                                lease_id: lease_id.clone(),
+                            })
+                            .await;
+                        let mut state = lock(&inner.state);
+                        match result {
+                            Ok(()) => {
+                                state.directory_callbacks.remove(&lease_id);
+                            }
+                            Err(error) => state
+                                .reply_failure
+                                .record(FailureStage::BridgeCleanup, error),
+                        }
+                    }
                     let detached = inner.client.detach(inner.session()).await;
                     // Host failure must stay observable; do not close the only
                     // completion transport before successful host drain.

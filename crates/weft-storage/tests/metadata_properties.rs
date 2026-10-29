@@ -3,6 +3,8 @@
 
 mod item_support;
 
+mod item_query_support;
+use item_query_support::*;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
 use weft_storage::{Store, items::*};
@@ -181,10 +183,12 @@ async fn seed(store: &Store, name: &str) -> Fixture {
 fn query(scope: ItemQueryScope) -> ItemQuery {
     ItemQuery {
         scope,
-        filter: ItemFilter::default(),
-        edge_filter: ItemFilter::default(),
-        relations: vec![],
-        order: ItemQueryOrder::ScopeDefault,
+        predicate: ItemPredicate::And {
+            predicates: vec![ItemPredicate::Filter {
+                filter: ItemFilter::default(),
+            }],
+        },
+        order: vec![],
     }
 }
 
@@ -252,7 +256,7 @@ async fn assert_indexed_values(store: &Store, fixture: &Fixture, expected: &Proj
         parent: fixture.source.clone(),
         relation: PRIMARY_RELATION.into(),
     });
-    current.filter = ItemFilter {
+    *query_filter(&mut current) = ItemFilter {
         types: expected.target.summary.types.clone(),
         properties: vec![
             equals(
@@ -282,7 +286,7 @@ async fn assert_indexed_values(store: &Store, fixture: &Fixture, expected: &Proj
             equals(&["profile", "tags"], ItemScalar::String(last_tag(profile))),
         ],
     };
-    current.edge_filter = ItemFilter {
+    *query_edge_filter(&mut current) = ItemFilter {
         types: expected.primary.types.clone(),
         properties: vec![
             equals(
@@ -578,7 +582,7 @@ async fn sqlite_nested_item_and_edge_edits_are_watched_projected_and_transported
         raw_history(&right, &fixture.key).await
     );
     let mut stale_item = query(ItemQueryScope::All);
-    stale_item.filter.properties.push(equals(
+    query_filter(&mut stale_item).properties.push(equals(
         &["profile", "stats", "count"],
         ItemScalar::Unsigned(u64::MAX),
     ));
@@ -586,7 +590,7 @@ async fn sqlite_nested_item_and_edge_edits_are_watched_projected_and_transported
         parent: fixture.source.clone(),
         relation: PRIMARY_RELATION.into(),
     });
-    stale_edge.edge_filter.properties.push(equals(
+    query_edge_filter(&mut stale_edge).properties.push(equals(
         &["metadata", "stats", "count"],
         ItemScalar::Unsigned(u64::MAX),
     ));
@@ -698,13 +702,15 @@ async fn sqlite_concurrent_metadata_and_type_memberships_survive_reopen_and_raw_
         assert_indexed_values(store, &fixture, &expected).await;
         for obsolete in ["test:obsolete-a", "test:obsolete-b"] {
             let mut removed_item = query(ItemQueryScope::All);
-            removed_item.filter.types.push(obsolete.into());
+            query_filter(&mut removed_item).types.push(obsolete.into());
             assert!(rows(store, &fixture.key, &removed_item).await.is_empty());
             let mut removed_edge = query(ItemQueryScope::Children {
                 parent: fixture.source.clone(),
                 relation: PRIMARY_RELATION.into(),
             });
-            removed_edge.edge_filter.types.push(obsolete.into());
+            query_edge_filter(&mut removed_edge)
+                .types
+                .push(obsolete.into());
             assert!(rows(store, &fixture.key, &removed_edge).await.is_empty());
         }
     }

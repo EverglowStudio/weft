@@ -92,8 +92,14 @@ impl Fixture {
             .unwrap();
         let alias = mount
             .lookup(wire::LookupRequest {
-                session: info.session.clone(),
-                parent: 2,
+                target: wire::ItemRequest {
+                    session: info.session.clone(),
+                    item: wire::ItemIdentity {
+                        occurrence_id: 2,
+                        file_id: 2,
+                    },
+                    native_incarnation: 2,
+                },
                 name: "alias.bin".into(),
             })
             .await
@@ -347,8 +353,14 @@ async fn remote_alias_replacement_keeps_fixed_reader_and_old_native_snapshot() {
         let fresh = f
             .mount
             .lookup(wire::LookupRequest {
-                session: f.session.clone(),
-                parent: 2,
+                target: wire::ItemRequest {
+                    session: f.session.clone(),
+                    item: wire::ItemIdentity {
+                        occurrence_id: 2,
+                        file_id: 2,
+                    },
+                    native_incarnation: 2,
+                },
                 name: name.into(),
             })
             .await
@@ -498,8 +510,14 @@ async fn exact_reclaim_cannot_release_another_incarnation_or_its_open_reader() {
     let newer = f
         .mount
         .lookup(wire::LookupRequest {
-            session: f.session.clone(),
-            parent: 2,
+            target: wire::ItemRequest {
+                session: f.session.clone(),
+                item: wire::ItemIdentity {
+                    occurrence_id: 2,
+                    file_id: 2,
+                },
+                native_incarnation: 2,
+            },
             name: "first.bin".into(),
         })
         .await

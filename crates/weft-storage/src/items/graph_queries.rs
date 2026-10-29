@@ -1,10 +1,17 @@
 //! SQL metadata queries. Every predicate is applied before the keyset limit.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod eligible_tests;
 mod filters;
 mod normalize;
 mod ordering;
+pub(super) mod predicates;
 mod relations;
 
-use super::{crdt, graph_index, graph_schema, queries, *};
+use super::{
+    crdt, graph_index, graph_schema, queries,
+    query_source::{QuerySource, QueryTable},
+    *,
+};
 use crate::{Store, repository::db};
 use sea_orm::{
     AccessMode, ConnectionTrait, DatabaseTransaction, DbBackend, IsolationLevel, Statement,
@@ -20,42 +27,241 @@ fn col(table: &str, column: &str) -> Expr {
     Expr::col((Alias::new(table), Alias::new(column)))
 }
 
+// Date paths reuse the canonical predicate compiler. Keep these small adapters
+// here so the compiler's implementation remains private to graph queries.
+pub(super) fn date_item_predicate(
+    input: &QuerySource,
+    value: &ItemPredicate,
+    key: &ItemSpaceKey,
+    owner: &str,
+) -> ItemResult<Cond> {
+    predicates::item(input, value, key, owner, None, 0, None)
+}
+
+pub(super) fn date_edge_predicate(
+    input: &QuerySource,
+    value: &ItemEdgePredicate,
+    owner: &str,
+) -> ItemResult<Cond> {
+    predicates::edge(input, value, owner)
+}
+
+/// Date members order their final Item relation with this same keyset engine.
+pub(super) fn date_order_query(order: &[ItemQueryOrder]) -> ItemResult<ItemQuery> {
+    if order.len() > 4 {
+        return Err(ItemError::InvalidPage);
+    }
+    ItemQuery {
+        scope: ItemQueryScope::All,
+        predicate: ItemPredicate::default(),
+        order: order.to_vec(),
+    }
+    .normalized()
+}
+
+pub(super) struct DateOrdering {
+    query: ItemQuery,
+    binding: String,
+    cursor: Option<ordering::Cursor>,
+}
+
+impl DateOrdering {
+    pub fn new(query: ItemQuery, binding: String, after: &str) -> ItemResult<Self> {
+        let cursor = ordering::decode(after, &binding, &query)?;
+        Ok(Self {
+            query,
+            binding,
+            cursor,
+        })
+    }
+
+    pub fn apply(
+        &self,
+        input: &QuerySource,
+        select: &mut SelectStatement,
+        backend: DbBackend,
+    ) -> ItemResult<()> {
+        ordering::apply(
+            input,
+            select,
+            &self.query,
+            backend,
+            self.cursor.as_ref(),
+            false,
+        )
+    }
+
+    pub fn encode(&self, row: &sea_orm::QueryResult, item: &ItemSummary) -> ItemResult<String> {
+        ordering::encode(
+            &self.binding,
+            &self.query,
+            row,
+            &ItemEntry {
+                item: item.clone(),
+                edge: None,
+            },
+        )
+    }
+}
+
 struct Prepared {
     select: SelectStatement,
     query: ItemQuery,
     binding: String,
     has_edge: bool,
+    prefix_proof: Option<bool>,
+    prefix_rows: Option<Vec<sea_orm::QueryResult>>,
+}
+
+enum QueryMode {
+    Page,
+    Explain,
+}
+
+#[derive(Default)]
+struct CandidatePlan<'a> {
+    filter: Option<filters::Candidate<'a>>,
+    relation: Option<&'a ItemRelationFilter>,
+    reverse_reachable: bool,
+}
+
+fn candidate_plan(query: &ItemQuery) -> CandidatePlan<'_> {
+    if matches!(
+        query.scope,
+        ItemQueryScope::Children { .. } | ItemQueryScope::Parents { .. }
+    ) {
+        return CandidatePlan::default();
+    }
+    let filter = filters::candidate(&query.predicate, &query.order);
+    let relation = if filter.is_none()
+        && matches!(
+            query.order.first(),
+            Some(ItemQueryOrder::Time { .. } | ItemQueryOrder::Shuffle { .. })
+        ) {
+        relations::candidate(&query.predicate)
+    } else {
+        None
+    };
+    CandidatePlan {
+        filter,
+        relation,
+        reverse_reachable: false,
+    }
 }
 
 fn prepare_query(
+    input: &QuerySource,
+    point: &ItemReadPoint,
     backend: DbBackend,
     key: &ItemSpaceKey,
     query: &ItemQuery,
     after: &str,
     limit: u32,
+    plan: &CandidatePlan<'_>,
 ) -> ItemResult<Prepared> {
     crdt::validate_key(key)?;
     if !(1..=MAX_ITEM_PAGE).contains(&limit) {
         return Err(ItemError::InvalidPage);
     }
-    let query = normalize::query(query)?;
-    let binding = normalize::fingerprint(key, &query)?;
+    // The shared async planner normalizes once before selecting any candidate.
+    let binding = queries::read_point_binding(point, &normalize::fingerprint(key, query)?)?;
     let cursor = ordering::decode(after, &binding, &query)?;
     let has_edge = matches!(
         &query.scope,
         ItemQueryScope::Children { .. } | ItemQueryScope::Parents { .. }
     );
-    let mut select = queries::select_query(key, &query.scope, limit);
-    // Ordered queries retain their own driving projection. ID-order queries
-    // may stream an exact, deduplicated equality/type index candidate instead.
-    let candidate = (!has_edge && query.order == ItemQueryOrder::ScopeDefault).then_some(key);
-    let has_candidate = filters::apply_filter(&mut select, &query.filter, "item", "i", candidate)?;
-    if has_edge {
-        filters::apply_filter(&mut select, &query.edge_filter, "edge", "e", None)?;
+    let mut select = queries::select_query(input, key, &query.scope, limit);
+    let has_candidate = apply_matching(input, &mut select, key, query, has_edge, plan)?;
+    ordering::apply(
+        input,
+        &mut select,
+        &query,
+        backend,
+        cursor.as_ref(),
+        has_candidate,
+    )?;
+    require_bindings(backend, &select)?;
+    Ok(Prepared {
+        select,
+        query: query.clone(),
+        binding,
+        has_edge,
+        prefix_proof: None,
+        prefix_rows: None,
+    })
+}
+
+fn apply_matching(
+    input: &QuerySource,
+    select: &mut SelectStatement,
+    key: &ItemSpaceKey,
+    query: &ItemQuery,
+    has_edge: bool,
+    plan: &CandidatePlan<'_>,
+) -> ItemResult<bool> {
+    let candidate = plan.filter;
+    if let Some(filter) = candidate {
+        filters::apply_candidate(input, select, filter, key)?;
     }
-    relations::reachable(&mut select, key, &query.scope);
-    relations::filters(&mut select, &query.relations)?;
-    ordering::apply(&mut select, &query, backend, cursor.as_ref(), has_candidate)?;
+    let has_candidate = candidate.is_some();
+    if let Some(relation) = plan.relation {
+        relations::apply_candidate(input, select, key, relation)?;
+    }
+    relations::apply_reachable(input, select, key, &query.scope, plan.reverse_reachable);
+    select.cond_where(predicates::item(
+        input,
+        &query.predicate,
+        key,
+        "i",
+        has_edge.then_some("e"),
+        0,
+        candidate.map(|candidate| candidate.filter),
+    )?);
+    Ok(has_candidate)
+}
+
+/// Build a unique Item-ID relation for SQL CTEs/subqueries. Validate the public
+/// query, then ignore its order: no order, cursor, limit, offset or time join is
+/// emitted. Children/Parents are assertion units and are explicitly rejected;
+/// use their Scope predicate membership in a node scope when that is intended.
+///
+/// Uniqueness follows from one live Item row, unique equality/type candidates,
+/// and EXISTS/IN predicates. No IDs are materialized in Rust. The caller must
+/// admit value indexes and execute its enclosing SELECT in the same snapshot:
+/// normalize the query, clear its order, and pass that matching-only query to
+/// graph_schema::require_value_indexes_at. Also admit the enclosing query's own
+/// indexed paths and call require_bindings after adding its expressions.
+pub(super) fn eligible_item_select(
+    input: &QuerySource,
+    key: &ItemSpaceKey,
+    query: &ItemQuery,
+) -> ItemResult<SelectStatement> {
+    crdt::validate_key(key)?;
+    let mut query = normalize::query(query)?;
+    if matches!(
+        query.scope,
+        ItemQueryScope::Children { .. } | ItemQueryScope::Parents { .. }
+    ) {
+        return Err(ItemError::InvalidPage);
+    }
+    query.order.clear();
+    let mut select = queries::scope_query(input, key, &query.scope);
+    apply_matching(
+        input,
+        &mut select,
+        key,
+        &query,
+        false,
+        &candidate_plan(&query),
+    )?;
+    select
+        .clear_order_by()
+        .column((Alias::new("i"), Alias::new("item_id")));
+    Ok(select)
+}
+
+/// Check the final composed SQL, including enclosing group/order/page clauses.
+pub(super) fn require_bindings(backend: DbBackend, select: &SelectStatement) -> ItemResult<()> {
     // Count the actual backend parameters after every recursive/filter/order/
     // resume expression is present, including repeated expression parameters.
     let (_, values) = match backend {
@@ -66,16 +272,145 @@ fn prepare_query(
     if values.0.len() > normalize::MAX_BINDINGS {
         return Err(ItemError::InvalidPage);
     }
-    Ok(Prepared {
-        select,
-        query,
-        binding,
-        has_edge,
-    })
+    Ok(())
+}
+
+impl ItemQuery {
+    /// Validate raw budgets and return canonical matching/order serialization.
+    /// Storage still admits indexed paths in the same transaction as execution.
+    pub fn normalized(&self) -> ItemResult<Self> {
+        normalize::query(self)
+    }
 }
 
 impl Store {
-    async fn item_query_snapshot(&self) -> ItemResult<DatabaseTransaction> {
+    async fn item_query_prepared(
+        &self,
+        key: &ItemSpaceKey,
+        point: &ItemReadPoint,
+        query: &ItemQuery,
+        after: &str,
+        limit: u32,
+        mode: QueryMode,
+    ) -> ItemResult<(DatabaseTransaction, Prepared)> {
+        let backend = self.connection.get_database_backend();
+        let query = normalize::query(query)?;
+        let tx = self.item_query_snapshot().await?;
+        let prepared = async {
+            let input = QuerySource::resolve(&tx, key, point).await?;
+            let mut plan = candidate_plan(&query);
+            let mut prepared =
+                prepare_query(&input, point, backend, key, &query, after, limit, &plan)?;
+            graph_schema::require_value_indexes_at(&tx, key, &query, &input).await?;
+            let mut replan = false;
+            let probe = !prepared.has_edge
+                && (matches!(query.order.first(), Some(ItemQueryOrder::Title { .. }))
+                    || matches!(query.scope, ItemQueryScope::Reachable { .. }));
+            if probe {
+                if let Some(candidate) = filters::equality_candidate(&query.predicate) {
+                    if filters::small_equality(&input, &tx, key, candidate).await? {
+                        plan.filter = Some(candidate);
+                        plan.relation = None;
+                        plan.reverse_reachable = true;
+                        replan = true;
+                    }
+                }
+            }
+            if let Some(candidate) = plan.relation {
+                if relations::small_candidate(&input, &tx, key, candidate).await? {
+                    plan.reverse_reachable =
+                        matches!(query.scope, ItemQueryScope::Reachable { .. });
+                    replan = plan.reverse_reachable;
+                } else {
+                    // A hot target otherwise builds a large IN set, then repeats
+                    // the same evidence as a residual. Keep forward scope and the
+                    // full predicate, without constructing that extra candidate set.
+                    plan.relation = None;
+                    replan = true;
+                }
+            }
+            if replan {
+                prepared = prepare_query(&input, point, backend, key, &query, after, limit, &plan)?;
+            }
+            if plan.filter.is_none()
+                && plan.relation.is_none()
+                && matches!(query.scope, ItemQueryScope::Reachable { .. })
+            {
+                let cursor = ordering::decode(after, &prepared.binding, &query)?;
+                if let Some(mut select) =
+                    ordering::prefix_select(&input, key, &query, cursor.as_ref(), limit)?
+                {
+                    apply_matching(
+                        &input,
+                        &mut select,
+                        key,
+                        &query,
+                        false,
+                        &CandidatePlan {
+                            reverse_reachable: true,
+                            ..CandidatePlan::default()
+                        },
+                    )?;
+                    let mut matched = select.clone();
+                    matched
+                        .clear_selects()
+                        .clear_order_by()
+                        .expr(Expr::Constant(1_i32.into()));
+                    // Both caps stay in SQL: 4096 ordered candidates and at
+                    // most limit+1 full matches. Only those listing rows may
+                    // leave SQL for reuse by the page.
+                    let proof = Query::select()
+                        .expr_as(Expr::val(1).count(), Alias::new("matches"))
+                        .from_subquery(matched, Alias::new("prefix_matches"))
+                        .to_owned();
+                    match require_bindings(backend, &select)
+                        .and_then(|()| require_bindings(backend, &proof))
+                    {
+                        Ok(()) => {
+                            let sufficient = match mode {
+                                QueryMode::Page => {
+                                    // The complete ordered SELECT is also its
+                                    // same-snapshot proof. Retain only a full
+                                    // limit+1 page; an insufficient prefix is
+                                    // discarded before the canonical query.
+                                    let rows = db!(tx.query_all(&select))?;
+                                    let sufficient = rows.len() == limit as usize + 1;
+                                    if sufficient {
+                                        prepared.prefix_rows = Some(rows);
+                                    }
+                                    sufficient
+                                }
+                                QueryMode::Explain => {
+                                    let row =
+                                        db!(tx.query_one(&proof))?.ok_or(ItemError::Schema)?;
+                                    row.try_get::<i64>("", "matches")? == i64::from(limit) + 1
+                                }
+                            };
+                            prepared.prefix_proof = Some(sufficient);
+                            if sufficient {
+                                prepared.select = select;
+                            }
+                        }
+                        // Extra prefix conditions must not reject a query
+                        // already admitted by the complete canonical plan.
+                        Err(ItemError::InvalidPage) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            Ok(prepared)
+        }
+        .await;
+        match prepared {
+            Ok(prepared) => Ok((tx, prepared)),
+            Err(error) => {
+                db!(tx.rollback())?;
+                Err(error)
+            }
+        }
+    }
+
+    pub(in crate::items) async fn item_query_snapshot(&self) -> ItemResult<DatabaseTransaction> {
         // PostgreSQL needs repeatable-read to bind declaration admission to the
         // query snapshot. SQLite's deferred read transaction already does this,
         // including the synchronous OPFS driver; it never acquires a write lock.
@@ -100,42 +435,57 @@ impl Store {
         after: &str,
         limit: u32,
     ) -> ItemResult<ItemList> {
-        let prepared = prepare_query(
-            self.connection.get_database_backend(),
-            key,
-            query,
-            after,
-            limit,
-        )?;
-        let tx = self.item_query_snapshot().await?;
-        graph_schema::require_value_indexes(&tx, key, &prepared.query).await?;
-        let mut rows = db!(tx.query_all(&prepared.select))?;
-        db!(tx.commit())?;
-        let has_more = rows.len() > limit as usize;
-        rows.truncate(limit as usize);
-        let mut through = after.to_owned();
-        let mut entries = Vec::with_capacity(rows.len());
-        for row in rows {
-            let entry = ItemEntry {
-                item: queries::summary(&row)?,
-                edge: if prepared.has_edge {
-                    Some(queries::edge_value(&row)?)
-                } else {
-                    None
-                },
+        self.item_query_at(key, &ItemReadPoint::Current, query, after, limit)
+            .await
+    }
+
+    pub async fn item_query_at(
+        &self,
+        key: &ItemSpaceKey,
+        point: &ItemReadPoint,
+        query: &ItemQuery,
+        after: &str,
+        limit: u32,
+    ) -> ItemResult<ItemList> {
+        let (tx, prepared) = self
+            .item_query_prepared(key, point, query, after, limit, QueryMode::Page)
+            .await?;
+        let result = async {
+            let mut rows = match prepared.prefix_rows {
+                Some(rows) => rows,
+                None => db!(tx.query_all(&prepared.select))?,
             };
-            through = ordering::encode(&prepared.binding, &prepared.query, &row, &entry)?;
-            entries.push(entry);
+            let has_more = rows.len() > limit as usize;
+            rows.truncate(limit as usize);
+            let mut through = after.to_owned();
+            let mut entries = Vec::with_capacity(rows.len());
+            for row in rows {
+                let entry = ItemEntry {
+                    item: queries::summary(&row)?,
+                    edge: if prepared.has_edge {
+                        Some(queries::edge_value(&row)?)
+                    } else {
+                        None
+                    },
+                };
+                through = ordering::encode(&prepared.binding, &prepared.query, &row, &entry)?;
+                entries.push(entry);
+            }
+            Ok(ItemList {
+                entries,
+                through,
+                has_more,
+            })
         }
-        Ok(ItemList {
-            entries,
-            through,
-            has_more,
-        })
+        .await;
+        queries::finish_read(tx, result).await
     }
 
     /// Explain the same admitted query and snapshot contract as item_query.
-    /// This only plans (never ANALYZE) and logs neither SQL nor parameters.
+    /// Uses a scalar COUNT for prefix sufficiency instead of fetching the page,
+    /// then explains the same selected SELECT (never ANALYZE). An ordered-prefix
+    /// decision is labelled separately from backend plan rows. Logs neither SQL
+    /// nor parameters.
     pub async fn item_query_explain(
         &self,
         key: &ItemSpaceKey,
@@ -143,21 +493,44 @@ impl Store {
         after: &str,
         limit: u32,
     ) -> ItemResult<Vec<String>> {
+        self.item_query_explain_at(key, &ItemReadPoint::Current, query, after, limit)
+            .await
+    }
+
+    pub async fn item_query_explain_at(
+        &self,
+        key: &ItemSpaceKey,
+        point: &ItemReadPoint,
+        query: &ItemQuery,
+        after: &str,
+        limit: u32,
+    ) -> ItemResult<Vec<String>> {
         let backend = self.connection.get_database_backend();
-        let prepared = prepare_query(backend, key, query, after, limit)?;
-        let explain = ExplainStatement::new().statement(prepared.select);
-        let ((sql, values), column) = match backend {
-            DbBackend::Sqlite => (explain.query_plan().build(SqliteQueryBuilder), "detail"),
-            DbBackend::Postgres => (explain.build(PostgresQueryBuilder), "QUERY PLAN"),
-            _ => return Err(ItemError::Schema),
-        };
-        let tx = self.item_query_snapshot().await?;
-        graph_schema::require_value_indexes(&tx, key, &prepared.query).await?;
-        let statement = Statement::from_sql_and_values(backend, sql, values.0);
-        let rows = db!(tx.query_all_raw(statement))?;
-        db!(tx.commit())?;
-        rows.into_iter()
-            .map(|row| row.try_get("", column).map_err(ItemError::from))
-            .collect()
+        let (tx, prepared) = self
+            .item_query_prepared(key, point, query, after, limit, QueryMode::Explain)
+            .await?;
+        let result = async {
+            let explain = ExplainStatement::new().statement(prepared.select);
+            let ((sql, values), column) = match backend {
+                DbBackend::Sqlite => (explain.query_plan().build(SqliteQueryBuilder), "detail"),
+                DbBackend::Postgres => (explain.build(PostgresQueryBuilder), "QUERY PLAN"),
+                _ => return Err(ItemError::Schema),
+            };
+            let statement = Statement::from_sql_and_values(backend, sql, values.0);
+            let rows = db!(tx.query_all_raw(statement))?;
+            let mut plan: Vec<String> = rows.into_iter()
+                .map(|row| row.try_get("", column).map_err(ItemError::from))
+                .collect::<ItemResult<_>>()?;
+            if let Some(sufficient) = prepared.prefix_proof {
+                plan.insert(0, if sufficient {
+                    "WEFT PLAN: ordered prefix selected by same-snapshot SQL proof; prefix row cap 4096 is not a scan bound"
+                } else {
+                    "WEFT PLAN: ordered prefix insufficient; complete canonical plan retained"
+                }.to_owned());
+            }
+            Ok(plan)
+        }
+        .await;
+        queries::finish_read(tx, result).await
     }
 }

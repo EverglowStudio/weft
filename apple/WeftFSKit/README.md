@@ -3,6 +3,16 @@
 Production macOS 27 source for `studio.everglow.weft.fskit` and the embedded
 `studio.everglow.weft.fskit.fs` extension. The system file-system type and URL
 scheme are `weftfs`. The containing app is **Weft Files**.
+The packaging tool can explicitly select the isolated **Weft VQ3 Gate** test
+identity, `studio.everglow.weft.p04.gate` / `.fs`, output `WeftVQ3Gate.app`, and
+type/scheme `weftvq3`. It renders output plists from these same templates; the
+old experiment package/container and daily production installation are preserved.
+`bundle.json.identity` controls both packaging and profile/signing checks.
+The host displays its package name. The extension reads `FSFileSystemType` from
+its own Info.plist, requires matching `FSShortName` and `FSSupportedSchemes`, and
+passes that type to the generated Rust `connect` constructor and volume statfs.
+Rust validates the expected type and resource scheme before connecting. Missing
+or inconsistent package configuration has no `weftfs` fallback.
 
 The adapter imports **WeftMountBridge**, generated from the actual
 `crates/weft-mount-bridge` UniFFI metadata by the generator in the same Weft
@@ -17,6 +27,15 @@ and `XattrHandler` protocols. The containing app uses the public
 central commands are in [tools/fskit](../../tools/fskit/README.md).
 
 ## Native lifetime and ordering
+
+The frozen-generation candidate maps both CycleLink and GenerationLink to the
+SDK symlink type; the public generation boundary therefore reports a link under
+lstat/d_type while ordinary path traversal follows it into a directory. Each
+enumeration handler obtains a Rust directory callback lease, packs bounded pages,
+and ends the lease before returning. Swift stores no generation history. Every
+new callback, including partial-page replay, checks the activation in Rust;
+cross-generation cookies fail InvalidDirectoryCookie. This source requires newly
+generated bindings and a matching host; actual OS capability testing is pending.
 
 `WeftItems` holds only native objects indexed by Rust-allocated native ID. Every
 item-returning delivery first calls `retainItem`; Rust deduplicates the exact

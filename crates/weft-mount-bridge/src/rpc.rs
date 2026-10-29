@@ -44,6 +44,8 @@ pub fn register(
         "Lookup",
         "Get",
         "Page",
+        "BeginDirectory",
+        "EndDirectory",
         "Readlink",
         "SetAttributes",
         "GetXattr",
@@ -111,6 +113,18 @@ impl p::MountService for Rpc {
     unary!(lookup, LookupRequest, LookupRequest, SnapshotReply);
     unary!(get, ItemRequest, ItemRequest, SnapshotReply);
     unary!(page, PageRequest, PageRequest, PageReply);
+    unary!(
+        begin_directory,
+        BeginDirectoryRequest,
+        BeginDirectoryRequest,
+        DirectoryLeaseReply
+    );
+    unary!(
+        end_directory,
+        EndDirectoryRequest,
+        EndDirectoryRequest,
+        UnitReply
+    );
     unary!(readlink, ItemRequest, ItemRequest, StringReply);
     unary!(
         set_attributes,

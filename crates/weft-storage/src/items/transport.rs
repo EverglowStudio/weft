@@ -469,12 +469,22 @@ impl Store {
                 return Ok(vec![]);
             }
         }
+        // Recovery may apply multiple operations in one transaction; each uses
+        // the head advanced by the preceding successful operation.
+        let next = row.change_head.checked_add(1).ok_or(ItemError::Capacity)?;
         for kind in [ItemShardKind::Items, ItemShardKind::Entries] {
             for c in candidates.values_mut().filter(|c| c.kind == kind) {
-                projection::project(tx, key, row, c).await?;
+                projection::project(tx, key, row, c, next).await?;
             }
         }
-        graph_schema::reconcile(tx, key, candidates.values().map(|c| &c.changes), false).await?;
+        graph_schema::reconcile(
+            tx,
+            key,
+            candidates.values().map(|c| &c.changes),
+            false,
+            next,
+        )
+        .await?;
         self.item_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())

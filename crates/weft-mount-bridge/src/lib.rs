@@ -10,6 +10,8 @@ pub mod proto {
 pub use proto::weft::mount::v1 as api;
 mod types;
 pub use types::*;
+mod filesystem_type;
+pub use filesystem_type::FileSystemType;
 mod client;
 pub mod rpc;
 mod wire;

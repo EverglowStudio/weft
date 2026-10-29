@@ -101,6 +101,8 @@ impl Fixture {
             .await
             .unwrap();
         let options = MountOptions {
+            filesystem_type: weft_mount_bridge::FileSystemType::parse("weftfs".into()).unwrap(),
+            derived_namespace: None,
             catalog: MountConfig {
                 mount_id: id(),
                 space,

@@ -61,7 +61,7 @@ final class WeftItems: @unchecked Sendable {
         switch snapshot.entry.kind {
         case .file: attributes.type = .file
         case .directory: attributes.type = .directory
-        case .cycleLink: attributes.type = .symlink
+        case .cycleLink, .generationLink: attributes.type = .symlink
         }
         guard let links = UInt32(exactly: source.linkCount) else { throw fsError(EOVERFLOW) }
         attributes.mode = source.mode

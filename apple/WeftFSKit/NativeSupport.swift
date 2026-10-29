@@ -40,7 +40,9 @@ func nativeError(_ error: Error) -> Error {
         case .unsupported: number = ENOTSUP
         case .nameTooLong: number = ENAMETOOLONG
         case .invalidDirectoryCookie:
-            return NSError(domain: FSKitErrorDomain, code: FSError.Code.invalidDirectoryCookie.rawValue)
+            // FSVolume enumeration specifies the POSIX domain with this FSKit
+            // code. Preserve the typed stale-cookie result at the OS boundary.
+            return NSError(domain: NSPOSIXErrorDomain, code: FSError.Code.invalidDirectoryCookie.rawValue)
         }
         return fsError(number)
     }

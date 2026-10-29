@@ -6,7 +6,7 @@ use sea_orm::{
     sea_query::{Alias, ColumnDef, Expr, ExprTrait, Func, Index, Query, Table},
 };
 
-pub(super) const SCHEMA_VERSION: i32 = 9;
+pub(super) const SCHEMA_VERSION: i32 = 10;
 
 pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
     let mut tables = Query::select();
@@ -240,6 +240,7 @@ pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
     }
     super::graph_index::create_schema(tx).await?;
     super::graph_schema::create_schema(tx).await?;
+    super::retained_inputs::create_schema(tx).await?;
     Ok(())
 }
 
@@ -276,5 +277,6 @@ pub async fn validate_schema(conn: &impl ConnectionTrait) -> ItemResult<()> {
     {
         return Err(ItemError::Schema);
     }
+    super::retained_inputs::validate_schema(conn).await?;
     Ok(())
 }

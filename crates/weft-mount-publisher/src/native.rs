@@ -107,7 +107,14 @@ impl Directory {
                 }
                 let target = std::str::from_utf8(&buffer[..length])
                     .map_err(|_| Error::ReconciliationRequired)?;
-                (EntryKind::CycleLink, Some(target.to_owned()))
+                (
+                    if weft_mount_catalog::generation_target(target).is_some() {
+                        EntryKind::GenerationLink
+                    } else {
+                        EntryKind::CycleLink
+                    },
+                    Some(target.to_owned()),
+                )
             }
             _ => return Err(Error::ReconciliationRequired),
         };
@@ -151,6 +158,20 @@ impl Directory {
                     return Err(Error::Invalid("a directory cannot have a link target"));
                 }
                 fs::mkdirat(&*self.file, component, Mode::from_raw_mode(0o755))?;
+            }
+            EntryKind::GenerationLink => {
+                let target =
+                    link_target.ok_or(Error::Invalid("a generation link needs a target"))?;
+                if weft_mount_catalog::generation_target(target).is_none() {
+                    return Err(Error::Invalid("invalid generation root component"));
+                }
+                // Preparation is checked by the catalog. Here verify the target
+                // really is a directory on this mounted device before symlinkat.
+                let root = self.observe(target)?.ok_or(Error::ReconciliationRequired)?;
+                if root.kind != EntryKind::Directory {
+                    return Err(Error::ReconciliationRequired);
+                }
+                fs::symlinkat(target, &*self.file, component)?;
             }
             EntryKind::CycleLink => {
                 let target = link_target.ok_or(Error::Invalid("a cycle link needs a target"))?;

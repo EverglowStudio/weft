@@ -15,6 +15,21 @@ Historical mount publisher/module and graph reports remain separate evidence.
 
 ## Public entry points
 
+The source candidate also exposes `publish_generation(GenerationSwitch)` on the
+same owned syscall queue. It creates a typed link to an already prepared immutable
+root, then performs exactly one rename-over of the public boundary. The previous
+boundary remains installed until that rename; this path never parks it. The
+existing exact ticket, Begin, native reply and Complete protocol remains the
+authority. A durable generation header records the issued callback, actual
+syscall start/return, callback drain and settlement. Recovery verifies and settles
+an installed link forward. Dropping the returned Task observer does not cancel
+accepted work. Both explicit frozen roots and retained lazy roots use this same
+publication path. For a lazy root, catalog settlement also changes its durable
+owner state to Current and the previous owner to Retiring; host callback leases
+govern release. The publisher neither runs product queries nor preloads members.
+It does not replace OS publication with a database pointer. Actual FSKit and
+large-scale derived-view results remain separate verification requirements.
+
 `Publisher::open(Arc<Owner>, MountConfig)` validates the initialized catalog and
 binds the existing graph root. It neither initializes schema nor mounts anything.
 Accepted initialization remains owned if the caller drops its future.

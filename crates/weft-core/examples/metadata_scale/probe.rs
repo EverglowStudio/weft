@@ -75,7 +75,7 @@ fn relation(
             })
             .collect::<Result<_>>()?,
         mode,
-        edge_filter: evidence(authored),
+        edge_predicate: evidence(authored).into(),
     })
 }
 
@@ -84,7 +84,7 @@ fn case(
     name: &'static str,
     scope: Scope,
     selection: Selection,
-    order: ItemQueryOrder,
+    order: Vec<ItemQueryOrder>,
     full: bool,
 ) -> Result<Case> {
     let node_scope = match scope {
@@ -189,9 +189,15 @@ fn case(
         full,
         query: ItemQuery {
             scope: node_scope,
-            filter,
-            edge_filter: ItemFilter::default(),
-            relations,
+            predicate: {
+                let mut predicates = vec![ItemPredicate::Filter { filter }];
+                predicates.extend(
+                    relations
+                        .into_iter()
+                        .map(|filter| ItemPredicate::Relation { filter }),
+                );
+                ItemPredicate::And { predicates }
+            },
             order,
         },
     })
@@ -204,10 +210,12 @@ pub(super) fn cases(fixture: &mut Fixture) -> Result<Vec<Case>> {
         hops: None,
         include_self: false,
     };
-    let title = |direction| ItemQueryOrder::Title { direction };
-    let time = |direction| ItemQueryOrder::Time {
-        path: vec!["published".into()],
-        direction,
+    let title = |direction| vec![ItemQueryOrder::Title { direction }];
+    let time = |direction| {
+        vec![ItemQueryOrder::Time {
+            path: vec!["published".into()],
+            direction,
+        }]
     };
     let mut cases = vec![
         case(
@@ -215,7 +223,7 @@ pub(super) fn cases(fixture: &mut Fixture) -> Result<Vec<Case>> {
             "all",
             Scope::All,
             Selection::Business,
-            ItemQueryOrder::ScopeDefault,
+            vec![],
             true,
         )?,
         case(
@@ -223,7 +231,7 @@ pub(super) fn cases(fixture: &mut Fixture) -> Result<Vec<Case>> {
             "unique_property",
             Scope::All,
             Selection::Unique(midpoint),
-            ItemQueryOrder::ScopeDefault,
+            vec![],
             true,
         )?,
         case(
@@ -267,7 +275,7 @@ pub(super) fn cases(fixture: &mut Fixture) -> Result<Vec<Case>> {
             "cycle_subtree",
             descendants(48),
             Selection::Unique(WORK_START + 8),
-            ItemQueryOrder::ScopeDefault,
+            vec![],
             true,
         )?,
         case(
@@ -291,7 +299,7 @@ pub(super) fn cases(fixture: &mut Fixture) -> Result<Vec<Case>> {
             "sparse_tag_shuffle",
             Scope::All,
             Selection::SparseTag,
-            ItemQueryOrder::Shuffle { seed: 42 },
+            vec![ItemQueryOrder::Shuffle { seed: 42 }],
             false,
         )?,
         case(
@@ -315,7 +323,7 @@ pub(super) fn cases(fixture: &mut Fixture) -> Result<Vec<Case>> {
             "author_tags_shuffle",
             descendants(LARGE),
             Selection::AuthorTags,
-            ItemQueryOrder::Shuffle { seed: 42 },
+            vec![ItemQueryOrder::Shuffle { seed: 42 }],
             false,
         )?,
         case(
@@ -412,14 +420,7 @@ pub(super) fn cases(fixture: &mut Fixture) -> Result<Vec<Case>> {
             Selection::Business,
         ),
     ] {
-        cases.push(case(
-            fixture,
-            name,
-            scope,
-            selection,
-            ItemQueryOrder::ScopeDefault,
-            true,
-        )?);
+        cases.push(case(fixture, name, scope, selection, vec![], true)?);
     }
     for (name, root, order, full) in [
         (
@@ -444,13 +445,13 @@ pub(super) fn cases(fixture: &mut Fixture) -> Result<Vec<Case>> {
         (
             "small_shuffle_zero",
             SMALL,
-            ItemQueryOrder::Shuffle { seed: 0 },
+            vec![ItemQueryOrder::Shuffle { seed: 0 }],
             true,
         ),
         (
             "small_shuffle_max",
             SMALL,
-            ItemQueryOrder::Shuffle { seed: u64::MAX },
+            vec![ItemQueryOrder::Shuffle { seed: u64::MAX }],
             true,
         ),
         (
@@ -475,13 +476,13 @@ pub(super) fn cases(fixture: &mut Fixture) -> Result<Vec<Case>> {
         (
             "large_shuffle_zero",
             LARGE,
-            ItemQueryOrder::Shuffle { seed: 0 },
+            vec![ItemQueryOrder::Shuffle { seed: 0 }],
             false,
         ),
         (
             "large_shuffle_max",
             LARGE,
-            ItemQueryOrder::Shuffle { seed: u64::MAX },
+            vec![ItemQueryOrder::Shuffle { seed: u64::MAX }],
             false,
         ),
     ] {
@@ -640,9 +641,9 @@ async fn reject_changed_cursors(store: &Store, fixture: &mut Fixture) -> Result<
         "cursor",
         Scope::All,
         Selection::Work,
-        ItemQueryOrder::Title {
+        vec![ItemQueryOrder::Title {
             direction: ItemSortDirection::Asc,
-        },
+        }],
         false,
     )?;
     let first = store.item_query(&space(), &original.query, "", 1).await?;
@@ -659,22 +660,33 @@ async fn reject_changed_cursors(store: &Store, fixture: &mut Fixture) -> Result<
     };
     changed.push(("scope", q));
     let mut q = original.query.clone();
-    q.filter.types.push("fixture:media-2".into());
+    let ItemPredicate::And { predicates } = &mut q.predicate else {
+        unreachable!()
+    };
+    predicates.push(
+        ItemFilter {
+            types: vec!["fixture:media-2".into()],
+            properties: vec![],
+        }
+        .into(),
+    );
     changed.push(("filter", q));
     let mut q = original.query.clone();
-    q.relations
-        .push(relation(fixture, false, &[1], ItemRelationMatch::Any)?);
+    let ItemPredicate::And { predicates } = &mut q.predicate else {
+        unreachable!()
+    };
+    predicates.push(relation(fixture, false, &[1], ItemRelationMatch::Any)?.into());
     changed.push(("relations", q));
     let mut q = original.query.clone();
-    q.order = ItemQueryOrder::Title {
+    q.order = vec![ItemQueryOrder::Title {
         direction: ItemSortDirection::Desc,
-    };
+    }];
     changed.push(("order", q));
     let mut q = original.query.clone();
-    q.order = ItemQueryOrder::Time {
+    q.order = vec![ItemQueryOrder::Time {
         path: vec!["published".into()],
         direction: ItemSortDirection::Asc,
-    };
+    }];
     changed.push(("time_path", q));
     for (_, query) in &changed {
         require(
@@ -690,12 +702,12 @@ async fn reject_changed_cursors(store: &Store, fixture: &mut Fixture) -> Result<
         "seed_cursor",
         Scope::All,
         Selection::Work,
-        ItemQueryOrder::Shuffle { seed: 0 },
+        vec![ItemQueryOrder::Shuffle { seed: 0 }],
         false,
     )?;
     let page = store.item_query(&space(), &shuffle.query, "", 1).await?;
     let mut other_seed = shuffle.query.clone();
-    other_seed.order = ItemQueryOrder::Shuffle { seed: u64::MAX };
+    other_seed.order = vec![ItemQueryOrder::Shuffle { seed: u64::MAX }];
     require(
         matches!(
             store
@@ -706,15 +718,15 @@ async fn reject_changed_cursors(store: &Store, fixture: &mut Fixture) -> Result<
         "shuffle seed change accepted old cursor",
     )?;
     let mut time_query = original.query.clone();
-    time_query.order = ItemQueryOrder::Time {
+    time_query.order = vec![ItemQueryOrder::Time {
         path: vec!["published".into()],
         direction: ItemSortDirection::Asc,
-    };
+    }];
     let time_page = store.item_query(&space(), &time_query, "", 1).await?;
-    time_query.order = ItemQueryOrder::Time {
+    time_query.order = vec![ItemQueryOrder::Time {
         path: vec!["rating".into()],
         direction: ItemSortDirection::Asc,
-    };
+    }];
     require(
         matches!(
             store
@@ -764,11 +776,20 @@ async fn reject_changed_cursors(store: &Store, fixture: &mut Fixture) -> Result<
         "depth 65 accepted",
     )?;
     let mut unindexed = original.query.clone();
-    unindexed.filter.properties.push(property(
-        &["fixture_seed"],
-        ItemPropertyOperator::Eq,
-        ItemScalar::String(fixture.manifest.seed.clone()),
-    ));
+    let ItemPredicate::And { predicates } = &mut unindexed.predicate else {
+        unreachable!()
+    };
+    predicates.push(
+        ItemFilter {
+            types: vec![],
+            properties: vec![property(
+                &["fixture_seed"],
+                ItemPropertyOperator::Eq,
+                ItemScalar::String(fixture.manifest.seed.clone()),
+            )],
+        }
+        .into(),
+    );
     require(
         matches!(
             store.item_query(&space(), &unindexed, "", 1).await,
@@ -778,6 +799,100 @@ async fn reject_changed_cursors(store: &Store, fixture: &mut Fixture) -> Result<
     )?;
     Ok(
         json!({"scope": true, "filter": true, "relations": true, "order": true, "time": true, "seed": true, "space": true, "legacy_cursor": true, "depth_65": true, "disabled_value_index": true}),
+    )
+}
+
+/// Read production plans, including the shared bounded planner admission probe.
+pub(super) async fn plans(store: &Store, fixture: &mut Fixture, page_size: u32) -> Result<Value> {
+    let before = fixture.state(store).await?;
+    let mut plans = Vec::new();
+    for case in cases(fixture)? {
+        let plan = store
+            .item_query_explain(&space(), &case.query, "", page_size)
+            .await?;
+        plans.push(json!({"query": case.name, "filter": case.query, "first_page": plan}));
+    }
+    let after = fixture.state(store).await?;
+    require(before == after, "explain changed Store state")?;
+    Ok(
+        json!({"state": after, "plans": plans, "query_result_scans": false,
+        "scope": "Production EXPLAIN with bounded planner probe; no result-page execution, ANALYZE, benchmark, oracle or continuation inference"}),
+    )
+}
+
+/// Measure one declared production query without editing or traversing the library.
+pub(super) async fn sample_case(
+    store: &Store,
+    fixture: &mut Fixture,
+    options: &Options,
+) -> Result<Value> {
+    let state = fixture.state(store).await?;
+    let name = options.case.as_deref().ok_or("sample case missing")?;
+    // This diagnostic adds no new fixture data or full-suite case. Its broad
+    // equality exercises the bounded planning probe with a Title driver.
+    let case = if name == "nested_title" {
+        case(
+            fixture,
+            "nested_title",
+            Scope::All,
+            Selection::Nested,
+            vec![ItemQueryOrder::Title {
+                direction: ItemSortDirection::Asc,
+            }],
+            false,
+        )?
+    } else {
+        cases(fixture)?
+            .into_iter()
+            .find(|case| case.name == name)
+            .ok_or("unknown sample case")?
+    };
+    eprintln!("metadata_scale sample {} oracle", case.name);
+    let oracle = Oracle::prepare(&case, fixture)?;
+    eprintln!("metadata_scale sample {} first_plan", case.name);
+    let first_plan = store
+        .item_query_explain(&space(), &case.query, "", options.page_size)
+        .await?;
+    eprintln!("metadata_scale sample {} preflight_page", case.name);
+    let first = store
+        .item_query(&space(), &case.query, "", options.page_size)
+        .await?;
+    oracle.validate(&first, 0, options.page_size)?;
+    let mut requests = vec![("first", String::new(), 0usize)];
+    if first.has_more {
+        requests.push(("continuation", first.through.clone(), first.entries.len()));
+    }
+    let mut results = Vec::new();
+    for (position, after, offset) in requests {
+        eprintln!("metadata_scale sample {} {position}", case.name);
+        let plan = store
+            .item_query_explain(&space(), &case.query, &after, options.page_size)
+            .await?;
+        let mut samples = Vec::new();
+        for index in 0..options.warmup + options.samples {
+            let started = Instant::now();
+            let actual = store
+                .item_query(&space(), &case.query, &after, options.page_size)
+                .await?;
+            let elapsed = millis(started);
+            oracle.validate(&actual, offset, options.page_size)?;
+            if index >= options.warmup {
+                samples.push(elapsed);
+            }
+        }
+        results.push(json!({"query": case.name, "position": position, "samples_ms": samples,
+            "warmup": options.warmup, "returned": (oracle.len()-offset).min(options.page_size as usize),
+            "has_more": oracle.len() > offset+options.page_size as usize, "filter": case.query,
+            "oracle": oracle.report(), "plan": plan,
+            "cache_condition": "Warm Store/OS after oracle and one untimed production page; one-case diagnostic"}));
+    }
+    require(
+        fixture.state(store).await? == state,
+        "sample changed Store state",
+    )?;
+    Ok(
+        json!({"state": state, "queries": results, "first_page_plan": first_plan,
+        "read_only_sample": true, "scope": "One named query first/continuation plus independent oracle, no fixture mutation, no full-suite acceptance"}),
     )
 }
 
@@ -960,6 +1075,12 @@ mod tests {
             sync_target: None,
             apply_timing: false,
             full_traversal: false,
+            case: None,
+            target_edges: None,
+            max_batches: None,
+            resume_from: None,
+            seed_report: None,
+            build_report: None,
         };
         let mut fixture = Fixture::open(&options).unwrap();
         let mut map = File::create(options.root.join("identities.bin")).unwrap();

@@ -13,6 +13,8 @@ service MountService {
   rpc Statistics(MountSession) returns (StatisticsReply);
   rpc Lookup(LookupRequest) returns (SnapshotReply);
   rpc Get(ItemRequest) returns (SnapshotReply);
+  rpc BeginDirectory(BeginDirectoryRequest) returns (DirectoryLeaseReply);
+  rpc EndDirectory(EndDirectoryRequest) returns (UnitReply);
   rpc Page(PageRequest) returns (PageReply);
   rpc Readlink(ItemRequest) returns (StringReply);
   rpc SetAttributes(SetAttributesRequest) returns (SnapshotReply);
@@ -64,7 +66,7 @@ message VolumeStatistics {
   uint32 block_size = 1; uint64 total_bytes = 2; uint64 free_bytes = 3;
   uint64 available_bytes = 4; uint64 total_files = 5; uint64 free_files = 6;
 }
-enum EntryKind { ENTRY_KIND_UNSPECIFIED = 0; ENTRY_KIND_FILE = 1; ENTRY_KIND_DIRECTORY = 2; ENTRY_KIND_CYCLE_LINK = 3; }
+enum EntryKind { ENTRY_KIND_UNSPECIFIED = 0; ENTRY_KIND_FILE = 1; ENTRY_KIND_DIRECTORY = 2; ENTRY_KIND_CYCLE_LINK = 3; ENTRY_KIND_GENERATION_LINK = 4; }
 message ItemFile { string hash = 1; uint64 size = 2; string media_type = 3; }
 message ItemIdentity { uint64 occurrence_id = 1; uint64 file_id = 2; }
 message Entry {
@@ -92,8 +94,12 @@ message MountInfo {
 }
 message ItemRequest { MountSession session = 1; ItemIdentity item = 2; uint64 native_incarnation = 3; }
 message ReclaimRequest { ItemRequest target = 1; string retain_id = 2; }
-message LookupRequest { MountSession session = 1; uint64 parent = 2; string name = 3; }
-message PageRequest { MountSession session = 1; uint64 parent = 2; string through = 3; uint32 limit = 4; }
+message LookupRequest { ItemRequest target = 1; string name = 2; }
+message PageRequest { ItemRequest target = 1; string through = 2; uint32 limit = 3; optional string lease_id = 4; }
+message BeginDirectoryRequest { ItemRequest target = 1; string lease_id = 2; }
+message DirectoryLease { string lease_id = 1; string generation = 2; }
+message EndDirectoryRequest { MountSession session = 1; string lease_id = 2; }
+message DirectoryLeaseReply { DirectoryLease value = 1; Failure error = 2; }
 message DirectoryPage { repeated Snapshot entries = 1; string through = 2; bool has_more = 3; }
 message SetAttributesRequest { ItemRequest target = 1; AttributeUpdate update = 2; string operation_id = 3; }
 message XattrRequest { ItemRequest target = 1; string name = 2; }

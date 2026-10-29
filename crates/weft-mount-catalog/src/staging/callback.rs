@@ -321,6 +321,19 @@ async fn forward(
             obsolete::reject(entry_changed.or(graph_changed))?;
             if let Some(target) = target {
                 hide(tx, &row.mount_id, target.occurrence_id).await?;
+                if desired.kind == EntryKind::GenerationLink {
+                    entry::Entity::update_many()
+                        .col_expr(
+                            entry::Column::BoundEntryId,
+                            Expr::val(Option::<String>::None),
+                        )
+                        .filter(entry::Column::MountId.eq(&row.mount_id))
+                        .filter(
+                            entry::Column::OccurrenceId.eq(sql::number(target.occurrence_id.0)?),
+                        )
+                        .exec(tx)
+                        .await?;
+                }
             }
             put(
                 tx,
@@ -346,6 +359,21 @@ async fn forward(
         applied.revision,
     )
     .await?;
+    if applied.kind == EntryKind::GenerationLink {
+        let issued =
+            crate::generation::load_for_callback(tx, &row.mount_id, &row.operation_id).await?;
+        if issued.callback != *callback {
+            return Err(CatalogError::Conflict);
+        }
+        let receipt = crate::PublicationReceipt {
+            operation_id: row.operation_id.clone(),
+            occurrence_id: applied.occurrence_id,
+            file_id: applied.file_id,
+            native_incarnation: applied.native_incarnation,
+            catalog_revision: applied.revision,
+        };
+        crate::generation::installed(tx, &row.mount_id, &row.operation_id, &receipt).await?;
+    }
     state.terminal = Some(callback.clone());
     state.terminal_entry = Some(applied.clone());
     write_state(tx, row, state, "applied", false).await?;

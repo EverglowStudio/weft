@@ -21,6 +21,7 @@ async fn current(
     mount: &mount::Model,
     value: &entry::Model,
 ) -> CatalogResult<graph::GraphEntry> {
+    crate::generation::writable(value)?;
     if value.live_name.is_none() {
         return Err(CatalogError::NotFound);
     }
@@ -84,6 +85,7 @@ impl CatalogStore {
             let chain =
                 graph::ancestors(&tx, &request.mount_id, request.destination_parent).await?;
             let parent = chain.first().ok_or(CatalogError::Schema)?;
+            crate::generation::writable(parent)?;
             if staging::subtree_barrier(&tx, &request.mount_id, &chain).await? {
                 return Err(CatalogError::Conflict);
             }

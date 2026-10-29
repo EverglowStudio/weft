@@ -2,22 +2,24 @@
 use super::*;
 use std::collections::BTreeMap;
 
-const PRESENCE: [&str; 5] = [
+const PRESENCE: [&str; 6] = [
     "app_id",
     "workspace_id",
     "owner_kind",
     "owner_id",
     "property_name",
+    "valid_from",
 ];
-const REFERENCES: [&str; 6] = [
+const REFERENCES: [&str; 7] = [
     "app_id",
     "workspace_id",
     "owner_kind",
     "owner_id",
     "property_name",
     "target_id",
+    "valid_from",
 ];
-const TIMES: [&str; 7] = [
+const TIMES: [&str; 8] = [
     "app_id",
     "workspace_id",
     "owner_kind",
@@ -25,6 +27,7 @@ const TIMES: [&str; 7] = [
     "path_key",
     "path",
     "time_key",
+    "valid_from",
 ];
 const TABLES: [(&str, &[&str]); 3] = [
     ("weft_item_presence", &PRESENCE),
@@ -44,13 +47,15 @@ pub(super) async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
         let mut primary = Index::create();
         for column in columns {
             let mut definition = ColumnDef::new(Alias::new(*column));
-            if matches!(*column, "path_key" | "time_key") {
+            if *column == "valid_from" {
+                definition.big_integer().default(0);
+            } else if matches!(*column, "path_key" | "time_key") {
                 definition.blob();
             } else {
                 definition.text().extra(collation);
             }
             create.col(definition.not_null());
-            if !matches!(*column, "path" | "time_key") {
+            if !matches!(*column, "path" | "time_key" | "valid_from") {
                 primary.col(Alias::new(*column));
             }
         }
@@ -158,13 +163,15 @@ pub(super) fn earliest_times(rows: &BTreeSet<(String, String, String)>) -> BTree
 }
 
 pub(super) struct Batch {
-    presence: Vec<[Expr; 5]>,
-    references: Vec<[Expr; 6]>,
-    times: Vec<[Expr; 7]>,
+    next: i64,
+    presence: Vec<[Expr; PRESENCE.len()]>,
+    references: Vec<[Expr; REFERENCES.len()]>,
+    times: Vec<[Expr; TIMES.len()]>,
 }
 impl Batch {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(next: i64) -> Self {
         Self {
+            next,
             presence: Vec::new(),
             references: Vec::new(),
             times: Vec::new(),
@@ -186,6 +193,7 @@ impl Batch {
                 kind.into(),
                 id.into(),
                 name.clone().into(),
+                self.next.into(),
             ]);
             if self.presence.len() == INSERT_ROWS {
                 self.flush_presence(tx).await?;
@@ -198,6 +206,7 @@ impl Batch {
                     id.into(),
                     name.clone().into(),
                     target.into(),
+                    self.next.into(),
                 ]);
                 if self.references.len() == INSERT_ROWS {
                     self.flush_references(tx).await?;
@@ -224,6 +233,7 @@ impl Batch {
                 value_hash(path).into(),
                 path.into(),
                 value.into(),
+                self.next.into(),
             ]);
             if self.times.len() == INSERT_ROWS {
                 self.flush_times(tx).await?;

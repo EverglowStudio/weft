@@ -31,7 +31,9 @@ impl CatalogStore {
                 (ItemContentKind::File, "weft:file")
             }
             (EntryKind::Directory, None) => (ItemContentKind::Metadata, DIRECTORY_TYPE),
-            (EntryKind::CycleLink, _) => return Err(CatalogError::Unsupported),
+            (EntryKind::CycleLink | EntryKind::GenerationLink, _) => {
+                return Err(CatalogError::Unsupported);
+            }
             _ => return Err(CatalogError::Invalid),
         };
         let payload = sql::encode(&("create", request))?;
@@ -46,6 +48,7 @@ impl CatalogStore {
             validate_update(&owner, &request.attributes)?;
             let chain = graph::ancestors(&tx, &request.mount_id, request.parent).await?;
             let parent = chain.first().ok_or(CatalogError::Schema)?;
+            crate::generation::writable(parent)?;
             if staging::subtree_barrier(&tx, &request.mount_id, &chain).await?
                 || staging::blocks(&tx, &request.mount_id, request.parent, &name, "").await?
             {

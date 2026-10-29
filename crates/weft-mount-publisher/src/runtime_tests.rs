@@ -384,6 +384,158 @@ fn ordinary_disk_state(path: &std::path::Path) -> State {
     }
 }
 
+#[tokio::test]
+async fn generation_prepare_conflict_is_logical_and_does_not_poison_close() {
+    let fixture = Fixture::new(vec![
+        folder("root"),
+        folder("occupied"),
+        link("occupied", temp("root"), temp("occupied")),
+    ])
+    .await;
+    let repository = fixture.repository().await;
+    let root = repository
+        .catalog(|catalog, mount| {
+            async move {
+                catalog
+                    .prepare_generation(&weft_mount_catalog::FrozenGeneration {
+                        mount_id: mount,
+                        boundary_id: Uuid::new_v4().to_string(),
+                        generation_id: Uuid::new_v4().to_string(),
+                        parent: OccurrenceId::ROOT,
+                        name: "occupied".into(),
+                        nodes: Vec::new(),
+                    })
+                    .await
+            }
+            .boxed()
+        })
+        .await
+        .unwrap();
+    let disk = tempfile::tempdir().unwrap();
+    let publisher = Publisher::open(fixture.owner.clone(), fixture.config.clone())
+        .await
+        .unwrap();
+    *publisher.0.state.lock().unwrap() = Some(ordinary_disk_state(disk.path()));
+    // Real SQL and an ordinary native root exercise only rejection before any
+    // syscall. No callback or successful mount is simulated.
+    let request = weft_mount_catalog::GenerationSwitch {
+        operation_id: Uuid::new_v4().to_string(),
+        next: root,
+        expected: None,
+    };
+    assert!(matches!(
+        publisher
+            .publish_generation(request.clone())
+            .unwrap()
+            .wait()
+            .await,
+        Err(Error::Catalog(CatalogError::Conflict))
+    ));
+    drop(publisher.publish_generation(request).unwrap());
+    publisher.close().await.unwrap();
+    publisher.close().await.unwrap();
+    assert!(repository.pending(String::new()).await.unwrap().is_empty());
+    assert!(std::fs::read_dir(disk.path()).unwrap().next().is_none());
+    fixture.owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn directory_discovery_resamples_local_unlink_without_hiding_mismatch_or_sql_failure() {
+    tokio::time::timeout(WAIT, async {
+        let fixture = Fixture::new(vec![
+            folder("root"),
+            folder("occupied"),
+            link("occupied", temp("root"), temp("occupied")),
+        ])
+        .await;
+        let entry = fixture.lookup(OccurrenceId::ROOT, "occupied".into()).await;
+        let repository = fixture.repository().await;
+        let cursor = repository.cursor().await.unwrap();
+        let disk = tempfile::tempdir().unwrap();
+        let state = ordinary_disk_state(disk.path());
+        let gate = Gate::new();
+        let executor = state.executor(&repository, &gate).unwrap();
+        // An unchanged catalog still requires the exact native directory. This
+        // ordinary disk intentionally has no such entry and is not a mount shim.
+        assert!(matches!(
+            executor.inspect_namespace(entry.clone()).await,
+            Err(Error::ReconciliationRequired)
+        ));
+        let expected = entry.stamp();
+        let mount = fixture.config.mount_id.clone();
+        let retired = fixture
+            .owner
+            .storage_write(move |store| {
+                async move {
+                    let catalog = weft_mount_catalog::CatalogStore::new(store);
+                    Ok(async {
+                        catalog.configure_attributes(&mount, 501, 20).await?;
+                        catalog
+                            .unlink(
+                                store,
+                                &weft_mount_catalog::UnlinkEntry {
+                                    operation_id: Uuid::new_v4().to_string(),
+                                    mount_id: mount,
+                                    expected,
+                                },
+                            )
+                            .await
+                    }
+                    .await)
+                }
+                .boxed()
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!retired.entry.present);
+        assert_ne!(retired.entry, entry);
+        // The actual native Unlink catalog path has retired this planner sample.
+        // Only unissued discovery resamples; issued verification stays strict.
+        assert!(!executor.inspect_namespace(entry.clone()).await.unwrap());
+        assert!(matches!(
+            executor.verify_entry(entry.clone()).await,
+            Err(Error::ReconciliationRequired)
+        ));
+        assert_eq!(repository.cursor().await.unwrap(), cursor);
+        rename_entry_table(&fixture, "weft_mount_entry", "held_mount_entry").await;
+        assert!(matches!(
+            executor.inspect_namespace(entry.clone()).await,
+            Err(Error::Catalog(CatalogError::Database(_)))
+        ));
+        rename_entry_table(&fixture, "held_mount_entry", "weft_mount_entry").await;
+
+        let publisher = Publisher::open(fixture.owner.clone(), fixture.config.clone())
+            .await
+            .unwrap();
+        *publisher.0.state.lock().unwrap() = Some(state);
+        assert!(
+            !publisher
+                .submit(move |state, repository, gate| {
+                    async move {
+                        state
+                            .executor(repository, gate)?
+                            .inspect_namespace(entry)
+                            .await
+                    }
+                    .boxed()
+                })
+                .unwrap()
+                .wait()
+                .await
+                .unwrap()
+        );
+        let progress = publisher.reconcile().unwrap().wait().await.unwrap();
+        assert_eq!(progress.published, 0);
+        assert!(repository.pending(String::new()).await.unwrap().is_empty());
+        publisher.close().await.unwrap();
+        publisher.close().await.unwrap();
+        fixture.owner.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 async fn rename_entry_table(fixture: &Fixture, from: &'static str, to: &'static str) {
     fixture
         .owner

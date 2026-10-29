@@ -103,7 +103,7 @@ enumeration!(FailureCode {
     DeadlineExceeded=16, ReplyLost=17, Io=18, Internal=19, Unsupported=20,
     NameTooLong=21, InvalidDirectoryCookie=22,
 });
-enumeration!(EntryKind { File=1, Directory=2, CycleLink=3 });
+enumeration!(EntryKind { File=1, Directory=2, CycleLink=3, GenerationLink=4 });
 enumeration!(XattrPolicy { Upsert=1, Create=2, Replace=3, Delete=4 });
 enumeration!(OpenMode { Read=1, Write=2 });
 enumeration!(CallbackDirection { Forward=1, Revert=2 });
@@ -217,17 +217,19 @@ record!(ItemRequest {
     native_incarnation
 });
 record!(ReclaimRequest { target, retain_id });
-record!(LookupRequest {
-    session,
-    parent,
-    name
-});
+record!(LookupRequest { target, name });
 record!(PageRequest {
-    session,
-    parent,
+    target,
     through,
-    limit
+    limit,
+    lease_id
 });
+record!(BeginDirectoryRequest { target, lease_id });
+record!(DirectoryLease {
+    lease_id,
+    generation
+});
+record!(EndDirectoryRequest { session, lease_id });
 impl Field for Vec<Snapshot> {
     type Message = Vec<p::Snapshot>;
     fn put(self) -> Self::Message {
@@ -537,6 +539,7 @@ reply!(SnapshotReply, Snapshot);
 reply!(MountInfoReply, MountInfo);
 reply!(StatisticsReply, VolumeStatistics);
 reply!(PageReply, DirectoryPage);
+reply!(DirectoryLeaseReply, DirectoryLease);
 reply!(OpenReply, OpenedHandle);
 reply!(ReadReply, ReadResult);
 reply!(WriteReply, WriteResult);

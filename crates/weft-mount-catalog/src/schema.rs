@@ -4,7 +4,7 @@ use sea_orm::{
     sea_query::{Alias, Expr, ExprTrait, Index, IndexCreateStatement, Query, SqliteQueryBuilder},
 };
 
-pub(crate) const VERSION: i32 = 6;
+pub(crate) const VERSION: i32 = 8;
 
 pub(crate) async fn validate(db: &impl ConnectionTrait) -> CatalogResult<()> {
     let row = metadata::Entity::find_by_id(1)
@@ -75,6 +75,31 @@ pub(crate) async fn validate(db: &impl ConnectionTrait) -> CatalogResult<()> {
         .all(db)
         .await
         .map_err(|_| CatalogError::Schema)?;
+    generation::Entity::find()
+        .limit(1)
+        .all(db)
+        .await
+        .map_err(|_| CatalogError::Schema)?;
+    generation_publication::Entity::find()
+        .limit(1)
+        .all(db)
+        .await
+        .map_err(|_| CatalogError::Schema)?;
+    derived::Entity::find()
+        .limit(1)
+        .all(db)
+        .await
+        .map_err(|_| CatalogError::Schema)?;
+    derived_node::Entity::find()
+        .limit(1)
+        .all(db)
+        .await
+        .map_err(|_| CatalogError::Schema)?;
+    derived_identity::Entity::find()
+        .limit(1)
+        .all(db)
+        .await
+        .map_err(|_| CatalogError::Schema)?;
     for (name, index) in indexes() {
         let query = Query::select()
             .column(Alias::new("sql"))
@@ -121,6 +146,11 @@ pub(crate) async fn initialize(tx: &DatabaseTransaction) -> CatalogResult<()> {
         schema.create_table_from_entity(xattr::Entity),
         schema.create_table_from_entity(incarnation::Entity),
         schema.create_table_from_entity(native_entry::Entity),
+        schema.create_table_from_entity(generation::Entity),
+        schema.create_table_from_entity(generation_publication::Entity),
+        schema.create_table_from_entity(derived::Entity),
+        schema.create_table_from_entity(derived_node::Entity),
+        schema.create_table_from_entity(derived_identity::Entity),
     ] {
         tx.execute(&table).await?;
     }
@@ -139,6 +169,42 @@ pub(crate) async fn initialize(tx: &DatabaseTransaction) -> CatalogResult<()> {
 
 fn indexes() -> Vec<(&'static str, IndexCreateStatement)> {
     [
+        (
+            "weft_mount_derived_boundary",
+            "weft_mount_derived",
+            vec!["mount_id", "boundary_id", "phase"],
+            false,
+        ),
+        (
+            "weft_mount_derived_member",
+            "weft_mount_derived_node",
+            vec!["mount_id", "generation_id", "parent", "identity_hash"],
+            true,
+        ),
+        (
+            "weft_mount_derived_cleanup",
+            "weft_mount_derived_node",
+            vec!["mount_id", "generation_id", "occurrence_id"],
+            false,
+        ),
+        (
+            "weft_mount_generation_boundary",
+            "weft_mount_generation",
+            vec!["mount_id", "boundary_id", "generation_id"],
+            false,
+        ),
+        (
+            "weft_mount_generation_pending",
+            "weft_mount_generation_publication",
+            vec!["mount_id", "boundary_id", "phase"],
+            false,
+        ),
+        (
+            "weft_mount_generation_members",
+            "weft_mount_entry",
+            vec!["mount_id", "generation_id", "occurrence_id"],
+            false,
+        ),
         (
             "weft_mount_incarnation_target",
             "weft_mount_incarnation",

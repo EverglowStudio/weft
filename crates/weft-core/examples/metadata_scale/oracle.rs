@@ -153,17 +153,17 @@ pub(super) fn shuffle_key(seed: u64, id: &str) -> [u8; 16] {
     Md5::digest(format!("weft-item-shuffle-v1:{seed:016x}:{id}").as_bytes()).into()
 }
 
-fn compare(a: &Row, b: &Row, order: &ItemQueryOrder) -> Ordering {
+fn compare(a: &Row, b: &Row, order: &[ItemQueryOrder]) -> Ordering {
     let primary = match (&a.key, &b.key, order) {
-        (Key::Id, Key::Id, ItemQueryOrder::ScopeDefault) => Ordering::Equal,
-        (Key::Title(a), Key::Title(b), ItemQueryOrder::Title { direction }) => {
+        (Key::Id, Key::Id, []) => Ordering::Equal,
+        (Key::Title(a), Key::Title(b), [ItemQueryOrder::Title { direction }]) => {
             if *direction == ItemSortDirection::Asc {
                 a.cmp(b)
             } else {
                 b.cmp(a)
             }
         }
-        (Key::Time(a), Key::Time(b), ItemQueryOrder::Time { direction, .. }) => match (a, b) {
+        (Key::Time(a), Key::Time(b), [ItemQueryOrder::Time { direction, .. }]) => match (a, b) {
             (None, None) => Ordering::Equal,
             (None, Some(_)) => Ordering::Greater,
             (Some(_), None) => Ordering::Less,
@@ -175,7 +175,7 @@ fn compare(a: &Row, b: &Row, order: &ItemQueryOrder) -> Ordering {
                 }
             }
         },
-        (Key::Shuffle(a), Key::Shuffle(b), ItemQueryOrder::Shuffle { .. }) => a.cmp(b),
+        (Key::Shuffle(a), Key::Shuffle(b), [ItemQueryOrder::Shuffle { .. }]) => a.cmp(b),
         _ => unreachable!("oracle order and key disagree"),
     };
     primary.then_with(|| a.id.as_bytes().cmp(b.id.as_bytes()))
@@ -200,15 +200,16 @@ impl Oracle {
             if !case.scope.matches(ordinal, &distance) || !case.selection.matches(ordinal, salt) {
                 continue;
             }
-            let key = match &case.query.order {
-                ItemQueryOrder::ScopeDefault => Key::Id,
-                ItemQueryOrder::Title { .. } => Key::Title(title(ordinal, salt).into_bytes()),
-                ItemQueryOrder::Time { .. } => Key::Time(
+            let key = match case.query.order.as_slice() {
+                [] => Key::Id,
+                [ItemQueryOrder::Title { .. }] => Key::Title(title(ordinal, salt).into_bytes()),
+                [ItemQueryOrder::Time { .. }] => Key::Time(
                     ordinal
                         .checked_sub(WORK_START)
                         .and_then(|w| time_key(w, salt)),
                 ),
-                ItemQueryOrder::Shuffle { seed } => Key::Shuffle(shuffle_key(*seed, &id)),
+                [ItemQueryOrder::Shuffle { seed }] => Key::Shuffle(shuffle_key(*seed, &id)),
+                _ => return Err("scale oracle expects its declared single-key workloads".into()),
             };
             rows.push(Row {
                 ordinal,
@@ -352,10 +353,10 @@ mod tests {
             id: id2,
             key: Key::Time(Some(9_007_199_254_740_994)),
         };
-        let order = ItemQueryOrder::Time {
+        let order = vec![ItemQueryOrder::Time {
             path: vec!["published".into()],
             direction: ItemSortDirection::Desc,
-        };
+        }];
         assert_eq!(compare(&a, &b, &order), Ordering::Greater);
         let missing = Row {
             ordinal: 2,

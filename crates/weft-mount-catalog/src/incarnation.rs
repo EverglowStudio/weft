@@ -272,6 +272,31 @@ pub(crate) async fn snapshot(
     {
         let value = sql::snapshot(&row)?;
         let parent = sql::snapshot(&sql::entry(tx, mount, value.parent).await?)?.file_id;
+        if row.generation_id.is_some() && row.bound_entry_id.is_none() {
+            // Lazy derived files are readonly virtual inodes, not aliases of
+            // the writable object table. Retirement keeps these bounded rows
+            // for exact native handles without retaining the metadata input.
+            let mut snapshot = crate::native::raw_snapshot(tx, mount, value, parent).await?;
+            if row.kind == "file" {
+                let version =
+                    incarnation::Entity::find_by_id((mount.to_owned(), row.native_incarnation))
+                        .one(tx)
+                        .await?
+                        .ok_or(CatalogError::Schema)?;
+                if version.file_id != row.file_id
+                    || version.canonical_item_id != row.canonical_item_id
+                {
+                    return Err(CatalogError::Schema);
+                }
+                if let Some(attributes) = version.initial_attributes {
+                    let mut attributes: Attributes = sql::decode(&attributes)?;
+                    attributes.link_count = snapshot.attributes.link_count;
+                    snapshot.attributes = attributes;
+                }
+                snapshot.entry.content_revision = Some(version.revision as u64);
+            }
+            return Ok(snapshot);
+        }
         (value, parent)
     } else {
         let history = native_entry::Entity::find_by_id((
@@ -347,6 +372,17 @@ pub(crate) async fn validate(
     generation: u64,
 ) -> CatalogResult<AttributeSnapshot> {
     let value = snapshot(tx, mount, occurrence, generation).await?;
+    if let Some(row) = entry::Entity::find_by_id((mount.to_owned(), sql::number(occurrence.0)?))
+        .one(tx)
+        .await?
+    {
+        if row.generation_id.is_some() && row.bound_entry_id.is_none() {
+            // Retained virtual inodes do not have a writable object row.
+            // Native mutation entry points separately enforce writable_native;
+            // reads such as list/get xattr must still work on readonly entries.
+            return Ok(value);
+        }
+    }
     if value.entry.kind == EntryKind::File
         && object(tx, mount, &value.entry.canonical_item_id)
             .await?

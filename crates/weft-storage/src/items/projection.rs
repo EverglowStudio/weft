@@ -4,6 +4,7 @@ use super::{
     cache::Candidate,
     crdt,
     entities::{edge, item, local_file, space},
+    query_source::QueryTable,
     *,
 };
 use crate::repository::db;
@@ -19,6 +20,7 @@ pub(super) async fn project(
     key: &ItemSpaceKey,
     row: &mut space::Model,
     candidate: &mut Candidate,
+    next: i64,
 ) -> ItemResult<()> {
     candidate.doc.commit();
     candidate.validate_header()?;
@@ -27,7 +29,7 @@ pub(super) async fn project(
     // Only canonical rows and schema registrations are read inside this loop.
     // Generic index users (including schema reconciliation) run after we return.
     // Keep INSERT buffers local to this projection and flush its tail below.
-    let mut indexes = super::graph_index::Batch::new(tx, key).await?;
+    let mut indexes = super::graph_index::Batch::new(tx, key, next).await?;
     match candidate.kind {
         ItemShardKind::Items => {
             if !dirty.edges.is_empty() {
@@ -73,6 +75,7 @@ pub(super) async fn project(
                     &value,
                     old.as_ref(),
                     &mut candidate.changes,
+                    next,
                 )
                 .await?;
                 indexes
@@ -88,6 +91,16 @@ pub(super) async fn project(
                     serde_json::to_string(&value.summary.types).map_err(|_| ItemError::Schema)?;
                 let properties = crdt::properties_json(&value.properties)?;
                 let file = value.summary.file.as_ref();
+                if old.is_some() {
+                    retained_inputs::capture(
+                        tx,
+                        key,
+                        QueryTable::Item,
+                        Cond::all().add(item::Column::ItemId.eq(&value.summary.id)),
+                        next,
+                    )
+                    .await?;
+                }
                 let size = (properties.len()
                     + types.len()
                     + value.summary.title.len()
@@ -113,6 +126,7 @@ pub(super) async fn project(
                     file_size: file.map(|f| f.size as i64),
                     media_type: file.map(|f| f.media_type.clone()),
                     projected_bytes: size,
+                    valid_from: next,
                 };
                 timed!(
                     OwnerWrite,
@@ -132,7 +146,8 @@ pub(super) async fn project(
                                 item::Column::FileHash,
                                 item::Column::FileSize,
                                 item::Column::MediaType,
-                                item::Column::ProjectedBytes
+                                item::Column::ProjectedBytes,
+                                item::Column::ValidFrom
                             ])
                             .to_owned()
                         )
@@ -316,6 +331,16 @@ pub(super) async fn project(
                     + placement.position.len()
                     + 384) as i64;
                 row.projection_bytes += size - old.as_ref().map_or(0, |v| v.projected_bytes);
+                if old.is_some() {
+                    retained_inputs::capture(
+                        tx,
+                        key,
+                        QueryTable::Edge,
+                        Cond::all().add(edge::Column::EdgeId.eq(&public_id)),
+                        next,
+                    )
+                    .await?;
+                }
                 let model = edge::Model {
                     app_id: key.app_id.clone(),
                     workspace_id: key.workspace_id.clone(),
@@ -335,6 +360,7 @@ pub(super) async fn project(
                     alive: record.alive,
                     properties,
                     projected_bytes: size,
+                    valid_from: next,
                 };
                 timed!(
                     OwnerWrite,
@@ -352,7 +378,8 @@ pub(super) async fn project(
                                 edge::Column::Position,
                                 edge::Column::Alive,
                                 edge::Column::Properties,
-                                edge::Column::ProjectedBytes
+                                edge::Column::ProjectedBytes,
+                                edge::Column::ValidFrom
                             ])
                             .to_owned()
                         )

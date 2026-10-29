@@ -65,6 +65,8 @@ pub(crate) mod entry {
         pub reserved: bool,
         /// Only root creation or an actual filesystem page call sets this.
         pub observed: bool,
+        /// Frozen namespace membership; never a live graph query.
+        pub generation_id: Option<String>,
     }
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
     pub enum Relation {}
@@ -290,6 +292,112 @@ pub(crate) mod native_entry {
         pub parent_file_id: i64,
         #[sea_orm(column_type = "Text")]
         pub entry: String,
+    }
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub(crate) mod generation {
+    use sea_orm::entity::prelude::*;
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "weft_mount_generation")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub mount_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub generation_id: String,
+        pub boundary_id: String,
+        pub root: i64,
+        pub parent: i64,
+        pub name: String,
+        pub nodes: i64,
+    }
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub(crate) mod derived {
+    use sea_orm::entity::prelude::*;
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "weft_mount_derived")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub mount_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub generation_id: String,
+        pub boundary_id: String,
+        pub parent: i64,
+        pub name: String,
+        pub phase: String,
+        #[sea_orm(column_type = "Text")]
+        pub input: String,
+        #[sea_orm(column_type = "Text")]
+        pub plan: String,
+        /// The most recently observed applied head, never a publication stamp.
+        pub dirty_epoch: String,
+        pub dirty_head: i64,
+    }
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub(crate) mod derived_node {
+    use sea_orm::entity::prelude::*;
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "weft_mount_derived_node")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub mount_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub occurrence_id: i64,
+        pub generation_id: String,
+        pub parent: i64,
+        pub identity_hash: String,
+        #[sea_orm(column_type = "Text")]
+        pub identity: String,
+        #[sea_orm(column_type = "Text", nullable)]
+        pub directory: Option<String>,
+    }
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub(crate) mod derived_identity {
+    use sea_orm::entity::prelude::*;
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "weft_mount_derived_identity")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub mount_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub key_hash: String,
+        #[sea_orm(column_type = "Text")]
+        pub key: String,
+        pub file_id: i64,
+    }
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub(crate) mod generation_publication {
+    use sea_orm::entity::prelude::*;
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "weft_mount_generation_publication")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub mount_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub operation_id: String,
+        pub boundary_id: String,
+        pub generation_id: String,
+        pub phase: String,
+        #[sea_orm(column_type = "Text")]
+        pub state: String,
     }
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
     pub enum Relation {}
