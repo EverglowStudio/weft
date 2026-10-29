@@ -92,14 +92,35 @@ fn witnesses(
             },
         )?));
     }
-    let (namespace, _) = plan::follow(
-        input,
-        &mut query,
-        key,
-        &source,
-        &[validate::step(&request.namespace_relation)],
-        "namespace",
-    )?;
+    // Namespace metadata is a keyed lookup on the actual Source edge. Keep
+    // that lookup correlated so a space-wide namespace scan cannot drive
+    // the Source/Path/File witness relation.
+    query.join(
+        JoinType::InnerJoin,
+        input.table_as(QueryTable::Edge, "namespace_e0"),
+        Cond::all()
+            .add(col("namespace_e0", "app_id").eq(&key.app_id))
+            .add(col("namespace_e0", "workspace_id").eq(&key.workspace_id))
+            .add(col("namespace_e0", "parent_id").eq(col(&source, "item_id")))
+            .add(col("namespace_e0", "relation").eq(&request.namespace_relation))
+            .add(col("namespace_e0", "alive").eq(true)),
+    );
+    let namespace_id = col("namespace_e0", "child_id");
+    let namespace = Query::select()
+        .column((Alias::new("namespace_t0"), Alias::new("title")))
+        .from(input.table_as(QueryTable::Item, "namespace_t0"))
+        .and_where(col("namespace_t0", "app_id").eq(&key.app_id))
+        .and_where(col("namespace_t0", "workspace_id").eq(&key.workspace_id))
+        .and_where(col("namespace_t0", "item_id").eq(namespace_id.clone()))
+        .and_where(col("namespace_t0", "alive").eq(true))
+        .to_owned();
+    query.and_where(Expr::exists(
+        namespace
+            .clone()
+            .clear_selects()
+            .expr(Expr::val(1_i32))
+            .to_owned(),
+    ));
     let (path, _) = plan::follow(
         input,
         &mut query,
@@ -149,7 +170,7 @@ fn witnesses(
     query.cond_where(bytes::valid(col("path_value", "value_data"), backend)?);
     let prefix = match &request.position {
         Some(position) => {
-            query.and_where(col(&namespace, "item_id").eq(&position.namespace_id));
+            query.and_where(namespace_id.clone().eq(&position.namespace_id));
             if position.components.is_empty() {
                 String::new()
             } else {
@@ -161,9 +182,9 @@ fn witnesses(
     bytes::prefix(&mut query, &prefix)?;
     let start = i32::try_from(prefix.len() + 1).map_err(|_| ItemError::Capacity)?;
     query
-        .expr_as(col(&namespace, "item_id"), Alias::new("namespace_id"))
+        .expr_as(namespace_id, Alias::new("namespace_id"))
         .expr_as(
-            bytes::text(col(&namespace, "title"), backend)?,
+            bytes::text(Expr::SubQuery(None, Box::new(namespace.into())), backend)?,
             Alias::new("namespace_title"),
         )
         .expr_as(col(&source, "item_id"), Alias::new("witness_source"))
