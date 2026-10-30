@@ -406,6 +406,246 @@ pub async fn dynamic_source_dates(store: &Store) {
             .is_empty()
     );
     dynamic_prefix(store).await;
+    correlated_calendar_fallback(store).await;
+}
+
+async fn correlated_calendar_fallback(store: &Store) {
+    let key = space("support-correlated-calendar-fallback");
+    let millis = |value: &str| value.parse::<jiff::Timestamp>().unwrap().as_millisecond();
+    let january = 20_454;
+    let mut mutations = [
+        "published_ms",
+        "published_day",
+        "import_ms",
+        "import_day",
+        "origin",
+        "provider",
+    ]
+    .into_iter()
+    .map(index)
+    .collect::<Vec<_>>();
+    // Seven units and five admissible source witnesses, as in the host smoke.
+    for (name, properties) in [
+        (
+            "instant",
+            json!({"published_ms":millis("2026-01-04T00:00:00Z"),"published_day":0}),
+        ),
+        ("later", json!({})),
+        ("civil", json!({})),
+        (
+            "fallback",
+            json!({"published_ms":millis("2025-12-31T15:59:59.999Z")}),
+        ),
+        ("unknown", json!({})),
+        (
+            "old",
+            json!({"published_ms":millis("2026-01-05T00:00:00Z")}),
+        ),
+        ("wrong-source", json!({"published_day":january + 2})),
+    ] {
+        mutations.push(create(name, "work", properties));
+    }
+    for (name, unit, provider, origin, dates) in [
+        (
+            "instant-file",
+            "instant",
+            "local",
+            "filesystem",
+            json!({"import_ms":millis("2025-12-31T16:30:00Z"),"import_day":0}),
+        ),
+        (
+            "later-file",
+            "later",
+            "local",
+            "filesystem",
+            json!({"import_ms":millis("2026-01-02T01:00:00Z")}),
+        ),
+        (
+            "civil-file",
+            "civil",
+            "local",
+            "filesystem",
+            json!({"import_day":january + 1}),
+        ),
+        (
+            "old-first",
+            "old",
+            "local",
+            "filesystem",
+            json!({"import_ms":millis("2025-12-01T00:00:00Z")}),
+        ),
+        (
+            "old-later",
+            "old",
+            "local",
+            "filesystem",
+            json!({"import_ms":millis("2026-01-06T00:00:00Z")}),
+        ),
+        (
+            "wrong-origin",
+            "wrong-source",
+            "local",
+            "remote",
+            json!({"import_day":january + 1}),
+        ),
+        (
+            "wrong-provider",
+            "wrong-source",
+            "remote",
+            "filesystem",
+            json!({"import_day":january + 1}),
+        ),
+    ] {
+        let mut properties = dates;
+        properties["origin"] = json!(origin);
+        mutations.push(create(name, "artifact", properties));
+        mutations.push(link(
+            name,
+            unit,
+            name,
+            "artifact",
+            json!({"provider":provider,"import_ms":millis("2024-01-01T00:00:00Z")}),
+        ));
+    }
+    let made = store
+        .item_mutate(&key, "seed", None, &mutations)
+        .await
+        .unwrap();
+    let version = ItemReadVersion::from(&made.state);
+    let mut related = step("artifact");
+    related.edge_predicate = equal("provider", "local").into();
+    let mut target = equal("origin", "filesystem");
+    target.types.push("artifact".into());
+    related.target_predicate = target.into();
+    let first_import = DateField {
+        name: "first_import".into(),
+        source: DateSourceSelector::Related {
+            steps: vec![related],
+            owner: DateSourceOwner::Target,
+        },
+        instant_path: Some(vec!["import_ms".into()]),
+        civil_path: Some(vec!["import_day".into()]),
+    };
+    let selector = property(first_import.source.clone(), "origin");
+    let minimum = DateMemberFilter::CalendarRange {
+        start_day: Some(january),
+        end_day: None,
+    };
+    let mut selected = scope("work");
+    let ItemSelection::Query { query } = selected.selection else {
+        unreachable!()
+    };
+    selected.selection = ItemSelection::Dated {
+        selection: DateQuery {
+            query,
+            unit: DateUnitSelector::Identity,
+            fields: vec![
+                DateField {
+                    name: "published".into(),
+                    source: DateSourceSelector::Unit,
+                    instant_path: Some(vec!["published_ms".into()]),
+                    civil_path: Some(vec!["published_day".into()]),
+                },
+                first_import.clone(),
+            ],
+            reduce: DateSourceReduce::Earliest,
+            constraints: vec![DateConstraint {
+                field: first_import,
+                reduce: DateSourceReduce::Earliest,
+                filter: minimum.clone(),
+            }],
+            group_tz: DateTimeZone::Named {
+                name: "Asia/Shanghai".into(),
+            },
+            generation: "correlated-calendar-fallback".into(),
+        },
+        filter: minimum.clone(),
+    };
+    for (filter, unit, expected) in [
+        (minimum.clone(), None, vec!["civil", "instant", "later"]),
+        // Browse must prefer published over the earlier, qualifying import.
+        (
+            DateMemberFilter::CalendarRange {
+                start_day: Some(january + 3),
+                end_day: Some(january + 4),
+            },
+            None,
+            vec!["instant"],
+        ),
+        // A rejected known date cannot retry fallback or manufacture Missing.
+        (
+            DateMemberFilter::CalendarRange {
+                start_day: Some(january),
+                end_day: Some(january + 1),
+            },
+            None,
+            vec![],
+        ),
+        // Earliest strict import cannot borrow this unit's later source.
+        (minimum, Some("old"), vec![]),
+    ] {
+        let mut scoped = selected.clone();
+        let ItemSelection::Dated {
+            filter: current, ..
+        } = &mut scoped.selection
+        else {
+            unreachable!()
+        };
+        *current = filter;
+        if let Some(unit) = unit {
+            scoped.unit_predicate = ItemPredicate::Ids {
+                ids: vec![made.created_items[unit].clone()],
+            };
+        }
+        let page = store
+            .item_selection_members(&key, &members(scoped.clone(), 128))
+            .await
+            .unwrap();
+        assert_eq!(
+            page.entries
+                .iter()
+                .map(|item| item.title.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(page.version, version);
+        assert!(!page.has_more);
+        let expected_groups = if expected.is_empty() {
+            vec![]
+        } else {
+            vec![scalar("filesystem")]
+        };
+        assert_eq!(
+            group_pages(store, &key, groups(scoped.clone(), selector.clone(), 1)).await,
+            expected_groups
+        );
+        let lookup = store
+            .item_selection_group_lookup(
+                &key,
+                &ItemGroupLookupRequest {
+                    scope: scoped.clone(),
+                    selector: selector.clone(),
+                    value_kind: "string".into(),
+                    value_hash: digest("filesystem"),
+                    expected: version.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(lookup.entries, expected_groups);
+        assert_eq!(lookup.version, version);
+        scoped.groups.push(ItemGroupConstraint {
+            selector: selector.clone(),
+            key: scalar("filesystem"),
+        });
+        let grouped = store
+            .item_selection_members(&key, &members(scoped, 128))
+            .await
+            .unwrap();
+        assert_eq!(grouped.entries, page.entries);
+        assert_eq!(grouped.version, version);
+        assert!(!grouped.has_more);
+    }
 }
 
 async fn dynamic_prefix(store: &Store) {
