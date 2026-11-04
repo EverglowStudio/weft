@@ -1,5 +1,8 @@
 #![cfg(not(target_arch = "wasm32"))]
 
+#[path = "item_support/physical.rs"]
+mod physical;
+
 use std::collections::{BTreeMap, BTreeSet};
 use weft_storage::{
     Store,
@@ -102,8 +105,7 @@ fn cache_bounds(store: &Store) {
 fn select(table: &str, key: &ItemSpaceKey) -> SelectStatement {
     Query::select()
         .from(Alias::new(table))
-        .and_where(Expr::col(Alias::new("app_id")).eq(key.app_id.clone()))
-        .and_where(Expr::col(Alias::new("workspace_id")).eq(key.workspace_id.clone()))
+        .and_where(physical::namespace(table, key))
         .to_owned()
 }
 
@@ -155,7 +157,7 @@ async fn item_doc(db: &impl ConnectionTrait, key: &ItemSpaceKey, id: &str) -> St
     let mut query = select("weft_item", key);
     query
         .column(Alias::new("doc_id"))
-        .and_where(Expr::col(Alias::new("item_id")).eq(id));
+        .and_where(Expr::col(Alias::new("item_id")).eq(physical::uuid(id)));
     db.query_one(&query)
         .await
         .unwrap()
@@ -423,7 +425,7 @@ async fn checkpoint(store: &Store, key: &ItemSpaceKey, anchors: &[Anchor]) -> Ch
         "weft_item_fragment_chunk",
     ] {
         let mut query = select(table, key);
-        query.expr_as(Expr::col(Alias::new("app_id")).count(), Alias::new("count"));
+        query.expr_as(Expr::val(1_i64).count(), Alias::new("count"));
         counts.push(
             store
                 .connection()

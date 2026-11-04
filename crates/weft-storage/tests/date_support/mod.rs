@@ -1,4 +1,5 @@
 //! Backend-neutral real-store contracts; also callable by an OPFS Worker host.
+mod unit_date;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use weft_storage::{Store, items::*};
@@ -1951,6 +1952,7 @@ pub async fn calendar_ranges_across_transition_boundaries(store: &Store) {
 }
 
 pub async fn all(store: &Store) {
+    unit_date::all(store).await;
     family_fallback_and_drill(store).await;
     source_pairing_and_reduction(store).await;
     units_counts_and_stale(store).await;

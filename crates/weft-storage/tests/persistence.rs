@@ -27,6 +27,9 @@ async fn assert_platform_tables_only(store: &Store) {
     assert!(names.iter().any(|name| name == "weft_metadata"));
     let item_tables = [
         "weft_item_space",
+        "weft_item_space_key",
+        "weft_item_name",
+        "weft_item_path",
         "weft_item_operation",
         "weft_item_shard",
         "weft_item_fragment_chunk",

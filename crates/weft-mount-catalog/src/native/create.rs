@@ -62,7 +62,7 @@ impl CatalogStore {
             }
             // Check unseen `weft-storage` occupants too; absence from the lazy catalog is
             // not permission to create over an existing canonical graph name.
-            let mut occupied = graph::edges(&sql::space(&mount), &parent.canonical_item_id);
+            let mut occupied = graph::edges(&sql::space(&mount), &parent.canonical_item_id)?;
             occupied
                 .expr(Expr::val(1))
                 .and_where(sql::col("e", "name").eq(&name))

@@ -576,7 +576,6 @@ async fn guarded_conjunction_contract(
     key: &ItemSpaceKey,
     item: &std::collections::BTreeMap<String, String>,
 ) {
-    use sea_orm::ConnectionTrait;
     let mut mutations = Vec::new();
     for name in ["known", "null", "unknown", "known"] {
         mutations.push(assertion(
@@ -690,7 +689,7 @@ async fn guarded_conjunction_contract(
                 "{plan:#?}"
             );
             for index in [owner_type, owner_value] {
-                assert!(plan[index].contains("owner_id=?"), "{plan:#?}");
+                assert!(plan[index].contains("owner_key=?"), "{plan:#?}");
             }
         }
     }
@@ -773,7 +772,7 @@ pub(super) async fn multi_order_contract(store: &Store) {
             assert_eq!(nodes(store, &key, &q, &[128]).await, expected);
             let first = store.item_query(&key, &q, "", 1).await.unwrap();
             let cursor: Value = serde_json::from_str(&first.through).unwrap();
-            assert_eq!(cursor["version"], 3);
+            assert_eq!(cursor["version"], 5);
             assert_eq!(cursor["keys"].as_array().unwrap().len(), 4);
             let mut changed = q.clone();
             changed.order.swap(0, 1);
@@ -977,9 +976,8 @@ pub(super) async fn ordered_candidate_plans(store: &Store) {
             // now deliberately uses the same equality driver as Time/Shuffle.
             let candidate = sqlite_plan_position(&plan, "SEARCH", "candidate", "ordered equality");
             for bound in [
-                "app_id=?",
-                "workspace_id=?",
-                "path_key=?",
+                "space_id=?",
+                "path_id=?",
                 "value_kind=?",
                 "value_hash=?",
                 "owner_kind=?",
@@ -995,17 +993,11 @@ pub(super) async fn ordered_candidate_plans(store: &Store) {
             );
             let item = sqlite_plan_position(&plan, "SEARCH", "i", "ordered equality");
             assert!(
-                candidate < item && plan[item].contains("item_id=?"),
+                candidate < item && plan[item].contains("USING INTEGER PRIMARY KEY (rowid=?)"),
                 "candidate -> exact Item lookup required: {plan:?}"
             );
             for line in plan.iter().filter(|line| line.contains("SEARCH ft ")) {
-                for bound in [
-                    "app_id=?",
-                    "workspace_id=?",
-                    "owner_kind=?",
-                    "owner_id=?",
-                    "type_id=?",
-                ] {
+                for bound in ["space_id=?", "owner_kind=?", "owner_key=?", "type_id=?"] {
                     assert!(
                         line.contains(bound),
                         "type probe must bind {bound}: {plan:?}"
@@ -1051,10 +1043,16 @@ pub(super) async fn ordered_candidate_plans(store: &Store) {
                     .collect()
             );
             let plan = store.item_query_explain(&key, &q, "", 1).await.unwrap();
-            assert!(
-                !plan.iter().any(|line| line.contains("candidate")),
-                "nonmandatory equality/type must not drive ordered query: {plan:?}"
-            );
+            if matches!(q.order.as_slice(), [ItemQueryOrder::Shuffle { .. }]) {
+                // Only the separate mandatory WORK Type may drive Shuffle;
+                // equality and Type leaves below Or/Not remain residual.
+                assert_sqlite_type_candidate(&plan, "nonmandatory equality/type");
+            } else {
+                assert!(
+                    !plan.iter().any(|line| line.contains("candidate")),
+                    "nonmandatory equality/type must not drive ordered query: {plan:?}"
+                );
+            }
         }
     }
 }
@@ -1064,7 +1062,6 @@ pub(super) async fn ordered_candidate_plans(store: &Store) {
 pub(super) async fn ordered_prefix_contract(store: &Store) {
     use ItemRelationDirection::{Incoming, Outgoing};
     use ItemRelationMatch::{All, Any, None as NoTargets};
-    use sea_orm::ConnectionTrait;
 
     let key = space("ordered-prefix");
     let good = [
@@ -1082,6 +1079,7 @@ pub(super) async fn ordered_prefix_contract(store: &Store) {
         "dead-path",
         "dead-target",
         "deleted",
+        "wrong-scope",
     ];
     let mut mutations: Vec<_> = ["at", "source", "role", "confirmed", "scope"]
         .into_iter()
@@ -1099,6 +1097,14 @@ pub(super) async fn ordered_prefix_contract(store: &Store) {
         "excluded",
     ] {
         mutations.push(create(name, name, &["aux"], json!({})));
+    }
+    for index in 0..65 {
+        mutations.push(create(
+            &format!("deep-{index}"),
+            "bridge",
+            &["aux"],
+            json!({}),
+        ));
     }
     for (name, time) in good {
         let value = if name == "invalid" {
@@ -1118,7 +1124,9 @@ pub(super) async fn ordered_prefix_contract(store: &Store) {
         .await
         .unwrap();
     let item = &made.created_items;
-    let evidence = json!({"source":"primary","role":"creator","confirmed":true,"scope":"chosen"});
+    let chosen_scope = format!("{}chosen", "x".repeat(80));
+    let evidence =
+        json!({"source":"primary","role":"creator","confirmed":true,"scope":chosen_scope});
     let mut edges = vec![
         assertion(
             "folder",
@@ -1136,11 +1144,34 @@ pub(super) async fn ordered_prefix_contract(store: &Store) {
         ),
         assertion("dead", &item["root"], &item["dead"], "contains", json!({})),
     ];
+    for index in 0..65 {
+        let parent = if index == 0 {
+            "folder".into()
+        } else {
+            format!("deep-{}", index - 1)
+        };
+        edges.push(assertion(
+            &format!("deep-{index}"),
+            &item[&parent],
+            &item[&format!("deep-{index}")],
+            "contains",
+            json!({}),
+        ));
+    }
+    edges.push(assertion(
+        "deep-cycle",
+        &item["deep-64"],
+        &item["deep-16"],
+        "contains",
+        json!({}),
+    ));
     for name in good.iter().map(|row| row.0).chain(bad) {
         edges.push(assertion(
             &format!("path-{name}"),
             &item[if name == "dead-path" {
                 "dead"
+            } else if name == "d" {
+                "deep-64"
             } else {
                 "folder"
             }],
@@ -1154,7 +1185,9 @@ pub(super) async fn ordered_prefix_contract(store: &Store) {
             _ => "author",
         };
         let value = if name == "split" {
-            json!({"source":"primary","role":"wrong","confirmed":true,"scope":"chosen"})
+            json!({"source":"primary","role":"wrong","confirmed":true,"scope":chosen_scope})
+        } else if name == "wrong-scope" {
+            json!({"source":"primary","role":"creator","confirmed":true,"scope":format!("{}other", "x".repeat(80))})
         } else {
             evidence.clone()
         };
@@ -1180,7 +1213,7 @@ pub(super) async fn ordered_prefix_contract(store: &Store) {
         let excluded = if name == "banned" {
             evidence.clone()
         } else {
-            json!({"source":"primary","role":"creator","confirmed":false,"scope":"chosen"})
+            json!({"source":"primary","role":"creator","confirmed":false,"scope":chosen_scope})
         };
         edges.push(assertion(
             &format!("exclude-{name}"),
@@ -1196,7 +1229,7 @@ pub(super) async fn ordered_prefix_contract(store: &Store) {
             &item["author"],
             &item["split"],
             "authored",
-            json!({"source":"backup","role":"creator","confirmed":true,"scope":"chosen"}),
+            json!({"source":"backup","role":"creator","confirmed":true,"scope":chosen_scope}),
         ),
         assertion(
             "duplicate-tag",
@@ -1226,7 +1259,7 @@ pub(super) async fn ordered_prefix_contract(store: &Store) {
         eq(&["source"], ItemScalar::String("primary".into())),
         eq(&["role"], ItemScalar::String("creator".into())),
         eq(&["confirmed"], ItemScalar::Bool(true)),
-        eq(&["scope"], ItemScalar::String("chosen".into())),
+        eq(&["scope"], ItemScalar::String(chosen_scope)),
     ]);
     let relation = |name: &str, direction, names: &[&str], mode| {
         let mut value = clause(
@@ -1266,7 +1299,13 @@ pub(super) async fn ordered_prefix_contract(store: &Store) {
         ]),
         order: vec![],
     };
+    let complete_query = q.clone();
     for time_order in [false, true] {
+        // The root is aux and cannot pass prefix-work. Including it keeps the
+        // original Time prefix strategy covered with the identical result set.
+        if let ItemQueryScope::Reachable { include_self, .. } = &mut q.scope {
+            *include_self = time_order;
+        }
         for direction in [ItemSortDirection::Asc, ItemSortDirection::Desc] {
             q.order = vec![if time_order {
                 ItemQueryOrder::Time {
@@ -1304,7 +1343,17 @@ pub(super) async fn ordered_prefix_contract(store: &Store) {
                     .iter()
                     .filter(|row| !time_order || row.1.is_some())
                     .count();
-                let selected = !missing_cursor && remaining >= 2;
+                // The fixed outgoing All scope has fewer than 4096 members.
+                // Single Title pages use that complete set; Time keeps its proof.
+                let small_scope = !time_order;
+                if small_scope {
+                    assert_small_descendants_plan(
+                        &plan,
+                        store.connection().get_database_backend(),
+                        "ordered composition small descendants",
+                    );
+                }
+                let selected = !small_scope && !missing_cursor && remaining >= 2;
                 assert_eq!(
                     plan.iter()
                         .any(|line| line.starts_with("WEFT PLAN: ordered prefix selected")),
@@ -1314,9 +1363,12 @@ pub(super) async fn ordered_prefix_contract(store: &Store) {
                 assert_eq!(
                     plan.iter()
                         .any(|line| line.starts_with("WEFT PLAN: ordered prefix insufficient")),
-                    !missing_cursor && !selected,
+                    !small_scope && !missing_cursor && !selected,
                     "{plan:#?}"
                 );
+                // OWNER-KEY-PLAN: Time now joins Item before UUID tie ordering
+                // and LIMIT. Preserve the existing prefix/materialization gates
+                // until the main lane records actual candidate SQLite/PG plans.
                 if selected
                     && store.connection().get_database_backend() == sea_orm::DbBackend::Sqlite
                 {
@@ -1344,11 +1396,11 @@ pub(super) async fn ordered_prefix_contract(store: &Store) {
                         })
                         .unwrap_or_else(|| panic!("{plan:#?}"));
                     let driver = &plan[driver_index];
-                    for bound in ["app_id=?", "workspace_id=?"] {
+                    for bound in ["space_id=?"] {
                         assert!(driver.contains(bound), "{plan:#?}");
                     }
                     if time_order {
-                        for bound in ["owner_kind=?", "path_key=?"] {
+                        for bound in ["owner_kind=?", "path_id=?"] {
                             assert!(driver.contains(bound), "{plan:#?}");
                         }
                         assert!(
@@ -1374,7 +1426,10 @@ pub(super) async fn ordered_prefix_contract(store: &Store) {
                             "time prefix Item lookup before materialization",
                         ) + driver_index
                             + 1;
-                        assert!(plan[point].contains("item_id=?"), "{plan:#?}");
+                        assert!(
+                            plan[point].contains("USING INTEGER PRIMARY KEY (rowid=?)"),
+                            "{plan:#?}"
+                        );
                     }
                     // Full matching reads the bounded listing rows directly.
                     // No independent Item lookup may move ahead of the cap.
@@ -1404,7 +1459,7 @@ pub(super) async fn ordered_prefix_contract(store: &Store) {
                 );
                 assert_eq!(page.has_more, index + 1 < expected.len());
                 let cursor: Value = serde_json::from_str(&page.through).unwrap();
-                assert_eq!(cursor["version"], 3);
+                assert_eq!(cursor["version"], 5);
                 assert_eq!(cursor["keys"].as_array().unwrap().len(), 1);
                 after = page.through;
             }
@@ -1481,18 +1536,22 @@ pub(super) async fn ordered_prefix_contract(store: &Store) {
     };
     assert_eq!(store.item_query(&key, &q, "", 1).await, Err(error.clone()));
     assert_eq!(store.item_query_explain(&key, &q, "", 1).await, Err(error));
-    ordered_prefix_cap_contract(store).await;
+    ordered_prefix_cap_contract(store, &key, &complete_query, item, &good).await;
 }
 
-async fn ordered_prefix_cap_contract(store: &Store) {
-    let key = space("ordered-prefix-cap");
+async fn ordered_prefix_cap_contract(
+    store: &Store,
+    key: &ItemSpaceKey,
+    complete_query: &ItemQuery,
+    item: &std::collections::BTreeMap<String, String>,
+    good: &[(&str, Option<i64>)],
+) {
     let seed = store
         .item_mutate(
-            &key,
-            "seed",
+            key,
+            "cap-seed",
             None,
             &[
-                definition("at", true),
                 create("root", "root", &["aux"], json!({})),
                 create("tail-a", "tail-a", &["cap"], json!({"at":-1})),
                 create("tail-b", "tail-b", &["cap"], json!({"at":-2})),
@@ -1512,13 +1571,13 @@ async fn ordered_prefix_cap_contract(store: &Store) {
                 create(
                     &format!("padding-{}", batch * 128 + index),
                     "before",
-                    &["cap"],
+                    &["cap", "prefix-work"],
                     json!({"at":100}),
                 )
             })
             .collect();
         store
-            .item_mutate(&key, &format!("padding-{batch}"), None, &mutations)
+            .item_mutate(key, &format!("padding-{batch}"), None, &mutations)
             .await
             .unwrap();
     }
@@ -1543,14 +1602,39 @@ async fn ordered_prefix_cap_contract(store: &Store) {
         },
     ] {
         q.order = vec![order];
-        let plan = store.item_query_explain(&key, &q, "", 1).await.unwrap();
-        assert!(
+        let time_order = matches!(q.order[0], ItemQueryOrder::Time { .. });
+        // This aux root is filtered out; retain the legacy prefix cap test.
+        if let ItemQueryScope::Reachable { include_self, .. } = &mut q.scope {
+            *include_self = time_order;
+        }
+        let plan = store.item_query_explain(key, &q, "", 1).await.unwrap();
+        if !time_order {
+            assert_small_descendants_plan(
+                &plan,
+                store.connection().get_database_backend(),
+                "three descendants with outside padding",
+            );
+        }
+        assert_eq!(
             plan.iter()
                 .any(|line| line.starts_with("WEFT PLAN: ordered prefix insufficient")),
+            time_order,
             "{plan:#?}"
         );
         assert_eq!(
-            nodes(store, &key, &q, &[1]).await,
+            plan.iter()
+                .any(|line| line.contains("forward Time stream selected")),
+            time_order,
+            "{plan:#?}"
+        );
+        assert_eq!(
+            plan.iter()
+                .any(|line| line.contains("complete canonical plan retained")),
+            false,
+            "{plan:#?}"
+        );
+        assert_eq!(
+            nodes(store, key, &q, &[1]).await,
             ["tail-a", "tail-b", "tail-c"].map(|name| seed.created_items[name].clone())
         );
     }
@@ -1580,7 +1664,7 @@ async fn ordered_prefix_cap_contract(store: &Store) {
         })
         .into();
     for limit in [2, 3] {
-        let plan = store.item_query_explain(&key, &q, "", limit).await.unwrap();
+        let plan = store.item_query_explain(key, &q, "", limit).await.unwrap();
         let decision = if limit == 2 {
             "WEFT PLAN: ordered prefix selected"
         } else {
@@ -1590,17 +1674,385 @@ async fn ordered_prefix_cap_contract(store: &Store) {
             plan.iter().any(|line| line.starts_with(decision)),
             "{plan:#?}"
         );
-        let page = store.item_query(&key, &q, "", limit).await.unwrap();
+        let page = store.item_query(key, &q, "", limit).await.unwrap();
         assert_eq!(page.entries, summaries[..limit as usize]);
         assert_eq!(page.has_more, limit == 2);
-        let next = store
-            .item_query(&key, &q, &page.through, 128)
-            .await
-            .unwrap();
+        let next = store.item_query(key, &q, &page.through, 128).await.unwrap();
         assert_eq!(next.entries, summaries[limit as usize..]);
         assert!(!next.has_more);
         if next.entries.is_empty() {
             assert_eq!(next.through, page.through);
         }
     }
+    forward_time_contract(store, key, complete_query, item, good).await;
+}
+
+/// Reuse the cap's 4096 outside Items and the existing same-edge/All/None
+/// fixture. Only the two i64::MAX works precede that padding; the other present
+/// works (including the deep-cycle i64::MIN work) require the forward stream.
+async fn forward_time_contract(
+    store: &Store,
+    key: &ItemSpaceKey,
+    base: &ItemQuery,
+    item: &std::collections::BTreeMap<String, String>,
+    good: &[(&str, Option<i64>)],
+) {
+    let mut query = base.clone();
+    // Keep the original prefix/forward-stream assertions. The shared page
+    // oracle below also exercises exclude-self through the complete scope.
+    if let ItemQueryScope::Reachable { include_self, .. } = &mut query.scope {
+        *include_self = true;
+    }
+    query.order = vec![ItemQueryOrder::Time {
+        path: vec!["at".into()],
+        direction: ItemSortDirection::Desc,
+    }];
+    let mut values: std::collections::BTreeMap<_, _> = good
+        .iter()
+        .map(|(name, value)| (item[*name].clone(), *value))
+        .collect();
+    // The successful cheap prefix still wins; C3 must not run first.
+    let prefix = store.item_query_explain(key, &query, "", 1).await.unwrap();
+    assert!(
+        prefix
+            .iter()
+            .any(|line| line.starts_with("WEFT PLAN: ordered prefix selected")),
+        "{prefix:#?}"
+    );
+    assert!(
+        !prefix
+            .iter()
+            .any(|line| line.contains("forward Time stream")),
+        "{prefix:#?}"
+    );
+
+    // Resume inside the i64::MAX tie: the prefix retains only one full match,
+    // while C3 has three. Its cursor must not skip the second MAX or lookahead.
+    let first = store.item_query(key, &query, "", 1).await.unwrap();
+    let mut tied = [item["a"].clone(), item["b"].clone()];
+    tied.sort();
+    assert_eq!(first.entries[0].item.id, tied[0]);
+    let plan = store
+        .item_query_explain(key, &query, &first.through, 2)
+        .await
+        .unwrap();
+    assert!(
+        plan.iter()
+            .any(|line| line.contains("forward Time stream selected")),
+        "{plan:#?}"
+    );
+    assert!(
+        !plan
+            .iter()
+            .any(|line| line.contains("complete canonical plan retained")),
+        "{plan:#?}"
+    );
+    let resumed = store
+        .item_query(key, &query, &first.through, 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        resumed
+            .entries
+            .iter()
+            .map(|entry| entry.item.id.clone())
+            .collect::<Vec<_>>(),
+        [tied[1].clone(), item["c"].clone()]
+    );
+    assert!(resumed.has_more);
+    let cursor: Value = serde_json::from_str(&resumed.through).unwrap();
+    assert_eq!(cursor["id"], item["c"]);
+    assert_eq!(cursor["keys"], json!([{"kind":"time","value":-1}]));
+
+    // Exercise the short present stream before filling one real 128-row page.
+    forward_time_pages(store, key, &ItemReadPoint::Current, &query, &values, 3).await;
+    forward_time_pages(store, key, &ItemReadPoint::Current, &query, &values, 128).await;
+    let extra: Vec<_> = (0..125)
+        .map(|index| {
+            create(
+                &format!("forward-{index}"),
+                "tied",
+                &["prefix-work"],
+                json!({"at":-10}),
+            )
+        })
+        .collect();
+    let made = store
+        .item_mutate(key, "forward-time-items", None, &extra)
+        .await
+        .unwrap();
+    let evidence = json!({"source":"primary","role":"creator","confirmed":true,"scope":format!("{}chosen", "x".repeat(80))});
+    let mut edges = Vec::new();
+    for (name, id) in &made.created_items {
+        values.insert(id.clone(), Some(-10));
+        edges.push(assertion(
+            &format!("path-{name}"),
+            &item["root"],
+            id,
+            "contains",
+            json!({}),
+        ));
+        edges.push(assertion(
+            &format!("author-{name}"),
+            &item["author"],
+            id,
+            "authored",
+            evidence.clone(),
+        ));
+        for tag in ["tag-a", "tag-b"] {
+            edges.push(assertion(
+                &format!("{tag}-{name}"),
+                id,
+                &item[tag],
+                "tagged",
+                evidence.clone(),
+            ));
+        }
+    }
+    store
+        .item_mutate(key, "forward-time-edges", None, &edges)
+        .await
+        .unwrap();
+    let retained = store
+        .item_retain_current(key, "forward-time")
+        .await
+        .unwrap();
+    let point = ItemReadPoint::Retained(retained.clone());
+    for read in [&ItemReadPoint::Current, &point] {
+        // Exactly 129 present matches now prove a full 128-row C3 page. The
+        // final present row and both missing works must survive continuation.
+        forward_time_pages(store, key, read, &query, &values, 3).await;
+        forward_time_pages(store, key, read, &query, &values, 128).await;
+    }
+    // A second order key remains canonical. Titles tie, so its full listing
+    // must equal the fixture oracle without changing the single-key cursor.
+    let mut multi = query.clone();
+    multi.order.push(ItemQueryOrder::Title {
+        direction: ItemSortDirection::Desc,
+    });
+    let plan = store.item_query_explain(key, &multi, "", 3).await.unwrap();
+    assert!(
+        !plan.iter().any(|line| line.starts_with("WEFT PLAN:")),
+        "{plan:#?}"
+    );
+    let all = store.item_query(key, &query, "", 128).await.unwrap();
+    assert_eq!(
+        store
+            .item_query(key, &multi, "", 128)
+            .await
+            .unwrap()
+            .entries,
+        all.entries
+    );
+
+    store
+        .item_mutate(
+            key,
+            "forward-time-change",
+            None,
+            &[
+                ItemMutation::SetProperty {
+                    item: ItemRef::Id(item["a"].clone()),
+                    key: "at".into(),
+                    value: None,
+                },
+                ItemMutation::SetProperty {
+                    item: ItemRef::Id(item["d"].clone()),
+                    key: "at".into(),
+                    value: Some(json!(i64::MAX)),
+                },
+                ItemMutation::SetProperty {
+                    item: ItemRef::Id(item["missing"].clone()),
+                    key: "at".into(),
+                    value: Some(json!(i64::MIN)),
+                },
+                // Removing a relation endpoint hides b's evidence without removing b.
+                ItemMutation::Delete {
+                    item: ItemRef::Id(item["other-author"].clone()),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let mut current = values.clone();
+    current.remove(&item["b"]);
+    current.insert(item["a"].clone(), None);
+    current.insert(item["d"].clone(), Some(i64::MAX));
+    current.insert(item["missing"].clone(), Some(i64::MIN));
+    // Historical Time/Item/Edge/Type sources must still select the original C3
+    // page. Current has exactly 128 present matches and must keep its tail.
+    forward_time_pages(store, key, &point, &query, &values, 3).await;
+    forward_time_pages(store, key, &point, &query, &values, 128).await;
+    forward_time_pages(store, key, &ItemReadPoint::Current, &query, &current, 3).await;
+    forward_time_pages(store, key, &ItemReadPoint::Current, &query, &current, 128).await;
+    store.item_release_retained(&retained).await.unwrap();
+    assert_eq!(
+        store.item_query_at(key, &point, &query, "", 3).await,
+        Err(ItemError::StaleVersion)
+    );
+    assert_eq!(
+        store
+            .item_query_explain_at(key, &point, &query, "", 3)
+            .await,
+        Err(ItemError::StaleVersion)
+    );
+}
+
+async fn forward_time_pages(
+    store: &Store,
+    key: &ItemSpaceKey,
+    point: &ItemReadPoint,
+    query: &ItemQuery,
+    values: &std::collections::BTreeMap<String, Option<i64>>,
+    first_limit: u32,
+) {
+    forward_time_pages_one(store, key, point, query, values, first_limit).await;
+    let mut complete = query.clone();
+    if let ItemQueryScope::Reachable { include_self, .. } = &mut complete.scope {
+        *include_self = false;
+    }
+    forward_time_pages_one(store, key, point, &complete, values, first_limit).await;
+}
+
+async fn forward_time_pages_one(
+    store: &Store,
+    key: &ItemSpaceKey,
+    point: &ItemReadPoint,
+    query: &ItemQuery,
+    values: &std::collections::BTreeMap<String, Option<i64>>,
+    first_limit: u32,
+) {
+    let mut expected: Vec<_> = values.keys().cloned().collect();
+    expected.sort_by(|a, b| {
+        match (values[a], values[b]) {
+            (Some(a), Some(b)) => b.cmp(&a),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        }
+        .then_with(|| a.cmp(b))
+    });
+    let expected: Vec<_> = expected
+        .into_iter()
+        .map(|id| ItemEntry {
+            item: ItemSummary {
+                id,
+                kind: ItemContentKind::Metadata,
+                types: vec!["prefix-work".into()],
+                title: "tied".into(),
+                file: None,
+                alive: true,
+            },
+            edge: None,
+        })
+        .collect();
+    let mut after = String::new();
+    let mut offset = 0;
+    for limit in [first_limit, 1, 128]
+        .into_iter()
+        .cycle()
+        .take(expected.len() + 1)
+    {
+        let plan = store
+            .item_query_explain_at(key, point, query, &after, limit)
+            .await
+            .unwrap();
+        let small_scope = matches!(
+            query.scope,
+            ItemQueryScope::Reachable {
+                include_self: false,
+                ..
+            }
+        );
+        if small_scope {
+            if matches!(point, ItemReadPoint::Current) {
+                assert_small_descendants_plan(
+                    &plan,
+                    store.connection().get_database_backend(),
+                    "complete small Time scope",
+                );
+            } else {
+                assert!(
+                    plan.iter().any(|line| line.contains("small_descendants")),
+                    "{plan:#?}"
+                );
+                assert!(
+                    !plan
+                        .iter()
+                        .any(|line| line.contains("ordered_prefix")
+                            || line.starts_with("WEFT PLAN:")),
+                    "{plan:#?}"
+                );
+            }
+        } else if offset == 0 {
+            let sufficient =
+                values.values().filter(|value| value.is_some()).count() > limit as usize;
+            assert!(
+                plan.iter()
+                    .any(|line| line.starts_with("WEFT PLAN: ordered prefix insufficient")),
+                "{plan:#?}"
+            );
+            assert_eq!(
+                plan.iter()
+                    .any(|line| line.contains("forward Time stream selected")),
+                sufficient,
+                "{plan:#?}"
+            );
+            assert_eq!(
+                plan.iter().any(|line| line.contains(
+                    "forward Time stream insufficient; complete canonical plan retained"
+                )),
+                !sufficient,
+                "{plan:#?}"
+            );
+            if sufficient {
+                assert!(
+                    !plan
+                        .iter()
+                        .any(|line| line.contains("complete canonical plan retained")
+                            || line.contains("time_order_0")
+                            || line.contains("ordered_prefix")),
+                    "{plan:#?}"
+                );
+            }
+        }
+        let page = store
+            .item_query_at(key, point, query, &after, limit)
+            .await
+            .unwrap();
+        let end = (offset + limit as usize).min(expected.len());
+        assert_eq!(page.entries, expected[offset..end]);
+        assert_eq!(page.has_more, end < expected.len());
+        if let Some(last) = page.entries.last() {
+            let cursor: Value = serde_json::from_str(&page.through).unwrap();
+            assert_eq!(cursor["version"], 5);
+            assert_eq!(cursor["id"], last.item.id);
+            assert_eq!(
+                cursor["keys"],
+                json!([{"kind":"time","value":values[&last.item.id]}])
+            );
+            assert_ne!(after, page.through);
+        }
+        after = page.through;
+        offset = end;
+        if !page.has_more {
+            let tail = store
+                .item_query_at(key, point, query, &after, 1)
+                .await
+                .unwrap();
+            assert!(tail.entries.is_empty() && !tail.has_more);
+            assert_eq!(tail.through, after);
+            // A missing-time cursor never enters either present-only candidate.
+            let plan = store
+                .item_query_explain_at(key, point, query, &after, 1)
+                .await
+                .unwrap();
+            assert!(
+                !plan.iter().any(|line| line.starts_with("WEFT PLAN:")),
+                "{plan:#?}"
+            );
+            break;
+        }
+    }
+    assert_eq!(offset, expected.len());
 }

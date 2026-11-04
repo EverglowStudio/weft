@@ -3,6 +3,31 @@ use sea_orm::sea_query::{Alias, Expr, ExprTrait, Query};
 
 const WAIT: Duration = Duration::from_secs(5);
 
+#[tokio::test]
+async fn sqlite_initialization_preserves_memory_identity_and_pool_wait_budget() {
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    let identity = store.identity().await.unwrap();
+    let pool = store.connection.get_sqlite_connection_pool();
+    assert_eq!(pool.options().get_max_connections(), 1);
+    assert_eq!(pool.options().get_min_connections(), 1);
+    assert_eq!(pool.options().get_acquire_timeout(), WAIT);
+    let mut held = pool.acquire().await.unwrap();
+    let cache: i64 = sqlx::query_scalar("PRAGMA cache_size")
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    assert_eq!(cache, -32768);
+    let error = tokio::time::timeout(WAIT * 2, pool.acquire())
+        .await
+        .expect("ordinary pool wait must remain bounded")
+        .err()
+        .expect("the only connection is still checked out");
+    assert!(matches!(error, sqlx::Error::PoolTimedOut));
+    drop(held);
+    assert_eq!(store.identity().await.unwrap(), identity);
+    store.close().await.unwrap();
+}
+
 async fn old_database(url: &str) {
     let store = Store::open(url).await.unwrap();
     store

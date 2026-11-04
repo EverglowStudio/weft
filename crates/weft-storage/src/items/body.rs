@@ -304,7 +304,12 @@ fn missing(key: &ItemBodyKey) -> ItemBodySnapshot {
     }
 }
 async fn lock_item(tx: &DatabaseTransaction, key: &ItemBodyKey) -> ItemResult<Option<item::Model>> {
-    let query = item::Entity::find_by_id(pk(key));
+    let Some(space_id) = physical_keys::find_space(tx, &key.space).await? else {
+        return Ok(None);
+    };
+    let query = item::Entity::find()
+        .filter(item::Column::SpaceId.eq(space_id))
+        .filter(item::Column::ItemId.eq(physical_keys::uuid_bytes(&key.item_id)?));
     let query = if tx.get_database_backend() == DbBackend::Postgres {
         query.lock_exclusive()
     } else {

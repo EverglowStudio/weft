@@ -435,7 +435,7 @@ async fn round_inner(
     let generations = repository
         .catalog(|catalog, mount| async move { catalog.pending_generations(&mount).await }.boxed())
         .await?;
-    for generation in generations.into_iter().take(1) {
+    if let Some(generation) = generations.into_iter().next() {
         let operation = generation.intent.operation_id.clone();
         let stage = repository.staging(operation.clone()).await?;
         match executor.publish(stage).await? {

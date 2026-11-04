@@ -1,6 +1,10 @@
 //! A finite mapping of metadata query inputs; current queries retain their SQL shape.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod retained_tests;
+
 use super::{
-    ItemReadPoint, ItemReadVersion, ItemResult, ItemSpaceKey, RetainedItemInput, retained_inputs,
+    ItemReadPoint, ItemReadVersion, ItemResult, ItemSpaceKey, RetainedItemInput,
+    physical_keys::OwnerKind, retained_inputs,
 };
 use sea_orm::{
     DatabaseTransaction,
@@ -8,6 +12,60 @@ use sea_orm::{
         Alias, Cond, Expr, ExprTrait, IntoIden, IntoTableRef, JoinType, Query, TableRef, UnionType,
     },
 };
+
+/// A query-local owner carries both its physical key and public identity.
+#[derive(Clone)]
+pub(super) struct OwnerRef {
+    kind: OwnerKind,
+    space: Expr,
+    key: Expr,
+    uuid: Expr,
+}
+
+impl OwnerRef {
+    pub(super) fn item(alias: &str) -> Self {
+        Self::projected(
+            OwnerKind::Item,
+            Expr::col((Alias::new(alias), Alias::new("space_id"))),
+            Expr::col((Alias::new(alias), Alias::new("local_id"))),
+            Expr::col((Alias::new(alias), Alias::new("item_id"))),
+        )
+    }
+
+    pub(super) fn edge(alias: &str) -> Self {
+        Self::projected(
+            OwnerKind::Edge,
+            Expr::col((Alias::new(alias), Alias::new("space_id"))),
+            Expr::col((Alias::new(alias), Alias::new("local_id"))),
+            Expr::col((Alias::new(alias), Alias::new("edge_id"))),
+        )
+    }
+
+    pub(super) fn projected(kind: OwnerKind, space: Expr, key: Expr, uuid: Expr) -> Self {
+        Self {
+            kind,
+            space,
+            key,
+            uuid,
+        }
+    }
+
+    pub(super) fn kind(&self) -> OwnerKind {
+        self.kind
+    }
+
+    pub(super) fn space(&self) -> Expr {
+        self.space.clone()
+    }
+
+    pub(super) fn key(&self) -> Expr {
+        self.key.clone()
+    }
+
+    pub(super) fn uuid(&self) -> Expr {
+        self.uuid.clone()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum QueryTable {
@@ -50,12 +108,12 @@ impl QueryTable {
         format!("{}_history", self.name())
     }
 
-    /// Original columns plus the current validity start. History adds three columns.
+    /// Projection columns plus the current validity start. History adds three columns.
     pub(super) fn columns(self) -> &'static [&'static str] {
         match self {
             Self::Item => &[
-                "app_id",
-                "workspace_id",
+                "local_id",
+                "space_id",
                 "item_id",
                 "doc_id",
                 "native_id",
@@ -74,8 +132,8 @@ impl QueryTable {
                 "valid_from",
             ],
             Self::Edge => &[
-                "app_id",
-                "workspace_id",
+                "local_id",
+                "space_id",
                 "edge_id",
                 "doc_id",
                 "native_id",
@@ -84,10 +142,9 @@ impl QueryTable {
                 "created_by",
                 "parent_id",
                 "child_id",
-                "relation",
+                "relation_id",
                 "types",
                 "position",
-                "edge_sort",
                 "alive",
                 "projected_bytes",
                 "name",
@@ -95,21 +152,18 @@ impl QueryTable {
                 "valid_from",
             ],
             Self::Type => &[
-                "app_id",
-                "workspace_id",
+                "space_id",
                 "owner_kind",
-                "owner_id",
+                "owner_key",
                 "type_id",
                 "valid_from",
             ],
             Self::Property => &[
-                "app_id",
-                "workspace_id",
+                "space_id",
                 "owner_kind",
-                "owner_id",
+                "owner_key",
                 "entry_id",
-                "path_key",
-                "path",
+                "path_id",
                 "value_kind",
                 "value_key",
                 "value_hash",
@@ -117,38 +171,33 @@ impl QueryTable {
                 "valid_from",
             ],
             Self::Presence => &[
-                "app_id",
-                "workspace_id",
+                "space_id",
                 "owner_kind",
-                "owner_id",
-                "property_name",
+                "owner_key",
+                "property_id",
                 "valid_from",
             ],
             Self::Reference => &[
-                "app_id",
-                "workspace_id",
+                "space_id",
                 "owner_kind",
-                "owner_id",
-                "property_name",
+                "owner_key",
+                "property_id",
                 "target_id",
                 "valid_from",
             ],
             Self::Time => &[
-                "app_id",
-                "workspace_id",
+                "space_id",
                 "owner_kind",
-                "owner_id",
-                "path_key",
-                "path",
+                "owner_key",
+                "path_id",
                 "time_key",
                 "valid_from",
             ],
             Self::Definition => &[
-                "app_id",
-                "workspace_id",
+                "space_id",
                 "item_id",
                 "kind",
-                "name",
+                "name_id",
                 "active",
                 "definition",
                 "valid_from",
@@ -158,115 +207,65 @@ impl QueryTable {
 
     pub(super) fn primary(self) -> &'static [&'static str] {
         match self {
-            Self::Item | Self::Definition => &["app_id", "workspace_id", "item_id"],
-            Self::Edge => &["app_id", "workspace_id", "edge_id"],
-            Self::Type => &[
-                "app_id",
-                "workspace_id",
-                "owner_kind",
-                "owner_id",
-                "type_id",
-            ],
-            Self::Property => &[
-                "app_id",
-                "workspace_id",
-                "owner_kind",
-                "owner_id",
-                "entry_id",
-            ],
-            Self::Presence => &[
-                "app_id",
-                "workspace_id",
-                "owner_kind",
-                "owner_id",
-                "property_name",
-            ],
+            // History identity stays on the public natural key, independently
+            // of the current Item and Edge tables' local primary keys.
+            Self::Item | Self::Definition => &["space_id", "item_id"],
+            Self::Edge => &["space_id", "edge_id"],
+            Self::Type => &["space_id", "owner_kind", "owner_key", "type_id"],
+            Self::Property => &["space_id", "owner_kind", "owner_key", "entry_id"],
+            Self::Presence => &["space_id", "owner_kind", "owner_key", "property_id"],
             Self::Reference => &[
-                "app_id",
-                "workspace_id",
+                "space_id",
                 "owner_kind",
-                "owner_id",
-                "property_name",
+                "owner_key",
+                "property_id",
                 "target_id",
             ],
-            Self::Time => &[
-                "app_id",
-                "workspace_id",
-                "owner_kind",
-                "owner_id",
-                "path_key",
-            ],
+            Self::Time => &["space_id", "owner_kind", "owner_key", "path_id"],
         }
     }
 
-    /// Query keys mirror the current projection, then bound the validity interval.
+    /// History lookups preserve UUID ordering and add direct local-key joins.
     pub(super) fn indexes(self) -> &'static [&'static [&'static str]] {
         match self {
             Self::Item => &[
-                &["app_id", "workspace_id", "alive", "title_sort", "item_id"],
-                &["app_id", "workspace_id", "alive", "item_id"],
-                &["file_hash", "app_id", "workspace_id", "item_id"],
+                &["space_id", "alive", "title_sort", "item_id"],
+                &["space_id", "alive", "item_id"],
+                &["file_hash", "space_id", "item_id"],
+                &["space_id", "local_id"],
             ],
             Self::Edge => &[
                 &[
-                    "app_id",
-                    "workspace_id",
+                    "space_id",
                     "parent_id",
-                    "relation",
+                    "relation_id",
                     "alive",
                     "position",
-                    "edge_sort",
-                ],
-                &[
-                    "app_id",
-                    "workspace_id",
-                    "child_id",
-                    "relation",
-                    "alive",
                     "edge_id",
                 ],
-                &["app_id", "workspace_id", "relation", "edge_id"],
+                &["space_id", "child_id", "relation_id", "alive", "edge_id"],
+                &["space_id", "relation_id", "edge_id"],
+                &["space_id", "local_id"],
             ],
-            Self::Type => &[&[
-                "app_id",
-                "workspace_id",
-                "type_id",
-                "owner_kind",
-                "owner_id",
-            ]],
+            Self::Type => &[&["space_id", "type_id", "owner_kind", "owner_key"]],
             Self::Property => &[&[
-                "app_id",
-                "workspace_id",
-                "path_key",
+                "space_id",
+                "path_id",
                 "value_kind",
                 "value_hash",
                 "owner_kind",
-                "owner_id",
+                "owner_key",
             ]],
-            Self::Presence => &[&[
-                "app_id",
-                "workspace_id",
-                "property_name",
-                "owner_kind",
-                "owner_id",
-            ]],
+            Self::Presence => &[&["space_id", "property_id", "owner_kind", "owner_key"]],
             Self::Reference => &[&[
-                "app_id",
-                "workspace_id",
-                "property_name",
+                "space_id",
+                "property_id",
                 "target_id",
                 "owner_kind",
-                "owner_id",
+                "owner_key",
             ]],
-            Self::Time => &[&[
-                "app_id",
-                "workspace_id",
-                "owner_kind",
-                "path_key",
-                "time_key",
-                "owner_id",
-            ]],
-            Self::Definition => &[&["app_id", "workspace_id", "kind", "name", "item_id"]],
+            Self::Time => &[&["space_id", "owner_kind", "path_id", "time_key", "owner_key"]],
+            Self::Definition => &[&["space_id", "kind", "name_id", "item_id"]],
         }
     }
 }
@@ -276,6 +275,10 @@ impl QueryTable {
 pub(super) struct QuerySource {
     input: Option<RetainedItemInput>,
     version: ItemReadVersion,
+    // Snapshot-local physical choice; the retained input keeps its owner identity.
+    uses_history: bool,
+    // None is a pure builder; Some(None) is an already-resolved absent space.
+    space_id: Option<Option<i64>>,
 }
 
 impl QuerySource {
@@ -283,6 +286,8 @@ impl QuerySource {
     pub(super) fn current() -> Self {
         Self {
             input: None,
+            uses_history: false,
+            space_id: None,
             version: ItemReadVersion {
                 epoch: String::new(),
                 change_head: 0,
@@ -295,9 +300,14 @@ impl QuerySource {
         key: &ItemSpaceKey,
         point: &ItemReadPoint,
     ) -> ItemResult<Self> {
-        let version = match point {
-            ItemReadPoint::Current => retained_inputs::current_version(tx, key).await?,
-            ItemReadPoint::Retained(input) => retained_inputs::validate(tx, key, input).await?,
+        let (version, uses_history) = match point {
+            ItemReadPoint::Current => (retained_inputs::current_version(tx, key).await?, false),
+            ItemReadPoint::Retained(input) => {
+                let version = retained_inputs::validate(tx, key, input).await?;
+                let current = retained_inputs::current_version(tx, key).await?;
+                let uses_history = version != current;
+                (version, uses_history)
+            }
         };
         Ok(Self {
             input: match point {
@@ -305,33 +315,67 @@ impl QuerySource {
                 ItemReadPoint::Retained(input) => Some(input.clone()),
             },
             version,
+            uses_history,
+            space_id: Some(super::physical_keys::find_space(tx, key).await?),
         })
+    }
+
+    pub(super) fn is_resolved(&self) -> bool {
+        self.space_id.is_some()
+    }
+
+    pub(super) fn space(&self, key: &ItemSpaceKey) -> Expr {
+        match self.space_id {
+            Some(space_id) => Expr::val(space_id),
+            None => super::physical_keys::space_expr(key),
+        }
+    }
+
+    /// Dictionary predicates use the resolved internal key without adding binds.
+    /// Pure current builders retain their existing logical space lookup.
+    pub(super) fn dictionary_space(&self, key: &ItemSpaceKey) -> Expr {
+        match self.space_id {
+            Some(space_id) => Expr::Constant(space_id.into()),
+            None => super::physical_keys::space_expr(key),
+        }
+    }
+
+    pub(super) fn scope(&self, key: &ItemSpaceKey, alias: &str) -> Cond {
+        Cond::all().add(Expr::col((Alias::new(alias), Alias::new("space_id"))).eq(self.space(key)))
+    }
+
+    pub(super) fn owner_match(&self, eav_alias: &str, owner: &OwnerRef) -> Cond {
+        let column = |name: &str| Expr::col((Alias::new(eav_alias), Alias::new(name)));
+        Cond::all()
+            .add(column("space_id").eq(owner.space()))
+            .add(column("owner_kind").eq(Expr::Constant(owner.kind().as_i64().into())))
+            .add(column("owner_key").eq(owner.key()))
     }
 
     pub(super) fn version(&self) -> &ItemReadVersion {
         &self.version
     }
 
-    pub(super) fn retention_id(&self) -> Option<&str> {
-        self.input.as_ref().map(|input| input.retention_id.as_str())
+    pub(super) fn uses_history(&self) -> bool {
+        self.uses_history
     }
 
     pub(super) fn table(&self, table: QueryTable) -> TableRef {
-        if self.input.is_none() {
+        if !self.uses_history() {
             return Alias::new(table.name()).into_table_ref();
         }
         self.table_as(table, table.name())
     }
 
     pub(super) fn table_as(&self, table: QueryTable, alias: &str) -> TableRef {
-        let Some(input) = &self.input else {
+        let Some(input) = self.input.as_ref().filter(|_| self.uses_history()) else {
             return Alias::new(table.name())
                 .into_table_ref()
                 .alias(Alias::new(alias));
         };
         let head = input.version.change_head as i64;
         if table == QueryTable::Item {
-            // Item upserts retain the stable primary key, including tombstones.
+            // Item upserts retain the UUID identity and local key, including tombstones.
             // Rebuild rejects retained owners before physically deleting rows.
             let current =
                 |column: &str| Expr::col((Alias::new("retained_current"), Alias::new(column)));
@@ -347,7 +391,9 @@ impl QuerySource {
             }
             let mut select = Query::select();
             for column in table.columns() {
-                let value = if table.primary().contains(column) {
+                // The local key is stable across upserts and tombstones too.
+                // Expose the current PK directly so owner joins remain point lookups.
+                let value = if table.primary().contains(column) || *column == "local_id" {
                     current(column)
                 } else {
                     // Choose the row, not the first non-null field: historical
@@ -366,8 +412,7 @@ impl QuerySource {
                     Alias::new("retained_history"),
                     matching_history,
                 )
-                .and_where(current("app_id").eq(&input.space.app_id))
-                .and_where(current("workspace_id").eq(&input.space.workspace_id))
+                .and_where(current("space_id").eq(self.space(&input.space)))
                 .cond_where(
                     Cond::any()
                         .add(visible_current)
@@ -379,8 +424,7 @@ impl QuerySource {
             Query::select()
                 .columns(table.columns().iter().map(|column| Alias::new(*column)))
                 .from(Alias::new(name))
-                .and_where(Expr::col(Alias::new("app_id")).eq(&input.space.app_id))
-                .and_where(Expr::col(Alias::new("workspace_id")).eq(&input.space.workspace_id))
+                .and_where(Expr::col(Alias::new("space_id")).eq(self.space(&input.space)))
                 .and_where(Expr::col(Alias::new("valid_from")).lte(head))
                 .to_owned()
         };

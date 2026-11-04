@@ -120,11 +120,13 @@ async fn projection(store: &Store, key: &ItemSpaceKey) -> Vec<Vec<SqlValue>> {
         let mut select = Query::select();
         select
             .from(Alias::new(table))
-            .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
-            .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id));
+            .and_where(item_support::physical::scope(key));
         for column in &columns {
             select
-                .column(Alias::new(*column))
+                .expr_as(
+                    item_support::physical::column(table, column),
+                    Alias::new(*column),
+                )
                 .order_by(Alias::new(*column), Order::Asc);
         }
         for row in store.connection().query_all(&select).await.unwrap() {
@@ -132,14 +134,17 @@ async fn projection(store: &Store, key: &ItemSpaceKey) -> Vec<Vec<SqlValue>> {
             values.extend(columns.iter().map(|column| {
                 if matches!(
                     *column,
-                    "entry_id"
+                    "owner_id"
+                        | "target_id"
+                        | "entry_id"
                         | "path_key"
                         | "value_key"
                         | "value_hash"
                         | "value_data"
-                        | "time_key"
                 ) {
                     SqlValue::from(row.try_get::<Vec<u8>>("", column).unwrap())
+                } else if matches!(*column, "time_key" | "owner_kind") {
+                    SqlValue::from(row.try_get::<i64>("", column).unwrap())
                 } else {
                     SqlValue::from(row.try_get::<String>("", column).unwrap())
                 }
@@ -149,6 +154,124 @@ async fn projection(store: &Store, key: &ItemSpaceKey) -> Vec<Vec<SqlValue>> {
     }
     result
 }
+// Snapshot the nine cleared tables and stable physical dictionaries. Rebuild
+// intentionally advances current rows' valid_from to the unchanged change_head;
+// exact snapshots also retain that column for rollback and other-space checks.
+async fn current_tables(store: &Store, key: &ItemSpaceKey, exact: bool) -> Vec<Vec<SqlValue>> {
+    snapshot_current_tables(store, key, exact, exact).await
+}
+
+async fn snapshot_current_tables(
+    store: &Store,
+    key: &ItemSpaceKey,
+    keep_valid_from: bool,
+    keep_local_keys: bool,
+) -> Vec<Vec<SqlValue>> {
+    let mut result = Vec::new();
+    for (table, columns) in [
+        (
+            "weft_item",
+            "space_id local_id item_id doc_id native_id created_by kind types alive file_hash file_size media_type projected_bytes valid_from title title_sort properties body_ref",
+        ),
+        (
+            "weft_item_edge",
+            "space_id local_id edge_id doc_id native_id anchor_id reference_id created_by parent_id child_id relation_id types position alive projected_bytes valid_from name properties",
+        ),
+        (
+            "weft_item_type",
+            "space_id owner_kind owner_key type_id valid_from",
+        ),
+        (
+            "weft_item_property",
+            "space_id owner_kind owner_key entry_id path_id value_kind value_key value_hash value_data valid_from",
+        ),
+        (
+            "weft_item_presence",
+            "space_id owner_kind owner_key property_id valid_from",
+        ),
+        (
+            "weft_item_reference",
+            "space_id owner_kind owner_key property_id target_id valid_from",
+        ),
+        (
+            "weft_item_time",
+            "space_id owner_kind owner_key path_id time_key valid_from",
+        ),
+        (
+            "weft_item_definition",
+            "space_id item_id kind name_id active definition valid_from",
+        ),
+        (
+            "weft_item_schema_issue",
+            "space_id owner_kind owner_id schema_id code",
+        ),
+        ("weft_item_space_key", "space_id app_id workspace_id"),
+        ("weft_item_name", "space_id name_id name"),
+        (
+            "weft_item_path",
+            "space_id path_id path_hash path root_name_id",
+        ),
+    ] {
+        let columns: Vec<_> = columns
+            .split_whitespace()
+            .filter(|column| match *column {
+                "valid_from" => keep_valid_from,
+                "local_id" => keep_local_keys,
+                _ => true,
+            })
+            .map(|column| {
+                if !keep_local_keys && column == "owner_key" {
+                    "owner_id"
+                } else {
+                    column
+                }
+            })
+            .collect();
+        let mut select = Query::select();
+        select
+            .from(Alias::new(table))
+            .and_where(item_support::physical::scope(key));
+        for column in &columns {
+            select
+                .expr_as(
+                    if *column == "owner_id" {
+                        item_support::physical::column(table, column)
+                    } else {
+                        Expr::col((Alias::new(table), Alias::new(*column)))
+                    },
+                    Alias::new(*column),
+                )
+                .order_by(Alias::new(*column), Order::Asc);
+        }
+        for row in store.connection().query_all(&select).await.unwrap() {
+            let mut values = vec![SqlValue::from(table)];
+            values.extend(columns.iter().map(|column| match *column {
+                "item_id" | "edge_id" | "owner_id" | "target_id" | "parent_id" | "child_id"
+                | "schema_id" | "entry_id" | "position" | "title_sort" | "path_hash"
+                | "value_key" | "value_hash" | "value_data" => {
+                    SqlValue::from(row.try_get::<Vec<u8>>("", column).unwrap())
+                }
+                "local_id" | "owner_key" => SqlValue::from(row.try_get::<i64>("", column).unwrap()),
+                "owner_kind" if item_support::physical::is_eav(table) => {
+                    SqlValue::from(row.try_get::<i64>("", column).unwrap())
+                }
+                "space_id" | "name_id" | "type_id" | "property_id" | "path_id" | "root_name_id"
+                | "relation_id" | "time_key" | "projected_bytes" | "valid_from" => {
+                    SqlValue::from(row.try_get::<i64>("", column).unwrap())
+                }
+                "file_size" => SqlValue::from(row.try_get::<Option<i64>>("", column).unwrap()),
+                "file_hash" | "media_type" | "body_ref" => {
+                    SqlValue::from(row.try_get::<Option<String>>("", column).unwrap())
+                }
+                "alive" | "active" => SqlValue::from(row.try_get::<bool>("", column).unwrap()),
+                _ => SqlValue::from(row.try_get::<String>("", column).unwrap()),
+            }));
+            result.push(values);
+        }
+    }
+    result
+}
+
 async fn assert_unindexed(store: &Store, key: &ItemSpaceKey, q: &ItemQuery, property: &str) {
     let expected = ItemError::PropertyNotIndexed {
         property: property.into(),
@@ -244,6 +367,10 @@ async fn selective_contract(store: &Store) {
     );
     let disabled = projection(store, &key).await;
     assert_eq!(disabled.len(), before.len() + 1); // The schema's definition presence remains.
+    let state = store.item_state(&key).await.unwrap();
+    assert_eq!(store.item_rebuild(&key).await.unwrap(), state);
+    assert_eq!(projection(store, &key).await, disabled);
+    assert_unindexed(store, &key, &q, "data").await;
     apply(
         store,
         &key,
@@ -284,13 +411,129 @@ async fn selective_contract(store: &Store) {
     item_support::forward(store, &remote, &key).await;
     assert_eq!(projection(&remote, &key).await, enabled);
     for current in [store, &remote] {
-        current.item_rebuild(&key).await.unwrap();
+        let state = current.item_state(&key).await.unwrap();
+        assert_eq!(current.item_rebuild(&key).await.unwrap(), state);
         assert_eq!(projection(current, &key).await, enabled);
     }
+    rebuild_rollback_contract(store, &key, &expected[0], &expected[1]).await;
     remote.close().await.unwrap();
 }
 
-async fn references_contract(store: &Store) {
+async fn rebuild_rollback_contract(store: &Store, key: &ItemSpaceKey, parent: &str, child: &str) {
+    // Reuse the late, active `data` definition and the paged Item fixture above.
+    // This Edge also crosses the value INSERT batch boundary, with a nested time.
+    let linked = apply(
+        store,
+        key,
+        "edge-before-rebuild",
+        &[ItemMutation::Link {
+            temp_id: "edge".into(),
+            parent: ItemRef::Id(parent.into()),
+            child: ItemRef::Id(child.into()),
+            relation: "source".into(),
+            types: vec!["business-edge".into()],
+            name: "edge".into(),
+            properties: serde_json::from_value(json!({
+                "data": {"rank": (0..96).collect::<Vec<i64>>()}
+            }))
+            .unwrap(),
+            order: ItemOrderTarget::End,
+        }],
+    )
+    .await;
+    let exact = current_tables(store, key, true).await;
+    let rebuilt = current_tables(store, key, false).await;
+    let expected = projection(store, key).await;
+    for (table, count) in [("weft_item_property", 96), ("weft_item_time", 1)] {
+        assert_eq!(
+            expected
+                .iter()
+                .filter(|row| {
+                    row[0] == SqlValue::from(table)
+                        && row[1] == SqlValue::from(item_support::physical::owner_kind("edge"))
+                })
+                .count(),
+            count
+        );
+    }
+    let mut q = query(
+        &["data", "rank"],
+        ItemScalar::Integer(9_007_199_254_740_993),
+    );
+    q.scope = ItemQueryScope::Children {
+        parent: parent.into(),
+        relation: "source".into(),
+    };
+    query_filter(&mut q).types = vec!["business".into()];
+    *query_edge_filter(&mut q) = ItemFilter {
+        types: vec!["business-edge".into()],
+        properties: vec![ItemPropertyFilter {
+            path: vec!["data".into(), "rank".into()],
+            operator: ItemPropertyOperator::Eq,
+            value: ItemScalar::Integer(7),
+        }],
+    };
+    let page = store.item_query(key, &q, "", 128).await.unwrap();
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(
+        page.entries[0].edge.as_ref().unwrap().id,
+        linked.created_edges["edge"]
+    );
+    let original = store.item_get(key, child).await.unwrap();
+    let state = store.item_state(key).await.unwrap();
+    let issues = store.item_schema_issues(key, "", 128).await.unwrap();
+    let shard = Query::select()
+        .columns([Alias::new("doc_id"), Alias::new("records")])
+        .from(Alias::new("weft_item_shard"))
+        .and_where(item_support::physical::namespace("weft_item_shard", key))
+        .and_where(Expr::col(Alias::new("kind")).eq("entries"))
+        .order_by(Alias::new("doc_id"), Order::Asc)
+        .limit(1)
+        .to_owned();
+    let shard = store.connection().query_one(&shard).await.unwrap().unwrap();
+    let doc_id: String = shard.try_get("", "doc_id").unwrap();
+    let records: i32 = shard.try_get("", "records").unwrap();
+    assert_eq!(records, 1);
+    // A mismatched Entry checkpoint fails only after all Items and this Edge
+    // have been projected. Both rollback and the repaired retry preserve the
+    // complete state (including epoch/head/version/pending), indexes and reads.
+    for (records, result) in [
+        (records + 1, Err(ItemError::Schema)),
+        (records, Ok(state.clone())),
+    ] {
+        let update = Query::update()
+            .table(Alias::new("weft_item_shard"))
+            .value(Alias::new("records"), records)
+            .and_where(item_support::physical::namespace("weft_item_shard", key))
+            .and_where(Expr::col(Alias::new("doc_id")).eq(&doc_id))
+            .to_owned();
+        assert_eq!(
+            store
+                .connection()
+                .execute(&update)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
+        let failed = result.is_err();
+        assert_eq!(store.item_rebuild(key).await, result);
+        assert_eq!(
+            &current_tables(store, key, failed).await,
+            if failed { &exact } else { &rebuilt }
+        );
+        assert_eq!(store.item_state(key).await.unwrap(), state);
+        assert_eq!(projection(store, key).await, expected);
+        assert_eq!(store.item_get(key, child).await.unwrap(), original);
+        assert_eq!(store.item_query(key, &q, "", 128).await.unwrap(), page);
+        assert_eq!(
+            store.item_schema_issues(key, "", 128).await.unwrap(),
+            issues
+        );
+    }
+}
+
+async fn references_contract(store: &Store) -> ItemSpaceKey {
     let key = space();
     let targets = apply(
         store,
@@ -304,7 +547,8 @@ async fn references_contract(store: &Store) {
     .await;
     let target = &targets.created_items["target"];
     let future = &targets.created_items["future"];
-    let values = json!({"one": target, "many": [target, target], "nested": {"ignored": target}});
+    let values =
+        json!({"one": target, "many": [target, target], "nested": {"ignored": target}, "rank": 7});
     let made = apply(
         store,
         &key,
@@ -348,6 +592,12 @@ async fn references_contract(store: &Store) {
                 false,
                 ItemSchemaValueType::Ref,
                 ItemSchemaCardinality::Many,
+            ),
+            declare(
+                "rank",
+                true,
+                ItemSchemaValueType::Any,
+                ItemSchemaCardinality::One,
             ),
         ],
     )
@@ -427,7 +677,26 @@ async fn references_contract(store: &Store) {
             issues
         );
         assert_eq!(projection(current, &key).await, expected);
-        current.item_rebuild(&key).await.unwrap();
+        let tables = current_tables(current, &key, false).await;
+        for table in [
+            "weft_item",
+            "weft_item_edge",
+            "weft_item_type",
+            "weft_item_property",
+            "weft_item_presence",
+            "weft_item_reference",
+            "weft_item_time",
+            "weft_item_definition",
+            "weft_item_schema_issue",
+        ] {
+            assert!(
+                tables.iter().any(|row| row[0] == SqlValue::from(table)),
+                "{table}"
+            );
+        }
+        let state = current.item_state(&key).await.unwrap();
+        assert_eq!(current.item_rebuild(&key).await.unwrap(), state);
+        assert_eq!(current_tables(current, &key, false).await, tables);
         assert_eq!(projection(current, &key).await, expected);
         assert_eq!(
             current.item_schema_issues(&key, "", 128).await.unwrap(),
@@ -444,6 +713,7 @@ async fn references_contract(store: &Store) {
         );
     }
     remote.close().await.unwrap();
+    key
 }
 
 async fn concurrent_definitions_contract(store: &Store) {
@@ -578,6 +848,97 @@ async fn concurrent_definitions_contract(store: &Store) {
     remote.close().await.unwrap();
 }
 
+async fn rebuild_space_isolation_contract(store: &Store) -> (ItemSpaceKey, ItemSpaceKey) {
+    let empty = space();
+    let state = store.item_state(&empty).await.unwrap();
+    assert_eq!(store.item_rebuild(&empty).await.unwrap(), state);
+
+    let key = references_contract(store).await;
+    let before = current_tables(store, &key, true).await;
+    // The only physical key belongs to `key`, not this new empty target.
+    let other_empty = space();
+    store.item_rebuild(&other_empty).await.unwrap();
+    assert_eq!(current_tables(store, &key, true).await, before);
+
+    let other = references_contract(store).await;
+    let retained = store
+        .item_retain_current(&other, "other-space-reader")
+        .await
+        .unwrap();
+    let point = ItemReadPoint::Retained(retained.clone());
+    let query = ItemQuery {
+        scope: ItemQueryScope::All,
+        predicate: ItemFilter::default().into(),
+        order: vec![],
+    };
+    let other_state = store.item_state(&other).await.unwrap();
+    let other_tables = current_tables(store, &other, true).await;
+    let other_page = store
+        .item_query_at(&other, &point, &query, "", 128)
+        .await
+        .unwrap();
+    assert!(!other_page.has_more);
+    // This space was already rebuilt at this head while it was the sole key.
+    // The scoped rebuild must match every non-key column of that full clear
+    // result, including valid_from; only local owner keys may be reallocated.
+    let own_tables = snapshot_current_tables(store, &key, true, false).await;
+    let state = store.item_state(&key).await.unwrap();
+    assert_eq!(store.item_rebuild(&key).await.unwrap(), state);
+    assert_eq!(
+        snapshot_current_tables(store, &key, true, false).await,
+        own_tables
+    );
+    assert_eq!(store.item_state(&other).await.unwrap(), other_state);
+    assert_eq!(current_tables(store, &other, true).await, other_tables);
+    assert_eq!(
+        store
+            .item_query_at(&other, &point, &query, "", 128)
+            .await
+            .unwrap(),
+        other_page
+    );
+    store.item_release_retained(&retained).await.unwrap();
+    (key, other)
+}
+
+#[tokio::test]
+async fn sqlite_rebuild_clear_preserves_all_tables_and_other_spaces() {
+    let directory = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        directory.path().join("clear.sqlite").display()
+    );
+    let store = Store::open(&url).await.unwrap();
+    let (key, other) = rebuild_space_isolation_contract(&store).await;
+    let own_before_close = current_tables(&store, &key, true).await;
+    let other_before_close = current_tables(&store, &other, true).await;
+    let state = store.item_state(&key).await.unwrap();
+    store.close().await.unwrap();
+    let store = Store::open_existing(&url).await.unwrap();
+    assert_eq!(store.item_state(&key).await.unwrap(), state);
+    assert_eq!(current_tables(&store, &key, true).await, own_before_close);
+    assert_eq!(
+        current_tables(&store, &other, true).await,
+        other_before_close
+    );
+    apply(
+        &store,
+        &key,
+        "after-reopen",
+        &[create("later", &["business"], json!({"rank": 8}))],
+    )
+    .await;
+    let updated = current_tables(&store, &key, false).await;
+    let state = store.item_state(&key).await.unwrap();
+    assert_eq!(store.item_rebuild(&key).await.unwrap(), state);
+    assert_eq!(current_tables(&store, &key, false).await, updated);
+    assert_eq!(
+        current_tables(&store, &other, true).await,
+        other_before_close
+    );
+    store.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn sqlite_selective_values_late_definitions_and_rebuild() {
     let store = Store::open("sqlite::memory:").await.unwrap();
@@ -604,6 +965,7 @@ async fn postgres_selective_index_contract() {
     assert!(url.starts_with("postgres://") || url.starts_with("postgresql://"));
     Store::migrate(&url).await.unwrap();
     let store = Store::open(&url).await.unwrap();
+    rebuild_space_isolation_contract(&store).await;
     selective_contract(&store).await;
     references_contract(&store).await;
     concurrent_definitions_contract(&store).await;

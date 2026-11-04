@@ -139,3 +139,506 @@ macro_rules! timed {
 }
 
 pub(super) use timed;
+
+/// Fixed coarse rebuild boundaries; a successful call emits 30 begin/end events.
+/// `admission` includes validation, transaction/lifecycle/space locks and the
+/// retained-reader fence. Clear phases include their actual SQL await. Replay
+/// covers every shard of one kind; registry includes its final value/issue pass.
+/// Save includes state conversion and notification. Commit/rollback cover the
+/// actual transaction await, before cache publication, just like the apply timers.
+pub const REBUILD_PHASES: [&str; 16] = [
+    "admission",
+    "clear_edges",
+    "clear_items",
+    "clear_presence",
+    "clear_references",
+    "clear_times",
+    "clear_types",
+    "clear_properties",
+    "clear_definitions",
+    "clear_issues",
+    "replay_items",
+    "replay_entries",
+    "registry",
+    "save",
+    "commit",
+    "rollback",
+];
+
+/// Fixed detail totals, emitted once per invocation on return or drop, never per
+/// owner/import. Checkpoint load includes SQL/hash/snapshot import; raw read and
+/// assembly includes page SQL, manifest parsing, chunk SQL and validation. Import
+/// measures only raw Loro import. Project includes final index flush. Registry
+/// page includes decoding; values includes batch setup and full-buffer flushes,
+/// while registry_flush measures the final flush. These are inclusive wall times,
+/// not CPU/exclusive shares; they overlap coarse and existing apply timers.
+pub const REBUILD_DETAILS: [&str; 15] = [
+    "items_shard_page",
+    "items_checkpoint_load",
+    "items_raw_read_assemble",
+    "items_loro_import",
+    "items_project",
+    "entries_shard_page",
+    "entries_checkpoint_load",
+    "entries_raw_read_assemble",
+    "entries_loro_import",
+    "entries_project",
+    "registry_load",
+    "registry_owner_page",
+    "registry_values_project",
+    "registry_flush",
+    "registry_issues",
+];
+
+#[derive(Clone, Copy)]
+pub(super) enum RebuildPhase {
+    Admission,
+    ClearEdges,
+    ClearItems,
+    ClearPresence,
+    ClearReferences,
+    ClearTimes,
+    ClearTypes,
+    ClearProperties,
+    ClearDefinitions,
+    ClearIssues,
+    ReplayItems,
+    ReplayEntries,
+    Registry,
+    Save,
+    Commit,
+    Rollback,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum RebuildDetail {
+    ItemsShardPage,
+    ItemsCheckpointLoad,
+    ItemsRawReadAssemble,
+    ItemsLoroImport,
+    ItemsProject,
+    EntriesShardPage,
+    EntriesCheckpointLoad,
+    EntriesRawReadAssemble,
+    EntriesLoroImport,
+    EntriesProject,
+    RegistryLoad,
+    RegistryOwnerPage,
+    RegistryValuesProject,
+    RegistryFlush,
+    RegistryIssues,
+}
+
+#[derive(Clone, Copy)]
+enum Outcome {
+    Success,
+    Error,
+    Dropped,
+}
+
+impl Outcome {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Error => "error",
+            Self::Dropped => "dropped",
+        }
+    }
+}
+
+/// Same captured-dispatch/drop behavior as Timer, with explicit completion.
+/// The event has exactly event/phase/boundary/outcome/elapsed_ns. A successful
+/// phase is not a commit receipt; earlier successes can still be rolled back.
+pub(super) struct RebuildTimer {
+    active: Option<Active>,
+    outcome: Outcome,
+}
+
+impl RebuildTimer {
+    pub(super) fn start(phase: RebuildPhase) -> Self {
+        Self::start_if(true, phase)
+    }
+
+    pub(super) fn start_if(enabled: bool, phase: RebuildPhase) -> Self {
+        let active = if enabled
+            && tracing::event_enabled!(target: TARGET, tracing::Level::DEBUG,
+            event, phase, boundary, outcome, elapsed_ns)
+        {
+            let active = Active {
+                phase: REBUILD_PHASES[phase as usize],
+                dispatch: tracing::dispatcher::get_default(Clone::clone),
+                started: web_time::Instant::now(),
+            };
+            tracing::debug!(target: TARGET, event = "items.rebuild.phase", phase = active.phase,
+                boundary = "begin", outcome = "pending", elapsed_ns = 0_u64);
+            Some(active)
+        } else {
+            None
+        };
+        Self {
+            active,
+            outcome: Outcome::Dropped,
+        }
+    }
+
+    pub(super) fn check<T, E>(&mut self, result: Result<T, E>) -> Result<T, E> {
+        if result.is_err() {
+            self.outcome = Outcome::Error;
+        }
+        result
+    }
+
+    pub(super) fn finish<T, E>(mut self, result: Result<T, E>) -> Result<T, E> {
+        self.outcome = if result.is_ok() {
+            Outcome::Success
+        } else {
+            Outcome::Error
+        };
+        result
+    }
+}
+
+impl Drop for RebuildTimer {
+    fn drop(&mut self) {
+        let Some(active) = &self.active else {
+            return;
+        };
+        let elapsed_ns = u64::try_from(active.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        tracing::dispatcher::with_default(&active.dispatch, || {
+            tracing::debug!(target: TARGET, event = "items.rebuild.phase", phase = active.phase,
+                boundary = "end", outcome = self.outcome.name(), elapsed_ns);
+        });
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct DetailTotal {
+    success: u64,
+    error: u64,
+    dropped: u64,
+    total_ns: u64,
+    max_ns: u64,
+    saturated: bool,
+}
+
+pub(super) struct RebuildDetails(Option<(tracing::Dispatch, [DetailTotal; REBUILD_DETAILS.len()])>);
+
+impl RebuildDetails {
+    pub(super) fn new() -> Self {
+        // No dispatch capture, allocation or clock access when disabled.
+        if !tracing::event_enabled!(target: TARGET, tracing::Level::DEBUG,
+            event, phase, success, error, dropped, total_ns, max_ns, saturated)
+        {
+            return Self(None);
+        }
+        Self(Some((
+            tracing::dispatcher::get_default(Clone::clone),
+            [DetailTotal::default(); REBUILD_DETAILS.len()],
+        )))
+    }
+
+    pub(super) fn start(&mut self, phase: RebuildDetail) -> DetailTimer<'_> {
+        DetailTimer {
+            active: self
+                .0
+                .as_mut()
+                .map(|(_, totals)| (&mut totals[phase as usize], web_time::Instant::now())),
+            outcome: Outcome::Dropped,
+        }
+    }
+}
+
+impl Drop for RebuildDetails {
+    fn drop(&mut self) {
+        let Some((dispatch, totals)) = &self.0 else {
+            return;
+        };
+        tracing::dispatcher::with_default(dispatch, || {
+            for (phase, total) in REBUILD_DETAILS.iter().zip(totals) {
+                tracing::debug!(target: TARGET, event = "items.rebuild.detail", phase = *phase,
+                    success = total.success, error = total.error, dropped = total.dropped,
+                    total_ns = total.total_ns, max_ns = total.max_ns, saturated = total.saturated);
+            }
+        });
+    }
+}
+
+pub(super) struct DetailTimer<'a> {
+    active: Option<(&'a mut DetailTotal, web_time::Instant)>,
+    outcome: Outcome,
+}
+
+impl DetailTimer<'_> {
+    pub(super) fn check<T, E>(&mut self, result: Result<T, E>) -> Result<T, E> {
+        if result.is_err() {
+            self.outcome = Outcome::Error;
+        }
+        result
+    }
+
+    pub(super) fn finish<T, E>(mut self, result: Result<T, E>) -> Result<T, E> {
+        self.outcome = if result.is_ok() {
+            Outcome::Success
+        } else {
+            Outcome::Error
+        };
+        result
+    }
+}
+
+impl Drop for DetailTimer<'_> {
+    fn drop(&mut self) {
+        let Some((total, started)) = &mut self.active else {
+            return;
+        };
+        let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let count = match self.outcome {
+            Outcome::Success => &mut total.success,
+            Outcome::Error => &mut total.error,
+            Outcome::Dropped => &mut total.dropped,
+        };
+        *count = count.saturating_add(1);
+        let count_saturated = *count == u64::MAX;
+        total.total_ns = total.total_ns.saturating_add(elapsed_ns);
+        total.max_ns = total.max_ns.max(elapsed_ns);
+        total.saturated |= count_saturated || total.total_ns == u64::MAX;
+    }
+}
+
+#[cfg(test)]
+mod rebuild_contract_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tracing::{
+        Event, Metadata, Subscriber,
+        field::{Field, Visit},
+        span,
+    };
+
+    #[derive(Default)]
+    struct Counts {
+        // begin, success, error, dropped for each fixed coarse phase.
+        markers: [[u64; 4]; REBUILD_PHASES.len()],
+        details: u64,
+        detail_dropped: u64,
+    }
+
+    #[derive(Clone, Default)]
+    struct Capture {
+        enabled: bool,
+        counts: Arc<Mutex<Counts>>,
+    }
+
+    #[derive(Default)]
+    struct Labels {
+        phase: Option<usize>,
+        outcome: Option<usize>,
+        boundary: Option<bool>,
+        detail: bool,
+        dropped: u64,
+    }
+    impl Visit for Labels {
+        fn record_str(&mut self, field: &Field, value: &str) {
+            match field.name() {
+                "phase" => self.phase = REBUILD_PHASES.iter().position(|p| *p == value),
+                "outcome" => {
+                    self.outcome = ["pending", "success", "error", "dropped"]
+                        .iter()
+                        .position(|o| *o == value)
+                }
+                "boundary" => {
+                    self.boundary = match value {
+                        "begin" => Some(true),
+                        "end" => Some(false),
+                        _ => None,
+                    }
+                }
+                "event" => self.detail = value == "items.rebuild.detail",
+                _ => {}
+            }
+        }
+        fn record_u64(&mut self, field: &Field, value: u64) {
+            if field.name() == "dropped" {
+                self.dropped = value;
+            }
+        }
+        fn record_debug(&mut self, _: &Field, _: &dyn std::fmt::Debug) {}
+    }
+    impl Subscriber for Capture {
+        fn enabled(&self, m: &Metadata<'_>) -> bool {
+            self.enabled && m.target() == TARGET
+        }
+        fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
+        }
+        fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+        fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+        fn enter(&self, _: &span::Id) {}
+        fn exit(&self, _: &span::Id) {}
+        fn event(&self, event: &Event<'_>) {
+            let mut labels = Labels::default();
+            event.record(&mut labels);
+            let mut counts = self.counts.lock().unwrap();
+            if labels.detail {
+                counts.details += 1;
+                counts.detail_dropped += labels.dropped;
+            }
+            if let (Some(phase), Some(outcome)) = (labels.phase, labels.outcome) {
+                assert_eq!(labels.boundary, Some(outcome == 0));
+                counts.markers[phase][outcome] += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_rebuild_boundaries_distinguish_success_error_and_drop() {
+        let capture = Capture {
+            enabled: true,
+            ..Capture::default()
+        };
+        let phases = [
+            RebuildPhase::Admission,
+            RebuildPhase::ClearEdges,
+            RebuildPhase::ClearItems,
+            RebuildPhase::ClearPresence,
+            RebuildPhase::ClearReferences,
+            RebuildPhase::ClearTimes,
+            RebuildPhase::ClearTypes,
+            RebuildPhase::ClearProperties,
+            RebuildPhase::ClearDefinitions,
+            RebuildPhase::ClearIssues,
+            RebuildPhase::ReplayItems,
+            RebuildPhase::ReplayEntries,
+            RebuildPhase::Registry,
+            RebuildPhase::Save,
+            RebuildPhase::Commit,
+            RebuildPhase::Rollback,
+        ];
+        tracing::subscriber::with_default(capture.clone(), || {
+            for phase in phases {
+                RebuildTimer::start(phase).finish(Ok::<_, ()>(())).unwrap();
+            }
+            assert!(
+                RebuildTimer::start(RebuildPhase::Admission)
+                    .finish(Err::<(), _>(()))
+                    .is_err()
+            );
+            let mut timer = RebuildTimer::start(RebuildPhase::ClearItems);
+            assert!(timer.check(Err::<(), _>(())).is_err());
+            drop(timer);
+        });
+        let dropped = tracing::subscriber::with_default(capture.clone(), || {
+            RebuildTimer::start(RebuildPhase::ClearEdges)
+        });
+        drop(dropped); // Completion still uses the dispatch captured at begin.
+        let counts = capture.counts.lock().unwrap();
+        for (i, events) in counts.markers.iter().enumerate() {
+            assert_eq!(
+                *events,
+                match i {
+                    0 | 2 => [2, 1, 1, 0],
+                    1 => [2, 1, 0, 1],
+                    _ => [1, 1, 0, 0],
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn details_aggregate_without_emitting_per_import() {
+        let capture = Capture {
+            enabled: true,
+            ..Capture::default()
+        };
+        let mut details = tracing::subscriber::with_default(capture.clone(), RebuildDetails::new);
+        for _ in 0..1000 {
+            details
+                .start(RebuildDetail::ItemsLoroImport)
+                .finish(Ok::<_, ()>(()))
+                .unwrap();
+        }
+        assert!(
+            details
+                .start(RebuildDetail::ItemsLoroImport)
+                .finish(Err::<(), _>(()))
+                .is_err()
+        );
+        drop(details.start(RebuildDetail::ItemsLoroImport));
+        let total = details.0.as_ref().unwrap().1[RebuildDetail::ItemsLoroImport as usize];
+        assert_eq!((total.success, total.error, total.dropped), (1000, 1, 1));
+        assert!(total.total_ns >= total.max_ns);
+        assert_eq!(capture.counts.lock().unwrap().details, 0);
+        drop(details);
+        assert_eq!(
+            capture.counts.lock().unwrap().details,
+            REBUILD_DETAILS.len() as u64
+        );
+    }
+
+    #[test]
+    fn dropping_a_pending_future_records_drop_outside_poll_dispatch() {
+        use std::{
+            future::{Future, pending},
+            task::{Context, Waker},
+        };
+        let capture = Capture {
+            enabled: true,
+            ..Capture::default()
+        };
+        let mut future = Box::pin(async {
+            let mut details = RebuildDetails::new();
+            let _phase = RebuildTimer::start(RebuildPhase::ReplayItems);
+            let _detail = details.start(RebuildDetail::ItemsLoroImport);
+            pending::<()>().await;
+        });
+        tracing::subscriber::with_default(capture.clone(), || {
+            assert!(
+                future
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        });
+        drop(future);
+        let counts = capture.counts.lock().unwrap();
+        assert_eq!(
+            counts.markers[RebuildPhase::ReplayItems as usize],
+            [1, 0, 0, 1]
+        );
+        assert_eq!(counts.details, REBUILD_DETAILS.len() as u64);
+        assert_eq!(counts.detail_dropped, 1);
+    }
+
+    #[test]
+    fn disabled_rebuild_has_no_active_clock_or_dispatch_state() {
+        tracing::subscriber::with_default(Capture::default(), || {
+            assert!(Timer::start(Phase::Apply).0.is_none());
+            assert!(
+                RebuildTimer::start(RebuildPhase::Admission)
+                    .active
+                    .is_none()
+            );
+            let mut details = RebuildDetails::new();
+            assert!(details.0.is_none());
+            assert!(
+                details
+                    .start(RebuildDetail::ItemsLoroImport)
+                    .active
+                    .is_none()
+            );
+        });
+        tracing::subscriber::with_default(
+            Capture {
+                enabled: true,
+                ..Capture::default()
+            },
+            || {
+                assert!(
+                    RebuildTimer::start_if(false, RebuildPhase::Commit)
+                        .active
+                        .is_none()
+                );
+            },
+        );
+    }
+}

@@ -5,7 +5,9 @@ mod grow;
 mod model;
 mod oracle;
 mod probe;
+mod successor;
 mod timing;
+mod transfer;
 mod view_input;
 mod view_oracle;
 mod view_probe;
@@ -48,6 +50,8 @@ pub(super) struct Options {
     resume_from: Option<PathBuf>,
     seed_report: Option<PathBuf>,
     build_report: Option<PathBuf>,
+    transfer_report: Option<PathBuf>,
+    transfer_report_sha256: Option<String>,
 }
 
 impl Options {
@@ -57,6 +61,9 @@ impl Options {
         let phase = args.next().ok_or(usage)?;
         if matches!(phase.as_str(), "--help" | "-h") {
             eprintln!("{usage}");
+            eprintln!(
+                "Transfer replica phases also require --transfer-report PATH --transfer-report-sha256 HEX --seed-report ORIGINAL_PATH --build-report CURRENT_PATH. The verified report selects the existing library.sqlite; seed is not allowed."
+            );
             return Ok(None);
         }
         require(
@@ -93,6 +100,8 @@ impl Options {
             resume_from: None,
             seed_report: None,
             build_report: None,
+            transfer_report: None,
+            transfer_report_sha256: None,
         };
         let mut seen = std::collections::BTreeSet::new();
         while let Some(flag) = args.next() {
@@ -125,6 +134,8 @@ impl Options {
                 "--resume-from" => result.resume_from = Some(value.into()),
                 "--seed-report" => result.seed_report = Some(value.into()),
                 "--build-report" => result.build_report = Some(value.into()),
+                "--transfer-report" => result.transfer_report = Some(value.into()),
+                "--transfer-report-sha256" => result.transfer_report_sha256 = Some(value),
                 _ => return Err(usage.into()),
             }
         }
@@ -157,6 +168,7 @@ impl Options {
             (result.phase == "sample") == result.case.is_some(),
             "--case is required only for sample",
         )?;
+        transfer::options(&result)?;
         if result.phase == "grow" {
             require(
                 matches!(result.count, 10_000 | 1_000_000)
@@ -174,8 +186,8 @@ impl Options {
             require(
                 matches!(result.count, 10_000 | 1_000_000)
                     && result.target_edges.is_none()
-                    && result.seed_report.is_none()
-                    && result.build_report.is_none()
+                    && (result.transfer_report.is_some()
+                        || (result.seed_report.is_none() && result.build_report.is_none()))
                     && result.resume_from.as_ref().is_none_or(|p| p.is_absolute())
                     && result.max_batches.is_none_or(|n| n > 0)
                     && (result.phase == "view-input" || result.max_batches.is_none())
@@ -187,8 +199,8 @@ impl Options {
                 result.target_edges.is_none()
                     && result.max_batches.is_none()
                     && result.resume_from.is_none()
-                    && result.seed_report.is_none()
-                    && result.build_report.is_none(),
+                    && (result.transfer_report.is_some()
+                        || (result.seed_report.is_none() && result.build_report.is_none())),
                 "growth options require grow phase",
             )?;
         }
@@ -201,20 +213,30 @@ pub(super) fn database_url(root: &std::path::Path) -> String {
 }
 
 pub async fn run() -> Result<()> {
+    if matches!(
+        std::env::args().nth(1).as_deref(),
+        Some("million-successor" | "million-isolated")
+    ) {
+        return successor::run().await;
+    }
     let Some(options) = Options::parse()? else {
         return Ok(());
     };
     if options.apply_timing {
         let timing = timing::Collector::default();
-        run_with_options(options, Some(&timing))
+        run_with_options(options, Some(&timing), None)
             .with_subscriber(timing.subscriber())
             .await
     } else {
-        run_with_options(options, None).await
+        run_with_options(options, None, None).await
     }
 }
 
-async fn run_with_options(options: Options, timing: Option<&timing::Collector>) -> Result<()> {
+async fn run_with_options(
+    options: Options,
+    timing: Option<&timing::Collector>,
+    successor: Option<successor::Invocation>,
+) -> Result<()> {
     let started = Instant::now();
     let mut phases = BTreeMap::new();
     let mut fixture = match fixture::Fixture::open(&options) {
@@ -225,6 +247,7 @@ async fn run_with_options(options: Options, timing: Option<&timing::Collector>) 
                 serde_json::to_string(&json!({
                     "schema_version": 1, "suite": "metadata_scale", "phase": options.phase,
                     "status": "failed", "input": null, "result": null, "growth": null, "views": null,
+                    "database": null, "transfer": null,
                     "error": error.to_string(), "elapsed_ms": millis(started),
                     "resources": {"store_opened": false, "store_closed": null,
                         "identity_map_opened": null, "identity_map_closed": null,
@@ -237,22 +260,26 @@ async fn run_with_options(options: Options, timing: Option<&timing::Collector>) 
             return Err(error);
         }
     };
-    let admission = grow::load(&mut fixture, &options)
-        .and_then(|()| view_probe::guard(&fixture, &options.phase))
-        .and_then(|()| {
-            if options.phase == "view-input" {
-                require(
-                    edit::settled_receipts(&mut fixture)?.len() == 2,
-                    "base probe and base sync must settle both legacy edits before view-input",
-                )?;
-            }
-            Ok(())
-        });
+    let admission = match successor {
+        Some(invocation) => successor::load(&mut fixture, invocation),
+        None => transfer::load(&mut fixture, &options),
+    }
+    .and_then(|()| grow::load(&mut fixture, &options))
+    .and_then(|()| view_probe::guard(&fixture, &options.phase))
+    .and_then(|()| {
+        if options.phase == "view-input" {
+            require(
+                edit::settled_receipts(&mut fixture)?.len() == 2,
+                "base probe and base sync must settle both legacy edits before view-input",
+            )?;
+        }
+        Ok(())
+    });
     let open_started = Instant::now();
     let mut store = None;
     let mut open_error = None;
     if admission.is_ok() {
-        let url = database_url(&options.root);
+        let url = fixture.database_url();
         let opened = if options.phase == "seed" {
             Store::open(&url).await
         } else {
@@ -272,36 +299,46 @@ async fn run_with_options(options: Options, timing: Option<&timing::Collector>) 
                 Some(error) => Err(error.into()),
                 None => Err("Store was not opened".into()),
             },
-            Some(store) => match options.phase.as_str() {
-                "seed" => fixture.seed(store).await,
-                "grow" => grow::run(store, &mut fixture, &options).await,
-                "view-input" => {
-                    view_probe::input(
-                        store,
-                        &mut fixture,
-                        options.max_batches,
-                        options.resume_from.as_deref(),
-                    )
-                    .await
-                }
-                "view-probe" => {
-                    view_probe::run(
-                        store,
-                        &mut fixture,
-                        &options,
-                        options.resume_from.as_deref(),
-                    )
-                    .await
-                }
-                "sample" => probe::sample_case(store, &mut fixture, &options).await,
-                "plan" => probe::plans(store, &mut fixture, options.page_size).await,
-                "probe" => probe::run(store, &mut fixture, &options).await,
-                "reopen" => probe::reopen(store, &mut fixture, options.page_size).await,
-                "audit" => audit::run(store, &mut fixture, &options).await,
-                _ => unreachable!(),
+            Some(store) => match transfer::admit(store, &mut fixture, &options).await {
+                Err(error) => Err(error),
+                Ok(()) => match options.phase.as_str() {
+                    "seed" => fixture.seed(store).await,
+                    "grow" => grow::run(store, &mut fixture, &options).await,
+                    "view-input" => {
+                        view_probe::input(
+                            store,
+                            &mut fixture,
+                            options.max_batches,
+                            options.resume_from.as_deref(),
+                        )
+                        .await
+                    }
+                    "view-probe" => {
+                        view_probe::run(
+                            store,
+                            &mut fixture,
+                            &options,
+                            options.resume_from.as_deref(),
+                        )
+                        .await
+                    }
+                    "sample" => probe::sample_case(store, &mut fixture, &options).await,
+                    "plan" => probe::plans(store, &mut fixture, options.page_size).await,
+                    "probe" => probe::run(store, &mut fixture, &options).await,
+                    "reopen" => probe::reopen(store, &mut fixture, options.page_size).await,
+                    "audit" => audit::run(store, &mut fixture, &options).await,
+                    _ => unreachable!(),
+                },
             },
         },
     };
+    if outcome.is_ok() {
+        if let Some(store) = store.as_ref() {
+            if let Err(error) = transfer::verify_final(store, &mut fixture, &options).await {
+                outcome = Err(error);
+            }
+        }
+    }
     phases.insert("operation_ms", millis(operation_started));
     let close_started = Instant::now();
     let store_opened = store.is_some();
@@ -373,10 +410,15 @@ async fn run_with_options(options: Options, timing: Option<&timing::Collector>) 
         && map_close.is_ok()
         && growth_close.as_ref().is_none_or(|r| r.is_ok())
         && views.is_ok();
+    let successor = successor::output(&fixture, outcome.as_ref().ok(), &resources, passed);
     let report = json!({
+        "successor": successor,
         "schema_version": 1, "suite": "metadata_scale", "phase": options.phase,
         "status": if passed { "passed" } else { "failed" },
         "input": fixture.manifest, "result": outcome.as_ref().ok(), "growth": growth, "views": views.as_ref().ok(),
+        "database": if options.transfer_report.is_some() && fixture.transfer_origin.is_none() {
+            None
+        } else { Some(fixture.database_path()) }, "transfer": fixture.transfer_origin,
         "error": outcome.as_ref().err().map(ToString::to_string),
         "phases_ms": phases, "elapsed_ms": millis(started),
         "apply_timing": timing::report(timing), "resources": resources,

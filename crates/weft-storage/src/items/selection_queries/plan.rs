@@ -1,5 +1,6 @@
 //! A unique unit relation, admitted in the caller's read snapshot.
 use super::*;
+use sea_orm::sea_query::TableRef;
 
 pub(in crate::items) struct Plan {
     pub scope: ItemSelectionScope,
@@ -112,7 +113,10 @@ impl Plan {
         key: &ItemSpaceKey,
         units: &mut SelectStatement,
     ) -> ItemResult<()> {
-        // Base and calendar candidates already contain live Item IDs.
+        // Public DateUnitPlan outputs remain one UUID column. Resolve the
+        // private key once here for selection and calendar consumers.
+        join_item(input, units, key, "i", col("u", "unit_id"));
+        units.expr_as(col("i", "local_id"), Alias::new("unit_key"));
         let trivial = match &self.scope.unit_predicate {
             ItemPredicate::And { predicates } => predicates.is_empty(),
             ItemPredicate::Filter { filter } => {
@@ -121,7 +125,6 @@ impl Plan {
             _ => false,
         };
         if !trivial {
-            join_item(input, units, key, "i", col("u", "unit_id"));
             units.cond_where(graph_queries::date_item_predicate(
                 input,
                 &self.scope.unit_predicate,
@@ -374,14 +377,39 @@ pub(in crate::items) fn join_item(
     alias: &str,
     id: Expr,
 ) {
-    query.join(
-        JoinType::InnerJoin,
+    join_item_ordered(input, query, key, alias, id, false);
+}
+
+pub(in crate::items) fn join(
+    query: &mut SelectStatement,
+    table: TableRef,
+    condition: Cond,
+    ordered: bool,
+) -> &mut SelectStatement {
+    if ordered {
+        // SQLite preserves CROSS JOIN loop order; SeaQuery drops its ON clause.
+        query.cross_join(table).cond_where(condition)
+    } else {
+        query.join(JoinType::InnerJoin, table, condition)
+    }
+}
+
+pub(in crate::items) fn join_item_ordered(
+    input: &QuerySource,
+    query: &mut SelectStatement,
+    key: &ItemSpaceKey,
+    alias: &str,
+    id: Expr,
+    ordered: bool,
+) {
+    join(
+        query,
         input.table_as(QueryTable::Item, alias),
         Cond::all()
-            .add(col(alias, "app_id").eq(&key.app_id))
-            .add(col(alias, "workspace_id").eq(&key.workspace_id))
+            .add(input.scope(key, alias))
             .add(col(alias, "item_id").eq(id))
             .add(col(alias, "alive").eq(true)),
+        ordered,
     );
 }
 
@@ -393,6 +421,18 @@ pub(in crate::items) fn follow(
     steps: &[DateRelationStep],
     prefix: &str,
 ) -> ItemResult<(String, String)> {
+    follow_ordered(input, query, key, start, steps, prefix, false)
+}
+
+pub(in crate::items) fn follow_ordered(
+    input: &QuerySource,
+    query: &mut SelectStatement,
+    key: &ItemSpaceKey,
+    start: &str,
+    steps: &[DateRelationStep],
+    prefix: &str,
+    ordered: bool,
+) -> ItemResult<(String, String)> {
     let mut previous = start.to_string();
     let mut final_edge = String::new();
     for (index, step) in steps.iter().enumerate() {
@@ -402,21 +442,25 @@ pub(in crate::items) fn follow(
             ItemRelationDirection::Outgoing => ("parent_id", "child_id"),
             ItemRelationDirection::Incoming => ("child_id", "parent_id"),
         };
-        query.join(
-            JoinType::InnerJoin,
+        join(
+            query,
             input.table_as(QueryTable::Edge, &edge),
             Cond::all()
-                .add(col(&edge, "app_id").eq(&key.app_id))
-                .add(col(&edge, "workspace_id").eq(&key.workspace_id))
+                .add(input.scope(key, &edge))
                 .add(col(&edge, from).eq(col(&previous, "item_id")))
-                .add(col(&edge, "relation").eq(&step.relation))
+                .add(
+                    col(&edge, "relation_id")
+                        .eq(physical_keys::name_expr(input.space(key), &step.relation)),
+                )
                 .add(col(&edge, "alive").eq(true)),
+            ordered,
         );
-        join_item(input, query, key, &target, col(&edge, to));
+        join_item_ordered(input, query, key, &target, col(&edge, to), ordered);
         query
             .cond_where(graph_queries::date_edge_predicate(
                 input,
                 &step.edge_predicate,
+                key,
                 &edge,
             )?)
             .cond_where(graph_queries::date_item_predicate(

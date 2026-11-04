@@ -1,3 +1,4 @@
+pub mod physical;
 use weft_storage::{Store, items::*};
 
 /// Opt only the named field into value queries without constraining its JSON shape.

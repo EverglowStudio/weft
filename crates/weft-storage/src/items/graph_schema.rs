@@ -1,16 +1,18 @@
 //! Declarative schema Items and deterministic semantic-conflict projections.
 //! Invalid CRDT structure is rejected; semantic conflicts from concurrency remain facts.
 use super::{
+    apply_timing::{RebuildDetail, RebuildDetails, RebuildPhase, RebuildTimer},
     crdt,
     entities::{edge, item},
+    physical_keys::OwnerKind,
     query_source::{QuerySource, QueryTable},
     *,
 };
 use crate::{Store, repository::db};
 use loro::LoroMap;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, FromQueryResult,
-    IntoActiveModel, QueryFilter, QueryOrder, QuerySelect, Schema,
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, IntoActiveModel, QueryFilter,
+    QueryOrder, QuerySelect, Schema,
     sea_query::{Alias, Cond, Expr, ExprTrait, Index, OnConflict, Order, Query, SelectStatement},
 };
 use serde::{Deserialize, Serialize};
@@ -34,13 +36,11 @@ mod definition {
     #[sea_orm(table_name = "weft_item_definition")]
     pub struct Model {
         #[sea_orm(primary_key, auto_increment = false)]
-        pub app_id: String,
+        pub space_id: i64,
         #[sea_orm(primary_key, auto_increment = false)]
-        pub workspace_id: String,
-        #[sea_orm(primary_key, auto_increment = false)]
-        pub item_id: String,
+        pub item_id: Vec<u8>,
         pub kind: String,
-        pub name: String,
+        pub name_id: i64,
         pub active: bool,
         #[sea_orm(column_type = "Text")]
         pub definition: String,
@@ -57,15 +57,13 @@ mod issue {
     #[sea_orm(table_name = "weft_item_schema_issue")]
     pub struct Model {
         #[sea_orm(primary_key, auto_increment = false)]
-        pub app_id: String,
-        #[sea_orm(primary_key, auto_increment = false)]
-        pub workspace_id: String,
+        pub space_id: i64,
         #[sea_orm(primary_key, auto_increment = false)]
         pub owner_kind: String,
         #[sea_orm(primary_key, auto_increment = false)]
-        pub owner_id: String,
+        pub owner_id: Vec<u8>,
         #[sea_orm(primary_key, auto_increment = false)]
-        pub schema_id: String,
+        pub schema_id: Vec<u8>,
         #[sea_orm(primary_key, auto_increment = false)]
         pub code: String,
     }
@@ -82,20 +80,28 @@ struct Registration {
 
 pub(super) async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
     let schema = Schema::new(tx.get_database_backend());
-    for table in [
-        schema.create_table_from_entity(definition::Entity),
-        schema.create_table_from_entity(issue::Entity),
-    ] {
+    let mut definitions = schema.create_table_from_entity(definition::Entity);
+    definitions.check(physical_keys::uuid_check(
+        tx.get_database_backend(),
+        Expr::col(definition::Column::ItemId),
+    ));
+    let mut issues = schema.create_table_from_entity(issue::Entity);
+    for column in [issue::Column::OwnerId, issue::Column::SchemaId] {
+        issues.check(physical_keys::uuid_check(
+            tx.get_database_backend(),
+            Expr::col(column),
+        ));
+    }
+    for table in [definitions, issues] {
         db!(tx.execute(&table))?;
     }
     db!(tx.execute(
         &Index::create()
             .name("weft_item_definition_name")
             .table(definition::Entity)
-            .col(definition::Column::AppId)
-            .col(definition::Column::WorkspaceId)
+            .col(definition::Column::SpaceId)
             .col(definition::Column::Kind)
-            .col(definition::Column::Name)
+            .col(definition::Column::NameId)
             .col(definition::Column::ItemId)
             .to_owned()
     ))?;
@@ -106,15 +112,33 @@ pub(super) async fn validate_schema(conn: &impl ConnectionTrait) -> ItemResult<(
     db!(issue::Entity::find().limit(0).all(conn)).map_err(|_| ItemError::Schema)?;
     Ok(())
 }
-pub(super) async fn clear(tx: &DatabaseTransaction, key: &ItemSpaceKey) -> ItemResult<()> {
-    db!(definition::Entity::delete_many()
-        .filter(definition::Column::AppId.eq(&key.app_id))
-        .filter(definition::Column::WorkspaceId.eq(&key.workspace_id))
-        .exec(tx))?;
-    db!(issue::Entity::delete_many()
-        .filter(issue::Column::AppId.eq(&key.app_id))
-        .filter(issue::Column::WorkspaceId.eq(&key.workspace_id))
-        .exec(tx))?;
+pub(super) async fn clear(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+    all: bool,
+) -> ItemResult<()> {
+    RebuildTimer::start(RebuildPhase::ClearDefinitions).finish({
+        let mut query = definition::Entity::delete_many();
+        if !all {
+            query = query.filter(
+                definition::Column::SpaceId
+                    .into_expr()
+                    .eq(physical_keys::space_expr(key)),
+            );
+        }
+        db!(query.exec(tx))
+    })?;
+    RebuildTimer::start(RebuildPhase::ClearIssues).finish({
+        let mut query = issue::Entity::delete_many();
+        if !all {
+            query = query.filter(
+                issue::Column::SpaceId
+                    .into_expr()
+                    .eq(physical_keys::space_expr(key)),
+            );
+        }
+        db!(query.exec(tx))
+    })?;
     Ok(())
 }
 fn schema_kind(types: &[String]) -> ItemResult<Option<&'static str>> {
@@ -202,14 +226,12 @@ pub(super) async fn project_item(
     {
         return Err(ItemError::SchemaViolation);
     }
-    let existing = db!(definition::Entity::find_by_id((
-        key.app_id.clone(),
-        key.workspace_id.clone(),
-        id.clone()
-    ))
-    .one(tx))?;
+    let space_id = physical_keys::ensure_space(tx, key).await?;
+    let name_id = physical_keys::intern_name(tx, space_id, &registration.name).await?;
+    let item_id = physical_keys::uuid_bytes(id)?;
+    let existing = db!(definition::Entity::find_by_id((space_id, item_id.clone())).one(tx))?;
     if let Some(existing) = &existing {
-        if existing.kind != registration.kind || existing.name != registration.name {
+        if existing.kind != registration.kind || existing.name_id != name_id {
             return Err(ItemError::Conflict);
         }
     } else if old.is_some() {
@@ -221,11 +243,10 @@ pub(super) async fn project_item(
         .cloned()
         .unwrap_or(serde_json::Value::Null);
     let model = definition::Model {
-        app_id: key.app_id.clone(),
-        workspace_id: key.workspace_id.clone(),
-        item_id: id.clone(),
+        space_id,
+        item_id: item_id.clone(),
         kind: registration.kind,
-        name: registration.name,
+        name_id,
         active: value.summary.alive,
         definition: serde_json::to_string(&body).map_err(|_| ItemError::Schema)?,
         valid_from: next,
@@ -238,30 +259,26 @@ pub(super) async fn project_item(
     }
     changes
         .definitions
-        .insert((model.kind.clone(), model.name.clone()));
+        .insert((model.kind.clone(), registration.name.clone()));
     if existing.is_some() {
         retained_inputs::capture(
             tx,
             key,
             QueryTable::Definition,
-            Cond::all().add(definition::Column::ItemId.eq(id)),
+            Cond::all().add(definition::Column::ItemId.eq(item_id)),
             next,
         )
         .await?;
     }
     db!(definition::Entity::insert(model.into_active_model())
         .on_conflict(
-            OnConflict::columns([
-                definition::Column::AppId,
-                definition::Column::WorkspaceId,
-                definition::Column::ItemId
-            ])
-            .update_columns([
-                definition::Column::Active,
-                definition::Column::Definition,
-                definition::Column::ValidFrom,
-            ])
-            .to_owned()
+            OnConflict::columns([definition::Column::SpaceId, definition::Column::ItemId])
+                .update_columns([
+                    definition::Column::Active,
+                    definition::Column::Definition,
+                    definition::Column::ValidFrom,
+                ])
+                .to_owned()
         )
         .exec_without_returning(tx))?;
     Ok(())
@@ -283,7 +300,14 @@ struct Registry {
     relations: BTreeMap<String, Selected>,
     definition_issues: BTreeMap<String, BTreeSet<(String, ItemSchemaIssueCode)>>,
 }
-fn parse_rule(row: &definition::Model) -> Option<Rule> {
+struct RegisteredDefinition {
+    item_id: String,
+    kind: String,
+    name: String,
+    active: bool,
+    definition: String,
+}
+fn parse_rule(row: &RegisteredDefinition) -> Option<Rule> {
     if row.kind == "type" {
         let rule: ItemTypeDefinition = serde_json::from_str(&row.definition).ok()?;
         if rule.name != row.name {
@@ -312,13 +336,7 @@ fn parse_rule(row: &definition::Model) -> Option<Rule> {
     }
 }
 async fn registry(tx: &impl ConnectionTrait, key: &ItemSpaceKey) -> ItemResult<Registry> {
-    let rows = db!(definition::Entity::find()
-        .filter(definition::Column::AppId.eq(&key.app_id))
-        .filter(definition::Column::WorkspaceId.eq(&key.workspace_id))
-        .order_by_asc(definition::Column::ItemId)
-        .limit(MAX_DEFINITIONS as u64 + 1)
-        .all(tx))?;
-    registry_rows(rows)
+    registry_at(tx, key, &QuerySource::current()).await
 }
 
 async fn registry_at(
@@ -328,29 +346,38 @@ async fn registry_at(
 ) -> ItemResult<Registry> {
     let query = Query::select()
         .columns(
-            QueryTable::Definition
-                .columns()
-                .iter()
-                .map(|column| Alias::new(*column)),
+            ["item_id", "kind", "active", "definition"]
+                .map(|name| (Alias::new("d"), Alias::new(name))),
         )
-        .from(input.table(QueryTable::Definition))
-        .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
-        .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
-        .order_by(Alias::new("item_id"), Order::Asc)
+        .expr_as(
+            physical_keys::name_value(col("d", "name_id")),
+            Alias::new("name"),
+        )
+        .from(input.table_as(QueryTable::Definition, "d"))
+        .cond_where(input.scope(key, "d"))
+        .order_by((Alias::new("d"), Alias::new("item_id")), Order::Asc)
         .limit(MAX_DEFINITIONS as u64 + 1)
         .to_owned();
     let rows = db!(conn.query_all(&query))?
         .into_iter()
-        .map(|row| definition::Model::from_query_result(&row, "").map_err(ItemError::from))
+        .map(|row| {
+            Ok(RegisteredDefinition {
+                item_id: physical_keys::uuid_result(&row, "", "item_id")?,
+                kind: row.try_get("", "kind")?,
+                name: row.try_get("", "name")?,
+                active: row.try_get("", "active")?,
+                definition: row.try_get("", "definition")?,
+            })
+        })
         .collect::<ItemResult<Vec<_>>>()?;
     registry_rows(rows)
 }
 
-fn registry_rows(rows: Vec<definition::Model>) -> ItemResult<Registry> {
+fn registry_rows(rows: Vec<RegisteredDefinition>) -> ItemResult<Registry> {
     if rows.len() > MAX_DEFINITIONS {
         return Err(ItemError::Capacity);
     }
-    let mut groups: BTreeMap<(String, String), Vec<definition::Model>> = BTreeMap::new();
+    let mut groups: BTreeMap<(String, String), Vec<RegisteredDefinition>> = BTreeMap::new();
     for row in rows {
         groups
             .entry((row.kind.clone(), row.name.clone()))
@@ -422,7 +449,7 @@ pub(super) async fn value_indexes_at(
     key: &ItemSpaceKey,
     input: &QuerySource,
 ) -> ItemResult<BTreeSet<String>> {
-    if input.retention_id().is_none() {
+    if !input.is_resolved() {
         return value_indexes(conn, key).await;
     }
     Ok(indexed_properties(&registry_at(conn, key, input).await?))
@@ -444,7 +471,7 @@ pub(super) async fn require_ref_value_index_at(
     property: &str,
     input: &QuerySource,
 ) -> ItemResult<()> {
-    if input.retention_id().is_none() {
+    if !input.is_resolved() {
         return require_ref_value_index(conn, key, property).await;
     }
     require_ref_definition(&registry_at(conn, key, input).await?, property)
@@ -503,7 +530,7 @@ pub(super) async fn require_value_indexes_at(
     query: &ItemQuery,
     input: &QuerySource,
 ) -> ItemResult<()> {
-    if input.retention_id().is_none() {
+    if !input.is_resolved() {
         return require_value_indexes(conn, key, query).await;
     }
     let requested = requested_value_indexes(query);
@@ -516,9 +543,7 @@ fn col(table: &str, name: &str) -> Expr {
     Expr::col((Alias::new(table), Alias::new(name)))
 }
 fn scope(query: &mut SelectStatement, table: &str, key: &ItemSpaceKey) {
-    query
-        .and_where(col(table, "app_id").eq(&key.app_id))
-        .and_where(col(table, "workspace_id").eq(&key.workspace_id));
+    query.cond_where(physical_keys::scope(key, table));
 }
 async fn one_target_users(
     tx: &DatabaseTransaction,
@@ -532,7 +557,7 @@ async fn one_target_users(
         {
             continue;
         }
-        let mut after = String::new();
+        let mut after = Vec::<u8>::new();
         loop {
             // A target's visibility changes the count for its source's other
             // edges too. Page only those sources through the target index.
@@ -540,15 +565,25 @@ async fn one_target_users(
                 .select_only()
                 .column(edge::Column::ParentId)
                 .distinct()
-                .filter(edge::Column::AppId.eq(&key.app_id))
-                .filter(edge::Column::WorkspaceId.eq(&key.workspace_id))
-                .filter(edge::Column::ChildId.eq(target))
-                .filter(edge::Column::Relation.eq(relation))
+                .filter(
+                    edge::Column::SpaceId
+                        .into_expr()
+                        .eq(physical_keys::space_expr(key))
+                )
+                .filter(edge::Column::ChildId.eq(physical_keys::uuid_bytes(target)?))
+                .filter(
+                    edge::Column::RelationId
+                        .into_expr()
+                        .eq(physical_keys::name_expr(
+                            physical_keys::space_expr(key),
+                            relation
+                        ))
+                )
                 .filter(edge::Column::Alive.eq(true))
-                .filter(edge::Column::ParentId.gt(&after))
+                .filter(edge::Column::ParentId.gt(after.clone()))
                 .order_by_asc(edge::Column::ParentId)
                 .limit(MAX_ITEM_PAGE as u64)
-                .into_tuple::<String>()
+                .into_tuple::<Vec<u8>>()
                 .all(tx))?;
             if sources.is_empty() {
                 break;
@@ -558,7 +593,7 @@ async fn one_target_users(
                     tx,
                     key,
                     Some(relation),
-                    Some(&source),
+                    Some(&physical_keys::uuid_string(&source)?),
                     None,
                     reg,
                     reject_new,
@@ -587,34 +622,42 @@ async fn type_users(
     reg: &Registry,
     reject_new: bool,
 ) -> ItemResult<()> {
-    for kind in ["item", "edge"] {
-        let mut after = String::new();
+    for (kind, owner_kind) in [("item", OwnerKind::Item), ("edge", OwnerKind::Edge)] {
+        let mut after = 0_i64;
         loop {
             let mut q = Query::select();
-            q.column((Alias::new("t"), Alias::new("owner_id")))
+            q.column((Alias::new("t"), Alias::new("owner_key")))
                 .from_as(Alias::new("weft_item_type"), Alias::new("t"));
             scope(&mut q, "t", key);
-            q.and_where(col("t", "type_id").eq(type_id))
-                .and_where(col("t", "owner_kind").eq(kind))
-                .and_where(col("t", "owner_id").gt(&after))
-                .order_by((Alias::new("t"), Alias::new("owner_id")), Order::Asc)
-                .limit(MAX_ITEM_PAGE as u64);
+            q.and_where(col("t", "type_id").eq(physical_keys::name_expr(
+                physical_keys::space_expr(key),
+                type_id,
+            )))
+            .and_where(col("t", "owner_kind").eq(owner_kind.as_i64()))
+            .and_where(col("t", "owner_key").gt(after))
+            .order_by((Alias::new("t"), Alias::new("owner_key")), Order::Asc)
+            .limit(MAX_ITEM_PAGE as u64);
             let rows = db!(tx.query_all(&q))?;
             if rows.is_empty() {
                 break;
             }
-            let ids = rows
-                .into_iter()
-                .map(|row| row.try_get::<String>("", "owner_id"))
-                .collect::<Result<Vec<_>, _>>()?;
-            after = ids.last().ok_or(ItemError::Schema)?.clone();
-            validate_ids(
+            let keys = rows
+                .iter()
+                .map(|row| row.try_get::<i64>("", "owner_key").map_err(ItemError::from))
+                .collect::<ItemResult<Vec<_>>>()?;
+            after = *keys.last().ok_or(ItemError::Schema)?;
+            let (table, _) = owner_table(kind)?;
+            // One bounded primary-key lookup recovers public UUIDs and validation fields.
+            let mut query = owner_query(key, kind)?;
+            query.and_where(col(table, "local_id").is_in(keys));
+            let owners = owner_rows(db!(tx.query_all(&query))?, kind)?;
+            validate_page(
                 tx,
                 key,
                 kind,
-                ids.iter().map(String::as_str),
+                &owners,
                 reg,
-                reject_new,
+                IssueMode::Reconcile { reject_new },
             )
             .await?;
         }
@@ -630,11 +673,11 @@ async fn property_users(
     reject_new: bool,
     next: i64,
 ) -> ItemResult<()> {
-    for kind in ["item", "edge"] {
-        let mut after = String::new();
+    for (kind, owner_kind) in [("item", OwnerKind::Item), ("edge", OwnerKind::Edge)] {
+        let mut after = 0_i64;
         loop {
             let mut q = Query::select();
-            q.column((Alias::new("p"), Alias::new("owner_id")))
+            q.column((Alias::new("p"), Alias::new("owner_key")))
                 .distinct()
                 .from_as(
                     Alias::new(if reference.is_some() {
@@ -645,44 +688,47 @@ async fn property_users(
                     Alias::new("p"),
                 );
             scope(&mut q, "p", key);
-            q.and_where(col("p", "owner_kind").eq(kind))
-                .and_where(col("p", "property_name").eq(path))
-                .and_where(col("p", "owner_id").gt(&after))
-                .order_by((Alias::new("p"), Alias::new("owner_id")), Order::Asc)
+            q.and_where(col("p", "owner_kind").eq(owner_kind.as_i64()))
+                .and_where(col("p", "property_id").eq(physical_keys::name_expr(
+                    physical_keys::space_expr(key),
+                    path,
+                )))
+                .and_where(col("p", "owner_key").gt(after))
+                .order_by((Alias::new("p"), Alias::new("owner_key")), Order::Asc)
                 .limit(MAX_ITEM_PAGE as u64);
             if let Some(reference) = reference {
-                q.and_where(col("p", "target_id").eq(reference));
+                q.and_where(col("p", "target_id").eq(physical_keys::uuid_bytes(reference)?));
             }
             let rows = db!(tx.query_all(&q))?;
             if rows.is_empty() {
                 break;
             }
-            let ids = rows
-                .into_iter()
-                .map(|row| row.try_get::<String>("", "owner_id"))
-                .collect::<Result<Vec<_>, _>>()?;
-            after = ids.last().ok_or(ItemError::Schema)?.clone();
+            let keys = rows
+                .iter()
+                .map(|row| row.try_get::<i64>("", "owner_key").map_err(ItemError::from))
+                .collect::<ItemResult<Vec<_>>>()?;
+            after = *keys.last().ok_or(ItemError::Schema)?;
+            let (table, _) = owner_table(kind)?;
+            let mut query = owner_query(key, kind)?;
+            query.and_where(col(table, "local_id").is_in(keys));
+            let owners = owner_rows(db!(tx.query_all(&query))?, kind)?;
             if reference.is_none() {
-                let (table, field) = owner_table(kind)?;
-                let mut owners = owner_query(key, kind)?;
-                owners.and_where(col(table, field).is_in(ids.iter().map(String::as_str)));
-                let owners = owner_rows(db!(tx.query_all(&owners))?, kind)?;
                 let mut indexes =
-                    graph_index::Batch::with_policy(tx, key, next, indexed_properties(reg));
+                    graph_index::Batch::with_policy(tx, key, next, indexed_properties(reg)).await?;
                 for owner in &owners {
                     indexes
-                        .project_values(kind, &owner.id, true, &owner.properties)
+                        .project_values(owner.key, true, &owner.properties)
                         .await?;
                 }
                 indexes.flush().await?;
             }
-            validate_ids(
+            validate_page(
                 tx,
                 key,
                 kind,
-                ids.iter().map(String::as_str),
+                &owners,
                 reg,
-                reject_new,
+                IssueMode::Reconcile { reject_new },
             )
             .await?;
         }
@@ -698,31 +744,42 @@ async fn relation_users(
     reg: &Registry,
     reject_new: bool,
 ) -> ItemResult<()> {
-    let mut after = String::new();
+    let mut after = Vec::<u8>::new();
     loop {
         let mut query = owner_query(key, "edge")?;
         query
-            .and_where(col("weft_item_edge", "edge_id").gt(&after))
+            .and_where(col("weft_item_edge", "edge_id").gt(after.clone()))
             .order_by(Alias::new("edge_id"), Order::Asc)
             .limit(MAX_ITEM_PAGE as u64);
         if let Some(relation) = relation {
-            query.and_where(col("weft_item_edge", "relation").eq(relation));
+            query.and_where(
+                col("weft_item_edge", "relation_id").eq(physical_keys::name_expr(
+                    physical_keys::space_expr(key),
+                    relation,
+                )),
+            );
         }
         if let Some(source) = source {
-            query.and_where(col("weft_item_edge", "parent_id").eq(source));
+            query.and_where(
+                col("weft_item_edge", "parent_id").eq(physical_keys::uuid_bytes(source)?),
+            );
         }
         if let Some(endpoint) = endpoint {
             query.cond_where(
                 Cond::any()
-                    .add(col("weft_item_edge", "parent_id").eq(endpoint))
-                    .add(col("weft_item_edge", "child_id").eq(endpoint)),
+                    .add(
+                        col("weft_item_edge", "parent_id").eq(physical_keys::uuid_bytes(endpoint)?),
+                    )
+                    .add(
+                        col("weft_item_edge", "child_id").eq(physical_keys::uuid_bytes(endpoint)?),
+                    ),
             );
         }
         let owners = owner_rows(db!(tx.query_all(&query))?, "edge")?;
         let Some(last) = owners.last() else {
             break;
         };
-        after = last.id.clone();
+        after = physical_keys::uuid_bytes(&last.id)?;
         validate_page(
             tx,
             key,
@@ -822,12 +879,18 @@ pub(super) async fn reconcile<'a>(
     }
     Ok(())
 }
-pub(super) async fn rebuild(
+/// Populate values and revalidate every owner after an unretained full rebuild.
+/// The caller must have cleared Property/Time and issues in this transaction,
+/// and projected all canonical owners and definitions without value indexes.
+pub(super) async fn rebuild_cleared(
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,
     next: i64,
+    timing: &mut RebuildDetails,
 ) -> ItemResult<()> {
-    let reg = registry(tx, key).await?;
+    let reg = timing
+        .start(RebuildDetail::RegistryLoad)
+        .finish(registry(tx, key).await)?;
     if reg.types.is_empty() && reg.properties.is_empty() && reg.relations.is_empty() {
         return Ok(());
     }
@@ -835,27 +898,40 @@ pub(super) async fn rebuild(
     // canonical owners and definitions. Read each owner's validation fields once.
     for kind in ["item", "edge"] {
         let (table, field) = owner_table(kind)?;
-        let mut after = String::new();
+        let mut after = Vec::<u8>::new();
         loop {
             let mut query = owner_query(key, kind)?;
             query
-                .and_where(col(table, field).gt(&after))
+                .and_where(col(table, field).gt(after.clone()))
                 .order_by(Alias::new(field), Order::Asc)
                 .limit(MAX_ITEM_PAGE as u64);
-            let owners = owner_rows(db!(tx.query_all(&query))?, kind)?;
+            let mut page = timing.start(RebuildDetail::RegistryOwnerPage);
+            let rows = page.check(db!(tx.query_all(&query)))?;
+            let owners = page.finish(owner_rows(rows, kind))?;
             let Some(last) = owners.last() else {
                 break;
             };
-            after = last.id.clone();
-            let mut indexes =
-                graph_index::Batch::with_policy(tx, key, next, indexed_properties(&reg));
+            after = physical_keys::uuid_bytes(&last.id)?;
+            let mut values = timing.start(RebuildDetail::RegistryValuesProject);
+            let mut indexes = values.check(
+                graph_index::Batch::with_policy(tx, key, next, indexed_properties(&reg)).await,
+            )?;
             for owner in &owners {
-                indexes
-                    .project_values(kind, &owner.id, true, &owner.properties)
-                    .await?;
+                // These value tables are still empty for this owner. Inserting
+                // directly needs neither a retained before-image nor deletion.
+                values.check(
+                    indexes
+                        .project_values(owner.key, false, &owner.properties)
+                        .await,
+                )?;
             }
-            indexes.flush().await?;
-            validate_page(tx, key, kind, &owners, &reg, IssueMode::Cleared).await?;
+            values.finish(Ok::<_, ItemError>(()))?;
+            timing
+                .start(RebuildDetail::RegistryFlush)
+                .finish(indexes.flush().await)?;
+            timing
+                .start(RebuildDetail::RegistryIssues)
+                .finish(validate_page(tx, key, kind, &owners, &reg, IssueMode::Cleared).await)?;
         }
     }
     Ok(())
@@ -871,13 +947,22 @@ impl Store {
         if limit == 0 || limit > MAX_ITEM_PAGE || after.len() > 2048 {
             return Err(ItemError::InvalidPage);
         }
-        let mut query = issue::Entity::find()
-            .filter(issue::Column::AppId.eq(&key.app_id))
-            .filter(issue::Column::WorkspaceId.eq(&key.workspace_id));
+        let mut query = issue::Entity::find().filter(
+            issue::Column::SpaceId
+                .into_expr()
+                .eq(physical_keys::space_expr(key)),
+        );
         if !after.is_empty() {
-            let (scope, kind, id, schema, code): (ItemSpaceKey, String, String, String, String) =
-                serde_json::from_str(after).map_err(|_| ItemError::InvalidPage)?;
-            if &scope != key
+            let (format, scope, kind, id, schema, code): (
+                i32,
+                ItemSpaceKey,
+                String,
+                String,
+                String,
+                String,
+            ) = serde_json::from_str(after).map_err(|_| ItemError::InvalidPage)?;
+            if format != schema::SCHEMA_VERSION
+                || &scope != key
                 || !matches!(kind.as_str(), "item" | "edge")
                 || crdt::node_id(&id).is_err()
                 || crdt::node_id(&schema).is_err()
@@ -891,19 +976,19 @@ impl Store {
                     .add(
                         Cond::all()
                             .add(issue::Column::OwnerKind.eq(&kind))
-                            .add(issue::Column::OwnerId.gt(&id)),
+                            .add(issue::Column::OwnerId.gt(physical_keys::uuid_bytes(&id)?)),
                     )
                     .add(
                         Cond::all()
                             .add(issue::Column::OwnerKind.eq(&kind))
-                            .add(issue::Column::OwnerId.eq(&id))
-                            .add(issue::Column::SchemaId.gt(&schema)),
+                            .add(issue::Column::OwnerId.eq(physical_keys::uuid_bytes(&id)?))
+                            .add(issue::Column::SchemaId.gt(physical_keys::uuid_bytes(&schema)?)),
                     )
                     .add(
                         Cond::all()
                             .add(issue::Column::OwnerKind.eq(&kind))
-                            .add(issue::Column::OwnerId.eq(&id))
-                            .add(issue::Column::SchemaId.eq(&schema))
+                            .add(issue::Column::OwnerId.eq(physical_keys::uuid_bytes(&id)?))
+                            .add(issue::Column::SchemaId.eq(physical_keys::uuid_bytes(&schema)?))
                             .add(issue::Column::Code.gt(&code)),
                     ),
             );
@@ -920,22 +1005,25 @@ impl Store {
         let mut through = after.to_owned();
         let mut entries = Vec::with_capacity(rows.len());
         for row in rows {
+            let owner_id = physical_keys::uuid_string(&row.owner_id)?;
+            let schema_id = physical_keys::uuid_string(&row.schema_id)?;
             through = serde_json::to_string(&(
+                schema::SCHEMA_VERSION,
                 key,
                 &row.owner_kind,
-                &row.owner_id,
-                &row.schema_id,
+                &owner_id,
+                &schema_id,
                 &row.code,
             ))
             .map_err(|_| ItemError::Schema)?;
             let subject = match row.owner_kind.as_str() {
-                "item" => ItemGraphRef::Item(row.owner_id),
-                "edge" => ItemGraphRef::Edge(row.owner_id),
+                "item" => ItemGraphRef::Item(owner_id),
+                "edge" => ItemGraphRef::Edge(owner_id),
                 _ => return Err(ItemError::Schema),
             };
             entries.push(ItemSchemaIssue {
                 subject,
-                schema_id: row.schema_id,
+                schema_id,
                 code: parse_code(&row.code)?,
             });
         }

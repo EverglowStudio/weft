@@ -104,7 +104,7 @@ unsafe extern "C" fn shuffle(
         // SAFETY: SQLite supplies two initialized protected value pointers for
         // this registered arity, valid only during this callback. Copy each input
         // before examining the next; no SQLite-owned reference escapes.
-        let (seed, id) = unsafe { (text::<16>(*argv)?, text::<36>(*argv.add(1))?) };
+        let (seed, id) = unsafe { (text::<16>(*argv)?, uuid_bytes(*argv.add(1))?) };
         super::key(&seed, &id).ok_or(ffi::SQLITE_MISMATCH)
     });
     match result {
@@ -155,6 +155,32 @@ unsafe fn text<const N: usize>(value: *mut ffi::sqlite3_value) -> Result<[u8; N]
     Ok(result)
 }
 
+/// Copy UUID16 while its protected SQLite BLOB value is live.
+unsafe fn uuid_bytes(value: *mut ffi::sqlite3_value) -> Result<[u8; 16], c_int> {
+    // SAFETY: The caller supplies a protected callback value. Inspect the type
+    // before any conversion so TEXT, integers and NULL are never silently cast.
+    if unsafe { ffi::sqlite3_value_type(value) } != ffi::SQLITE_BLOB {
+        return Err(ffi::SQLITE_MISMATCH);
+    }
+    // SAFETY: The protected BLOB's byte count is available on this thread.
+    // Reject all wrong lengths before requesting a pointer, including the empty
+    // BLOB whose valid representation may be NULL.
+    if unsafe { ffi::sqlite3_value_bytes(value) } != 16 {
+        return Err(ffi::SQLITE_MISMATCH);
+    }
+    // SAFETY: Request the pointer after value_bytes; no SQLite call occurs
+    // between obtaining it and copying the checked 16-byte range.
+    let bytes = unsafe { ffi::sqlite3_value_blob(value) }.cast::<u8>();
+    if bytes.is_null() {
+        return Err(ffi::SQLITE_NOMEM);
+    }
+    let mut result = [0; 16];
+    // SAFETY: bytes points to 16 initialized SQLite-owned bytes. The separate
+    // stack destination has the same length and cannot overlap that allocation.
+    unsafe { ptr::copy_nonoverlapping(bytes, result.as_mut_ptr(), 16) };
+    Ok(result)
+}
+
 /// The context must belong to the current SQLite callback thread.
 unsafe fn report_error(context: *mut ffi::sqlite3_context, code: c_int) {
     // SAFETY: All messages are static, terminated and contain no user input.
@@ -164,7 +190,7 @@ unsafe fn report_error(context: *mut ffi::sqlite3_context, code: c_int) {
             ffi::sqlite3_result_error_nomem(context);
         } else {
             let message = if code == ffi::SQLITE_MISMATCH {
-                c"weft_item_shuffle expects a 16-digit lowercase hex seed and a canonical UUID as TEXT"
+                c"weft_item_shuffle expects a 16-digit lowercase hex seed as TEXT and a 16-byte UUID as BLOB"
             } else {
                 c"weft_item_shuffle callback failed"
             };

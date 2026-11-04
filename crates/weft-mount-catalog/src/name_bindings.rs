@@ -5,7 +5,7 @@ use crate::{
     sql,
 };
 use sea_orm::{
-    ConnectionTrait, DatabaseTransaction, EntityTrait, Set,
+    ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait, Set,
     sea_query::{Alias, Cond, Expr, ExprTrait, JoinType, SelectStatement},
 };
 
@@ -26,22 +26,32 @@ pub(crate) async fn name(
     )
 }
 
-pub(crate) fn at(mount: &mount::Model, parent: &str, name: &str) -> SelectStatement {
-    let mut query = graph::edges(&sql::space(mount), parent);
+pub(crate) fn at(
+    backend: DbBackend,
+    mount: &mount::Model,
+    parent: &str,
+    name: &str,
+) -> CatalogResult<SelectStatement> {
+    let mut query = graph::edges(&sql::space(mount), parent)?;
     query
         .join_as(
             JoinType::InnerJoin,
             name_binding::Entity,
             Alias::new("b"),
             Cond::all()
-                .add(sql::col("b", "entry_id").eq(sql::col("e", "edge_id")))
-                .add(sql::col("b", "parent_item_id").eq(sql::col("e", "parent_id")))
+                .add(
+                    sql::col("b", "entry_id").eq(sql::uuid_text(backend, sql::col("e", "edge_id"))),
+                )
+                .add(
+                    sql::col("b", "parent_item_id")
+                        .eq(sql::uuid_text(backend, sql::col("e", "parent_id"))),
+                )
                 .add(sql::col("b", "graph_name").eq(sql::col("e", "name"))),
         )
         .and_where(sql::col("b", "mount_id").eq(&mount.mount_id))
         .and_where(sql::col("b", "parent_item_id").eq(parent))
         .and_where(sql::col("b", "display_name").eq(name));
-    query
+    Ok(query)
 }
 
 pub(crate) async fn reserved(
@@ -50,10 +60,10 @@ pub(crate) async fn reserved(
     edge: &GraphEntry,
     name: &str,
 ) -> CatalogResult<bool> {
-    let mut query = at(mount, &edge.parent_id, name);
+    let mut query = at(db.get_database_backend(), mount, &edge.parent_id, name)?;
     query
         .expr(Expr::val(1))
-        .and_where(sql::col("e", "edge_id").ne(&edge.edge_id))
+        .and_where(sql::col("e", "edge_id").ne(sql::uuid_bytes(&edge.edge_id)?))
         .limit(1);
     Ok(db.query_one(&query).await?.is_some())
 }

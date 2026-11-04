@@ -342,9 +342,16 @@ impl CatalogStore {
             let query = Query::select()
                 .expr(Expr::val(1))
                 .from(Alias::new("weft_item"))
-                .and_where(sql::col("weft_item", "app_id").eq(&mount.app_id))
-                .and_where(sql::col("weft_item", "workspace_id").eq(&mount.workspace_id))
-                .and_where(sql::col("weft_item", "item_id").is_in(ids.iter().cloned()))
+                .and_where(
+                    sql::col("weft_item", "space_id").eq(sql::item_space(&sql::space(&mount))),
+                )
+                .and_where(
+                    sql::col("weft_item", "item_id").is_in(
+                        ids.iter()
+                            .map(|id| sql::uuid_bytes(id))
+                            .collect::<CatalogResult<Vec<_>>>()?,
+                    ),
+                )
                 .limit(1)
                 .to_owned();
             if tx.query_one(&query).await?.is_some() {

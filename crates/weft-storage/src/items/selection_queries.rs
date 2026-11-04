@@ -9,20 +9,21 @@ pub(in crate::items) mod validate;
 
 use super::{
     crdt, date_queries, graph_index, graph_queries, graph_schema, queries,
-    query_source::{QuerySource, QueryTable},
+    query_source::{OwnerRef, QuerySource, QueryTable},
     *,
 };
 use crate::{Store, repository::db};
 use sea_orm::{
     ConnectionTrait, DatabaseTransaction, DbBackend, QueryResult, Statement,
     sea_query::{
-        Alias, CommonTableExpression, Cond, ExplainStatement, Expr, ExprTrait, JoinType, Order,
-        PostgresQueryBuilder, Query, SelectStatement, SqliteQueryBuilder, UnionType, WithClause,
+        Alias, CommonTableExpression, Cond, ExplainStatement, Expr, ExprTrait, Func, JoinType,
+        Order, PostgresQueryBuilder, Query, SelectStatement, SqliteQueryBuilder, UnionType,
+        WithClause,
     },
 };
 use serde::{Deserialize, Serialize};
 
-const CURSOR_VERSION: u8 = 1;
+const CURSOR_VERSION: u8 = 3;
 const MAX_CURSOR: usize = 4096;
 
 fn col(table: &str, column: &str) -> Expr {
@@ -294,19 +295,18 @@ async fn prepare(
                     after,
                 )?;
                 let mut select = plan::units();
-                // Keep admitted units ahead of summary hydration on SQLite. The
-                // text cast prevents a cursor range from propagating backwards
-                // through the Item equality; UUID identity is unchanged.
+                // Keep admitted units ahead of summary hydration on SQLite.
+                // COALESCE prevents the member cursor range from propagating
+                // into the admitted Item lookup, preserving the binary unit ID.
                 select
                     .clear_selects()
                     .cross_join(input.table_as(QueryTable::Item, "i"))
                     .cond_where(
                         Cond::all()
-                            .add(col("i", "app_id").eq(&key.app_id))
-                            .add(col("i", "workspace_id").eq(&key.workspace_id))
+                            .add(input.scope(key, "i"))
                             .add(
                                 col("i", "item_id")
-                                    .eq(col("u", "unit_id").cast_as(Alias::new("text"))),
+                                    .eq(Func::coalesce([col("u", "unit_id"), col("u", "unit_id")])),
                             )
                             .add(col("i", "alive").eq(true)),
                     );
@@ -314,7 +314,7 @@ async fn prepare(
                 select
                     .order_by((Alias::new("i"), Alias::new("item_id")), Order::Asc)
                     .limit(u64::from(r.limit) + 1);
-                sorted.apply(&input, &mut select, tx.get_database_backend())?;
+                sorted.apply(&input, &mut select, key, tx.get_database_backend())?;
                 ordering = Some(sorted);
                 plan.finish(select)
             }
@@ -529,7 +529,7 @@ impl Store {
                 let entry = ItemAssertion {
                     field_used,
                     family,
-                    unit_id: row.try_get("", "unit_id")?,
+                    unit_id: physical_keys::uuid_result(&row, "", "unit_id")?,
                     item: queries::summary(&row)?,
                     edge: queries::edge_value(&row)?,
                 };

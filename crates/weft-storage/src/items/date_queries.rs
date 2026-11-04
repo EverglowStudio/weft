@@ -11,8 +11,10 @@ mod selection;
 mod sql;
 
 use super::{
-    crdt, graph_index, graph_queries, graph_schema, queries,
-    query_source::{QuerySource, QueryTable},
+    crdt, graph_index, graph_queries, graph_schema,
+    physical_keys::OwnerKind,
+    queries,
+    query_source::{OwnerRef, QuerySource, QueryTable},
     *,
 };
 use crate::{Store, repository::db};
@@ -25,7 +27,7 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 
-const CURSOR_VERSION: u8 = 1;
+const CURSOR_VERSION: u8 = 2;
 const MAX_CURSOR: usize = 4096;
 
 fn col(table: &str, column: &str) -> Expr {
@@ -521,7 +523,7 @@ impl Store {
         let result = async {
             let input = QuerySource::resolve(&tx, key, point).await?;
             let plan = selection::Selection::new(&input, key, &request.selection)?;
-            let select = sql::count(&plan, request)?;
+            let select = sql::count(&input, key, &plan, request)?;
             plan.admit(&tx, key, &input).await?;
             graph_queries::require_bindings(tx.get_database_backend(), &select)?;
             let row = db!(tx.query_one(&select))?.ok_or(ItemError::Schema)?;
@@ -609,7 +611,7 @@ impl Store {
                     .await?
                 }
                 DateExplainRequest::Count { request } => {
-                    explain(&tx, &sql::count(&plan, request)?).await?
+                    explain(&tx, &sql::count(&input, key, &plan, request)?).await?
                 }
             };
             Ok(result)

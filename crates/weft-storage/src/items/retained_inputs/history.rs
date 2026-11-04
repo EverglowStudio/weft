@@ -26,12 +26,18 @@ fn coverage(key: &ItemSpaceKey, table: &str, end: Expr, epoch: Expr) -> SelectSt
 
 /// Text is charged at four bytes per character; binary lengths are exact.
 /// Fixed fields and per-row overhead are charged independently of SQL page layout.
+/// Local keys do not reduce the logical charge of the original UUID projection.
 fn charge(table: QueryTable) -> Expr {
     table
         .columns()
         .iter()
+        .filter(|name| **name != "local_id")
         .fold(Expr::val(128_i64), |total, name| {
-            let bytes = if schema::integer(name) || schema::boolean(name) {
+            let bytes = if matches!(*name, "owner_key" | "owner_kind") {
+                // UUID owners and the four-character item/edge discriminator
+                // each retain their original sixteen-byte logical charge.
+                Expr::val(16_i64)
+            } else if schema::integer(name) || schema::boolean(name) {
                 Expr::val(8_i64)
             } else if schema::binary(name) {
                 Expr::from(Func::cust(Alias::new("length")).arg(col(name))).if_null(0_i64)
@@ -55,7 +61,7 @@ fn eligible(key: &ItemSpaceKey, table: QueryTable, owner: Cond, next: i64) -> Se
     present.and_where(field("saved", "input_epoch").eq(epoch(key)));
     Query::select()
         .from(Alias::new(table.name()))
-        .cond_where(scope(key))
+        .cond_where(physical_keys::scope(key, table.name()))
         .cond_where(owner)
         .and_where(col("valid_from").lt(next))
         .and_where(Expr::exists(coverage(
@@ -171,7 +177,7 @@ fn retired(key: &ItemSpaceKey, table: QueryTable) -> SelectStatement {
     let name = table.history();
     Query::select()
         .from(Alias::new(&name))
-        .cond_where(scope(key))
+        .cond_where(physical_keys::scope(key, &name))
         .and_where(Expr::not_exists(coverage(
             key,
             &name,
@@ -220,6 +226,8 @@ pub(super) async fn prune(
             for name in table.primary().iter().copied().chain(["input_epoch"]) {
                 identity = identity.add(if schema::binary(name) {
                     col(name).eq(row.try_get::<Vec<u8>>("", name)?)
+                } else if schema::integer(name) {
+                    col(name).eq(row.try_get::<i64>("", name)?)
                 } else {
                     col(name).eq(row.try_get::<String>("", name)?)
                 });

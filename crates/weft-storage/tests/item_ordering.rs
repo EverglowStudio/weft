@@ -835,7 +835,7 @@ async fn old_item_schema_is_rejected_without_migration() {
         ConnectionTrait,
         sea_query::{Alias, Expr, Query},
     };
-    for version in [1, 7] {
+    for version in [1, 7, 10, 11] {
         let dir = tempfile::tempdir().unwrap();
         let url = format!("sqlite://{}?mode=rwc", dir.path().join("old.db").display());
         let store = Store::open(&url).await.unwrap();

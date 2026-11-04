@@ -1,8 +1,9 @@
 //! Rebuildable, owner-scoped type and lossless property search projections.
 use super::{
     ItemError, ItemProperties, ItemResult, ItemScalar, ItemSpaceKey,
-    apply_timing::{Phase, Timer, timed},
-    crdt,
+    apply_timing::{Phase, RebuildPhase, RebuildTimer, Timer, timed},
+    crdt, physical_keys,
+    physical_keys::OwnerKey,
     query_source::QueryTable,
     retained_inputs,
 };
@@ -11,42 +12,33 @@ use sea_orm::{
     ConnectionTrait, DatabaseTransaction, DbBackend,
     sea_query::{Alias, ColumnDef, Cond, Expr, ExprTrait, Func, Index, Query, Table},
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 mod auxiliary;
 
-const TYPE_COLUMNS: [&str; 6] = [
-    "app_id",
-    "workspace_id",
+const TYPE_COLUMNS: [&str; 5] = [
+    "space_id",
     "owner_kind",
-    "owner_id",
+    "owner_key",
     "type_id",
     "valid_from",
 ];
-const PROPERTY_COLUMNS: [&str; 12] = [
-    "app_id",
-    "workspace_id",
+const PROPERTY_COLUMNS: [&str; 10] = [
+    "space_id",
     "owner_kind",
-    "owner_id",
+    "owner_key",
     "entry_id",
-    "path_key",
-    "path",
+    "path_id",
     "value_kind",
     "value_key",
     "value_hash",
     "value_data",
     "valid_from",
 ];
-const BINARY_PROPERTY_COLUMNS: [&str; 5] = [
-    "entry_id",
-    "path_key",
-    "value_key",
-    "value_hash",
-    "value_data",
-];
+const BINARY_PROPERTY_COLUMNS: [&str; 4] = ["entry_id", "value_key", "value_hash", "value_data"];
 const VALUE_PREFIX_BYTES: usize = 64;
 // Each statement stays below SQLite's traditional 999 bound parameters:
-// 80 * 6 type columns or 80 * 12 property columns. Buffers never span projections.
+// 80 * 5 type columns or 80 * 10 property columns. Buffers never span projections.
 const INSERT_ROWS: usize = 80;
 
 pub(super) async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
@@ -68,15 +60,25 @@ pub(super) async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
             let mut definition = ColumnDef::new(Alias::new(*column));
             if *column == "valid_from" {
                 definition.big_integer().default(0);
+            } else if matches!(
+                *column,
+                "space_id" | "owner_kind" | "owner_key" | "type_id" | "path_id"
+            ) {
+                definition.big_integer();
             } else if BINARY_PROPERTY_COLUMNS.contains(column) {
                 definition.blob();
             } else {
                 definition.text().extra(collation);
             }
+            if *column == "owner_kind" {
+                definition.check(Expr::col(Alias::new(*column)).is_in([0_i64, 1_i64]));
+            } else if *column == "owner_key" {
+                definition.check(Expr::col(Alias::new(*column)).gt(0_i64));
+            }
             create.col(definition.not_null());
         }
         // Full paths/values are deliberately absent from every B-tree, including the PK.
-        for column in &columns[..5] {
+        for column in &columns[..4] {
             primary.col(Alias::new(*column));
         }
         create.primary_key(&mut primary);
@@ -86,25 +88,18 @@ pub(super) async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
         (
             "weft_item_type_lookup",
             "weft_item_type",
-            vec![
-                "app_id",
-                "workspace_id",
-                "type_id",
-                "owner_kind",
-                "owner_id",
-            ],
+            vec!["space_id", "type_id", "owner_kind", "owner_key"],
         ),
         (
             "weft_item_property_lookup",
             "weft_item_property",
             vec![
-                "app_id",
-                "workspace_id",
-                "path_key",
+                "space_id",
+                "path_id",
                 "value_kind",
                 "value_hash",
                 "owner_kind",
-                "owner_id",
+                "owner_key",
             ],
         ),
     ] {
@@ -115,7 +110,7 @@ pub(super) async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
         }
         db!(tx.execute(&index))?;
     }
-    // Both primary keys begin with (space, owner kind, owner ID), covering owner deletion.
+    // Both primary keys begin with (space, owner kind, owner key), covering owner deletion.
     Ok(())
 }
 
@@ -172,15 +167,22 @@ pub(super) async fn validate_schema(conn: &impl ConnectionTrait) -> ItemResult<(
     Ok(())
 }
 
-pub(super) async fn clear(tx: &DatabaseTransaction, key: &ItemSpaceKey) -> ItemResult<()> {
-    auxiliary::clear(tx, key).await?;
-    for table in ["weft_item_type", "weft_item_property"] {
-        let query = Query::delete()
-            .from_table(Alias::new(table))
-            .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
-            .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
-            .to_owned();
-        db!(tx.execute(&query))?;
+pub(super) async fn clear(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+    all: bool,
+) -> ItemResult<()> {
+    auxiliary::clear(tx, key, all).await?;
+    for (table, phase) in [
+        ("weft_item_type", RebuildPhase::ClearTypes),
+        ("weft_item_property", RebuildPhase::ClearProperties),
+    ] {
+        let mut query = Query::delete();
+        query.from_table(Alias::new(table));
+        if !all {
+            query.cond_where(physical_keys::scope(key, table));
+        }
+        RebuildTimer::start(phase).finish(db!(tx.execute(&query)))?;
     }
     Ok(())
 }
@@ -192,6 +194,8 @@ pub(super) struct Batch<'a> {
     tx: &'a DatabaseTransaction,
     key: &'a ItemSpaceKey,
     next: i64,
+    space_id: i64,
+    dictionary: physical_keys::Dictionary<'a>,
     types: Vec<[Expr; TYPE_COLUMNS.len()]>,
     properties: Vec<[Expr; PROPERTY_COLUMNS.len()]>,
     indexed: BTreeSet<String>,
@@ -204,21 +208,25 @@ impl<'a> Batch<'a> {
         key: &'a ItemSpaceKey,
         next: i64,
     ) -> ItemResult<Self> {
-        Ok(Self::with_policy(
+        Self::with_policy(
             tx,
             key,
             next,
             super::graph_schema::value_indexes(tx, key).await?,
-        ))
+        )
+        .await
     }
 
-    pub(super) fn with_policy(
+    pub(super) async fn with_policy(
         tx: &'a DatabaseTransaction,
         key: &'a ItemSpaceKey,
         next: i64,
         indexed: BTreeSet<String>,
-    ) -> Self {
-        Self {
+    ) -> ItemResult<Self> {
+        let space_id = physical_keys::ensure_space(tx, key).await?;
+        Ok(Self {
+            space_id,
+            dictionary: physical_keys::Dictionary::new(tx, space_id),
             tx,
             key,
             next,
@@ -226,7 +234,11 @@ impl<'a> Batch<'a> {
             properties: Vec::new(),
             indexed,
             auxiliary: auxiliary::Batch::new(next),
-        }
+        })
+    }
+
+    pub(super) async fn name_id(&mut self, name: &str) -> ItemResult<i64> {
+        self.dictionary.name_id(name).await
     }
 
     /// Remove stale rows immediately, even when the replacement is empty.
@@ -234,14 +246,13 @@ impl<'a> Batch<'a> {
     /// dirty owner once, so a later DELETE cannot erase this batch's queued rows.
     pub(super) async fn project(
         &mut self,
-        owner_kind: &str,
-        owner_id: &str,
+        owner: OwnerKey,
         replace_existing: bool,
         types: &[String],
         properties: &ItemProperties,
     ) -> ItemResult<()> {
         let _timer = Timer::start(Phase::IndexMaintenance);
-        if !matches!(owner_kind, "item" | "edge") {
+        if owner.key() <= 0 {
             return Err(ItemError::Schema);
         }
         let types = crdt::normalize_types(types)?;
@@ -252,18 +263,24 @@ impl<'a> Batch<'a> {
                 QueryTable::Presence,
                 QueryTable::Reference,
             ] {
-                self.delete_owner(table, owner_kind, owner_id).await?;
+                self.delete_owner(table, owner).await?;
             }
         }
         self.auxiliary
-            .project_dependencies(self.tx, self.key, owner_kind, owner_id, properties)
+            .project_dependencies(
+                self.tx,
+                self.space_id,
+                &mut self.dictionary,
+                owner,
+                properties,
+            )
             .await?;
-        for type_id in types {
+        for name in types {
+            let type_id = self.name_id(&name).await?;
             self.types.push([
-                self.key.app_id.clone().into(),
-                self.key.workspace_id.clone().into(),
-                owner_kind.into(),
-                owner_id.into(),
+                self.space_id.into(),
+                owner.kind().as_i64().into(),
+                owner.key().into(),
                 type_id.into(),
                 self.next.into(),
             ]);
@@ -271,24 +288,18 @@ impl<'a> Batch<'a> {
                 self.flush_types().await?;
             }
         }
-        self.project_values(owner_kind, owner_id, replace_existing, properties)
+        self.project_values(owner, replace_existing, properties)
             .await
     }
 
-    async fn delete_owner(
-        &self,
-        table: QueryTable,
-        owner_kind: &str,
-        owner_id: &str,
-    ) -> ItemResult<()> {
+    async fn delete_owner(&self, table: QueryTable, owner: OwnerKey) -> ItemResult<()> {
         let owner = Cond::all()
-            .add(Expr::col(Alias::new("owner_kind")).eq(owner_kind))
-            .add(Expr::col(Alias::new("owner_id")).eq(owner_id));
+            .add(Expr::col(Alias::new("owner_kind")).eq(owner.kind().as_i64()))
+            .add(Expr::col(Alias::new("owner_key")).eq(owner.key()));
         retained_inputs::capture(self.tx, self.key, table, owner.clone(), self.next).await?;
         let delete = Query::delete()
             .from_table(Alias::new(table.name()))
-            .and_where(Expr::col(Alias::new("app_id")).eq(&self.key.app_id))
-            .and_where(Expr::col(Alias::new("workspace_id")).eq(&self.key.workspace_id))
+            .and_where(Expr::col(Alias::new("space_id")).eq(self.space_id))
             .cond_where(owner)
             .to_owned();
         timed!(IndexDelete, db!(self.tx.execute(&delete)))?;
@@ -299,36 +310,40 @@ impl<'a> Batch<'a> {
     /// Presence and reference dependencies remain independent of this policy.
     pub(super) async fn project_values(
         &mut self,
-        owner_kind: &str,
-        owner_id: &str,
+        owner: OwnerKey,
         replace_existing: bool,
         properties: &ItemProperties,
     ) -> ItemResult<()> {
+        if owner.key() <= 0 {
+            return Err(ItemError::Schema);
+        }
         if replace_existing {
             for table in [QueryTable::Property, QueryTable::Time] {
-                self.delete_owner(table, owner_kind, owner_id).await?;
+                self.delete_owner(table, owner).await?;
             }
         }
         let mut rows = BTreeSet::new();
+        let mut times = BTreeMap::new();
         for (name, value) in properties {
             if self.indexed.contains(name) {
-                collect(&mut vec![name.clone()], value, &mut rows)?;
+                collect(&mut vec![name.clone()], value, &mut rows, &mut times)?;
             }
         }
         self.auxiliary
-            .project_times(self.tx, self.key, owner_kind, owner_id, &rows)
+            .project_times(self.tx, self.space_id, &mut self.dictionary, owner, &times)
             .await?;
         for (path, kind, value) in rows {
             let entry =
                 serde_json::to_vec(&(&path, &kind, &value)).map_err(|_| ItemError::Schema)?;
+            let segments: Vec<String> =
+                serde_json::from_str(&path).map_err(|_| ItemError::Schema)?;
+            let path_id = self.dictionary.path_id(&segments).await?;
             self.properties.push([
-                self.key.app_id.clone().into(),
-                self.key.workspace_id.clone().into(),
-                owner_kind.into(),
-                owner_id.into(),
+                self.space_id.into(),
+                owner.kind().as_i64().into(),
+                owner.key().into(),
                 value_hash_bytes(&entry).into(),
-                value_hash(&path).into(),
-                path.into(),
+                path_id.into(),
                 kind.into(),
                 key_prefix(&value).into(),
                 value_hash(&value).into(),
@@ -379,12 +394,6 @@ impl<'a> Batch<'a> {
     }
 }
 
-/// Index the canonical JSON key path; callers also compare the original `path` column.
-pub(super) fn path_key(path: &[String]) -> ItemResult<Vec<u8>> {
-    let path = serde_json::to_string(path).map_err(|_| ItemError::InvalidPage)?;
-    Ok(value_hash(&path))
-}
-
 pub(super) fn value_hash(value: &str) -> Vec<u8> {
     value_hash_bytes(value.as_bytes())
 }
@@ -402,19 +411,20 @@ fn collect(
     path: &mut Vec<String>,
     value: &serde_json::Value,
     rows: &mut BTreeSet<(String, String, String)>,
+    times: &mut BTreeMap<String, i64>,
 ) -> ItemResult<()> {
     let (kind, key) = match value {
         serde_json::Value::Object(values) => {
             for (key, value) in values {
                 path.push(key.clone());
-                collect(path, value, rows)?;
+                collect(path, value, rows, times)?;
                 path.pop();
             }
             return Ok(());
         }
         serde_json::Value::Array(values) => {
             for value in values {
-                collect(path, value, rows)?;
+                collect(path, value, rows, times)?;
             }
             return Ok(());
         }
@@ -432,11 +442,16 @@ fn collect(
             scalar_key(&scalar)?
         }
     };
-    rows.insert((
-        serde_json::to_string(path).map_err(|_| ItemError::Schema)?,
-        kind,
-        key,
-    ));
+    let path = serde_json::to_string(path).map_err(|_| ItemError::Schema)?;
+    // Time is the earliest exact signed value at this path. Keep it native
+    // through projection writes; Property retains its wider binary encoding.
+    if let Some(value) = value.as_i64() {
+        times
+            .entry(path.clone())
+            .and_modify(|old| *old = std::cmp::min(*old, value))
+            .or_insert(value);
+    }
+    rows.insert((path, kind, key));
     Ok(())
 }
 

@@ -97,7 +97,7 @@ async fn images(tx: &DatabaseTransaction, key: &ItemSpaceKey, history: bool) -> 
         } else {
             "weft_item"
         }))
-        .cond_where(namespace(key))
+        .and_where(crate::item_support::physical::scope(key))
         .order_by(Alias::new("item_id"), Order::Asc)
         .order_by(Alias::new("valid_from"), Order::Asc);
     if history {
@@ -108,7 +108,9 @@ async fn images(tx: &DatabaseTransaction, key: &ItemSpaceKey, history: bool) -> 
         .unwrap()
         .iter()
         .map(|row| ItemImage {
-            id: row.try_get("", "item_id").unwrap(),
+            id: uuid::Uuid::from_slice(&row.try_get::<Vec<u8>>("", "item_id").unwrap())
+                .unwrap()
+                .to_string(),
             title: row.try_get("", "title").unwrap(),
             properties: row.try_get("", "properties").unwrap(),
             alive: row.try_get("", "alive").unwrap(),
@@ -138,7 +140,7 @@ async fn persisted(store: &Store, key: &ItemSpaceKey) -> Persisted {
                 Alias::new("history_bytes"),
             )
             .from(Alias::new(table))
-            .cond_where(namespace(key))
+            .and_where(crate::item_support::physical::scope(key))
             .to_owned();
         history.push(usage(&tx.query_one(&query).await.unwrap().unwrap()));
     }

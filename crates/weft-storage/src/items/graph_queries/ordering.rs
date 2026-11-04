@@ -1,11 +1,11 @@
-//! Byte-ordered keys and versioned, query-bound live keyset cursors.
+//! Typed ordering keys and versioned, query-bound live keyset cursors.
 use super::*;
 use sea_orm::{
     QueryResult,
     sea_query::{CommonTableExpression, Func, JoinType, WithClause, extension::postgres::PgExpr},
 };
 
-const CURSOR_VERSION: u8 = 3;
+const CURSOR_VERSION: u8 = 5;
 const MAX_CURSOR_BYTES: usize = 4096;
 
 #[derive(Serialize, Deserialize)]
@@ -23,7 +23,7 @@ enum SortKey {
     Id,
     Position { position: String },
     Title { bytes: String },
-    Time { bytes: Option<String> },
+    Time { value: Option<i64> },
     Shuffle { bytes: String },
 }
 
@@ -64,19 +64,6 @@ fn unhex(value: &str) -> ItemResult<Vec<u8>> {
         .collect()
 }
 
-fn time_key(value: &str) -> ItemResult<Vec<u8>> {
-    let bytes = unhex(value)?;
-    if bytes.len() != 17
-        || bytes[0] != b'0'
-        || !bytes
-            .iter()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
-    {
-        return Err(ItemError::InvalidPage);
-    }
-    Ok(bytes)
-}
-
 pub(super) fn decode(after: &str, binding: &str, query: &ItemQuery) -> ItemResult<Option<Cursor>> {
     if after.is_empty() {
         return Ok(None);
@@ -109,11 +96,7 @@ pub(super) fn decode(after: &str, binding: &str, query: &ItemQuery) -> ItemResul
                     crdt::validate_text(title, MAX_ITEM_TITLE_BYTES)
                         .map_err(|_| ItemError::InvalidPage)?;
                 }
-                (ItemQueryOrder::Time { .. }, SortKey::Time { bytes }) => {
-                    if let Some(bytes) = bytes {
-                        time_key(bytes)?;
-                    }
-                }
+                (ItemQueryOrder::Time { .. }, SortKey::Time { .. }) => {}
                 (ItemQueryOrder::Shuffle { .. }, SortKey::Shuffle { bytes })
                     if unhex(bytes)?.len() == 16 => {}
                 _ => return Err(ItemError::InvalidPage),
@@ -125,13 +108,15 @@ pub(super) fn decode(after: &str, binding: &str, query: &ItemQuery) -> ItemResul
 
 fn shuffle_key(backend: DbBackend, seed: u64) -> ItemResult<Expr> {
     let seed = format!("{seed:016x}");
+    let id = col("i", "item_id");
     Ok(match backend {
         DbBackend::Sqlite => Func::cust(Alias::new("weft_item_shuffle"))
-            .args([Expr::val(seed), col("i", "item_id")])
+            .args([Expr::val(seed), id])
             .into(),
         DbBackend::Postgres => {
-            let input =
-                Expr::val(format!("weft-item-shuffle-v1:{seed}:")).concatenate(col("i", "item_id"));
+            // SQLite renders UUID16 inside its UDF; both hash canonical UUID text.
+            let id = physical_keys::uuid_text(backend, id);
+            let input = Expr::val(format!("weft-item-shuffle-v1:{seed}:")).concatenate(id);
             let digest = Func::cust(Alias::new("md5")).arg(input);
             Func::cust(Alias::new("decode"))
                 .args([Expr::from(digest), Expr::val("hex")])
@@ -151,22 +136,21 @@ fn sql_direction(direction: ItemSortDirection) -> Order {
 // Each branch compares the next key only after every preceding key ties.
 // Time's explicit NULL rank is ascending independently of value direction.
 fn boundary(key: &Expr, saved: &SortKey, direction: ItemSortDirection) -> ItemResult<(Cond, Cond)> {
-    let bytes = match saved {
-        SortKey::Title { bytes } | SortKey::Shuffle { bytes } => Some(unhex(bytes)?),
-        SortKey::Time { bytes: Some(bytes) } => Some(time_key(bytes)?),
-        SortKey::Time { bytes: None } => None,
+    let value = match saved {
+        SortKey::Title { bytes } | SortKey::Shuffle { bytes } => Some(Expr::val(unhex(bytes)?)),
+        SortKey::Time { value } => value.map(Expr::val),
         _ => return Err(ItemError::InvalidPage),
     };
-    let Some(bytes) = bytes else {
+    let Some(value) = value else {
         return Ok((
             Cond::all().add(key.clone().is_null()),
             Cond::all().add(Expr::val(false)),
         ));
     };
-    let equal = Cond::all().add(key.clone().eq(bytes.clone()));
+    let equal = Cond::all().add(key.clone().eq(value.clone()));
     let mut later = Cond::any().add(match direction {
-        ItemSortDirection::Asc => key.clone().gt(bytes),
-        ItemSortDirection::Desc => key.clone().lt(bytes),
+        ItemSortDirection::Asc => key.clone().gt(value),
+        ItemSortDirection::Desc => key.clone().lt(value),
     });
     if matches!(saved, SortKey::Time { .. }) {
         later = later.add(key.clone().is_null());
@@ -188,60 +172,53 @@ pub(super) fn prefix_select(
     // Carry the listing row through the cap so graph matching can read only
     // this CTE. Rejoining Item outside it would let PostgreSQL reorder that
     // join and evaluate correlated graph evidence on the unbounded base table.
-    let mut prefix = queries::select_query(input, key, &ItemQueryScope::All, limit);
+    let mut prefix = queries::select_query(input, key, &ItemQueryScope::All, limit)?;
     prefix
         .clear_order_by()
-        .expr_as(col("i", "app_id"), Alias::new("app_id"))
-        .expr_as(col("i", "workspace_id"), Alias::new("workspace_id"));
+        .expr_as(col("i", "space_id"), Alias::new("space_id"));
     let (sort_key, identity, direction) = match query.order.as_slice() {
         [ItemQueryOrder::Title { direction }] => {
             (col("i", "title_sort"), col("i", "item_id"), *direction)
         }
         [ItemQueryOrder::Time { path, direction }] => {
-            if cursor.is_some_and(|cursor| matches!(cursor.keys[0], SortKey::Time { bytes: None }))
+            if cursor.is_some_and(|cursor| matches!(cursor.keys[0], SortKey::Time { value: None }))
             {
                 return Ok(None);
             }
             // Present times precede every missing time in either direction.
-            // Full path equality remains necessary after its indexed hash.
+            // Dictionary resolution checks the complete path after its hash.
             prefix
                 .from_clear()
                 .from(input.table_as(QueryTable::Time, "time_prefix"))
                 .cross_join(input.table_as(QueryTable::Item, "i"))
-                .and_where(col("time_prefix", "app_id").eq(&key.app_id))
-                .and_where(col("time_prefix", "workspace_id").eq(&key.workspace_id))
-                .and_where(col("time_prefix", "owner_kind").eq("item"))
-                .and_where(col("time_prefix", "path_key").eq(graph_index::path_key(path)?))
+                .cond_where(input.scope(key, "time_prefix"))
+                .cond_where(input.owner_match("time_prefix", &OwnerRef::item("i")))
                 .and_where(
-                    col("time_prefix", "path")
-                        .eq(serde_json::to_string(path).map_err(|_| ItemError::InvalidPage)?),
-                )
-                .and_where(
-                    col("i", "item_id")
-                        .eq(col("time_prefix", "owner_id").cast_as(Alias::new("text"))),
+                    col("time_prefix", "path_id")
+                        .eq(physical_keys::path_expr(input.space(key), path)?),
                 );
             (
                 col("time_prefix", "time_key"),
-                col("time_prefix", "owner_id"),
+                col("i", "item_id"),
                 *direction,
             )
         }
         _ => return Ok(None),
     };
     if let Some(cursor) = cursor {
-        let bytes = match &cursor.keys[0] {
-            SortKey::Title { bytes } => unhex(bytes)?,
-            SortKey::Time { bytes: Some(bytes) } => time_key(bytes)?,
+        let value = match &cursor.keys[0] {
+            SortKey::Title { bytes } => Expr::val(unhex(bytes)?),
+            SortKey::Time { value: Some(value) } => Expr::val(*value),
             _ => return Err(ItemError::InvalidPage),
         };
         let (inclusive, later) = match direction {
             ItemSortDirection::Asc => (
-                sort_key.clone().gte(bytes.clone()),
-                sort_key.clone().gt(bytes.clone()),
+                sort_key.clone().gte(value.clone()),
+                sort_key.clone().gt(value.clone()),
             ),
             ItemSortDirection::Desc => (
-                sort_key.clone().lte(bytes.clone()),
-                sort_key.clone().lt(bytes.clone()),
+                sort_key.clone().lte(value.clone()),
+                sort_key.clone().lt(value.clone()),
             ),
         };
         // The leading range enables a seek; equal keys still resume by ID ASC,
@@ -249,8 +226,8 @@ pub(super) fn prefix_select(
         prefix.and_where(inclusive).cond_where(
             Cond::any().add(later).add(
                 Cond::all()
-                    .add(sort_key.clone().eq(bytes))
-                    .add(identity.clone().gt(&cursor.id)),
+                    .add(sort_key.clone().eq(value))
+                    .add(identity.clone().gt(physical_keys::uuid_bytes(&cursor.id)?)),
             ),
         );
     }
@@ -273,7 +250,7 @@ pub(super) fn prefix_select(
         .table_name(Alias::new("ordered_prefix"))
         .materialized(true)
         .query(prefix);
-    let mut select = queries::select_query(input, key, &query.scope, limit);
+    let mut select = queries::select_query(input, key, &query.scope, limit)?;
     let sort_key = col("i", "query_sort_key_0");
     select
         .from_clear()
@@ -286,19 +263,94 @@ pub(super) fn prefix_select(
     Ok(Some(select))
 }
 
+/// A complete present-time stream after the bounded prefix proved insufficient.
+/// The caller must still prove limit+1 matches before replacing the canonical
+/// query, which alone covers an insufficient present page and its missing tail.
+pub(super) fn forward_time_select(
+    input: &QuerySource,
+    key: &ItemSpaceKey,
+    query: &ItemQuery,
+    cursor: Option<&Cursor>,
+    limit: u32,
+) -> ItemResult<Option<SelectStatement>> {
+    let [
+        ItemQueryOrder::Time {
+            path,
+            direction: ItemSortDirection::Desc,
+        },
+    ] = query.order.as_slice()
+    else {
+        return Ok(None);
+    };
+    if !matches!(query.scope, ItemQueryScope::Reachable { .. })
+        || cursor.is_some_and(|cursor| matches!(cursor.keys[0], SortKey::Time { value: None }))
+    {
+        return Ok(None);
+    }
+    let mut select = queries::select_query(input, key, &query.scope, limit)?;
+    let sort_key = col("time_forward", "time_key");
+    let identity = col("i", "item_id");
+    select
+        .from_clear()
+        .from(input.table_as(QueryTable::Time, "time_forward"))
+        .cross_join(input.table_as(QueryTable::Item, "i"))
+        .cond_where(input.scope(key, "time_forward"))
+        .cond_where(input.owner_match("time_forward", &OwnerRef::item("i")))
+        .and_where(
+            col("time_forward", "path_id")
+                .eq(physical_keys::path_expr(input.dictionary_space(key), path)?),
+        );
+    if let Some(cursor) = cursor {
+        let SortKey::Time { value: Some(value) } = &cursor.keys[0] else {
+            return Err(ItemError::InvalidPage);
+        };
+        let value = Expr::val(*value);
+        // Native i64 comparisons preserve both extremes. Equal times always
+        // resume by UUID ASC, including descending values.
+        select
+            .and_where(sort_key.clone().lte(value.clone()))
+            .cond_where(
+                Cond::any().add(sort_key.clone().lt(value.clone())).add(
+                    Cond::all()
+                        .add(sort_key.clone().eq(value))
+                        .add(identity.clone().gt(physical_keys::uuid_bytes(&cursor.id)?)),
+                ),
+            );
+    }
+    // Root-anchored membership stays a forward IN subquery, not a reverse
+    // recursive search for every present-time candidate. Full matching remains
+    // before the sole limit+1 cap; no missing-time rows are synthesized here.
+    apply_matching(
+        input,
+        &mut select,
+        key,
+        query,
+        false,
+        &CandidatePlan::default(),
+    )?;
+    select
+        .clear_order_by()
+        .expr_as(sort_key.clone(), Alias::new("query_sort_key_0"))
+        .order_by_expr(sort_key, Order::Desc)
+        .order_by_expr(identity, Order::Asc);
+    Ok(Some(select))
+}
+
 pub(super) fn apply(
     input: &QuerySource,
     select: &mut SelectStatement,
+    key: &ItemSpaceKey,
     query: &ItemQuery,
     backend: DbBackend,
     cursor: Option<&Cursor>,
-    has_candidate: bool,
+    _has_candidate: bool,
 ) -> ItemResult<()> {
     if query.order.is_empty() {
         if let Some(cursor) = cursor {
             if let SortKey::Position { position } = &cursor.keys[0] {
                 let position = crdt::position(position)?.as_bytes().to_vec();
-                let id = crdt::node_id(&cursor.id).map_err(|_| ItemError::InvalidPage)?;
+                let id =
+                    physical_keys::uuid_bytes(&cursor.id).map_err(|_| ItemError::InvalidPage)?;
                 select
                     .and_where(col("e", "position").gte(position.clone()))
                     .cond_where(
@@ -307,18 +359,16 @@ pub(super) fn apply(
                             .add(
                                 Cond::all()
                                     .add(col("e", "position").eq(position))
-                                    .add(col("e", "edge_sort").gt(crdt::edge_sort(id))),
+                                    .add(col("e", "edge_id").gt(id)),
                             ),
                     );
             } else {
                 let (alias, column) = if matches!(query.scope, ItemQueryScope::Parents { .. }) {
                     ("e", "edge_id")
-                } else if has_candidate {
-                    ("candidate", "owner_id")
                 } else {
                     ("i", "item_id")
                 };
-                select.and_where(col(alias, column).gt(&cursor.id));
+                select.and_where(col(alias, column).gt(physical_keys::uuid_bytes(&cursor.id)?));
             }
         }
         return Ok(());
@@ -330,17 +380,13 @@ pub(super) fn apply(
         let (key, direction) = match order {
             ItemQueryOrder::Title { direction } => (col("i", "title_sort"), *direction),
             ItemQueryOrder::Time { path, direction } => {
-                let path_json = serde_json::to_string(path).map_err(|_| ItemError::InvalidPage)?;
                 let alias = format!("time_order_{index}");
                 // Existing projection: at most one earliest valid i64 per owner/path.
-                let matching = Cond::all()
-                    .add(col(&alias, "app_id").eq(col("i", "app_id")))
-                    .add(col(&alias, "workspace_id").eq(col("i", "workspace_id")))
-                    .add(col(&alias, "owner_kind").eq("item"))
-                    .add(col(&alias, "owner_id").eq(col("i", "item_id")))
-                    .add(col(&alias, "path_key").eq(graph_index::path_key(path)?))
-                    .add(col(&alias, "path").eq(path_json));
-                let key = if input.retention_id().is_some() {
+                let matching = input.owner_match(&alias, &OwnerRef::item("i")).add(
+                    col(&alias, "path_id")
+                        .eq(physical_keys::path_expr(input.dictionary_space(key), path)?),
+                );
+                let key = if input.uses_history() {
                     let head = input.version().change_head as i64;
                     let arm = |table: &str| {
                         Query::select()
@@ -393,7 +439,9 @@ pub(super) fn apply(
     }
     select.order_by((Alias::new("i"), Alias::new("item_id")), Order::Asc);
     if let Some(cursor) = cursor {
-        select.cond_where(resume.add(prefix.add(col("i", "item_id").gt(&cursor.id))));
+        select.cond_where(
+            resume.add(prefix.add(col("i", "item_id").gt(physical_keys::uuid_bytes(&cursor.id)?))),
+        );
     }
     Ok(())
 }
@@ -426,9 +474,7 @@ pub(super) fn encode(
                 bytes: hex(&row.try_get::<Vec<u8>>("", &column)?),
             },
             ItemQueryOrder::Time { .. } => SortKey::Time {
-                bytes: row
-                    .try_get::<Option<Vec<u8>>>("", &column)?
-                    .map(|bytes| hex(&bytes)),
+                value: row.try_get::<Option<i64>>("", &column)?,
             },
             ItemQueryOrder::Shuffle { .. } => SortKey::Shuffle {
                 bytes: hex(&row.try_get::<Vec<u8>>("", &column)?),

@@ -1,37 +1,29 @@
 //! Shared production SELECT builders used by execution and EXPLAIN.
 use super::*;
 
-pub(super) fn integer(value: i64) -> Vec<u8> {
-    // The existing projection's exact ordered signed-integer encoding.
-    format!("{:017x}", i128::from(value) + (1_i128 << 63)).into_bytes()
-}
-
-pub(super) fn decode_integer(value: &[u8]) -> ItemResult<i64> {
-    if value.len() != 17 || value[0] != b'0' {
-        return Err(ItemError::Schema);
-    }
-    let text = std::str::from_utf8(value).map_err(|_| ItemError::Schema)?;
-    let encoded = i128::from_str_radix(text, 16).map_err(|_| ItemError::Schema)?;
-    i64::try_from(encoded - (1_i128 << 63)).map_err(|_| ItemError::Schema)
-}
-
 fn range(family: i32, lo: i64, hi: i64) -> Cond {
     Cond::all()
         .add(col("d", "family").eq(family))
-        .add(col("d", "time_key").gte(integer(lo)))
-        .add(col("d", "time_key").lt(integer(hi)))
+        .add(col("d", "time_key").gte(lo))
+        .add(col("d", "time_key").lt(hi))
 }
 
 pub(super) fn dates_for_unit(unit: &UnitKey) -> SelectStatement {
     selected_dates_for_unit(unit, "date_selected")
 }
 
-fn selected_dates_for_unit(unit: &UnitKey, selected: &str) -> SelectStatement {
-    Query::select()
+pub(super) fn selected_dates_for_unit(unit: &UnitKey, selected: &str) -> SelectStatement {
+    let mut dates = Query::select();
+    dates
         .expr(Expr::val(1))
         .from_as(Alias::new(selected), Alias::new("d"))
-        .cond_where(unit.equal("d", "u"))
-        .to_owned()
+        .cond_where(unit.equal("d", "u"));
+    if matches!(unit, UnitKey::Item) {
+        // Preserve UUID identity while carrying the outer key through inlined
+        // date relations to their Type/Property candidate owner lookups.
+        dates.and_where(col("d", "unit_key").eq(col("u", "unit_key")));
+    }
+    dates
 }
 
 /// The same range semantics apply to strict fields and browse membership.
@@ -42,16 +34,46 @@ pub(super) fn date_filter(
     filter: &DateMemberFilter,
     selected: &str,
 ) -> ItemResult<Expr> {
-    let mut dates = selected_dates_for_unit(unit, selected);
+    filter_dates(calendar, filter, selected_dates_for_unit(unit, selected))
+}
+
+/// Share the calendar's supported civil bounds and exact UTC offset intervals
+/// between final membership and the bounded Time-owner driver.
+pub(super) fn calendar_bounds(
+    calendar: &calendar::Calendar,
+    filter: &DateMemberFilter,
+) -> ItemResult<calendar::CalendarRange> {
+    match filter {
+        DateMemberFilter::Group { key } => {
+            let bucket = calendar.bucket(*key)?;
+            Ok(calendar::CalendarRange {
+                start_day: bucket.start_day,
+                end_day: bucket.end_day,
+                instants: bucket.instants,
+            })
+        }
+        DateMemberFilter::CalendarRange { start_day, end_day } => {
+            calendar.range(*start_day, *end_day)
+        }
+        _ => Err(ItemError::InvalidPage),
+    }
+}
+
+/// Apply the same date semantics to a global or correlated selected-date query.
+pub(super) fn filter_dates(
+    calendar: &calendar::Calendar,
+    filter: &DateMemberFilter,
+    mut dates: SelectStatement,
+) -> ItemResult<Expr> {
     match filter {
         DateMemberFilter::All => return Ok(Expr::val(true)),
         DateMemberFilter::Group {
             key: DateGroupKey::Unknown,
         } => return Ok(Expr::exists(dates).not()),
-        DateMemberFilter::Group { key } => {
-            let bucket = calendar.bucket(*key)?;
-            let mut condition = Cond::any().add(range(1, bucket.start_day, bucket.end_day));
-            for (lo, hi) in bucket.instants {
+        DateMemberFilter::Group { .. } | DateMemberFilter::CalendarRange { .. } => {
+            let selected = calendar_bounds(calendar, filter)?;
+            let mut condition = Cond::any().add(range(1, selected.start_day, selected.end_day));
+            for (lo, hi) in selected.instants {
                 condition = condition.add(range(0, lo, hi));
             }
             dates.cond_where(condition);
@@ -72,14 +94,6 @@ pub(super) fn date_filter(
             calendar::from_day(*start_day)?;
             calendar::from_day(*end_day)?;
             dates.cond_where(range(1, *start_day, *end_day));
-        }
-        DateMemberFilter::CalendarRange { start_day, end_day } => {
-            let selected = calendar.range(*start_day, *end_day)?;
-            let mut condition = Cond::any().add(range(1, selected.start_day, selected.end_day));
-            for (lo, hi) in selected.instants {
-                condition = condition.add(range(0, lo, hi));
-            }
-            dates.cond_where(condition);
         }
     }
     Ok(Expr::exists(dates))
@@ -111,18 +125,54 @@ pub(super) fn members(
     backend: DbBackend,
     limit: u32,
 ) -> ItemResult<SelectStatement> {
-    let mut page = member_ids(plan, filter)?;
+    let selected = plan.bounded_unit_candidates(input, key, filter)?;
+    let bounded = selected.is_some();
+    let select = members_with_units(input, key, plan, filter, ordering, backend, limit, selected)?;
+    // The optional driver repeats eligibility in two exclusive arms. Keep the
+    // previously valid statement when its complete parameter budget is tighter.
+    if bounded && graph_queries::require_bindings(backend, &select).is_err() {
+        return members_with_units(input, key, plan, filter, ordering, backend, limit, None);
+    }
+    Ok(select)
+}
+
+fn members_with_units(
+    input: &QuerySource,
+    key: &ItemSpaceKey,
+    plan: &selection::Selection,
+    filter: &DateMemberFilter,
+    ordering: &graph_queries::DateOrdering,
+    backend: DbBackend,
+    limit: u32,
+    selected_units: Option<SelectStatement>,
+) -> ItemResult<SelectStatement> {
+    let membership = plan.unit_membership(input, key, filter)?;
+    let global_filter = if membership.is_some() {
+        // The correlated predicate replaces only global browse membership.
+        // Reuse the admitted units and completed-page annotation path from All.
+        &DateMemberFilter::All
+    } else {
+        filter
+    };
+    let mut page = member_ids(plan, global_filter)?;
+    if let Some(membership) = membership {
+        page.and_where(membership);
+    }
     // Keep the admitted units ahead of this summary lookup in SQLite. Flattening
     // must not move a resumed Item range ahead of the selective candidate driver.
     page.clear_selects()
         .cross_join(input.table_as(QueryTable::Item, "i"))
         .cond_where(
             Cond::all()
-                .add(col("i", "app_id").eq(&key.app_id))
-                .add(col("i", "workspace_id").eq(&key.workspace_id))
+                .add(input.scope(key, "i"))
                 .add(col("i", "item_id").eq(col("u", "unit_id")))
                 .add(col("i", "alive").eq(true)),
         );
+    if matches!(plan.unit_key, UnitKey::Item) {
+        // Local and global Item units carry the same snapshot's private key.
+        // Keep summary lookup a point query even with a resumed UUID range.
+        page.and_where(col("i", "local_id").eq(col("u", "unit_key")));
+    }
     let summary_columns = [
         "item_id",
         "kind",
@@ -135,15 +185,16 @@ pub(super) fn members(
     ];
     for column in summary_columns
         .into_iter()
-        .chain(["app_id", "workspace_id", "title_sort"])
+        .chain(["space_id", "local_id", "title_sort"])
     {
         page.expr_as(col("i", column), Alias::new(column));
     }
     plan.unit_key.project(&mut page, "u", true);
+    page.expr_as(col("i", "local_id"), Alias::new("unit_key"));
     page.order_by((Alias::new("u"), Alias::new("unit_id")), Order::Asc)
         .limit(u64::from(limit) + 1);
-    ordering.apply(input, &mut page, backend)?;
-    let mut with = plan.with_member_page(input, key, filter, page)?;
+    ordering.apply(input, &mut page, key, backend)?;
+    let mut with = plan.with_member_page(input, key, global_filter, page, selected_units)?;
 
     // AnyInRange may select several dates, but all have the same priority for
     // a complete unit key. Collapse them before joining the bounded Item page.
@@ -176,31 +227,70 @@ pub(super) fn members(
         .order_by((Alias::new("i"), Alias::new("item_id")), Order::Asc);
     // Restore explicit output order after the join using the existing ordering
     // and cursor engine. Its inputs now contain at most limit+1 admitted units.
-    ordering.apply(input, &mut select, backend)?;
+    ordering.apply(input, &mut select, key, backend)?;
     Ok(select.with_cte(with).to_owned())
 }
 
 pub(super) fn count(
+    input: &QuerySource,
+    key: &ItemSpaceKey,
     plan: &selection::Selection,
     request: &DateCountRequest,
 ) -> ItemResult<SelectStatement> {
-    let mut units = member_ids(plan, &request.filter)?;
+    let selected = plan.bounded_unit_candidates(input, key, &request.filter)?;
+    let bounded = selected.is_some();
+    let select = count_with_units(input, key, plan, request, selected)?;
+    if bounded
+        && [DbBackend::Sqlite, DbBackend::Postgres]
+            .into_iter()
+            .any(|backend| graph_queries::require_bindings(backend, &select).is_err())
+    {
+        return count_with_units(input, key, plan, request, None);
+    }
+    Ok(select)
+}
+
+fn count_with_units(
+    input: &QuerySource,
+    key: &ItemSpaceKey,
+    plan: &selection::Selection,
+    request: &DateCountRequest,
+    selected_units: Option<SelectStatement>,
+) -> ItemResult<SelectStatement> {
+    let (mut units, with) =
+        if let Some(membership) = plan.unit_membership(input, key, &request.filter)? {
+            let mut units = member_ids(plan, &DateMemberFilter::All)?;
+            units.and_where(membership);
+            // Count needs admitted units and the same local date predicate as
+            // members, without global browse dates or completed-page annotations.
+            let with = selection::admitted_relations(
+                input,
+                key,
+                &plan.value,
+                &plan.calendar,
+                selected_units,
+                None,
+                &plan.unit_key,
+                &plan.source_groups,
+            )?;
+            (units, with)
+        } else {
+            (member_ids(plan, &request.filter)?, plan.with.clone())
+        };
     if let DateCountMode::Threshold { threshold } = request.mode {
         units.limit(u64::from(threshold) + 1);
     }
-    Ok(plan.finish(
-        Query::select()
-            .expr_as(Expr::val(1).count(), Alias::new("n"))
-            .from_subquery(units, Alias::new("count_units"))
-            .to_owned(),
-    ))
+    Ok(Query::select()
+        .expr_as(Expr::val(1).count(), Alias::new("n"))
+        .from_subquery(units, Alias::new("count_units"))
+        .with_cte(with)
+        .to_owned())
 }
 
 pub(super) fn extent(plan: &selection::Selection) -> SelectStatement {
     let mut select = Query::select();
-    // ORDER BY ... LIMIT 1 computes SQL extrema on BLOB/BYTEA identically.
-    // PostgreSQL has no MIN(bytea), so do not coerce exact integers to floats
-    // or install a backend-specific aggregate. Only four boundary keys return.
+    // Return only four exact native-i64 boundaries, using the same range and
+    // membership predicates as the calendar scan.
     for (family, label) in [(0, "instant"), (1, "civil")] {
         for (order, bound) in [(Order::Asc, "lo"), (Order::Desc, "hi")] {
             let mut endpoint = Query::select()
@@ -231,8 +321,8 @@ pub(super) fn groups(
             let row = Query::select()
                 .expr_as(Expr::val(bucket.start_day), Alias::new("bucket_day"))
                 .expr_as(Expr::val(family), Alias::new("family"))
-                .expr_as(Expr::val(integer(lo)), Alias::new("lo"))
-                .expr_as(Expr::val(integer(hi)), Alias::new("hi"))
+                .expr_as(Expr::val(lo), Alias::new("lo"))
+                .expr_as(Expr::val(hi), Alias::new("hi"))
                 .to_owned();
             if let Some(ranges) = &mut ranges {
                 ranges.union(UnionType::All, row);
@@ -286,19 +376,5 @@ pub(super) fn unknown(plan: &selection::Selection) -> SelectStatement {
 fn calendar_membership(plan: &selection::Selection, query: &mut SelectStatement) {
     if let Some(filter) = &plan.calendar_filter {
         query.and_where(filter.clone());
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn exact_projection_encoding_has_no_float_or_rounding_step() {
-        let values = [i64::MIN, -1, 0, 1, 9_007_199_254_740_993, i64::MAX];
-        let keys = values.map(integer);
-        assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
-        for (value, key) in values.into_iter().zip(keys) {
-            assert_eq!(decode_integer(&key).unwrap(), value);
-        }
     }
 }

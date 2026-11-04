@@ -6,10 +6,14 @@ mod normalize;
 mod ordering;
 pub(super) mod predicates;
 mod relations;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod small_scope_tests;
 
 use super::{
-    crdt, graph_index, graph_schema, queries,
-    query_source::{QuerySource, QueryTable},
+    crdt, graph_index, graph_schema,
+    physical_keys::OwnerKind,
+    queries,
+    query_source::{OwnerRef, QuerySource, QueryTable},
     *,
 };
 use crate::{Store, repository::db};
@@ -41,9 +45,10 @@ pub(super) fn date_item_predicate(
 pub(super) fn date_edge_predicate(
     input: &QuerySource,
     value: &ItemEdgePredicate,
+    key: &ItemSpaceKey,
     owner: &str,
 ) -> ItemResult<Cond> {
-    predicates::edge(input, value, owner)
+    predicates::edge(input, value, key, owner)
 }
 
 /// Date members order their final Item relation with this same keyset engine.
@@ -79,11 +84,13 @@ impl DateOrdering {
         &self,
         input: &QuerySource,
         select: &mut SelectStatement,
+        key: &ItemSpaceKey,
         backend: DbBackend,
     ) -> ItemResult<()> {
         ordering::apply(
             input,
             select,
+            key,
             &self.query,
             backend,
             self.cursor.as_ref(),
@@ -110,7 +117,8 @@ struct Prepared {
     binding: String,
     has_edge: bool,
     prefix_proof: Option<bool>,
-    prefix_rows: Option<Vec<sea_orm::QueryResult>>,
+    forward_time_proof: Option<bool>,
+    ordered_rows: Option<Vec<sea_orm::QueryResult>>,
 }
 
 enum QueryMode {
@@ -118,11 +126,58 @@ enum QueryMode {
     Explain,
 }
 
+/// Admit an auxiliary ordered SELECT only when it proves a complete page.
+/// None means its extra bindings exceed the already admitted canonical budget.
+async fn select_if_sufficient(
+    tx: &DatabaseTransaction,
+    prepared: &mut Prepared,
+    select: SelectStatement,
+    mode: &QueryMode,
+    limit: u32,
+) -> ItemResult<Option<bool>> {
+    let mut matched = select.clone();
+    matched
+        .clear_selects()
+        .clear_order_by()
+        .expr(Expr::Constant(1_i32.into()));
+    // Keep the SELECT's limit+1 cap. Explain needs only a scalar proof; Page
+    // executes the complete ordered SELECT once and can reuse its listing rows.
+    let proof = Query::select()
+        .expr_as(Expr::val(1).count(), Alias::new("matches"))
+        .from_subquery(matched, Alias::new("ordered_matches"))
+        .to_owned();
+    let backend = tx.get_database_backend();
+    match require_bindings(backend, &select).and_then(|()| require_bindings(backend, &proof)) {
+        Ok(()) => {}
+        Err(ItemError::InvalidPage) => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let sufficient = match mode {
+        QueryMode::Page => {
+            let rows = db!(tx.query_all(&select))?;
+            let sufficient = rows.len() == limit as usize + 1;
+            if sufficient {
+                prepared.ordered_rows = Some(rows);
+            }
+            sufficient
+        }
+        QueryMode::Explain => {
+            let row = db!(tx.query_one(&proof))?.ok_or(ItemError::Schema)?;
+            row.try_get::<i64>("", "matches")? == i64::from(limit) + 1
+        }
+    };
+    if sufficient {
+        prepared.select = select;
+    }
+    Ok(Some(sufficient))
+}
+
 #[derive(Default)]
 struct CandidatePlan<'a> {
     filter: Option<filters::Candidate<'a>>,
     relation: Option<&'a ItemRelationFilter>,
     reverse_reachable: bool,
+    small_descendants: bool,
 }
 
 fn candidate_plan(query: &ItemQuery) -> CandidatePlan<'_> {
@@ -132,8 +187,13 @@ fn candidate_plan(query: &ItemQuery) -> CandidatePlan<'_> {
     ) {
         return CandidatePlan::default();
     }
-    let filter = filters::candidate(&query.predicate, &query.order);
-    let relation = if filter.is_none()
+    let mut filter = filters::candidate(&query.predicate, &query.order);
+    // Preserve the small-relation path before a wide Shuffle Type/range stream.
+    // A mandatory equality still has the existing first preference.
+    let probe_relation = filter.is_none()
+        || (matches!(query.order.as_slice(), [ItemQueryOrder::Shuffle { .. }])
+            && filters::equality_candidate(&query.predicate).is_none());
+    let relation = if probe_relation
         && matches!(
             query.order.first(),
             Some(ItemQueryOrder::Time { .. } | ItemQueryOrder::Shuffle { .. })
@@ -142,11 +202,25 @@ fn candidate_plan(query: &ItemQuery) -> CandidatePlan<'_> {
     } else {
         None
     };
+    if relation.is_some() {
+        filter = None;
+    }
     CandidatePlan {
         filter,
         relation,
         reverse_reachable: false,
+        small_descendants: false,
     }
+}
+
+/// UUID pages start from the UUID-ordered Item stream. A local-key driver is
+/// admitted only after its complete equality/range set proves small.
+fn page_candidate_plan(query: &ItemQuery) -> CandidatePlan<'_> {
+    let mut plan = candidate_plan(query);
+    if query.order.is_empty() {
+        plan.filter = None;
+    }
+    plan
 }
 
 fn prepare_query(
@@ -170,11 +244,12 @@ fn prepare_query(
         &query.scope,
         ItemQueryScope::Children { .. } | ItemQueryScope::Parents { .. }
     );
-    let mut select = queries::select_query(input, key, &query.scope, limit);
+    let mut select = queries::select_query(input, key, &query.scope, limit)?;
     let has_candidate = apply_matching(input, &mut select, key, query, has_edge, plan)?;
     ordering::apply(
         input,
         &mut select,
+        key,
         &query,
         backend,
         cursor.as_ref(),
@@ -187,7 +262,8 @@ fn prepare_query(
         binding,
         has_edge,
         prefix_proof: None,
-        prefix_rows: None,
+        forward_time_proof: None,
+        ordered_rows: None,
     })
 }
 
@@ -200,15 +276,21 @@ fn apply_matching(
     plan: &CandidatePlan<'_>,
 ) -> ItemResult<bool> {
     let candidate = plan.filter;
-    if let Some(filter) = candidate {
-        filters::apply_candidate(input, select, filter, key)?;
-    }
+    let filter_gate = if let Some(filter) = candidate {
+        filters::apply_candidate(input, select, filter, key)?
+    } else {
+        None
+    };
     let has_candidate = candidate.is_some();
     if let Some(relation) = plan.relation {
         relations::apply_candidate(input, select, key, relation)?;
     }
-    relations::apply_reachable(input, select, key, &query.scope, plan.reverse_reachable);
-    select.cond_where(predicates::item(
+    if plan.small_descendants {
+        relations::apply_small_descendants(input, select, key, &query.scope)?;
+    } else {
+        relations::apply_reachable(input, select, key, &query.scope, plan.reverse_reachable)?;
+    }
+    let predicate = predicates::item(
         input,
         &query.predicate,
         key,
@@ -216,7 +298,20 @@ fn apply_matching(
         has_edge.then_some("e"),
         0,
         candidate.map(|candidate| candidate.filter),
-    )?);
+    )?;
+    if let Some(gate) = filter_gate {
+        // The complete selected range filter must pass before graph evidence.
+        // It is compiled once; the canonical residual keeps its satisfied marker.
+        let matched: Expr = Expr::case(predicate, Expr::Constant(true.into()))
+            .finally(Expr::Constant(false.into()))
+            .into();
+        let guarded: Expr = Expr::case(gate, matched)
+            .finally(Expr::Constant(false.into()))
+            .into();
+        select.cond_where(Cond::all().add(guarded));
+    } else {
+        select.cond_where(predicate);
+    }
     Ok(has_candidate)
 }
 
@@ -245,7 +340,7 @@ pub(super) fn eligible_item_select(
         return Err(ItemError::InvalidPage);
     }
     query.order.clear();
-    let mut select = queries::scope_query(input, key, &query.scope);
+    let mut select = queries::scope_query(input, key, &query.scope)?;
     apply_matching(
         input,
         &mut select,
@@ -298,23 +393,31 @@ impl Store {
         let tx = self.item_query_snapshot().await?;
         let prepared = async {
             let input = QuerySource::resolve(&tx, key, point).await?;
-            let mut plan = candidate_plan(&query);
+            let mut plan = page_candidate_plan(&query);
             let mut prepared =
                 prepare_query(&input, point, backend, key, &query, after, limit, &plan)?;
             graph_schema::require_value_indexes_at(&tx, key, &query, &input).await?;
             let mut replan = false;
-            let probe = !prepared.has_edge
-                && (matches!(query.order.first(), Some(ItemQueryOrder::Title { .. }))
-                    || matches!(query.scope, ItemQueryScope::Reachable { .. }));
-            if probe {
-                if let Some(candidate) = filters::equality_candidate(&query.predicate) {
-                    if filters::small_equality(&input, &tx, key, candidate).await? {
-                        plan.filter = Some(candidate);
-                        plan.relation = None;
-                        plan.reverse_reachable = true;
-                        replan = true;
-                    }
+            let probe = if prepared.has_edge {
+                None
+            } else if query.order.is_empty() {
+                filters::candidate(&query.predicate, &query.order)
+            } else if matches!(query.order.first(), Some(ItemQueryOrder::Title { .. }))
+                || matches!(query.scope, ItemQueryScope::Reachable { .. })
+            {
+                filters::equality_candidate(&query.predicate)
+            } else {
+                None
+            };
+            if let Some(candidate) = probe {
+                if filters::small_candidate(&input, &tx, key, candidate).await? {
+                    plan.filter = Some(candidate);
+                    plan.relation = None;
+                    plan.reverse_reachable = true;
+                    replan = true;
                 }
+                // A wide default driver was never installed. Its complete
+                // predicate therefore remains active on the Item UUID stream.
             }
             if let Some(candidate) = plan.relation {
                 if relations::small_candidate(&input, &tx, key, candidate).await? {
@@ -322,18 +425,42 @@ impl Store {
                         matches!(query.scope, ItemQueryScope::Reachable { .. });
                     replan = plan.reverse_reachable;
                 } else {
-                    // A hot target otherwise builds a large IN set, then repeats
-                    // the same evidence as a residual. Keep forward scope and the
-                    // full predicate, without constructing that extra candidate set.
-                    plan.relation = None;
-                    replan = true;
+                    let single_shuffle =
+                        matches!(query.order.as_slice(), [ItemQueryOrder::Shuffle { .. }]);
+                    let fallback = if single_shuffle {
+                        filters::candidate(&query.predicate, &query.order)
+                            .filter(|candidate| candidate.has_property_driver())
+                    } else {
+                        None
+                    };
+                    // Raw overflow may be parallel evidence for few Items. A
+                    // bare Type does not justify replacing a Shuffle relation.
+                    // Keep the existing complete property/range fallback and
+                    // non-Shuffle policy; overflow never proves reverse scope.
+                    if !single_shuffle || fallback.is_some() {
+                        plan.relation = None;
+                        plan.filter = fallback;
+                        replan = true;
+                    }
                 }
+            }
+            if plan.filter.is_none()
+                && plan.relation.is_none()
+                && matches!(
+                    query.order.as_slice(),
+                    [ItemQueryOrder::Title { .. } | ItemQueryOrder::Time { .. }]
+                )
+                && relations::small_descendants(&input, &tx, key, &query.scope).await?
+            {
+                plan.small_descendants = true;
+                replan = true;
             }
             if replan {
                 prepared = prepare_query(&input, point, backend, key, &query, after, limit, &plan)?;
             }
             if plan.filter.is_none()
                 && plan.relation.is_none()
+                && !plan.small_descendants
                 && matches!(query.scope, ItemQueryScope::Reachable { .. })
             {
                 let cursor = ordering::decode(after, &prepared.binding, &query)?;
@@ -351,50 +478,17 @@ impl Store {
                             ..CandidatePlan::default()
                         },
                     )?;
-                    let mut matched = select.clone();
-                    matched
-                        .clear_selects()
-                        .clear_order_by()
-                        .expr(Expr::Constant(1_i32.into()));
-                    // Both caps stay in SQL: 4096 ordered candidates and at
-                    // most limit+1 full matches. Only those listing rows may
-                    // leave SQL for reuse by the page.
-                    let proof = Query::select()
-                        .expr_as(Expr::val(1).count(), Alias::new("matches"))
-                        .from_subquery(matched, Alias::new("prefix_matches"))
-                        .to_owned();
-                    match require_bindings(backend, &select)
-                        .and_then(|()| require_bindings(backend, &proof))
+                    prepared.prefix_proof =
+                        select_if_sufficient(&tx, &mut prepared, select, &mode, limit).await?;
+                }
+                // Keep the cheap bounded prefix first. Only its same-snapshot
+                // insufficiency permits the unbounded present-time stream.
+                if prepared.prefix_proof == Some(false) {
+                    if let Some(select) =
+                        ordering::forward_time_select(&input, key, &query, cursor.as_ref(), limit)?
                     {
-                        Ok(()) => {
-                            let sufficient = match mode {
-                                QueryMode::Page => {
-                                    // The complete ordered SELECT is also its
-                                    // same-snapshot proof. Retain only a full
-                                    // limit+1 page; an insufficient prefix is
-                                    // discarded before the canonical query.
-                                    let rows = db!(tx.query_all(&select))?;
-                                    let sufficient = rows.len() == limit as usize + 1;
-                                    if sufficient {
-                                        prepared.prefix_rows = Some(rows);
-                                    }
-                                    sufficient
-                                }
-                                QueryMode::Explain => {
-                                    let row =
-                                        db!(tx.query_one(&proof))?.ok_or(ItemError::Schema)?;
-                                    row.try_get::<i64>("", "matches")? == i64::from(limit) + 1
-                                }
-                            };
-                            prepared.prefix_proof = Some(sufficient);
-                            if sufficient {
-                                prepared.select = select;
-                            }
-                        }
-                        // Extra prefix conditions must not reject a query
-                        // already admitted by the complete canonical plan.
-                        Err(ItemError::InvalidPage) => {}
-                        Err(error) => return Err(error),
+                        prepared.forward_time_proof =
+                            select_if_sufficient(&tx, &mut prepared, select, &mode, limit).await?;
                     }
                 }
             }
@@ -451,7 +545,7 @@ impl Store {
             .item_query_prepared(key, point, query, after, limit, QueryMode::Page)
             .await?;
         let result = async {
-            let mut rows = match prepared.prefix_rows {
+            let mut rows = match prepared.ordered_rows {
                 Some(rows) => rows,
                 None => db!(tx.query_all(&prepared.select))?,
             };
@@ -482,10 +576,10 @@ impl Store {
     }
 
     /// Explain the same admitted query and snapshot contract as item_query.
-    /// Uses a scalar COUNT for prefix sufficiency instead of fetching the page,
-    /// then explains the same selected SELECT (never ANALYZE). An ordered-prefix
-    /// decision is labelled separately from backend plan rows. Logs neither SQL
-    /// nor parameters.
+    /// Uses scalar COUNT proofs instead of fetching listing rows, then explains
+    /// the same selected SELECT (never ANALYZE). Ordered-prefix and forward-time
+    /// decisions are labelled separately from backend plan rows. Logs neither
+    /// SQL nor parameters.
     pub async fn item_query_explain(
         &self,
         key: &ItemSpaceKey,
@@ -524,6 +618,10 @@ impl Store {
             if let Some(sufficient) = prepared.prefix_proof {
                 plan.insert(0, if sufficient {
                     "WEFT PLAN: ordered prefix selected by same-snapshot SQL proof; prefix row cap 4096 is not a scan bound"
+                } else if prepared.forward_time_proof == Some(true) {
+                    "WEFT PLAN: ordered prefix insufficient; forward Time stream selected by same-snapshot SQL proof"
+                } else if prepared.forward_time_proof == Some(false) {
+                    "WEFT PLAN: ordered prefix insufficient; forward Time stream insufficient; complete canonical plan retained"
                 } else {
                     "WEFT PLAN: ordered prefix insufficient; complete canonical plan retained"
                 }.to_owned());

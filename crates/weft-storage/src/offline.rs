@@ -2,7 +2,7 @@
 //! SQL projections and durable status are checked without restoring any Loro document.
 mod checks;
 
-use crate::{Store, StoreError, entities::metadata, repository::db};
+use crate::{Store, StoreError, entities::metadata, items::physical_keys, repository::db};
 use sea_orm::{
     ConnectionTrait, EntityTrait,
     sea_query::{Alias, Cond, Expr, ExprTrait, JoinType, Order, Query},
@@ -96,12 +96,25 @@ impl Store {
             .from_as(Alias::new("weft_item_local_file"), Alias::new("f"))
             .join_as(
                 JoinType::LeftJoin,
+                Alias::new("weft_item_space_key"),
+                Alias::new("k"),
+                Cond::all()
+                    .add(col("k", "app_id").eq(col("f", "app_id")))
+                    .add(col("k", "workspace_id").eq(col("f", "workspace_id"))),
+            )
+            .join_as(
+                JoinType::LeftJoin,
                 Alias::new("weft_item"),
                 Alias::new("i"),
                 Cond::all()
-                    .add(col("i", "app_id").eq(col("f", "app_id")))
-                    .add(col("i", "workspace_id").eq(col("f", "workspace_id")))
-                    .add(col("i", "item_id").eq(col("f", "item_id"))),
+                    .add(col("i", "space_id").eq(col("k", "space_id")))
+                    .add(
+                        physical_keys::uuid_text(
+                            connection.get_database_backend(),
+                            col("i", "item_id"),
+                        )
+                        .eq(col("f", "item_id")),
+                    ),
             )
             .and_where(col("f", "status").eq("ready"))
             .limit(u64::from(limit) + 1);

@@ -7,7 +7,10 @@ use super::{
 #[cfg(not(target_arch = "wasm32"))]
 use crate::repository::db;
 #[cfg(not(target_arch = "wasm32"))]
-use sea_orm::{DatabaseTransaction, EntityTrait};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter,
+    sea_query::{Alias, Expr, Query},
+};
 
 pub(crate) fn validate_publication_file(file: &ItemFile) -> ItemResult<()> {
     crdt::validate_file(file)
@@ -32,10 +35,13 @@ pub(crate) async fn publication_item(
     id: &str,
 ) -> ItemResult<Option<Item>> {
     crdt::node_id(id)?;
-    db!(
-        item::Entity::find_by_id((key.app_id.clone(), key.workspace_id.clone(), id.to_owned()))
-            .one(tx)
-    )?
+    let Some(space_id) = physical_keys::find_space(tx, key).await? else {
+        return Ok(None);
+    };
+    db!(item::Entity::find()
+        .filter(item::Column::SpaceId.eq(space_id))
+        .filter(item::Column::ItemId.eq(physical_keys::uuid_bytes(id)?))
+        .one(tx))?
     .map(queries::item_value)
     .transpose()
 }
@@ -46,25 +52,34 @@ pub(crate) async fn publication_edge(
     id: &str,
 ) -> ItemResult<Option<ItemEdge>> {
     crdt::node_id(id)?;
-    let Some(row) = db!(edge::Entity::find_by_id((
-        key.app_id.clone(),
-        key.workspace_id.clone(),
-        id.to_owned()
-    ))
-    .one(tx))?
+    let Some(space_id) = physical_keys::find_space(tx, key).await? else {
+        return Ok(None);
+    };
+    let Some(row) = db!(edge::Entity::find()
+        .filter(edge::Column::SpaceId.eq(space_id))
+        .filter(edge::Column::EdgeId.eq(physical_keys::uuid_bytes(id)?))
+        .one(tx))?
     else {
         return Ok(None);
     };
-    let parent = publication_item(tx, key, &row.parent_id).await?;
-    let child = publication_item(tx, key, &row.child_id).await?;
+    let parent_id = physical_keys::uuid_string(&row.parent_id)?;
+    let child_id = physical_keys::uuid_string(&row.child_id)?;
+    let parent = publication_item(tx, key, &parent_id).await?;
+    let child = publication_item(tx, key, &child_id).await?;
+    let relation = db!(tx.query_one(Query::select().expr_as(
+        physical_keys::name_value(Expr::val(row.relation_id)),
+        Alias::new("relation")
+    )))?
+    .ok_or(ItemError::Schema)?
+    .try_get("", "relation")?;
     let properties: ItemProperties =
         serde_json::from_str(&row.properties).map_err(|_| ItemError::Schema)?;
     crdt::properties_json(&properties)?;
     Ok(Some(ItemEdge {
-        id: row.edge_id,
-        parent: row.parent_id,
-        child: row.child_id,
-        relation: row.relation,
+        id: physical_keys::uuid_string(&row.edge_id)?,
+        parent: parent_id,
+        child: child_id,
+        relation,
         types: serde_json::from_str(&row.types).map_err(|_| ItemError::Schema)?,
         name: row.name,
         position: loro::GraphPosition::try_from_bytes(row.position)

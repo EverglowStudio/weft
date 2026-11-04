@@ -56,7 +56,7 @@ impl GroupCorrelation {
                 }
             }
             ItemGroupKey::Target { id } => GroupValue::Target {
-                id: Expr::val(id.clone()),
+                id: Expr::val(physical_keys::uuid_bytes(id)?),
             },
             ItemGroupKey::Missing => GroupValue::Missing,
         };
@@ -72,23 +72,19 @@ impl GroupCorrelation {
             }
             (ItemGroupSelector::Target { .. }, GroupValue::Missing) => Ok(Expr::val(false)),
             (ItemGroupSelector::Property { path, .. }, value) => {
-                let id = if kind == "item" { "item_id" } else { "edge_id" };
+                let owner_ref = if kind == "item" {
+                    OwnerRef::item(owner)
+                } else {
+                    OwnerRef::edge(owner)
+                };
                 let mut property = Query::select();
                 property
                     .expr(Expr::val(1))
                     .from(input.table_as(QueryTable::Property, "source_group_property"))
-                    .and_where(col("source_group_property", "app_id").eq(col(owner, "app_id")))
+                    .cond_where(input.owner_match("source_group_property", &owner_ref))
                     .and_where(
-                        col("source_group_property", "workspace_id").eq(col(owner, "workspace_id")),
-                    )
-                    .and_where(col("source_group_property", "owner_kind").eq(kind))
-                    .and_where(col("source_group_property", "owner_id").eq(col(owner, id)))
-                    .and_where(
-                        col("source_group_property", "path_key").eq(graph_index::path_key(path)?),
-                    )
-                    .and_where(
-                        col("source_group_property", "path")
-                            .eq(serde_json::to_string(path).map_err(|_| ItemError::InvalidPage)?),
+                        col("source_group_property", "path_id")
+                            .eq(physical_keys::path_expr(col(owner, "space_id"), path)?),
                     );
                 match value {
                     GroupValue::Scalar { kind, hash, data } => {
@@ -130,6 +126,7 @@ impl GroupCorrelation {
                 .cond_where(graph_queries::date_edge_predicate(
                     input,
                     &group.edge_predicate,
+                    key,
                     &format!("source_e{index}"),
                 )?)
                 .cond_where(graph_queries::date_item_predicate(
@@ -156,8 +153,7 @@ impl GroupCorrelation {
             let mut tail = Query::select();
             tail.expr(Expr::val(1))
                 .from(input.table_as(QueryTable::Item, "group_start"))
-                .and_where(col("group_start", "app_id").eq(&key.app_id))
-                .and_where(col("group_start", "workspace_id").eq(&key.workspace_id))
+                .cond_where(input.scope(key, "group_start"))
                 .and_where(
                     col("group_start", "item_id")
                         .eq(col(&format!("source_t{}", count - 1), "item_id")),

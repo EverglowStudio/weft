@@ -1,33 +1,21 @@
-//! Exact owner-scoped type/property predicates and indexed equality candidates.
+//! Exact owner-scoped predicates and unique indexed owner candidates.
 use super::*;
+use sea_orm::sea_query::{CommonTableExpression, UnionType, WithClause};
 
 fn owner_query(
     input: &QuerySource,
     table: QueryTable,
     alias: &str,
-    owner_kind: &str,
-    owner_alias: &str,
+    owner: &OwnerRef,
 ) -> SelectStatement {
-    let id = if owner_kind == "item" {
-        "item_id"
-    } else {
-        "edge_id"
-    };
     Query::select()
-        .expr(Expr::val(1))
+        .expr(Expr::Constant(1.into()))
         .from(input.table_as(table, alias))
-        .and_where(col(alias, "app_id").eq(col(owner_alias, "app_id")))
-        .and_where(col(alias, "workspace_id").eq(col(owner_alias, "workspace_id")))
-        .and_where(col(alias, "owner_kind").eq(owner_kind))
-        .and_where(col(alias, "owner_id").eq(col(owner_alias, id)))
+        .cond_where(input.owner_match(alias, owner))
         .to_owned()
 }
 
-fn property_condition(
-    alias: &str,
-    property: &ItemPropertyFilter,
-    global_lookup: bool,
-) -> ItemResult<Cond> {
+fn property_condition(alias: &str, property: &ItemPropertyFilter, space: Expr) -> ItemResult<Cond> {
     if property.path.is_empty() {
         return Err(ItemError::InvalidPage);
     }
@@ -37,17 +25,9 @@ fn property_condition(
     {
         return Err(ItemError::InvalidPage);
     }
-    let path = serde_json::to_string(&property.path).map_err(|_| ItemError::InvalidPage)?;
     let mut condition = Cond::all()
-        .add(col(alias, "path").eq(path))
+        .add(col(alias, "path_id").eq(physical_keys::path_expr(space, &property.path)?))
         .add(col(alias, "value_kind").eq(kind));
-    // Only the driving lookup uses the global path/value index. A correlated probe
-    // already knows its owner, so use the owner PK prefix and compare the full path.
-    // A global range scan for every owner would multiply work by the candidate count.
-    if global_lookup {
-        condition =
-            condition.add(col(alias, "path_key").eq(graph_index::path_key(&property.path)?));
-    }
     // Hash/prefix matches only narrow candidates. Full values remain predicates
     // before LIMIT, including prefix ties and hypothetical hash collisions.
     condition = condition.add(match property.operator {
@@ -75,22 +55,34 @@ fn property_condition(
 pub(super) fn condition(
     input: &QuerySource,
     filter: &ItemFilter,
-    owner_kind: &str,
-    owner_alias: &str,
+    key: &ItemSpaceKey,
+    owner: &OwnerRef,
 ) -> ItemResult<Cond> {
     if filter.types.is_empty() && filter.properties.is_empty() {
         return Ok(Cond::all().add(Expr::val(true)));
     }
+    // Nested owners share the request space; dictionary scalars need not
+    // correlate with each owner row. Keep owner-table space checks unchanged.
     let mut condition = Cond::all();
     for type_id in &filter.types {
-        let mut exists = owner_query(input, QueryTable::Type, "ft", owner_kind, owner_alias);
-        exists.and_where(col("ft", "type_id").eq(type_id));
+        let mut exists = owner_query(input, QueryTable::Type, "ft", owner);
+        exists.and_where(col("ft", "type_id").eq(physical_keys::name_expr(
+            input.dictionary_space(key),
+            type_id,
+        )));
         condition = condition.add(Expr::exists(exists));
     }
     for property in &filter.properties {
-        let mut exists = owner_query(input, QueryTable::Property, "fp", owner_kind, owner_alias);
-        exists.cond_where(property_condition("fp", property, false)?);
-        condition = condition.add(Expr::exists(exists));
+        let mut exists = owner_query(input, QueryTable::Property, "fp", owner);
+        exists.cond_where(property_condition(
+            "fp",
+            property,
+            input.dictionary_space(key),
+        )?);
+        // Keep multi-value witnesses scalar. SQLite 3.51.1 can hoist a bare
+        // EXISTS into a join and miss its early exit when a later unique Type
+        // lookup is the innermost loop. The literal adds no parameter binding.
+        condition = condition.add(Expr::exists(exists).eq(Expr::Constant(true.into())));
     }
     Ok(condition)
 }
@@ -99,29 +91,31 @@ pub(super) fn presence(
     input: &QuerySource,
     property: &str,
     state: ItemPropertyState,
-    owner_kind: &str,
-    owner_alias: &str,
+    owner: &OwnerRef,
 ) -> Expr {
-    let mut exists = owner_query(
-        input,
-        QueryTable::Presence,
-        "presence",
-        owner_kind,
-        owner_alias,
+    let mut exists = owner_query(input, QueryTable::Presence, "presence", owner);
+    exists.and_where(
+        col("presence", "property_id").eq(physical_keys::name_expr(owner.space(), property)),
     );
-    exists.and_where(col("presence", "property_name").eq(property));
     match state {
         ItemPropertyState::Present => Expr::exists(exists),
         ItemPropertyState::Missing => Expr::exists(exists).not(),
     }
 }
 
-/// Keep the selected equality's exact index with its owning filter so the
-/// bounded probe and the SQL driver cannot choose different Eq properties.
+/// Keep the selected property's exact index with its owning filter. Equality
+/// probes and drivers share this selection; integer upper bounds are not probed.
 #[derive(Clone, Copy)]
 pub(super) struct Candidate<'a> {
     pub filter: &'a ItemFilter,
     property_index: Option<usize>,
+    type_driver: Option<&'a str>,
+}
+
+impl Candidate<'_> {
+    pub fn has_property_driver(self) -> bool {
+        self.property_index.is_some()
+    }
 }
 
 /// Only a positive conjunct can drive the query. Never descend into Or, Not,
@@ -135,8 +129,39 @@ pub(super) fn equality_candidate(predicate: &ItemPredicate) -> Option<Candidate<
             .map(|index| Candidate {
                 filter,
                 property_index: Some(index),
+                type_driver: None,
             }),
         ItemPredicate::And { predicates } => predicates.iter().find_map(equality_candidate),
+        _ => None,
+    }
+}
+
+fn integer_upper_bound(property: &ItemPropertyFilter) -> Option<i64> {
+    if !matches!(
+        property.operator,
+        ItemPropertyOperator::Lt | ItemPropertyOperator::Lte
+    ) {
+        return None;
+    }
+    match &property.value {
+        ItemScalar::Integer(value) => Some(*value),
+        ItemScalar::Unsigned(value) => i64::try_from(*value).ok(),
+        _ => None,
+    }
+}
+
+fn integer_upper_candidate(predicate: &ItemPredicate) -> Option<Candidate<'_>> {
+    match predicate {
+        ItemPredicate::Filter { filter } => filter
+            .properties
+            .iter()
+            .position(|property| integer_upper_bound(property).is_some())
+            .map(|index| Candidate {
+                filter,
+                property_index: Some(index),
+                type_driver: None,
+            }),
+        ItemPredicate::And { predicates } => predicates.iter().find_map(integer_upper_candidate),
         _ => None,
     }
 }
@@ -153,6 +178,7 @@ pub(super) fn candidate<'a>(
             ItemPredicate::Filter { filter } if !filter.types.is_empty() => Some(Candidate {
                 filter,
                 property_index: None,
+                type_driver: None,
             }),
             ItemPredicate::And { predicates } => predicates.iter().find_map(typed),
             _ => None,
@@ -161,18 +187,30 @@ pub(super) fn candidate<'a>(
     // Wide Title equality retains its order index. A separately probed small
     // equality may override this policy with the exact selected Candidate.
     equality_candidate(predicate).or_else(|| {
-        if order.is_empty() {
-            typed(predicate)
+        if order.is_empty() || matches!(order, [ItemQueryOrder::Shuffle { .. }]) {
+            // A single Shuffle sorts the complete matching stream anyway, so
+            // it can use the same complete Type/range driver as membership.
+            // Replace only the existing Type driver. An upper bound in a
+            // positive conjunct can use the same path's minimum signed value;
+            // lower bounds cannot, and wider unsigned/float domains stay out.
+            typed(predicate).map(|typed| {
+                integer_upper_candidate(predicate)
+                    .map(|upper| Candidate {
+                        type_driver: typed.filter.types.first().map(String::as_str),
+                        ..upper
+                    })
+                    .unwrap_or(typed)
+            })
         } else {
             None
         }
     })
 }
 
-/// Return one scalar count from at most 4097 exact property index matches.
-/// No candidate IDs are loaded into Rust; count only this selected equality,
-/// independently of other filters, liveness, or a later page boundary.
-pub(super) async fn small_equality(
+/// Return one scalar count from at most 4097 equality/range index matches.
+/// No owner keys are loaded into Rust. Count before the cursor and residual
+/// filters so overflow always retains the complete Item UUID stream.
+pub(super) async fn small_candidate(
     input: &QuerySource,
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,
@@ -183,14 +221,35 @@ pub(super) async fn small_equality(
     };
     let property = &candidate.filter.properties[index];
     let mut limited = Query::select();
-    limited
-        .expr(Expr::val(1))
-        .from(input.table_as(QueryTable::Property, "bounded_property"))
-        .and_where(col("bounded_property", "app_id").eq(&key.app_id))
-        .and_where(col("bounded_property", "workspace_id").eq(&key.workspace_id))
-        .and_where(col("bounded_property", "owner_kind").eq("item"))
-        .cond_where(property_condition("bounded_property", property, true)?)
-        .limit(4097);
+    limited.expr(Expr::val(1));
+    if property.operator == ItemPropertyOperator::Eq {
+        limited
+            .from(input.table_as(QueryTable::Property, "bounded_property"))
+            .cond_where(input.scope(key, "bounded_property"))
+            .and_where(col("bounded_property", "owner_kind").eq(OwnerKind::Item.as_i64()))
+            .cond_where(property_condition(
+                "bounded_property",
+                property,
+                input.space(key),
+            )?);
+    } else if let Some(bound) = integer_upper_bound(property) {
+        limited
+            .from(input.table_as(QueryTable::Time, "bounded_property"))
+            .cond_where(input.scope(key, "bounded_property"))
+            .and_where(col("bounded_property", "owner_kind").eq(OwnerKind::Item.as_i64()))
+            .and_where(
+                col("bounded_property", "path_id")
+                    .eq(physical_keys::path_expr(input.space(key), &property.path)?),
+            )
+            .and_where(match property.operator {
+                ItemPropertyOperator::Lt => col("bounded_property", "time_key").lt(bound),
+                ItemPropertyOperator::Lte => col("bounded_property", "time_key").lte(bound),
+                _ => return Err(ItemError::InvalidPage),
+            });
+    } else {
+        return Ok(false);
+    }
+    limited.limit(4097);
     let count = Query::select()
         .expr_as(Expr::val(1).count(), Alias::new("matches"))
         .from_subquery(limited, Alias::new("bounded_candidates"))
@@ -200,21 +259,92 @@ pub(super) async fn small_equality(
     Ok(row.try_get::<i64>("", "matches")? <= 4096)
 }
 
+/// A bounded range is useful only when it really is small. Materialize at most
+/// 4097 unique Time owners, using the existing small-candidate budget. If that
+/// sentinel exists, use the complete Type stream instead. The two UNION arms
+/// are exclusive; neither the final membership nor its cursor is truncated.
+fn bounded_integer_owners(
+    input: &QuerySource,
+    key: &ItemSpaceKey,
+    property: &ItemPropertyFilter,
+    bound: i64,
+    type_id: &str,
+) -> ItemResult<SelectStatement> {
+    let columns = || {
+        [
+            Alias::new("space_id"),
+            Alias::new("owner_kind"),
+            Alias::new("owner_key"),
+        ]
+    };
+    let mut limited = Query::select();
+    limited
+        .columns(columns())
+        .from(input.table_as(QueryTable::Time, "candidate"))
+        .cond_where(input.scope(key, "candidate"))
+        .and_where(col("candidate", "owner_kind").eq(OwnerKind::Item.as_i64()))
+        .and_where(
+            col("candidate", "path_id")
+                .eq(physical_keys::path_expr(input.space(key), &property.path)?),
+        )
+        .and_where(match property.operator {
+            ItemPropertyOperator::Lt => col("candidate", "time_key").lt(bound),
+            ItemPropertyOperator::Lte => col("candidate", "time_key").lte(bound),
+            _ => return Err(ItemError::InvalidPage),
+        })
+        .limit(4097);
+    let name = "integer_upper_candidates";
+    let overflow = Query::select()
+        .expr(Expr::Constant(1.into()))
+        .from(Alias::new(name))
+        .offset(4096)
+        .limit(1)
+        .to_owned();
+    let mut chosen = Query::select();
+    chosen
+        .columns(columns())
+        .from(Alias::new(name))
+        .and_where(Expr::exists(overflow.clone()).eq(Expr::Constant(false.into())));
+    let mut typed = Query::select();
+    typed
+        .columns(columns())
+        .from(input.table_as(QueryTable::Type, "range_type"))
+        .cond_where(input.scope(key, "range_type"))
+        .and_where(col("range_type", "owner_kind").eq(OwnerKind::Item.as_i64()))
+        .and_where(
+            col("range_type", "type_id").eq(physical_keys::name_expr(input.space(key), type_id)),
+        )
+        .and_where(Expr::exists(overflow).eq(Expr::Constant(true.into())));
+    let cte = CommonTableExpression::new()
+        .table_name(Alias::new(name))
+        .materialized(true)
+        .query(limited)
+        .to_owned();
+    Ok(chosen
+        .union(UnionType::All, typed)
+        .with_cte(WithClause::new().cte(cte).to_owned())
+        .to_owned())
+}
+
 pub(super) fn apply_candidate(
     input: &QuerySource,
     query: &mut SelectStatement,
     candidate: Candidate<'_>,
     key: &ItemSpaceKey,
-) -> ItemResult<()> {
+) -> ItemResult<Option<Cond>> {
     let filter = candidate.filter;
     let types = &filter.types;
     let property_candidate = candidate.property_index;
+    let time_bound =
+        property_candidate.and_then(|index| integer_upper_bound(&filter.properties[index]));
     let type_candidate = if property_candidate.is_none() {
         types.first()
     } else {
         None
     };
-    let table = if property_candidate.is_some() {
+    let table = if time_bound.is_some() {
+        QueryTable::Time
+    } else if property_candidate.is_some() {
         QueryTable::Property
     } else if type_candidate.is_some() {
         QueryTable::Type
@@ -222,52 +352,533 @@ pub(super) fn apply_candidate(
         return Err(ItemError::InvalidPage);
     };
     // Equality rows are deduplicated by (owner, path, kind, value) during
-    // projection; type membership is unique per owner. Neither needs DISTINCT
-    // or an IN list. Default order seeks this owner-ID stream; explicit orders
-    // still sort all matching candidates and seek their complete sort keys.
+    // projection; type membership and Time at one path are unique per owner.
+    // None needs DISTINCT or an IN list. Resolve local keys before ordering
+    // by the public UUID; local allocation order never defines a page.
     // CROSS JOIN keeps this driver first on SQLite; PostgreSQL can cost the join.
-    query
-        .from_clear()
-        .from(input.table_as(table, "candidate"))
-        .cross_join(input.table_as(QueryTable::Item, "i"))
-        .and_where(col("candidate", "app_id").eq(&key.app_id))
-        .and_where(col("candidate", "workspace_id").eq(&key.workspace_id))
-        .and_where(col("candidate", "owner_kind").eq("item"))
-        // Keep the resume range on the driving index. A bare column equality
-        // lets SQLite propagate it to i.item_id and choose an inner range scan.
-        // UUIDs are stored as text on both backends; this value-preserving cast
-        // makes the Item equality depend on the current candidate expression.
-        .and_where(col("i", "item_id").eq(col("candidate", "owner_id").cast_as(Alias::new("text"))))
-        .clear_order_by()
-        .order_by(
-            (Alias::new("candidate"), Alias::new("owner_id")),
-            Order::Asc,
+    query.from_clear();
+    if let (Some(bound), Some(index)) = (time_bound, property_candidate) {
+        query.from_subquery(
+            bounded_integer_owners(
+                input,
+                key,
+                &filter.properties[index],
+                bound,
+                candidate.type_driver.ok_or(ItemError::InvalidPage)?,
+            )?,
+            Alias::new("candidate"),
         );
+    } else {
+        query.from(input.table_as(table, "candidate"));
+    }
+    query
+        .cross_join(input.table_as(QueryTable::Item, "i"))
+        .cond_where(input.scope(key, "candidate"))
+        .cond_where(input.owner_match("candidate", &OwnerRef::item("i")))
+        .clear_order_by()
+        .order_by((Alias::new("i"), Alias::new("item_id")), Order::Asc);
     if let Some(index) = property_candidate {
-        query.cond_where(property_condition(
-            "candidate",
-            &filter.properties[index],
-            true,
-        )?);
+        let property = &filter.properties[index];
+        if time_bound.is_none() {
+            query.cond_where(property_condition("candidate", property, input.space(key))?);
+        }
     }
     if let Some(type_id) = type_candidate {
-        query.and_where(col("candidate", "type_id").eq(type_id));
+        query.and_where(
+            col("candidate", "type_id").eq(physical_keys::name_expr(input.space(key), type_id)),
+        );
     }
+    let mut gate = Cond::all();
     for type_id in types {
         if Some(type_id) == type_candidate {
             continue;
         }
-        let mut exists = owner_query(input, QueryTable::Type, "ft", "item", "i");
-        exists.and_where(col("ft", "type_id").eq(type_id));
-        query.and_where(Expr::exists(exists));
+        let mut exists = owner_query(input, QueryTable::Type, "ft", &OwnerRef::item("i"));
+        exists.and_where(
+            col("ft", "type_id").eq(physical_keys::name_expr(input.space(key), type_id)),
+        );
+        let condition = Expr::exists(exists);
+        if time_bound.is_some() {
+            gate = gate.add(condition);
+        } else {
+            query.and_where(condition);
+        }
     }
     for (index, property) in filter.properties.iter().enumerate() {
-        if Some(index) == property_candidate {
+        // Time only narrows candidates. Keep every exact Property EXISTS,
+        // including the upper bound; separate bounds may match different values.
+        if time_bound.is_none() && Some(index) == property_candidate {
             continue;
         }
-        let mut exists = owner_query(input, QueryTable::Property, "fp", "item", "i");
-        exists.cond_where(property_condition("fp", property, false)?);
-        query.and_where(Expr::exists(exists));
+        let mut exists = owner_query(input, QueryTable::Property, "fp", &OwnerRef::item("i"));
+        exists.cond_where(property_condition("fp", property, input.space(key))?);
+        // Apply the same scalar witness boundary to the selected filter.
+        let condition = Expr::exists(exists).eq(Expr::Constant(true.into()));
+        if time_bound.is_some() {
+            gate = gate.add(condition);
+        } else {
+            query.and_where(condition);
+        }
     }
-    Ok(())
+    Ok(time_bound.map(|_| gate))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key() -> ItemSpaceKey {
+        ItemSpaceKey {
+            app_id: "integer-upper".into(),
+            workspace_id: "builder".into(),
+        }
+    }
+
+    fn property(operator: ItemPropertyOperator, value: ItemScalar) -> ItemPredicate {
+        ItemFilter {
+            types: vec![],
+            properties: vec![ItemPropertyFilter {
+                path: vec!["ordinal".into()],
+                operator,
+                value,
+            }],
+        }
+        .into()
+    }
+
+    fn query(predicate: ItemPredicate) -> ItemQuery {
+        ItemQuery {
+            scope: ItemQueryScope::All,
+            predicate: ItemPredicate::And {
+                predicates: vec![
+                    ItemFilter {
+                        types: vec!["work".into()],
+                        properties: vec![],
+                    }
+                    .into(),
+                    predicate,
+                ],
+            },
+            order: vec![],
+        }
+    }
+
+    fn sql(query: &ItemQuery, backend: DbBackend) -> String {
+        let query = query.normalized().unwrap();
+        let plan = super::super::candidate_plan(&query);
+        let prepared = super::super::prepare_query(
+            &QuerySource::current(),
+            &ItemReadPoint::Current,
+            backend,
+            &key(),
+            &query,
+            "",
+            2,
+            &plan,
+        )
+        .unwrap();
+        match backend {
+            DbBackend::Sqlite => prepared.select.build(SqliteQueryBuilder).0,
+            DbBackend::Postgres => prepared.select.build(PostgresQueryBuilder).0,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn uuid_pages_require_small_driver_admission_and_keep_full_predicates() {
+        for predicate in [
+            ItemPredicate::default(),
+            property(ItemPropertyOperator::Eq, ItemScalar::Integer(42)),
+            property(ItemPropertyOperator::Lte, ItemScalar::Integer(1505)),
+        ] {
+            let query = query(predicate).normalized().unwrap();
+            let plan = super::super::page_candidate_plan(&query);
+            assert!(plan.filter.is_none());
+            for backend in [DbBackend::Sqlite, DbBackend::Postgres] {
+                let prepared = super::super::prepare_query(
+                    &QuerySource::current(),
+                    &ItemReadPoint::Current,
+                    backend,
+                    &key(),
+                    &query,
+                    "",
+                    2,
+                    &plan,
+                )
+                .unwrap();
+                let sql = match backend {
+                    DbBackend::Sqlite => prepared.select.to_string(SqliteQueryBuilder),
+                    DbBackend::Postgres => prepared.select.to_string(PostgresQueryBuilder),
+                    _ => unreachable!(),
+                };
+                assert!(sql.contains("FROM \"weft_item\" AS \"i\""), "{sql}");
+                assert!(!sql.contains("AS \"candidate\""), "{sql}");
+                assert!(sql.contains("ORDER BY \"i\".\"item_id\" ASC"), "{sql}");
+                assert!(
+                    sql.contains("\"ft\".\"owner_key\" = \"i\".\"local_id\""),
+                    "{sql}"
+                );
+                assert!(!sql.contains("\"owner_id\""), "{sql}");
+                if equality_candidate(&query.predicate).is_some()
+                    || integer_upper_candidate(&query.predicate).is_some()
+                {
+                    assert!(
+                        sql.contains("\"fp\".\"owner_key\" = \"i\".\"local_id\""),
+                        "{sql}"
+                    );
+                    assert!(sql.contains("\"fp\".\"value_data\""), "{sql}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn admitted_local_keys_never_become_uuid_order_or_cursor_keys() {
+        let query = query(property(ItemPropertyOperator::Eq, ItemScalar::Integer(42)))
+            .normalized()
+            .unwrap();
+        let plan = super::super::CandidatePlan {
+            filter: equality_candidate(&query.predicate),
+            ..Default::default()
+        };
+        let binding = queries::read_point_binding(
+            &ItemReadPoint::Current,
+            &normalize::fingerprint(&key(), &query).unwrap(),
+        )
+        .unwrap();
+        let cursor = serde_json::json!({
+            "version": 5,
+            "fingerprint": binding,
+            "id": "00000000-0000-4000-8000-000000000042",
+            "keys": [{"kind": "id"}],
+        })
+        .to_string();
+        for backend in [DbBackend::Sqlite, DbBackend::Postgres] {
+            let prepared = super::super::prepare_query(
+                &QuerySource::current(),
+                &ItemReadPoint::Current,
+                backend,
+                &key(),
+                &query,
+                &cursor,
+                2,
+                &plan,
+            )
+            .unwrap();
+            let sql = match backend {
+                DbBackend::Sqlite => prepared.select.build(SqliteQueryBuilder).0,
+                DbBackend::Postgres => prepared.select.build(PostgresQueryBuilder).0,
+                _ => unreachable!(),
+            };
+            assert!(
+                sql.contains("\"candidate\".\"owner_key\" = \"i\".\"local_id\""),
+                "{sql}"
+            );
+            assert!(sql.contains("\"i\".\"item_id\" >"), "{sql}");
+            assert!(sql.contains("ORDER BY \"i\".\"item_id\" ASC"), "{sql}");
+            assert!(!sql.contains("\"candidate\".\"owner_key\" >"), "{sql}");
+            assert!(!sql.contains("ORDER BY \"candidate\""), "{sql}");
+        }
+    }
+
+    #[test]
+    fn integer_upper_sql_keeps_independent_property_witnesses() {
+        let mut query = query(ItemPredicate::And {
+            predicates: vec![
+                property(ItemPropertyOperator::Gte, ItemScalar::Integer(705)),
+                property(ItemPropertyOperator::Lte, ItemScalar::Unsigned(1505)),
+            ],
+        });
+        for backend in [DbBackend::Sqlite, DbBackend::Postgres] {
+            let sql = sql(&query, backend);
+            assert!(
+                sql.contains("FROM \"weft_item_time\" AS \"candidate\""),
+                "{sql}"
+            );
+            assert!(sql.contains("\"candidate\".\"time_key\" <="), "{sql}");
+            assert!(
+                sql.split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .contains("AS MATERIALIZED"),
+                "{sql}"
+            );
+            assert!(sql.contains("UNION ALL"), "{sql}");
+            assert!(
+                sql.contains("FROM \"weft_item_type\" AS \"range_type\""),
+                "{sql}"
+            );
+            assert_eq!(
+                sql.matches("FROM \"weft_item_property\" AS \"fp\"").count(),
+                2,
+                "{sql}"
+            );
+            assert!(sql.contains("\"fp\".\"value_data\" >="), "{sql}");
+            assert!(sql.contains("\"fp\".\"value_data\" <="), "{sql}");
+            // Neither multi-value witness may become an outer join loop when
+            // normalization places the unique Type EXISTS after both bounds.
+            assert_eq!(sql.matches(") = TRUE").count(), 3, "{sql}");
+        }
+        // Date/selection matching discards presentation order before planning.
+        query.order = vec![ItemQueryOrder::Time {
+            path: vec!["unused-order".into()],
+            direction: ItemSortDirection::Desc,
+        }];
+        let eligible =
+            super::super::eligible_item_select(&QuerySource::current(), &key(), &query).unwrap();
+        for sql in [
+            eligible.build(SqliteQueryBuilder).0,
+            eligible.build(PostgresQueryBuilder).0,
+        ] {
+            assert!(
+                sql.contains("FROM \"weft_item_time\" AS \"candidate\""),
+                "{sql}"
+            );
+            // LIMIT/OFFSET occur only inside the bounded driver admission.
+            // The real Store fixture verifies complete membership beyond 4096.
+            for forbidden in ["ORDER BY", "time_order"] {
+                assert!(!sql.contains(forbidden), "{forbidden}: {sql}");
+            }
+            // One bounded input plus its two overflow witnesses; no final cap.
+            assert_eq!(sql.matches("LIMIT").count(), 3, "{sql}");
+            assert_eq!(sql.matches(") = TRUE").count(), 3, "{sql}");
+        }
+    }
+
+    #[test]
+    fn integer_upper_gate_keeps_one_complete_filter_before_relations() {
+        let selected: ItemPredicate = ItemFilter {
+            types: vec!["work".into()],
+            properties: [
+                (ItemPropertyOperator::Gte, 20),
+                (ItemPropertyOperator::Lt, 90),
+            ]
+            .into_iter()
+            .map(|(operator, value)| ItemPropertyFilter {
+                path: vec!["rating".into()],
+                operator,
+                value: ItemScalar::Integer(value),
+            })
+            .collect(),
+        }
+        .into();
+        let query = ItemQuery {
+            scope: ItemQueryScope::All,
+            predicate: ItemPredicate::And {
+                predicates: vec![
+                    selected.clone(),
+                    ItemPredicate::Or {
+                        predicates: vec![
+                            selected.clone(),
+                            ItemPredicate::Not {
+                                predicate: Box::new(selected),
+                            },
+                        ],
+                    },
+                    ItemPredicate::Relation {
+                        filter: ItemRelationFilter {
+                            relation: "tagged".into(),
+                            direction: ItemRelationDirection::Outgoing,
+                            targets: vec!["00000000-0000-4000-8000-000000000001".into()],
+                            mode: ItemRelationMatch::Any,
+                            edge_predicate: ItemEdgePredicate::default(),
+                        },
+                    },
+                ],
+            },
+            order: vec![],
+        };
+        let select =
+            super::super::eligible_item_select(&QuerySource::current(), &key(), &query).unwrap();
+        for (sql, bindings) in [
+            select.build(SqliteQueryBuilder),
+            select.build(PostgresQueryBuilder),
+        ] {
+            let gate = sql.find("CASE WHEN").unwrap();
+            let then = gate + sql[gate..].find(" THEN ").unwrap();
+            let evidence = sql.find("FROM \"weft_item_edge\" AS \"re\"").unwrap();
+            assert!(
+                then < evidence,
+                "relation evidence must follow the filter gate"
+            );
+            for (table, count) in [
+                ("FROM \"weft_item_type\" AS \"ft\"", 1),
+                ("FROM \"weft_item_property\" AS \"fp\"", 2),
+            ] {
+                assert_eq!(sql.matches(table).count(), count);
+                assert_eq!(sql[gate..then].matches(table).count(), count);
+            }
+            assert!(sql[gate..then].contains("\"fp\".\"value_data\" >="));
+            assert!(sql[gate..then].contains("\"fp\".\"value_data\" <"));
+            assert_eq!(sql.matches(") = TRUE").count(), 3);
+            assert_eq!(sql.matches("THEN TRUE").count(), 2);
+            assert_eq!(sql.matches("ELSE FALSE").count(), 4);
+            // Pre-gate binding count: scope 3, bounded driver 19, candidate
+            // scope 2, selected type/bounds 17, three satisfied markers 3,
+            // relation evidence 8. CASE booleans must add no parameters.
+            assert_eq!(bindings.0.len(), 52);
+            assert!(bindings.0.len() <= normalize::MAX_BINDINGS);
+        }
+    }
+
+    #[test]
+    fn single_shuffle_uses_only_positive_complete_filter_candidates() {
+        let upper = property(ItemPropertyOperator::Lte, ItemScalar::Integer(1505));
+        let equal = property(ItemPropertyOperator::Eq, ItemScalar::Integer(42));
+        for (predicate, table) in [
+            (ItemPredicate::default(), "weft_item_type"),
+            (upper.clone(), "weft_item_time"),
+            (
+                ItemPredicate::And {
+                    predicates: vec![upper.clone(), equal.clone()],
+                },
+                "weft_item_property",
+            ),
+            (
+                ItemPredicate::Or {
+                    predicates: vec![upper.clone(), equal.clone()],
+                },
+                "weft_item_type",
+            ),
+            (
+                ItemPredicate::Not {
+                    predicate: Box::new(upper.clone()),
+                },
+                "weft_item_type",
+            ),
+        ] {
+            let mut query = query(predicate);
+            query.order = vec![ItemQueryOrder::Shuffle { seed: u64::MAX }];
+            let normalized = query.normalized().unwrap();
+            assert!(
+                super::super::page_candidate_plan(&normalized)
+                    .filter
+                    .is_some()
+            );
+            for backend in [DbBackend::Sqlite, DbBackend::Postgres] {
+                let sql = sql(&query, backend);
+                assert!(
+                    sql.contains(&format!("FROM \"{table}\" AS \"candidate\"")),
+                    "{sql}"
+                );
+                assert!(sql.contains("AS \"query_sort_key_0\""), "{sql}");
+                assert!(sql.contains("\"i\".\"item_id\" ASC"), "{sql}");
+                if table == "weft_item_time" {
+                    assert!(sql.contains("UNION ALL"), "{sql}");
+                    assert!(
+                        sql.contains("FROM \"weft_item_type\" AS \"range_type\""),
+                        "{sql}"
+                    );
+                    assert!(sql.contains("\"fp\".\"value_data\" <="), "{sql}");
+                }
+            }
+        }
+        for predicate in [
+            upper.clone(),
+            ItemPredicate::Or {
+                predicates: vec![query(upper.clone()).predicate, ItemPredicate::default()],
+            },
+            ItemPredicate::Not {
+                predicate: Box::new(query(upper).predicate),
+            },
+        ] {
+            let query = ItemQuery {
+                scope: ItemQueryScope::All,
+                predicate,
+                order: vec![ItemQueryOrder::Shuffle { seed: 0 }],
+            };
+            for backend in [DbBackend::Sqlite, DbBackend::Postgres] {
+                assert!(!sql(&query, backend).contains("AS \"candidate\""));
+            }
+        }
+    }
+
+    #[test]
+    fn integer_upper_driver_respects_candidate_boundaries() {
+        let upper = property(ItemPropertyOperator::Lt, ItemScalar::Integer(1505));
+        for backend in [DbBackend::Sqlite, DbBackend::Postgres] {
+            let positive = sql(&query(upper.clone()), backend);
+            assert!(
+                positive.contains("FROM \"weft_item_time\" AS \"candidate\""),
+                "{positive}"
+            );
+            assert!(
+                positive.contains("\"candidate\".\"time_key\" <"),
+                "{positive}"
+            );
+            for predicate in [
+                property(ItemPropertyOperator::Gt, ItemScalar::Integer(705)),
+                property(ItemPropertyOperator::Gte, ItemScalar::Integer(705)),
+                property(
+                    ItemPropertyOperator::Lte,
+                    ItemScalar::Unsigned(i64::MAX as u64 + 1),
+                ),
+                property(ItemPropertyOperator::Lte, ItemScalar::Float(1505.0)),
+                ItemPredicate::Or {
+                    predicates: vec![
+                        upper.clone(),
+                        ItemPredicate::Ids {
+                            ids: vec!["00000000-0000-4000-8000-000000000001".into()],
+                        },
+                    ],
+                },
+                ItemPredicate::Not {
+                    predicate: Box::new(upper.clone()),
+                },
+                ItemPredicate::Exists {
+                    relation: "contains".into(),
+                    direction: ItemRelationDirection::Outgoing,
+                    edge_predicate: ItemEdgePredicate::default(),
+                    target_predicate: Box::new(upper.clone()),
+                },
+            ] {
+                let sql = sql(&query(predicate), backend);
+                assert!(
+                    sql.contains("FROM \"weft_item_type\" AS \"candidate\""),
+                    "{sql}"
+                );
+            }
+            let mut untyped = query(upper.clone());
+            untyped.predicate = upper.clone();
+            assert!(!sql(&untyped, backend).contains("AS \"candidate\""));
+            for order in [
+                vec![ItemQueryOrder::Title {
+                    direction: ItemSortDirection::Asc,
+                }],
+                vec![ItemQueryOrder::Time {
+                    path: vec!["ordinal".into()],
+                    direction: ItemSortDirection::Asc,
+                }],
+                vec![
+                    ItemQueryOrder::Shuffle { seed: 7 },
+                    ItemQueryOrder::Title {
+                        direction: ItemSortDirection::Asc,
+                    },
+                ],
+                vec![
+                    ItemQueryOrder::Time {
+                        path: vec!["ordinal".into()],
+                        direction: ItemSortDirection::Asc,
+                    },
+                    ItemQueryOrder::Shuffle { seed: 7 },
+                ],
+            ] {
+                let mut ordered = query(upper.clone());
+                ordered.order = order;
+                assert!(!sql(&ordered, backend).contains("AS \"candidate\""));
+            }
+            let equality = query(ItemPredicate::And {
+                predicates: vec![
+                    upper.clone(),
+                    property(ItemPropertyOperator::Eq, ItemScalar::Integer(42)),
+                ],
+            });
+            let sql = sql(&equality, backend);
+            assert!(
+                sql.contains("FROM \"weft_item_property\" AS \"candidate\""),
+                "{sql}"
+            );
+            assert!(sql.contains("\"fp\".\"value_data\" <"), "{sql}");
+        }
+    }
 }

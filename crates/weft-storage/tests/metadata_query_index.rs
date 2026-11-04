@@ -2,11 +2,16 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 mod item_query_support;
+mod item_support;
 use item_query_support::*;
 #[path = "metadata_query_index/bounded_reach.rs"]
 mod bounded_reach;
 #[path = "metadata_query_index/composition.rs"]
 mod composition;
+#[path = "metadata_query_index/integer_upper.rs"]
+mod integer_upper;
+#[path = "metadata_query_index/time_keys.rs"]
+mod time_keys;
 
 use md5::{Digest, Md5};
 use serde_json::{Value, json};
@@ -1034,8 +1039,9 @@ async fn cursor_and_admission_contract(store: &Store) {
         store.item_query(&key, &boundary, "", 1).await,
         Err(ItemError::InvalidPage)
     );
-    // 128 distinct predicates pass the semantic count but exceed the final SQL
-    // binding budget. Admission must reject rather than truncate either filter.
+    // Compact keys keep these 128 predicates and targets within the SQL budget.
+    // Adding 15 distinct bounded scopes still fits the semantic relation count,
+    // but must exceed the final binding budget without truncating any predicate.
     let mut bindings = query(ItemQueryScope::All);
     query_filter(&mut bindings).properties = (0..64)
         .map(|value| eq(&["rating"], ItemScalar::Integer(value)))
@@ -1050,6 +1056,27 @@ async fn cursor_and_admission_contract(store: &Store) {
         .map(|value| eq(&["rating"], ItemScalar::Integer(value)))
         .collect();
     query_set_relations(&mut bindings, vec![evidence]);
+    assert!(bindings.normalized().is_ok());
+    assert!(
+        store
+            .item_query(&key, &bindings, "", 1)
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    let mut predicates = vec![bindings.predicate];
+    predicates.extend((0..15).map(|index| ItemPredicate::Scope {
+        scope: ItemQueryScope::Reachable {
+            root: root.clone(),
+            relation: format!("budget-{index}"),
+            direction: Outgoing,
+            depth: ItemQueryDepth::UpTo { hops: 64 },
+            include_self: false,
+        },
+    }));
+    bindings.predicate = ItemPredicate::And { predicates };
+    assert!(bindings.normalized().is_ok());
     assert_eq!(
         store.item_query(&key, &bindings, "", 1).await,
         Err(ItemError::InvalidPage)
@@ -1158,17 +1185,119 @@ fn sqlite_plan_position(plan: &[String], operation: &str, alias: &str, case: &st
         .unwrap_or_else(|| panic!("{case}: missing {operation} {alias}: {plan:#?}"))
 }
 
+fn assert_sqlite_type_candidate(plan: &[String], case: &str) {
+    let candidate = sqlite_plan_position(plan, "SEARCH", "candidate", case);
+    assert!(
+        plan[candidate].contains("weft_item_type_lookup"),
+        "{case}: {plan:#?}"
+    );
+    for bound in ["space_id=?", "type_id=?", "owner_kind=?"] {
+        assert!(plan[candidate].contains(bound), "{case}: {plan:#?}");
+    }
+    let item = sqlite_plan_position(plan, "SEARCH", "i", case);
+    assert!(candidate < item, "{case}: {plan:#?}");
+    assert!(
+        plan[item].contains("USING INTEGER PRIMARY KEY (rowid=?)"),
+        "{case}: {plan:#?}"
+    );
+}
+
 fn assert_sqlite_adjacency(plan: &[String], direction: ItemRelationDirection, case: &str) -> usize {
     let (index, source) = match direction {
         ItemRelationDirection::Outgoing => ("weft_item_children", "parent_id=?"),
         ItemRelationDirection::Incoming => ("weft_item_parents", "child_id=?"),
     };
     let edge = sqlite_plan_position(plan, "SEARCH", "re", case);
+    let relation_first = plan[edge]
+        .split_whitespace()
+        .any(|word| word == "weft_item_relation_children");
     assert!(
-        plan[edge].split_whitespace().any(|word| word == index) && plan[edge].contains(source),
-        "{case}: expected candidate adjacency via {index} ({source}): {plan:#?}"
+        plan[edge].split_whitespace().any(|word| word == index) || relation_first,
+        "{case}: expected endpoint or relation adjacency index: {plan:#?}"
     );
+    for bound in ["space_id=?", "relation_id=?", "alive=?", source] {
+        assert!(
+            plan[edge].contains(bound),
+            "{case}: missing candidate adjacency bound {bound}: {plan:#?}"
+        );
+    }
+    if relation_first {
+        assert!(
+            plan[edge].contains("parent_id=?"),
+            "{case}: relation-first index must bind its leading endpoint: {plan:#?}"
+        );
+    }
     edge
+}
+
+/// Only callers with a complete, proven small descendant scope use this gate.
+fn assert_small_descendants_plan(plan: &[String], backend: sea_orm::DbBackend, case: &str) {
+    assert!(
+        !plan
+            .iter()
+            .any(|line| line.contains("ordered_prefix") || line.starts_with("WEFT PLAN:")),
+        "{case}: unexpected prefix path: {plan:#?}"
+    );
+    match backend {
+        sea_orm::DbBackend::Sqlite => {
+            assert!(
+                plan.iter()
+                    .any(|line| line == "MATERIALIZE small_descendants"),
+                "{case}: {plan:#?}"
+            );
+            let scope = sqlite_plan_position(plan, "SCAN", "small_descendants", case);
+            let item = sqlite_plan_position(plan, "SEARCH", "i", case);
+            assert!(scope < item, "{case}: scope must drive Item: {plan:#?}");
+            for bound in ["space_id=?", "item_id=?"] {
+                assert!(
+                    plan[item].contains(bound),
+                    "{case}: missing Item point bound {bound}: {plan:#?}"
+                );
+            }
+            assert!(
+                !plan.iter().any(|line| line.starts_with("SCAN i ")
+                    || line == "SCAN i"
+                    || line.contains("weft_item_title")),
+                "{case}: full Item/Title scan: {plan:#?}"
+            );
+            let step = plan
+                .iter()
+                .position(|line| line == "RECURSIVE STEP")
+                .unwrap_or_else(|| panic!("{case}: missing recursive step: {plan:#?}"));
+            let step = &plan[step + 1..scope];
+            let frontier = sqlite_plan_position(step, "SCAN", "r", case);
+            let edge = assert_sqlite_adjacency(step, ItemRelationDirection::Outgoing, case);
+            let target = sqlite_plan_position(step, "SEARCH", "rn", case);
+            assert!(
+                frontier < edge && edge < target,
+                "{case}: frontier -> adjacency -> target: {plan:#?}"
+            );
+            for bound in ["space_id=?", "item_id=?"] {
+                assert!(
+                    step[target].contains(bound),
+                    "{case}: missing target point bound {bound}: {plan:#?}"
+                );
+            }
+            assert!(
+                plan.iter()
+                    .any(|line| line == "USE TEMP B-TREE FOR ORDER BY"),
+                "{case}: sort the complete small set: {plan:#?}"
+            );
+        }
+        sea_orm::DbBackend::Postgres => {
+            assert!(
+                plan.iter()
+                    .any(|line| line.trim() == "CTE small_descendants"),
+                "{case}: {plan:#?}"
+            );
+            assert!(
+                plan.iter()
+                    .any(|line| line.contains("CTE Scan on small_descendants")),
+                "{case}: {plan:#?}"
+            );
+        }
+        _ => unreachable!(),
+    }
 }
 
 fn assert_sqlite_reverse_candidate(
@@ -1189,17 +1318,20 @@ fn assert_sqlite_reverse_candidate(
         ItemRelationDirection::Incoming => ("weft_item_children", "parent_id=?"),
     };
     let edge = sqlite_plan_position(plan, "SEARCH", "rc", case);
+    let relation_first = plan[edge]
+        .split_whitespace()
+        .any(|word| word == "weft_item_relation_children");
     assert!(
-        plan[edge].split_whitespace().any(|word| word == index),
-        "{case}: {plan:#?}"
+        plan[edge].split_whitespace().any(|word| word == index) || relation_first,
+        "{case}: expected endpoint or relation reverse index: {plan:#?}"
     );
-    for bound in [
-        "app_id=?",
-        "workspace_id=?",
-        endpoint,
-        "relation=?",
-        "alive=?",
-    ] {
+    if relation_first {
+        assert!(
+            plan[edge].contains("parent_id=?"),
+            "{case}: relation-first reverse index must bind its leading endpoint: {plan:#?}"
+        );
+    }
+    for bound in ["space_id=?", endpoint, "relation_id=?", "alive=?"] {
         assert!(
             plan[edge].contains(bound),
             "{case}: missing reverse bound {bound}: {plan:#?}"
@@ -1212,7 +1344,7 @@ fn assert_sqlite_reverse_candidate(
         "{case}: reverse adjacency must precede target: {plan:#?}"
     );
     for row in [target, item] {
-        for bound in ["app_id=?", "workspace_id=?", "item_id=?"] {
+        for bound in ["space_id=?", "item_id=?"] {
             assert!(
                 plan[row].contains(bound),
                 "{case}: missing Item point bound {bound}: {plan:#?}"
@@ -1307,7 +1439,16 @@ async fn sqlite_recursive_query_plan_uses_frontier_adjacency() {
                         .unwrap_or_else(|| panic!("{case}: missing recursive step: {plan:#?}"));
                     let step = &plan[step + 1..];
                     let frontier = sqlite_plan_position(step, "SCAN", "r", &case);
-                    let reverse = !q.order.is_empty() && (phase == "first" || count == 3);
+                    // This four-node fixture proves the complete outgoing All
+                    // descendant set small. Other depths/directions keep the old gate.
+                    let small_scope = direction == ItemRelationDirection::Outgoing
+                        && depth == ItemQueryDepth::All
+                        && matches!(q.order.as_slice(), [ItemQueryOrder::Title { .. }]);
+                    if small_scope {
+                        assert_small_descendants_plan(&plan, sea_orm::DbBackend::Sqlite, &case);
+                    }
+                    let reverse =
+                        !small_scope && !q.order.is_empty() && (phase == "first" || count == 3);
                     assert_eq!(
                         plan.iter()
                             .any(|line| line.starts_with("WEFT PLAN: ordered prefix selected")),
@@ -1494,6 +1635,11 @@ async fn sqlite_relation_query_plan_uses_candidate_adjacency() {
                                     )
                                 );
                             assert_sqlite_reverse_candidate(&plan, direction, reverse, &case);
+                            if !reverse
+                                && matches!(q.order.as_slice(), [ItemQueryOrder::Shuffle { .. }])
+                            {
+                                assert_sqlite_type_candidate(&plan, &case);
+                            }
                             if count > 0 {
                                 let edge = assert_sqlite_adjacency(&plan, direction, &case);
                                 let target = sqlite_plan_position(&plan, "SEARCH", "rt", &case);
@@ -1810,12 +1956,16 @@ async fn sqlite_relation_query_plan_uses_candidate_adjacency() {
                 let first = store.item_query(&key, &q, "", 1).await.unwrap();
                 for after in ["", first.through.as_str()] {
                     let plan = store.item_query_explain(&key, &q, after, 1).await.unwrap();
+                    let reverse = !targets.is_empty() && mode != NoTargets;
                     assert_sqlite_reverse_candidate(
                         &plan,
                         direction,
-                        !targets.is_empty() && mode != NoTargets,
+                        reverse,
                         "same-edge/deleted/partial proof",
                     );
+                    if !reverse && matches!(order, ItemQueryOrder::Shuffle { .. }) {
+                        assert_sqlite_type_candidate(&plan, "same-edge/deleted/partial proof");
+                    }
                 }
                 // Candidate construction cannot bypass admission of edge paths,
                 // even for an empty target set or a branch with no results.
@@ -1856,6 +2006,7 @@ async fn sqlite_reachable_and_relation_query_contract() {
 async fn sqlite_total_order_cursor_and_admission_contract() {
     let store = Store::open("sqlite::memory:").await.unwrap();
     ordering_contract(&store).await;
+    time_keys::native_signed_retained_contract(&store).await;
     cursor_and_admission_contract(&store).await;
     unindexed_contract(&store).await;
     store.close().await.unwrap();
@@ -1883,6 +2034,7 @@ async fn postgres_metadata_query_index_contract() {
     reachable_contract(&store).await;
     relation_contract(&store).await;
     ordering_contract(&store).await;
+    time_keys::native_signed_retained_contract(&store).await;
     cursor_and_admission_contract(&store).await;
     unindexed_contract(&store).await;
     composition::heterogeneous_contract(&store).await;

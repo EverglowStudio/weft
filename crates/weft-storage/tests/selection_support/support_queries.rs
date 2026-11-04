@@ -416,6 +416,7 @@ async fn correlated_calendar_fallback(store: &Store) {
     let mut mutations = [
         "published_ms",
         "published_day",
+        "rank",
         "import_ms",
         "import_day",
         "origin",
@@ -443,7 +444,7 @@ async fn correlated_calendar_fallback(store: &Store) {
         ),
         ("wrong-source", json!({"published_day":january + 2})),
     ] {
-        mutations.push(create(name, "work", properties));
+        mutations.push(create(name, "date:work", properties));
     }
     for (name, unit, provider, origin, dates) in [
         (
@@ -495,15 +496,30 @@ async fn correlated_calendar_fallback(store: &Store) {
             "filesystem",
             json!({"import_day":january + 1}),
         ),
+        // Rejected earlier witnesses must not displace the qualifying import.
+        (
+            "early-wrong-origin",
+            "instant",
+            "local",
+            "remote",
+            json!({"import_ms":millis("2020-01-01T00:00:00Z")}),
+        ),
+        (
+            "early-wrong-provider",
+            "instant",
+            "remote",
+            "filesystem",
+            json!({"import_ms":millis("2020-01-01T00:00:00Z")}),
+        ),
     ] {
         let mut properties = dates;
         properties["origin"] = json!(origin);
-        mutations.push(create(name, "artifact", properties));
+        mutations.push(create(name, "date:artifact", properties));
         mutations.push(link(
             name,
             unit,
             name,
-            "artifact",
+            "file-store:artifact",
             json!({"provider":provider,"import_ms":millis("2024-01-01T00:00:00Z")}),
         ));
     }
@@ -511,11 +527,54 @@ async fn correlated_calendar_fallback(store: &Store) {
         .item_mutate(&key, "seed", None, &mutations)
         .await
         .unwrap();
-    let version = ItemReadVersion::from(&made.state);
-    let mut related = step("artifact");
+    let mut version = ItemReadVersion::from(&made.state);
+    // Preserve the host's other date-view units and paths in this same space.
+    // They are excluded by date:work, not omitted from the Store fixture.
+    for start in (0..129_u32).step_by(16) {
+        let mut changes = vec![];
+        for index in start..(start + 16).min(129) {
+            let unit = format!("page-{index}");
+            changes.push(ItemMutation::Create {
+                temp_id: unit.clone(),
+                kind: ItemContentKind::Metadata,
+                types: vec!["date:page_work".into()],
+                title: if index % 2 == 0 { "A" } else { "B" }.into(),
+                properties: serde_json::from_value(json!({
+                    "published_day": january,
+                    "rank": 9_007_199_254_740_993_i64 + i64::from(index),
+                }))
+                .unwrap(),
+                file: None,
+            });
+            for suffix in ["a", "b"] {
+                let source = format!("representation-{index}-{suffix}");
+                changes.push(ItemMutation::Create {
+                    temp_id: source.clone(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec!["date:representation".into()],
+                    title: format!("source-{}", 129 - index),
+                    properties: Default::default(),
+                    file: None,
+                });
+                changes.push(link(
+                    &format!("represents-{index}-{suffix}"),
+                    &source,
+                    &unit,
+                    "date:represents",
+                    json!({}),
+                ));
+            }
+        }
+        let seeded = store
+            .item_mutate(&key, &format!("date-page-seed-{start}"), None, &changes)
+            .await
+            .unwrap();
+        version = ItemReadVersion::from(&seeded.state);
+    }
+    let mut related = step("file-store:artifact");
     related.edge_predicate = equal("provider", "local").into();
     let mut target = equal("origin", "filesystem");
-    target.types.push("artifact".into());
+    target.types.push("date:artifact".into());
     related.target_predicate = target.into();
     let first_import = DateField {
         name: "first_import".into(),
@@ -531,7 +590,8 @@ async fn correlated_calendar_fallback(store: &Store) {
         start_day: Some(january),
         end_day: None,
     };
-    let mut selected = scope("work");
+    let mut selected = scope("date:work");
+    selected.generation = "selection-host-v1".into();
     let ItemSelection::Query { query } = selected.selection else {
         unreachable!()
     };
@@ -557,7 +617,7 @@ async fn correlated_calendar_fallback(store: &Store) {
             group_tz: DateTimeZone::Named {
                 name: "Asia/Shanghai".into(),
             },
-            generation: "correlated-calendar-fallback".into(),
+            generation: "date-host-v1".into(),
         },
         filter: minimum.clone(),
     };
@@ -615,10 +675,27 @@ async fn correlated_calendar_fallback(store: &Store) {
         } else {
             vec![scalar("filesystem")]
         };
-        assert_eq!(
-            group_pages(store, &key, groups(scoped.clone(), selector.clone(), 1)).await,
-            expected_groups
-        );
+        let mut group_request = groups(scoped.clone(), selector.clone(), 1);
+        let group_page = store
+            .item_selection_groups(&key, &group_request)
+            .await
+            .unwrap();
+        assert_eq!(group_page.entries, expected_groups);
+        assert_eq!(group_page.version, version);
+        assert!(!group_page.has_more);
+        assert!(group_page.through.len() <= 4096);
+        if !group_page.entries.is_empty() {
+            assert_ne!(group_page.through, group_request.after);
+        }
+        group_request.after = group_page.through;
+        let terminal = store
+            .item_selection_groups(&key, &group_request)
+            .await
+            .unwrap();
+        assert!(terminal.entries.is_empty());
+        assert_eq!(terminal.version, version);
+        assert!(!terminal.has_more);
+        assert_eq!(terminal.through, group_request.after);
         let lookup = store
             .item_selection_group_lookup(
                 &key,

@@ -27,8 +27,7 @@ fn select(
     let mut first = Query::select();
     first
         .from(input.table_as(QueryTable::Item, "related_start"))
-        .and_where(col("related_start", "app_id").eq(&key.app_id))
-        .and_where(col("related_start", "workspace_id").eq(&key.workspace_id))
+        .cond_where(input.scope(key, "related_start"))
         .and_where(col("related_start", "item_id").eq(col("u", "unit_id")))
         .and_where(col("related_start", "alive").eq(true));
     let (target, edge) = plan::follow(input, &mut first, key, "related_start", steps, "related")?;
@@ -43,8 +42,7 @@ fn select(
             JoinType::LeftJoin,
             input.table_as(QueryTable::Edge, "chosen"),
             Cond::all()
-                .add(col("chosen", "app_id").eq(&key.app_id))
-                .add(col("chosen", "workspace_id").eq(&key.workspace_id))
+                .add(input.scope(key, "chosen"))
                 .add(col("chosen", "edge_id").eq(Expr::from(first))),
         )
         .expr_as(col("chosen", "edge_id"), Alias::new("related_edge_id"));
@@ -56,8 +54,7 @@ fn select(
         JoinType::LeftJoin,
         input.table_as(QueryTable::Item, "target"),
         Cond::all()
-            .add(col("target", "app_id").eq(&key.app_id))
-            .add(col("target", "workspace_id").eq(&key.workspace_id))
+            .add(input.scope(key, "target"))
             .add(col("target", "item_id").eq(col("chosen", endpoint)))
             .add(col("target", "alive").eq(true)),
     );
@@ -114,13 +111,16 @@ impl Store {
             let rows = db!(tx.query_all(&select))?;
             let mut by_unit = BTreeMap::new();
             for row in rows {
-                let edge_id: Option<String> = row.try_get("", "related_edge_id")?;
+                let edge_id = row
+                    .try_get::<Option<Vec<u8>>>("", "related_edge_id")?
+                    .map(|bytes| physical_keys::uuid_string(&bytes))
+                    .transpose()?;
                 let target = if edge_id.is_some() {
                     Some(queries::summary(&row)?)
                 } else {
                     None
                 };
-                let unit_id: String = row.try_get("", "unit_id")?;
+                let unit_id = physical_keys::uuid_result(&row, "", "unit_id")?;
                 by_unit.insert(
                     unit_id.clone(),
                     ItemFirstRelated {

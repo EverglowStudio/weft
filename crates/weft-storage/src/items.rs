@@ -13,6 +13,7 @@ mod mutation;
 mod ordering;
 mod organization_types;
 mod persistence;
+pub(crate) mod physical_keys;
 mod projection;
 mod properties;
 mod property_read_types;

@@ -1,14 +1,4 @@
-# Native graph mount catalog (FSKit host integration candidate)
-
-The schema-5 incarnation and Move-identity baseline was published as Weft
-`8c99b688451b20ee3859ab8764fb66a0557d90ff`, with 60 catalog contracts and strict
-Clippy passing centrally. This source-only delta adds exact content-obsolete
-callback rejection for the later graph04/05 failures. Eight new contracts
-(68 distinct total) have **not** been built or run by this worker. The original
-60 remain, with one necessary assertion changed from generic Conflict to the
-precise same-incarnation rejection; its reversal, old-reader and timeout checks
-are unchanged. Historical freezes and reports remain unchanged. Module evidence
-does not replace the pending production mounted verification.
+# Native graph mount catalog
 
 The generic metadata graph uses catalog schema 8. It projects File Items and
 Metadata Items carrying `weft:directory`, through `weft:directory_entry` edges,

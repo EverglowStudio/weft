@@ -22,7 +22,7 @@ fn owner_query(
     key: &ItemSpaceKey,
     ids: &BTreeSet<&str>,
     edge: bool,
-) -> SelectStatement {
+) -> ItemResult<SelectStatement> {
     let (table, id) = if edge {
         (QueryTable::Edge, "edge_id")
     } else {
@@ -34,9 +34,14 @@ fn owner_query(
         .column((Alias::new("o"), Alias::new("alive")))
         .column((Alias::new("o"), Alias::new("properties")))
         .from(input.table_as(table, "o"))
-        .and_where(col("o", "app_id").eq(&key.app_id))
-        .and_where(col("o", "workspace_id").eq(&key.workspace_id))
-        .and_where(col("o", id).is_in(ids.iter().copied()));
+        .cond_where(input.scope(key, "o"))
+        .and_where(
+            col("o", id).is_in(
+                ids.iter()
+                    .map(|id| physical_keys::uuid_bytes(id))
+                    .collect::<ItemResult<Vec<_>>>()?,
+            ),
+        );
     if edge {
         // Endpoint rows contribute only visibility; their properties are never read.
         for (alias, endpoint) in [("p", "parent_id"), ("c", "child_id")] {
@@ -44,14 +49,13 @@ fn owner_query(
                 JoinType::InnerJoin,
                 input.table_as(QueryTable::Item, alias),
                 Cond::all()
-                    .add(col(alias, "app_id").eq(col("o", "app_id")))
-                    .add(col(alias, "workspace_id").eq(col("o", "workspace_id")))
+                    .add(physical_keys::same_space(alias, "o"))
                     .add(col(alias, "item_id").eq(col("o", endpoint)))
                     .add(col(alias, "alive").eq(true)),
             );
         }
     }
-    query
+    Ok(query)
 }
 
 async fn read_owners(
@@ -65,7 +69,7 @@ async fn read_owners(
     if ids.is_empty() {
         return Ok(());
     }
-    let rows = db!(tx.query_all(&owner_query(input, key, ids, edge)))?;
+    let rows = db!(tx.query_all(&owner_query(input, key, ids, edge)?))?;
     if rows.len() != ids.len() {
         return Err(ItemError::NotFound);
     }
@@ -73,7 +77,7 @@ async fn read_owners(
         if !row.try_get::<bool>("", "alive")? {
             return Err(ItemError::NotFound);
         }
-        let id: String = row.try_get("", "owner_id")?;
+        let id = physical_keys::uuid_result(&row, "", "owner_id")?;
         let raw: String = row.try_get("", "properties")?;
         if raw.len() > MAX_ITEM_PROPERTIES_BYTES {
             return Err(ItemError::Schema);

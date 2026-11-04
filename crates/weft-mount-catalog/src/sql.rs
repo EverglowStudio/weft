@@ -1,7 +1,8 @@
 use crate::{CatalogError, CatalogResult, Entry, EntryKind, FileId, OccurrenceId, entities::*};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, Set,
-    sea_query::{Alias, Expr, ExprTrait},
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait, QueryFilter,
+    QueryResult, Set,
+    sea_query::{Alias, BinOper, Expr, ExprTrait, Func, Query},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use weft_storage::items::{ItemFile, ItemSpaceKey};
@@ -245,4 +246,70 @@ pub(crate) async fn save(
 
 pub(crate) fn col(table: &str, column: &str) -> Expr {
     Expr::col((Alias::new(table), Alias::new(column)))
+}
+
+/// SQL11 projection IDs are local to the platform Store; catalog facts keep UUID text.
+pub(crate) fn item_space(key: &ItemSpaceKey) -> Expr {
+    Expr::SubQuery(
+        None,
+        Box::new(
+            Query::select()
+                .column(Alias::new("space_id"))
+                .from(Alias::new("weft_item_space_key"))
+                .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
+                .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
+                .to_owned()
+                .into(),
+        ),
+    )
+}
+
+pub(crate) fn item_name(space: Expr, name: &str) -> Expr {
+    Expr::SubQuery(
+        None,
+        Box::new(
+            Query::select()
+                .column(Alias::new("name_id"))
+                .from(Alias::new("weft_item_name"))
+                .and_where(Expr::col(Alias::new("space_id")).eq(space))
+                .and_where(Expr::col(Alias::new("name")).eq(name))
+                .to_owned()
+                .into(),
+        ),
+    )
+}
+
+pub(crate) fn uuid_bytes(value: &str) -> CatalogResult<Vec<u8>> {
+    uuid(value)?;
+    Ok(uuid::Uuid::parse_str(value)
+        .map_err(|_| CatalogError::Invalid)?
+        .as_bytes()
+        .to_vec())
+}
+
+pub(crate) fn uuid_result(row: &QueryResult, column: &str) -> CatalogResult<String> {
+    uuid::Uuid::from_slice(&row.try_get::<Vec<u8>>("", column)?)
+        .map(|id| id.to_string())
+        .map_err(|_| CatalogError::Schema)
+}
+
+pub(crate) fn uuid_text(backend: DbBackend, bytes: Expr) -> Expr {
+    let hex: Expr = if backend == DbBackend::Postgres {
+        Func::cust(Alias::new("encode"))
+            .args([bytes, Expr::val("hex")])
+            .into()
+    } else {
+        Func::lower(Func::cust(Alias::new("hex")).arg(bytes)).into()
+    };
+    let part = |start: i32, len: i32| -> Expr {
+        Func::cust(Alias::new("substr"))
+            .args([hex.clone(), start.into(), len.into()])
+            .into()
+    };
+    [(9, 4), (13, 4), (17, 4), (21, 12)]
+        .into_iter()
+        .fold(part(1, 8), |text, (start, len)| {
+            text.binary(BinOper::Custom("||"), "-")
+                .binary(BinOper::Custom("||"), part(start, len))
+        })
 }

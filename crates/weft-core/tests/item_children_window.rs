@@ -452,11 +452,29 @@ async fn http_missing_fields_invalid_inputs_and_storage_failures_keep_typed_code
                         Query::update()
                             .table(Alias::new("weft_item"))
                             .value(Alias::new("file_size"), Expr::val(-1_i64))
-                            .and_where(Expr::col(Alias::new("app_id")).eq(space().app_id))
                             .and_where(
-                                Expr::col(Alias::new("workspace_id")).eq(space().workspace_id),
+                                Expr::col(Alias::new("space_id")).eq(Expr::SubQuery(
+                                    None,
+                                    Box::new(
+                                        Query::select()
+                                            .column(Alias::new("space_id"))
+                                            .from(Alias::new("weft_item_space_key"))
+                                            .and_where(
+                                                Expr::col(Alias::new("app_id")).eq(space().app_id),
+                                            )
+                                            .and_where(
+                                                Expr::col(Alias::new("workspace_id"))
+                                                    .eq(space().workspace_id),
+                                            )
+                                            .to_owned()
+                                            .into(),
+                                    ),
+                                )),
                             )
-                            .and_where(Expr::col(Alias::new("item_id")).eq(item)),
+                            .and_where(
+                                Expr::col(Alias::new("item_id"))
+                                    .eq(uuid::Uuid::parse_str(&item).unwrap().as_bytes().to_vec()),
+                            ),
                     )
                     .await
                     .map_err(|_| ConnectError::internal("test projection injection failed"))?;

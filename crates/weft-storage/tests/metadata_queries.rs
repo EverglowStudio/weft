@@ -323,13 +323,20 @@ async fn scalar_contract(store: &Store) {
     );
     for name in ["empty_object", "empty_array"] {
         let select = Query::select()
-            .column(Alias::new("property_name"))
+            .expr_as(
+                item_support::physical::column("weft_item_presence", "property_name"),
+                Alias::new("property_name"),
+            )
             .from(Alias::new("weft_item_presence"))
-            .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
-            .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
-            .and_where(Expr::col(Alias::new("owner_kind")).eq("item"))
-            .and_where(Expr::col(Alias::new("owner_id")).eq(&item.summary.id))
-            .and_where(Expr::col(Alias::new("property_name")).eq(name))
+            .and_where(item_support::physical::scope(&key))
+            .and_where(item_support::physical::owner(
+                &key,
+                "item",
+                &item.summary.id,
+            ))
+            .and_where(
+                item_support::physical::column("weft_item_presence", "property_name").eq(name),
+            )
             .to_owned();
         let rows = store.connection().query_all(&select).await.unwrap();
         assert_eq!(rows.len(), 1);
@@ -339,10 +346,9 @@ async fn scalar_contract(store: &Store) {
         );
     }
     let markers = Query::select()
-        .column(Alias::new("owner_id"))
+        .column(Alias::new("owner_key"))
         .from(Alias::new("weft_item_property"))
-        .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
-        .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
+        .and_where(item_support::physical::scope(&key))
         .and_where(Expr::col(Alias::new("value_kind")).is_in(["object", "array"]))
         .to_owned();
     assert!(
@@ -360,10 +366,12 @@ async fn scalar_contract(store: &Store) {
         let select = Query::select()
             .columns(["value_key", "value_data"].map(Alias::new))
             .from(Alias::new("weft_item_property"))
-            .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
-            .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
-            .and_where(Expr::col(Alias::new("owner_id")).eq(owner))
-            .and_where(Expr::col(Alias::new("path")).eq(serde_json::to_string(&[path]).unwrap()))
+            .and_where(item_support::physical::scope(&key))
+            .and_where(item_support::physical::owner(&key, "item", owner))
+            .and_where(
+                item_support::physical::column("weft_item_property", "path")
+                    .eq(serde_json::to_string(&[path]).unwrap()),
+            )
             .and_where(Expr::col(Alias::new("value_kind")).eq(kind))
             .to_owned();
         let rows = store.connection().query_all(&select).await.unwrap();
@@ -931,11 +939,13 @@ async fn index_rows(store: &Store, key: &ItemSpaceKey) -> Vec<Vec<SqlValue>> {
         let mut select = Query::select();
         select
             .from(Alias::new(table))
-            .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
-            .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id));
+            .and_where(item_support::physical::scope(key));
         for column in &columns {
             select
-                .column(Alias::new(*column))
+                .expr_as(
+                    item_support::physical::column(table, column),
+                    Alias::new(*column),
+                )
                 .order_by(Alias::new(*column), Order::Asc);
         }
         for row in store.connection().query_all(&select).await.unwrap() {
@@ -943,9 +953,17 @@ async fn index_rows(store: &Store, key: &ItemSpaceKey) -> Vec<Vec<SqlValue>> {
             values.extend(columns.iter().map(|column| {
                 if matches!(
                     *column,
-                    "entry_id" | "path_key" | "value_key" | "value_hash" | "value_data"
+                    "owner_id"
+                        | "target_id"
+                        | "entry_id"
+                        | "path_key"
+                        | "value_key"
+                        | "value_hash"
+                        | "value_data"
                 ) {
                     SqlValue::from(row.try_get::<Vec<u8>>("", column).unwrap())
+                } else if *column == "owner_kind" {
+                    SqlValue::from(row.try_get::<i64>("", column).unwrap())
                 } else {
                     SqlValue::from(row.try_get::<String>("", column).unwrap())
                 }
@@ -991,6 +1009,32 @@ async fn projection_contract(store: &Store) {
         .unwrap();
     let item_id = &created.created_items["item"];
     let edge_id = &created.created_edges["edge"];
+    let mut original = query(ItemQueryScope::Children {
+        parent: created.created_items["parent"].clone(),
+        relation: "test:link".into(),
+    });
+    let original_filter = ItemFilter {
+        types: vec!["test:old".into()],
+        properties: vec![property(
+            &["tags"],
+            ItemPropertyOperator::Eq,
+            ItemScalar::String("old".into()),
+        )],
+    };
+    *query_filter(&mut original) = original_filter.clone();
+    *query_edge_filter(&mut original) = original_filter;
+    let retained = store
+        .item_retain_current(&key, "property-owner-projection")
+        .await
+        .unwrap();
+    assert_eq!(retained.version, ItemReadVersion::from(&created.state));
+    let retained_point = ItemReadPoint::Retained(retained.clone());
+    let original_page = store
+        .item_query_at(&key, &retained_point, &original, "", 10)
+        .await
+        .unwrap();
+    assert_eq!(original_page.entries.len(), 1);
+    assert_eq!(original_page.entries[0].item.id, *item_id);
     store
         .item_mutate(
             &key,
@@ -1008,7 +1052,8 @@ async fn projection_contract(store: &Store) {
                 ItemMutation::SetProperty {
                     item: ItemRef::Id(item_id.clone()),
                     key: "tags".into(),
-                    value: Some(json!(["new"])),
+                    // Distinct values share the same owner, path, and scalar family.
+                    value: Some(json!(["new", "also-new"])),
                 },
                 ItemMutation::RemoveEdgeType {
                     edge_id: edge_id.clone(),
@@ -1054,6 +1099,77 @@ async fn projection_contract(store: &Store) {
     };
     *query_filter(&mut current) = filter.clone();
     *query_edge_filter(&mut current) = filter;
+    assert_titles(store, &key, &current, &["item"]).await;
+    let mut item_only = current.clone();
+    *query_edge_filter(&mut item_only) = ItemFilter::default();
+    query_filter(&mut item_only).properties[0].value = ItemScalar::String("also-new".into());
+    let mut edge_only = current.clone();
+    *query_filter(&mut edge_only) = ItemFilter::default();
+    assert_titles(store, &key, &item_only, &["item"]).await;
+    store
+        .item_mutate(
+            &key,
+            "remove-item-property",
+            None,
+            &[ItemMutation::SetProperty {
+                item: ItemRef::Id(item_id.clone()),
+                key: "tags".into(),
+                value: None,
+            }],
+        )
+        .await
+        .unwrap();
+    assert_titles(store, &key, &item_only, &[]).await;
+    assert_titles(store, &key, &edge_only, &["item"]).await;
+    store
+        .item_mutate(
+            &key,
+            "restore-item-remove-edge-property",
+            None,
+            &[
+                ItemMutation::SetProperty {
+                    item: ItemRef::Id(item_id.clone()),
+                    key: "tags".into(),
+                    value: Some(json!(["new", "also-new"])),
+                },
+                ItemMutation::EditEdgeProperties {
+                    edge_id: edge_id.clone(),
+                    mutations: vec![ItemPropertyMutation::MapDelete {
+                        path: vec![],
+                        key: "tags".into(),
+                    }],
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    assert_titles(store, &key, &item_only, &["item"]).await;
+    assert_titles(store, &key, &edge_only, &[]).await;
+    assert_titles(store, &key, &current, &[]).await;
+    assert_eq!(
+        store
+            .item_query_at(&key, &retained_point, &original, "", 10)
+            .await
+            .unwrap(),
+        original_page
+    );
+    store.item_release_retained(&retained).await.unwrap();
+    store
+        .item_mutate(
+            &key,
+            "restore-edge-property",
+            None,
+            &[ItemMutation::EditEdgeProperties {
+                edge_id: edge_id.clone(),
+                mutations: vec![ItemPropertyMutation::MapSet {
+                    path: vec![],
+                    key: "tags".into(),
+                    value: ItemPropertyValue::Json(json!(["new"])),
+                }],
+            }],
+        )
+        .await
+        .unwrap();
     assert_titles(store, &key, &current, &["item"]).await;
     let before = index_rows(store, &key).await;
     store.item_rebuild(&key).await.unwrap();
@@ -1139,8 +1255,7 @@ async fn dto_only_contract(store: &Store) {
         let update = Query::update()
             .table(Alias::new(table))
             .value(Alias::new(column), value)
-            .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
-            .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
+            .and_where(item_support::physical::namespace(table, &key))
             .to_owned();
         store.connection().execute(&update).await.unwrap();
     }
@@ -1286,20 +1401,17 @@ async fn long_property_contract(store: &Store) {
         created.created_edges["matching"]
     );
     let select = Query::select()
-        .columns(
-            [
-                "entry_id",
-                "path",
-                "path_key",
-                "value_key",
-                "value_hash",
-                "value_data",
-            ]
-            .map(Alias::new),
+        .columns(["entry_id", "value_key", "value_hash", "value_data"].map(Alias::new))
+        .expr_as(
+            item_support::physical::column("weft_item_property", "path"),
+            Alias::new("path"),
+        )
+        .expr_as(
+            item_support::physical::column("weft_item_property", "path_key"),
+            Alias::new("path_key"),
         )
         .from(Alias::new("weft_item_property"))
-        .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
-        .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
+        .and_where(item_support::physical::scope(&key))
         .and_where(Expr::col(Alias::new("value_kind")).eq("string"))
         .to_owned();
     let rows = store.connection().query_all(&select).await.unwrap();
@@ -1629,6 +1741,12 @@ async fn candidate_query_contract(store: &Store) {
     };
     let mut typed_roots = typed.clone();
     typed_roots.scope = roots.scope.clone();
+    // Default Type pages retain the Item UUID stream. Equality and integer
+    // upper candidates may sort UUIDs after a local-key JOIN only once the
+    // same-snapshot admission has proved at most 4096 owners. This fixture's
+    // entire population fits that bound; the existing bounded_reach and
+    // integer_upper contracts retain the 4096/4097 overflow result proofs.
+    assert!(created.created_items.len() <= 4096);
     for (query, expected, driver) in [
         (
             &equality,
@@ -1636,23 +1754,15 @@ async fn candidate_query_contract(store: &Store) {
             Some("weft_item_property_lookup"),
         ),
         (&unique, vec![4], Some("weft_item_property_lookup")),
-        (
-            &typed,
-            vec![0, 2, 4, 6, 8, 10],
-            Some("weft_item_type_lookup"),
-        ),
+        (&typed, vec![0, 2, 4, 6, 8, 10], None),
         (
             &range,
             vec![0, 2, 4, 6, 8, 10],
-            Some("weft_item_type_lookup"),
+            Some("weft_item_time_order"),
         ),
         (&untyped_range, (0..12).collect(), None),
         (&roots, vec![2, 6, 8], Some("weft_item_property_lookup")),
-        (
-            &typed_roots,
-            vec![0, 2, 6, 8, 10],
-            Some("weft_item_type_lookup"),
-        ),
+        (&typed_roots, vec![0, 2, 6, 8, 10], None),
     ] {
         let mut expected: Vec<_> = expected
             .into_iter()
@@ -1666,6 +1776,32 @@ async fn candidate_query_contract(store: &Store) {
             .collect();
         assert_eq!(actual, expected);
         let first = store.item_query(&key, query, "", 1).await.unwrap();
+        assert_eq!(first.entries[0].item.id, expected[0]);
+        let cursor: Value = serde_json::from_str(&first.through).unwrap();
+        assert_eq!(cursor["version"], 5);
+        assert_eq!(cursor["id"], expected[0]);
+        assert_eq!(cursor["keys"], json!([{"kind": "id"}]));
+        // A local-key point lookup hides the residual UUID bound in SQLite's
+        // plan text. Prove the public boundary and complete suffix directly;
+        // the one-row all_pages check above still verifies every intervening page.
+        let rest = store
+            .item_query(&key, query, &first.through, 128)
+            .await
+            .unwrap();
+        assert_eq!(
+            rest.entries
+                .iter()
+                .map(|entry| entry.item.id.clone())
+                .collect::<Vec<_>>(),
+            expected[1..]
+        );
+        assert!(!rest.has_more);
+        let final_cursor: Value = serde_json::from_str(&rest.through).unwrap();
+        assert_eq!(final_cursor["version"], 5);
+        assert_eq!(final_cursor["id"], expected.last().unwrap().as_str());
+        assert_eq!(final_cursor["keys"], json!([{"kind": "id"}]));
+        let mut inspected = query.clone();
+        let required_types = query_filter(&mut inspected).types.len();
         for after in ["", first.through.as_str()] {
             let plan = store
                 .item_query_explain(&key, query, after, 1)
@@ -1675,37 +1811,153 @@ async fn candidate_query_contract(store: &Store) {
             if store.connection().get_database_backend() != DbBackend::Sqlite {
                 continue;
             }
+            let bounded_range = driver == Some("weft_item_time_order");
             assert!(
-                !plan.iter().any(|line| line.contains("MATERIALIZE")
-                    || line.contains("LIST SUBQUERY")
-                    || line.contains("USE TEMP B-TREE")),
+                !plan.iter().any(|line| {
+                    (line.contains("MATERIALIZE")
+                        && !(bounded_range && line == "MATERIALIZE integer_upper_candidates"))
+                        || line.contains("LIST SUBQUERY")
+                        || (line.contains("USE TEMP B-TREE")
+                            && !(driver.is_some() && line == "USE TEMP B-TREE FOR ORDER BY"))
+                }),
                 "{plan:?}"
             );
-            if let Some(index) = driver {
+            if bounded_range {
+                // The bounded Time probe precedes the complete Type overflow branch.
+                // Its 4097-owner limit and sentinel are covered by the shared range contract.
+                assert_eq!(
+                    plan.iter()
+                        .filter(|line| *line == "MATERIALIZE integer_upper_candidates")
+                        .count(),
+                    1,
+                    "{plan:?}"
+                );
+                assert!(
+                    plan.iter().any(|line| {
+                        line.contains("SEARCH range_type ")
+                            && line.contains("weft_item_type_lookup")
+                            && line.contains("space_id=?")
+                            && line.contains("type_id=?")
+                            && line.contains("owner_kind=?")
+                    }),
+                    "{plan:?}"
+                );
+            }
+            let item_position = if let Some(index) = driver {
                 let driver_position = plan
                     .iter()
                     .position(|line| line.contains("SEARCH candidate ") && line.contains(index))
                     .unwrap_or_else(|| panic!("missing candidate index: {plan:?}"));
+                for bound in ["space_id=?", "path_id=?", "owner_kind=?"] {
+                    assert!(
+                        plan[driver_position].contains(bound),
+                        "missing {bound}: {plan:?}"
+                    );
+                }
+                if !bounded_range {
+                    for bound in ["value_kind=?", "value_hash=?"] {
+                        assert!(
+                            plan[driver_position].contains(bound),
+                            "missing {bound}: {plan:?}"
+                        );
+                    }
+                } else {
+                    assert!(plan[driver_position].contains("time_key<?"), "{plan:?}");
+                }
                 let item_position = plan
                     .iter()
-                    .position(|line| line.contains("SEARCH i ") && line.contains("item_id=?"))
-                    .unwrap_or_else(|| panic!("missing Item key lookup: {plan:?}"));
+                    .position(|line| line.contains("SEARCH i USING INTEGER PRIMARY KEY (rowid=?)"))
+                    .unwrap_or_else(|| panic!("missing Item local-key point lookup: {plan:?}"));
                 assert!(driver_position < item_position, "{plan:?}");
-                if !after.is_empty() {
-                    assert!(plan[driver_position].contains("owner_id>?"), "{plan:?}");
+                let sorts: Vec<_> = plan
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, line)| *line == "USE TEMP B-TREE FOR ORDER BY")
+                    .map(|(position, _)| position)
+                    .collect();
+                if bounded_range {
+                    // Keep the existing compound range's ORDER BY allowance;
+                    // do not prescribe how SQLite arranges its UNION branches.
+                    assert!(
+                        !sorts.is_empty(),
+                        "bounded range must order UUIDs: {plan:?}"
+                    );
+                } else {
+                    assert_eq!(
+                        sorts.len(),
+                        1,
+                        "one final bounded equality UUID sort: {plan:?}"
+                    );
                 }
-            }
-            for line in plan.iter().filter(|line| line.contains("SEARCH ft ")) {
                 assert!(
-                    line.contains("owner_kind=?")
-                        && line.contains("owner_id=?")
+                    sorts.iter().all(|position| item_position < *position),
+                    "UUID sorting must follow Item lookup: {plan:?}"
+                );
+                item_position
+            } else {
+                assert!(
+                    !plan.iter().any(|line| line.contains(" candidate ")),
+                    "{plan:?}"
+                );
+                let item_position = plan
+                    .iter()
+                    .position(|line| {
+                        line.contains("SEARCH i ") && line.contains("weft_item_visible")
+                    })
+                    .unwrap_or_else(|| panic!("missing Item UUID stream: {plan:?}"));
+                for bound in ["space_id=?", "alive=?"] {
+                    assert!(
+                        plan[item_position].contains(bound),
+                        "missing {bound}: {plan:?}"
+                    );
+                }
+                if !after.is_empty() {
+                    assert!(
+                        plan[item_position].contains("item_id>?"),
+                        "UUID continuation: {plan:?}"
+                    );
+                }
+                item_position
+            };
+            assert!(
+                !plan.iter().any(|line| {
+                    ["owner_key>?", "owner_key>=?", "owner_key<?", "owner_key<=?"]
+                        .iter()
+                        .any(|bound| line.contains(bound))
+                }),
+                "a local key must never define the UUID cursor: {plan:?}"
+            );
+            let type_probes: Vec<_> = plan
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| line.contains("SEARCH ft "))
+                .collect();
+            assert!(
+                type_probes.len() >= required_types,
+                "all Type leaves need owner probes: {plan:?}"
+            );
+            for (position, line) in type_probes {
+                assert!(
+                    item_position < position,
+                    "Item identity must precede its Type probe: {plan:?}"
+                );
+                assert!(
+                    line.contains("sqlite_autoindex_weft_item_type_1")
+                        && line.contains("space_id=?")
+                        && line.contains("owner_kind=?")
+                        && line.contains("owner_key=?")
                         && line.contains("type_id=?"),
                     "type probe must bind the complete owner and type: {plan:?}"
                 );
             }
             for line in plan.iter().filter(|line| line.contains("SEARCH fp ")) {
                 assert!(
-                    line.contains("owner_kind=?") && line.contains("owner_id=?"),
+                    line.contains("owner_key=?")
+                        && (line.contains("owner_kind=?")
+                            || (line.contains("weft_item_property_item_owner_path")
+                                && line.contains("space_id=?")
+                                && line.contains("path_id=?")
+                                && line.contains("value_kind=?"))),
                     "{plan:?}"
                 );
                 assert!(!line.contains("weft_item_property_reference"), "{plan:?}");

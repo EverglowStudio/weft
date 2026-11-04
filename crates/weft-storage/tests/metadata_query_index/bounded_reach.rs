@@ -30,10 +30,9 @@ fn assert_property_driver(plan: &[String], expected: bool) {
     }
     let candidate = sqlite_plan_position(plan, "SEARCH", "candidate", "bounded equality");
     for bound in [
-        "app_id=?",
-        "workspace_id=?",
+        "space_id=?",
         "owner_kind=?",
-        "path_key=?",
+        "path_id=?",
         "value_kind=?",
         "value_hash=?",
     ] {
@@ -48,12 +47,12 @@ fn assert_property_driver(plan: &[String], expected: bool) {
     );
     let item = sqlite_plan_position(plan, "SEARCH", "i", "bounded equality");
     assert!(candidate < item, "{plan:#?}");
-    for bound in ["app_id=?", "workspace_id=?", "item_id=?"] {
-        assert!(
-            plan[item].contains(bound),
-            "missing Item point bound {bound}: {plan:#?}"
-        );
-    }
+    // The EAV candidate now carries the local INTEGER PRIMARY KEY. The
+    // public result/cursor checks below still compare the complete UUID order.
+    assert!(
+        plan[item].contains("USING INTEGER PRIMARY KEY (rowid=?)"),
+        "missing Item local-key point lookup: {plan:#?}"
+    );
 }
 
 fn assert_reversed(plan: &[String], direction: ItemRelationDirection) {

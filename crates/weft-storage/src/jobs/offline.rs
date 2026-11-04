@@ -5,7 +5,11 @@ use super::{
     types::{decode, validate_text},
     *,
 };
-use crate::{StoreError, repository::db};
+use crate::{
+    StoreError,
+    items::{ItemSpaceKey, physical_keys},
+    repository::db,
+};
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
     sea_query::{Alias, Expr, ExprTrait, Query},
@@ -313,9 +317,16 @@ async fn item_reference(
     let query = Query::select()
         .expr(Expr::val(1))
         .from(Alias::new(table))
-        .and_where(Expr::col(Alias::new("app_id")).eq(&scope.app_id))
-        .and_where(Expr::col(Alias::new("workspace_id")).eq(&scope.workspace_id))
-        .and_where(Expr::col(Alias::new(column)).eq(id))
+        .and_where(
+            Expr::col(Alias::new("space_id")).eq(physical_keys::space_expr(&ItemSpaceKey {
+                app_id: scope.app_id.clone(),
+                workspace_id: scope.workspace_id.clone(),
+            })),
+        )
+        .and_where(
+            Expr::col(Alias::new(column))
+                .eq(physical_keys::uuid_bytes(id).map_err(|_| JobError::Schema)?),
+        )
         .limit(1)
         .to_owned();
     if db!(connection.query_one(&query))?.is_none() {

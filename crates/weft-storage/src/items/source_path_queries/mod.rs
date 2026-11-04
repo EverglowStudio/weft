@@ -7,7 +7,7 @@ mod validate;
 
 use super::{
     crdt, date_queries, graph_index, graph_queries, queries,
-    query_source::{QuerySource, QueryTable},
+    query_source::{OwnerRef, QuerySource, QueryTable},
     selection_queries::{plan, validate as selection_validate},
     *,
 };
@@ -54,7 +54,7 @@ async fn prepare(
     let context = queries::read_point_binding(
         point,
         &(
-            "source_children_v1",
+            "source_children_v2",
             &request.scope,
             &request.source_steps,
             &request.namespace_relation,

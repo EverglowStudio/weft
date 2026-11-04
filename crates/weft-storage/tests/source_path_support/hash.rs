@@ -343,11 +343,10 @@ async fn force_collisions(store: &Store, f: &Fixture) {
             Alias::new("value_hash"),
             blake3::hash(COLLISION.as_bytes()).as_bytes().to_vec(),
         )
-        .and_where(Expr::col(Alias::new("app_id")).eq(&f.key.app_id))
-        .and_where(Expr::col(Alias::new("workspace_id")).eq(&f.key.workspace_id))
-        .and_where(Expr::col(Alias::new("owner_kind")).eq("item"))
+        .and_where(crate::physical::scope(&f.key))
+        .and_where(Expr::col(Alias::new("owner_kind")).eq(crate::physical::owner_kind("item")))
         .and_where(
-            Expr::col(Alias::new("path"))
+            crate::physical::column("weft_item_property", "path")
                 .eq(serde_json::to_string(&["directory_components"]).unwrap()),
         )
         .and_where(Expr::col(Alias::new("value_kind")).eq("string"))

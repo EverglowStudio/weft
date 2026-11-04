@@ -2,6 +2,121 @@ use super::support::*;
 use serde_json::json;
 use weft_storage::{Store, items::*};
 
+pub async fn shuffle_pages(store: &Store) {
+    use md5::{Digest, Md5};
+
+    let fixture = graph(store, "shuffle").await;
+    let key = &fixture.key;
+    let input = store.item_retain_current(key, "shuffle").await.unwrap();
+    let sibling = store
+        .item_retain_existing(&input, "shuffle-sibling")
+        .await
+        .unwrap();
+    let point = ItemReadPoint::Retained(input.clone());
+    let other = ItemReadPoint::Retained(sibling.clone());
+    let base = query("work");
+    let original = store.item_query(key, &base, "", 128).await.unwrap().entries;
+    assert_eq!(original.len(), 3);
+    let sort = |entries: &mut [ItemEntry], seed: u64| {
+        entries.sort_by(|a, b| {
+            // The original public ASCII preimage, independent of the SQLite UDF.
+            let digest = |id: &str| Md5::digest(format!("weft-item-shuffle-v1:{seed:016x}:{id}"));
+            digest(&a.item.id)
+                .cmp(&digest(&b.item.id))
+                .then_with(|| a.item.id.cmp(&b.item.id))
+        });
+    };
+    let mut saved = Vec::new();
+    for seed in [0, u64::MAX] {
+        let query = ItemQuery {
+            order: vec![ItemQueryOrder::Shuffle { seed }],
+            ..base.clone()
+        };
+        let mut expected = original.clone();
+        sort(&mut expected, seed);
+        let current = store.item_query(key, &query, "", 1).await.unwrap();
+        let first = store
+            .item_query_at(key, &point, &query, "", 1)
+            .await
+            .unwrap();
+        assert_eq!(first.entries, expected[..1]);
+        assert_eq!(current.entries, first.entries);
+        assert!(first.has_more && current.has_more);
+        let rest = store
+            .item_query_at(key, &point, &query, &first.through, 128)
+            .await
+            .unwrap();
+        assert_eq!(rest.entries, expected[1..]);
+        assert!(!rest.has_more);
+        let current_rest = store
+            .item_query(key, &query, &current.through, 128)
+            .await
+            .unwrap();
+        assert_eq!(current_rest.entries, rest.entries);
+        assert!(!current_rest.has_more);
+        for wrong_point in [&other, &ItemReadPoint::Current] {
+            assert_eq!(
+                store
+                    .item_query_at(key, wrong_point, &query, &first.through, 1)
+                    .await,
+                Err(ItemError::InvalidPage)
+            );
+        }
+        let changed_seed = ItemQuery {
+            order: vec![ItemQueryOrder::Shuffle { seed: seed ^ 1 }],
+            ..query.clone()
+        };
+        assert_eq!(
+            store
+                .item_query_at(key, &point, &changed_seed, &first.through, 1)
+                .await,
+            Err(ItemError::InvalidPage)
+        );
+        saved.push((seed, query, first, rest));
+    }
+
+    // Exercise the same retained cursor after the source advances into history.
+    change_graph(store, &fixture).await;
+    let current = store.item_query(key, &base, "", 128).await.unwrap().entries;
+    assert_eq!(current.len(), 2);
+    for (seed, query, first, rest) in saved {
+        assert_eq!(
+            store
+                .item_query_at(key, &point, &query, "", 1)
+                .await
+                .unwrap(),
+            first
+        );
+        assert_eq!(
+            store
+                .item_query_at(key, &point, &query, &first.through, 128)
+                .await
+                .unwrap(),
+            rest
+        );
+        let end = store
+            .item_query_at(key, &point, &query, &rest.through, 1)
+            .await
+            .unwrap();
+        assert!(end.entries.is_empty());
+        assert!(!end.has_more);
+        assert_eq!(end.through, rest.through);
+        let mut expected = current.clone();
+        sort(&mut expected, seed);
+        let first = store.item_query(key, &query, "", 1).await.unwrap();
+        assert_eq!(first.entries, expected[..1]);
+        assert!(first.has_more);
+        let rest = store
+            .item_query(key, &query, &first.through, 128)
+            .await
+            .unwrap();
+        assert_eq!(rest.entries, expected[1..]);
+        assert!(!rest.has_more);
+    }
+    store.item_release_retained(&input).await.unwrap();
+    store.item_release_retained(&sibling).await.unwrap();
+}
+
 pub async fn unvisited_members(store: &Store) {
     let fixture = graph(store, "unvisited").await;
     let key = &fixture.key;

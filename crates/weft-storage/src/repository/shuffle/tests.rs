@@ -36,13 +36,15 @@ fn hex(bytes: &[u8]) -> String {
 #[test]
 fn shuffle_key_matches_ascii_md5_vectors_including_full_u64_seeds() {
     for (seed, id, expected) in VECTORS {
+        let id = uuid::Uuid::parse_str(id).unwrap();
         assert_eq!(hex(&key(seed.as_bytes(), id.as_bytes()).unwrap()), expected);
     }
 }
 
 #[test]
-fn shuffle_key_rejects_noncanonical_inputs() {
+fn shuffle_key_rejects_noncanonical_seeds_and_invalid_uuid_lengths() {
     let (seed, id, _) = VECTORS[4];
+    let id = uuid::Uuid::parse_str(id).unwrap();
     for invalid in [
         "",
         "0",
@@ -54,19 +56,10 @@ fn shuffle_key_rejects_noncanonical_inputs() {
     ] {
         assert!(key(invalid.as_bytes(), id.as_bytes()).is_none());
     }
-    for invalid in [
-        "",
-        "01234567-89AB-CDEF-0123-456789ABCDEF",
-        "0123456789abcdef0123456789abcdef",
-        "{01234567-89ab-cdef-0123-456789abcdef}",
-        "urn:uuid:01234567-89ab-cdef-0123-456789abcdef",
-        "01234567-89ab-cdef-0123-456789abcdeg",
-        "01234567-89ab-cdef-0123-456789abcde\0",
-    ] {
-        assert!(key(seed.as_bytes(), invalid.as_bytes()).is_none());
+    for length in [0, 1, 15, 17, 36] {
+        assert!(key(seed.as_bytes(), &vec![0xff; length]).is_none());
     }
     assert!(key(&[0xff; 16], id.as_bytes()).is_none());
-    assert!(key(seed.as_bytes(), &[0xff; 36]).is_none());
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -78,9 +71,10 @@ mod native {
 
     async fn assert_vectors(connection: &mut SqliteConnection) {
         for (seed, id, expected) in VECTORS {
+            let id = uuid::Uuid::parse_str(id).unwrap();
             let result: Vec<u8> = sqlx::query_scalar("SELECT weft_item_shuffle(?, ?)")
                 .bind(seed)
-                .bind(id)
+                .bind(id.as_bytes().as_slice())
                 .fetch_one(&mut *connection)
                 .await
                 .unwrap();
@@ -116,13 +110,14 @@ mod native {
             let flags = metadata.get::<i32, _>("flags");
             assert_ne!(flags & libsqlite3_sys::SQLITE_DETERMINISTIC, 0);
             assert_ne!(flags & libsqlite3_sys::SQLITE_INNOCUOUS, 0);
+            let id = uuid::Uuid::parse_str(VECTORS[0].1).unwrap();
             let row = sqlx::query(
                 "SELECT typeof(weft_item_shuffle(?, ?)), length(weft_item_shuffle(?, ?))",
             )
             .bind(VECTORS[0].0)
-            .bind(VECTORS[0].1)
+            .bind(id.as_bytes().as_slice())
             .bind(VECTORS[0].0)
-            .bind(VECTORS[0].1)
+            .bind(id.as_bytes().as_slice())
             .fetch_one(&mut **connection)
             .await
             .unwrap();
@@ -139,7 +134,7 @@ mod native {
     }
 
     #[tokio::test]
-    async fn shuffle_rejects_sql_types_and_invalid_text_without_poisoning_the_connection() {
+    async fn shuffle_rejects_sql_types_and_invalid_inputs_without_poisoning_the_connection() {
         let store = Store::connect("sqlite::memory:", true).await.unwrap();
         let mut connection = store
             .connection
@@ -147,6 +142,7 @@ mod native {
             .acquire()
             .await
             .unwrap();
+        let id = uuid::Uuid::parse_str(VECTORS[0].1).unwrap();
         for (invalid_seed_sql, invalid_id_sql) in [
             (
                 "SELECT weft_item_shuffle(NULL, ?)",
@@ -162,44 +158,62 @@ mod native {
             ),
             (
                 "SELECT weft_item_shuffle(x'30303030303030303030303030303030', ?)",
-                "SELECT weft_item_shuffle(?, x'30303030303030303030303030303030')",
+                "SELECT weft_item_shuffle(?, '0000000000000000')",
             ),
             (
                 "SELECT weft_item_shuffle(CAST(x'ffffffffffffffffffffffffffffffff' AS TEXT), ?)",
                 "SELECT weft_item_shuffle(?, CAST(x'ffffffffffffffffffffffffffffffff' AS TEXT))",
             ),
         ] {
-            for (sql, valid) in [
-                (invalid_seed_sql, VECTORS[0].1),
-                (invalid_id_sql, VECTORS[0].0),
-            ] {
-                let error = sqlx::query_scalar::<_, Vec<u8>>(sql)
-                    .bind(valid)
-                    .fetch_one(&mut *connection)
-                    .await
-                    .unwrap_err();
+            for (sql, invalid_seed) in [(invalid_seed_sql, true), (invalid_id_sql, false)] {
+                let query = sqlx::query_scalar::<_, Vec<u8>>(sql);
+                let query = if invalid_seed {
+                    query.bind(id.as_bytes().as_slice())
+                } else {
+                    query.bind(VECTORS[0].0)
+                };
+                let error = query.fetch_one(&mut *connection).await.unwrap_err();
                 assert_eq!(
                     error.as_database_error().unwrap().code().as_deref(),
                     Some("20")
                 );
             }
         }
-        for (seed, id) in [
-            ("", VECTORS[0].1),
-            ("000000000000000\0", VECTORS[0].1),
-            ("FFFFFFFFFFFFFFFF", VECTORS[0].1),
-            (VECTORS[0].0, "01234567-89AB-CDEF-0123-456789ABCDEF"),
-            (VECTORS[0].0, "00000000-0000-0000-0000-00000000000\0"),
-        ] {
-            assert!(
-                sqlx::query_scalar::<_, Vec<u8>>("SELECT weft_item_shuffle(?, ?)")
-                    .bind(seed)
-                    .bind(id)
-                    .fetch_one(&mut *connection)
-                    .await
-                    .is_err()
+        for seed in ["", "000000000000000\0", "FFFFFFFFFFFFFFFF"] {
+            let error = sqlx::query_scalar::<_, Vec<u8>>("SELECT weft_item_shuffle(?, ?)")
+                .bind(seed)
+                .bind(id.as_bytes().as_slice())
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.as_database_error().unwrap().code().as_deref(),
+                Some("20")
             );
         }
+        for length in [0, 1, 15, 17, 36] {
+            let error = sqlx::query_scalar::<_, Vec<u8>>("SELECT weft_item_shuffle(?, ?)")
+                .bind(VECTORS[0].0)
+                .bind(vec![0xff_u8; length])
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.as_database_error().unwrap().code().as_deref(),
+                Some("20")
+            );
+        }
+        // The new SQLite input contract does not accept the former TEXT UUID.
+        let error = sqlx::query_scalar::<_, Vec<u8>>("SELECT weft_item_shuffle(?, ?)")
+            .bind(VECTORS[0].0)
+            .bind(VECTORS[0].1)
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.as_database_error().unwrap().code().as_deref(),
+            Some("20")
+        );
         assert_vectors(&mut connection).await;
         connection.close().await.unwrap();
         store.close().await.unwrap();
@@ -222,6 +236,7 @@ mod native {
                 .acquire()
                 .await
                 .unwrap();
+            assert_sqlite_settings(&mut connection).await;
             assert_vectors(&mut connection).await;
             connection.close().await.unwrap();
             // Store uses a one-connection pool; this query must use a fresh handle.
@@ -231,9 +246,23 @@ mod native {
                 .acquire()
                 .await
                 .unwrap();
+            assert_sqlite_settings(&mut replacement).await;
             assert_vectors(&mut replacement).await;
             replacement.close().await.unwrap();
             store.close().await.unwrap();
         }
+    }
+
+    async fn assert_sqlite_settings(connection: &mut sqlx::SqliteConnection) {
+        let cache: i64 = sqlx::query_scalar("PRAGMA cache_size")
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap();
+        assert_eq!(cache, -32768);
+        let foreign_keys: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap();
+        assert_eq!(foreign_keys, 1);
     }
 }

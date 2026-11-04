@@ -1,5 +1,6 @@
 //! Compile the bounded typed tree into SeaQuery conditions; no runtime evaluator.
 use super::*;
+use sea_orm::sea_query::UnionType;
 use std::collections::BTreeSet;
 
 fn group(all: bool, values: impl IntoIterator<Item = Cond>) -> Cond {
@@ -56,6 +57,7 @@ pub(super) fn required_local(
 pub(super) fn edge(
     input: &QuerySource,
     value: &ItemEdgePredicate,
+    key: &ItemSpaceKey,
     owner: &str,
 ) -> ItemResult<Cond> {
     Ok(match value {
@@ -63,14 +65,19 @@ pub(super) fn edge(
             matches!(value, ItemEdgePredicate::And { .. }),
             predicates
                 .iter()
-                .map(|p| edge(input, p, owner))
+                .map(|p| edge(input, p, key, owner))
                 .collect::<ItemResult<Vec<_>>>()?,
         ),
-        ItemEdgePredicate::Not { predicate } => edge(input, predicate, owner)?.not(),
-        ItemEdgePredicate::Filter { filter } => filters::condition(input, filter, "edge", owner)?,
-        ItemEdgePredicate::PropertyState { property, state } => {
-            Cond::all().add(filters::presence(input, property, *state, "edge", owner))
+        ItemEdgePredicate::Not { predicate } => edge(input, predicate, key, owner)?.not(),
+        ItemEdgePredicate::Filter { filter } => {
+            filters::condition(input, filter, key, &OwnerRef::edge(owner))?
         }
+        ItemEdgePredicate::PropertyState { property, state } => Cond::all().add(filters::presence(
+            input,
+            property,
+            *state,
+            &OwnerRef::edge(owner),
+        )),
     })
 }
 
@@ -135,44 +142,93 @@ pub(super) fn item(
             if candidate == Some(filter) {
                 Cond::all().add(Expr::val(true))
             } else {
-                filters::condition(input, filter, "item", owner)?
+                filters::condition(input, filter, key, &OwnerRef::item(owner))?
             }
         }
         ItemPredicate::Ids { ids } => Cond::all().add(if ids.is_empty() {
             Expr::val(false)
         } else {
-            col(owner, "item_id").is_in(ids.clone())
+            col(owner, "item_id").is_in(
+                ids.iter()
+                    .map(|id| physical_keys::uuid_bytes(id))
+                    .collect::<ItemResult<Vec<_>>>()?,
+            )
         }),
-        ItemPredicate::PropertyState { property, state } => {
-            Cond::all().add(filters::presence(input, property, *state, "item", owner))
-        }
+        ItemPredicate::PropertyState { property, state } => Cond::all().add(filters::presence(
+            input,
+            property,
+            *state,
+            &OwnerRef::item(owner),
+        )),
         ItemPredicate::Scope { scope } => {
             Cond::all().add(relations::membership(input, key, scope, owner, depth)?)
         }
         ItemPredicate::ScopeEdge { predicate } => edge(
             input,
             predicate,
+            key,
             selected_edge.ok_or(ItemError::InvalidPage)?,
         )?,
         ItemPredicate::Relation { filter } => {
             if filter.targets.is_empty() {
                 Cond::all().add(Expr::val(filter.mode != ItemRelationMatch::Any))
             } else {
-                let (mut query, alias, _, target) =
-                    relations::evidence(input, owner, depth, &filter.relation, filter.direction);
-                query
-                    .and_where(target.clone().is_in(filter.targets.clone()))
-                    .cond_where(edge(input, &filter.edge_predicate, &alias)?);
+                let (mut query, alias, _, target) = relations::evidence(
+                    input,
+                    key,
+                    owner,
+                    depth,
+                    &filter.relation,
+                    filter.direction,
+                );
+                let targets = filter
+                    .targets
+                    .iter()
+                    .map(|id| physical_keys::uuid_bytes(id))
+                    .collect::<ItemResult<Vec<_>>>()?;
                 if filter.mode == ItemRelationMatch::All {
-                    query.expr(target.count_distinct());
+                    // Each normalized target needs one complete live witness.
+                    // Bind targets once and compile the edge predicate once;
+                    // parallel qualifying edges do not need to be counted.
+                    let requested_alias = format!("requested_targets{depth}");
+                    let mut requested = Query::select();
+                    for (index, target) in targets.into_iter().enumerate() {
+                        let row = Query::select()
+                            .expr_as(Expr::val(target), Alias::new("target_id"))
+                            .to_owned();
+                        if index == 0 {
+                            requested = row;
+                        } else {
+                            requested.union(UnionType::All, row);
+                        }
+                    }
+                    let (_, target_column) = relations::endpoints(filter.direction);
+                    query
+                        .expr(Expr::Constant(1.into()))
+                        // Fix both raw endpoints for the adjacency index while
+                        // retaining evidence's coalesce fence and live Item join.
+                        .and_where(
+                            col(&alias, target_column).eq(col(&requested_alias, "target_id")),
+                        )
+                        .cond_where(edge(input, &filter.edge_predicate, key, &alias)?);
+                    let missing = Query::select()
+                        .expr(Expr::Constant(1.into()))
+                        .from_subquery(requested, Alias::new(&requested_alias))
+                        .and_where(Expr::exists(query).not())
+                        .to_owned();
+                    Cond::all().add(Expr::exists(missing).not())
                 } else {
-                    query.expr(Expr::val(1));
+                    query
+                        .and_where(target.is_in(targets))
+                        .cond_where(edge(input, &filter.edge_predicate, key, &alias)?)
+                        .expr(Expr::val(1));
+                    let exists = Expr::exists(query);
+                    Cond::all().add(if filter.mode == ItemRelationMatch::Any {
+                        exists
+                    } else {
+                        exists.not()
+                    })
                 }
-                Cond::all().add(match filter.mode {
-                    ItemRelationMatch::Any => Expr::exists(query),
-                    ItemRelationMatch::None => Expr::exists(query).not(),
-                    ItemRelationMatch::All => Expr::from(query).eq(filter.targets.len() as i64),
-                })
             }
         }
         ItemPredicate::Exists {
@@ -182,10 +238,10 @@ pub(super) fn item(
             target_predicate,
         } => {
             let (mut query, alias, node, _) =
-                relations::evidence(input, owner, depth, relation, *direction);
+                relations::evidence(input, key, owner, depth, relation, *direction);
             query
                 .expr(Expr::val(1))
-                .cond_where(edge(input, edge_predicate, &alias)?)
+                .cond_where(edge(input, edge_predicate, key, &alias)?)
                 .cond_where(item(
                     input,
                     target_predicate,
@@ -249,6 +305,164 @@ pub(in crate::items) fn indexes<'a>(
 }
 
 #[cfg(test)]
+mod relation_all_tests {
+    use super::*;
+    use sea_orm::sea_query::Value;
+
+    fn key() -> ItemSpaceKey {
+        ItemSpaceKey {
+            app_id: "relation-all".into(),
+            workspace_id: "builder".into(),
+        }
+    }
+
+    fn normalized(filter: ItemRelationFilter) -> ItemQuery {
+        ItemQuery {
+            scope: ItemQueryScope::All,
+            predicate: filter.into(),
+            order: vec![],
+        }
+        .normalized()
+        .unwrap()
+    }
+
+    fn select(query: &ItemQuery) -> SelectStatement {
+        let input = QuerySource::current();
+        Query::select()
+            .expr(Expr::Constant(1.into()))
+            .from(input.table_as(QueryTable::Item, "i"))
+            .cond_where(item(&input, &query.predicate, &key(), "i", None, 0, None).unwrap())
+            .to_owned()
+    }
+
+    #[test]
+    fn all_witness_builder_preserves_bindings_and_endpoint_fences() {
+        for direction in [
+            ItemRelationDirection::Outgoing,
+            ItemRelationDirection::Incoming,
+        ] {
+            let targets: Vec<_> = (1..=2)
+                .map(|index| format!("00000000-0000-4000-8000-{index:012x}"))
+                .collect();
+            let filter = ItemRelationFilter {
+                relation: "tagged".into(),
+                direction,
+                targets: vec![targets[1].clone(), targets[0].clone(), targets[1].clone()],
+                mode: ItemRelationMatch::All,
+                edge_predicate: ItemFilter {
+                    types: vec!["assertion".into()],
+                    properties: ["left", "right"]
+                        .into_iter()
+                        .map(|name| ItemPropertyFilter {
+                            path: vec![name.into()],
+                            operator: ItemPropertyOperator::Eq,
+                            value: ItemScalar::Bool(true),
+                        })
+                        .collect(),
+                }
+                .into(),
+            };
+            let all = normalized(filter.clone());
+            let ItemPredicate::Relation { filter: canonical } = &all.predicate else {
+                unreachable!()
+            };
+            assert_eq!(canonical.targets, targets);
+            let all = select(&all);
+            let any = select(&normalized(ItemRelationFilter {
+                mode: ItemRelationMatch::Any,
+                ..filter
+            }));
+            let (source, target) = relations::endpoints(direction);
+            for backend in [DbBackend::Sqlite, DbBackend::Postgres] {
+                require_bindings(backend, &all).unwrap();
+                let ((sql, values), (_, any_values)) = match backend {
+                    DbBackend::Sqlite => {
+                        (all.build(SqliteQueryBuilder), any.build(SqliteQueryBuilder))
+                    }
+                    DbBackend::Postgres => (
+                        all.build(PostgresQueryBuilder),
+                        any.build(PostgresQueryBuilder),
+                    ),
+                    _ => unreachable!(),
+                };
+                assert!(!sql.contains("COUNT("), "{sql}");
+                assert!(!sql.contains("DISTINCT"), "{sql}");
+                assert_eq!(sql.matches("NOT EXISTS(").count(), 2, "{sql}");
+                assert_eq!(sql.matches("UNION ALL").count(), 1, "{sql}");
+                assert_eq!(sql.matches(" AS \"re\"").count(), 1, "{sql}");
+                assert!(
+                    sql.contains(&format!("\"re\".\"{source}\" = \"i\".\"item_id\"")),
+                    "{sql}"
+                );
+                assert!(
+                    sql.contains(&format!(
+                        "\"re\".\"{target}\" = \"requested_targets0\".\"target_id\""
+                    )),
+                    "{sql}"
+                );
+                assert!(
+                    sql.contains(&format!(
+                        "\"rt\".\"item_id\" = COALESCE(\"re\".\"{target}\", \"re\".\"{target}\")"
+                    )),
+                    "{sql}"
+                );
+                for alias in ["re", "rt"] {
+                    assert!(sql.contains(&format!("\"{alias}\".\"alive\" = ")), "{sql}");
+                }
+                for target in &targets {
+                    let bytes = Value::from(physical_keys::uuid_bytes(target).unwrap());
+                    assert_eq!(values.0.iter().filter(|value| **value == bytes).count(), 1);
+                }
+                // Any uses the same evidence and property binds, plus its
+                // SELECT 1 parameter. All's two projections are literals.
+                let mut expected = any_values.0;
+                assert_eq!(expected.remove(0), Value::from(1));
+                assert_eq!(values.0.len(), expected.len());
+                for value in values.0 {
+                    let position = expected.iter().position(|other| *other == value).unwrap();
+                    expected.remove(position);
+                }
+                assert!(expected.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn all_witness_empty_and_maximum_targets_keep_existing_budgets() {
+        for count in [0, 128] {
+            let targets: Vec<_> = (0..count)
+                .map(|index| format!("00000000-0000-4000-8000-{index:012x}"))
+                .collect();
+            let query = select(&normalized(ItemRelationFilter {
+                relation: "tagged".into(),
+                direction: ItemRelationDirection::Outgoing,
+                targets: targets.clone(),
+                mode: ItemRelationMatch::All,
+                edge_predicate: ItemEdgePredicate::default(),
+            }));
+            for backend in [DbBackend::Sqlite, DbBackend::Postgres] {
+                require_bindings(backend, &query).unwrap();
+                let (sql, values) = match backend {
+                    DbBackend::Sqlite => query.build(SqliteQueryBuilder),
+                    DbBackend::Postgres => query.build(PostgresQueryBuilder),
+                    _ => unreachable!(),
+                };
+                if count == 0 {
+                    assert_eq!(values.0, vec![Value::from(true)]);
+                    assert!(!sql.contains("EXISTS"), "{sql}");
+                } else {
+                    assert_eq!(sql.matches("UNION ALL").count(), count - 1, "{sql}");
+                    for target in &targets {
+                        let bytes = Value::from(physical_keys::uuid_bytes(target).unwrap());
+                        assert_eq!(values.0.iter().filter(|value| **value == bytes).count(), 1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod guard_tests {
     use super::*;
 
@@ -271,7 +485,7 @@ mod guard_tests {
         let residual: ItemPredicate = ItemRelationFilter {
             relation: "residual-relation".into(),
             direction: ItemRelationDirection::Outgoing,
-            targets: vec!["target".into()],
+            targets: vec!["00000000-0000-4000-8000-000000000001".into()],
             mode: ItemRelationMatch::None,
             edge_predicate: ItemEdgePredicate::default(),
         }

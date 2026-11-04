@@ -6,20 +6,36 @@ use super::*;
 pub(super) struct Position {
     unit_id: String,
     edge_id: String,
-    keys: Vec<Option<String>>,
+    keys: Vec<SortKey>,
 }
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum SortKey {
+    Title { bytes: String },
+    Integer { value: Option<i64> },
+}
+
 impl Position {
     pub fn row(row: &QueryResult, order: &[ItemAssertionOrder]) -> ItemResult<Self> {
-        let keys = (0..order.len())
-            .map(|index| {
-                Ok(row
-                    .try_get::<Option<Vec<u8>>>("", &format!("assertion_sort_{index}"))?
-                    .map(|b| hex(&b)))
+        let keys = order
+            .iter()
+            .enumerate()
+            .map(|(index, order)| {
+                let column = format!("assertion_sort_{index}");
+                Ok(match order {
+                    ItemAssertionOrder::Title { .. } => SortKey::Title {
+                        bytes: hex(&row.try_get::<Vec<u8>>("", &column)?),
+                    },
+                    ItemAssertionOrder::EdgeInteger { .. } => SortKey::Integer {
+                        value: row.try_get::<Option<i64>>("", &column)?,
+                    },
+                })
             })
             .collect::<ItemResult<Vec<_>>>()?;
         Ok(Self {
-            unit_id: row.try_get("", "unit_id")?,
-            edge_id: row.try_get("", "edge_edge_id")?,
+            unit_id: physical_keys::uuid_result(row, "", "unit_id")?,
+            edge_id: physical_keys::uuid_result(row, "", "edge_edge_id")?,
             keys,
         })
     }
@@ -32,22 +48,13 @@ impl Position {
         }
         for (key, order) in self.keys.iter().zip(order) {
             match (key, order) {
-                (Some(value), ItemAssertionOrder::EdgeInteger { .. }) => {
-                    let value = unhex(value)?;
-                    if value.len() != 17
-                        || value[0] != b'0'
-                        || !matches!(groups::scalar("integer", &value)?, ItemScalar::Integer(_))
-                    {
-                        return Err(ItemError::InvalidPage);
-                    }
-                }
-                (Some(value), ItemAssertionOrder::Title { .. }) => {
-                    let bytes = unhex(value)?;
+                (SortKey::Integer { .. }, ItemAssertionOrder::EdgeInteger { .. }) => {}
+                (SortKey::Title { bytes }, ItemAssertionOrder::Title { .. }) => {
+                    let bytes = unhex(bytes)?;
                     let text = std::str::from_utf8(&bytes).map_err(|_| ItemError::InvalidPage)?;
                     crdt::validate_text(text, MAX_ITEM_TITLE_BYTES)
                         .map_err(|_| ItemError::InvalidPage)?;
                 }
-                (None, ItemAssertionOrder::EdgeInteger { .. }) => {}
                 _ => return Err(ItemError::InvalidPage),
             }
         }
@@ -91,8 +98,10 @@ pub(super) fn select(
     if let Some(identity) = &request.identity {
         crdt::node_id(&identity.unit_id).map_err(|_| ItemError::InvalidPage)?;
         crdt::node_id(&identity.edge_id).map_err(|_| ItemError::InvalidPage)?;
-        ids.and_where(col("u", "unit_id").eq(&identity.unit_id))
-            .and_where(col("u", "assertion_edge_id").eq(&identity.edge_id));
+        ids.and_where(col("u", "unit_id").eq(physical_keys::uuid_bytes(&identity.unit_id)?))
+            .and_where(
+                col("u", "assertion_edge_id").eq(physical_keys::uuid_bytes(&identity.edge_id)?),
+            );
     }
     let mut with = plan.with.clone();
     with.cte(plan::cte("selection_assertions", ids));
@@ -106,8 +115,7 @@ pub(super) fn select(
         JoinType::InnerJoin,
         input.table_as(QueryTable::Edge, "e"),
         Cond::all()
-            .add(col("e", "app_id").eq(&key.app_id))
-            .add(col("e", "workspace_id").eq(&key.workspace_id))
+            .add(input.scope(key, "e"))
             .add(col("e", "edge_id").eq(col("a", "edge_id")))
             .add(col("e", "alive").eq(true)),
     );
@@ -116,7 +124,6 @@ pub(super) fn select(
         "edge_id",
         "parent_id",
         "child_id",
-        "relation",
         "types",
         "name",
         "position",
@@ -124,6 +131,10 @@ pub(super) fn select(
     ] {
         select.expr_as(col("e", column), Alias::new(format!("edge_{column}")));
     }
+    select.expr_as(
+        physical_keys::name_value(col("e", "relation_id")),
+        Alias::new("edge_relation"),
+    );
     let mut prefix = Cond::all();
     let mut resume = Cond::any();
     for (index, order) in request.order.iter().enumerate() {
@@ -132,21 +143,14 @@ pub(super) fn select(
             ItemAssertionOrder::EdgeInteger { path, direction } => {
                 let alias = format!("assertion_order_{index}");
                 // The shared integer projection stores the earliest exact signed
-                // i64 at each owner/path; its bytes preserve 1 < 2 < 10.
+                // i64 at each owner/path, bound and compared as a native integer.
                 select.join(
                     JoinType::LeftJoin,
                     input.table_as(QueryTable::Time, &alias),
-                    Cond::all()
-                        .add(col(&alias, "app_id").eq(&key.app_id))
-                        .add(col(&alias, "workspace_id").eq(&key.workspace_id))
-                        .add(col(&alias, "owner_kind").eq("edge"))
-                        .add(col(&alias, "owner_id").eq(col("e", "edge_id")))
-                        .add(col(&alias, "path_key").eq(graph_index::path_key(path)?))
-                        .add(
-                            col(&alias, "path")
-                                .eq(serde_json::to_string(path)
-                                    .map_err(|_| ItemError::InvalidPage)?),
-                        ),
+                    input.owner_match(&alias, &OwnerRef::edge("e")).add(
+                        col(&alias, "path_id")
+                            .eq(physical_keys::path_expr(input.space(key), path)?),
+                    ),
                 );
                 (col(&alias, "time_key"), *direction, true)
             }
@@ -163,16 +167,19 @@ pub(super) fn select(
             .expr_as(sort.clone(), Alias::new(format!("assertion_sort_{index}")))
             .order_by_expr(sort.clone(), direction_sql(direction));
         if let Some(after) = after {
-            match &after.keys[index] {
-                Some(bytes) => {
-                    let bytes = unhex(bytes)?;
+            let saved = match &after.keys[index] {
+                SortKey::Title { bytes } => Some(Expr::val(unhex(bytes)?)),
+                SortKey::Integer { value } => value.map(Expr::val),
+            };
+            match saved {
+                Some(value) => {
                     let mut later =
-                        Cond::any().add(compare(sort.clone(), Expr::val(bytes.clone()), direction));
+                        Cond::any().add(compare(sort.clone(), value.clone(), direction));
                     if nullable {
                         later = later.add(sort.clone().is_null());
                     }
                     resume = resume.add(prefix.clone().add(later));
-                    prefix = prefix.add(sort.eq(bytes));
+                    prefix = prefix.add(sort.eq(value));
                 }
                 None => {
                     prefix = prefix.add(sort.is_null());
@@ -188,11 +195,19 @@ pub(super) fn select(
         select.cond_where(
             resume.add(
                 prefix.add(
-                    Cond::any().add(col("a", "unit_id").gt(&after.unit_id)).add(
-                        Cond::all()
-                            .add(col("a", "unit_id").eq(&after.unit_id))
-                            .add(col("a", "edge_id").gt(&after.edge_id)),
-                    ),
+                    Cond::any()
+                        .add(col("a", "unit_id").gt(physical_keys::uuid_bytes(&after.unit_id)?))
+                        .add(
+                            Cond::all()
+                                .add(
+                                    col("a", "unit_id")
+                                        .eq(physical_keys::uuid_bytes(&after.unit_id)?),
+                                )
+                                .add(
+                                    col("a", "edge_id")
+                                        .gt(physical_keys::uuid_bytes(&after.edge_id)?),
+                                ),
+                        ),
                 ),
             ),
         );

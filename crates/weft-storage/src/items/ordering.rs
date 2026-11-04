@@ -15,8 +15,8 @@ const POSITION_GAP_BYTES: usize = 2;
 
 #[derive(FromQueryResult)]
 struct Entry {
-    edge_id: String,
-    parent_id: String,
+    edge_id: Vec<u8>,
+    parent_id: Vec<u8>,
     doc_id: String,
     native_id: String,
     position: Vec<u8>,
@@ -29,19 +29,23 @@ fn visible(
     parent: Option<&str>,
     relation: &str,
     exclude: &str,
-) -> SelectStatement {
+) -> ItemResult<SelectStatement> {
     let mut q = Query::select();
     for c in ["edge_id", "parent_id", "doc_id", "native_id", "position"] {
         q.column((Alias::new("e"), Alias::new(c)));
     }
     q.from_as(Alias::new("weft_item_edge"), Alias::new("e"))
-        .and_where(col("e", "app_id").eq(&key.app_id))
-        .and_where(col("e", "workspace_id").eq(&key.workspace_id))
-        .and_where(col("e", "edge_id").ne(exclude))
+        .cond_where(physical_keys::scope(key, "e"))
         .and_where(col("e", "alive").eq(true))
-        .and_where(col("e", "relation").eq(relation));
+        .and_where(col("e", "relation_id").eq(physical_keys::name_expr(
+            physical_keys::space_expr(key),
+            relation,
+        )));
+    if !exclude.is_empty() {
+        q.and_where(col("e", "edge_id").ne(physical_keys::uuid_bytes(exclude)?));
+    }
     if let Some(parent) = parent {
-        q.and_where(col("e", "parent_id").eq(parent));
+        q.and_where(col("e", "parent_id").eq(physical_keys::uuid_bytes(parent)?));
     }
     for (alias, endpoint) in [("p", "parent_id"), ("c", "child_id")] {
         q.join_as(
@@ -49,18 +53,17 @@ fn visible(
             Alias::new("weft_item"),
             Alias::new(alias),
             Cond::all()
-                .add(col(alias, "app_id").eq(col("e", "app_id")))
-                .add(col(alias, "workspace_id").eq(col("e", "workspace_id")))
+                .add(physical_keys::same_space(alias, "e"))
                 .add(col(alias, "item_id").eq(col("e", endpoint))),
         )
         .and_where(col(alias, "alive").eq(true));
     }
-    q
+    Ok(q)
 }
 fn ordered(q: &mut SelectStatement, asc: bool) {
     let o = if asc { Order::Asc } else { Order::Desc };
     q.order_by((Alias::new("e"), Alias::new("position")), o.clone())
-        .order_by((Alias::new("e"), Alias::new("edge_sort")), o);
+        .order_by((Alias::new("e"), Alias::new("edge_id")), o);
 }
 async fn neighbor(
     tx: &DatabaseTransaction,
@@ -71,18 +74,18 @@ async fn neighbor(
     bound: Option<&Entry>,
     asc: bool,
 ) -> ItemResult<Option<Entry>> {
-    let mut q = visible(key, Some(parent), relation, exclude);
+    let mut q = visible(key, Some(parent), relation, exclude)?;
     if let Some(b) = bound {
-        let id = crdt::edge_sort(crdt::edge_id(&b.edge_id)?);
+        let id = b.edge_id.clone();
         let (p, i) = if asc {
             (
                 col("e", "position").gt(b.position.clone()),
-                col("e", "edge_sort").gt(id),
+                col("e", "edge_id").gt(id),
             )
         } else {
             (
                 col("e", "position").lt(b.position.clone()),
-                col("e", "edge_sort").lt(id),
+                col("e", "edge_id").lt(id),
             )
         };
         q.cond_where(
@@ -229,13 +232,13 @@ impl Store {
                 if edge_id == moved {
                     return Err(ItemError::InvalidMutation);
                 }
-                let mut q = visible(key, None, relation, moved);
-                q.and_where(col("e", "edge_id").eq(edge_id));
+                let mut q = visible(key, None, relation, moved)?;
+                q.and_where(col("e", "edge_id").eq(physical_keys::uuid_bytes(edge_id)?));
                 let anchor = Entry::from_query_result(
                     &db!(tx.query_one(&q))?.ok_or(ItemError::NotFound)?,
                     "",
                 )?;
-                if anchor.parent_id != parent {
+                if anchor.parent_id != physical_keys::uuid_bytes(parent)? {
                     return Err(ItemError::InvalidMutation);
                 }
                 let before = matches!(order, ItemOrderTarget::Before { .. });
@@ -271,7 +274,7 @@ impl Store {
         if lower.position != upper.position {
             return Err(ItemError::InvalidMutation);
         }
-        let mut q = visible(key, Some(parent), relation, moved);
+        let mut q = visible(key, Some(parent), relation, moved)?;
         q.and_where(col("e", "position").eq(lower.position.clone()));
         ordered(&mut q, true);
         q.limit(MAX_ITEM_TIE_REPAIR as u64 + 1);
@@ -283,7 +286,7 @@ impl Store {
             .iter()
             .map(|r| Entry::from_query_result(r, ""))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut next = visible(key, Some(parent), relation, moved);
+        let mut next = visible(key, Some(parent), relation, moved)?;
         next.and_where(col("e", "position").gt(lower.position.clone()));
         ordered(&mut next, true);
         next.limit(1);

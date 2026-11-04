@@ -29,9 +29,6 @@ pub(super) fn node_id(s: &str) -> ItemResult<uuid::Uuid> {
 pub(super) fn edge_id(s: &str) -> ItemResult<uuid::Uuid> {
     node_id(s)
 }
-pub(super) fn edge_sort(id: uuid::Uuid) -> Vec<u8> {
-    id.as_bytes().to_vec()
-}
 pub(super) fn native_node(s: &str) -> ItemResult<GraphNodeId> {
     GraphNodeId::try_from(s).map_err(|_| ItemError::Schema)
 }

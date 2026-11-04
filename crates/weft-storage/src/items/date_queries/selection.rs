@@ -1,10 +1,12 @@
 //! Admission and SQL relations: eligible -> units -> constraints -> browse dates.
 use super::*;
-use sea_orm::sea_query::{Func, OrderedStatement, OverStatement, WindowStatement};
+use sea_orm::sea_query::{Func, OverStatement, WindowStatement};
 use std::collections::BTreeSet;
 
 // Only this relation has completed membership, ordering and the page limit.
 const MEMBER_PAGE: &str = "date_member_page";
+// A single already-admitted outer Item, used only for local date membership.
+const LOCAL_UNIT: &str = "date_local_unit";
 
 #[derive(Clone)]
 pub(super) struct Selection {
@@ -274,12 +276,182 @@ impl Selection {
         select.with_cte(self.with.clone()).to_owned()
     }
 
+    fn unit_field(&self) -> Option<&DateField> {
+        if !matches!(self.unit_key, UnitKey::Item)
+            || !matches!(self.value.unit, DateUnitSelector::Identity)
+            || !self.value.constraints.is_empty()
+            || !self.source_groups.is_empty()
+            || self.calendar_filter.is_some()
+        {
+            return None;
+        }
+        match self.value.fields.as_slice() {
+            [field]
+                if matches!(field.source, DateSourceSelector::Unit)
+                    && field.instant_path.is_some() != field.civil_path.is_some() =>
+            {
+                Some(field)
+            }
+            _ => None,
+        }
+    }
+
+    /// Limit only driver admission. Overflow restores the complete eligible
+    /// relation, and both arms still need the original local date predicate.
+    pub fn bounded_unit_candidates(
+        &self,
+        input: &QuerySource,
+        key: &ItemSpaceKey,
+        filter: &DateMemberFilter,
+    ) -> ItemResult<Option<SelectStatement>> {
+        let Some(field) = self.unit_field() else {
+            return Ok(None);
+        };
+        if !matches!(
+            filter,
+            DateMemberFilter::Group {
+                key: DateGroupKey::Day { .. }
+            } | DateMemberFilter::CalendarRange { .. }
+        ) {
+            return Ok(None);
+        }
+        let bounds = sql::calendar_bounds(&self.calendar, filter)?;
+        let (path, intervals) = if let Some(path) = &field.instant_path {
+            (path, bounds.instants)
+        } else {
+            (
+                field.civil_path.as_ref().ok_or(ItemError::InvalidPage)?,
+                vec![(bounds.start_day, bounds.end_day)],
+            )
+        };
+        let mut range = Cond::any();
+        if intervals.is_empty() {
+            range = range.add(Expr::Constant(false.into()));
+        }
+        for (lo, hi) in intervals {
+            range = range.add(
+                Cond::all()
+                    .add(col("date_time", "time_key").gte(lo))
+                    .add(col("date_time", "time_key").lt(hi)),
+            );
+        }
+        // The native Time key is unique per owner at this one path, including
+        // Retained inputs. Repeated JSON values cannot consume extra slots.
+        let limited = Query::select()
+            .expr_as(col("date_time", "owner_key"), Alias::new("unit_key"))
+            .from(input.table_as(QueryTable::Time, "date_time"))
+            .cond_where(input.scope(key, "date_time"))
+            .and_where(col("date_time", "owner_kind").eq(OwnerKind::Item.as_i64()))
+            .and_where(
+                col("date_time", "path_id").eq(physical_keys::path_expr(input.space(key), path)?),
+            )
+            .cond_where(range)
+            .limit(4097)
+            .to_owned();
+        let name = "date_time_candidates";
+        let overflow = Query::select()
+            .expr(Expr::Constant(1.into()))
+            .from(Alias::new(name))
+            .offset(4096)
+            .limit(1)
+            .to_owned();
+        let mut chosen = Query::select();
+        chosen
+            .expr_as(col("i", "item_id"), Alias::new("unit_id"))
+            .expr_as(col("i", "local_id"), Alias::new("unit_key"))
+            .from_as(Alias::new(name), Alias::new("dc"))
+            .cross_join(input.table_as(QueryTable::Item, "i"))
+            .cond_where(input.scope(key, "i"))
+            .and_where(col("i", "alive").eq(true))
+            .and_where(col("i", "local_id").eq(col("dc", "unit_key")))
+            .and_where(Expr::exists(overflow.clone()).eq(Expr::Constant(false.into())))
+            .cond_where(graph_queries::date_item_predicate(
+                input,
+                &ItemPredicate::Scope {
+                    scope: self.value.query.scope.clone(),
+                },
+                key,
+                "i",
+            )?)
+            .cond_where(graph_queries::date_item_predicate(
+                input,
+                &self.value.query.predicate,
+                key,
+                "i",
+            )?);
+        // A broad date range must not replace a sparse Type/equality driver
+        // with a scan of every Time owner. Reuse its full original builder.
+        let mut eligible = graph_queries::eligible_item_select(input, key, &self.value.query)?;
+        eligible
+            .clear_selects()
+            .expr_as(col("i", "item_id"), Alias::new("unit_id"))
+            .expr_as(col("i", "local_id"), Alias::new("unit_key"))
+            .and_where(Expr::exists(overflow).eq(Expr::Constant(true.into())));
+        Ok(Some(
+            chosen
+                .union(UnionType::All, eligible)
+                .with_cte(
+                    WithClause::new()
+                        .cte(cte(name, limited).materialized(true).to_owned())
+                        .to_owned(),
+                )
+                .to_owned(),
+        ))
+    }
+
+    pub fn unit_membership(
+        &self,
+        input: &QuerySource,
+        key: &ItemSpaceKey,
+        filter: &DateMemberFilter,
+    ) -> ItemResult<Option<Expr>> {
+        if !matches!(
+            filter,
+            DateMemberFilter::Group {
+                key: DateGroupKey::Unknown | DateGroupKey::Day { .. }
+            } | DateMemberFilter::CalendarRange { .. }
+        ) || self.unit_field().is_none()
+        {
+            return Ok(None);
+        }
+        let mut with = WithClause::new();
+        with.cte(cte(
+            LOCAL_UNIT,
+            Query::select()
+                .expr_as(col("u", "unit_id"), Alias::new("unit_id"))
+                .expr_as(col("u", "unit_key"), Alias::new("unit_key"))
+                .to_owned(),
+        ));
+        // Reuse date selection semantics, including the native Time projection,
+        // instead of introducing a second definition of a known date. Only the
+        // owners change: the outer relation already admitted this live Item.
+        append_dates(
+            input,
+            &mut with,
+            key,
+            LOCAL_UNIT,
+            &self.value.fields,
+            self.value.reduce,
+            "date_local",
+            None,
+            &self.unit_key,
+            &self.source_groups,
+        )?;
+        let mut dates = sql::selected_dates_for_unit(&self.unit_key, "date_local_selected");
+        Ok(Some(sql::filter_dates(
+            &self.calendar,
+            filter,
+            dates.with_cte(with).to_owned(),
+        )?))
+    }
+
     pub fn with_member_page(
         &self,
         input: &QuerySource,
         key: &ItemSpaceKey,
         filter: &DateMemberFilter,
         page: SelectStatement,
+        selected_units: Option<SelectStatement>,
     ) -> ItemResult<WithClause> {
         let mut with = if matches!(filter, DateMemberFilter::All) {
             // All still admits strict constraints before paging, but does not
@@ -289,7 +461,7 @@ impl Selection {
                 key,
                 &self.value,
                 &self.calendar,
-                None,
+                selected_units,
                 None,
                 &self.unit_key,
                 &self.source_groups,
@@ -321,6 +493,25 @@ impl Selection {
         units: SelectStatement,
         correlation: Option<&GroupCorrelation>,
     ) -> ItemResult<()> {
+        let units = if matches!(self.unit_key, UnitKey::Item) && correlation.is_some() {
+            // The public correlated helper accepts only a UUID expression.
+            // Resolve its private key at this shared entrance, not per field.
+            // A missing Item must still retain the helper's All/Unknown unit.
+            Query::select()
+                .expr_as(col("unit_context", "unit_id"), Alias::new("unit_id"))
+                .expr_as(col("unit_context_item", "local_id"), Alias::new("unit_key"))
+                .from_subquery(units, Alias::new("unit_context"))
+                .join(
+                    JoinType::LeftJoin,
+                    input.table_as(QueryTable::Item, "unit_context_item"),
+                    Cond::all().add(input.scope(key, "unit_context_item")).add(
+                        col("unit_context_item", "item_id").eq(col("unit_context", "unit_id")),
+                    ),
+                )
+                .to_owned()
+        } else {
+            units
+        };
         self.with = build_relations(
             input,
             key,
@@ -366,8 +557,7 @@ fn join_item(
         input.table_as(QueryTable::Item, alias),
         Cond::all()
             .add(col(alias, "item_id").eq(id))
-            .add(col(alias, "app_id").eq(&key.app_id))
-            .add(col(alias, "workspace_id").eq(&key.workspace_id))
+            .add(input.scope(key, alias))
             .add(col(alias, "alive").eq(true)),
     );
 }
@@ -380,6 +570,18 @@ pub(super) fn follow(
     steps: &[DateRelationStep],
     prefix: &str,
 ) -> ItemResult<(String, String)> {
+    follow_from_units(input, select, key, start, steps, prefix, false)
+}
+
+fn follow_from_units(
+    input: &QuerySource,
+    select: &mut SelectStatement,
+    key: &ItemSpaceKey,
+    start: &str,
+    steps: &[DateRelationStep],
+    prefix: &str,
+    units_first: bool,
+) -> ItemResult<(String, String)> {
     let mut previous = start.to_string();
     let mut final_edge = String::new();
     for (index, step) in steps.iter().enumerate() {
@@ -389,21 +591,38 @@ pub(super) fn follow(
             ItemRelationDirection::Outgoing => ("parent_id", "child_id"),
             ItemRelationDirection::Incoming => ("child_id", "parent_id"),
         };
-        select.join(
-            JoinType::InnerJoin,
-            input.table_as(QueryTable::Edge, &edge),
-            Cond::all()
-                .add(col(&edge, from).eq(col(&previous, "item_id")))
-                .add(col(&edge, "app_id").eq(&key.app_id))
-                .add(col(&edge, "workspace_id").eq(&key.workspace_id))
-                .add(col(&edge, "relation").eq(&step.relation))
-                .add(col(&edge, "alive").eq(true)),
-        );
-        join_item(input, select, key, &target, col(&edge, to));
+        let matching = Cond::all()
+            .add(col(&edge, from).eq(col(&previous, "item_id")))
+            .add(input.scope(key, &edge))
+            .add(
+                col(&edge, "relation_id")
+                    .eq(physical_keys::name_expr(input.space(key), &step.relation)),
+            )
+            .add(col(&edge, "alive").eq(true));
+        if units_first {
+            select
+                .cross_join(input.table_as(QueryTable::Edge, &edge))
+                .cond_where(matching)
+                .cross_join(input.table_as(QueryTable::Item, &target))
+                .cond_where(
+                    Cond::all()
+                        .add(col(&target, "item_id").eq(col(&edge, to)))
+                        .add(input.scope(key, &target))
+                        .add(col(&target, "alive").eq(true)),
+                );
+        } else {
+            select.join(
+                JoinType::InnerJoin,
+                input.table_as(QueryTable::Edge, &edge),
+                matching,
+            );
+            join_item(input, select, key, &target, col(&edge, to));
+        }
         select
             .cond_where(graph_queries::date_edge_predicate(
                 input,
                 &step.edge_predicate,
+                key,
                 &edge,
             )?)
             .cond_where(graph_queries::date_item_predicate(
@@ -429,7 +648,8 @@ fn unit_relations(
         with.cte(cte("date_candidate_units", selected));
         return Ok(with);
     }
-    let eligible = graph_queries::eligible_item_select(input, key, &value.query)?;
+    let mut eligible = graph_queries::eligible_item_select(input, key, &value.query)?;
+    eligible.expr_as(col("i", "local_id"), Alias::new("unit_key"));
     let mut units = Query::select();
     units.from_as(Alias::new("date_eligible"), Alias::new("de"));
     // Eligible IDs are already unique live Items in this query's snapshot.
@@ -449,12 +669,10 @@ fn unit_relations(
             units.join(
                 JoinType::InnerJoin,
                 input.table_as(QueryTable::Reference, "ur"),
-                Cond::all()
-                    .add(col("ur", "app_id").eq(&key.app_id))
-                    .add(col("ur", "workspace_id").eq(&key.workspace_id))
-                    .add(col("ur", "owner_kind").eq("item"))
-                    .add(col("ur", "owner_id").eq(col("date_start", "item_id")))
-                    .add(col("ur", "property_name").eq(&path[0])),
+                input.owner_match("ur", &OwnerRef::item("date_start")).add(
+                    col("ur", "property_id")
+                        .eq(physical_keys::name_expr(input.space(key), &path[0])),
+                ),
             );
             join_item(input, &mut units, key, "unit_ref", col("ur", "target_id"));
             units.cond_where(graph_queries::date_item_predicate(
@@ -466,7 +684,12 @@ fn unit_relations(
             "unit_ref".into()
         }
     };
-    units.expr_as(col(&unit, "item_id"), Alias::new("unit_id"));
+    units
+        .expr_as(col(&unit, "item_id"), Alias::new("unit_id"))
+        .expr_as(
+            col(&unit, if unit == "de" { "unit_key" } else { "local_id" }),
+            Alias::new("unit_key"),
+        );
 
     let mut with = WithClause::new();
     with.cte(cte("date_eligible", eligible))
@@ -509,7 +732,7 @@ fn build_relations(
     Ok(with)
 }
 
-fn admitted_relations(
+pub(super) fn admitted_relations(
     input: &QuerySource,
     key: &ItemSpaceKey,
     value: &DateQuery,
@@ -522,6 +745,10 @@ fn admitted_relations(
     let mut with = unit_relations(input, key, value, selected_units)?;
     let mut admitted = Query::select();
     unit_key.project(&mut admitted, "u", true);
+    // This private payload is separate from UnitKey's public UUID/pair identity.
+    if matches!(unit_key, UnitKey::Item) {
+        admitted.expr_as(col("u", "unit_key"), Alias::new("unit_key"));
+    }
     admitted.from_as(Alias::new("date_candidate_units"), Alias::new("u"));
     for (index, constraint) in value.constraints.iter().enumerate() {
         let prefix = format!("date_constraint_{index}");
@@ -559,23 +786,32 @@ fn field_owners(
 ) -> ItemResult<SelectStatement> {
     unit_key.validate_source(source)?;
     let mut owners = Query::select();
-    owners
-        .from_as(Alias::new(units), Alias::new("du"))
-        .distinct();
+    owners.from_as(Alias::new(units), Alias::new("du"));
     unit_key.project(&mut owners, "du", false);
-    if units == MEMBER_PAGE {
-        // SQLite must look up each admitted page unit, not scan live Items and
-        // probe the small page. UUIDs remain text on both supported backends.
+    if matches!(unit_key, UnitKey::Item) {
+        owners.expr_as(col("du", "unit_key"), Alias::new("unit_key"));
+    }
+    if units == LOCAL_UNIT {
+        // unit_membership admits only an outer live Item with a Unit
+        // field and no source groups. Re-reading eligible or Item is redundant.
+        owners
+            .expr_as(
+                Expr::val(OwnerKind::Item.as_i64()),
+                Alias::new("owner_kind"),
+            )
+            .expr_as(col("du", "unit_key"), Alias::new("owner_key"));
+        return Ok(owners);
+    }
+    let units_first = units == MEMBER_PAGE || correlation.is_some();
+    if units_first {
+        // Pages and correlated groups already identify the candidate units.
+        // Keep those identities ahead of source and Time projection lookups.
         owners
             .cross_join(input.table_as(QueryTable::Item, "source_start"))
             .cond_where(
                 Cond::all()
-                    .add(col("source_start", "app_id").eq(&key.app_id))
-                    .add(col("source_start", "workspace_id").eq(&key.workspace_id))
-                    .add(
-                        col("source_start", "item_id")
-                            .eq(col("du", "unit_id").cast_as(Alias::new("text"))),
-                    )
+                    .add(input.scope(key, "source_start"))
+                    .add(col("source_start", "item_id").eq(col("du", "unit_id")))
                     .add(col("source_start", "alive").eq(true)),
             );
     } else {
@@ -587,14 +823,25 @@ fn field_owners(
             col("du", "unit_id"),
         );
     }
+    if matches!(unit_key, UnitKey::Item) {
+        owners.and_where(col("source_start", "local_id").eq(col("du", "unit_key")));
+    }
     let (kind, owner) = match source {
-        DateSourceSelector::Unit => ("item", col("source_start", "item_id")),
+        DateSourceSelector::Unit => (OwnerKind::Item, col("source_start", "local_id")),
         DateSourceSelector::Related { steps, owner } => {
-            let (target, edge) = follow(input, &mut owners, key, "source_start", steps, "source")?;
+            let (target, edge) = follow_from_units(
+                input,
+                &mut owners,
+                key,
+                "source_start",
+                steps,
+                "source",
+                correlation.is_some(),
+            )?;
             unit_key.pin(&mut owners, steps, "du", "source");
             match owner {
-                DateSourceOwner::Edge => ("edge", col(&edge, "edge_id")),
-                DateSourceOwner::Target => ("item", col(&target, "item_id")),
+                DateSourceOwner::Edge => (OwnerKind::Edge, col(&edge, "local_id")),
+                DateSourceOwner::Target => (OwnerKind::Item, col(&target, "local_id")),
             }
         }
         _ => return Err(ItemError::InvalidPage),
@@ -606,8 +853,8 @@ fn field_owners(
         correlation.apply(input, &mut owners, key, source)?;
     }
     owners
-        .expr_as(Expr::val(kind), Alias::new("owner_kind"))
-        .expr_as(owner, Alias::new("owner_id"));
+        .expr_as(Expr::val(kind.as_i64()), Alias::new("owner_kind"))
+        .expr_as(owner, Alias::new("owner_key"));
     Ok(owners)
 }
 
@@ -625,6 +872,10 @@ fn append_dates(
     unit_key: &UnitKey,
     groups: &[ItemGroupConstraint],
 ) -> ItemResult<()> {
+    let single_unit_path = matches!(unit_key, UnitKey::Item)
+        && matches!(fields, [field]
+            if matches!(&field.source, DateSourceSelector::Unit)
+                && field.instant_path.is_some() != field.civil_path.is_some());
     let mut raw: Option<SelectStatement> = None;
     // Equal normalized selectors over the same unit relation have exactly the
     // same owners. Share that CTE while keeping each field's date paths separate.
@@ -637,18 +888,19 @@ fn append_dates(
             name.clone()
         } else {
             let name = format!("{prefix}_owners_{field_index}");
-            with.cte(cte(
-                &name,
-                field_owners(
-                    input,
-                    key,
-                    units,
-                    &field.source,
-                    correlation,
-                    unit_key,
-                    groups,
-                )?,
-            ));
+            let mut owners = field_owners(
+                input,
+                key,
+                units,
+                &field.source,
+                correlation,
+                unit_key,
+                groups,
+            )?;
+            if !single_unit_path {
+                owners.distinct();
+            }
+            with.cte(cte(&name, owners));
             owners_by_source.push((&field.source, name.clone()));
             name
         };
@@ -661,6 +913,9 @@ fn append_dates(
             };
             let mut dates = Query::select();
             unit_key.project(&mut dates, "do", false);
+            if matches!(unit_key, UnitKey::Item) {
+                dates.expr_as(col("do", "unit_key"), Alias::new("unit_key"));
+            }
             dates
                 .from_as(Alias::new(&owners), Alias::new("do"))
                 .expr_as(
@@ -669,27 +924,14 @@ fn append_dates(
                 )
                 .expr_as(Expr::val(family as i32), Alias::new("family"))
                 .expr_as(col("dt", "time_key"), Alias::new("time_key"));
-            let owner_key = |name: &str| {
-                let value = col("do", name);
-                if units == MEMBER_PAGE {
-                    value.cast_as(Alias::new("text"))
-                } else {
-                    value
-                }
-            };
             let matching = Cond::all()
-                .add(col("dt", "app_id").eq(&key.app_id))
-                .add(col("dt", "workspace_id").eq(&key.workspace_id))
-                .add(col("dt", "owner_kind").eq(owner_key("owner_kind")))
-                .add(col("dt", "owner_id").eq(owner_key("owner_id")))
-                .add(col("dt", "path_key").eq(graph_index::path_key(path)?))
-                .add(
-                    col("dt", "path")
-                        .eq(serde_json::to_string(path).map_err(|_| ItemError::InvalidPage)?),
-                );
-            if units == MEMBER_PAGE {
+                .add(input.scope(key, "dt"))
+                .add(col("dt", "owner_kind").eq(col("do", "owner_kind")))
+                .add(col("dt", "owner_key").eq(col("do", "owner_key")))
+                .add(col("dt", "path_id").eq(physical_keys::path_expr(input.space(key), path)?));
+            if units == MEMBER_PAGE || units == LOCAL_UNIT || correlation.is_some() {
                 // Drive the existing owner/path primary key from bounded owners.
-                // Keep global calendar and correlated selection plans unchanged.
+                // A correlated unit must not rescan the whole space's Time rows.
                 dates
                     .cross_join(input.table_as(QueryTable::Time, "dt"))
                     .cond_where(matching);
@@ -706,6 +948,15 @@ fn append_dates(
                 raw = Some(dates);
             }
         }
+    }
+    let raw = raw.ok_or(ItemError::InvalidPage)?;
+    if single_unit_path {
+        // Item candidates (including selected units and completed pages) are
+        // unique. Unit owners and their group predicates cannot multiply them.
+        // Time has one native i64 per space/kind/owner/path at either read point,
+        // so every reduce mode selects this same row, or no row for a missing date.
+        with.cte(cte(&format!("{prefix}_selected"), raw));
+        return Ok(());
     }
     let raw_name = format!("{prefix}_raw");
     let ranked_name = format!("{prefix}_ranked");
@@ -733,6 +984,9 @@ fn append_dates(
     // time order, so every value of the first available priority remains tied.
     let mut ranked = Query::select();
     unit_key.project(&mut ranked, "d", false);
+    if matches!(unit_key, UnitKey::Item) {
+        ranked.expr_as(col("d", "unit_key"), Alias::new("unit_key"));
+    }
     ranked
         .columns(["priority", "family", "time_key"].map(|c| (Alias::new("d"), Alias::new(c))))
         .from_as(Alias::new(&raw_name), Alias::new("d"))
@@ -743,12 +997,15 @@ fn append_dates(
         );
     let mut selected = Query::select();
     unit_key.project(&mut selected, "d", false);
+    if matches!(unit_key, UnitKey::Item) {
+        selected.expr_as(col("d", "unit_key"), Alias::new("unit_key"));
+    }
     selected
         .columns(["priority", "family", "time_key"].map(|c| (Alias::new("d"), Alias::new(c))))
         .from_as(Alias::new(&ranked_name), Alias::new("d"))
         .and_where(col("d", "date_rank").eq(1))
         .distinct();
-    with.cte(cte(&raw_name, raw.ok_or(ItemError::InvalidPage)?))
+    with.cte(cte(&raw_name, raw))
         .cte(cte(&ranked_name, ranked))
         .cte(cte(&format!("{prefix}_selected"), selected));
     Ok(())

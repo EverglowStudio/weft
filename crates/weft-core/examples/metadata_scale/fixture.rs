@@ -38,6 +38,8 @@ pub(super) struct Fixture {
     pub growth_disk_sha256: Option<String>,
     pub growth_attempt_id: Option<String>,
     pub growth_initial_extra_edges: Option<u64>,
+    pub transfer_origin: Option<super::grow::Origin>,
+    pub successor: Option<super::successor::Context>,
 }
 
 pub(super) fn space() -> ItemSpaceKey {
@@ -471,6 +473,8 @@ impl Fixture {
             growth_disk_sha256: None,
             growth_attempt_id: None,
             growth_initial_extra_edges: None,
+            transfer_origin: None,
+            successor: None,
         };
         if fixture.manifest.complete {
             require(
@@ -479,6 +483,23 @@ impl Fixture {
             )?;
         }
         Ok(fixture)
+    }
+
+    pub fn database_path(&self) -> PathBuf {
+        if let Some(path) = super::successor::isolated_database(self) {
+            return path.to_path_buf();
+        }
+        self.transfer_origin
+            .as_ref()
+            .and_then(|origin| origin.transfer.as_ref())
+            .map_or_else(
+                || self.root.join("graph.sqlite3"),
+                |transfer| transfer.database.clone(),
+            )
+    }
+
+    pub fn database_url(&self) -> String {
+        format!("sqlite://{}", self.database_path().display())
     }
 
     pub fn lock_growth(&self) -> Result<()> {
@@ -997,6 +1018,8 @@ mod tests {
             resume_from: None,
             seed_report: None,
             build_report: None,
+            transfer_report: None,
+            transfer_report_sha256: None,
         };
         assert!(
             matches!(Fixture::open(&options), Err(error) if error.to_string().contains("old fixture format rejected"))

@@ -1,5 +1,6 @@
 //! Page-bounded schema validation shared by incremental projection and raw rebuild.
 use super::*;
+use crate::items::physical_keys::{OwnerKey, OwnerKind};
 use sea_orm::QueryResult;
 
 #[derive(Clone, Copy)]
@@ -17,6 +18,7 @@ struct Relation {
 
 pub(super) struct Owner {
     pub id: String,
+    pub(super) key: OwnerKey,
     alive: bool,
     types: String,
     pub(super) properties: ItemProperties,
@@ -44,30 +46,50 @@ pub(super) fn owner_query(key: &ItemSpaceKey, kind: &str) -> ItemResult<SelectSt
     let mut query = Query::select();
     query
         .expr_as(col(table, id), Alias::new("owner_id"))
+        .column((Alias::new(table), Alias::new("local_id")))
         .columns(["alive", "types", "properties"].map(Alias::new))
         .from(Alias::new(table));
     if kind == "edge" {
-        query.columns(["parent_id", "child_id", "relation"].map(Alias::new));
+        query
+            .columns(["parent_id", "child_id"].map(Alias::new))
+            .expr_as(
+                physical_keys::name_value(col(table, "relation_id")),
+                Alias::new("relation"),
+            );
     }
     scope(&mut query, table, key);
     Ok(query)
 }
 
 pub(super) fn owner_rows(rows: Vec<QueryResult>, kind: &str) -> ItemResult<Vec<Owner>> {
+    let kind = match kind {
+        "item" => OwnerKind::Item,
+        "edge" => OwnerKind::Edge,
+        _ => return Err(ItemError::Schema),
+    };
     rows.into_iter()
         .map(|row| {
+            let local_id: i64 = row.try_get("", "local_id")?;
+            if local_id <= 0 {
+                return Err(ItemError::Schema);
+            }
+            let key = match kind {
+                OwnerKind::Item => OwnerKey::Item(local_id),
+                OwnerKind::Edge => OwnerKey::Edge(local_id),
+            };
             let alive = row.try_get("", "alive")?;
             Ok(Owner {
-                id: row.try_get("", "owner_id")?,
+                id: physical_keys::uuid_result(&row, "", "owner_id")?,
+                key,
                 alive,
                 types: row.try_get("", "types")?,
                 properties: serde_json::from_str(&row.try_get::<String>("", "properties")?)
                     .map_err(|_| ItemError::Schema)?,
-                relation: if kind == "edge" {
+                relation: if kind == OwnerKind::Edge {
                     Some(Relation {
                         name: row.try_get("", "relation")?,
-                        source: row.try_get("", "parent_id")?,
-                        target: row.try_get("", "child_id")?,
+                        source: physical_keys::uuid_result(&row, "", "parent_id")?,
+                        target: physical_keys::uuid_result(&row, "", "child_id")?,
                     })
                 } else {
                     None
@@ -133,13 +155,22 @@ async fn endpoints(
                 item::Column::Alive,
                 item::Column::Types
             ])
-            .filter(item::Column::AppId.eq(&key.app_id))
-            .filter(item::Column::WorkspaceId.eq(&key.workspace_id))
-            .filter(item::Column::ItemId.is_in(ids.iter().copied()))
-            .into_tuple::<(String, bool, String)>()
+            .filter(
+                item::Column::SpaceId
+                    .into_expr()
+                    .eq(physical_keys::space_expr(key))
+            )
+            .filter(
+                item::Column::ItemId.is_in(
+                    ids.iter()
+                        .map(|id| physical_keys::uuid_bytes(id))
+                        .collect::<ItemResult<Vec<_>>>()?
+                )
+            )
+            .into_tuple::<(Vec<u8>, bool, String)>()
             .all(tx))?;
         for (id, alive, types) in rows {
-            result.insert(id, Endpoint { alive, types });
+            result.insert(physical_keys::uuid_string(&id)?, Endpoint { alive, types });
         }
     }
     Ok(result)
@@ -174,22 +205,31 @@ async fn multiple_relations(
         let visible_target = Query::select()
             .expr(Expr::val(1))
             .from_as(item::Entity, Alias::new("target"))
-            .and_where(col("target", "app_id").eq(col("weft_item_edge", "app_id")))
-            .and_where(col("target", "workspace_id").eq(col("weft_item_edge", "workspace_id")))
+            .and_where(physical_keys::same_space("target", "weft_item_edge"))
             .and_where(col("target", "item_id").eq(col("weft_item_edge", "child_id")))
             .and_where(col("target", "alive").eq(true))
             .to_owned();
         let count = db!(edge::Entity::find()
             .select_only()
             .column(edge::Column::EdgeId)
-            .filter(edge::Column::AppId.eq(&key.app_id))
-            .filter(edge::Column::WorkspaceId.eq(&key.workspace_id))
-            .filter(edge::Column::ParentId.eq(source))
-            .filter(edge::Column::Relation.eq(relation))
+            .filter(
+                edge::Column::SpaceId
+                    .into_expr()
+                    .eq(physical_keys::space_expr(key))
+            )
+            .filter(edge::Column::ParentId.eq(physical_keys::uuid_bytes(source)?))
+            .filter(
+                edge::Column::RelationId
+                    .into_expr()
+                    .eq(physical_keys::name_expr(
+                        physical_keys::space_expr(key),
+                        relation
+                    ))
+            )
             .filter(edge::Column::Alive.eq(true))
             .filter(Expr::exists(visible_target))
             .limit(2)
-            .into_tuple::<String>()
+            .into_tuple::<Vec<u8>>()
             .all(tx))?
         .len();
         if count > 1 {
@@ -361,16 +401,26 @@ pub(super) async fn validate_page(
     let mut existing: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
     if matches!(mode, IssueMode::Reconcile { .. }) {
         let rows = db!(issue::Entity::find()
-            .filter(issue::Column::AppId.eq(&key.app_id))
-            .filter(issue::Column::WorkspaceId.eq(&key.workspace_id))
+            .filter(
+                issue::Column::SpaceId
+                    .into_expr()
+                    .eq(physical_keys::space_expr(key))
+            )
             .filter(issue::Column::OwnerKind.eq(kind))
-            .filter(issue::Column::OwnerId.is_in(owners.iter().map(|owner| owner.id.as_str())))
+            .filter(
+                issue::Column::OwnerId.is_in(
+                    owners
+                        .iter()
+                        .map(|owner| physical_keys::uuid_bytes(&owner.id))
+                        .collect::<ItemResult<Vec<_>>>()?
+                )
+            )
             .all(tx))?;
         for row in rows {
             existing
-                .entry(row.owner_id)
+                .entry(physical_keys::uuid_string(&row.owner_id)?)
                 .or_default()
-                .insert((row.schema_id, row.code));
+                .insert((physical_keys::uuid_string(&row.schema_id)?, row.code));
         }
     }
     let mut replaced = Vec::new();
@@ -395,29 +445,32 @@ pub(super) async fn validate_page(
             continue;
         }
         if !before.is_empty() {
-            replaced.push(owner.id.as_str());
+            replaced.push(physical_keys::uuid_bytes(&owner.id)?);
         }
         updates.push((&owner.id, after));
     }
     if !replaced.is_empty() {
         db!(issue::Entity::delete_many()
-            .filter(issue::Column::AppId.eq(&key.app_id))
-            .filter(issue::Column::WorkspaceId.eq(&key.workspace_id))
+            .filter(
+                issue::Column::SpaceId
+                    .into_expr()
+                    .eq(physical_keys::space_expr(key))
+            )
             .filter(issue::Column::OwnerKind.eq(kind))
             .filter(issue::Column::OwnerId.is_in(replaced))
             .exec(tx))?;
     }
-    // Six columns per issue keep each write below SQLite's 999-parameter floor.
+    // Five columns per issue keep each write below SQLite's 999-parameter floor.
+    let space_id = physical_keys::ensure_space(tx, key).await?;
     let mut batch = Vec::new();
     for (id, issues) in updates {
         for (schema_id, code) in issues {
             batch.push(
                 issue::Model {
-                    app_id: key.app_id.clone(),
-                    workspace_id: key.workspace_id.clone(),
+                    space_id,
                     owner_kind: kind.into(),
-                    owner_id: id.clone(),
-                    schema_id,
+                    owner_id: physical_keys::uuid_bytes(id)?,
+                    schema_id: physical_keys::uuid_bytes(&schema_id)?,
                     code,
                 }
                 .into_active_model(),
@@ -447,7 +500,13 @@ pub(super) async fn validate_ids<'a>(
     while ids.peek().is_some() {
         let page: Vec<_> = ids.by_ref().take(MAX_ITEM_PAGE as usize).collect();
         let mut query = owner_query(key, kind)?;
-        query.and_where(col(table, field).is_in(page.iter().copied()));
+        query.and_where(
+            col(table, field).is_in(
+                page.iter()
+                    .map(|id| physical_keys::uuid_bytes(id))
+                    .collect::<ItemResult<Vec<_>>>()?,
+            ),
+        );
         let owners = owner_rows(db!(tx.query_all(&query))?, kind)?;
         if owners.len() != page.len() {
             return Err(ItemError::Schema);

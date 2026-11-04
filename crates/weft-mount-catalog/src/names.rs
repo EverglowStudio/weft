@@ -114,14 +114,3 @@ pub(crate) fn lookup(value: &str) -> CatalogResult<(String, Option<String>)> {
     }
     Ok((base, None))
 }
-
-pub(crate) fn uuid_prefix(simple: &str) -> String {
-    let mut prefix = String::new();
-    for (i, ch) in simple.chars().enumerate() {
-        if [8, 12, 16, 20].contains(&i) {
-            prefix.push('-');
-        }
-        prefix.push(ch);
-    }
-    prefix
-}

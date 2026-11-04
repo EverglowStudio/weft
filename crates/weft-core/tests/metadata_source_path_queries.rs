@@ -1,5 +1,7 @@
 //! Direct, protobuf and Connect JSON use the same real Store fixture.
 #![cfg(not(target_arch = "wasm32"))]
+#[path = "../../weft-storage/tests/item_support/physical.rs"]
+mod physical;
 #[path = "../../weft-storage/tests/source_path_support/mod.rs"]
 mod source_path_support;
 use connectrpc::client::{ClientConfig, HttpClient};

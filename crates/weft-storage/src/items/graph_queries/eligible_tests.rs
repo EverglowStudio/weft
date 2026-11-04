@@ -197,7 +197,7 @@ async fn eligible_membership_deduplicates_parallel_evidence_in_the_same_snapshot
     tx.commit().await.unwrap();
     let mut actual: Vec<String> = rows
         .iter()
-        .map(|row| row.try_get("", "item_id").unwrap())
+        .map(|row| physical_keys::uuid_result(row, "", "item_id").unwrap())
         .collect();
     actual.sort();
     let mut expected = vec![

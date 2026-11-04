@@ -7,7 +7,10 @@ use super::{
     projection, transport, *,
 };
 use crate::{Store, repository::db};
-use sea_orm::{ColumnTrait, DatabaseTransaction, EntityTrait, IntoActiveModel, QueryFilter};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, IntoActiveModel, QueryFilter,
+    sea_query::{Alias, Expr, Query},
+};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 struct Creation<'a> {
@@ -38,10 +41,13 @@ async fn item_row(
     id: &str,
 ) -> ItemResult<item::Model> {
     crdt::node_id(id)?;
-    db!(
-        item::Entity::find_by_id((key.app_id.clone(), key.workspace_id.clone(), id.to_owned()))
-            .one(tx)
-    )?
+    let space_id = physical_keys::find_space(tx, key)
+        .await?
+        .ok_or(ItemError::NotFound)?;
+    db!(item::Entity::find()
+        .filter(item::Column::SpaceId.eq(space_id))
+        .filter(item::Column::ItemId.eq(physical_keys::uuid_bytes(id)?))
+        .one(tx))?
     .ok_or(ItemError::NotFound)
 }
 fn resolve<'a>(r: &'a ItemRef, created: &'a BTreeMap<String, String>) -> ItemResult<&'a str> {
@@ -84,7 +90,7 @@ impl Store {
         let result = self
             .mutate_items(&tx, key, command_id, expected_version, mutations)
             .await;
-        self.finish_items(key, tx, result).await
+        self.finish_items(key, tx, result, false).await
     }
     /// The caller owns COMMIT/ROLLBACK and must roll back the entire transaction on
     /// any error. Acquire lock_file_lifecycle on the fresh outer transaction before
@@ -436,7 +442,9 @@ impl Store {
                                     Ok(positions) => positions,
                                     // Preserve a position error's command order; database
                                     // failures still abort this transaction immediately.
-                                    Err(ItemError::Capacity | ItemError::InvalidMutation) => break,
+                                    Err(ItemError::Capacity | ItemError::InvalidMutation) => {
+                                        break;
+                                    }
                                     Err(error) => return Err(error),
                                 };
                                 append.insert(next_key.clone(), positions.into());
@@ -587,14 +595,24 @@ impl Store {
                     crdt::edge_id(edge_id)?;
                     let old = timed!(
                         OwnerRead,
-                        db!(edge::Entity::find_by_id((
-                            key.app_id.clone(),
-                            key.workspace_id.clone(),
-                            edge_id.clone()
-                        ))
-                        .one(tx))
+                        db!(edge::Entity::find()
+                            .filter(
+                                edge::Column::SpaceId.eq(physical_keys::find_space(tx, key)
+                                    .await?
+                                    .ok_or(ItemError::NotFound)?)
+                            )
+                            .filter(edge::Column::EdgeId.eq(physical_keys::uuid_bytes(edge_id)?))
+                            .one(tx))
                     )?
                     .ok_or(ItemError::NotFound)?;
+                    let relation = db!(tx.query_one(Query::select().expr_as(
+                        physical_keys::name_value(Expr::val(old.relation_id)),
+                        Alias::new("relation")
+                    )))?
+                    .ok_or(ItemError::Schema)?
+                    .try_get::<String>("", "relation")?;
+                    let parent_id = physical_keys::uuid_string(&old.parent_id)?;
+                    let child_id = physical_keys::uuid_string(&old.child_id)?;
                     self.load_shard(tx, key, peer, &mut candidates, &old.doc_id)
                         .await?;
                     let graph = candidates[&old.doc_id].graph();
@@ -604,7 +622,7 @@ impl Store {
                             graph
                                 .edge_meta(edge)
                                 .map_err(|_| ItemError::Crdt)?
-                                .insert("name", crdt::edge_name(&old.relation, name)?)
+                                .insert("name", crdt::edge_name(&relation, name)?)
                                 .map_err(|_| ItemError::Crdt)?;
                         }
                         ItemMutation::EditEdgeProperties { mutations, .. } => {
@@ -647,7 +665,7 @@ impl Store {
                                     &row,
                                     &mut candidates,
                                     &parent,
-                                    &old.relation,
+                                    &relation,
                                     edge_id,
                                     order,
                                 )
@@ -663,10 +681,8 @@ impl Store {
                         }
                         ItemMutation::ReorderEdge { order, .. } => {
                             if !old.alive
-                                || !timed!(EndpointRead, item_row(tx, key, &old.parent_id).await)?
-                                    .alive
-                                || !timed!(EndpointRead, item_row(tx, key, &old.child_id).await)?
-                                    .alive
+                                || !timed!(EndpointRead, item_row(tx, key, &parent_id).await)?.alive
+                                || !timed!(EndpointRead, item_row(tx, key, &child_id).await)?.alive
                             {
                                 return Err(ItemError::NotFound);
                             }
@@ -684,8 +700,8 @@ impl Store {
                                     tx,
                                     &row,
                                     &mut candidates,
-                                    &old.parent_id,
-                                    &old.relation,
+                                    &parent_id,
+                                    &relation,
                                     edge_id,
                                     order,
                                 )
@@ -694,7 +710,7 @@ impl Store {
                                 &graph,
                                 edge,
                                 &crdt::Placement {
-                                    parent_id: old.parent_id,
+                                    parent_id,
                                     position,
                                 },
                             )?;

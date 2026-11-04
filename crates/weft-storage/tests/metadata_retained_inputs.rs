@@ -19,6 +19,13 @@ mod writes;
 use weft_storage::Store;
 
 #[tokio::test]
+async fn sqlite_shuffle_pages_preserve_current_and_retained_inputs() {
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    reads::shuffle_pages(&store).await;
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn sqlite_unvisited_old_members_absence_and_cursor_binding() {
     let store = Store::open("sqlite::memory:").await.unwrap();
     reads::unvisited_members(&store).await;
@@ -104,6 +111,7 @@ async fn postgres_retained_input_contracts() {
     assert!(url.starts_with("postgres://") || url.starts_with("postgresql://"));
     Store::migrate(&url).await.unwrap();
     let store = Store::open(&url).await.unwrap();
+    reads::shuffle_pages(&store).await;
     reads::unvisited_members(&store).await;
     reads::derived_reads(&store).await;
     writes::schema_fanout(&store).await;

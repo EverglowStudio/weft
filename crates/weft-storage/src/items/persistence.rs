@@ -1,5 +1,5 @@
 use super::{
-    apply_timing::timed,
+    apply_timing::{RebuildPhase, RebuildTimer, timed},
     cache::{Candidate, Candidates},
     crdt,
     entities::{operation, shard, space},
@@ -317,15 +317,18 @@ impl Store {
         key: &ItemSpaceKey,
         tx: DatabaseTransaction,
         result: ItemResult<(T, Vec<Committed>)>,
+        rebuild_timing: bool,
     ) -> ItemResult<T> {
         match result {
             Ok((value, candidates)) => {
-                timed!(TransactionCommit, db!(tx.commit()))?;
+                RebuildTimer::start_if(rebuild_timing, RebuildPhase::Commit)
+                    .finish(timed!(TransactionCommit, db!(tx.commit())))?;
                 self.publish_items(key, candidates);
                 Ok(value)
             }
             Err(e) => {
-                timed!(TransactionRollback, db!(tx.rollback()))?;
+                RebuildTimer::start_if(rebuild_timing, RebuildPhase::Rollback)
+                    .finish(timed!(TransactionRollback, db!(tx.rollback())))?;
                 Err(e)
             }
         }

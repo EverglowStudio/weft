@@ -137,13 +137,13 @@ impl CatalogStore {
             // Exact replacement resolves the selected displayed path, not every
             // sibling with the same raw NFC graph name. Absence still rejects
             // an unvisited raw-name occupant instead of authorizing an overwrite.
-            let mut occupied = graph::edges(&sql::space(&mount), &parent.canonical_item_id);
+            let mut occupied = graph::edges(&sql::space(&mount), &parent.canonical_item_id)?;
             occupied
                 .expr(Expr::val(1))
                 .and_where(sql::col("e", "name").eq(&raw_name))
-                .and_where(sql::col("e", "edge_id").ne(&actual.edge_id));
+                .and_where(sql::col("e", "edge_id").ne(sql::uuid_bytes(&actual.edge_id)?));
             if let Some(other) = &other {
-                occupied.and_where(sql::col("e", "edge_id").ne(&other.edge_id));
+                occupied.and_where(sql::col("e", "edge_id").ne(sql::uuid_bytes(&other.edge_id)?));
             }
             occupied.limit(1);
             if !unchanged && !same_file {

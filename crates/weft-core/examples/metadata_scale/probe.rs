@@ -1081,6 +1081,8 @@ mod tests {
             resume_from: None,
             seed_report: None,
             build_report: None,
+            transfer_report: None,
+            transfer_report_sha256: None,
         };
         let mut fixture = Fixture::open(&options).unwrap();
         let mut map = File::create(options.root.join("identities.bin")).unwrap();

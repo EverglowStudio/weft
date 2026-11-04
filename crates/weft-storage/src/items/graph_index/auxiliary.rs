@@ -2,30 +2,26 @@
 use super::*;
 use std::collections::BTreeMap;
 
-const PRESENCE: [&str; 6] = [
-    "app_id",
-    "workspace_id",
+const PRESENCE: [&str; 5] = [
+    "space_id",
     "owner_kind",
-    "owner_id",
-    "property_name",
+    "owner_key",
+    "property_id",
     "valid_from",
 ];
-const REFERENCES: [&str; 7] = [
-    "app_id",
-    "workspace_id",
+const REFERENCES: [&str; 6] = [
+    "space_id",
     "owner_kind",
-    "owner_id",
-    "property_name",
+    "owner_key",
+    "property_id",
     "target_id",
     "valid_from",
 ];
-const TIMES: [&str; 8] = [
-    "app_id",
-    "workspace_id",
+const TIMES: [&str; 6] = [
+    "space_id",
     "owner_kind",
-    "owner_id",
-    "path_key",
-    "path",
+    "owner_key",
+    "path_id",
     "time_key",
     "valid_from",
 ];
@@ -49,13 +45,28 @@ pub(super) async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
             let mut definition = ColumnDef::new(Alias::new(*column));
             if *column == "valid_from" {
                 definition.big_integer().default(0);
-            } else if matches!(*column, "path_key" | "time_key") {
+            } else if matches!(
+                *column,
+                "space_id" | "owner_kind" | "owner_key" | "property_id" | "path_id" | "time_key"
+            ) {
+                definition.big_integer();
+            } else if *column == "target_id" {
                 definition.blob();
             } else {
                 definition.text().extra(collation);
             }
+            if *column == "owner_kind" {
+                definition.check(Expr::col(Alias::new(*column)).is_in([0_i64, 1_i64]));
+            } else if *column == "owner_key" {
+                definition.check(Expr::col(Alias::new(*column)).gt(0_i64));
+            } else if *column == "target_id" {
+                definition.check(physical_keys::uuid_check(
+                    tx.get_database_backend(),
+                    Expr::col(Alias::new(*column)),
+                ));
+            }
             create.col(definition.not_null());
-            if !matches!(*column, "path" | "time_key" | "valid_from") {
+            if !matches!(*column, "time_key" | "valid_from") {
                 primary.col(Alias::new(*column));
             }
         }
@@ -66,37 +77,23 @@ pub(super) async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
         (
             "weft_item_presence_lookup",
             "weft_item_presence",
-            &[
-                "app_id",
-                "workspace_id",
-                "property_name",
-                "owner_kind",
-                "owner_id",
-            ][..],
+            &["space_id", "property_id", "owner_kind", "owner_key"][..],
         ),
         (
             "weft_item_reference_lookup",
             "weft_item_reference",
             &[
-                "app_id",
-                "workspace_id",
-                "property_name",
+                "space_id",
+                "property_id",
                 "target_id",
                 "owner_kind",
-                "owner_id",
+                "owner_key",
             ][..],
         ),
         (
             "weft_item_time_order",
             "weft_item_time",
-            &[
-                "app_id",
-                "workspace_id",
-                "owner_kind",
-                "path_key",
-                "time_key",
-                "owner_id",
-            ][..],
+            &["space_id", "owner_kind", "path_id", "time_key", "owner_key"][..],
         ),
     ] {
         let mut index = Index::create();
@@ -118,17 +115,65 @@ pub(super) async fn validate_schema(conn: &impl ConnectionTrait) -> ItemResult<(
             .to_owned();
         db!(conn.query_all(&query)).map_err(|_| ItemError::Schema)?;
     }
+    // Empty SQL11 stores have no space version row. Reject their binary Time
+    // columns, including a mismatched history table, without reading payloads.
+    for table in ["weft_item_time", "weft_item_time_history"] {
+        let mut query = Query::select();
+        let expected = match conn.get_database_backend() {
+            DbBackend::Sqlite => {
+                query
+                    .expr_as(Expr::col(Alias::new("type")), Alias::new("data_type"))
+                    .from_function(
+                        Func::cust(Alias::new("pragma_table_info")).arg(table),
+                        Alias::new("columns"),
+                    )
+                    .and_where(Expr::col(Alias::new("name")).eq("time_key"));
+                "integer"
+            }
+            DbBackend::Postgres => {
+                query
+                    .column(Alias::new("data_type"))
+                    .from((Alias::new("information_schema"), Alias::new("columns")))
+                    .and_where(
+                        Expr::col(Alias::new("table_schema"))
+                            .eq(Func::cust(Alias::new("current_schema"))),
+                    )
+                    .and_where(Expr::col(Alias::new("table_name")).eq(table))
+                    .and_where(Expr::col(Alias::new("column_name")).eq("time_key"));
+                "bigint"
+            }
+            _ => return Err(ItemError::Schema),
+        };
+        let row = db!(conn.query_one(&query))
+            .map_err(|_| ItemError::Schema)?
+            .ok_or(ItemError::Schema)?;
+        if !row
+            .try_get::<String>("", "data_type")
+            .map_err(|_| ItemError::Schema)?
+            .eq_ignore_ascii_case(expected)
+        {
+            return Err(ItemError::Schema);
+        }
+    }
     Ok(())
 }
 
-pub(super) async fn clear(tx: &DatabaseTransaction, key: &ItemSpaceKey) -> ItemResult<()> {
-    for (table, _) in TABLES {
-        let query = Query::delete()
-            .from_table(Alias::new(table))
-            .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
-            .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
-            .to_owned();
-        db!(tx.execute(&query))?;
+pub(super) async fn clear(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+    all: bool,
+) -> ItemResult<()> {
+    for ((table, _), phase) in TABLES.into_iter().zip([
+        RebuildPhase::ClearPresence,
+        RebuildPhase::ClearReferences,
+        RebuildPhase::ClearTimes,
+    ]) {
+        let mut query = Query::delete();
+        query.from_table(Alias::new(table));
+        if !all {
+            query.cond_where(physical_keys::scope(key, table));
+        }
+        RebuildTimer::start(phase).finish(db!(tx.execute(&query)))?;
     }
     Ok(())
 }
@@ -145,21 +190,6 @@ pub(super) fn references(value: &serde_json::Value) -> BTreeSet<&str> {
         .filter_map(serde_json::Value::as_str)
         .filter(|value| crdt::node_id(value).is_ok())
         .collect()
-}
-
-pub(super) fn earliest_times(rows: &BTreeSet<(String, String, String)>) -> BTreeMap<&str, &[u8]> {
-    let mut result = BTreeMap::new();
-    for (path, kind, value) in rows {
-        // The shared 17-hex-digit integer encoding is offset by 2^63. Unsigned
-        // values above i64::MAX start with 1 and are not epoch milliseconds.
-        if kind == "integer" && value.len() == 17 && value.starts_with('0') {
-            result
-                .entry(path.as_str())
-                .and_modify(|old: &mut &[u8]| *old = std::cmp::Ord::min(*old, value.as_bytes()))
-                .or_insert(value.as_bytes());
-        }
-    }
-    result
 }
 
 pub(super) struct Batch {
@@ -181,18 +211,18 @@ impl Batch {
     pub(super) async fn project_dependencies(
         &mut self,
         tx: &DatabaseTransaction,
-        key: &ItemSpaceKey,
-        kind: &str,
-        id: &str,
+        space_id: i64,
+        dictionary: &mut physical_keys::Dictionary<'_>,
+        owner: OwnerKey,
         properties: &ItemProperties,
     ) -> ItemResult<()> {
         for (name, value) in properties {
+            let property_id = dictionary.name_id(name).await?;
             self.presence.push([
-                key.app_id.clone().into(),
-                key.workspace_id.clone().into(),
-                kind.into(),
-                id.into(),
-                name.clone().into(),
+                space_id.into(),
+                owner.kind().as_i64().into(),
+                owner.key().into(),
+                property_id.into(),
                 self.next.into(),
             ]);
             if self.presence.len() == INSERT_ROWS {
@@ -200,12 +230,11 @@ impl Batch {
             }
             for target in references(value) {
                 self.references.push([
-                    key.app_id.clone().into(),
-                    key.workspace_id.clone().into(),
-                    kind.into(),
-                    id.into(),
-                    name.clone().into(),
-                    target.into(),
+                    space_id.into(),
+                    owner.kind().as_i64().into(),
+                    owner.key().into(),
+                    property_id.into(),
+                    physical_keys::uuid_bytes(target)?.into(),
                     self.next.into(),
                 ]);
                 if self.references.len() == INSERT_ROWS {
@@ -219,20 +248,21 @@ impl Batch {
     pub(super) async fn project_times(
         &mut self,
         tx: &DatabaseTransaction,
-        key: &ItemSpaceKey,
-        kind: &str,
-        id: &str,
-        rows: &BTreeSet<(String, String, String)>,
+        space_id: i64,
+        dictionary: &mut physical_keys::Dictionary<'_>,
+        owner: OwnerKey,
+        times: &BTreeMap<String, i64>,
     ) -> ItemResult<()> {
-        for (path, value) in earliest_times(rows) {
+        for (path, value) in times {
+            let segments: Vec<String> =
+                serde_json::from_str(path).map_err(|_| ItemError::Schema)?;
+            let path_id = dictionary.path_id(&segments).await?;
             self.times.push([
-                key.app_id.clone().into(),
-                key.workspace_id.clone().into(),
-                kind.into(),
-                id.into(),
-                value_hash(path).into(),
-                path.into(),
-                value.into(),
+                space_id.into(),
+                owner.kind().as_i64().into(),
+                owner.key().into(),
+                path_id.into(),
+                (*value).into(),
                 self.next.into(),
             ]);
             if self.times.len() == INSERT_ROWS {

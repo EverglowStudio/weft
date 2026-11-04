@@ -287,10 +287,9 @@ async fn strict_schema_open_rejects_missing_old_partial_and_wrong_indexes() {
         let correct = sea_orm::sea_query::Index::create()
             .name("weft_mount_graph_id")
             .table(sea_orm::sea_query::Alias::new("weft_item_edge"))
-            .col(sea_orm::sea_query::Alias::new("app_id"))
-            .col(sea_orm::sea_query::Alias::new("workspace_id"))
+            .col(sea_orm::sea_query::Alias::new("space_id"))
             .col(sea_orm::sea_query::Alias::new("parent_id"))
-            .col(sea_orm::sea_query::Alias::new("relation"))
+            .col(sea_orm::sea_query::Alias::new("relation_id"))
             .col(sea_orm::sea_query::Alias::new("alive"))
             .col(sea_orm::sea_query::Alias::new("edge_id"))
             .to_owned();

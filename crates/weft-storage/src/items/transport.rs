@@ -575,7 +575,7 @@ impl Store {
             Ok((persistence::state(&row)?, vec![]))
         }
         .await;
-        self.finish_items(key, tx, result).await
+        self.finish_items(key, tx, result, false).await
     }
     pub async fn item_receive_manifest(
         &self,
@@ -608,7 +608,7 @@ impl Store {
             ))
         }
         .await;
-        self.finish_items(key, tx, result).await
+        self.finish_items(key, tx, result, false).await
     }
     pub async fn item_receive_fragment(
         &self,
@@ -650,7 +650,7 @@ impl Store {
             ))
         }
         .await;
-        self.finish_items(key, tx, result).await
+        self.finish_items(key, tx, result, false).await
     }
     pub async fn item_manifest(
         &self,
@@ -768,7 +768,7 @@ impl Store {
             ))
         }
         .await;
-        self.finish_items(key, tx, result).await
+        self.finish_items(key, tx, result, false).await
     }
     pub async fn item_pending(
         &self,
@@ -855,7 +855,7 @@ impl Store {
             ))
         }
         .await;
-        self.finish_items(key, tx, result).await
+        self.finish_items(key, tx, result, false).await
     }
     pub async fn item_changes(
         &self,
@@ -908,7 +908,7 @@ impl Store {
             ))
         }
         .await;
-        self.finish_items(key, tx, result).await
+        self.finish_items(key, tx, result, false).await
     }
 }
 fn check_page(key: &ItemSpaceKey, after: u64, limit: u32) -> ItemResult<()> {

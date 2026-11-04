@@ -26,7 +26,7 @@ impl Store {
                 Some(parent_id.as_str())
             }
         };
-        let mut query = list_query(space, "children", parent, limit);
+        let mut query = list_query(space, "children", parent, limit)?;
         match anchor {
             ItemChildrenAnchor::Root { item_id } => {
                 query
@@ -35,9 +35,8 @@ impl Store {
                         Alias::new("weft_item"),
                         Alias::new("b"),
                         Cond::all()
-                            .add(eq_col("b", "app_id", "i", "app_id"))
-                            .add(eq_col("b", "workspace_id", "i", "workspace_id"))
-                            .add(col("b", "item_id").eq(item_id)),
+                            .add(physical_keys::same_space("b", "i"))
+                            .add(col("b", "item_id").eq(physical_keys::uuid_bytes(item_id)?)),
                     )
                     .and_where(col("b", "alive").eq(true))
                     .and_where(root_visible("b", DIRECTORY_RELATION))
@@ -54,21 +53,22 @@ impl Store {
                         Alias::new("weft_item_edge"),
                         Alias::new("b"),
                         Cond::all()
-                            .add(eq_col("b", "app_id", "e", "app_id"))
-                            .add(eq_col("b", "workspace_id", "e", "workspace_id"))
+                            .add(physical_keys::same_space("b", "e"))
                             .add(eq_col("b", "parent_id", "e", "parent_id"))
-                            .add(col("b", "parent_id").eq(parent_id))
-                            .add(col("b", "edge_id").eq(entry_id)),
+                            .add(col("b", "parent_id").eq(physical_keys::uuid_bytes(parent_id)?))
+                            .add(col("b", "edge_id").eq(physical_keys::uuid_bytes(entry_id)?)),
                     )
                     .and_where(col("b", "alive").eq(true))
-                    .and_where(col("b", "relation").eq(DIRECTORY_RELATION))
+                    .and_where(col("b", "relation_id").eq(physical_keys::name_expr(
+                        col("b", "space_id"),
+                        DIRECTORY_RELATION,
+                    )))
                     .join_as(
                         JoinType::InnerJoin,
                         Alias::new("weft_item"),
                         Alias::new("bc"),
                         Cond::all()
-                            .add(eq_col("bc", "app_id", "b", "app_id"))
-                            .add(eq_col("bc", "workspace_id", "b", "workspace_id"))
+                            .add(physical_keys::same_space("bc", "b"))
                             .add(eq_col("bc", "item_id", "b", "child_id")),
                     )
                     .and_where(col("bc", "alive").eq(true))
@@ -80,7 +80,7 @@ impl Store {
                             .add(
                                 Cond::all()
                                     .add(eq_col("e", "position", "b", "position"))
-                                    .add(col("e", "edge_sort").gte(col("b", "edge_sort"))),
+                                    .add(col("e", "edge_id").gte(col("b", "edge_id"))),
                             ),
                     );
             }

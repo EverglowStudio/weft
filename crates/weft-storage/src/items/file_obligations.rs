@@ -6,9 +6,9 @@ use super::{
 };
 use crate::Store;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect,
-    sea_query::{Alias, Expr, ExprTrait, Query},
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, FromQueryResult, QueryFilter,
+    QueryOrder, QuerySelect,
+    sea_query::{Alias, Asterisk, Expr, ExprTrait, JoinType, Order, Query},
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -74,14 +74,24 @@ impl Store {
             return Err(ItemError::InvalidPage);
         }
         let bound = u64::from(limit) + 1;
-        let items = item::Entity::find()
-            .filter(item::Column::FileHash.eq(hash))
-            .order_by_asc(item::Column::AppId)
-            .order_by_asc(item::Column::WorkspaceId)
-            .order_by_asc(item::Column::ItemId)
+        let query = Query::select()
+            .column((Alias::new("i"), Asterisk))
+            .expr_as(field("k", "app_id"), Alias::new("app_id"))
+            .expr_as(field("k", "workspace_id"), Alias::new("workspace_id"))
+            .from_as(Alias::new("weft_item"), Alias::new("i"))
+            .join_as(
+                JoinType::LeftJoin,
+                Alias::new("weft_item_space_key"),
+                Alias::new("k"),
+                field("i", "space_id").eq(field("k", "space_id")),
+            )
+            .and_where(field("i", "file_hash").eq(hash))
+            .order_by((Alias::new("k"), Alias::new("app_id")), Order::Asc)
+            .order_by((Alias::new("k"), Alias::new("workspace_id")), Order::Asc)
+            .order_by((Alias::new("i"), Alias::new("item_id")), Order::Asc)
             .limit(bound)
-            .all(tx)
-            .await?;
+            .to_owned();
+        let items = tx.query_all(&query).await?;
         let local = local_file::Entity::find()
             .filter(local_file::Column::Hash.eq(hash))
             .order_by_asc(local_file::Column::AppId)
@@ -99,23 +109,31 @@ impl Store {
             local: Vec::new(),
             retained: retained_hash(tx, hash).await?,
         };
-        for row in items {
-            let space = checked_key(&row.app_id, &row.workspace_id, &row.item_id)?;
+        for raw in items {
+            let row = item::Model::from_query_result(&raw, "")?;
+            let id = physical_keys::uuid_string(&row.item_id)?;
+            let space = checked_key(
+                &raw.try_get::<String>("", "app_id")?,
+                &raw.try_get::<String>("", "workspace_id")?,
+                &id,
+            )?;
             let item = queries::item_value(row).map_err(|_| ItemError::Schema)?;
             result.items.push(ItemHashReference { space, item });
         }
         for row in local {
             let space = checked_key(&row.app_id, &row.workspace_id, &row.item_id)?;
-            let current = item::Entity::find_by_id((
-                row.app_id.clone(),
-                row.workspace_id.clone(),
-                row.item_id.clone(),
-            ))
-            .one(tx)
-            .await?
-            .map(queries::item_value)
-            .transpose()
-            .map_err(|_| ItemError::Schema)?;
+            let current = if let Some(space_id) = physical_keys::find_space(tx, &space).await? {
+                item::Entity::find()
+                    .filter(item::Column::SpaceId.eq(space_id))
+                    .filter(item::Column::ItemId.eq(physical_keys::uuid_bytes(&row.item_id)?))
+                    .one(tx)
+                    .await?
+                    .map(queries::item_value)
+                    .transpose()
+                    .map_err(|_| ItemError::Schema)?
+            } else {
+                None
+            };
             if row
                 .source_pairing_id
                 .as_ref()
@@ -146,9 +164,6 @@ impl Store {
 /// views, copying bytes, or opening file readers. The outer lifecycle fence makes
 /// this participate in the same release decision as acquisition and capture.
 async fn retained_hash(tx: &DatabaseTransaction, hash: &str) -> ItemResult<bool> {
-    fn field(table: &str, name: &str) -> Expr {
-        Expr::col((Alias::new(table), Alias::new(name)))
-    }
     for (table, historical) in [("weft_item", false), ("weft_item_history", true)] {
         let mut pins = Query::select();
         pins.expr(Expr::val(1))
@@ -156,8 +171,8 @@ async fn retained_hash(tx: &DatabaseTransaction, hash: &str) -> ItemResult<bool>
                 Alias::new(super::retained_inputs::OWNERS),
                 Alias::new("pin"),
             )
-            .and_where(field("pin", "app_id").eq(field("f", "app_id")))
-            .and_where(field("pin", "workspace_id").eq(field("f", "workspace_id")))
+            .and_where(field("pin", "app_id").eq(field("k", "app_id")))
+            .and_where(field("pin", "workspace_id").eq(field("k", "workspace_id")))
             .and_where(field("pin", "change_head").gte(field("f", "valid_from")));
         if historical {
             pins.and_where(field("pin", "epoch").eq(field("f", "input_epoch")))
@@ -166,14 +181,20 @@ async fn retained_hash(tx: &DatabaseTransaction, hash: &str) -> ItemResult<bool>
             let epoch = Query::select()
                 .column(Alias::new("epoch"))
                 .from_as(Alias::new("weft_item_space"), Alias::new("s"))
-                .and_where(field("s", "app_id").eq(field("f", "app_id")))
-                .and_where(field("s", "workspace_id").eq(field("f", "workspace_id")))
+                .and_where(field("s", "app_id").eq(field("k", "app_id")))
+                .and_where(field("s", "workspace_id").eq(field("k", "workspace_id")))
                 .to_owned();
             pins.and_where(field("pin", "epoch").eq(Expr::SubQuery(None, Box::new(epoch.into()))));
         }
         let select = Query::select()
             .expr(Expr::val(1))
             .from_as(Alias::new(table), Alias::new("f"))
+            .join_as(
+                JoinType::InnerJoin,
+                Alias::new("weft_item_space_key"),
+                Alias::new("k"),
+                field("f", "space_id").eq(field("k", "space_id")),
+            )
             .and_where(field("f", "file_hash").eq(hash))
             .and_where(field("f", "alive").eq(true))
             .and_where(Expr::exists(pins))
@@ -194,4 +215,8 @@ fn checked_key(app: &str, workspace: &str, item: &str) -> ItemResult<ItemSpaceKe
     crdt::validate_key(&key).map_err(|_| ItemError::Schema)?;
     crdt::node_id(item).map_err(|_| ItemError::Schema)?;
     Ok(key)
+}
+
+fn field(table: &str, name: &str) -> Expr {
+    Expr::col((Alias::new(table), Alias::new(name)))
 }

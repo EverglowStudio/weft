@@ -97,8 +97,7 @@ impl GroupWitness {
         query
             .expr(Expr::val(1_i32))
             .from(input.table_as(QueryTable::Item, &start))
-            .and_where(col(&start, "app_id").eq(&key.app_id))
-            .and_where(col(&start, "workspace_id").eq(&key.workspace_id))
+            .cond_where(input.scope(key, &start))
             .and_where(col(&start, "alive").eq(true))
             .and_where(
                 col(&start, "item_id").eq(col(&format!("source_path_t{}", count - 1), "item_id")),
@@ -140,6 +139,7 @@ impl GroupWitness {
                 .cond_where(graph_queries::date_edge_predicate(
                     input,
                     &step.edge_predicate,
+                    key,
                     &self.edges[index],
                 )?)
                 .cond_where(graph_queries::date_item_predicate(
@@ -160,13 +160,13 @@ impl GroupWitness {
     ) -> ItemResult<Expr> {
         let (steps, owner) = traversal(&group.selector).ok_or(ItemError::InvalidPage)?;
         let index = steps.len() - 1;
-        let (kind, alias, id) = match owner {
-            DateSourceOwner::Target => ("item", &self.targets[index], "item_id"),
-            DateSourceOwner::Edge => ("edge", &self.edges[index], "edge_id"),
+        let (alias, owner_ref) = match owner {
+            DateSourceOwner::Target => (&self.targets[index], OwnerRef::item(&self.targets[index])),
+            DateSourceOwner::Edge => (&self.edges[index], OwnerRef::edge(&self.edges[index])),
         };
         match (&group.selector, &group.key) {
             (ItemGroupSelector::Target { .. }, ItemGroupKey::Target { id }) => {
-                Ok(col(alias, "item_id").eq(id))
+                Ok(col(alias, "item_id").eq(physical_keys::uuid_bytes(id)?))
             }
             (ItemGroupSelector::Target { .. }, ItemGroupKey::Missing) => Ok(Expr::val(false)),
             (ItemGroupSelector::Property { path, .. }, value) => {
@@ -174,14 +174,10 @@ impl GroupWitness {
                 property
                     .expr(Expr::val(1_i32))
                     .from(input.table_as(QueryTable::Property, "sp_group_value"))
-                    .and_where(col("sp_group_value", "app_id").eq(&key.app_id))
-                    .and_where(col("sp_group_value", "workspace_id").eq(&key.workspace_id))
-                    .and_where(col("sp_group_value", "owner_kind").eq(kind))
-                    .and_where(col("sp_group_value", "owner_id").eq(col(alias, id)))
-                    .and_where(col("sp_group_value", "path_key").eq(graph_index::path_key(path)?))
+                    .cond_where(input.owner_match("sp_group_value", &owner_ref))
                     .and_where(
-                        col("sp_group_value", "path")
-                            .eq(serde_json::to_string(path).map_err(|_| ItemError::InvalidPage)?),
+                        col("sp_group_value", "path_id")
+                            .eq(physical_keys::path_expr(input.space(key), path)?),
                     );
                 match value {
                     ItemGroupKey::Scalar { value } => {

@@ -5,28 +5,40 @@ use sea_orm::sea_query::{ColumnDef, Index, Table};
 pub(super) fn binary(name: &str) -> bool {
     matches!(
         name,
-        "title_sort"
+        "item_id"
+            | "edge_id"
+            | "parent_id"
+            | "child_id"
+            | "target_id"
+            | "title_sort"
             | "position"
-            | "edge_sort"
             | "entry_id"
-            | "path_key"
             | "value_key"
             | "value_hash"
             | "value_data"
-            | "time_key"
     )
 }
 
 pub(super) fn integer(name: &str) -> bool {
     matches!(
         name,
-        "file_size"
+        "space_id"
+            | "local_id"
+            | "owner_key"
+            | "owner_kind"
+            | "type_id"
+            | "relation_id"
+            | "property_id"
+            | "path_id"
+            | "name_id"
+            | "file_size"
             | "projected_bytes"
             | "valid_from"
             | "valid_to"
             | "history_bytes"
             | "history_rows"
             | "change_head"
+            | "time_key"
     )
 }
 
@@ -54,6 +66,24 @@ pub(in crate::items) async fn create_schema(tx: &DatabaseTransaction) -> ItemRes
             column.boolean();
         } else {
             column.text().extra(collation);
+        }
+        if matches!(
+            name,
+            "item_id" | "edge_id" | "parent_id" | "child_id" | "target_id"
+        ) {
+            column.check(physical_keys::uuid_check(
+                tx.get_database_backend(),
+                col(name),
+            ));
+        }
+        if matches!(name, "local_id" | "owner_key") {
+            column.check(col(name).gt(0_i64));
+        }
+        if name == "owner_kind" {
+            column.check(col(name).is_in([
+                physical_keys::OwnerKind::Item.as_i64(),
+                physical_keys::OwnerKind::Edge.as_i64(),
+            ]));
         }
         if !nullable(name) {
             column.not_null();
@@ -155,8 +185,7 @@ pub(in crate::items) async fn create_schema(tx: &DatabaseTransaction) -> ItemRes
         let retirement = Index::create()
             .name(format!("{history}_retirement"))
             .table(Alias::new(&history))
-            .col(Alias::new("app_id"))
-            .col(Alias::new("workspace_id"))
+            .col(Alias::new("space_id"))
             .col(Alias::new("valid_to"))
             .col(Alias::new("input_epoch"))
             .col(Alias::new("valid_from"))
@@ -170,14 +199,25 @@ pub(in crate::items) async fn validate_schema(conn: &impl ConnectionTrait) -> It
     for table in QueryTable::ALL {
         for (name, history) in [(table.name().to_owned(), false), (table.history(), true)] {
             let mut select = Query::select();
+            // SQLite may interpret an unqualified unknown quoted column as a
+            // string literal. Qualify every column, including empty-table probes.
             select
-                .from(Alias::new(name))
-                .columns(table.columns().iter().map(|column| Alias::new(*column)))
+                .from(Alias::new(&name))
+                .columns(
+                    table
+                        .columns()
+                        .iter()
+                        .map(|column| (Alias::new(&name), Alias::new(*column))),
+                )
                 .limit(0);
             if history {
-                select.columns(["input_epoch", "valid_to", "history_bytes"].map(Alias::new));
+                select.columns(
+                    ["input_epoch", "valid_to", "history_bytes"]
+                        .map(|column| (Alias::new(&name), Alias::new(column))),
+                );
             }
             db!(conn.query_all(&select)).map_err(|_| ItemError::Schema)?;
+            validate_owner_columns(conn, table, &name).await?;
         }
     }
     for (table, columns) in [
@@ -200,10 +240,75 @@ pub(in crate::items) async fn validate_schema(conn: &impl ConnectionTrait) -> It
     ] {
         let query = Query::select()
             .from(Alias::new(table))
-            .columns(columns.iter().map(|column| Alias::new(*column)))
+            .columns(
+                columns
+                    .iter()
+                    .map(|column| (Alias::new(table), Alias::new(*column))),
+            )
             .limit(0)
             .to_owned();
         db!(conn.query_all(&query)).map_err(|_| ItemError::Schema)?;
+    }
+    Ok(())
+}
+
+/// Column existence alone cannot reject an empty table with old owner types.
+/// Inspect only the owner-layout columns, for both current and historical rows.
+async fn validate_owner_columns(
+    conn: &impl ConnectionTrait,
+    table: QueryTable,
+    name: &str,
+) -> ItemResult<()> {
+    let columns: &[&str] = match table {
+        QueryTable::Item | QueryTable::Edge => &["local_id"],
+        QueryTable::Type
+        | QueryTable::Property
+        | QueryTable::Presence
+        | QueryTable::Reference
+        | QueryTable::Time => &["owner_kind", "owner_key"],
+        QueryTable::Definition => return Ok(()),
+    };
+    let mut query = Query::select();
+    let expected = match conn.get_database_backend() {
+        DbBackend::Sqlite => {
+            query
+                .expr_as(field("layout_columns", "type"), Alias::new("data_type"))
+                .from_function(
+                    Func::cust(Alias::new("pragma_table_info")).arg(name),
+                    Alias::new("layout_columns"),
+                )
+                .and_where(field("layout_columns", "name").is_in(columns.iter().copied()));
+            "integer"
+        }
+        DbBackend::Postgres => {
+            query
+                .column((Alias::new("layout_columns"), Alias::new("data_type")))
+                .from_as(
+                    (Alias::new("information_schema"), Alias::new("columns")),
+                    Alias::new("layout_columns"),
+                )
+                .and_where(
+                    field("layout_columns", "table_schema")
+                        .eq(Func::cust(Alias::new("current_schema"))),
+                )
+                .and_where(field("layout_columns", "table_name").eq(name))
+                .and_where(field("layout_columns", "column_name").is_in(columns.iter().copied()));
+            "bigint"
+        }
+        _ => return Err(ItemError::Schema),
+    };
+    let rows = db!(conn.query_all(&query)).map_err(|_| ItemError::Schema)?;
+    if rows.len() != columns.len() {
+        return Err(ItemError::Schema);
+    }
+    for row in rows {
+        if !row
+            .try_get::<String>("", "data_type")
+            .map_err(|_| ItemError::Schema)?
+            .eq_ignore_ascii_case(expected)
+        {
+            return Err(ItemError::Schema);
+        }
     }
     Ok(())
 }

@@ -1,6 +1,9 @@
 //! Real SQLite and reusable PostgreSQL contracts for bounded property hydration.
 #![cfg(not(target_arch = "wasm32"))]
 
+#[path = "item_support/physical.rs"]
+mod physical;
+
 use serde_json::{Value, json};
 use weft_storage::{
     Store,
@@ -207,17 +210,15 @@ async fn mixed_contract(store: &Store) {
         let update = Query::update()
             .table(Alias::new(table))
             .value(Alias::new(column), value)
-            .and_where(Expr::col(Alias::new("app_id")).eq(&fixture.space.app_id))
-            .and_where(Expr::col(Alias::new("workspace_id")).eq(&fixture.space.workspace_id))
+            .and_where(physical::namespace(table, &fixture.space))
             .to_owned();
         store.connection().execute(&update).await.unwrap();
     }
     let update = Query::update()
         .table(Alias::new("weft_item"))
         .value(Alias::new("properties"), "not-json")
-        .and_where(Expr::col(Alias::new("app_id")).eq(&fixture.space.app_id))
-        .and_where(Expr::col(Alias::new("workspace_id")).eq(&fixture.space.workspace_id))
-        .and_where(Expr::col(Alias::new("item_id")).eq(&fixture.parent))
+        .and_where(physical::scope(&fixture.space))
+        .and_where(Expr::col(Alias::new("item_id")).eq(physical::uuid(&fixture.parent)))
         .to_owned();
     store.connection().execute(&update).await.unwrap();
     assert_eq!(

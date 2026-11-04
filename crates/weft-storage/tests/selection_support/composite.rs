@@ -821,10 +821,12 @@ pub async fn threshold_and_collision(store: &Store) {
     let update = Query::update()
         .table(Alias::new("weft_item_property"))
         .value(Alias::new("value_hash"), digest.as_bytes().to_vec())
-        .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
-        .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
-        .and_where(Expr::col(Alias::new("owner_kind")).eq("edge"))
-        .and_where(Expr::col(Alias::new("path")).eq(serde_json::to_string(&["role"]).unwrap()))
+        .and_where(crate::physical::scope(&key))
+        .and_where(Expr::col(Alias::new("owner_kind")).eq(crate::physical::owner_kind("edge")))
+        .and_where(
+            crate::physical::column("weft_item_property", "path")
+                .eq(serde_json::to_string(&["role"]).unwrap()),
+        )
         .to_owned();
     store.connection().execute(&update).await.unwrap();
     let selection = assertion_selection(

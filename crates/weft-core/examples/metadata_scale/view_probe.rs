@@ -930,13 +930,14 @@ async fn threshold(
 
 fn file_bytes(fixture: &Fixture) -> Result<Value> {
     let mut files = serde_json::Map::new();
-    for name in [
-        "graph.sqlite3",
-        "graph.sqlite3-wal",
-        "graph.sqlite3-shm",
-        "graph.sqlite3-journal",
-    ] {
-        let path = fixture.root().join(name);
+    let database = fixture.database_path();
+    let base = database
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("database filename is not UTF-8")?;
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let name = format!("{base}{suffix}");
+        let path = database.with_file_name(&name);
         let value = match std::fs::metadata(path) {
             Ok(metadata) => {
                 #[cfg(unix)]
@@ -1000,6 +1001,7 @@ async fn acquire(store: &Store, fixture: &Fixture, edits: &mut Edits) -> Result<
             token.version == ItemReadVersion::from(&edits.state),
             "retained acquisition changed its source version",
         )?;
+        super::successor::check_token(fixture, &token)?;
         edits.token = Some(token);
         edits.acquisition_committed = false;
         edits.save(fixture)?;
@@ -1309,9 +1311,15 @@ async fn cycle(
     // does not manufacture a new cold-retained observation from an old token.
     if edits.completed > 0 && edits.token.is_none() {
         let cleanup = cleanup(store, fixture, edits).await?;
-        return Ok(
-            json!({"status": "resumed_cleanup_only", "cold_boundary": "unknown_after_resume", "cleanup": cleanup}),
-        );
+        let mut result = json!({"status": "resumed_cleanup_only", "cold_boundary": "unknown_after_resume", "cleanup": cleanup});
+        if fixture.successor.is_some() {
+            let mut proofs = vec![];
+            for applied in &edits.applied {
+                proofs.push(view_input::duplicate(store, applied).await?);
+            }
+            result["duplicate_proofs"] = json!(proofs);
+        }
+        return Ok(result);
     }
     let acquire_ms = if edits.token.is_none() {
         Some(acquire(store, fixture, edits).await?)
@@ -1321,6 +1329,10 @@ async fn cycle(
     let point = ItemReadPoint::Retained(edits.token.clone().ok_or("retained owner missing")?);
     let mut evidence = edits.evidence.clone().unwrap_or_else(|| json!({}));
     evidence["resumed"] = json!(resumed);
+    if fixture.successor.is_some() && evidence.get("input").is_none() {
+        evidence["input"] = json!(edits.token);
+        evidence["owner"] = json!(format!("vq4-{}", edits.attempt_id));
+    }
     if edits.completed == 0 {
         let request = Call::Members(ItemSelectionMemberRequest {
             scope: threshold_scope(),
@@ -1431,6 +1443,76 @@ async fn cycle(
     Ok(evidence)
 }
 
+async fn settle_only(store: &Store, fixture: &mut Fixture, mut edits: Edits) -> Result<Value> {
+    require(
+        edits.completed == 6
+            && edits.finished
+            && edits.token.is_none()
+            && !view_input::edit_next(fixture).try_exists()?,
+        "settle-only only supports the fully restored stopped cycle",
+    )?;
+    let initial = fixture.state(store).await?;
+    let expected = fixture
+        .successor
+        .as_ref()
+        .ok_or("successor context missing")?
+        .expected_after
+        .clone();
+    require(
+        initial == expected && edits.state == expected,
+        "settlement state differs from durable parent chain",
+    )?;
+    let evidence = edits
+        .evidence
+        .as_ref()
+        .ok_or("stopped retained evidence missing")?;
+    let token: RetainedItemInput = serde_json::from_value(evidence["input"].clone())?;
+    let prior_release = evidence["release"].clone();
+    require(
+        prior_release["released"] == true && prior_release["released_token_rejected"] == true,
+        "stopped parent did not durably record release",
+    )?;
+    edits.begin_recovery(fixture)?;
+    // Three fixed Items only; no readonly oracle or Unknown members scan.
+    restored(store, fixture).await?;
+    let mut proofs = vec![];
+    for applied in &edits.applied {
+        proofs.push(view_input::duplicate(store, applied).await?);
+    }
+    let start = Instant::now();
+    let released = store.item_release_retained(&token).await;
+    let duration_ms = millis(start);
+    require(
+        matches!(released, Err(ItemError::StaleVersion)),
+        "settlement parent token was not already released as its durable evidence states",
+    )?;
+    let rejected = store
+        .item_selection_members_at(
+            &space(),
+            &ItemReadPoint::Retained(token.clone()),
+            &empty_members(),
+        )
+        .await;
+    require(
+        matches!(rejected, Err(ItemError::StaleVersion)),
+        "settled parent token remains readable",
+    )?;
+    edits.done(fixture)?;
+    let state = fixture.state(store).await?;
+    require(
+        state == initial,
+        "settlement duplicates/release changed logical state",
+    )?;
+    Ok(
+        json!({"settlement": super::successor::settlement_provenance(fixture)?,
+        "initial_state": initial, "state": state, "new_batches": 0, "duplicate_batches": proofs.len(),
+        "duplicate_proofs": proofs, "cases": [], "views": summary(fixture)?,
+        "retained": {"prior_input": token, "prior_release": prior_release,
+            "current_token_rejected": true, "release": {"attempted": true, "released": false,
+                "already_absent": true, "released_token_rejected": true, "duration_ms": duration_ms}}}),
+    )
+}
+
 pub(super) async fn run(
     store: &Store,
     fixture: &mut Fixture,
@@ -1444,12 +1526,22 @@ pub(super) async fn run(
     guard(fixture, "view-probe")?;
     let prior = Edits::load(fixture, false)?;
     let needs_resume = prior.as_ref().is_some_and(Edits::needs_resume)
-        || fixture.root().join("views-edit.next.json").try_exists()?;
+        || view_input::edit_next(fixture).try_exists()?;
+    super::successor::check_view_action(fixture, prior.as_ref(), needs_resume)?;
+    if super::successor::is_settlement(fixture) {
+        require(
+            resume_from.is_none(),
+            "settle-only has an explicit stopped parent, not an implicit resume",
+        )?;
+        return settle_only(store, fixture, prior.ok_or("settlement copy missing")?).await;
+    }
     let resume = view_input::resume(fixture, "view-probe", resume_from, needs_resume)?;
     let initial_state = fixture.state(store).await?;
     let oracle = Oracle::new(fixture)?;
     let mut prior = Edits::load(fixture, resume.is_some())?;
-    if prior.as_ref().is_some_and(|v| !v.needs_resume()) {
+    view_input::admit_transfer_probe(fixture, &initial_state, prior.as_ref())?;
+    if prior.as_ref().is_some_and(|v| !v.needs_resume()) && !super::successor::is_recovery(fixture)
+    {
         let edits = prior.take().ok_or("settled edits missing")?;
         let views = view_input::settled_for_repeat(fixture)?;
         let expected = super::grow::expected_after_views(fixture, &views)?;
@@ -1462,7 +1554,7 @@ pub(super) async fn run(
         return Ok(
             json!({"views": summary(fixture)?, "initial_state": initial_state, "state": expected,
             "cases": cases, "new_batches": 0, "duplicate_batches": proofs["duplicate_batches"], "duplicate_proofs": proofs,
-            "threshold_transitions": {"execution": "prior_evidence", "witness": "views-edit.json"},
+            "threshold_transitions": {"execution": "prior_evidence", "witness": view_input::edit_name(fixture)},
             "retained": {"execution": "prior_evidence_not_repeated", "evidence": edits.evidence},
             "date_refresh": {"execution": "prior_evidence_not_repeated"}, "source_distribution": oracle.distribution(),
             "measurement": measurement()}),

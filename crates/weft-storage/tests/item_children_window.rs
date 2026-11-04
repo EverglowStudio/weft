@@ -1,6 +1,9 @@
 //! Live inclusive windows use the same projection and exclusive continuation as Children.
 #![cfg(not(target_arch = "wasm32"))]
 
+#[path = "item_support/physical.rs"]
+mod physical;
+
 use std::collections::BTreeMap;
 use weft_storage::{
     Store,
@@ -480,9 +483,8 @@ async fn equal_positions_use_exact_entry_uuid_bytes_for_inclusion_and_continuati
             Query::update()
                 .table(Alias::new("weft_item_edge"))
                 .value(Alias::new("position"), Expr::val(vec![0x80_u8]))
-                .and_where(Expr::col(Alias::new("app_id")).eq(&space().app_id))
-                .and_where(Expr::col(Alias::new("workspace_id")).eq(&space().workspace_id))
-                .and_where(Expr::col(Alias::new("parent_id")).eq(parent)),
+                .and_where(physical::scope(&space()))
+                .and_where(Expr::col(Alias::new("parent_id")).eq(physical::uuid(parent))),
         )
         .await
         .unwrap();
@@ -653,9 +655,10 @@ async fn projection_and_closed_pool_errors_keep_their_original_types() {
             Query::update()
                 .table(Alias::new("weft_item"))
                 .value(Alias::new("file_size"), Expr::val(-1_i64))
-                .and_where(Expr::col(Alias::new("app_id")).eq(&space().app_id))
-                .and_where(Expr::col(Alias::new("workspace_id")).eq(&space().workspace_id))
-                .and_where(Expr::col(Alias::new("item_id")).eq(&seeded.created_items["a"])),
+                .and_where(physical::scope(&space()))
+                .and_where(
+                    Expr::col(Alias::new("item_id")).eq(physical::uuid(&seeded.created_items["a"])),
+                ),
         )
         .await
         .unwrap();

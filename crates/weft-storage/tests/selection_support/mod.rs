@@ -6,7 +6,11 @@ mod retained_support;
 mod support_queries;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use weft_storage::{Store, items::*};
+use weft_storage::{
+    Store,
+    items::*,
+    sea_orm::{ConnectionTrait, DbBackend},
+};
 
 pub fn space(label: &str) -> ItemSpaceKey {
     ItemSpaceKey {
@@ -454,6 +458,70 @@ pub async fn assertions_and_paging(store: &Store) {
         ["work-128", "work-129"]
     );
     assert!(!second.has_more);
+
+    // Default-order continuation must preserve both Item point lookups and
+    // complete pages for current and retained reads.
+    let retained = store
+        .item_retain_current(&key, "member-point")
+        .await
+        .unwrap();
+    let mut expected = (0..130)
+        .map(|index| made.created_items[&format!("work-{index:03}")].clone())
+        .collect::<Vec<_>>();
+    expected.sort();
+    for point in [
+        ItemReadPoint::Current,
+        ItemReadPoint::Retained(retained.clone()),
+    ] {
+        let mut request = ItemSelectionMemberRequest {
+            order: vec![],
+            ..members(base.clone(), 128)
+        };
+        let mut actual = Vec::new();
+        for expected_len in [128, 2] {
+            if store.connection().get_database_backend() == DbBackend::Sqlite {
+                let plan = store
+                    .item_selection_explain_at(
+                        &key,
+                        &point,
+                        &ItemSelectionExplainRequest::Members {
+                            request: request.clone(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let item_accesses = plan
+                    .iter()
+                    .filter(|line| {
+                        let mut words = line.split_whitespace();
+                        matches!(words.next(), Some("SCAN" | "SEARCH")) && words.next() == Some("i")
+                    })
+                    .collect::<Vec<_>>();
+                assert!(!item_accesses.is_empty(), "{plan:#?}");
+                for line in item_accesses {
+                    // Item.local_id is SQLite's INTEGER PRIMARY KEY (rowid).
+                    assert!(
+                        (line.starts_with("SEARCH i ")
+                            && line.contains("space_id=?")
+                            && line.contains("item_id=?"))
+                            || line.as_str() == "SEARCH i USING INTEGER PRIMARY KEY (rowid=?)",
+                        "members require exact Item lookups: {plan:#?}"
+                    );
+                }
+            }
+            let page = store
+                .item_selection_members_at(&key, &point, &request)
+                .await
+                .unwrap();
+            assert_eq!(page.entries.len(), expected_len);
+            assert_eq!(page.has_more, expected_len == 128);
+            actual.extend(page.entries.into_iter().map(|entry| entry.id));
+            request.after = page.through;
+        }
+        assert_eq!(actual, expected);
+    }
+    store.item_release_retained(&retained).await.unwrap();
+
     for (threshold, value, exact) in [
         (0, 1, false),
         (129, 130, false),

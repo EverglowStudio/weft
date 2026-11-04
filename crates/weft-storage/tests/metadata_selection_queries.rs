@@ -1,5 +1,8 @@
 //! Native backends run the same bounded production-selection fixtures.
 #![cfg(not(target_arch = "wasm32"))]
+
+#[path = "item_support/physical.rs"]
+mod physical;
 mod selection_support;
 use weft_storage::{Store, items::*};
 

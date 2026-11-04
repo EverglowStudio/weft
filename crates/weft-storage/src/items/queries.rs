@@ -4,7 +4,7 @@ use super::{
     crdt,
     entities::{item, local_file},
     persistence,
-    query_source::{QuerySource, QueryTable},
+    query_source::{OwnerRef, QuerySource, QueryTable},
     *,
 };
 use crate::{Store, repository::db};
@@ -30,7 +30,7 @@ pub(super) fn read_point_binding(
     point: &ItemReadPoint,
     context: &impl serde::Serialize,
 ) -> ItemResult<String> {
-    let bytes = serde_json::to_vec(&("weft-item-read-point-v1", point, context))
+    let bytes = serde_json::to_vec(&("weft-item-read-point-v2", point, context))
         .map_err(|_| ItemError::InvalidPage)?;
     Ok(blake3::hash(&bytes).to_hex().to_string())
 }
@@ -58,7 +58,7 @@ fn encode_cursor(
     anchor: Option<&str>,
     id: &str,
 ) -> ItemResult<String> {
-    serde_json::to_string(&(key, direction, anchor, id)).map_err(|_| ItemError::InvalidPage)
+    serde_json::to_string(&(2_u8, key, direction, anchor, id)).map_err(|_| ItemError::InvalidPage)
 }
 
 fn encode_cursor_at(
@@ -84,9 +84,18 @@ fn decode_cursor(
     if after.len() > 2048 {
         return Err(ItemError::InvalidPage);
     }
-    let (scope, saved_direction, saved_anchor, id): (ItemSpaceKey, String, Option<String>, String) =
-        serde_json::from_str(after).map_err(|_| ItemError::InvalidPage)?;
-    if &scope != key || saved_direction != direction || saved_anchor.as_deref() != anchor {
+    let (version, scope, saved_direction, saved_anchor, id): (
+        u8,
+        ItemSpaceKey,
+        String,
+        Option<String>,
+        String,
+    ) = serde_json::from_str(after).map_err(|_| ItemError::InvalidPage)?;
+    if version != 2
+        || &scope != key
+        || saved_direction != direction
+        || saved_anchor.as_deref() != anchor
+    {
         return Err(ItemError::InvalidPage);
     }
     if anchor.is_some() && direction != "local" {
@@ -188,8 +197,8 @@ fn decode_ordered_cursor_at(
         return Err(ItemError::InvalidPage);
     }
     let position = crdt::position(&position)?.as_bytes().to_vec();
-    let id = crdt::edge_id(&id).map_err(|_| ItemError::InvalidPage)?;
-    Ok(Some((position, crdt::edge_sort(id))))
+    let id = physical_keys::uuid_bytes(&id).map_err(|_| ItemError::InvalidPage)?;
+    Ok(Some((position, id)))
 }
 fn file(
     hash: Option<String>,
@@ -223,7 +232,7 @@ pub(super) fn summary(row: &QueryResult) -> ItemResult<ItemSummary> {
     let title = row.try_get::<String>("", "title")?;
     crdt::validate_text(&title, MAX_ITEM_TITLE_BYTES).map_err(|_| ItemError::Schema)?;
     Ok(ItemSummary {
-        id: row.try_get("", "item_id")?,
+        id: physical_keys::uuid_result(row, "", "item_id")?,
         kind,
         types: projected_types(&row.try_get::<String>("", "types")?)?,
         title,
@@ -241,17 +250,17 @@ fn root_visible_at(input: &QuerySource, alias: &str, relation: &str) -> SimpleEx
     let incoming = Query::select()
         .expr(Expr::val(1))
         .from(input.table_as(QueryTable::Edge, "e"))
-        .and_where(eq_col("e", "app_id", alias, "app_id"))
-        .and_where(eq_col("e", "workspace_id", alias, "workspace_id"))
+        .and_where(physical_keys::same_space("e", alias))
         .and_where(eq_col("e", "child_id", alias, "item_id"))
         .and_where(col("e", "alive").eq(true))
-        .and_where(col("e", "relation").eq(relation))
+        .and_where(
+            col("e", "relation_id").eq(physical_keys::name_expr(col(alias, "space_id"), relation)),
+        )
         .join(
             JoinType::InnerJoin,
             input.table_as(QueryTable::Item, "p"),
             Cond::all()
-                .add(eq_col("p", "app_id", "e", "app_id"))
-                .add(eq_col("p", "workspace_id", "e", "workspace_id"))
+                .add(physical_keys::same_space("p", "e"))
                 .add(eq_col("p", "item_id", "e", "parent_id")),
         )
         .and_where(col("p", "alive").eq(true))
@@ -265,7 +274,7 @@ fn list_query(
     direction: &str,
     anchor: Option<&str>,
     limit: u32,
-) -> SelectStatement {
+) -> ItemResult<SelectStatement> {
     list_query_at(&QuerySource::current(), key, direction, anchor, limit)
 }
 
@@ -275,7 +284,7 @@ fn list_query_at(
     direction: &str,
     anchor: Option<&str>,
     limit: u32,
-) -> SelectStatement {
+) -> ItemResult<SelectStatement> {
     let scope = match (direction, anchor) {
         ("parents", Some(child)) => ItemQueryScope::Parents {
             child: child.to_owned(),
@@ -289,9 +298,9 @@ fn list_query_at(
             relation: DIRECTORY_RELATION.to_owned(),
         },
     };
-    let mut query = select_query(input, key, &scope, limit);
+    let mut query = select_query(input, key, &scope, limit)?;
     query.and_where(directory_visible_at(input, "i"));
-    query
+    Ok(query)
 }
 
 fn directory_visible(alias: &str) -> SimpleExpr {
@@ -302,11 +311,11 @@ fn directory_visible_at(input: &QuerySource, alias: &str) -> SimpleExpr {
     let typed = Query::select()
         .expr(Expr::val(1))
         .from(input.table_as(QueryTable::Type, "dt"))
-        .and_where(eq_col("dt", "app_id", alias, "app_id"))
-        .and_where(eq_col("dt", "workspace_id", alias, "workspace_id"))
-        .and_where(col("dt", "owner_kind").eq("item"))
-        .and_where(eq_col("dt", "owner_id", alias, "item_id"))
-        .and_where(col("dt", "type_id").eq(DIRECTORY_TYPE))
+        .cond_where(input.owner_match("dt", &OwnerRef::item(alias)))
+        .and_where(col("dt", "type_id").eq(physical_keys::name_expr(
+            col(alias, "space_id"),
+            DIRECTORY_TYPE,
+        )))
         .to_owned();
     col(alias, "kind").ne("metadata").or(Expr::exists(typed))
 }
@@ -317,7 +326,7 @@ pub(super) fn scope_query(
     input: &QuerySource,
     key: &ItemSpaceKey,
     scope: &ItemQueryScope,
-) -> SelectStatement {
+) -> ItemResult<SelectStatement> {
     let neighbor = match scope {
         ItemQueryScope::Children { parent, relation } => {
             Some((parent, relation, "parent_id", "child_id"))
@@ -330,8 +339,7 @@ pub(super) fn scope_query(
     let mut query = Query::select();
     query
         .from(input.table_as(QueryTable::Item, "i"))
-        .and_where(col("i", "app_id").eq(&key.app_id))
-        .and_where(col("i", "workspace_id").eq(&key.workspace_id))
+        .cond_where(input.scope(key, "i"))
         .and_where(col("i", "alive").eq(true));
     if let Some((anchor, relation, anchor_column, neighbor_column)) = neighbor {
         query
@@ -339,26 +347,27 @@ pub(super) fn scope_query(
                 JoinType::InnerJoin,
                 input.table_as(QueryTable::Edge, "e"),
                 Cond::all()
-                    .add(eq_col("e", "app_id", "i", "app_id"))
-                    .add(eq_col("e", "workspace_id", "i", "workspace_id"))
+                    .add(physical_keys::same_space("e", "i"))
                     .add(eq_col("e", neighbor_column, "i", "item_id")),
             )
-            .and_where(col("e", anchor_column).eq(anchor.as_str()))
-            .and_where(col("e", "relation").eq(relation.as_str()))
+            .and_where(col("e", anchor_column).eq(physical_keys::uuid_bytes(anchor)?))
+            .and_where(col("e", "relation_id").eq(physical_keys::name_expr(
+                input.space(key),
+                relation.as_str(),
+            )))
             .and_where(col("e", "alive").eq(true))
             .join(
                 JoinType::InnerJoin,
                 input.table_as(QueryTable::Item, "a"),
                 Cond::all()
-                    .add(eq_col("a", "app_id", "e", "app_id"))
-                    .add(eq_col("a", "workspace_id", "e", "workspace_id"))
+                    .add(physical_keys::same_space("a", "e"))
                     .add(eq_col("a", "item_id", "e", anchor_column)),
             )
             .and_where(col("a", "alive").eq(true));
     } else if let ItemQueryScope::Roots { relation } = scope {
         query.and_where(root_visible_at(input, "i", relation));
     }
-    query
+    Ok(query)
 }
 
 pub(super) fn select_query(
@@ -366,8 +375,9 @@ pub(super) fn select_query(
     key: &ItemSpaceKey,
     scope: &ItemQueryScope,
     limit: u32,
-) -> SelectStatement {
-    let mut query = scope_query(input, key, scope);
+) -> ItemResult<SelectStatement> {
+    let mut query = scope_query(input, key, scope)?;
+    query.column((Alias::new("i"), Alias::new("local_id")));
     // Explicit columns exclude Item properties, bodies and CRDT checkpoints from listings.
     for column in [
         "item_id",
@@ -388,7 +398,7 @@ pub(super) fn select_query(
     ) {
         if matches!(scope, ItemQueryScope::Children { .. }) {
             // Full bounded positions and UUID byte keys share the covering index.
-            for column in ["position", "edge_sort"] {
+            for column in ["position", "edge_id"] {
                 query.order_by((Alias::new("e"), Alias::new(column)), Order::Asc);
             }
         } else {
@@ -398,7 +408,6 @@ pub(super) fn select_query(
             "edge_id",
             "parent_id",
             "child_id",
-            "relation",
             "types",
             "name",
             "properties",
@@ -406,10 +415,14 @@ pub(super) fn select_query(
         ] {
             query.expr_as(col("e", column), Alias::new(format!("edge_{column}")));
         }
+        query.expr_as(
+            physical_keys::name_value(col("e", "relation_id")),
+            Alias::new("edge_relation"),
+        );
     } else {
         query.order_by((Alias::new("i"), Alias::new("item_id")), Order::Asc);
     }
-    query
+    Ok(query)
 }
 
 fn decode_list(
@@ -448,7 +461,7 @@ fn decode_list_at(
     for row in rows {
         let item = summary(&row)?;
         let edge = if anchor.is_some() {
-            let id: String = row.try_get("", "edge_edge_id")?;
+            let id = physical_keys::uuid_result(&row, "", "edge_edge_id")?;
             let position = loro::GraphPosition::try_from_bytes(row.try_get("", "edge_position")?)
                 .map_err(|_| ItemError::Schema)?
                 .to_string();
@@ -488,9 +501,9 @@ pub(super) fn edge_value(row: &QueryResult) -> ItemResult<ItemEdge> {
         return Err(ItemError::Schema);
     }
     Ok(ItemEdge {
-        id: row.try_get("", "edge_edge_id")?,
-        parent: row.try_get("", "edge_parent_id")?,
-        child: row.try_get("", "edge_child_id")?,
+        id: physical_keys::uuid_result(row, "", "edge_edge_id")?,
+        parent: physical_keys::uuid_result(row, "", "edge_parent_id")?,
+        child: physical_keys::uuid_result(row, "", "edge_child_id")?,
         relation,
         types: projected_types(&row.try_get::<String>("", "edge_types")?)?,
         name: row.try_get("", "edge_name")?,
@@ -560,9 +573,8 @@ impl Store {
                         .map(|column| Alias::new(*column)),
                 )
                 .from(input.table(QueryTable::Item))
-                .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
-                .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
-                .and_where(Expr::col(Alias::new("item_id")).eq(item_id))
+                .cond_where(input.scope(key, QueryTable::Item.name()))
+                .and_where(Expr::col(Alias::new("item_id")).eq(physical_keys::uuid_bytes(item_id)?))
                 .to_owned();
             let row = db!(tx.query_one(&query))?;
             row.map(|row| item_value(item::Model::from_query_result(&row, "")?))
@@ -608,9 +620,8 @@ impl Store {
                     .map(Alias::new),
                 )
                 .from(input.table(QueryTable::Item))
-                .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
-                .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
-                .and_where(Expr::col(Alias::new("item_id")).eq(item_id))
+                .cond_where(input.scope(key, QueryTable::Item.name()))
+                .and_where(Expr::col(Alias::new("item_id")).eq(physical_keys::uuid_bytes(item_id)?))
                 .to_owned();
             let row = db!(tx.query_one(&query))?;
             row.as_ref().map(summary).transpose()
@@ -629,8 +640,8 @@ impl Store {
         crdt::node_id(item_id)?;
         let mut query = Query::select();
         for column in [
-            "app_id",
-            "workspace_id",
+            "local_id",
+            "space_id",
             "item_id",
             "doc_id",
             "native_id",
@@ -679,17 +690,11 @@ impl Store {
                 JoinType::InnerJoin,
                 Alias::new("weft_item_space"),
                 Cond::all()
-                    .add(eq_col("weft_item", "app_id", "weft_item_space", "app_id"))
-                    .add(eq_col(
-                        "weft_item",
-                        "workspace_id",
-                        "weft_item_space",
-                        "workspace_id",
-                    )),
+                    .add(col("weft_item_space", "app_id").eq(&key.app_id))
+                    .add(col("weft_item_space", "workspace_id").eq(&key.workspace_id)),
             )
-            .and_where(col("weft_item", "app_id").eq(&key.app_id))
-            .and_where(col("weft_item", "workspace_id").eq(&key.workspace_id))
-            .and_where(col("weft_item", "item_id").eq(item_id));
+            .cond_where(physical_keys::scope(key, "weft_item"))
+            .and_where(col("weft_item", "item_id").eq(physical_keys::uuid_bytes(item_id)?));
         let row = db!(self.connection.query_one(&query))?.ok_or(ItemError::NotFound)?;
         Ok(ItemSnapshot {
             item: item_value(item::Model::from_query_result(&row, "")?)?,
@@ -773,9 +778,9 @@ impl Store {
                     None,
                 )
             };
-            let mut query = list_query_at(&input, key, direction, anchor, limit);
+            let mut query = list_query_at(&input, key, direction, anchor, limit)?;
             if ordered {
-                if let Some((position, edge_sort)) = after_order {
+                if let Some((position, edge_id)) = after_order {
                     query
                         .and_where(col("e", "position").gte(position.clone()))
                         .cond_where(
@@ -784,14 +789,17 @@ impl Store {
                                 .add(
                                     Cond::all()
                                         .add(col("e", "position").eq(position))
-                                        .add(col("e", "edge_sort").gt(edge_sort)),
+                                        .add(col("e", "edge_id").gt(edge_id)),
                                 ),
                         );
                 }
-            } else if anchor.is_some() {
-                query.and_where(col("e", "edge_id").gt(after_id));
-            } else {
-                query.and_where(col("i", "item_id").gt(after_id));
+            } else if !after_id.is_empty() {
+                let (alias, id) = if anchor.is_some() {
+                    ("e", "edge_id")
+                } else {
+                    ("i", "item_id")
+                };
+                query.and_where(col(alias, id).gt(physical_keys::uuid_bytes(&after_id)?));
             }
             let rows = db!(tx.query_all(&query))?;
             decode_list_at(point, rows, key, direction, anchor, after, limit)
@@ -896,12 +904,10 @@ impl Store {
             return Err(ItemError::InvalidMutation);
         }
         let _ = persistence::lock_space(tx, key).await?;
-        let row = db!(item::Entity::find_by_id((
-            key.app_id.clone(),
-            key.workspace_id.clone(),
-            item_id.to_owned()
-        ))
-        .one(tx))?;
+        let row = db!(item::Entity::find()
+            .filter(Expr::col(item::Column::SpaceId).eq(physical_keys::space_expr(key)))
+            .filter(item::Column::ItemId.eq(physical_keys::uuid_bytes(item_id)?))
+            .one(tx))?;
         let Some(row) = row else {
             return Ok((None, false));
         };
@@ -973,12 +979,10 @@ impl Store {
         let tx = persistence::begin(self).await?;
         let result = async {
             let _ = persistence::lock_space(&tx, key).await?;
-            let row = db!(item::Entity::find_by_id((
-                key.app_id.clone(),
-                key.workspace_id.clone(),
-                item_id.to_owned()
-            ))
-            .one(&tx))?
+            let row = db!(item::Entity::find()
+                .filter(Expr::col(item::Column::SpaceId).eq(physical_keys::space_expr(key)))
+                .filter(item::Column::ItemId.eq(physical_keys::uuid_bytes(item_id)?))
+                .one(&tx))?
             .ok_or(ItemError::NotFound)?;
             if !row.alive {
                 return Err(ItemError::NotFound);
@@ -1048,12 +1052,10 @@ impl Store {
         let tx = persistence::begin(self).await?;
         let result = async {
             let _ = persistence::lock_space(&tx, key).await?;
-            let row = db!(item::Entity::find_by_id((
-                key.app_id.clone(),
-                key.workspace_id.clone(),
-                state.item_id.clone()
-            ))
-            .one(&tx))?
+            let row = db!(item::Entity::find()
+                .filter(Expr::col(item::Column::SpaceId).eq(physical_keys::space_expr(key)))
+                .filter(item::Column::ItemId.eq(physical_keys::uuid_bytes(&state.item_id)?))
+                .one(&tx))?
             .ok_or(ItemError::NotFound)?;
             if row.kind != "file" || row.file_hash.as_deref() != Some(state.hash.as_str()) {
                 return Err(ItemError::StaleVersion);
@@ -1185,7 +1187,8 @@ pub(super) fn item_value(row: item::Model) -> ItemResult<Item> {
         return Err(ItemError::Schema);
     }
     crdt::validate_text(&row.title, MAX_ITEM_TITLE_BYTES)?;
-    if row.body_ref.as_ref().is_some_and(|id| id != &row.item_id) {
+    let item_id = physical_keys::uuid_string(&row.item_id)?;
+    if row.body_ref.as_ref().is_some_and(|id| id != &item_id) {
         return Err(ItemError::Schema);
     }
     let properties: ItemProperties =
@@ -1193,7 +1196,7 @@ pub(super) fn item_value(row: item::Model) -> ItemResult<Item> {
     crdt::properties_json(&properties)?;
     Ok(Item {
         summary: ItemSummary {
-            id: row.item_id,
+            id: item_id,
             kind,
             types: projected_types(&row.types)?,
             title: row.title,

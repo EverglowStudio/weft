@@ -14,13 +14,22 @@ pub(super) struct Position {
 
 impl Position {
     pub fn row(row: &QueryResult) -> ItemResult<Self> {
+        let kind = row.try_get("", "child_kind")?;
+        let identity = |column: &str| -> ItemResult<String> {
+            let bytes = row.try_get::<Vec<u8>>("", column)?;
+            if kind != 2 && bytes.is_empty() {
+                Ok(String::new())
+            } else {
+                physical_keys::uuid_string(&bytes)
+            }
+        };
         let result = Self {
-            kind: row.try_get("", "child_kind")?,
-            namespace_id: row.try_get("", "namespace_id")?,
-            source_id: row.try_get("", "source_id")?,
-            path_id: row.try_get("", "path_id")?,
-            edge_id: row.try_get("", "edge_id")?,
-            anchor_source: row.try_get("", "anchor_source")?,
+            kind,
+            namespace_id: physical_keys::uuid_result(row, "", "namespace_id")?,
+            source_id: identity("source_id")?,
+            path_id: identity("path_id")?,
+            edge_id: identity("edge_id")?,
+            anchor_source: physical_keys::uuid_result(row, "", "anchor_source")?,
         };
         result.validate()?;
         Ok(result)
@@ -47,43 +56,53 @@ impl Position {
         Ok(())
     }
 
-    pub fn component(&self) -> Expr {
+    pub fn component(&self) -> ItemResult<Expr> {
         let mut anchor = Query::select();
         anchor
             .expr(col("anchor", "component"))
             .from_as(Alias::new("source_child_candidates"), Alias::new("anchor"))
-            .and_where(col("anchor", "namespace_id").eq(&self.namespace_id))
+            .and_where(
+                col("anchor", "namespace_id").eq(physical_keys::uuid_bytes(&self.namespace_id)?),
+            )
             .and_where(col("anchor", "child_kind").eq(self.kind))
-            .and_where(col("anchor", "witness_source").eq(&self.anchor_source));
+            .and_where(
+                col("anchor", "witness_source").eq(physical_keys::uuid_bytes(&self.anchor_source)?),
+            );
         if self.kind == 2 {
             anchor
-                .and_where(col("anchor", "witness_path").eq(&self.path_id))
-                .and_where(col("anchor", "witness_edge").eq(&self.edge_id));
+                .and_where(
+                    col("anchor", "witness_path").eq(physical_keys::uuid_bytes(&self.path_id)?),
+                )
+                .and_where(
+                    col("anchor", "witness_edge").eq(physical_keys::uuid_bytes(&self.edge_id)?),
+                );
         }
         anchor.limit(1);
-        Expr::from(anchor)
+        Ok(Expr::from(anchor))
     }
 
-    pub fn resume(&self, alias: &str, backend: DbBackend) -> ItemResult<Cond> {
+    pub fn resume(&self, alias: &str) -> ItemResult<Cond> {
+        // Only namespace/directory rows have empty trailing identity keys.
+        let trailing = |id: &str| {
+            if self.kind != 2 && id.is_empty() {
+                Ok(Vec::new())
+            } else {
+                physical_keys::uuid_bytes(id)
+            }
+        };
         let keys = [
-            (col(alias, "component"), self.component()),
+            (col(alias, "component"), self.component()?),
             (col(alias, "child_kind"), Expr::val(self.kind)),
             (
-                bytes::text(col(alias, "namespace_id"), backend)?,
-                Expr::val(self.namespace_id.as_bytes().to_vec()),
+                col(alias, "namespace_id"),
+                Expr::val(physical_keys::uuid_bytes(&self.namespace_id)?),
             ),
             (
-                bytes::text(col(alias, "source_id"), backend)?,
-                Expr::val(self.source_id.as_bytes().to_vec()),
+                col(alias, "source_id"),
+                Expr::val(trailing(&self.source_id)?),
             ),
-            (
-                bytes::text(col(alias, "path_id"), backend)?,
-                Expr::val(self.path_id.as_bytes().to_vec()),
-            ),
-            (
-                bytes::text(col(alias, "edge_id"), backend)?,
-                Expr::val(self.edge_id.as_bytes().to_vec()),
-            ),
+            (col(alias, "path_id"), Expr::val(trailing(&self.path_id)?)),
+            (col(alias, "edge_id"), Expr::val(trailing(&self.edge_id)?)),
         ];
         let mut result = Cond::any();
         let mut equal = Cond::all();
@@ -109,7 +128,7 @@ impl Cursor {
     pub fn new(after: &str, binding: String, stamp: ItemReadVersion) -> ItemResult<Self> {
         if after.is_empty() {
             return Ok(Self {
-                format: 1,
+                format: 2,
                 binding,
                 stamp,
                 position: None,
@@ -120,7 +139,7 @@ impl Cursor {
             return Err(ItemError::InvalidPage);
         }
         let value: Self = serde_json::from_str(after).map_err(|_| ItemError::InvalidPage)?;
-        if value.format != 1 || value.binding != binding || value.stamp != stamp {
+        if value.format != 2 || value.binding != binding || value.stamp != stamp {
             return Err(ItemError::StaleVersion);
         }
         if let Some(position) = &value.position {

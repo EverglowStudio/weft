@@ -1,5 +1,8 @@
 //! Both native backends run the identical source namespace/occurrence contract.
 #![cfg(not(target_arch = "wasm32"))]
+
+#[path = "item_support/physical.rs"]
+mod physical;
 mod source_path_support;
 use weft_storage::{Store, items::*};
 

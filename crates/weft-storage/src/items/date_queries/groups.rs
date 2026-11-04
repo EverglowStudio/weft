@@ -21,9 +21,8 @@ async fn extent(
     let row = rows.first().ok_or(ItemError::Schema)?;
     let mut days = Vec::with_capacity(4);
     for name in ["lo_instant", "hi_instant", "lo_civil", "hi_civil"] {
-        let value: Option<Vec<u8>> = row.try_get("", name)?;
+        let value: Option<i64> = row.try_get("", name)?;
         if let Some(value) = value {
-            let value = sql::decode_integer(&value)?;
             if name.ends_with("instant") {
                 let (lo, hi) = plan.calendar.instant_extent(value)?;
                 days.extend([lo, hi]);

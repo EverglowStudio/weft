@@ -6,8 +6,8 @@ use weft_storage::{
     Store,
     items::*,
     sea_orm::{
-        ConnectionTrait,
-        sea_query::{Alias, Expr, ExprTrait, Query, SelectStatement},
+        ConnectionTrait, DbBackend,
+        sea_query::{Alias, Expr, ExprTrait, Func, Query, SelectStatement},
     },
 };
 
@@ -31,13 +31,55 @@ const PROJECTION_TABLES: [&str; 9] = [
     "weft_item_schema_issue",
 ];
 
+pub(super) fn space_id() -> Expr {
+    scalar(
+        Query::select()
+            .column(Alias::new("space_id"))
+            .from(Alias::new("weft_item_space_key"))
+            .and_where(Expr::col(Alias::new("app_id")).eq(space().app_id))
+            .and_where(Expr::col(Alias::new("workspace_id")).eq(space().workspace_id))
+            .to_owned(),
+    )
+}
+
+fn scalar(query: SelectStatement) -> Expr {
+    Expr::SubQuery(None, Box::new(query.into()))
+}
+
+fn name_id(name: &str) -> Expr {
+    scalar(
+        Query::select()
+            .column(Alias::new("name_id"))
+            .from(Alias::new("weft_item_name"))
+            .and_where(Expr::col(Alias::new("space_id")).eq(space_id()))
+            .and_where(Expr::col(Alias::new("name")).eq(name))
+            .to_owned(),
+    )
+}
+
+pub(super) fn name_value(id: Expr) -> Expr {
+    scalar(
+        Query::select()
+            .column(Alias::new("name"))
+            .from(Alias::new("weft_item_name"))
+            .and_where(Expr::col(Alias::new("name_id")).eq(id))
+            .to_owned(),
+    )
+}
+
 fn count_query(table: &str) -> SelectStatement {
-    Query::select()
+    let mut query = Query::select();
+    query
         .expr_as(Expr::val(1).count(), Alias::new("n"))
-        .from(Alias::new(table))
-        .and_where(Expr::col(Alias::new("app_id")).eq(space().app_id))
-        .and_where(Expr::col(Alias::new("workspace_id")).eq(space().workspace_id))
-        .to_owned()
+        .from(Alias::new(table));
+    if PROJECTION_TABLES.contains(&table) {
+        query.and_where(Expr::col(Alias::new("space_id")).eq(space_id()));
+    } else {
+        query
+            .and_where(Expr::col(Alias::new("app_id")).eq(space().app_id))
+            .and_where(Expr::col(Alias::new("workspace_id")).eq(space().workspace_id));
+    }
+    query.to_owned()
 }
 
 async fn count_rows(store: &Store, query: &SelectStatement) -> Result<u64> {
@@ -57,10 +99,9 @@ async fn selective_properties(store: &Store, fixture: &Fixture) -> Result<Value>
         let definition_query = Query::select()
             .column(Alias::new("definition"))
             .from(Alias::new("weft_item_definition"))
-            .and_where(Expr::col(Alias::new("app_id")).eq(space().app_id))
-            .and_where(Expr::col(Alias::new("workspace_id")).eq(space().workspace_id))
+            .and_where(Expr::col(Alias::new("space_id")).eq(space_id()))
             .and_where(Expr::col(Alias::new("kind")).eq("property"))
-            .and_where(Expr::col(Alias::new("name")).eq(name))
+            .and_where(Expr::col(Alias::new("name_id")).eq(name_id(name)))
             .and_where(Expr::col(Alias::new("active")).eq(true))
             .limit(2)
             .to_owned();
@@ -76,7 +117,7 @@ async fn selective_properties(store: &Store, fixture: &Fixture) -> Result<Value>
             "fixture audit expected an explicit disabled value index",
         )?;
         let mut presence = count_query("weft_item_presence");
-        presence.and_where(Expr::col(Alias::new("property_name")).eq(name));
+        presence.and_where(Expr::col(Alias::new("property_id")).eq(name_id(name)));
         let presence_rows = count_rows(store, &presence).await?;
         let expected_presence = if name == "fixture_seed" {
             fixture.manifest.count
@@ -91,12 +132,19 @@ async fn selective_properties(store: &Store, fixture: &Fixture) -> Result<Value>
         // path and its lookup digest; no JSON scan or assumed per-item row count.
         let path = serde_json::to_string(&[name])?;
         let path_key = blake3::hash(path.as_bytes()).as_bytes().to_vec();
+        let path_id = scalar(
+            Query::select()
+                .column(Alias::new("path_id"))
+                .from(Alias::new("weft_item_path"))
+                .and_where(Expr::col(Alias::new("space_id")).eq(space_id()))
+                .and_where(Expr::col(Alias::new("path_hash")).eq(path_key))
+                .and_where(Expr::col(Alias::new("path")).eq(path))
+                .to_owned(),
+        );
         let mut value_counts = BTreeMap::new();
         for table in ["weft_item_property", "weft_item_time"] {
             let mut query = count_query(table);
-            query
-                .and_where(Expr::col(Alias::new("path_key")).eq(path_key.clone()))
-                .and_where(Expr::col(Alias::new("path")).eq(path.clone()));
+            query.and_where(Expr::col(Alias::new("path_id")).eq(path_id.clone()));
             let rows = count_rows(store, &query).await?;
             require(
                 rows == 0,
@@ -161,7 +209,7 @@ async fn edge_projection_counts(store: &Store, fixture: &Fixture) -> Result<Valu
     let mut actual_rows = BTreeMap::new();
     for (&table, &expected) in &expected_rows {
         let mut query = count_query(table);
-        query.and_where(Expr::col(Alias::new("owner_kind")).eq("edge"));
+        query.and_where(Expr::col(Alias::new("owner_kind")).eq(1_i64));
         let actual = count_rows(store, &query).await?;
         if actual != expected {
             return Err(format!(
@@ -175,6 +223,50 @@ async fn edge_projection_counts(store: &Store, fixture: &Fixture) -> Result<Valu
         "expectation_source": "fixture authors/tags model and declared growth prefix",
         "base_authored_edges": base_authored_edges, "base_tagged_edges": base_tagged_edges,
         "growth_projection": growth, "expected_rows": expected_rows, "actual_rows": actual_rows}))
+}
+
+async fn time_column_types(store: &Store) -> Result<Value> {
+    let mut result = BTreeMap::new();
+    for table in ["weft_item_time", "weft_item_time_history"] {
+        let mut query = Query::select();
+        let expected = match store.connection().get_database_backend() {
+            DbBackend::Sqlite => {
+                query
+                    .expr_as(Expr::col(Alias::new("type")), Alias::new("data_type"))
+                    .from_function(
+                        Func::cust(Alias::new("pragma_table_info")).arg(table),
+                        Alias::new("columns"),
+                    )
+                    .and_where(Expr::col(Alias::new("name")).eq("time_key"));
+                "integer"
+            }
+            DbBackend::Postgres => {
+                query
+                    .column(Alias::new("data_type"))
+                    .from((Alias::new("information_schema"), Alias::new("columns")))
+                    .and_where(
+                        Expr::col(Alias::new("table_schema"))
+                            .eq(Func::cust(Alias::new("current_schema"))),
+                    )
+                    .and_where(Expr::col(Alias::new("table_name")).eq(table))
+                    .and_where(Expr::col(Alias::new("column_name")).eq("time_key"));
+                "bigint"
+            }
+            _ => return Err("unsupported Time audit backend".into()),
+        };
+        let row = store
+            .connection()
+            .query_one(&query)
+            .await?
+            .ok_or("missing Time column")?;
+        let actual: String = row.try_get("", "data_type")?;
+        require(
+            actual.eq_ignore_ascii_case(expected),
+            "Time projection is not native signed i64",
+        )?;
+        result.insert(table, actual.to_ascii_lowercase());
+    }
+    Ok(json!(result))
 }
 
 async fn projection_counts(store: &Store, fixture: &Fixture) -> Result<Value> {
@@ -200,12 +292,26 @@ async fn projection_counts(store: &Store, fixture: &Fixture) -> Result<Value> {
         schema_items > 0 && counts["weft_item_definition"] == schema_items,
         "schema projection count differs from registered manifest",
     )?;
+    // Manifest identities stay UUIDs; resolve this database's schema owner keys.
+    let schema_owners = Query::select()
+        .column(Alias::new("local_id"))
+        .from(Alias::new("weft_item"))
+        .and_where(Expr::col(Alias::new("space_id")).eq(space_id()))
+        .and_where(
+            Expr::col(Alias::new("item_id")).is_in(
+                fixture
+                    .manifest
+                    .schema_ids
+                    .values()
+                    .map(|id| uuid::Uuid::parse_str(id).map(|id| id.as_bytes().to_vec()))
+                    .collect::<std::result::Result<Vec<_>, _>>()?,
+            ),
+        )
+        .to_owned();
     let mut schema_query = count_query("weft_item_property");
     schema_query
-        .and_where(Expr::col(Alias::new("owner_kind")).eq("item"))
-        .and_where(
-            Expr::col(Alias::new("owner_id")).is_in(fixture.manifest.schema_ids.values().cloned()),
-        );
+        .and_where(Expr::col(Alias::new("owner_kind")).eq(0_i64))
+        .and_where(Expr::col(Alias::new("owner_key")).in_subquery(schema_owners));
     let schema_properties = count_rows(store, &schema_query).await?;
     require(
         schema_properties <= counts["weft_item_property"],
@@ -217,8 +323,9 @@ async fn projection_counts(store: &Store, fixture: &Fixture) -> Result<Value> {
         "business_property_index_rows": business_properties,
         "selective_properties": selective_properties(store, fixture).await?,
         "edge_projection_audit": edge_projection_counts(store, fixture).await?,
+        "time_key_column_types": time_column_types(store).await?,
         "property_row_definition": "distinct (owner,path,kind,value) scalar/null rows under effective value_index=true definitions; array members share their path; containers have no value row",
-        "ordering_projection": "title_sort is stored on weft_item; exact earliest integer keys are counted in weft_item_time"}))
+        "ordering_projection": "title_sort is stored on weft_item; Time current/history use native signed i64; Property value_key retains its binary encoding; retained Time charge is 8 logical bytes, independent of file allocation"}))
 }
 
 fn equal_projection_counts(expected: &Value, actual: &Value) -> Result<()> {
@@ -340,7 +447,7 @@ fn save_progress(
     Ok(())
 }
 
-async fn catch_up(
+pub(super) async fn catch_up(
     source: &Store,
     target: &Store,
     state: &ItemSpaceState,
@@ -349,6 +456,11 @@ async fn catch_up(
     input_fingerprint: &str,
 ) -> Result<Value> {
     let initial = through;
+    let target_before = target.item_state(&space()).await?;
+    require(
+        target_before.head <= state.head,
+        "raw sync target is beyond the fixed source",
+    )?;
     let mut bytes = 0u64;
     let mut pages = 0;
     let started = Instant::now();
@@ -396,7 +508,7 @@ async fn catch_up(
                 }
             }
             require(
-                receipt.applied && receipt.durable,
+                receipt.applied && receipt.durable && receipt.sequence == expected,
                 "raw update remained pending",
             )?;
         }
@@ -409,16 +521,17 @@ async fn catch_up(
         save_progress(progress, &state.epoch, input_fingerprint, through)?;
     }
     let actual = target.item_state(&space()).await?;
+    let mut expected = state.clone();
+    expected.peer_id = target_before.peer_id;
+    expected.epoch.clone_from(&target_before.epoch);
     require(
-        actual.applied_version == state.applied_version
-            && actual.item_count == state.item_count
-            && actual.edge_count == state.edge_count
-            && actual.pending == 0,
+        actual == expected && source.item_state(&space()).await? == *state,
         "raw replicas did not converge",
     )?;
     Ok(
         json!({"from": initial, "through": through, "batches": through - initial, "pages": pages,
         "source_epoch": state.epoch, "input_fingerprint": input_fingerprint,
+        "source_state": state, "target_before": target_before, "target_after": actual,
         "raw_fragment_bytes": bytes, "duration_ms": millis(started),
         "progress_durability": "durable target receipts, file fsync, atomic replacement, parent directory fsync",
         "transport": "production Store manifest/chunk APIs, same process; no HTTP/automatic peer sync claim"}),
@@ -433,24 +546,7 @@ fn verify_sync_edit_state(
     if duplicate {
         return require(before == after, "duplicate sync edit changed source state");
     }
-    let mut expected = before.clone();
-    expected.head = expected
-        .head
-        .checked_add(1)
-        .ok_or("sync edit head overflow")?;
-    expected.change_head = expected
-        .change_head
-        .checked_add(1)
-        .ok_or("sync edit change head overflow")?;
-    let writer = expected
-        .applied_version
-        .iter_mut()
-        .find(|writer| writer.peer_id == before.peer_id)
-        .ok_or("sync edit source writer missing from applied version")?;
-    writer.counter = writer
-        .counter
-        .checked_add(1)
-        .ok_or("sync edit source writer counter overflow")?;
+    let expected = super::grow::advanced(before, 0, 1)?;
     require(
         after == &expected,
         "new sync edit did not advance only head/change_head/source writer by one",
@@ -499,6 +595,13 @@ async fn synchronize(
     };
     let mut checks = BTreeMap::new();
     let outcome: Result<()> = async {
+        if super::successor::isolated_database(fixture).is_some() {
+            super::successor::check_sync_target(
+                fixture,
+                root,
+                &target.item_state(&space()).await?,
+            )?;
+        }
         let mut full = catch_up(
             source,
             &target,
@@ -617,6 +720,7 @@ async fn synchronize(
     };
     let passed = reopened["status"] == "passed";
     let report = json!({"mode": mode, "target_reused": target_reused,
+        "source_database": fixture.database_path(), "target_database": root.join("graph.sqlite3"),
         "transfer": result, "replica_reopen": reopened,
         "reopen_scope": "target Store closed and opened again in this process; operating-system caches retained"});
     if !passed {

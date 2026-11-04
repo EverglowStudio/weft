@@ -68,15 +68,24 @@ pub(super) async fn check(
 }
 
 async fn references(connection: &impl ConnectionTrait) -> Result<(), StoreError> {
-    for table in [SHARD, OPERATION, ITEM, EDGE] {
+    compact_references(connection).await?;
+    for table in [SHARD, OPERATION] {
         reject(connection, table, missing(SPACE, SPACE_KEY, &[])).await?;
+    }
+    for table in [ITEM, EDGE] {
+        reject(
+            connection,
+            table,
+            Expr::exists(raw_parent(SPACE, &[])).not(),
+        )
+        .await?;
     }
     for (table, kind) in [(ITEM, "items"), (EDGE, "entries")] {
         reject(
             connection,
             table,
             Expr::exists(
-                exists(SHARD, SPACE_KEY, &[("doc_id", "doc_id")])
+                raw_parent(SHARD, &[("doc_id", "doc_id")])
                     .and_where(col("p", "kind").eq(kind))
                     .to_owned(),
             )
@@ -86,7 +95,7 @@ async fn references(connection: &impl ConnectionTrait) -> Result<(), StoreError>
         reject(
             connection,
             table,
-            missing(OPERATION, SPACE_KEY, &[("created_by", "batch_id")]),
+            Expr::exists(raw_parent(OPERATION, &[("created_by", "batch_id")])).not(),
         )
         .await?;
     }
@@ -95,7 +104,7 @@ async fn references(connection: &impl ConnectionTrait) -> Result<(), StoreError>
         reject(
             connection,
             EDGE,
-            missing(ITEM, SPACE_KEY, &[(endpoint, "item_id")]),
+            missing(ITEM, &[("space_id", "space_id")], &[(endpoint, "item_id")]),
         )
         .await?;
     }
@@ -103,7 +112,7 @@ async fn references(connection: &impl ConnectionTrait) -> Result<(), StoreError>
         connection,
         LOCAL,
         Expr::exists(
-            exists(ITEM, SPACE_KEY, &[("item_id", "item_id")])
+            projected_item(connection.get_database_backend())
                 .and_where(col("p", "kind").eq("file"))
                 .and_where(col("p", "file_hash").eq(col("r", "hash")))
                 .and_where(col("p", "file_size").gte(col("r", "verified_bytes")))
@@ -177,6 +186,59 @@ async fn references(connection: &impl ConnectionTrait) -> Result<(), StoreError>
     Ok(())
 }
 
+/// Local dictionary identities must resolve in the same space for current and
+/// retained rows. Missing mappings cannot turn an existing fact into an empty read.
+async fn compact_references(connection: &impl ConnectionTrait) -> Result<(), StoreError> {
+    let space_id = &[("space_id", "space_id")][..];
+    for (table, dictionary, column) in [
+        (ITEM, None, ""),
+        (EDGE, Some("weft_item_name"), "relation_id"),
+        ("weft_item_type", Some("weft_item_name"), "type_id"),
+        ("weft_item_property", Some("weft_item_path"), "path_id"),
+        ("weft_item_presence", Some("weft_item_name"), "property_id"),
+        ("weft_item_reference", Some("weft_item_name"), "property_id"),
+        ("weft_item_time", Some("weft_item_path"), "path_id"),
+        ("weft_item_definition", Some("weft_item_name"), "name_id"),
+    ] {
+        for relation in [table.to_owned(), format!("{table}_history")] {
+            reject(
+                connection,
+                &relation,
+                missing("weft_item_space_key", space_id, &[]),
+            )
+            .await?;
+            if let Some(dictionary) = dictionary {
+                let id = if dictionary == "weft_item_name" {
+                    "name_id"
+                } else {
+                    "path_id"
+                };
+                reject(
+                    connection,
+                    &relation,
+                    missing(dictionary, space_id, &[(column, id)]),
+                )
+                .await?;
+            }
+        }
+    }
+    for table in ["weft_item_name", "weft_item_path", "weft_item_schema_issue"] {
+        reject(
+            connection,
+            table,
+            missing("weft_item_space_key", space_id, &[]),
+        )
+        .await?;
+    }
+    reject(
+        connection,
+        "weft_item_path",
+        missing("weft_item_name", space_id, &[("root_name_id", "name_id")]),
+    )
+    .await?;
+    Ok(())
+}
+
 async fn states(connection: &impl ConnectionTrait) -> Result<(), StoreError> {
     let unknown_kind = col("r", "kind").is_not_in(["metadata", "text", "structured", "file"]);
     let invalid_file = col("r", "kind").eq("file").and(
@@ -192,11 +254,12 @@ async fn states(connection: &impl ConnectionTrait) -> Result<(), StoreError> {
             .or(col("r", "file_size").is_not_null())
             .or(col("r", "media_type").is_not_null()),
     );
-    let invalid_body = col("r", "kind").is_in(["text", "structured"]).and(
-        col("r", "body_ref")
-            .is_null()
-            .or(col("r", "body_ref").ne(col("r", "item_id"))),
-    );
+    let invalid_body =
+        col("r", "kind")
+            .is_in(["text", "structured"])
+            .and(col("r", "body_ref").is_null().or(col("r", "body_ref").ne(
+                physical_keys::uuid_text(connection.get_database_backend(), col("r", "item_id")),
+            )));
     let unexpected_body = col("r", "kind")
         .is_in(["metadata", "file"])
         .and(col("r", "body_ref").is_not_null());
@@ -324,9 +387,20 @@ async fn job_references(connection: &impl ConnectionTrait) -> Result<(), StoreEr
             let present = Query::select()
                 .expr(Expr::val(1))
                 .from_as(Alias::new(target), Alias::new("p"))
-                .and_where(col("p", "app_id").eq(&app_id))
-                .and_where(col("p", "workspace_id").eq(&workspace_id))
-                .and_where(col("p", target_column).eq(col("r", column)))
+                .cond_where(physical_keys::scope(
+                    &crate::items::ItemSpaceKey {
+                        app_id: app_id.clone(),
+                        workspace_id: workspace_id.clone(),
+                    },
+                    "p",
+                ))
+                .and_where(
+                    physical_keys::uuid_text(
+                        connection.get_database_backend(),
+                        col("p", target_column),
+                    )
+                    .eq(col("r", column)),
+                )
                 .to_owned();
             reject(
                 connection,
@@ -341,6 +415,43 @@ async fn job_references(connection: &impl ConnectionTrait) -> Result<(), StoreEr
         }
         after = Some((namespace, command));
     }
+}
+
+/// Projection rows carry a local space ID; raw facts retain the natural namespace.
+fn raw_parent(table: &str, extra: &[(&str, &str)]) -> sea_orm::sea_query::SelectStatement {
+    let mut query = Query::select();
+    query
+        .expr(Expr::val(1))
+        .from_as(Alias::new(table), Alias::new("p"))
+        .join_as(
+            JoinType::InnerJoin,
+            Alias::new("weft_item_space_key"),
+            Alias::new("k"),
+            Cond::all()
+                .add(col("p", "app_id").eq(col("k", "app_id")))
+                .add(col("p", "workspace_id").eq(col("k", "workspace_id"))),
+        )
+        .and_where(col("k", "space_id").eq(col("r", "space_id")));
+    for (child, parent) in extra {
+        query.and_where(col("p", parent).eq(col("r", child)));
+    }
+    query
+}
+
+fn projected_item(backend: sea_orm::DbBackend) -> sea_orm::sea_query::SelectStatement {
+    Query::select()
+        .expr(Expr::val(1))
+        .from_as(Alias::new(ITEM), Alias::new("p"))
+        .join_as(
+            JoinType::InnerJoin,
+            Alias::new("weft_item_space_key"),
+            Alias::new("k"),
+            col("p", "space_id").eq(col("k", "space_id")),
+        )
+        .and_where(col("k", "app_id").eq(col("r", "app_id")))
+        .and_where(col("k", "workspace_id").eq(col("r", "workspace_id")))
+        .and_where(physical_keys::uuid_text(backend, col("p", "item_id")).eq(col("r", "item_id")))
+        .to_owned()
 }
 
 fn exists(

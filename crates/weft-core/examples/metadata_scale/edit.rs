@@ -217,6 +217,22 @@ pub(super) fn settled_receipts(fixture: &mut Fixture) -> Result<Vec<ItemBatchRec
     }
     let witnesses = load_witnesses(fixture, &id)?;
     receipt_sequences(&witnesses)?;
+    if let Some(origin) = &fixture.transfer_origin {
+        for (index, witness) in witnesses.iter().enumerate() {
+            if let Some(witness) = witness {
+                let receipt = witness
+                    .receipt
+                    .as_ref()
+                    .ok_or("pending transfer legacy receipt")?;
+                require(
+                    (index == 0 || witnesses[0].is_some())
+                        && !receipt.duplicate
+                        && receipt.sequence == origin.start().head + index as u64 + 1,
+                    "transfer requires local then incremental receipts immediately after seed",
+                )?;
+            }
+        }
+    }
     let mut receipts: Vec<_> = witnesses
         .into_iter()
         .flatten()
@@ -261,6 +277,17 @@ pub(super) async fn local_edit(store: &Store, fixture: &mut Fixture, sync: bool)
     let id = fixture.id(WORK_START)?;
     let phase = usize::from(sync);
     let mut witnesses = load_witnesses(fixture, &id)?;
+    let continuation = super::successor::is_continuation(fixture);
+    if continuation {
+        require(
+            witnesses
+                .iter()
+                .all(|w| w.as_ref().is_some_and(|w| w.receipt.is_some())),
+            "continuation requires both original successful legacy witnesses",
+        )?;
+    }
+    let original = witnesses[phase].clone();
+    let state_before = store.item_state(&space()).await?;
     require(
         witnesses[1 - phase]
             .as_ref()
@@ -339,8 +366,19 @@ pub(super) async fn local_edit(store: &Store, fixture: &mut Fixture, sync: bool)
         .item_mutate(&space(), command, None, &mutations)
         .await?;
     let elapsed = millis(started);
+    let expected_after = if result.receipt.duplicate {
+        state_before.clone()
+    } else {
+        super::grow::advanced(&state_before, 0, 1)?
+    };
     require(
-        result.receipt.applied && result.receipt.durable,
+        result.receipt.applied
+            && result.receipt.durable
+            && result.created_items.is_empty()
+            && result.created_edges.is_empty()
+            && result.state == expected_after
+            && store.item_state(&space()).await? == expected_after
+            && (result.receipt.duplicate || result.receipt.sequence == expected_after.head),
         "local property update did not apply",
     )?;
     let after = store
@@ -401,7 +439,7 @@ pub(super) async fn local_edit(store: &Store, fixture: &mut Fixture, sync: bool)
     witness.validate(&fixture.manifest.input_fingerprint, &id, phase)?;
     if let Some(previous) = witnesses[phase].as_ref().filter(|w| w.receipt.is_some()) {
         require(
-            previous.receipt == witness.receipt,
+            result.receipt.duplicate && previous.receipt == witness.receipt,
             "indexed edit replay changed its original command receipt",
         )?;
     }
@@ -409,12 +447,85 @@ pub(super) async fn local_edit(store: &Store, fixture: &mut Fixture, sync: bool)
     let indexed = verify_witnesses(store, &id, &witnesses).await?;
     // A crash before this save leaves a pending intent. Reads reject it even if
     // the mutation did not apply; replay retrieves the original durable receipt.
-    save_witness(fixture, phase, &witness)?;
+    if continuation {
+        require(
+            result.receipt.duplicate
+                && serde_json::to_value(&original)? == serde_json::to_value(Some(&witness))?,
+            "continuation cannot replace or recreate a legacy witness",
+        )?;
+    } else {
+        save_witness(fixture, phase, &witness)?;
+    }
     Ok(
         json!({"duration_ms": elapsed, "duplicate": result.receipt.duplicate, "durable": true,
+            "receipt": result.receipt, "state_before": state_before, "state_after": expected_after,
+            "state_transition_verified": true,
             "map_list_text_verified": true, "indexed_edits": indexed,
             "witness": WITNESS_FILES[phase]}),
     )
+}
+
+/// Pending intents permit only their one exact successor, never a live baseline.
+pub(super) async fn admit_transfer(
+    store: &Store,
+    fixture: &mut Fixture,
+    phase: &str,
+) -> Result<()> {
+    let id = fixture.id(WORK_START)?;
+    let witnesses = load_witnesses(fixture, &id)?;
+    let mut expected = fixture
+        .transfer_origin
+        .as_ref()
+        .ok_or("missing transfer origin")?
+        .start()
+        .clone();
+    let mut pending = None;
+    for (index, witness) in witnesses.iter().enumerate() {
+        if let Some(witness) = witness {
+            require(
+                index == 0 || witnesses[0].as_ref().is_some_and(|w| w.receipt.is_some()),
+                "transfer incremental edit must follow the real base probe edit",
+            )?;
+            if let Some(receipt) = &witness.receipt {
+                require(
+                    pending.is_none() && receipt.sequence == expected.head + 1,
+                    "transfer legacy receipt is not the next fixed command",
+                )?;
+                expected = super::grow::advanced(&expected, 0, 1)?;
+            } else {
+                require(pending.is_none(), "multiple pending legacy edits")?;
+                pending = Some(index);
+            }
+        }
+        let next = fixture
+            .root()
+            .join(WITNESS_FILES[index])
+            .with_extension("next.json");
+        require(
+            !next.try_exists()? || (pending == Some(index) && matches!(phase, "probe" | "audit")),
+            "unsettled legacy replacement requires its original edit phase",
+        )?;
+    }
+    require(
+        phase != "audit" || witnesses[0].is_some(),
+        "base probe must precede transfer audit",
+    )?;
+    let actual = store.item_state(&space()).await?;
+    if let Some(index) = pending {
+        require(
+            phase == "audit" || (phase == "probe" && index == 0),
+            "pending legacy edit requires its original write phase",
+        )?;
+        require(
+            actual == expected || actual == super::grow::advanced(&expected, 0, 1)?,
+            "pending legacy edit does not explain current replica state",
+        )
+    } else {
+        require(
+            actual == expected,
+            "replica differs from seed plus exact legacy receipts",
+        )
+    }
 }
 
 #[cfg(test)]
@@ -524,6 +635,8 @@ mod tests {
                 resume_from: None,
                 seed_report: None,
                 build_report: None,
+                transfer_report: None,
+                transfer_report_sha256: None,
             };
             let mut fixture = Fixture::open(&options)?;
             let store = Store::open(&database_url(&options.root)).await?;

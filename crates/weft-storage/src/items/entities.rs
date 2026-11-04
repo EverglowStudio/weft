@@ -110,12 +110,10 @@ pub(super) mod item {
     #[derive(Clone, Debug, PartialEq, Eq, sea_orm_macros::DeriveEntityModel)]
     #[sea_orm(table_name = "weft_item")]
     pub struct Model {
-        #[sea_orm(primary_key, auto_increment = false)]
-        pub app_id: String,
-        #[sea_orm(primary_key, auto_increment = false)]
-        pub workspace_id: String,
-        #[sea_orm(primary_key, auto_increment = false)]
-        pub item_id: String,
+        #[sea_orm(primary_key)]
+        pub local_id: i64,
+        pub space_id: i64,
+        pub item_id: Vec<u8>,
         pub doc_id: String,
         pub native_id: String,
         pub created_by: String,
@@ -147,24 +145,21 @@ pub(super) mod edge {
     #[derive(Clone, Debug, PartialEq, Eq, sea_orm_macros::DeriveEntityModel)]
     #[sea_orm(table_name = "weft_item_edge")]
     pub struct Model {
-        #[sea_orm(primary_key, auto_increment = false)]
-        pub app_id: String,
-        #[sea_orm(primary_key, auto_increment = false)]
-        pub workspace_id: String,
-        #[sea_orm(primary_key, auto_increment = false)]
-        pub edge_id: String,
+        #[sea_orm(primary_key)]
+        pub local_id: i64,
+        pub space_id: i64,
+        pub edge_id: Vec<u8>,
         pub doc_id: String,
         pub native_id: String,
         pub anchor_id: String,
         pub reference_id: String,
         pub created_by: String,
-        pub parent_id: String,
-        pub child_id: String,
-        pub relation: String,
+        pub parent_id: Vec<u8>,
+        pub child_id: Vec<u8>,
+        pub relation_id: i64,
         #[sea_orm(column_type = "Text")]
         pub types: String,
         pub position: Vec<u8>,
-        pub edge_sort: Vec<u8>,
         pub alive: bool,
         pub projected_bytes: i64,
         #[sea_orm(default_value = 0)]

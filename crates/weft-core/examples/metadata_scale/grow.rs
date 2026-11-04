@@ -1,5 +1,5 @@
 //! Same-library parallel assertion growth, with one exact durable pending command.
-use super::{Options, Result, edit, fixture::*, millis, require};
+use super::{Options, Result, audit, edit, fixture::*, millis, require};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -91,16 +91,16 @@ impl Formula {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Anchor {
-    path: PathBuf,
-    sha256: String,
+pub(super) struct Anchor {
+    pub path: PathBuf,
+    pub sha256: String,
 }
 
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn file_digest(path: &Path) -> Result<String> {
+pub(super) fn file_digest(path: &Path) -> Result<String> {
     let mut file = File::open(path)?;
     let mut digest = Sha256::new();
     let mut buffer = [0; 65536];
@@ -124,7 +124,7 @@ fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn anchor_json(path: &Path) -> Result<(Anchor, Value)> {
+pub(super) fn anchor_json(path: &Path) -> Result<(Anchor, Value)> {
     require(path.is_absolute(), "growth receipt path must be absolute")?;
     let path = path.canonicalize()?;
     let bytes = read_limited(&path, 64 * 1024 * 1024)?;
@@ -148,15 +148,15 @@ fn formula_hash() -> String {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Origin {
+pub(super) struct Origin {
     seed_report: Anchor,
     seed_measurement: Anchor,
     build_report: Anchor,
     executable_sha256: String,
-    fixture_sha256: String,
+    pub(super) fixture_sha256: String,
     input_fingerprint: String,
     identity_blake3: String,
-    root: PathBuf,
+    pub root: PathBuf,
     count: u64,
     seed: String,
     batch_size: usize,
@@ -166,6 +166,7 @@ struct Origin {
     formula_sha256: String,
     boundary_version: String,
     seed_state: ItemSpaceState,
+    pub transfer: Option<super::transfer::Transfer>,
     views: Option<Value>,
 }
 
@@ -196,6 +197,13 @@ impl Origin {
                 && measurement["resources"]["identity_map_closed"] == true,
             "seed report/measurement is not the original closed complete fixture",
         )?;
+        if options.transfer_report.is_some() {
+            require(
+                seed["files_after"]["fixture_sha256"].as_str()
+                    == Some(file_digest(&fixture.root().join("fixture.json"))?.as_str()),
+                "transferred fixture bytes differ from the original seed receipt",
+            )?;
+        }
         let seed_state: ItemSpaceState =
             serde_json::from_value(measurement["result"]["state"].clone())?;
         require(
@@ -244,10 +252,110 @@ impl Origin {
             formula_id: FORMULA_ID.into(),
             formula_sha256: formula_hash(),
             boundary_version: BOUNDARY.into(),
+            transfer: super::transfer::read(fixture, options, &seed_state)?,
             seed_state,
             views: None,
         })
     }
+
+    pub fn start(&self) -> &ItemSpaceState {
+        self.transfer
+            .as_ref()
+            .map_or(&self.seed_state, |transfer| &transfer.replica_seed_state)
+    }
+}
+
+pub(super) fn execution_origin(fixture: &Fixture) -> Result<Origin> {
+    if let Some(origin) = super::successor::continuation_origin(fixture) {
+        return Ok(origin.clone());
+    }
+    let mut origin = fixture
+        .transfer_origin
+        .clone()
+        .ok_or("missing transfer origin")?;
+    if let Some(context) = &fixture.successor {
+        origin.build_report = context.invocation.input.execution_build.clone();
+        origin.executable_sha256 = context.executable_sha256.clone();
+        origin.formula_sha256 = formula_hash();
+        if let Some(database) = super::successor::isolated_database(fixture) {
+            origin.root = fixture.root().canonicalize()?;
+            origin
+                .transfer
+                .as_mut()
+                .ok_or("isolated transfer provenance missing")?
+                .database = database.to_path_buf();
+        }
+    }
+    Ok(origin)
+}
+
+fn witness_root(fixture: &Fixture) -> &Path {
+    super::successor::witness_root(fixture)
+}
+
+fn manifest_name(fixture: &Fixture) -> &'static str {
+    if fixture.successor.is_some() {
+        "million-successor-growth.json"
+    } else {
+        MANIFEST
+    }
+}
+
+fn next_name(fixture: &Fixture) -> &'static str {
+    if fixture.successor.is_some() {
+        "million-successor-growth.next.json"
+    } else {
+        NEXT
+    }
+}
+
+fn attempt_name(fixture: &Fixture, id: &str) -> String {
+    let prefix = if fixture.successor.is_some() {
+        "million-successor-growth-attempt"
+    } else {
+        "growth-attempt"
+    };
+    format!("{prefix}-{id}.json")
+}
+
+pub(super) fn read_origin(fixture: &Fixture, options: &Options) -> Result<Origin> {
+    Origin::read(
+        fixture,
+        options,
+        &Formula::new(fixture.manifest.count, &fixture.manifest.seed)?,
+    )
+}
+
+pub(super) fn legacy_start(fixture: &mut Fixture) -> Result<Option<ItemSpaceState>> {
+    let Some(origin) = &fixture.transfer_origin else {
+        return Ok(None);
+    };
+    let start = origin.start().clone();
+    let receipts = edit::settled_receipts(fixture)?;
+    require(
+        receipts.iter().all(|r| r.sequence > start.head),
+        "legacy receipt precedes transfer seed",
+    )?;
+    Ok(Some(settle_edits(start, &receipts)?))
+}
+
+pub(super) fn known_transfer_state(fixture: &mut Fixture) -> Result<Option<ItemSpaceState>> {
+    let Some(start) = legacy_start(fixture)? else {
+        return Ok(None);
+    };
+    let views = super::view_probe::settled(fixture, &start)?;
+    let initial = views.as_ref().map_or(&start, |v| &v.state);
+    if let Some(growth) = &fixture.growth {
+        growth.validate(fixture)?;
+        let mut origin = execution_origin(fixture)?;
+        origin.views = views.as_ref().map(views_origin);
+        require(
+            growth.origin == origin && growth.initial_state == *initial,
+            "growth no longer follows the fixed transfer/legacy/views chain",
+        )?;
+        return Ok(Some(growth.last_state.clone()));
+    }
+    Ok(Some(initial.clone()))
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -327,7 +435,10 @@ impl Growth {
         require(
             self.format == 1
                 && self.origin.formula_id == FORMULA_ID
-                && self.origin.formula_sha256 == formula_hash()
+                && self.origin.formula_sha256
+                    == super::successor::continuation_formula(fixture)
+                        .map(str::to_owned)
+                        .unwrap_or_else(formula_hash)
                 && self.origin.boundary_version == BOUNDARY
                 && self.origin.count == fixture.manifest.count
                 && self.origin.seed == fixture.manifest.seed
@@ -448,7 +559,7 @@ pub(super) fn expected_after_views(
 
 /// Called after the map is open, so all failures still reach explicit map close.
 pub(super) fn load(fixture: &mut Fixture, options: &Options) -> Result<()> {
-    let path = fixture.root().join(MANIFEST);
+    let path = witness_root(fixture).join(manifest_name(fixture));
     if path.try_exists()? {
         let bytes = read_limited(&path, MAX_MANIFEST_BYTES)?;
         let growth: Growth = serde_json::from_slice(&bytes)?;
@@ -458,7 +569,9 @@ pub(super) fn load(fixture: &mut Fixture, options: &Options) -> Result<()> {
     }
     if options.phase != "grow" {
         require(
-            !fixture.root().join(NEXT).try_exists()?,
+            !witness_root(fixture)
+                .join(next_name(fixture))
+                .try_exists()?,
             "unsettled growth replacement; explicit grow resume required",
         )?;
         if let Some(growth) = &fixture.growth {
@@ -474,7 +587,11 @@ pub(super) fn load(fixture: &mut Fixture, options: &Options) -> Result<()> {
     Ok(())
 }
 
-fn advanced(before: &ItemSpaceState, edges: u64, batches: u64) -> Result<ItemSpaceState> {
+pub(super) fn advanced(
+    before: &ItemSpaceState,
+    edges: u64,
+    batches: u64,
+) -> Result<ItemSpaceState> {
     let mut result = before.clone();
     require(
         result.pending == 0,
@@ -511,7 +628,7 @@ fn advanced(before: &ItemSpaceState, edges: u64, batches: u64) -> Result<ItemSpa
     Ok(result)
 }
 
-fn settle_edits(
+pub(super) fn settle_edits(
     mut state: ItemSpaceState,
     receipts: &[ItemBatchReceipt],
 ) -> Result<ItemSpaceState> {
@@ -648,7 +765,7 @@ fn next_batch(
 }
 
 fn persist(fixture: &mut Fixture, mut next: Growth) -> Result<()> {
-    let path = fixture.root().join(MANIFEST);
+    let path = witness_root(fixture).join(manifest_name(fixture));
     let disk = if path.try_exists()? {
         Some(file_digest(&path)?)
     } else {
@@ -665,7 +782,7 @@ fn persist(fixture: &mut Fixture, mut next: Growth) -> Result<()> {
         bytes.len() as u64 <= MAX_MANIFEST_BYTES,
         "growth manifest exceeds bounded intent budget",
     )?;
-    let temporary = fixture.root().join(NEXT);
+    let temporary = witness_root(fixture).join(next_name(fixture));
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -674,7 +791,7 @@ fn persist(fixture: &mut Fixture, mut next: Growth) -> Result<()> {
     file.sync_all()?;
     drop(file);
     std::fs::rename(&temporary, path)?;
-    File::open(fixture.root())?.sync_all()?;
+    File::open(witness_root(fixture))?.sync_all()?;
     fixture.growth_disk_sha256 = Some(digest(&bytes));
     fixture.growth = Some(next);
     Ok(())
@@ -697,16 +814,17 @@ fn resume_bindings(fixture: &Fixture, value: &Value) -> Result<Vec<AttemptBindin
     let mut names = BTreeSet::new();
     for binding in &bindings {
         require(
-            matches!(binding.file.as_str(), MANIFEST | NEXT) && names.insert(binding.file.as_str()),
+            [manifest_name(fixture), next_name(fixture)].contains(&binding.file.as_str())
+                && names.insert(binding.file.as_str()),
             "growth file binding is unknown or duplicated",
         )?;
     }
-    for name in [MANIFEST, NEXT] {
+    for name in [manifest_name(fixture), next_name(fixture)] {
         let snapshot = value["files_after"]
             .get(name)
             .ok_or("resume report omits growth file existence")?;
         let binding = bindings.iter().find(|binding| binding.file == name);
-        let path = fixture.root().join(name);
+        let path = witness_root(fixture).join(name);
         require(
             path.try_exists()? == binding.is_some() && snapshot.is_null() == binding.is_none(),
             "growth file existence differs from the original exited attempt",
@@ -722,7 +840,7 @@ fn resume_bindings(fixture: &Fixture, value: &Value) -> Result<Vec<AttemptBindin
                         == Some(binding.attempt_id.as_str()),
                 "growth file SHA/attempt differs from its exact original binding",
             )?;
-            if name == MANIFEST {
+            if name == manifest_name(fixture) {
                 require(
                     fixture.growth_disk_sha256.as_deref() == Some(binding.sha256.as_str()),
                     "growth manifest changed since admission",
@@ -750,7 +868,7 @@ fn resume_anchor(fixture: &Fixture, options: &Options) -> Result<Option<Anchor>>
 }
 
 fn recover_replacement(fixture: &mut Fixture, resume: Option<&Anchor>) -> Result<()> {
-    let temporary = fixture.root().join(NEXT);
+    let temporary = witness_root(fixture).join(next_name(fixture));
     if !temporary.try_exists()? {
         return Ok(());
     }
@@ -760,7 +878,7 @@ fn recover_replacement(fixture: &mut Fixture, resume: Option<&Anchor>) -> Result
     let bindings = resume_bindings(fixture, &value)?;
     let binding = bindings
         .iter()
-        .find(|binding| binding.file == NEXT)
+        .find(|binding| binding.file == next_name(fixture))
         .ok_or("resume report does not bind growth.next.json")?;
     let bytes = read_limited(&temporary, MAX_MANIFEST_BYTES)?;
     require(
@@ -821,20 +939,23 @@ fn recover_replacement(fixture: &mut Fixture, resume: Option<&Anchor>) -> Result
     }
     // This exact, complete replacement is now durably admitted; malformed/unknown files stay put.
     File::open(&temporary)?.sync_all()?;
-    std::fs::rename(temporary, fixture.root().join(MANIFEST))?;
-    File::open(fixture.root())?.sync_all()?;
+    std::fs::rename(
+        temporary,
+        witness_root(fixture).join(manifest_name(fixture)),
+    )?;
+    File::open(witness_root(fixture))?.sync_all()?;
     fixture.growth_disk_sha256 = Some(digest(&bytes));
     fixture.growth = Some(next);
     Ok(())
 }
 
 fn write_attempt(fixture: &Fixture, id: &str, value: &Value) -> Result<()> {
-    let path = fixture.root().join(format!("growth-attempt-{id}.json"));
+    let path = witness_root(fixture).join(attempt_name(fixture, id));
     let file = OpenOptions::new().write(true).create_new(true).open(path)?;
     serde_json::to_writer(&file, value)?;
     file.sync_all()?;
     drop(file);
-    File::open(fixture.root())?.sync_all()?;
+    File::open(witness_root(fixture))?.sync_all()?;
     Ok(())
 }
 
@@ -863,7 +984,6 @@ async fn verify_created(
                 "edge_id",
                 "parent_id",
                 "child_id",
-                "relation",
                 "types",
                 "name",
                 "properties",
@@ -871,10 +991,21 @@ async fn verify_created(
             ]
             .map(Alias::new),
         )
+        .expr_as(
+            audit::name_value(Expr::col(Alias::new("relation_id"))),
+            Alias::new("relation"),
+        )
         .from(Alias::new("weft_item_edge"))
-        .and_where(Expr::col(Alias::new("app_id")).eq(space().app_id))
-        .and_where(Expr::col(Alias::new("workspace_id")).eq(space().workspace_id))
-        .and_where(Expr::col(Alias::new("edge_id")).is_in(result.created_edges.values().cloned()))
+        .and_where(Expr::col(Alias::new("space_id")).eq(audit::space_id()))
+        .and_where(
+            Expr::col(Alias::new("edge_id")).is_in(
+                result
+                    .created_edges
+                    .values()
+                    .map(|id| uuid::Uuid::parse_str(id).map(|id| id.as_bytes().to_vec()))
+                    .collect::<std::result::Result<Vec<_>, _>>()?,
+            ),
+        )
         .to_owned();
     let rows = store.connection().query_all(&query).await?;
     require(
@@ -883,7 +1014,10 @@ async fn verify_created(
     )?;
     let rows = rows
         .into_iter()
-        .map(|r| Ok((r.try_get::<String>("", "edge_id")?, r)))
+        .map(|r| {
+            let id = uuid::Uuid::from_slice(&r.try_get::<Vec<u8>>("", "edge_id")?)?.to_string();
+            Ok((id, r))
+        })
         .collect::<Result<BTreeMap<_, _>>>()?;
     for mutation in &pending.batch.mutations {
         let ItemMutation::Link {
@@ -909,8 +1043,10 @@ async fn verify_created(
         )?;
         let row = rows.get(id).ok_or("missing growth edge projection")?;
         require(
-            row.try_get::<String>("", "parent_id")? == *parent
-                && row.try_get::<String>("", "child_id")? == *child
+            uuid::Uuid::from_slice(&row.try_get::<Vec<u8>>("", "parent_id")?)?.to_string()
+                == *parent
+                && uuid::Uuid::from_slice(&row.try_get::<Vec<u8>>("", "child_id")?)?.to_string()
+                    == *child
                 && row.try_get::<String>("", "relation")? == *relation
                 && serde_json::from_str::<Vec<String>>(&row.try_get::<String>("", "types")?)?
                     == *types
@@ -1014,7 +1150,9 @@ async fn replay_last(
 }
 
 pub(super) async fn run(store: &Store, fixture: &mut Fixture, options: &Options) -> Result<Value> {
-    fixture.lock_growth()?;
+    if fixture.successor.is_none() {
+        fixture.lock_growth()?;
+    }
     fixture.growth_initial_extra_edges = Some(
         fixture
             .growth
@@ -1033,7 +1171,10 @@ pub(super) async fn run(store: &Store, fixture: &mut Fixture, options: &Options)
             && formula.base_edges == fixture.base_edge_count(),
         "growth target/base edge formula differs",
     )?;
-    let mut origin = Origin::read(fixture, options, &formula)?;
+    let mut origin = match &fixture.transfer_origin {
+        Some(_) => execution_origin(fixture)?,
+        None => Origin::read(fixture, options, &formula)?,
+    };
     let receipts = edit::settled_receipts(fixture)?;
     edit::verify_indexed_edits(store, fixture).await?;
     let initial_head = fixture
@@ -1045,7 +1186,7 @@ pub(super) async fn run(store: &Store, fixture: &mut Fixture, options: &Options)
         .filter(|receipt| initial_head.is_none_or(|head| receipt.sequence <= head))
         .cloned()
         .collect();
-    let expected_start = settle_edits(origin.seed_state.clone(), &earlier_receipts)?;
+    let expected_start = settle_edits(origin.start().clone(), &earlier_receipts)?;
     let settled_views = super::view_probe::settled(fixture, &expected_start)?;
     let expected_initial = if let Some(views) = &settled_views {
         require(
@@ -1054,9 +1195,19 @@ pub(super) async fn run(store: &Store, fixture: &mut Fixture, options: &Options)
                 .all(|receipt| receipt.sequence <= expected_start.head)
                 && views.initial_state == expected_start
                 && Some(views.new_batches) == views.input_batches.checked_add(views.edit_batches)
-                && views.edit_batches == 6
+                && views.edit_batches
+                    == fixture.successor.as_ref().map_or(Ok(6), |c| {
+                        c.history
+                            .as_ref()
+                            .ok_or("successor history missing")
+                            .and_then(|h| {
+                                h.edit_batches
+                                    .checked_add(6)
+                                    .ok_or("view cycle count overflow")
+                            })
+                    })?
                 && views.state == advanced(&expected_start, 0, views.new_batches)?,
-            "views must follow settled legacy edits and precede grow with one known six-edit cycle",
+            "views must follow settled legacy edits with exactly the declared historical/successor cycles",
         )?;
         origin.views = Some(views_origin(views));
         views.state.clone()
@@ -1094,9 +1245,7 @@ pub(super) async fn run(store: &Store, fixture: &mut Fixture, options: &Options)
                 "growth state changed outside declared writes",
             )?;
         }
-        let prior = fixture
-            .root()
-            .join(format!("growth-attempt-{}.json", growth.attempt_id));
+        let prior = witness_root(fixture).join(attempt_name(fixture, &growth.attempt_id));
         if !prior.try_exists()? {
             write_attempt(
                 fixture,
@@ -1246,9 +1395,7 @@ pub(super) fn finish(
     }
     let normal_closed =
         resources["store_closed"] == true && resources["identity_map_closed"] == true;
-    let path = fixture
-        .root()
-        .join(format!("growth-attempt-{}.json", growth.attempt_id));
+    let path = witness_root(fixture).join(attempt_name(fixture, &growth.attempt_id));
     // Failure before this invocation established a new attempt must leave its predecessor alone.
     if path.try_exists()? {
         return Ok(());
@@ -1265,6 +1412,19 @@ pub(super) fn finish(
     let mut next = growth.clone();
     next.normal_closed = business_ok && normal_closed && next.pending.is_none();
     persist(fixture, next)
+}
+
+#[cfg(test)]
+pub(super) fn test_transfer_origin(
+    fixture: &Fixture,
+    seed: ItemSpaceState,
+    transfer: super::transfer::Transfer,
+) -> Result<Origin> {
+    // In-process Store fixtures have no supervisor/build/seed report. These
+    // explicit test-only anchors are never written as successful evidence.
+    let mut origin = tests::growth(fixture, seed)?.origin;
+    origin.transfer = Some(transfer);
+    Ok(origin)
 }
 
 #[cfg(test)]
@@ -1292,6 +1452,8 @@ mod tests {
             resume_from: None,
             seed_report: None,
             build_report: None,
+            transfer_report: None,
+            transfer_report_sha256: None,
         }
     }
 
@@ -1313,7 +1475,7 @@ mod tests {
     }
 
     // Tests use their own receipts, not the external build/seed admission path.
-    fn growth(fixture: &Fixture, state: ItemSpaceState) -> Result<Growth> {
+    pub(super) fn growth(fixture: &Fixture, state: ItemSpaceState) -> Result<Growth> {
         let anchor = Anchor {
             path: fixture.root().join("test-receipt"),
             sha256: "test-only".into(),
@@ -1340,6 +1502,7 @@ mod tests {
                 formula_sha256: formula_hash(),
                 boundary_version: BOUNDARY.into(),
                 seed_state: state.clone(),
+                transfer: None,
                 views: None,
             },
             formula: Formula::new(fixture.manifest.count, &fixture.manifest.seed)?,

@@ -1,6 +1,5 @@
 //! Exact group keys and same-source witnesses; grouping stays inside SQL.
 use super::*;
-use sea_orm::sea_query::Func;
 
 fn source(selector: &ItemGroupSelector) -> DateSourceSelector {
     match selector {
@@ -51,18 +50,13 @@ fn owners(
         query.from_as(Alias::new("selection_units"), Alias::new(unit_alias));
         if units_first {
             // Enumerate admitted units before probing each live owner on SQLite.
-            // The text cast keeps UUID equality from propagating back into units.
             query
                 .cross_join(input.table_as(QueryTable::Item, "w_start"))
                 .cond_where(
                     Cond::all()
-                        .add(col("w_start", "app_id").eq(&key.app_id))
-                        .add(col("w_start", "workspace_id").eq(&key.workspace_id))
+                        .add(input.scope(key, "w_start"))
                         .add(col("w_start", "alive").eq(true))
-                        .add(
-                            col("w_start", "item_id")
-                                .eq(col(unit_alias, "unit_id").cast_as(Alias::new("text"))),
-                        ),
+                        .add(col("w_start", "item_id").eq(col(unit_alias, "unit_id"))),
                 );
         } else {
             plan::join_item(
@@ -76,8 +70,7 @@ fn owners(
     } else {
         query
             .from(input.table_as(QueryTable::Item, "w_start"))
-            .and_where(col("w_start", "app_id").eq(&key.app_id))
-            .and_where(col("w_start", "workspace_id").eq(&key.workspace_id))
+            .cond_where(input.scope(key, "w_start"))
             .and_where(col("w_start", "alive").eq(true))
             .and_where(col("w_start", "item_id").eq(col(unit_alias, "unit_id")));
     }
@@ -102,17 +95,15 @@ fn property(
     owner: &str,
     path: &[String],
 ) -> ItemResult<SelectStatement> {
-    let id = if kind == "item" { "item_id" } else { "edge_id" };
+    let owner_ref = if kind == "item" {
+        OwnerRef::item(owner)
+    } else {
+        OwnerRef::edge(owner)
+    };
     Ok(Query::select()
         .from(input.table_as(QueryTable::Property, "p"))
-        .and_where(col("p", "app_id").eq(col(owner, "app_id")))
-        .and_where(col("p", "workspace_id").eq(col(owner, "workspace_id")))
-        .and_where(col("p", "owner_kind").eq(kind))
-        .and_where(col("p", "owner_id").eq(col(owner, id)))
-        .and_where(col("p", "path_key").eq(graph_index::path_key(path)?))
-        .and_where(
-            col("p", "path").eq(serde_json::to_string(path).map_err(|_| ItemError::InvalidPage)?),
-        )
+        .cond_where(input.owner_match("p", &owner_ref))
+        .and_where(col("p", "path_id").eq(physical_keys::path_expr(col(owner, "space_id"), path)?))
         .to_owned())
 }
 
@@ -140,7 +131,7 @@ fn condition(
             }
         }
         (ItemGroupSelector::Target { .. }, ItemGroupKey::Target { id }) => {
-            Ok(col(owner, "item_id").eq(id))
+            Ok(col(owner, "item_id").eq(physical_keys::uuid_bytes(id)?))
         }
         (ItemGroupSelector::Target { .. }, ItemGroupKey::Missing) => Ok(Expr::val(false)),
         _ => Err(ItemError::InvalidPage),
@@ -258,16 +249,6 @@ pub(super) fn path_constraints(
     Ok(())
 }
 
-fn text_bytes(value: Expr, backend: DbBackend) -> ItemResult<Expr> {
-    Ok(match backend {
-        DbBackend::Sqlite => value.cast_as(Alias::new("blob")),
-        DbBackend::Postgres => Func::cust(Alias::new("convert_to"))
-            .args([value, Expr::val("UTF8")])
-            .into(),
-        _ => return Err(ItemError::Schema),
-    })
-}
-
 fn values(
     input: &QuerySource,
     key: &ItemSpaceKey,
@@ -309,22 +290,14 @@ fn values(
     }
     match selector {
         ItemGroupSelector::Property { path, .. } => {
-            let id = if kind == "item" { "item_id" } else { "edge_id" };
-            let owner_id = if units_first {
-                col(&owner, id).cast_as(Alias::new("text"))
+            let owner_ref = if kind == "item" {
+                OwnerRef::item(&owner)
             } else {
-                col(&owner, id)
+                OwnerRef::edge(&owner)
             };
-            let matching = Cond::all()
-                .add(col("gp", "app_id").eq(col(&owner, "app_id")))
-                .add(col("gp", "workspace_id").eq(col(&owner, "workspace_id")))
-                .add(col("gp", "owner_kind").eq(kind))
-                .add(col("gp", "owner_id").eq(owner_id))
-                .add(col("gp", "path_key").eq(graph_index::path_key(path)?))
-                .add(
-                    col("gp", "path")
-                        .eq(serde_json::to_string(path).map_err(|_| ItemError::InvalidPage)?),
-                );
+            let matching = input
+                .owner_match("gp", &owner_ref)
+                .add(col("gp", "path_id").eq(physical_keys::path_expr(input.space(key), path)?));
             if units_first {
                 // Keep the property owner/path probe behind its admitted witness.
                 query
@@ -341,17 +314,14 @@ fn values(
                 .expr_as(col("gp", "value_kind"), Alias::new("group_kind"))
                 .expr_as(col("gp", "value_data"), Alias::new("group_data"))
                 .expr_as(col("gp", "value_hash"), Alias::new("group_hash"))
-                .expr_as(col("gp", "owner_kind"), Alias::new("anchor_kind"))
-                .expr_as(col("gp", "owner_id"), Alias::new("anchor_owner"))
+                .expr_as(Expr::val(kind), Alias::new("anchor_kind"))
+                .expr_as(owner_ref.uuid(), Alias::new("anchor_owner"))
                 .expr_as(col("gp", "entry_id"), Alias::new("anchor_entry"));
         }
         ItemGroupSelector::Target { .. } => {
             query
                 .expr_as(Expr::val("target"), Alias::new("group_kind"))
-                .expr_as(
-                    text_bytes(col(&owner, "item_id"), backend)?,
-                    Alias::new("group_data"),
-                )
+                .expr_as(col(&owner, "item_id"), Alias::new("group_data"))
                 .expr_as(Expr::val("target"), Alias::new("anchor_kind"))
                 .expr_as(Expr::val(Vec::<u8>::new()), Alias::new("group_hash"))
                 .expr_as(col(&owner, "item_id"), Alias::new("anchor_owner"))
@@ -382,7 +352,10 @@ impl Position {
         Ok(Self {
             kind: row.try_get("", "group_kind")?,
             owner_kind: row.try_get("", "anchor_kind")?,
-            owner_id: row.try_get("", "anchor_owner")?,
+            owner_id: row
+                .try_get::<Option<Vec<u8>>>("", "anchor_owner")?
+                .map(|bytes| physical_keys::uuid_string(&bytes))
+                .transpose()?,
             entry_id: row
                 .try_get::<Option<Vec<u8>>>("", "anchor_entry")?
                 .map(|bytes| hex(&bytes)),
@@ -417,7 +390,7 @@ impl Position {
                 .from_as(Alias::new("selection_group_values"), Alias::new("anchor"))
                 .and_where(col("anchor", "group_kind").eq(&self.kind))
                 .and_where(col("anchor", "anchor_kind").eq(owner_kind))
-                .and_where(col("anchor", "anchor_owner").eq(owner_id))
+                .and_where(col("anchor", "anchor_owner").eq(physical_keys::uuid_bytes(owner_id)?))
                 .and_where(col("anchor", "anchor_entry").eq(entry))
                 .limit(1)
                 .to_owned(),
@@ -436,8 +409,7 @@ impl Key {
         match self.kind.as_str() {
             "missing" if data.is_empty() => Ok(ItemGroupKey::Missing),
             "target" => {
-                let id = String::from_utf8(data).map_err(|_| ItemError::InvalidPage)?;
-                crdt::node_id(&id).map_err(|_| ItemError::InvalidPage)?;
+                let id = physical_keys::uuid_string(&data)?;
                 Ok(ItemGroupKey::Target { id })
             }
             kind => Ok(ItemGroupKey::Scalar {

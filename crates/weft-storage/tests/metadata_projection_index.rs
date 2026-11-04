@@ -2,6 +2,12 @@
 
 mod item_support;
 
+#[path = "metadata_projection_index/owner_keys.rs"]
+mod owner_keys;
+
+#[path = "metadata_projection_index/old_owners.rs"]
+mod old_owners;
+
 use serde_json::json;
 use weft_storage::{
     Store, StoreError,
@@ -12,14 +18,14 @@ use weft_storage::{
     },
 };
 
-async fn property_column_types(connection: &impl ConnectionTrait) -> Vec<(String, String)> {
+async fn column_types(connection: &impl ConnectionTrait, table: &str) -> Vec<(String, String)> {
     let mut query = Query::select();
     if connection.get_database_backend() == DbBackend::Sqlite {
         query
             .column(Alias::new("name"))
             .expr_as(Expr::col(Alias::new("type")), Alias::new("data_type"))
             .from_function(
-                Func::cust(Alias::new("pragma_table_info")).arg("weft_item_property"),
+                Func::cust(Alias::new("pragma_table_info")).arg(table),
                 Alias::new("columns"),
             );
     } else {
@@ -30,7 +36,7 @@ async fn property_column_types(connection: &impl ConnectionTrait) -> Vec<(String
             .and_where(
                 Expr::col(Alias::new("table_schema")).eq(Func::cust(Alias::new("current_schema"))),
             )
-            .and_where(Expr::col(Alias::new("table_name")).eq("weft_item_property"));
+            .and_where(Expr::col(Alias::new("table_name")).eq(table));
     }
     query.order_by(Alias::new("name"), Order::Asc);
     connection
@@ -65,10 +71,13 @@ async fn empty_text_layout_contract(url: &str) {
             .unwrap()
             .is_empty()
     );
-    let columns = property_column_types(store.connection()).await;
-    assert_eq!(columns.len(), 12);
+    let columns = column_types(store.connection(), "weft_item_property").await;
+    assert_eq!(columns.len(), 10);
     for (column, data_type) in &columns {
-        let expected = if column == "valid_from" {
+        let expected = if matches!(
+            column.as_str(),
+            "space_id" | "owner_kind" | "owner_key" | "path_id" | "valid_from"
+        ) {
             if store.connection().get_database_backend() == DbBackend::Sqlite {
                 "integer"
             } else {
@@ -76,7 +85,7 @@ async fn empty_text_layout_contract(url: &str) {
             }
         } else if matches!(
             column.as_str(),
-            "entry_id" | "path_key" | "value_key" | "value_hash" | "value_data"
+            "entry_id" | "value_key" | "value_hash" | "value_data"
         ) {
             if store.connection().get_database_backend() == DbBackend::Sqlite {
                 "blob"
@@ -101,7 +110,20 @@ async fn empty_text_layout_contract(url: &str) {
     // but no space row whose version could otherwise reject the database.
     let mut old = Table::create();
     old.table(Alias::new("weft_item_property"));
-    for (column, _) in &columns {
+    for column in [
+        "app_id",
+        "workspace_id",
+        "owner_kind",
+        "owner_id",
+        "entry_id",
+        "path_key",
+        "path",
+        "value_kind",
+        "value_key",
+        "value_hash",
+        "value_data",
+        "valid_from",
+    ] {
         old.col(ColumnDef::new(Alias::new(column)).text().not_null());
     }
     let mut primary = Index::create();
@@ -116,7 +138,7 @@ async fn empty_text_layout_contract(url: &str) {
     }
     old.primary_key(&mut primary);
     store.connection().execute(&old).await.unwrap();
-    let before = property_column_types(store.connection()).await;
+    let before = column_types(store.connection(), "weft_item_property").await;
     assert!(before.iter().all(|(_, data_type)| data_type == "text"));
     store.close().await.unwrap();
     assert!(matches!(Store::open(url).await, Err(StoreError::Schema)));
@@ -126,7 +148,10 @@ async fn empty_text_layout_contract(url: &str) {
     ));
     assert!(matches!(Store::migrate(url).await, Err(StoreError::Schema)));
     let connection = Database::connect(url).await.unwrap();
-    assert_eq!(property_column_types(&connection).await, before);
+    assert_eq!(
+        column_types(&connection, "weft_item_property").await,
+        before
+    );
     assert!(connection.query_all(&spaces).await.unwrap().is_empty());
     connection.close().await.unwrap();
 }
@@ -147,6 +172,122 @@ async fn postgres_empty_text_property_layout_is_rejected_without_migration() {
     empty_text_layout_contract(&url).await;
 }
 
+async fn empty_binary_time_layout_contract(url: &str, old_table: &str) {
+    Store::migrate(url).await.unwrap();
+    let store = Store::open_existing(url).await.unwrap();
+    let spaces = Query::select()
+        .column(Alias::new("schema_version"))
+        .from(Alias::new("weft_item_space"))
+        .limit(1)
+        .to_owned();
+    assert!(
+        store
+            .connection()
+            .query_all(&spaces)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    for table in ["weft_item_time", "weft_item_time_history"] {
+        let columns = column_types(store.connection(), table).await;
+        let expected = if store.connection().get_database_backend() == DbBackend::Sqlite {
+            "integer"
+        } else {
+            "bigint"
+        };
+        assert_eq!(
+            columns
+                .iter()
+                .find(|(name, _)| name == "time_key")
+                .unwrap()
+                .1,
+            expected
+        );
+    }
+    let columns = column_types(store.connection(), old_table).await;
+    store
+        .connection()
+        .execute(&Table::drop().table(Alias::new(old_table)).to_owned())
+        .await
+        .unwrap();
+    // Reproduce SQL11's exact column types, including compact UUID/dictionary
+    // keys; only Time is binary. No space row can mask the physical check.
+    let mut old = Table::create();
+    old.table(Alias::new(old_table));
+    for (name, data_type) in &columns {
+        let old_name = if name == "owner_key" {
+            "owner_id"
+        } else {
+            name
+        };
+        let mut column = ColumnDef::new(Alias::new(old_name));
+        if name == "owner_kind" {
+            column.text();
+        } else if name == "owner_key"
+            || name == "time_key"
+            || matches!(data_type.as_str(), "blob" | "bytea")
+        {
+            column.blob();
+        } else if matches!(data_type.as_str(), "integer" | "bigint") {
+            column.big_integer();
+        } else {
+            assert_eq!(data_type, "text");
+            column.text();
+        }
+        old.col(column.not_null());
+    }
+    let mut primary = Index::create();
+    for name in ["space_id", "owner_kind", "owner_id", "path_id"] {
+        primary.col(Alias::new(name));
+    }
+    if old_table.ends_with("_history") {
+        primary
+            .col(Alias::new("input_epoch"))
+            .col(Alias::new("valid_from"));
+    }
+    old.primary_key(&mut primary);
+    store.connection().execute(&old).await.unwrap();
+    let before = column_types(store.connection(), old_table).await;
+    store.close().await.unwrap();
+    assert!(matches!(Store::open(url).await, Err(StoreError::Schema)));
+    assert!(matches!(
+        Store::open_existing(url).await,
+        Err(StoreError::Schema)
+    ));
+    assert!(matches!(Store::migrate(url).await, Err(StoreError::Schema)));
+    let connection = Database::connect(url).await.unwrap();
+    assert_eq!(column_types(&connection, old_table).await, before);
+    assert!(connection.query_all(&spaces).await.unwrap().is_empty());
+    connection.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_empty_binary_time_layouts_are_rejected_without_migration() {
+    for table in ["weft_item_time", "weft_item_time_history"] {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}?mode=rwc", dir.path().join("old.db").display());
+        empty_binary_time_layout_contract(&url, table).await;
+    }
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "requires a fresh empty isolated WEFT_TEST_DATABASE_URL PostgreSQL database"]
+async fn postgres_empty_binary_time_layout_is_rejected_without_migration() {
+    let url = std::env::var("WEFT_TEST_DATABASE_URL").expect("isolated PostgreSQL fixture");
+    assert!(url.starts_with("postgres://") || url.starts_with("postgresql://"));
+    empty_binary_time_layout_contract(&url, "weft_item_time").await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "requires a fresh empty isolated WEFT_TEST_DATABASE_URL PostgreSQL database"]
+async fn postgres_empty_binary_time_history_layout_is_rejected_without_migration() {
+    let url = std::env::var("WEFT_TEST_DATABASE_URL").expect("isolated PostgreSQL fixture");
+    assert!(url.starts_with("postgres://") || url.starts_with("postgresql://"));
+    empty_binary_time_layout_contract(&url, "weft_item_time_history").await;
+}
+
 async fn assert_index_rows(
     store: &Store,
     key: &ItemSpaceKey,
@@ -159,12 +300,10 @@ async fn assert_index_rows(
     {
         for &(kind, id) in owners {
             let query = Query::select()
-                .column(Alias::new("owner_id"))
+                .column(Alias::new("owner_key"))
                 .from(Alias::new(table))
-                .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
-                .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
-                .and_where(Expr::col(Alias::new("owner_kind")).eq(kind))
-                .and_where(Expr::col(Alias::new("owner_id")).eq(id))
+                .and_where(item_support::physical::scope(key))
+                .and_where(item_support::physical::owner(key, kind, id))
                 .to_owned();
             let rows = store.connection().query_all(&query).await.unwrap();
             assert_eq!(rows.len(), expected, "{table} rows for {kind}");
@@ -336,12 +475,14 @@ async fn batched_item_and_edge_indexes_are_complete_before_returning() {
             let properties = if ordinal == 3 { 96 } else { 28 };
             assert_index_rows(&store, &key, &[(kind, id)], [24, properties, 3]).await;
             let query = Query::select()
-                .columns(["path", "value_kind"].map(Alias::new))
+                .column(Alias::new("value_kind"))
+                .expr_as(
+                    item_support::physical::column("weft_item_property", "path"),
+                    Alias::new("path"),
+                )
                 .from(Alias::new("weft_item_property"))
-                .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
-                .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
-                .and_where(Expr::col(Alias::new("owner_kind")).eq(kind))
-                .and_where(Expr::col(Alias::new("owner_id")).eq(id))
+                .and_where(item_support::physical::scope(&key))
+                .and_where(item_support::physical::owner(&key, kind, id))
                 .and_where(Expr::col(Alias::new("value_kind")).is_in(["array", "object"]))
                 .to_owned();
             assert!(
@@ -353,12 +494,13 @@ async fn batched_item_and_edge_indexes_are_complete_before_returning() {
                     .is_empty()
             );
             let presence = Query::select()
-                .column(Alias::new("property_name"))
+                .expr_as(
+                    item_support::physical::column("weft_item_presence", "property_name"),
+                    Alias::new("property_name"),
+                )
                 .from(Alias::new("weft_item_presence"))
-                .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
-                .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
-                .and_where(Expr::col(Alias::new("owner_kind")).eq(kind))
-                .and_where(Expr::col(Alias::new("owner_id")).eq(id))
+                .and_where(item_support::physical::scope(&key))
+                .and_where(item_support::physical::owner(&key, kind, id))
                 .to_owned();
             let mut actual: Vec<String> = store
                 .connection()
@@ -519,12 +661,18 @@ async fn later_mutation_failure_rolls_back_batched_projection() {
     .await;
     for table in ["weft_item_type", "weft_item_property", "weft_item_presence"] {
         let query = Query::select()
-            .column(Alias::new("owner_id"))
+            .column(Alias::new("owner_key"))
             .from(Alias::new(table))
-            .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
-            .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
+            .and_where(item_support::physical::scope(&key))
             .and_where(
-                Expr::col(Alias::new("owner_id")).is_not_in(seed.created_items.values().cloned()),
+                Expr::col(Alias::new("owner_kind"))
+                    .ne(item_support::physical::owner_kind("item"))
+                    .or(item_support::physical::column(table, "owner_id").is_null())
+                    .or(item_support::physical::column(table, "owner_id").is_not_in(
+                        seed.created_items
+                            .values()
+                            .map(|id| item_support::physical::uuid(id)),
+                    )),
             )
             .to_owned();
         assert!(

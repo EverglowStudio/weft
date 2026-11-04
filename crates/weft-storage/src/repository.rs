@@ -94,22 +94,54 @@ impl Store {
             .connect_timeout(Duration::from_secs(5))
             .acquire_timeout(Duration::from_secs(5));
         #[cfg(not(target_arch = "wasm32"))]
-        if sqlite && !create_sqlite {
-            // Apply after SQLx parses the URL, overriding even an explicit mode=rwc.
-            options.map_sqlx_sqlite_opts(|options| options.create_if_missing(false));
-        }
-        #[cfg(not(target_arch = "wasm32"))]
         if sqlite {
+            options.map_sqlx_sqlite_opts(move |options| {
+                if create_sqlite {
+                    options
+                } else {
+                    // Apply after SQLx parses the URL, overriding even an explicit mode=rwc.
+                    options.create_if_missing(false)
+                }
+            });
             shuffle::configure(&mut options);
         }
         let connection = db!(Database::connect(options))?;
-        Ok(Self {
+        let store = Self {
             connection,
             body_cache: Default::default(),
             item_cache: Default::default(),
             #[cfg(target_arch = "wasm32")]
             _lease: lease,
-        })
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if sqlite {
+            let result = store.initialize_sqlite().await;
+            return store.finish_open(result).await;
+        }
+        Ok(store)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn initialize_sqlite(&self) -> Result<(), StoreError> {
+        let pool = self.connection.get_sqlite_connection_pool();
+        let mut connection = pool
+            .acquire()
+            .await
+            .map_err(|error| DbErr::Conn(sea_orm::RuntimeErr::SqlxError(error.into())))?;
+        // This connection setting reads the schema and can recover a hot journal.
+        // Run it after acquisition, outside the five-second pool wait budget,
+        // while startup owns the Store and can await its close on failure.
+        sqlx::query("PRAGMA cache_size = -32768")
+            .execute(&mut *connection)
+            .await
+            .map_err(|error| DbErr::Exec(sea_orm::RuntimeErr::SqlxError(error.into())))?;
+        // Keep the same parsed identity and create-if-missing policy on future
+        // connections. Hold this checkout until the replacement options are set.
+        let options = (*pool.connect_options())
+            .clone()
+            .pragma("cache_size", "-32768");
+        pool.set_connect_options(options);
+        Ok(())
     }
 
     pub async fn open(url: &str) -> Result<Self, StoreError> {

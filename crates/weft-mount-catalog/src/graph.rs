@@ -23,15 +23,12 @@ pub(crate) struct GraphEntry {
 }
 
 fn scope(query: &mut SelectStatement, key: &ItemSpaceKey, table: &str) {
-    query
-        .and_where(col(table, "app_id").eq(&key.app_id))
-        .and_where(col(table, "workspace_id").eq(&key.workspace_id));
+    query.and_where(col(table, "space_id").eq(sql::item_space(key)));
 }
 
 fn join(from: &str, column: &str, to: &str) -> Cond {
     Cond::all()
-        .add(col(from, "app_id").eq(col(to, "app_id")))
-        .add(col(from, "workspace_id").eq(col(to, "workspace_id")))
+        .add(col(from, "space_id").eq(col(to, "space_id")))
         .add(col(from, column).eq(col(to, "item_id")))
 }
 
@@ -40,16 +37,19 @@ fn directory(table: &str) -> SimpleExpr {
     let role = Query::select()
         .expr(Expr::val(1))
         .from_as(Alias::new("weft_item_type"), Alias::new("directory_type"))
-        .and_where(col("directory_type", "app_id").eq(col(table, "app_id")))
-        .and_where(col("directory_type", "workspace_id").eq(col(table, "workspace_id")))
-        .and_where(col("directory_type", "owner_kind").eq("item"))
-        .and_where(col("directory_type", "owner_id").eq(col(table, "item_id")))
-        .and_where(col("directory_type", "type_id").eq(DIRECTORY_TYPE))
+        .and_where(col("directory_type", "space_id").eq(col(table, "space_id")))
+        // SQL13 type projections use the Item owner kind and database-local key.
+        .and_where(col("directory_type", "owner_kind").eq(0_i64))
+        .and_where(col("directory_type", "owner_key").eq(col(table, "local_id")))
+        .and_where(
+            col("directory_type", "type_id")
+                .eq(sql::item_name(col(table, "space_id"), DIRECTORY_TYPE)),
+        )
         .to_owned();
     col(table, "kind").eq("metadata").and(Expr::exists(role))
 }
 
-pub(crate) fn edges(key: &ItemSpaceKey, parent: &str) -> SelectStatement {
+pub(crate) fn edges(key: &ItemSpaceKey, parent: &str) -> CatalogResult<SelectStatement> {
     let mut query = Query::select();
     query
         .from_as(Alias::new("weft_item_edge"), Alias::new("e"))
@@ -65,8 +65,10 @@ pub(crate) fn edges(key: &ItemSpaceKey, parent: &str) -> SelectStatement {
             Alias::new("p"),
             join("e", "parent_id", "p"),
         )
-        .and_where(col("e", "parent_id").eq(parent))
-        .and_where(col("e", "relation").eq(DIRECTORY_RELATION))
+        .and_where(col("e", "parent_id").eq(sql::uuid_bytes(parent)?))
+        .and_where(
+            col("e", "relation_id").eq(sql::item_name(col("e", "space_id"), DIRECTORY_RELATION)),
+        )
         .and_where(col("e", "alive").eq(true))
         .and_where(col("i", "alive").eq(true))
         .and_where(col("p", "alive").eq(true))
@@ -77,7 +79,7 @@ pub(crate) fn edges(key: &ItemSpaceKey, parent: &str) -> SelectStatement {
                 .add(col("i", "kind").eq("file")),
         );
     scope(&mut query, key, "e");
-    query
+    Ok(query)
 }
 
 fn columns(query: &mut SelectStatement) {
@@ -115,9 +117,9 @@ fn row(row: QueryResult) -> CatalogResult<GraphEntry> {
         return Err(CatalogError::Schema);
     }
     Ok(GraphEntry {
-        edge_id: row.try_get("", "edge_id")?,
-        parent_id: row.try_get("", "parent_id")?,
-        item_id: row.try_get("", "item_id")?,
+        edge_id: sql::uuid_result(&row, "edge_id")?,
+        parent_id: sql::uuid_result(&row, "parent_id")?,
+        item_id: sql::uuid_result(&row, "item_id")?,
         name: row.try_get("", "name")?,
         directory,
         file,
@@ -131,9 +133,9 @@ pub(crate) async fn edge(
     edge: &str,
 ) -> CatalogResult<Option<GraphEntry>> {
     sql::uuid(edge)?;
-    let mut query = edges(key, parent);
+    let mut query = edges(key, parent)?;
     columns(&mut query);
-    query.and_where(col("e", "edge_id").eq(edge));
+    query.and_where(col("e", "edge_id").eq(sql::uuid_bytes(edge)?));
     db.query_one(&query).await?.map(row).transpose()
 }
 
@@ -152,7 +154,7 @@ pub(crate) async fn current_file(
             Alias::new("file_size"),
             Alias::new("media_type"),
         ])
-        .and_where(col("i", "item_id").eq(id))
+        .and_where(col("i", "item_id").eq(sql::uuid_bytes(id)?))
         .and_where(col("i", "kind").eq("file"))
         .and_where(col("i", "alive").eq(true));
     scope(&mut query, key, "i");
@@ -168,7 +170,9 @@ pub(crate) async fn cursor(
     query
         .columns([Alias::new("epoch"), Alias::new("change_head")])
         .from_as(Alias::new("weft_item_space"), Alias::new("s"));
-    scope(&mut query, key, "s");
+    query
+        .and_where(col("s", "app_id").eq(&key.app_id))
+        .and_where(col("s", "workspace_id").eq(&key.workspace_id));
     let row = db.query_one(&query).await?.ok_or(CatalogError::NotFound)?;
     let head: i64 = row.try_get("", "change_head")?;
     if head < 0 {
@@ -193,13 +197,19 @@ pub(crate) async fn root(
         .from_as(Alias::new("weft_item"), Alias::new("i"))
         .join_as(
             JoinType::InnerJoin,
+            Alias::new("weft_item_space_key"),
+            Alias::new("k"),
+            col("k", "space_id").eq(col("i", "space_id")),
+        )
+        .join_as(
+            JoinType::InnerJoin,
             Alias::new("weft_item_space"),
             Alias::new("s"),
             Cond::all()
-                .add(col("s", "app_id").eq(col("i", "app_id")))
-                .add(col("s", "workspace_id").eq(col("i", "workspace_id"))),
+                .add(col("s", "app_id").eq(col("k", "app_id")))
+                .add(col("s", "workspace_id").eq(col("k", "workspace_id"))),
         )
-        .and_where(col("i", "item_id").eq(id))
+        .and_where(col("i", "item_id").eq(sql::uuid_bytes(id)?))
         .and_where(directory("i"))
         .and_where(col("i", "alive").eq(true));
     scope(&mut query, key, "i");
@@ -222,9 +232,12 @@ pub(crate) async fn unseen(
         .from_as(Alias::new("weft_mount_entry"), Alias::new("c"))
         .and_where(col("c", "mount_id").eq(&mount.mount_id))
         .and_where(col("c", "parent").eq(parent.occurrence_id))
-        .and_where(col("c", "bound_entry_id").eq(col("e", "edge_id")))
+        .and_where(col("c", "bound_entry_id").eq(sql::uuid_text(
+            db.get_database_backend(),
+            col("e", "edge_id"),
+        )))
         .to_owned();
-    let mut query = edges(&sql::space(mount), &parent.canonical_item_id);
+    let mut query = edges(&sql::space(mount), &parent.canonical_item_id)?;
     columns(&mut query);
     let staged = Query::select()
         .expr(Expr::val(1))
@@ -232,14 +245,19 @@ pub(crate) async fn unseen(
         .and_where(col("t", "mount_id").eq(&mount.mount_id))
         .and_where(col("t", "active").eq(true))
         .and_where(col("t", "target_parent").eq(parent.occurrence_id))
-        .and_where(col("t", "target_edge").eq(col("e", "edge_id")))
+        .and_where(col("t", "target_edge").eq(sql::uuid_text(
+            db.get_database_backend(),
+            col("e", "edge_id"),
+        )))
         .to_owned();
     query
         .and_where(Expr::exists(existing).not())
         .and_where(Expr::exists(staged).not())
-        .and_where(col("e", "edge_id").gt(after))
         .order_by((Alias::new("e"), Alias::new("edge_id")), Order::Asc)
         .limit(u64::from(limit));
+    if !after.is_empty() {
+        query.and_where(col("e", "edge_id").gt(sql::uuid_bytes(after)?));
+    }
     db.query_all(&query).await?.into_iter().map(row).collect()
 }
 
@@ -281,7 +299,12 @@ pub(crate) async fn lookup(
     parent: &entry::Model,
     name: &str,
 ) -> CatalogResult<Vec<GraphEntry>> {
-    let mut bound = name_bindings::at(mount, &parent.canonical_item_id, name);
+    let mut bound = name_bindings::at(
+        db.get_database_backend(),
+        mount,
+        &parent.canonical_item_id,
+        name,
+    )?;
     columns(&mut bound);
     bound.limit(2);
     let bound = db.query_all(&bound).await?;
@@ -292,13 +315,10 @@ pub(crate) async fn lookup(
         return bound.into_iter().map(row).collect();
     }
     let (base, suffix) = names::lookup(name)?;
-    let mut query = edges(&sql::space(mount), &parent.canonical_item_id);
+    let mut query = edges(&sql::space(mount), &parent.canonical_item_id)?;
     columns(&mut query);
     if let Some(suffix) = suffix {
-        let prefix = names::uuid_prefix(&suffix);
-        query
-            .and_where(col("e", "edge_id").gte(prefix.clone()))
-            .and_where(col("e", "edge_id").lt(format!("{prefix}g")));
+        uuid_prefix(&mut query, &suffix)?;
     } else {
         query.and_where(col("e", "name").eq(base));
     }
@@ -316,11 +336,11 @@ pub(crate) async fn display_name(
     }
     let key = sql::space(mount);
     let escaped = names::escaped(&value.name, usize::MAX);
-    let mut other = edges(&key, &value.parent_id);
+    let mut other = edges(&key, &value.parent_id)?;
     other
         .expr(Expr::val(1))
         .and_where(col("e", "name").eq(&value.name))
-        .and_where(col("e", "edge_id").ne(&value.edge_id))
+        .and_where(col("e", "edge_id").ne(sql::uuid_bytes(&value.edge_id)?))
         .limit(1);
     if escaped.len() <= MAX_NAME_BYTES
         && db.query_one(&other).await?.is_none()
@@ -331,14 +351,12 @@ pub(crate) async fn display_name(
     let simple = value.edge_id.replace('-', "");
     for length in (8..=32).step_by(4) {
         let suffix = &simple[..length];
-        let mut collision = edges(&key, &value.parent_id);
-        let prefix = names::uuid_prefix(suffix);
+        let mut collision = edges(&key, &value.parent_id)?;
         collision
             .expr(Expr::val(1))
-            .and_where(col("e", "edge_id").ne(&value.edge_id))
-            .and_where(col("e", "edge_id").gte(prefix.clone()))
-            .and_where(col("e", "edge_id").lt(format!("{prefix}g")))
+            .and_where(col("e", "edge_id").ne(sql::uuid_bytes(&value.edge_id)?))
             .limit(1);
+        uuid_prefix(&mut collision, suffix)?;
         let name = names::with_suffix(&value.name, suffix);
         if db.query_one(&collision).await?.is_none()
             && !name_bindings::reserved(db, mount, value, &name).await?
@@ -428,7 +446,28 @@ pub(crate) async fn empty(
     mount: &mount::Model,
     id: &str,
 ) -> CatalogResult<bool> {
-    let mut query = edges(&sql::space(mount), id);
+    let mut query = edges(&sql::space(mount), id)?;
     query.expr(Expr::val(1)).limit(1);
     Ok(db.query_one(&query).await?.is_none())
+}
+
+fn uuid_prefix(query: &mut SelectStatement, prefix: &str) -> CatalogResult<()> {
+    if prefix.is_empty() || prefix.len() > 32 || !prefix.len().is_multiple_of(2) {
+        return Err(CatalogError::Invalid);
+    }
+    let lower = uuid::Uuid::parse_str(&format!("{prefix:0<32}"))
+        .map_err(|_| CatalogError::Invalid)?
+        .as_bytes()
+        .to_vec();
+    query.and_where(col("e", "edge_id").gte(lower.clone()));
+    let mut upper = lower;
+    for index in (0..prefix.len() / 2).rev() {
+        let (next, overflow) = upper[index].overflowing_add(1);
+        upper[index] = next;
+        if !overflow {
+            query.and_where(col("e", "edge_id").lt(upper));
+            break;
+        }
+    }
+    Ok(())
 }
