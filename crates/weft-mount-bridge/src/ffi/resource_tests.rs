@@ -1,5 +1,7 @@
 use super::*;
 
+mod directory;
+
 const TOKEN: &str = "mount-contract-token-0123456789abcdef";
 const MOUNT: &str = "6c81abae-f0fe-4b9d-a970-de78d3404d72";
 

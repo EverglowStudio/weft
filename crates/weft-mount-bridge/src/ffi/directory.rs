@@ -179,7 +179,6 @@ impl MountBridge {
                         .enumeration_sequence
                         .checked_add(1)
                         .ok_or_else(capacity)?;
-                    state.enumerations.retain(|e| e.native_id != native_id);
                     (state.enumeration_sequence, String::new(), 0, include_dots)
                 } else {
                     let e = state
@@ -293,7 +292,11 @@ impl MountBridge {
                 has_more: page.has_more,
             };
             let mut state = lock(&inner.state);
-            state.enumerations.retain(|e| e.native_id != native_id);
+            // Concurrent native callbacks may enumerate the same directory.
+            // Replacing one page must preserve every other verifier's cursor.
+            state
+                .enumerations
+                .retain(|e| e.native_id != native_id || e.verifier != next_verifier);
             if state.enumerations.len() == MAX_ENUMERATIONS {
                 state.enumerations.pop_front();
             }
