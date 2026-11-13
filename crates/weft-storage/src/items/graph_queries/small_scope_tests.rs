@@ -153,10 +153,13 @@ async fn complete_scope_boundary_is_before_filters_and_cursor() {
                     if index < 2 { "selected" } else { "other" },
                     "same",
                 ));
+            }
+            // Keep fixture writes in the mutation API's existing contiguous batches.
+            for index in start..end {
                 mutations.push(link(
                     &format!("edge-{index}"),
                     ItemRef::Id(root.clone()),
-                    ItemRef::Temp(name),
+                    ItemRef::Temp(format!("work-{index}")),
                     "contains",
                 ));
             }
