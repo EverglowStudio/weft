@@ -223,7 +223,13 @@ final class WeftVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler,
             let lease = try callbacks.admit()
             defer { lease.finish() }
             let nativeID = try id(directory)
-            let generationLease = try await bridge.beginDirectory(nativeId: nativeID, cookie: cookie.rawValue, verifier: verifier.rawValue)
+            let generationLease: String
+            do {
+                generationLease = try await bridge.beginDirectory(nativeId: nativeID, cookie: cookie.rawValue, verifier: verifier.rawValue)
+            } catch {
+                directoryFailure(error, stage: "begin", cookie: cookie.rawValue, verifier: verifier.rawValue)
+                throw error
+            }
             do {
                 let result = try await enumeratePages(nativeID: nativeID, generationLease: generationLease,
                     cookie: cookie, verifier: verifier, request: request, packer: packer)
@@ -244,8 +250,14 @@ final class WeftVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler,
         var next = cookie.rawValue
         var current = verifier.rawValue
         while true {
-            let page = try await bridge.enumerateItem(nativeId: nativeID, leaseId: generationLease, cookie: next,
-                                                      verifier: current, includeDots: request == nil)
+            let page: NativeDirectoryPage
+            do {
+                page = try await bridge.enumerateItem(nativeId: nativeID, leaseId: generationLease, cookie: next,
+                                                     verifier: current, includeDots: request == nil)
+            } catch {
+                directoryFailure(error, stage: "page", cookie: next, verifier: current)
+                throw error
+            }
             guard page.entries.count <= 128, page.verifier != 0 else { throw fsError(EIO) }
             current = page.verifier
             for entry in page.entries {
@@ -262,5 +274,20 @@ final class WeftVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler,
             if !page.hasMore { return try required(FSEnumerateDirectoryResult(verifier: current)) }
             guard !page.entries.isEmpty else { throw fsError(EIO) }
         }
+    }
+
+    private func directoryFailure(_ error: Error, stage: String, cookie: UInt64, verifier: UInt64) {
+        // One bounded failure record; no item identity, names, lease or error text.
+        let cause: String
+        if case let MountError.Failure(code, message) = error, code == .invalidDirectoryCookie {
+            switch message {
+            case "directory cookie/verifier has retired": cause = "bridge_cookie"
+            case "mount operation failed": cause = "host_cookie"
+            default: cause = "other_cookie"
+            }
+        } else {
+            cause = "other"
+        }
+        log.error("directory stage=\(stage, privacy: .public) cookie=\(cookie) verifier=\(verifier) cause=\(cause, privacy: .public)")
     }
 }

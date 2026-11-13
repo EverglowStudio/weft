@@ -135,9 +135,9 @@ impl MountBridge {
             .await
     }
 
-    /// One bounded page cache per active enumeration. Cookies stay in Rust and
-    /// are scoped to the immutable native directory and its verifier. Replaying
-    /// a partially packed page never skips the rows the kernel did not accept.
+    /// Bounded page history for active enumerations. Cookies stay in Rust and
+    /// are scoped to the immutable native directory and its verifier. FSKit may
+    /// resume within an earlier page even after a later page has been packed.
     pub async fn enumerate_item(
         &self,
         native_id: u64,
@@ -181,22 +181,20 @@ impl MountBridge {
                         .ok_or_else(capacity)?;
                     (state.enumeration_sequence, String::new(), 0, include_dots)
                 } else {
-                    let e = state
+                    let (e, end) = state
                         .enumerations
                         .iter()
-                        .find(|e| {
+                        .filter(|e| {
                             e.native_id == native_id
                                 && e.verifier == verifier
                                 && e.generation == generation
                         })
+                        .filter_map(|e| {
+                            let end = e.start.checked_add(e.rows.len() as u64)?;
+                            (e.start <= cookie && cookie <= end).then_some((e, end))
+                        })
+                        .max_by_key(|(e, _)| e.start)
                         .ok_or_else(cookie_error)?;
-                    let end = e
-                        .start
-                        .checked_add(e.rows.len() as u64)
-                        .ok_or_else(cookie_error)?;
-                    if cookie < e.start || cookie > end {
-                        return Err(cookie_error());
-                    }
                     if cookie < end || !e.has_more {
                         let offset = (cookie - e.start) as usize;
                         return Ok(NativeDirectoryPage {
@@ -292,11 +290,11 @@ impl MountBridge {
                 has_more: page.has_more,
             };
             let mut state = lock(&inner.state);
-            // Concurrent native callbacks may enumerate the same directory.
-            // Replacing one page must preserve every other verifier's cursor.
-            state
-                .enumerations
-                .retain(|e| e.native_id != native_id || e.verifier != next_verifier);
+            // Keep earlier pages for kernel replay, including pages belonging
+            // to another concurrent enumeration of the same native directory.
+            state.enumerations.retain(|e| {
+                e.native_id != native_id || e.verifier != next_verifier || e.start != start
+            });
             if state.enumerations.len() == MAX_ENUMERATIONS {
                 state.enumerations.pop_front();
             }

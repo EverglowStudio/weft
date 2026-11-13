@@ -262,10 +262,11 @@ be filled by repeated bounded calls in the native adapter. `flushItem` drains
 already durable writes; it does not close/seal a writeback session. The SDK's one
 `closeItem(nativeId:)` closes all actual host handles for that native item.
 
-`enumerateItem(nativeId:cookie:verifier:includeDots:)` keeps opaque catalog
-cursors in Rust. It caches at most one 128-entry page per enumeration, with at
-most 64 enumeration caches. Partial packer acceptance can replay the remaining
-rows of that page. A retired verifier or older evicted page returns typed
+`enumerateItem(nativeId:leaseId:cookie:verifier:includeDots:)` keeps opaque catalog
+cursors in Rust. It caches at most 64 pages of 128 entries across all enumerations.
+Pages retain their native directory, verifier and starting cookie, so kernel
+continuations can replay an earlier page after a later page has been packed.
+A retired verifier or older evicted page returns typed
 `InvalidDirectoryCookie`, mapped by Swift to the FSKit error. Dots, when
 requested, count toward the 128-entry bound. Caching never materializes the
 whole namespace.

@@ -494,3 +494,168 @@ async fn s6_601_interleaved_enumerations_keep_independent_verifiers() {
     assert!(lock(&fixture.leases).is_empty());
     server.close(&bridge, root).await;
 }
+
+#[tokio::test]
+async fn s6_601_callback_replays_earlier_pages_without_rpc() {
+    let fixture = DirectoryFixture::new();
+    let expected = fixture.expected();
+    let server = Server::start(fixture.clone()).await;
+    let bridge = MountBridge::new(server.client.clone(), fixture.info.clone());
+    let root = bridge
+        .retain_item(bridge.root_item().await.unwrap())
+        .unwrap();
+    let first_lease = bridge.begin_directory(root, 0, 0).await.unwrap();
+    let first = bridge
+        .enumerate_item(root, first_lease.clone(), 0, 0, true)
+        .await
+        .unwrap();
+    check_page(&first, &expected, 0, 128); // Two dots and 126 real rows.
+    let verifier = first.verifier;
+    let second = bridge
+        .enumerate_item(root, first_lease.clone(), 128, verifier, true)
+        .await
+        .unwrap();
+    check_page(&second, &expected, 128, 128);
+    assert_eq!(second.verifier, verifier);
+    assert_eq!(fixture.pages.load(Ordering::SeqCst), 2);
+    bridge.end_directory(first_lease.clone()).await.unwrap();
+    assert!(lock(&fixture.leases).is_empty());
+
+    // Real FSKit resumed at cookie 114 after the bridge had read page two.
+    // A callback boundary must preserve the kernel's opaque resume position.
+    let resumed = bridge.begin_directory(root, 114, verifier).await.unwrap();
+    assert_ne!(resumed, first_lease);
+    let suffix = bridge
+        .enumerate_item(root, resumed.clone(), 114, verifier, true)
+        .await
+        .expect("a new callback may resume inside the preceding page");
+    check_page(&suffix, &expected, 114, 14);
+    assert_eq!(suffix.entries, first.entries[114..]);
+    assert_eq!(suffix.verifier, verifier);
+    let cached_second = bridge
+        .enumerate_item(root, resumed.clone(), 128, verifier, true)
+        .await
+        .unwrap();
+    assert_eq!(cached_second, second);
+    assert_eq!(
+        fixture.pages.load(Ordering::SeqCst),
+        2,
+        "page boundary replay must not fetch again"
+    );
+    for cookie in [256, 384] {
+        let page = bridge
+            .enumerate_item(root, resumed.clone(), cookie, verifier, true)
+            .await
+            .unwrap();
+        check_page(&page, &expected, cookie as usize, 128);
+        assert_eq!(page.verifier, verifier);
+    }
+    assert_eq!(fixture.pages.load(Ordering::SeqCst), 4);
+    bridge.end_directory(resumed).await.unwrap();
+
+    // Retaining only the latest two pages would still lose this valid replay.
+    let resumed = bridge.begin_directory(root, 114, verifier).await.unwrap();
+    let earlier = bridge
+        .enumerate_item(root, resumed.clone(), 114, verifier, true)
+        .await
+        .unwrap();
+    assert_eq!(earlier, suffix);
+    let cached_second = bridge
+        .enumerate_item(root, resumed.clone(), 128, verifier, true)
+        .await
+        .unwrap();
+    assert_eq!(cached_second, second);
+    assert_eq!(fixture.pages.load(Ordering::SeqCst), 4);
+    let last = bridge
+        .enumerate_item(root, resumed.clone(), 512, verifier, true)
+        .await
+        .unwrap();
+    check_page(&last, &expected, 512, 91);
+    assert_eq!(last.verifier, verifier);
+    assert_eq!(fixture.pages.load(Ordering::SeqCst), 5);
+    bridge.end_directory(resumed).await.unwrap();
+    assert!(lock(&fixture.leases).is_empty());
+    assert_eq!(lock(&fixture.retains).len(), 1, "dot-parent retain drained");
+    server.close(&bridge, root).await;
+}
+
+#[tokio::test]
+async fn s6_601_global_page_budget_retires_only_evicted_cookies() {
+    let fixture = DirectoryFixture::new();
+    let expected = fixture.expected();
+    let server = Server::start(fixture.clone()).await;
+    let bridge = MountBridge::new(server.client.clone(), fixture.info.clone());
+    let root = bridge
+        .retain_item(bridge.root_item().await.unwrap())
+        .unwrap();
+    let mut first_verifier = 0;
+
+    // Thirteen complete 601-row enumerations consume 65 pages from the shared
+    // 64-page budget, rather than reaching the simultaneous callback limit.
+    for enumeration in 0..13 {
+        let lease = bridge.begin_directory(root, 0, 0).await.unwrap();
+        let mut verifier = 0;
+        for (cookie, len) in [(0, 128), (128, 128), (256, 128), (384, 128), (512, 91)] {
+            let page = bridge
+                .enumerate_item(root, lease.clone(), cookie, verifier, true)
+                .await
+                .unwrap();
+            check_page(&page, &expected, cookie as usize, len);
+            if cookie == 0 {
+                verifier = page.verifier;
+                if enumeration == 0 {
+                    first_verifier = verifier;
+                } else {
+                    assert_ne!(verifier, first_verifier);
+                }
+            }
+            assert_eq!(page.verifier, verifier);
+            if enumeration == 12 && cookie == 384 {
+                assert_eq!(fixture.pages.load(Ordering::SeqCst), 64);
+                let replay_lease = bridge
+                    .begin_directory(root, 114, first_verifier)
+                    .await
+                    .unwrap();
+                let replay = bridge
+                    .enumerate_item(root, replay_lease.clone(), 114, first_verifier, true)
+                    .await
+                    .expect("the first page must survive until the shared budget is exceeded");
+                check_page(&replay, &expected, 114, 14);
+                assert_eq!(replay.verifier, first_verifier);
+                assert_eq!(fixture.pages.load(Ordering::SeqCst), 64);
+                bridge.end_directory(replay_lease).await.unwrap();
+            }
+        }
+        bridge.end_directory(lease).await.unwrap();
+    }
+    assert_eq!(fixture.pages.load(Ordering::SeqCst), 65);
+    assert!(lock(&fixture.leases).is_empty());
+    let lease = bridge
+        .begin_directory(root, 114, first_verifier)
+        .await
+        .unwrap();
+    assert!(matches!(
+        bridge
+            .enumerate_item(root, lease.clone(), 114, first_verifier, true)
+            .await,
+        Err(MountError::Failure {
+            code: FailureCode::InvalidDirectoryCookie,
+            ..
+        })
+    ));
+    let retained = bridge
+        .enumerate_item(root, lease.clone(), 128, first_verifier, true)
+        .await
+        .expect("evicting page one must preserve page two of the same enumeration");
+    check_page(&retained, &expected, 128, 128);
+    assert_eq!(retained.verifier, first_verifier);
+    assert_eq!(fixture.pages.load(Ordering::SeqCst), 65);
+    bridge.end_directory(lease).await.unwrap();
+    assert!(lock(&fixture.leases).is_empty());
+    assert_eq!(
+        lock(&fixture.retains).len(),
+        1,
+        "all dot-parent retains drained"
+    );
+    server.close(&bridge, root).await;
+}

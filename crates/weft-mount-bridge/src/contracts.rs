@@ -806,7 +806,7 @@ async fn native_identity_never_rebinds_and_alias_attributes_share_highwater() {
 }
 
 #[tokio::test]
-async fn directory_partial_packer_replays_same_page_and_rejects_retired_cookies() {
+async fn directory_partial_packer_replays_earlier_pages_without_rpc() {
     let fixture = Fixture::new(delivery());
     let server = Server::start(fixture.clone()).await;
     let bridge = MountBridge::new(server.client(), fixture.info.clone());
@@ -832,15 +832,18 @@ async fn directory_partial_packer_replays_same_page_and_rejects_retired_cookies(
         .unwrap();
     assert_eq!(next.entries.len(), 2);
     assert!(!next.has_more);
-    assert!(matches!(
-        bridge
-            .enumerate_item(root, lease.clone(), 3, first.verifier, false)
-            .await,
-        Err(MountError::Failure {
-            code: FailureCode::InvalidDirectoryCookie,
-            ..
-        })
-    ));
+    // Advancing a page does not retire cookies still held by the kernel.
+    let replay = bridge
+        .enumerate_item(root, lease.clone(), 3, first.verifier, false)
+        .await
+        .unwrap();
+    assert_eq!(replay, partial);
+    let replay_next = bridge
+        .enumerate_item(root, lease.clone(), 128, first.verifier, false)
+        .await
+        .unwrap();
+    assert_eq!(replay_next, next);
+    assert_eq!(fixture.pages.load(Ordering::SeqCst), 2);
     bridge.end_directory(lease).await.unwrap();
     let lease = bridge.begin_directory(root, 0, 0).await.unwrap();
     let with_dots = bridge
