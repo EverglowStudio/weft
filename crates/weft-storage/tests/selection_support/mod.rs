@@ -629,6 +629,26 @@ pub async fn assertions_and_paging(store: &Store) {
             .entries,
         all[..1]
     );
+    if store.connection().get_database_backend() == DbBackend::Sqlite {
+        let explain = store
+            .item_selection_explain(
+                &key,
+                &ItemSelectionExplainRequest::Assertions {
+                    request: exact.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        // The final hydration must look up the admitted UUID pair, rather than
+        // scanning the space's Item/Edge product before matching that pair.
+        for (alias, identity) in [("i", "item_id=?"), ("e", "edge_id=?")] {
+            let lookup = explain
+                .iter()
+                .rfind(|row| row.starts_with(&format!("SEARCH {alias} ")))
+                .expect("assertion hydration uses an indexed lookup");
+            assert!(lookup.contains(identity), "{lookup}");
+        }
+    }
     let mut selected = request.clone();
     selected.selection.scope.groups.push(ItemGroupConstraint {
         selector: property(source("artifact"), "provider"),

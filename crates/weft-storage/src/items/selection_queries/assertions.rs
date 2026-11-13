@@ -90,6 +90,7 @@ pub(super) fn select(
     plan: &plan::Plan,
     request: &ItemAssertionRequest,
     after: Option<&Position>,
+    backend: DbBackend,
 ) -> ItemResult<SelectStatement> {
     if let Some(after) = after {
         after.validate(&request.order)?;
@@ -110,14 +111,18 @@ pub(super) fn select(
         .from_as(Alias::new("selection_assertions"), Alias::new("a"))
         .expr_as(col("a", "unit_id"), Alias::new("unit_id"))
         .expr_as(col("a", "date_priority"), Alias::new("date_priority"));
-    plan::join_item(input, &mut select, key, "i", col("a", "item_id"));
-    select.join(
-        JoinType::InnerJoin,
+    // Hydrate the admitted assertion identities before touching the large Item
+    // and Edge tables. SQLite may otherwise put both broad tables before `a`.
+    let ordered = backend == DbBackend::Sqlite;
+    plan::join_item_ordered(input, &mut select, key, "i", col("a", "item_id"), ordered);
+    plan::join(
+        &mut select,
         input.table_as(QueryTable::Edge, "e"),
         Cond::all()
             .add(input.scope(key, "e"))
             .add(col("e", "edge_id").eq(col("a", "edge_id")))
             .add(col("e", "alive").eq(true)),
+        ordered,
     );
     plan::summaries(&mut select, "i");
     for column in [

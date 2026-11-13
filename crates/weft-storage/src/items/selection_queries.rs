@@ -336,7 +336,7 @@ async fn prepare(
                     Position::Assertion { position } => Some(position),
                     _ => return Err(ItemError::InvalidPage),
                 };
-                assertions::select(&input, key, &plan, r, after)?
+                assertions::select(&input, key, &plan, r, after, tx.get_database_backend())?
             }
         };
         if cursor.done {
