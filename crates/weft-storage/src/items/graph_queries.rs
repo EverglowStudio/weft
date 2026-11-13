@@ -185,7 +185,15 @@ struct CandidatePlan<'a> {
 }
 
 fn candidate_plan(query: &ItemQuery) -> CandidatePlan<'_> {
-    if predicates::has_ids(&query.predicate) || predicates::has_title(&query.predicate) {
+    if predicates::has_ids(&query.predicate) {
+        // Mandatory IDs already bound the complete candidate set. Validate
+        // reachability backwards from those Items without probing the subtree.
+        return CandidatePlan {
+            reverse_reachable: matches!(query.scope, ItemQueryScope::Reachable { .. }),
+            ..CandidatePlan::default()
+        };
+    }
+    if predicates::has_title(&query.predicate) {
         return CandidatePlan::default();
     }
     if matches!(
@@ -479,6 +487,7 @@ impl Store {
             }
             if plan.filter.is_none()
                 && plan.relation.is_none()
+                && !plan.reverse_reachable
                 && matches!(
                     query.order.as_slice(),
                     [ItemQueryOrder::Title { .. } | ItemQueryOrder::Time { .. }]
@@ -494,6 +503,7 @@ impl Store {
             if plan.filter.is_none()
                 && plan.relation.is_none()
                 && !plan.small_descendants
+                && !plan.reverse_reachable
                 && matches!(query.scope, ItemQueryScope::Reachable { .. })
             {
                 let cursor = ordering::decode(after, &prepared.binding, &query)?;

@@ -489,11 +489,18 @@ pub(super) async fn reachability_contract(store: &Store, sqlite_plans: bool) {
                 for after in ["", first.through.as_str()] {
                     let plan = store.item_query_explain(&key, &q, after, 1).await.unwrap();
                     if sqlite_plans {
-                        assert_sqlite_reverse_candidate(
-                            &plan,
-                            direction,
-                            true,
-                            "bounded relation reachability",
+                        // The mandatory ID now drives before relation candidates.
+                        // Keep the complete scope proof, but do not enumerate its
+                        // descendants or scan a relation-wide candidate stream.
+                        let item =
+                            sqlite_plan_position(&plan, "SEARCH", "i", "bounded ID reachability");
+                        assert!(plan[item].contains("item_id=?"), "{plan:#?}");
+                        assert!(
+                            !plan
+                                .iter()
+                                .any(|line| line.contains(" rc ")
+                                    || line.contains("small_descendants")),
+                            "{plan:#?}"
                         );
                         assert_reverse_walk(&plan, direction);
                     }

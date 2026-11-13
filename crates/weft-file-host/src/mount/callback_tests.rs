@@ -127,7 +127,7 @@ async fn sql_failure_is_replayable_until_independent_native_completion() {
         outcome: wire::NativeReplyOutcome::Replied,
     };
     assert!(
-        registry.signal(complete.clone()).is_err(),
+        inner.signal_callback(complete.clone()).is_err(),
         "no completion before delivery"
     );
     let observer = slot.delivery.subscribe();
@@ -181,7 +181,16 @@ async fn sql_failure_is_replayable_until_independent_native_completion() {
     .await
     .unwrap()
     .unwrap();
-    inner.complete_callback(complete).await.unwrap();
+    inner.complete_callback(complete.clone()).await.unwrap();
+    let mut conflicting = complete;
+    conflicting.outcome = wire::NativeReplyOutcome::Failed {
+        error: wire::MountError::new(wire::FailureCode::Io, "contradictory completion"),
+    };
+    assert!(matches!(
+        inner.complete_callback(conflicting).await,
+        Err(Error::Conflict)
+    ));
+    assert!(inner.failure.borrow().is_none());
     drop(ordinary);
     assert!(!registry.pending());
     registry.drain().await;
@@ -257,6 +266,109 @@ async fn native_failure_and_exact_process_exit_retain_the_reply_slots() {
         !slot.drained.load(Ordering::Acquire),
         "exit does not pretend Task.wait has returned"
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_failure_is_retained_before_reply_wakeup() {
+    use std::{
+        future::Future,
+        pin::Pin,
+        task::{Context, Wake, Waker},
+    };
+
+    struct FailureAtWake {
+        mount: watch::Receiver<Option<Error>>,
+        host: watch::Receiver<Option<Error>>,
+        observed: OnceLock<(Option<Error>, Option<Error>)>,
+    }
+
+    impl Wake for FailureAtWake {
+        fn wake(self: Arc<Self>) {
+            self.observed
+                .get_or_init(|| (self.mount.borrow().clone(), self.host.borrow().clone()));
+        }
+    }
+
+    for earlier in [
+        None,
+        Some(wire::MountError::new(
+            wire::FailureCode::Io,
+            "earlier owned failure",
+        )),
+    ] {
+        let (_temporary, host, mount) = host().await;
+        let inner = &mount.inner;
+        let begin = request(&inner.options.catalog.mount_id, 1);
+        let (slot, receive) = inner
+            .callbacks
+            .register(begin.clone(), &inner.publisher)
+            .unwrap();
+        let error = wire::MountError::new(wire::FailureCode::Io, "native reply failed");
+        let complete = wire::CompleteCallbackRequest {
+            begin,
+            outcome: wire::NativeReplyOutcome::Failed {
+                error: error.clone(),
+            },
+        };
+        assert!(matches!(
+            inner.complete_callback(complete.clone()).await,
+            Err(Error::Conflict)
+        ));
+        slot.delivery
+            .send_replace(Some(wire::CallbackDelivery::Failed {
+                error: error.clone(),
+            }));
+        let mut wrong = complete.clone();
+        wrong.begin.ticket.step += 1;
+        assert!(matches!(
+            inner.complete_callback(wrong).await,
+            Err(Error::Conflict)
+        ));
+        assert!(inner.failure.borrow().is_none());
+        assert!(inner.host_failure.borrow().is_none());
+        assert!(!inner.admission.lock().unwrap().closing);
+        assert!(slot.reply.lock().unwrap().outcome.is_none());
+
+        if let Some(error) = &earlier {
+            inner.fail(Error::Native(error.clone()));
+        }
+        let expected = earlier.as_ref().unwrap_or(&error);
+        let at_wake = Arc::new(FailureAtWake {
+            mount: inner.failure.subscribe(),
+            host: inner.host_failure.subscribe(),
+            observed: OnceLock::new(),
+        });
+        let waker = Waker::from(at_wake.clone());
+        let mut receive = receive.unwrap();
+        // Install the waker even if initialization exhausted the poll budget.
+        assert!(
+            Pin::new(&mut tokio::task::unconstrained(&mut receive))
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        let mut finishing = Box::pin(inner.complete_callback(complete));
+        assert!(futures::poll!(&mut finishing).is_pending());
+        // Observe the actual oneshot wake synchronously, before Complete can
+        // continue. Scheduler timing cannot hide a send-before-fail regression.
+        let (mount_failure, host_failure) = at_wake.observed.get().unwrap();
+        for failure in [mount_failure, host_failure] {
+            assert!(matches!(failure, Some(Error::Native(first)) if first == expected));
+        }
+        assert!(!slot.drained.load(Ordering::Acquire));
+        let result = receive.await.unwrap().map_err(Error::from);
+        assert!(matches!(
+            result,
+            Err(Error::Publisher(publisher::Error::ReplyLost))
+        ));
+        slot.done.send_replace(Some(result));
+        slot.drained.store(true, Ordering::Release);
+        assert!(matches!(
+            finishing.await,
+            Err(Error::Publisher(publisher::Error::ReplyLost))
+        ));
+        assert!(matches!(mount.wait_failure().await, Error::Native(first) if &first == expected));
+        assert!(host.close().await.is_err());
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

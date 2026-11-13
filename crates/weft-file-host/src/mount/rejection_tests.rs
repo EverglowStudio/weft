@@ -557,23 +557,28 @@ async fn equal_negative_reply_error_is_still_a_failed_completion() {
     let (slot, receiver) = f.register(f.begin.clone());
     f.queue(slot.clone(), receiver, None);
     let error = negative(delivery(&slot).await);
-    let result = tokio::time::timeout(
-        WAIT,
-        f.mount
-            .inner
-            .complete_callback(wire::CompleteCallbackRequest {
-                begin: f.begin.clone(),
-                outcome: wire::NativeReplyOutcome::Failed {
-                    error: error.clone(),
-                },
-            }),
-    )
-    .await
-    .unwrap();
-    assert!(matches!(
-        result,
-        Err(Error::Publisher(publisher::Error::Cleanup { .. }))
-    ));
+    let complete = wire::CompleteCallbackRequest {
+        begin: f.begin.clone(),
+        outcome: wire::NativeReplyOutcome::Failed {
+            error: error.clone(),
+        },
+    };
+    for _ in 0..2 {
+        let result = tokio::time::timeout(WAIT, f.mount.inner.complete_callback(complete.clone()))
+            .await
+            .unwrap()
+            .unwrap_err();
+        let Error::Publisher(publisher::Error::Cleanup { cause, cleanup }) = result else {
+            panic!("equal wire errors cannot erase failed native completion")
+        };
+        assert!(matches!(
+            *cause,
+            publisher::Error::Catalog(CatalogError::ObsoleteRejected {
+                reason: Reason::DesiredFileChanged
+            })
+        ));
+        assert!(matches!(*cleanup, publisher::Error::ReplyLost));
+    }
     assert!(matches!(f.mount.wait_failure().await, Error::Native(first) if first == error));
     assert!(f.mount.detach(f.session).await.is_err());
     assert!(f.host.close().await.is_err());

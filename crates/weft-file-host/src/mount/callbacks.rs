@@ -210,9 +210,12 @@ impl Registry {
         self.changed
             .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
+}
 
-    fn signal(&self, request: wire::CompleteCallbackRequest) -> Result<Arc<Slot>> {
+impl Inner {
+    fn signal_callback(&self, request: wire::CompleteCallbackRequest) -> Result<Arc<Slot>> {
         let slot = self
+            .callbacks
             .state
             .lock()
             .expect("callback registry")
@@ -223,30 +226,37 @@ impl Registry {
         if slot.begin != request.begin || slot.delivery.borrow().is_none() {
             return Err(Error::Conflict);
         }
-        {
+        let sender = {
             let mut reply = slot.reply.lock().expect("native reply");
             if let Some(old) = &reply.outcome {
                 if *old != request.outcome {
                     return Err(Error::Conflict);
                 }
+                None
             } else {
-                let outcome = match request.outcome {
-                    wire::NativeReplyOutcome::Replied => Ok(()),
-                    wire::NativeReplyOutcome::Failed { .. } => Err(publisher::Error::ReplyLost),
-                };
-                reply.outcome = Some(request.outcome);
-                if let Some(sender) = reply.sender.take() {
-                    let _ = sender.send(outcome);
-                }
+                reply.outcome = Some(request.outcome.clone());
+                reply.sender.take()
             }
+        };
+        // Retain a validated native failure before waking the owned publisher
+        // task, whose cleanup error must not win the first-failure race. Release
+        // registry/reply locks first: fail takes the admission lock.
+        let outcome = match request.outcome {
+            wire::NativeReplyOutcome::Replied => Ok(()),
+            wire::NativeReplyOutcome::Failed { error } => {
+                self.fail(Error::Native(error));
+                Err(publisher::Error::ReplyLost)
+            }
+        };
+        if let Some(sender) = sender {
+            let _ = sender.send(outcome);
         }
-        self.changed
+        self.callbacks
+            .changed
             .send_modify(|revision| *revision = revision.wrapping_add(1));
         Ok(slot)
     }
-}
 
-impl Inner {
     pub(super) async fn begin_callback(
         self: &Arc<Self>,
         begin: wire::BeginCallbackRequest,
@@ -416,14 +426,7 @@ impl Inner {
             .clone()
             .try_acquire_owned()
             .map_err(|_| Error::Capacity)?;
-        let native_failure = match &request.outcome {
-            wire::NativeReplyOutcome::Failed { error } => Some(Error::Native(error.clone())),
-            wire::NativeReplyOutcome::Replied => None,
-        };
-        let slot = self.callbacks.signal(request)?;
-        if let Some(error) = native_failure {
-            self.fail(error);
-        }
+        let slot = self.signal_callback(request)?;
         // This is a plain registry watch. No SQL, callback or syscall lane.
         let mut done = slot.done.subscribe();
         loop {
