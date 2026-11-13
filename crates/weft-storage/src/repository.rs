@@ -97,6 +97,9 @@ impl Store {
         #[cfg(not(target_arch = "wasm32"))]
         if sqlite {
             options.map_sqlx_sqlite_opts(move |options| {
+                // Independent native Store owners retain read snapshots while
+                // another connection commits. Rollback journals block that writer.
+                let options = options.journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
                 if create_sqlite {
                     options
                 } else {
