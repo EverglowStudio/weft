@@ -22,7 +22,7 @@ impl Plan {
         key: &ItemSpaceKey,
         scope: &ItemSelectionScope,
     ) -> ItemResult<Self> {
-        Self::build(input, key, scope, None)
+        Self::build(input, key, scope, None, false)
     }
 
     pub fn for_groups(
@@ -31,7 +31,7 @@ impl Plan {
         scope: &ItemSelectionScope,
         selector: &ItemGroupSelector,
     ) -> ItemResult<Self> {
-        Self::build(input, key, scope, Some(selector))
+        Self::build(input, key, scope, Some(selector), false)
     }
 
     fn build(
@@ -39,6 +39,7 @@ impl Plan {
         key: &ItemSpaceKey,
         scope: &ItemSelectionScope,
         selector: Option<&ItemGroupSelector>,
+        materialize_units: bool,
     ) -> ItemResult<Self> {
         crdt::validate_key(key)?;
         let mut dynamic_groups = false;
@@ -101,9 +102,14 @@ impl Plan {
             .from_as(Alias::new("selection_base"), Alias::new("u"))
             .expr_as(col("u", "unit_id"), Alias::new("unit_id"));
         plan.constrain_units(input, key, &mut units)?;
-        plan.with
-            .cte(cte("selection_base", base))
-            .cte(cte("selection_units", units));
+        let mut selected = cte("selection_units", units);
+        if materialize_units {
+            // Keep an anchor's multi-ID driver out of the assertion traversal.
+            // Flattening it can make SQLite scan edges for their UUID order
+            // instead of seeking each selected endpoint's adjacency index.
+            selected.materialized(true);
+        }
+        plan.with.cte(cte("selection_base", base)).cte(selected);
         Ok(plan)
     }
 
@@ -165,7 +171,7 @@ impl Plan {
         selection: &ItemAssertionSelection,
         selector: Option<&ItemGroupSelector>,
     ) -> ItemResult<Self> {
-        let mut anchor = Self::new(input, key, &selection.scope)?;
+        let mut anchor = Self::build(input, key, &selection.scope, None, true)?;
         let steps = validate::steps(&selection.steps)?;
         anchor.add_steps(&steps)?;
         let unit_key = date_queries::UnitKey::Assertion {

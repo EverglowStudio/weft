@@ -228,9 +228,25 @@ pub(super) fn candidates(
     steps: &[DateRelationStep],
 ) -> ItemResult<SelectStatement> {
     let mut ids = plan::units();
-    plan::join_item(input, &mut ids, key, "assertion_start", col("u", "unit_id"));
-    let (target, terminal) =
-        plan::follow(input, &mut ids, key, "assertion_start", steps, "assertion")?;
+    // Keep the selected units ahead of every traversal endpoint. In particular,
+    // an exact anchor ID must not become a residual after scanning all edges.
+    plan::join_item_ordered(
+        input,
+        &mut ids,
+        key,
+        "assertion_start",
+        col("u", "unit_id"),
+        true,
+    );
+    let (target, terminal) = plan::follow_ordered(
+        input,
+        &mut ids,
+        key,
+        "assertion_start",
+        steps,
+        "assertion",
+        true,
+    )?;
     groups::path_constraints(input, &mut ids, &plan.scope.groups, steps, "assertion")?;
     ids.expr_as(col(&terminal, "edge_id"), Alias::new("assertion_edge_id"))
         .expr_as(col(&target, "item_id"), Alias::new("assertion_target_id"));
@@ -244,6 +260,9 @@ pub(super) fn candidates(
     }
     Ok(ids.distinct().to_owned())
 }
+
+#[cfg(test)]
+mod ordered_tests;
 
 /// Public identity is the pair, not its target or the number of path witnesses.
 pub(super) fn pairs(plan: &plan::Plan) -> SelectStatement {
