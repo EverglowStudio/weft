@@ -743,27 +743,30 @@ mod tests {
 
     #[test]
     fn obsolete_organization_wire_schema_is_rejected() {
-        for schema_version in [0, 1, 3] {
+        for schema_version in 0..ITEM_ORGANIZATION_SCHEMA_VERSION {
             assert!(
                 Option::<ItemManifest>::try_from(pb::ManifestResult {
                     schema_version,
                     ..Default::default()
                 })
-                .is_err()
+                .is_err(),
+                "ManifestResult accepted obsolete organization schema {schema_version}"
             );
             assert!(
                 ItemRawPage::try_from(pb::RawPage {
                     schema_version,
                     ..Default::default()
                 })
-                .is_err()
+                .is_err(),
+                "RawPage accepted obsolete organization schema {schema_version}"
             );
             assert!(
                 ReceiveItemManifest::try_from(pb::ReceiveManifestRequest {
                     schema_version,
                     ..Default::default()
                 })
-                .is_err()
+                .is_err(),
+                "ReceiveManifestRequest accepted obsolete organization schema {schema_version}"
             );
         }
         assert!(
