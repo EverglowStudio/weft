@@ -1,5 +1,48 @@
 use super::*;
+use sea_orm::{
+    Statement,
+    sea_query::{ExplainStatement, SqliteQueryBuilder},
+};
 use std::collections::BTreeSet;
+
+async fn assert_unseen_parent_index(f: &Fixture) {
+    let db = f.store.connection();
+    let mount = sql::mount(db, &f.config.mount_id).await.unwrap();
+    let parent = sql::entry(db, &f.config.mount_id, OccurrenceId::ROOT)
+        .await
+        .unwrap();
+    // Explain the actual lazy-directory SQL, including anti-joins and ordering,
+    // for both the first page and a UUID keyset continuation. No timing oracle.
+    for after in ["", f.edges["p1"].as_str()] {
+        let query =
+            graph::unseen_query(db.get_database_backend(), &mount, &parent, after, 8).unwrap();
+        let (query, values) = ExplainStatement::new()
+            .statement(query)
+            .query_plan()
+            .build(SqliteQueryBuilder);
+        let plan = db
+            .query_all_raw(Statement::from_sql_and_values(
+                db.get_database_backend(),
+                query,
+                values.0,
+            ))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.try_get::<String>("", "detail").unwrap())
+            .collect::<Vec<_>>();
+        assert!(
+            plan.iter().any(|detail| {
+                detail.starts_with("SEARCH e ")
+                    && detail.contains("weft_mount_graph_id")
+                    && ["space_id=?", "parent_id=?", "relation_id=?", "alive=?"]
+                        .iter()
+                        .all(|constraint| detail.contains(constraint))
+            }),
+            "directory traversal must constrain the parent endpoint: {plan:?}"
+        );
+    }
+}
 
 #[tokio::test]
 async fn metadata_roles_and_relations_bound_the_filesystem_namespace() {
@@ -33,6 +76,7 @@ async fn metadata_roles_and_relations_bound_the_filesystem_namespace() {
                 ),
             ])
             .await;
+        assert_unseen_parent_index(&f).await;
         // A semantic edge with the same display name cannot cause a directory-name suffix.
         assert_eq!(f.path(&["P1"]).await.canonical_item_id, f.items["p1"]);
         let page = f

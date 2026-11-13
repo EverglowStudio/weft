@@ -2,7 +2,7 @@
 
 mod support;
 use std::{
-    io::Cursor,
+    io::{Cursor, Write},
     sync::{Arc, atomic::Ordering},
 };
 use support::*;
@@ -136,6 +136,69 @@ async fn deflate_and_stored_entries_validate_crc_and_corruption_is_not_an_image_
         .await,
         Err(ArchiveError::Format)
     ));
+    assert_eq!(source.closes.load(Ordering::SeqCst), 1);
+    assert_eq!(media.snapshot().budget, BudgetUsage::default());
+}
+
+#[tokio::test]
+async fn deflate_drains_buffered_output_without_exceeding_compressed_input_allowance() {
+    let expected = vec![7; 3 * 1024 * 1024];
+    let following = vec![42; 512 * 1024];
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, bytes, method) in [
+        ("page.png", expected.as_slice(), CompressionMethod::Deflated),
+        (
+            "following.dat",
+            following.as_slice(),
+            CompressionMethod::Stored,
+        ),
+    ] {
+        writer
+            .start_file(
+                name,
+                zip::write::SimpleFileOptions::default().compression_method(method),
+            )
+            .unwrap();
+        writer.write_all(bytes).unwrap();
+    }
+    let bytes = writer.finish().unwrap().into_inner();
+    let (header, compressed, payload_end) = {
+        let mut zip = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        let page = zip.by_index(0).unwrap();
+        (
+            page.header_start(),
+            page.compressed_size(),
+            page.data_start().unwrap() + page.compressed_size(),
+        )
+    };
+    let allowance = compressed + 256 * 1024;
+    assert!(compressed < 32 * 1024);
+    // The following stored payload keeps EOF beyond the input allowance. The
+    // old eager-fill loop rejected this valid page while draining its output.
+    assert!(bytes.len() as u64 > header + allowance);
+    let source = Arc::new(TestSource::new(bytes));
+    let (media, session) = source.open().await;
+    assert_eq!(session.info().unwrap().page_count, 1);
+    source.reads.lock().unwrap().clear();
+    let page = read(&session, 0).await;
+    assert_eq!(page.bytes().unwrap(), expected);
+    assert_eq!(page.info().encoded_size, expected.len() as u64);
+    assert_eq!(page.info().crc32, Some(crc32fast::hash(&expected)));
+    assert!(!page.cost().cache_hit);
+    assert_eq!(page.cost().entries_visited, 1);
+    assert!(page.cost().source_bytes <= allowance);
+    let reads = source.reads.lock().unwrap().clone();
+    let supplied: u64 = reads.iter().map(|(_, length)| *length as u64).sum();
+    assert_eq!(supplied, page.cost().source_bytes);
+    let mut end = header;
+    for (offset, length) in reads {
+        assert_eq!(offset, end);
+        end += length as u64;
+        assert!(end <= header + allowance);
+    }
+    assert!(end >= payload_end);
+    drop(page);
+    bounded(session.close()).await.unwrap();
     assert_eq!(source.closes.load(Ordering::SeqCst), 1);
     assert_eq!(media.snapshot().budget, BudgetUsage::default());
 }

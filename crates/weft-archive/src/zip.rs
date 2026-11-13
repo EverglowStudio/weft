@@ -178,12 +178,13 @@ pub(crate) async fn read_page(
                 .space()
                 .len()
                 .min(IO_SLICE)
-                .min(available.min(usize::MAX as u64) as usize);
+                .min(available.min(usize::MAX as u64) as usize)
+                // EntryFsm::wants_read only reports input-buffer space. It can
+                // remain true while process drains buffered Deflate output.
+                // Exhausting the input allowance must stop reads, not decoding.
+                .min((read_limit - input_bytes) as usize);
             if count > 0 {
                 input_bytes += count as u64;
-                if input_bytes > read_limit {
-                    return Err(ArchiveError::Limit(Limit::PageBytes));
-                }
                 let bytes = shared
                     .read(offset, count, generation, &cancel, priority)
                     .await?;
@@ -207,9 +208,14 @@ pub(crate) async fn read_page(
                     0
                 };
                 // Allow metadata/validation transitions, but reject a truncated
-                // entry that indefinitely asks for input after source EOF.
+                // entry that indefinitely asks for input after source EOF or
+                // the bounded header/compressed-data allowance is exhausted.
                 if idle_steps > 8 {
-                    return Err(ArchiveError::Format);
+                    return Err(if input_bytes == read_limit {
+                        ArchiveError::Limit(Limit::PageBytes)
+                    } else {
+                        ArchiveError::Format
+                    });
                 }
                 fsm = next;
             }

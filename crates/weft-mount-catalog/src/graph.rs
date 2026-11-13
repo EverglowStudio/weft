@@ -5,7 +5,7 @@ use crate::{
     sql::{self, col},
 };
 use sea_orm::{
-    ConnectionTrait, QueryResult,
+    ConnectionTrait, DbBackend, QueryResult,
     sea_query::{
         Alias, Cond, Expr, ExprTrait, JoinType, Order, Query, SelectStatement, SimpleExpr,
     },
@@ -67,7 +67,9 @@ pub(crate) fn edges(key: &ItemSpaceKey, parent: &str) -> CatalogResult<SelectSta
         )
         .and_where(col("e", "parent_id").eq(sql::uuid_bytes(parent)?))
         .and_where(
-            col("e", "relation_id").eq(sql::item_name(col("e", "space_id"), DIRECTORY_RELATION)),
+            // Resolve once for this request's space so SQLite can constrain the
+            // parent/relation index before visiting any candidate edges.
+            col("e", "relation_id").eq(sql::item_name(sql::item_space(key), DIRECTORY_RELATION)),
         )
         .and_where(col("e", "alive").eq(true))
         .and_where(col("i", "alive").eq(true))
@@ -227,15 +229,23 @@ pub(crate) async fn unseen(
     after: &str,
     limit: u32,
 ) -> CatalogResult<Vec<GraphEntry>> {
+    let query = unseen_query(db.get_database_backend(), mount, parent, after, limit)?;
+    db.query_all(&query).await?.into_iter().map(row).collect()
+}
+
+pub(crate) fn unseen_query(
+    backend: DbBackend,
+    mount: &mount::Model,
+    parent: &entry::Model,
+    after: &str,
+    limit: u32,
+) -> CatalogResult<SelectStatement> {
     let existing = Query::select()
         .expr(Expr::val(1))
         .from_as(Alias::new("weft_mount_entry"), Alias::new("c"))
         .and_where(col("c", "mount_id").eq(&mount.mount_id))
         .and_where(col("c", "parent").eq(parent.occurrence_id))
-        .and_where(col("c", "bound_entry_id").eq(sql::uuid_text(
-            db.get_database_backend(),
-            col("e", "edge_id"),
-        )))
+        .and_where(col("c", "bound_entry_id").eq(sql::uuid_text(backend, col("e", "edge_id"))))
         .to_owned();
     let mut query = edges(&sql::space(mount), &parent.canonical_item_id)?;
     columns(&mut query);
@@ -245,10 +255,7 @@ pub(crate) async fn unseen(
         .and_where(col("t", "mount_id").eq(&mount.mount_id))
         .and_where(col("t", "active").eq(true))
         .and_where(col("t", "target_parent").eq(parent.occurrence_id))
-        .and_where(col("t", "target_edge").eq(sql::uuid_text(
-            db.get_database_backend(),
-            col("e", "edge_id"),
-        )))
+        .and_where(col("t", "target_edge").eq(sql::uuid_text(backend, col("e", "edge_id"))))
         .to_owned();
     query
         .and_where(Expr::exists(existing).not())
@@ -258,7 +265,7 @@ pub(crate) async fn unseen(
     if !after.is_empty() {
         query.and_where(col("e", "edge_id").gt(sql::uuid_bytes(after)?));
     }
-    db.query_all(&query).await?.into_iter().map(row).collect()
+    Ok(query)
 }
 
 /// A moved edge's applied source must reach its new parent through publication,
