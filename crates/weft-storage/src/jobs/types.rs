@@ -2,12 +2,39 @@ use crate::items::{ItemBatchReceipt, ItemContentKind, ItemError, ItemFile, ItemS
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-pub const MAX_JOBS: u32 = 4096;
+/// Structural limit for retained full jobs, independent of a handle's budget.
+pub const MAX_JOBS: u32 = 8192;
+/// Default admission budget for retained full jobs, including completed jobs.
+pub const DEFAULT_JOB_BUDGET: u32 = 4096;
 pub const MAX_TARGETS: u64 = 1_000_000;
 pub const MAX_PAGE: u32 = 128;
 pub const MAX_CONTROL_BYTES: usize = 1024 * 1024;
 pub const MIN_LEASE_MS: u32 = 100;
 pub const MAX_LEASE_MS: u32 = 60_000;
+
+/// Admission budget for retained full jobs across the database, not active workers.
+/// Completing a job does not release capacity; explicit compaction does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JobBudget(u32);
+
+impl JobBudget {
+    pub fn new(max_jobs: u32) -> JobResult<Self> {
+        if !(1..=MAX_JOBS).contains(&max_jobs) {
+            return Err(JobError::Invalid("invalid job budget"));
+        }
+        Ok(Self(max_jobs))
+    }
+
+    pub fn max_jobs(self) -> u32 {
+        self.0
+    }
+}
+
+impl Default for JobBudget {
+    fn default() -> Self {
+        Self(DEFAULT_JOB_BUDGET)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct JobKey {

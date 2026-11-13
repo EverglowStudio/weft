@@ -9,21 +9,48 @@ use sea_orm::{
     EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
     sea_query::{Alias, Expr, ExprTrait, Func, OnConflict},
 };
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
+};
 
 use job::{Column as C, Entity as E};
 
 /// An independently usable handle to the platform pool. This type owns no
 /// worker or automatic recovery loop; taking over an expired job is explicit.
+/// Clones share admission policy; separately constructed handles do not.
 #[derive(Clone)]
 pub struct JobStore {
     pub(super) connection: DatabaseConnection,
+    budget: Arc<AtomicU32>,
 }
 
 impl JobStore {
     pub fn new(store: &Store) -> Self {
+        Self::with_budget(store, JobBudget::default())
+    }
+
+    /// Create an independent admission policy without changing persisted jobs.
+    /// A lower budget still permits reads and matching command replays.
+    pub fn with_budget(store: &Store, budget: JobBudget) -> Self {
         Self {
             connection: store.connection().clone(),
+            budget: Arc::new(AtomicU32::new(budget.max_jobs())),
         }
+    }
+
+    pub fn job_budget(&self) -> JobBudget {
+        JobBudget::new(self.budget.load(Ordering::Relaxed))
+            .expect("job budget is initialized and updated only from validated values")
+    }
+
+    /// Configure admission for this handle and its clones, not other handles
+    /// constructed from the same Store. Trusted hosts must configure this before
+    /// admitting jobs; an admission already in flight is not revoked.
+    /// This changes only in-memory policy, never persisted quota or receipts.
+    pub fn set_job_budget(&self, budget: JobBudget) {
+        // This single scalar does not publish any other state.
+        self.budget.store(budget.max_jobs(), Ordering::Relaxed);
     }
 
     pub async fn begin(&self) -> JobResult<DatabaseTransaction> {
@@ -83,7 +110,7 @@ impl JobStore {
                     Expr::col(quota::Column::Accepted).add(1),
                 )
                 .filter(quota::Column::Id.eq(1))
-                .filter(quota::Column::Accepted.lt(MAX_JOBS as i32))
+                .filter(quota::Column::Accepted.lt(self.budget.load(Ordering::Relaxed) as i32))
                 .exec(&tx)
                 .await?;
             if reserved.rows_affected != 1 {

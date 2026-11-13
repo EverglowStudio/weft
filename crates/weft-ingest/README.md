@@ -179,8 +179,10 @@ its 8 host slots, 2 slots per plugin, 128 queued calls and cumulative eight-fram
 credit. Raw data frames are at most 256 KiB. Discovery and durable query pages
 contain at most 128 entries and bounded control records (1 MiB). Each Item
 publication is a small existing command, not a whole directory transaction.
-Full/Compacting retention is bounded at 4,096 jobs and 1,000,000 targets plus
-1,000,000 additional placements per job; exhaustion reports Capacity. Completed
+Full/Compacting retention defaults to 4,096 jobs. A trusted host may select a
+validated `JobBudget` of 1–8,192 before admission, shared by cloned JobStore handles.
+The target bounds remain 1,000,000 targets plus 1,000,000 additional placements
+per job; exhaustion reports Capacity. Completed
 commands can explicitly compact details. Compacting still consumes its slot;
 Compacted releases it once, while retaining the original command digest and
 bounded completion receipt. Stable object/placement ledgers outlive job details.
@@ -191,7 +193,7 @@ joined task. A heartbeat waiting for the job lock never prevents the publishing
 future from making progress. Call deadlines include queueing, provider execution
 and consumer backpressure, and may be configured for long videos; no 60-second
 total job limit remains. Raw staging reservations include retained scratch files
-after reopen. Existing scratch is catalogued with a bounded file count (8,192).
+after reopen. Existing scratch is catalogued with a bounded file count (16,384).
 Published/withdrawn import scratch can be reclaimed after exclusive ownership is
 established; CAS objects and upload/dirty data are never collected here. Cross-device
 recovery mirrors and recovery imports require additional real disk space and
