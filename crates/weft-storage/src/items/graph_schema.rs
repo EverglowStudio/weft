@@ -735,6 +735,90 @@ async fn property_users(
     }
     Ok(())
 }
+async fn endpoint_relation_users(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+    relation: Option<&str>,
+    source: Option<&str>,
+    endpoint: &str,
+    reg: &Registry,
+    reject_new: bool,
+) -> ItemResult<()> {
+    let endpoint = physical_keys::uuid_bytes(endpoint)?;
+    // Follow each endpoint index's full order, including tombstones. Ordering
+    // only by edge_id makes sparse endpoints scan the whole space's edges.
+    for (endpoint_column, order) in [
+        (
+            "parent_id",
+            &["relation_id", "alive", "position", "edge_id"][..],
+        ),
+        ("child_id", &["relation_id", "alive", "edge_id"][..]),
+    ] {
+        let outgoing = endpoint_column == "parent_id";
+        let mut after: Option<Expr> = None;
+        loop {
+            let mut query = owner_query(key, "edge")?;
+            query
+                .column(Alias::new("relation_id"))
+                .and_where(col("weft_item_edge", endpoint_column).eq(endpoint.clone()))
+                .limit(MAX_ITEM_PAGE as u64);
+            if outgoing {
+                query.column(Alias::new("position"));
+            } else {
+                // Self-loops were already validated in the outgoing pass.
+                query.and_where(col("weft_item_edge", "parent_id").ne(endpoint.clone()));
+            }
+            if let Some(relation) = relation {
+                query.and_where(
+                    col("weft_item_edge", "relation_id").eq(physical_keys::name_expr(
+                        physical_keys::space_expr(key),
+                        relation,
+                    )),
+                );
+            }
+            if let Some(source) = source {
+                query.and_where(
+                    col("weft_item_edge", "parent_id").eq(physical_keys::uuid_bytes(source)?),
+                );
+            }
+            if let Some(after) = after.take() {
+                query.and_where(
+                    Expr::tuple(order.iter().map(|name| col("weft_item_edge", name))).gt(after),
+                );
+            }
+            for name in order {
+                query.order_by(
+                    (Alias::new("weft_item_edge"), Alias::new(*name)),
+                    Order::Asc,
+                );
+            }
+            let rows = db!(tx.query_all(&query))?;
+            let Some(last) = rows.last() else {
+                break;
+            };
+            let mut values = vec![
+                Expr::value(last.try_get::<i64>("", "relation_id")?),
+                Expr::value(last.try_get::<bool>("", "alive")?),
+            ];
+            if outgoing {
+                values.push(Expr::value(last.try_get::<Vec<u8>>("", "position")?));
+            }
+            values.push(Expr::value(last.try_get::<Vec<u8>>("", "owner_id")?));
+            after = Some(Expr::tuple(values));
+            let owners = owner_rows(rows, "edge")?;
+            validate_page(
+                tx,
+                key,
+                "edge",
+                &owners,
+                reg,
+                IssueMode::Reconcile { reject_new },
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
 async fn relation_users(
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,
@@ -744,6 +828,9 @@ async fn relation_users(
     reg: &Registry,
     reject_new: bool,
 ) -> ItemResult<()> {
+    if let Some(endpoint) = endpoint {
+        return endpoint_relation_users(tx, key, relation, source, endpoint, reg, reject_new).await;
+    }
     let mut after = Vec::<u8>::new();
     loop {
         let mut query = owner_query(key, "edge")?;
@@ -762,17 +849,6 @@ async fn relation_users(
         if let Some(source) = source {
             query.and_where(
                 col("weft_item_edge", "parent_id").eq(physical_keys::uuid_bytes(source)?),
-            );
-        }
-        if let Some(endpoint) = endpoint {
-            query.cond_where(
-                Cond::any()
-                    .add(
-                        col("weft_item_edge", "parent_id").eq(physical_keys::uuid_bytes(endpoint)?),
-                    )
-                    .add(
-                        col("weft_item_edge", "child_id").eq(physical_keys::uuid_bytes(endpoint)?),
-                    ),
             );
         }
         let owners = owner_rows(db!(tx.query_all(&query))?, "edge")?;

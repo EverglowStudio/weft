@@ -1,5 +1,7 @@
 //! Storage-level schema semantics, causal application, and offline conflict convergence.
 #![cfg(not(target_arch = "wasm32"))]
+#[path = "metadata_schema/endpoint_reconciliation.rs"]
+mod endpoint_reconciliation;
 mod item_support;
 use serde_json::{Value, json};
 use weft_storage::{Store, items::*};
@@ -922,5 +924,6 @@ async fn postgres_schema_validation_and_rebuild() {
     local_contract(&store, &space()).await;
     linked_endpoint_lifecycle(&store, &space()).await;
     paged_raw_rebuild_contract(&store, &space()).await;
+    endpoint_reconciliation::contract(&store, &space()).await;
     store.close().await.unwrap();
 }
