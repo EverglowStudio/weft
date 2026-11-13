@@ -1,6 +1,10 @@
 //! Calendar scan cursors advance only through consumed buckets, including gaps.
 use super::*;
 
+// Unknown pending now means confirmed presence, not an outstanding SQL probe.
+// Member cursors keep their independent shared version.
+const GROUP_CURSOR_VERSION: u8 = 3;
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Cursor {
@@ -16,7 +20,7 @@ struct Cursor {
 async fn extent(
     reads: &mut Reads<'_>,
     plan: &selection::Selection,
-) -> ItemResult<Option<(i64, i64)>> {
+) -> ItemResult<(Option<(i64, i64)>, bool)> {
     let rows = reads.all("date extent", &sql::extent(plan)).await?;
     let row = rows.first().ok_or(ItemError::Schema)?;
     let mut days = Vec::with_capacity(4);
@@ -32,7 +36,10 @@ async fn extent(
             }
         }
     }
-    Ok(days.iter().min().copied().zip(days.iter().max().copied()))
+    Ok((
+        days.iter().min().copied().zip(days.iter().max().copied()),
+        row.try_get("", "has_unknown")?,
+    ))
 }
 
 fn in_extent(key: DateGroupKey, extent: Option<(i64, i64)>) -> ItemResult<bool> {
@@ -93,8 +100,8 @@ pub(super) async fn page_bound(
 ) -> ItemResult<DateGroupPage> {
     let parent = calendar::parent_bounds(request)?;
     let mut cursor = if request.after.is_empty() {
-        let extent = match parent {
-            Some(value) => Some(value),
+        let (extent, unknown_pending) = match parent {
+            Some(value) => (Some(value), false),
             None => extent(reads, plan).await?,
         };
         let first = extent.map(|(lo, hi)| {
@@ -108,17 +115,20 @@ pub(super) async fn page_bound(
             .map(|day| calendar::key_at(day, request.granularity))
             .transpose()?;
         Cursor {
-            version: CURSOR_VERSION,
+            version: GROUP_CURSOR_VERSION,
             binding,
             stamp,
             extent,
             next,
-            unknown_pending: request.parent.is_none(),
+            unknown_pending,
             done: false,
         }
     } else {
         let cursor: Cursor = decode(&request.after)?;
-        if cursor.version != CURSOR_VERSION || cursor.binding != binding || cursor.stamp != stamp {
+        if cursor.version != GROUP_CURSOR_VERSION
+            || cursor.binding != binding
+            || cursor.stamp != stamp
+        {
             return Err(ItemError::StaleVersion);
         }
         if let Some(next) = cursor.next {
@@ -188,17 +198,9 @@ pub(super) async fn page_bound(
             break;
         }
     }
-    if cursor.next.is_none() && cursor.unknown_pending {
-        let unknown = !reads
-            .all("date unknown tail", &sql::unknown(plan))
-            .await?
-            .is_empty();
-        if !unknown {
-            cursor.unknown_pending = false;
-        } else if entries.len() < request.limit as usize {
-            entries.push(DateGroupKey::Unknown);
-            cursor.unknown_pending = false;
-        }
+    if cursor.next.is_none() && cursor.unknown_pending && entries.len() < request.limit as usize {
+        entries.push(DateGroupKey::Unknown);
+        cursor.unknown_pending = false;
     }
     cursor.done = cursor.next.is_none() && !cursor.unknown_pending;
     Ok(DateGroupPage {

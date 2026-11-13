@@ -1,9 +1,12 @@
 //! One SQL witness owns namespace, path and File; reduction precedes paging.
 mod bytes;
 mod cursor;
+#[cfg(test)]
+mod plan_tests;
 mod selection;
 mod sql;
 mod validate;
+mod witnesses;
 
 use super::{
     crdt, date_queries, graph_index, graph_queries, queries,
@@ -16,7 +19,7 @@ use sea_orm::{
     ConnectionTrait, DatabaseTransaction, DbBackend, QueryResult, Statement,
     sea_query::{
         Alias, Cond, ExplainStatement, Expr, ExprTrait, Func, JoinType, Order,
-        PostgresQueryBuilder, Query, SelectStatement, SqliteQueryBuilder,
+        PostgresQueryBuilder, Query, SelectStatement, SqliteQueryBuilder, WithClause,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -46,7 +49,11 @@ async fn prepare(
     let mut plan = selection::plan(&input, key, &request)?;
     plan.add_steps(&request.source_steps)?;
     plan.add_index(&request.path);
-    if let Some(ItemSourceChildIdentity::DirectoryHash { component_path, .. }) = &request.identity {
+    if let Some(
+        ItemSourceChildIdentity::DirectoryHash { component_path, .. }
+        | ItemSourceChildIdentity::DirectoryPrefix { component_path, .. },
+    ) = &request.identity
+    {
         plan.add_index(component_path);
     }
     plan.admit(tx, key, &input).await?;
@@ -104,7 +111,10 @@ impl Store {
             let rows = db!(tx.query_all(&prepared.select))?;
             if matches!(
                 request.identity,
-                Some(ItemSourceChildIdentity::DirectoryHash { .. })
+                Some(
+                    ItemSourceChildIdentity::DirectoryHash { .. }
+                        | ItemSourceChildIdentity::DirectoryPrefix { .. }
+                )
             ) {
                 // SQL has already deduplicated complete components under this
                 // parent. Never return a partial collision set or a cursor.

@@ -222,6 +222,12 @@ pub enum ItemPredicate {
     Ids {
         ids: Vec<String>,
     },
+    /// Binary title equality or a literal UTF-8 byte prefix. This uses the
+    /// existing title_sort index; it is not a wildcard or locale search.
+    Title {
+        value: String,
+        prefix: bool,
+    },
     PropertyState {
         property: String,
         state: ItemPropertyState,

@@ -60,22 +60,18 @@ impl Position {
         let mut anchor = Query::select();
         anchor
             .expr(col("anchor", "component"))
-            .from_as(Alias::new("source_child_candidates"), Alias::new("anchor"))
+            .from_as(Alias::new("source_children"), Alias::new("anchor"))
             .and_where(
                 col("anchor", "namespace_id").eq(physical_keys::uuid_bytes(&self.namespace_id)?),
             )
             .and_where(col("anchor", "child_kind").eq(self.kind))
             .and_where(
-                col("anchor", "witness_source").eq(physical_keys::uuid_bytes(&self.anchor_source)?),
+                col("anchor", "anchor_source").eq(physical_keys::uuid_bytes(&self.anchor_source)?),
             );
         if self.kind == 2 {
             anchor
-                .and_where(
-                    col("anchor", "witness_path").eq(physical_keys::uuid_bytes(&self.path_id)?),
-                )
-                .and_where(
-                    col("anchor", "witness_edge").eq(physical_keys::uuid_bytes(&self.edge_id)?),
-                );
+                .and_where(col("anchor", "path_id").eq(physical_keys::uuid_bytes(&self.path_id)?))
+                .and_where(col("anchor", "edge_id").eq(physical_keys::uuid_bytes(&self.edge_id)?));
         }
         anchor.limit(1);
         Ok(Expr::from(anchor))

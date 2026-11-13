@@ -5,10 +5,14 @@ use sea_orm::{
     ColumnTrait, QueryFilter,
     sea_query::{Alias, Query},
 };
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 struct Files {
     store: Arc<Store>,
+    lookups: Arc<AtomicUsize>,
 }
 
 fn file_entry(item: ItemSummary) -> CatalogResult<DerivedEntry> {
@@ -126,6 +130,7 @@ impl DerivedNamespace for Files {
         name: &'a str,
     ) -> DerivedFuture<'a, Option<DerivedEntry>> {
         Box::pin(async move {
+            self.lookups.fetch_add(1, Ordering::SeqCst);
             let item = self
                 .store
                 .item_summary_at(
@@ -142,6 +147,7 @@ impl DerivedNamespace for Files {
 }
 
 struct Lazy {
+    lookups: Arc<AtomicUsize>,
     _dir: TempDir,
     url: String,
     store: Arc<Store>,
@@ -155,15 +161,18 @@ struct Lazy {
 impl Lazy {
     async fn open() -> Self {
         let f = Fixture::open(20_000).await;
+        let lookups = Arc::new(AtomicUsize::new(0));
         let store = Arc::new(f.store);
         let catalog = f.catalog.with_derived_namespace(Some(Arc::new(Files {
             store: store.clone(),
+            lookups: lookups.clone(),
         })));
         catalog
             .configure_attributes(&f.config.mount_id, 501, 20)
             .await
             .unwrap();
         Self {
+            lookups,
             _dir: f.dir,
             url: f.url,
             store,
@@ -333,6 +342,7 @@ impl Lazy {
 
     async fn reopen(self) -> Self {
         let Self {
+            lookups,
             _dir,
             url,
             store,
@@ -356,8 +366,10 @@ impl Lazy {
             .unwrap()
             .with_derived_namespace(Some(Arc::new(Files {
                 store: store.clone(),
+                lookups: lookups.clone(),
             })));
         Self {
+            lookups,
             _dir,
             url,
             store,
@@ -475,6 +487,20 @@ async fn retained_unvisited_members_negative_lookup_and_old_reader_survive_cutov
             .await
             .unwrap();
         assert_eq!(old.file.as_ref(), Some(&f.old));
+        let calls = f.lookups.load(Ordering::SeqCst);
+        assert_eq!(
+            f.catalog
+                .lookup(mount, root0.root.occurrence_id, &f.items["old"])
+                .await
+                .unwrap(),
+            old
+        );
+        assert_eq!(
+            f.lookups.load(Ordering::SeqCst),
+            calls,
+            "materialized retained member must not rerun the product query"
+        );
+
         assert!(
             f.catalog
                 .list_xattrs_native(mount, old.occurrence_id, old.native_incarnation)

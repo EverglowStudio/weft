@@ -92,6 +92,24 @@ impl CatalogStore {
         if names::reserved(&name) {
             return Err(CatalogError::NotFound);
         }
+        // Members of an admitted retained generation are immutable. Finder
+        // commonly looks up every entry immediately after readdir; use that
+        // generation's already proven member rather than rerunning its query.
+        let tx = self.begin().await?;
+        let result = async {
+            retained(&tx, mount, &admission).await?;
+            let Some(row) = sql::named(&tx, mount, parent, &name).await? else {
+                return Ok(None);
+            };
+            if row.generation_id.as_deref() != Some(&admission.binding.generation_id) {
+                return Err(CatalogError::Conflict);
+            }
+            sql::snapshot(&row).map(Some)
+        }
+        .await;
+        if let Some(entry) = sql::finish(tx, result).await? {
+            return Ok(entry);
+        }
         // No catalog transaction or Owner closure is held across product reads.
         let value = namespace
             .lookup(&admission.binding, &admission.directory, &name)

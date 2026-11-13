@@ -14,6 +14,497 @@ fn create(name: &str, kind: &str, title: &str) -> ItemMutation {
     }
 }
 
+#[tokio::test]
+async fn title_candidates_use_literal_bytes_and_preserve_complete_filters() {
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    title_candidates_contract(&store).await;
+    store.close().await.unwrap();
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "requires an isolated WEFT_TEST_DATABASE_URL PostgreSQL fixture"]
+async fn postgres_title_candidates_use_literal_bytes_and_preserve_complete_filters() {
+    let url = std::env::var("WEFT_TEST_DATABASE_URL").expect("isolated PostgreSQL fixture");
+    Store::migrate(&url).await.unwrap();
+    let store = Store::open(&url).await.unwrap();
+    title_candidates_contract(&store).await;
+    store.close().await.unwrap();
+}
+
+async fn title_candidates_contract(store: &Store) {
+    let key = ItemSpaceKey {
+        app_id: "title-candidates".into(),
+        workspace_id: "query".into(),
+    };
+    let titles = ["", "Café", "Cafe\u{301}", "a%_", "a%_more", "aXX", "a%_"];
+    let records = titles
+        .iter()
+        .enumerate()
+        .map(|(i, title)| create(&i.to_string(), if i == 6 { "other" } else { "work" }, title))
+        .collect::<Vec<_>>();
+    let ids = store
+        .item_mutate(&key, "seed", None, &records)
+        .await
+        .unwrap()
+        .created_items;
+    for (value, prefix, expected) in [
+        ("", false, vec![0]),
+        ("Café", false, vec![1]),
+        ("Cafe\u{301}", false, vec![2]),
+        ("a%_", false, vec![3]),
+        ("a%_", true, vec![3, 4]),
+        ("absent", false, vec![]),
+    ] {
+        let query = ItemQuery {
+            scope: ItemQueryScope::All,
+            predicate: ItemPredicate::And {
+                predicates: vec![
+                    ItemPredicate::Title {
+                        value: value.into(),
+                        prefix,
+                    },
+                    ItemFilter {
+                        types: vec!["work".into()],
+                        properties: vec![],
+                    }
+                    .into(),
+                ],
+            },
+            order: vec![ItemQueryOrder::Title {
+                direction: ItemSortDirection::Asc,
+            }],
+        };
+        let expected = expected
+            .iter()
+            .map(|i| (titles[*i].to_string(), ids[&i.to_string()].clone()))
+            .collect();
+        pages(&store, &key, &ItemReadPoint::Current, &query, expected).await;
+        let plan = store
+            .item_query_explain(&key, &query, "", 128)
+            .await
+            .unwrap();
+        if store.connection.get_database_backend() == DbBackend::Sqlite {
+            assert!(
+                plan.iter()
+                    .any(|row| row.contains("weft_item_title") && row.contains("title_sort")),
+                "{plan:?}"
+            );
+        }
+        let eligible = eligible_item_select(&QuerySource::current(), &key, &query).unwrap();
+        for backend in [DbBackend::Sqlite, DbBackend::Postgres] {
+            let sql = backend.build(&eligible).sql;
+            assert!(
+                !sql.contains("CROSS JOIN"),
+                "title must drive before Type: {sql}"
+            );
+            assert!(sql.contains("\"i\".\"title_sort\""));
+            assert!(!sql.contains(" LIKE "));
+        }
+    }
+    let invalid = ItemQuery {
+        scope: ItemQueryScope::All,
+        predicate: ItemPredicate::Title {
+            value: String::new(),
+            prefix: true,
+        },
+        order: vec![],
+    };
+    assert!(invalid.normalized().is_err());
+}
+
+async fn gallery_ids_fixture() -> (Store, ItemSpaceKey, ItemMutationResult) {
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    let key = ItemSpaceKey {
+        app_id: "gallery-ids".into(),
+        workspace_id: "query".into(),
+    };
+    let mut mutations = vec![create("target", "work", "target")];
+    for name in ["snapshot", "rating"] {
+        let mut definition = create(&format!("schema-{name}"), PROPERTY_SCHEMA_TYPE, name);
+        if let ItemMutation::Create { properties, .. } = &mut definition {
+            *properties = serde_json::from_value(json!({"definition": ItemPropertyDefinition {
+                name: name.into(), value_index: true,
+                value_type: ItemSchemaValueType::Any, cardinality: ItemSchemaCardinality::One,
+                ref_types: vec![],
+            }}))
+            .unwrap();
+        }
+        mutations.push(definition);
+    }
+    // Ten Items suffice to distinguish every residual and an ID intersection.
+    for name in [
+        "a",
+        "b",
+        "c",
+        "wrong-type",
+        "old-snapshot",
+        "low",
+        "unlinked",
+    ] {
+        let mut item = create(
+            name,
+            if name == "wrong-type" {
+                "other"
+            } else {
+                "assertion"
+            },
+            name,
+        );
+        if let ItemMutation::Create { properties, .. } = &mut item {
+            *properties = serde_json::from_value(json!({
+                "snapshot": if name == "old-snapshot" { "old" } else { "active" },
+                "rating": if name == "low" { 20 } else { 80 },
+            }))
+            .unwrap();
+        }
+        mutations.push(item);
+        if name != "unlinked" {
+            mutations.push(link(
+                &format!("about-{name}"),
+                ItemRef::Temp(name.into()),
+                ItemRef::Temp("target".into()),
+                "about",
+            ));
+        }
+    }
+    let made = store
+        .item_mutate(&key, "seed", None, &mutations)
+        .await
+        .unwrap();
+    (store, key, made)
+}
+
+fn gallery_ids_query(ids: Vec<String>, target: &str) -> ItemQuery {
+    ItemQuery {
+        scope: ItemQueryScope::All,
+        predicate: ItemPredicate::And {
+            predicates: vec![
+                ItemPredicate::Ids { ids },
+                ItemFilter {
+                    types: vec!["assertion".into()],
+                    properties: vec![
+                        ItemPropertyFilter {
+                            path: vec!["snapshot".into()],
+                            operator: ItemPropertyOperator::Eq,
+                            value: ItemScalar::String("active".into()),
+                        },
+                        ItemPropertyFilter {
+                            path: vec!["rating".into()],
+                            operator: ItemPropertyOperator::Gte,
+                            value: ItemScalar::Integer(50),
+                        },
+                    ],
+                }
+                .into(),
+                ItemPredicate::Relation {
+                    filter: ItemRelationFilter {
+                        relation: "about".into(),
+                        direction: ItemRelationDirection::Outgoing,
+                        targets: vec![target.into()],
+                        mode: ItemRelationMatch::All,
+                        edge_predicate: ItemEdgePredicate::default(),
+                    },
+                },
+            ],
+        },
+        order: vec![ItemQueryOrder::Title {
+            direction: ItemSortDirection::Asc,
+        }],
+    }
+}
+
+async fn gallery_eligible(
+    store: &Store,
+    key: &ItemSpaceKey,
+    point: &ItemReadPoint,
+    query: &ItemQuery,
+) -> (Vec<String>, String, Vec<String>) {
+    let tx = store.item_query_snapshot().await.unwrap();
+    let input = QuerySource::resolve(&tx, key, point).await.unwrap();
+    let mut matching = query.normalized().unwrap();
+    matching.order.clear();
+    graph_schema::require_value_indexes_at(&tx, key, &matching, &input)
+        .await
+        .unwrap();
+    let select = eligible_item_select(&input, key, &matching).unwrap();
+    let sql = DbBackend::Sqlite.build(&select).sql;
+    let (explain, values) = ExplainStatement::new()
+        .statement(select.clone())
+        .query_plan()
+        .build(SqliteQueryBuilder);
+    let plan = tx
+        .query_all_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            explain,
+            values.0,
+        ))
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.try_get::<String>("", "detail").unwrap())
+        .collect();
+    let mut ids: Vec<_> = tx
+        .query_all(&select)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| physical_keys::uuid_result(row, "", "item_id").unwrap())
+        .collect();
+    ids.sort();
+    tx.commit().await.unwrap();
+    (ids, sql, plan)
+}
+
+fn assert_public_id_lookup(sql: &str, plan: &[String]) {
+    assert!(
+        plan.iter()
+            .any(|row| row.starts_with("SEARCH i ") && row.contains("item_id=?")),
+        "{plan:?}"
+    );
+    for forbidden in [
+        "integer_lower_candidates",
+        "integer_upper_candidates",
+        "range_fallback",
+        " AS \"candidate\"",
+        " AS \"rc\"",
+    ] {
+        assert!(!sql.contains(forbidden), "{forbidden}: {sql}");
+    }
+    // The public binary UUID condition must be visible before the lazy graph CASE.
+    assert!(
+        sql.find("\"i\".\"item_id\" IN (").unwrap() < sql.find("CASE WHEN").unwrap(),
+        "{sql}"
+    );
+}
+
+#[tokio::test]
+async fn mandatory_ids_drive_before_type_snapshot_and_rating() {
+    let (store, key, made) = gallery_ids_fixture().await;
+    let ids = &made.created_items;
+    for property in [None, Some("snapshot"), Some("rating")] {
+        let mut query = gallery_ids_query(vec![ids["a"].clone()], &ids["target"]);
+        let ItemPredicate::And { predicates } = &mut query.predicate else {
+            unreachable!()
+        };
+        let ItemPredicate::Filter { filter } = &mut predicates[1] else {
+            unreachable!()
+        };
+        filter
+            .properties
+            .retain(|p| Some(p.path[0].as_str()) == property);
+        query.order = if property == Some("rating") {
+            vec![ItemQueryOrder::Shuffle { seed: 42 }]
+        } else {
+            vec![]
+        };
+        let plan = store
+            .item_query_explain(&key, &query, "", 128)
+            .await
+            .unwrap();
+        let (tx, prepared) = store
+            .item_query_prepared(
+                &key,
+                &ItemReadPoint::Current,
+                &query,
+                "",
+                128,
+                QueryMode::Page,
+            )
+            .await
+            .unwrap();
+        assert_public_id_lookup(&DbBackend::Sqlite.build(&prepared.select).sql, &plan);
+        tx.commit().await.unwrap();
+        let page = store.item_query(&key, &query, "", 128).await.unwrap();
+        assert_eq!(
+            page.entries
+                .iter()
+                .map(|entry| &entry.item.id)
+                .collect::<Vec<_>>(),
+            vec![&ids["a"]]
+        );
+        assert!(!page.has_more);
+        let (actual, sql, plan) =
+            gallery_eligible(&store, &key, &ItemReadPoint::Current, &query).await;
+        assert_eq!(actual, vec![ids["a"].clone()]);
+        assert_public_id_lookup(&sql, &plan);
+    }
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn mandatory_ids_intersect_and_preserve_pages_and_retained_filters() {
+    let (store, key, made) = gallery_ids_fixture().await;
+    let ids = &made.created_items;
+    let unknown = uuid::Uuid::new_v4().to_string();
+    let mut query = gallery_ids_query(
+        ids.values().cloned().chain([unknown.clone()]).collect(),
+        &ids["target"],
+    );
+    let ItemPredicate::And { predicates } = &mut query.predicate else {
+        unreachable!()
+    };
+    predicates.push(ItemPredicate::And {
+        predicates: vec![ItemPredicate::Ids {
+            ids: ["a", "b", "wrong-type", "old-snapshot", "low", "unlinked"]
+                .iter()
+                .map(|name| ids[*name].clone())
+                .collect(),
+        }],
+    });
+    let expected = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| (name.to_string(), ids[*name].clone()))
+            .collect()
+    };
+    pages(
+        &store,
+        &key,
+        &ItemReadPoint::Current,
+        &query,
+        expected(&["a", "b"]),
+    )
+    .await;
+    let (actual, sql, plan) = gallery_eligible(&store, &key, &ItemReadPoint::Current, &query).await;
+    let mut old_ids = vec![ids["a"].clone(), ids["b"].clone()];
+    old_ids.sort();
+    assert_eq!(actual, old_ids);
+    assert_public_id_lookup(&sql, &plan);
+    // Unknown and disjoint mandatory IDs cannot turn an intersection into a union.
+    for requested in [unknown, ids["c"].clone()] {
+        let mut empty = query.clone();
+        let ItemPredicate::And { predicates } = &mut empty.predicate else {
+            unreachable!()
+        };
+        predicates.push(ItemPredicate::Ids {
+            ids: vec![requested],
+        });
+        pages(&store, &key, &ItemReadPoint::Current, &empty, vec![]).await;
+        assert!(
+            gallery_eligible(&store, &key, &ItemReadPoint::Current, &empty)
+                .await
+                .0
+                .is_empty()
+        );
+    }
+    let retained = store.item_retain_current(&key, "reader").await.unwrap();
+    store
+        .item_mutate(
+            &key,
+            "change",
+            None,
+            &[
+                ItemMutation::SetProperty {
+                    item: ItemRef::Id(ids["a"].clone()),
+                    key: "snapshot".into(),
+                    value: Some(json!("old")),
+                },
+                ItemMutation::SetProperty {
+                    item: ItemRef::Id(ids["b"].clone()),
+                    key: "rating".into(),
+                    value: Some(json!(20)),
+                },
+                ItemMutation::SetProperty {
+                    item: ItemRef::Id(ids["low"].clone()),
+                    key: "rating".into(),
+                    value: Some(json!(80)),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    query.order = vec![ItemQueryOrder::Title {
+        direction: ItemSortDirection::Desc,
+    }];
+    for (point, names) in [
+        (ItemReadPoint::Current, vec!["low"]),
+        (ItemReadPoint::Retained(retained.clone()), vec!["a", "b"]),
+    ] {
+        pages(&store, &key, &point, &query, expected(&names)).await;
+        let mut expected_ids: Vec<_> = names.iter().map(|name| ids[*name].clone()).collect();
+        expected_ids.sort();
+        assert_eq!(
+            gallery_eligible(&store, &key, &point, &query).await.0,
+            expected_ids
+        );
+    }
+    store.item_release_retained(&retained).await.unwrap();
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn optional_and_target_ids_stay_inside_or_not_and_exists() {
+    let (store, key, made) = gallery_ids_fixture().await;
+    let ids = &made.created_items;
+    for (predicate, names) in [
+        (
+            ItemPredicate::Or {
+                predicates: vec![
+                    ItemPredicate::Ids {
+                        ids: vec![ids["a"].clone()],
+                    },
+                    ItemPredicate::Title {
+                        value: "b".into(),
+                        prefix: false,
+                    },
+                ],
+            },
+            vec!["a", "b"],
+        ),
+        (
+            ItemPredicate::Not {
+                predicate: Box::new(ItemPredicate::Ids {
+                    ids: vec![ids["a"].clone()],
+                }),
+            },
+            vec!["b", "c"],
+        ),
+        (
+            ItemPredicate::Exists {
+                relation: "about".into(),
+                direction: ItemRelationDirection::Outgoing,
+                edge_predicate: ItemEdgePredicate::default(),
+                target_predicate: Box::new(ItemPredicate::Ids {
+                    ids: vec![ids["target"].clone()],
+                }),
+            },
+            vec!["a", "b", "c"],
+        ),
+    ] {
+        let mut query = gallery_ids_query(vec![], &ids["target"]);
+        let ItemPredicate::And { predicates } = &mut query.predicate else {
+            unreachable!()
+        };
+        predicates[0] = predicate;
+        pages(
+            &store,
+            &key,
+            &ItemReadPoint::Current,
+            &query,
+            names
+                .iter()
+                .map(|name| (name.to_string(), ids[*name].clone()))
+                .collect(),
+        )
+        .await;
+        let mut expected: Vec<_> = names.iter().map(|name| ids[*name].clone()).collect();
+        expected.sort();
+        let (actual, sql, _) =
+            gallery_eligible(&store, &key, &ItemReadPoint::Current, &query).await;
+        assert_eq!(actual, expected);
+        assert!(sql.contains(" AS \"candidate\""), "{sql}");
+        assert!(
+            !sql.split("CASE WHEN")
+                .next()
+                .unwrap()
+                .contains("\"i\".\"item_id\" IN ("),
+            "{sql}"
+        );
+    }
+    store.close().await.unwrap();
+}
+
 fn link(name: &str, parent: ItemRef, child: ItemRef, relation: &str) -> ItemMutation {
     ItemMutation::Link {
         temp_id: name.into(),
@@ -617,7 +1108,12 @@ async fn shuffle_relation_pages(
             .unwrap();
         let sql = tx.get_database_backend().build(&prepared.select).sql;
         assert_eq!(sql.contains(" AS \"rc\""), relation_driver);
-        assert_eq!(sql.contains(" AS \"candidate\""), !relation_driver);
+        let ids_driver = matches!(&query.predicate, ItemPredicate::And { predicates }
+            if predicates.iter().any(|p| matches!(p, ItemPredicate::Ids { .. })));
+        assert_eq!(
+            sql.contains(" AS \"candidate\""),
+            !relation_driver && !ids_driver
+        );
         assert_eq!(
             sql.contains("\"integer_upper_candidates\"")
                 || sql.contains("\"integer_lower_candidates\""),
@@ -1028,7 +1524,7 @@ async fn shuffle_relation_overflow_contract(store: &Store) {
                 &point,
                 &query,
                 expected.into_iter().map(|name| ids[name].clone()).collect(),
-                true,
+                target != "split",
                 false,
             )
             .await;

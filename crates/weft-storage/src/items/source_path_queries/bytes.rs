@@ -36,6 +36,39 @@ pub(super) fn text(value: Expr, backend: DbBackend) -> ItemResult<Expr> {
     })
 }
 
+pub(super) fn component(tail: Expr, backend: DbBackend) -> ItemResult<(Expr, Expr)> {
+    let separator = find(tail.clone(), b"/", backend)?;
+    let component = Expr::case(
+        separator.clone().gt(0_i32),
+        slice(
+            tail.clone(),
+            Expr::val(1_i32),
+            Some(separator.clone().sub(1_i32)),
+        ),
+    )
+    .finally(tail)
+    .into();
+    Ok((component, separator))
+}
+
+pub(super) fn minimum_uuid(value: Expr, backend: DbBackend) -> ItemResult<Expr> {
+    Ok(match backend {
+        DbBackend::Sqlite => value.min(),
+        // PostgreSQL has no MIN(bytea). Fixed-width hexadecimal in C collation
+        // has the same order as the complete UUID bytes, without truncation.
+        DbBackend::Postgres => {
+            let hex: Expr = Func::cust(Alias::new("encode"))
+                .args([value, Expr::val("hex")])
+                .into();
+            let minimum = Expr::cust_with_expr("$1 COLLATE \"C\"", hex).min();
+            Func::cust(Alias::new("decode"))
+                .args([minimum, Expr::val("hex")])
+                .into()
+        }
+        _ => return Err(ItemError::Schema),
+    })
+}
+
 pub(super) fn valid(value: Expr, backend: DbBackend) -> ItemResult<Cond> {
     let first = slice(value.clone(), Expr::val(1_i32), Some(Expr::val(1_i32)));
     let last = slice(value.clone(), length(value.clone()), Some(Expr::val(1_i32)));

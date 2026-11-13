@@ -1,5 +1,7 @@
 //! SQL date grouping and unit paging over the canonical metadata query.
 mod calendar;
+#[cfg(test)]
+mod calendar_plan_tests;
 mod group_source;
 mod units;
 pub(in crate::items) use units::UnitKey;
@@ -194,6 +196,12 @@ impl DateUnitPlan {
             return Ok(units.clone());
         }
         self.plan.projected_units(&self.input, &self.key)
+    }
+
+    /// The normalized query and projection that qualify a known candidate.
+    /// Consumers can probe its origin without enumerating every eligible Item.
+    pub(in crate::items) fn candidate_selection(&self) -> (&ItemQuery, &DateUnitSelector) {
+        (&self.plan.value.query, &self.plan.value.unit)
     }
 
     /// Correlate an Item unit expression with its selected source witness.

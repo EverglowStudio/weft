@@ -143,8 +143,973 @@ pub async fn all(store: &Store) {
     dated_and_grouped(store, &f, &abc).await;
     missing_source_group(store).await;
     source_group_suffix(store).await;
+    qualified_sources(store).await;
+    namespace_anchor_paging(store).await;
+    directory_anchor_fallback(store).await;
     admission(store, &f, &base).await;
     liveness(store, &f, &abc).await;
+}
+
+fn edge_filter(stage: &str) -> ItemEdgePredicate {
+    ItemFilter {
+        types: vec![],
+        properties: [
+            property_filter("stage", stage),
+            property_filter("permit", "yes"),
+        ]
+        .into(),
+    }
+    .into()
+}
+
+fn property_filter(path: &str, value: &str) -> ItemPropertyFilter {
+    ItemPropertyFilter {
+        path: vec![path.into()],
+        operator: ItemPropertyOperator::Eq,
+        value: ItemScalar::String(value.into()),
+    }
+}
+
+fn qualified_link(
+    name: &str,
+    from: &str,
+    to: &str,
+    relation: &str,
+    stage: &str,
+    permit: &str,
+) -> ItemMutation {
+    let mut edge = link(name, from, to, relation);
+    if let ItemMutation::Link { properties, .. } = &mut edge {
+        *properties = serde_json::from_value(json!({"stage":stage,"permit":permit})).unwrap();
+    }
+    edge
+}
+
+/// Every rejected path violates one gate; the two accepted paths exercise both
+/// arms of the query's OR. Original traversal targets differ from the unit.
+pub(super) async fn qualification_fixture(
+    store: &Store,
+    label: &str,
+) -> (Fixture, ItemSourceChildrenRequest) {
+    let key = ItemSpaceKey {
+        app_id: "source-path-qualification".into(),
+        workspace_id: format!("{label}-{}", uuid::Uuid::new_v4()),
+    };
+    let mut mutations = vec![
+        create("selection-root", "collection", json!({})),
+        create("other-root", "collection", json!({})),
+        create("namespace-a", "namespace", json!({})),
+        create("namespace-rejected", "namespace", json!({})),
+        create("shared-path", "path", json!({})),
+        file("shared-file"),
+        link("shared-binding", "shared-path", "shared-file", "bytes"),
+        create(
+            "index-directory_components",
+            PROPERTY_SCHEMA_TYPE,
+            json!({"definition": component_definition(true)}),
+        ),
+    ];
+    for property in [
+        "relative_path",
+        "role",
+        "choice",
+        "status",
+        "unit_state",
+        "stage",
+        "permit",
+    ] {
+        mutations.push(index(property, ItemSchemaValueType::String));
+    }
+    for case in [
+        "accepted",
+        "alternate",
+        "query-scope",
+        "query-type",
+        "query-or",
+        "query-not",
+        "query-edge",
+        "unit",
+        "incoming-target",
+        "incoming-edge",
+        "outgoing-target",
+        "outgoing-edge",
+        "split-edge",
+    ] {
+        let unit = format!("unit-{case}");
+        let bridge = format!("bridge-{case}");
+        let source = format!("source-{case}");
+        let namespace = if matches!(case, "accepted" | "alternate") {
+            "namespace-a"
+        } else {
+            "namespace-rejected"
+        };
+        mutations.extend([
+            create(&unit, if case == "query-type" { "other" } else { "work" }, json!({
+                "role":"unit",
+                "choice":match case { "alternate" => "fallback", "query-or" => "neither", _ => "primary" },
+                "status":if case == "query-not" { "blocked" } else { "active" },
+                "unit_state":if case == "unit" { "waiting" } else { "ready" },
+            })),
+            create(&bridge, "bridge", json!({"role":if case == "incoming-target" { "wrong" } else { "bridge" }})),
+            create(&source, "source", json!({
+                "role":if case == "outgoing-target" { "wrong" } else { "source" },
+                "relative_path":format!("pick/{case}.txt"),"directory_components":["pick"],
+            })),
+            qualified_link(&format!("selected-{case}"), if case == "query-scope" { "other-root" } else { "selection-root" }, &unit, "selected", if case == "query-edge" { "wrong" } else { "selection" }, "yes"),
+            qualified_link(&format!("incoming-{case}"), &bridge, &unit, "member", if case == "incoming-edge" { "wrong" } else { "incoming" }, if case == "split-edge" { "no" } else { "yes" }),
+            qualified_link(&format!("outgoing-{case}"), &bridge, &source, "source", if case == "outgoing-edge" { "wrong" } else { "outgoing" }, "yes"),
+            link(&format!("namespace-{case}"), &source, namespace, "namespace"),
+            link(&format!("path-{case}"), &source, "shared-path", "owned-path"),
+        ]);
+        if case == "split-edge" {
+            // Neither parallel assertion satisfies both incoming-edge filters.
+            mutations.push(qualified_link(
+                "incoming-split-other",
+                &bridge,
+                &unit,
+                "member",
+                "wrong",
+                "yes",
+            ));
+        }
+    }
+    let made = store
+        .item_mutate(&key, "qualification", None, &mutations)
+        .await
+        .unwrap();
+    let f = Fixture {
+        key,
+        version: ItemReadVersion::from(&made.state),
+        items: made.created_items,
+        edges: made.created_edges,
+    };
+    let mut request = f.request(Some(f.position("namespace-a", &["pick"])));
+    request.source_steps = vec![
+        DateRelationStep {
+            relation: "member".into(),
+            direction: ItemRelationDirection::Incoming,
+            edge_predicate: edge_filter("incoming"),
+            target_predicate: equal("role", "bridge"),
+        },
+        DateRelationStep {
+            relation: "source".into(),
+            direction: ItemRelationDirection::Outgoing,
+            edge_predicate: edge_filter("outgoing"),
+            target_predicate: equal("role", "source"),
+        },
+    ];
+    request.scope.selection = ItemSelection::Query {
+        query: ItemQuery {
+            scope: ItemQueryScope::Reachable {
+                root: f.id("selection-root").into(),
+                relation: "selected".into(),
+                direction: ItemRelationDirection::Outgoing,
+                depth: ItemQueryDepth::UpTo { hops: 1 },
+                include_self: false,
+            },
+            predicate: ItemPredicate::And {
+                predicates: vec![
+                    ItemFilter {
+                        types: vec!["work".into()],
+                        properties: vec![],
+                    }
+                    .into(),
+                    ItemPredicate::Or {
+                        predicates: vec![equal("choice", "primary"), equal("choice", "fallback")],
+                    },
+                    ItemPredicate::Not {
+                        predicate: Box::new(equal("status", "blocked")),
+                    },
+                    ItemPredicate::Exists {
+                        relation: "selected".into(),
+                        direction: ItemRelationDirection::Incoming,
+                        edge_predicate: edge_filter("selection"),
+                        target_predicate: Box::new(ItemPredicate::Ids {
+                            ids: vec![f.id("selection-root").into()],
+                        }),
+                    },
+                ],
+            },
+            order: vec![],
+        },
+    };
+    request.scope.unit_predicate = ItemPredicate::And {
+        predicates: vec![equal("role", "unit"), equal("unit_state", "ready")],
+    };
+    (f, request)
+}
+
+async fn qualified_sources(store: &Store) {
+    let (f, request) = qualification_fixture(store, "current").await;
+    let current = ItemReadPoint::Current;
+    let files = pages(store, &f.key, &current, request.clone()).await;
+    let mut expected = vec![
+        f.id("source-accepted").to_owned(),
+        f.id("source-alternate").to_owned(),
+    ];
+    expected.sort();
+    assert_eq!(source_ids(&files), expected);
+    let mut unit_group = request.clone();
+    unit_group.scope.groups.push(ItemGroupConstraint {
+        selector: ItemGroupSelector::Property {
+            source: DateSourceSelector::Unit,
+            path: vec!["choice".into()],
+        },
+        key: ItemGroupKey::Scalar {
+            value: ItemScalar::String("primary".into()),
+        },
+    });
+    assert_eq!(
+        source_ids(&pages(store, &f.key, &current, unit_group.clone()).await),
+        [f.id("source-accepted")]
+    );
+    unit_group.scope.groups[0].key = ItemGroupKey::Missing;
+    assert!(pages(store, &f.key, &current, unit_group).await.is_empty());
+    for entry in &files {
+        let exact = ItemSourceChildrenRequest {
+            identity: Some(identity(entry)),
+            ..request.clone()
+        };
+        assert_eq!(
+            store
+                .item_source_children(&f.key, &exact)
+                .await
+                .unwrap()
+                .entries,
+            [entry.clone()]
+        );
+    }
+    let namespaces = pages(
+        store,
+        &f.key,
+        &current,
+        ItemSourceChildrenRequest {
+            position: None,
+            ..request.clone()
+        },
+    )
+    .await;
+    assert!(
+        matches!(namespaces.as_slice(), [ItemSourceChild::Namespace { item }] if item.id == f.id("namespace-a"))
+    );
+    for (namespace, accepted) in [("namespace-a", true), ("namespace-rejected", false)] {
+        let known = ItemSourceChildrenRequest {
+            position: Some(f.position(namespace, &["pick"])),
+            ..request.clone()
+        };
+        let children = pages(store, &f.key, &current, known).await;
+        assert_eq!(children, if accepted { files.clone() } else { vec![] });
+        let exact = ItemSourceChildrenRequest {
+            position: None,
+            identity: Some(ItemSourceChildIdentity::Namespace {
+                namespace_id: f.id(namespace).into(),
+            }),
+            ..request.clone()
+        };
+        assert_eq!(
+            store
+                .item_source_children(&f.key, &exact)
+                .await
+                .unwrap()
+                .entries,
+            if accepted { namespaces.clone() } else { vec![] }
+        );
+        for lookup in [
+            directory_hash(&f, namespace, &[], "pick"),
+            hash::directory_prefix(&f, namespace, &[], "pi"),
+        ] {
+            let lookup = ItemSourceChildrenRequest {
+                scope: request.scope.clone(),
+                source_steps: request.source_steps.clone(),
+                ..lookup
+            };
+            let page = store.item_source_children(&f.key, &lookup).await.unwrap();
+            assert_eq!(
+                page.entries,
+                if accepted {
+                    vec![ItemSourceChild::Directory {
+                        position: f.position(namespace, &["pick"]),
+                    }]
+                } else {
+                    vec![]
+                }
+            );
+            assert_eq!(page.version, f.version);
+            assert!(!page.has_more);
+            assert!(page.through.is_empty());
+        }
+    }
+    projected_dated_units(store, &f, &request).await;
+}
+
+async fn projected_dated_units(store: &Store, f: &Fixture, base: &ItemSourceChildrenRequest) {
+    let edge = |name: &str, parent: ItemRef, child: ItemRef, relation: &str, stage: &str| {
+        ItemMutation::Link {
+            temp_id: name.into(),
+            parent,
+            child,
+            relation: relation.into(),
+            types: vec![],
+            name: name.into(),
+            properties: serde_json::from_value(json!({"stage":stage,"permit":"yes"})).unwrap(),
+            order: ItemOrderTarget::End,
+        }
+    };
+    let mut mutations = vec![
+        index("day", ItemSchemaValueType::Integer),
+        index("unit_ref", ItemSchemaValueType::Ref),
+        create(
+            "projected-late",
+            "source",
+            json!({"role":"source","day":1000,"relative_path":"pick/projected.txt","directory_components":["pick"]}),
+        ),
+        edge(
+            "projected-source",
+            ItemRef::Id(f.id("bridge-accepted").into()),
+            ItemRef::Temp("projected-late".into()),
+            "source",
+            "outgoing",
+        ),
+        edge(
+            "projected-namespace",
+            ItemRef::Temp("projected-late".into()),
+            ItemRef::Id(f.id("namespace-a").into()),
+            "namespace",
+            "namespace",
+        ),
+        edge(
+            "projected-path",
+            ItemRef::Temp("projected-late".into()),
+            ItemRef::Id(f.id("shared-path").into()),
+            "owned-path",
+            "path",
+        ),
+    ];
+    for case in ["accepted", "alternate", "unit", "query-type"] {
+        let origin = format!("origin-{case}");
+        mutations.extend([
+            create(&origin, "representation", json!({
+                "role":"origin", "choice":if case == "alternate" { "rejected" } else { "selected" },
+                "unit_ref":f.id(&format!("unit-{case}")),
+            })),
+            edge(&format!("projection-{case}"), ItemRef::Id(f.id(&format!("bridge-{case}")).into()), ItemRef::Temp(origin), "projection", "projection"),
+            ItemMutation::SetProperty {
+                item: ItemRef::Id(f.id(&format!("source-{case}")).into()), key: "day".into(),
+                value: Some(json!(if case == "accepted" { 0 } else { 1000 })),
+            },
+        ]);
+    }
+    let made = store
+        .item_mutate(&f.key, "projected-dates", None, &mutations)
+        .await
+        .unwrap();
+    let origin_predicate = |choice| ItemPredicate::And {
+        predicates: vec![equal("role", "origin"), equal("choice", choice)],
+    };
+    let mut request = base.clone();
+    request.expected = ItemReadVersion::from(&made.state);
+    request.scope.selection = ItemSelection::Query {
+        query: ItemQuery {
+            scope: ItemQueryScope::All,
+            predicate: origin_predicate("selected"),
+            order: vec![],
+        },
+    };
+    let mut request = dated(
+        &request,
+        DateSourceSelector::Related {
+            steps: request.source_steps.clone(),
+            owner: DateSourceOwner::Target,
+        },
+        DateMemberFilter::All,
+    );
+    if let ItemSelection::Dated { selection, .. } = &mut request.scope.selection {
+        selection.constraints.push(DateConstraint {
+            field: selection.fields[0].clone(),
+            reduce: DateSourceReduce::Earliest,
+            filter: DateMemberFilter::CivilRange {
+                start_day: 1000,
+                end_day: 1001,
+            },
+        });
+    }
+    let target: ItemPredicate = ItemFilter {
+        types: vec!["work".into()],
+        properties: vec![],
+    }
+    .into();
+    for unit in [
+        DateUnitSelector::RelationPath {
+            steps: vec![
+                DateRelationStep {
+                    relation: "projection".into(),
+                    direction: ItemRelationDirection::Incoming,
+                    edge_predicate: edge_filter("projection"),
+                    target_predicate: equal("role", "bridge"),
+                },
+                DateRelationStep {
+                    relation: "member".into(),
+                    direction: ItemRelationDirection::Outgoing,
+                    edge_predicate: edge_filter("incoming"),
+                    target_predicate: target.clone(),
+                },
+            ],
+        },
+        DateUnitSelector::Ref {
+            path: vec!["unit_ref".into()],
+            target_predicate: target,
+        },
+    ] {
+        let mut selected = request.clone();
+        if let ItemSelection::Dated { selection, .. } = &mut selected.scope.selection {
+            selection.unit = unit;
+        }
+        // Query predicates belong to origins, unit_predicate to projected units,
+        // and the constraint to this Source, despite its day-zero sibling.
+        assert_eq!(
+            source_ids(&pages(store, &f.key, &ItemReadPoint::Current, selected.clone()).await),
+            [made.created_items["projected-late"].clone()]
+        );
+        let rejected = ItemSourceChildrenRequest {
+            position: Some(f.position("namespace-rejected", &["pick"])),
+            ..selected.clone()
+        };
+        assert!(
+            pages(store, &f.key, &ItemReadPoint::Current, rejected.clone())
+                .await
+                .is_empty()
+        );
+        for lookup in [
+            directory_hash(f, "namespace-a", &[], "pick"),
+            hash::directory_prefix(f, "namespace-a", &[], "pi"),
+        ] {
+            let lookup = ItemSourceChildrenRequest {
+                scope: selected.scope.clone(),
+                source_steps: selected.source_steps.clone(),
+                expected: selected.expected.clone(),
+                ..lookup
+            };
+            let page = store.item_source_children(&f.key, &lookup).await.unwrap();
+            assert_eq!(
+                page.entries,
+                [ItemSourceChild::Directory {
+                    position: f.position("namespace-a", &["pick"])
+                }]
+            );
+            assert!(!page.has_more);
+            assert!(page.through.is_empty());
+        }
+        // Each exclusion has a positive control, so projection cannot silently
+        // discard origins, waiting units, or the wrong target type altogether.
+        let mut other_origin = selected.clone();
+        if let ItemSelection::Dated { selection, .. } = &mut other_origin.scope.selection {
+            selection.query.predicate = origin_predicate("rejected");
+        }
+        assert_eq!(
+            source_ids(&pages(store, &f.key, &ItemReadPoint::Current, other_origin).await),
+            [f.id("source-alternate")]
+        );
+        let mut waiting = rejected.clone();
+        waiting.scope.unit_predicate = equal("unit_state", "waiting");
+        assert_eq!(
+            source_ids(&pages(store, &f.key, &ItemReadPoint::Current, waiting).await),
+            [f.id("source-unit")]
+        );
+        let mut untyped = rejected;
+        if let ItemSelection::Dated { selection, .. } = &mut untyped.scope.selection {
+            match &mut selection.unit {
+                DateUnitSelector::RelationPath { steps } => {
+                    steps.last_mut().unwrap().target_predicate = ItemPredicate::default()
+                }
+                DateUnitSelector::Ref {
+                    target_predicate, ..
+                } => *target_predicate = ItemPredicate::default(),
+                DateUnitSelector::Identity => unreachable!(),
+            }
+        }
+        assert_eq!(
+            source_ids(&pages(store, &f.key, &ItemReadPoint::Current, untyped).await),
+            [f.id("source-query-type")]
+        );
+        if let ItemSelection::Dated { selection, .. } = &selected.scope.selection {
+            if matches!(selection.unit, DateUnitSelector::RelationPath { .. }) {
+                for change_target in [false, true] {
+                    let mut invalid_path = selected.clone();
+                    if let ItemSelection::Dated { selection, .. } =
+                        &mut invalid_path.scope.selection
+                    {
+                        if let DateUnitSelector::RelationPath { steps } = &mut selection.unit {
+                            if change_target {
+                                steps[0].target_predicate = equal("role", "unit");
+                            } else {
+                                steps[0].edge_predicate = edge_filter("other");
+                            }
+                        }
+                    }
+                    assert!(
+                        pages(store, &f.key, &ItemReadPoint::Current, invalid_path)
+                            .await
+                            .is_empty()
+                    );
+                }
+            }
+        }
+    }
+}
+
+async fn namespace_anchor_paging(store: &Store) {
+    let key = ItemSpaceKey {
+        app_id: "source-namespace-anchor".into(),
+        workspace_id: uuid::Uuid::new_v4().to_string(),
+    };
+    let mut mutations = vec![
+        index("relative_path", ItemSchemaValueType::String),
+        create("work-a", "work", json!({})),
+        create("namespace-a", "namespace", json!({})),
+        create("namespace-b", "namespace", json!({})),
+        create("namespace-invalid", "namespace", json!({})),
+        create("path", "path", json!({})),
+        file("file"),
+        link("bytes", "path", "file", "bytes"),
+    ];
+    for source in ["source-0", "source-1", "source-2"] {
+        mutations.extend([
+            create(source, "source", json!({"relative_path":"dir/file"})),
+            link(&format!("unit-{source}"), "work-a", source, "source"),
+            link(&format!("path-{source}"), source, "path", "owned-path"),
+            link(&format!("a-{source}"), source, "namespace-a", "namespace"),
+            link(&format!("b-{source}"), source, "namespace-b", "namespace"),
+            link(
+                &format!("duplicate-{source}"),
+                source,
+                "namespace-a",
+                "namespace",
+            ),
+        ]);
+    }
+    let made = store
+        .item_mutate(&key, "anchors", None, &mutations)
+        .await
+        .unwrap();
+    let mut f = Fixture {
+        key,
+        version: ItemReadVersion::from(&made.state),
+        items: made.created_items,
+        edges: made.created_edges,
+    };
+    let mut sources: Vec<_> = ["source-0", "source-1", "source-2"]
+        .map(|s| f.id(s).to_owned())
+        .into();
+    sources.sort();
+    // Force the smallest UUID to be invalid, independently of UUID allocation.
+    let changed = store
+        .item_mutate(
+            &f.key,
+            "invalidate-smallest",
+            None,
+            &[
+                ItemMutation::SetProperty {
+                    item: ItemRef::Id(sources[0].clone()),
+                    key: "relative_path".into(),
+                    value: Some(json!("dir/../file")),
+                },
+                ItemMutation::Link {
+                    temp_id: "invalid-only".into(),
+                    parent: ItemRef::Id(sources[0].clone()),
+                    child: ItemRef::Id(f.id("namespace-invalid").into()),
+                    relation: "namespace".into(),
+                    types: vec![],
+                    name: "invalid-only".into(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    f.version = ItemReadVersion::from(&changed.state);
+    let request = f.request(None);
+    let mut expected = vec![f.id("namespace-a"), f.id("namespace-b")];
+    expected.sort();
+    let mut next = request.clone();
+    for (index, id) in expected.iter().enumerate() {
+        let page = store.item_source_children(&f.key, &next).await.unwrap();
+        assert!(
+            matches!(page.entries.as_slice(), [ItemSourceChild::Namespace { item }] if item.id == *id)
+        );
+        assert_eq!(page.has_more, index == 0);
+        let cursor: Value = serde_json::from_str(&page.through).unwrap();
+        assert_eq!(cursor["position"]["anchor_source"], sources[1]);
+        assert_eq!(cursor["position"]["namespace_id"], *id);
+        // Resuming a namespace page resolves its component via that valid anchor.
+        assert_eq!(
+            store.item_source_children(&f.key, &next).await.unwrap(),
+            page
+        );
+        next.after = page.through;
+    }
+    let done = store.item_source_children(&f.key, &next).await.unwrap();
+    assert!(done.entries.is_empty());
+    assert!(!done.has_more);
+    assert_eq!(done.through, next.after);
+    let wide = ItemSourceChildrenRequest {
+        limit: 128,
+        ..request.clone()
+    };
+    let wide = store.item_source_children(&f.key, &wide).await.unwrap();
+    assert_eq!(
+        wide.entries
+            .iter()
+            .map(|entry| match entry {
+                ItemSourceChild::Namespace { item } => item.id.as_str(),
+                _ => panic!("namespace"),
+            })
+            .collect::<Vec<_>>(),
+        expected
+    );
+    for namespace in ["namespace-a", "namespace-b", "namespace-invalid"] {
+        let exact = ItemSourceChildrenRequest {
+            identity: Some(ItemSourceChildIdentity::Namespace {
+                namespace_id: f.id(namespace).into(),
+            }),
+            ..request.clone()
+        };
+        let page = store.item_source_children(&f.key, &exact).await.unwrap();
+        let expected: Vec<_> = wide.entries.iter().filter(|entry| matches!(entry, ItemSourceChild::Namespace { item } if item.id == f.id(namespace))).cloned().collect();
+        assert_eq!(page.entries, expected);
+        assert!(!page.has_more);
+    }
+}
+
+async fn directory_anchor_fallback(store: &Store) {
+    let key = ItemSpaceKey {
+        app_id: "source-directory-anchor".into(),
+        workspace_id: uuid::Uuid::new_v4().to_string(),
+    };
+    let mut mutations = vec![
+        index("relative_path", ItemSchemaValueType::String),
+        index("provider", ItemSchemaValueType::String),
+        index("day", ItemSchemaValueType::Integer),
+        create(
+            "index-directory_components",
+            PROPERTY_SCHEMA_TYPE,
+            json!({"definition":component_definition(true)}),
+        ),
+        create("work-a", "work", json!({})),
+        create("outside", "outside", json!({})),
+        create("namespace-a", "namespace", json!({})),
+        create("shared-path", "path", json!({})),
+        create("dead-path", "path", json!({})),
+        create("empty-path", "path", json!({})),
+        file("shared-file"),
+        link("bytes-a", "shared-path", "shared-file", "bytes"),
+        link("bytes-b", "shared-path", "shared-file", "bytes"),
+        link("dead-bytes", "dead-path", "shared-file", "bytes"),
+    ];
+    let mut candidates = BTreeMap::new();
+    for (component, count) in [
+        ("unselected", 3),
+        ("dead-path", 3),
+        ("no-file", 3),
+        ("group", 3),
+        ("date", 3),
+        ("all-invalid", 3),
+        ("sparse", 131),
+    ] {
+        let names: Vec<_> = (0..count).map(|n| format!("{component}-{n:03}")).collect();
+        for source in &names {
+            mutations.extend([
+                create(source, "source", json!({"relative_path":format!("{component}/leaf"),"directory_components":[component],"provider":"keep","day":1000})),
+                link(&format!("unit-{source}"), "work-a", source, "source"),
+                link(&format!("namespace-{source}"), source, "namespace-a", "namespace"),
+                link(&format!("path-{source}"), source, "shared-path", "owned-path"),
+            ]);
+        }
+        candidates.insert(component, names);
+    }
+    // A file and a directory may have exactly the same visible component.
+    mutations.extend([
+        create("same-name-file", "source", json!({"relative_path":"dead-path","directory_components":[],"provider":"keep","day":1000})),
+        link("unit-same-name", "work-a", "same-name-file", "source"),
+        link("namespace-same-name", "same-name-file", "namespace-a", "namespace"),
+        link("path-same-name", "same-name-file", "shared-path", "owned-path"),
+    ]);
+    let made = store
+        .item_mutate(&key, "directory-candidates", None, &mutations)
+        .await
+        .unwrap();
+    let mut f = Fixture {
+        key,
+        version: ItemReadVersion::from(&made.state),
+        items: made.created_items,
+        edges: made.created_edges,
+    };
+    for names in candidates.values_mut() {
+        names.sort_by(|a, b| f.id(a).cmp(f.id(b)));
+    }
+    let id_link = |name: &str, from: &str, to: &str, relation: &str| ItemMutation::Link {
+        temp_id: name.into(),
+        parent: ItemRef::Id(f.id(from).into()),
+        child: ItemRef::Id(f.id(to).into()),
+        relation: relation.into(),
+        types: vec![],
+        name: name.into(),
+        properties: Default::default(),
+        order: ItemOrderTarget::End,
+    };
+    let mut changes = vec![];
+    let mut anchors = BTreeMap::new();
+    for (component, names) in &candidates {
+        let rejected = match *component {
+            "all-invalid" => 3,
+            "sparse" => 129,
+            _ => 1,
+        };
+        if *component != "all-invalid" {
+            anchors.insert(*component, f.id(&names[rejected]).to_owned());
+        }
+        for (index, source) in names[..rejected].iter().enumerate() {
+            let reason = match *component {
+                "all-invalid" => ["unselected", "dead-path", "no-file"][index],
+                "sparse" => "unselected",
+                reason => reason,
+            };
+            match reason {
+                "unselected" => changes.extend([
+                    ItemMutation::Unlink {
+                        edge_id: f.edges[&format!("unit-{source}")].clone(),
+                    },
+                    id_link(&format!("outside-{source}"), "outside", source, "source"),
+                ]),
+                "dead-path" | "no-file" => changes.extend([
+                    ItemMutation::Unlink {
+                        edge_id: f.edges[&format!("path-{source}")].clone(),
+                    },
+                    id_link(
+                        &format!("invalid-path-{source}"),
+                        source,
+                        if reason == "dead-path" {
+                            "dead-path"
+                        } else {
+                            "empty-path"
+                        },
+                        "owned-path",
+                    ),
+                ]),
+                "group" => changes.push(ItemMutation::SetProperty {
+                    item: ItemRef::Id(f.id(source).into()),
+                    key: "provider".into(),
+                    value: Some(json!("other")),
+                }),
+                "date" => changes.push(ItemMutation::SetProperty {
+                    item: ItemRef::Id(f.id(source).into()),
+                    key: "day".into(),
+                    value: Some(json!(0)),
+                }),
+                _ => unreachable!(),
+            }
+        }
+    }
+    // These parallel traversals repeat the same Source/Path/File-edge tuple;
+    // bytes-a and bytes-b are distinct occurrences and must both survive.
+    for source in &candidates["unselected"][1..] {
+        changes.extend([
+            id_link(
+                &format!("duplicate-unit-{source}"),
+                "work-a",
+                source,
+                "source",
+            ),
+            id_link(
+                &format!("duplicate-namespace-{source}"),
+                source,
+                "namespace-a",
+                "namespace",
+            ),
+            id_link(
+                &format!("duplicate-path-{source}"),
+                source,
+                "shared-path",
+                "owned-path",
+            ),
+        ]);
+    }
+    changes.push(ItemMutation::Delete {
+        item: ItemRef::Id(f.id("dead-path").into()),
+    });
+    let changed = store
+        .item_mutate(&f.key, "reject-early-candidates", None, &changes)
+        .await
+        .unwrap();
+    f.version = ItemReadVersion::from(&changed.state);
+    let source = DateSourceSelector::Related {
+        steps: vec![step("source")],
+        owner: DateSourceOwner::Target,
+    };
+    let mut root = dated(
+        &f.request(Some(f.position("namespace-a", &[]))),
+        source.clone(),
+        DateMemberFilter::CivilRange {
+            start_day: 1000,
+            end_day: 1001,
+        },
+    );
+    root.scope.groups.push(ItemGroupConstraint {
+        selector: ItemGroupSelector::Property {
+            source,
+            path: vec!["provider".into()],
+        },
+        key: ItemGroupKey::Scalar {
+            value: ItemScalar::String("keep".into()),
+        },
+    });
+    let expected = [
+        ("date", 1),
+        ("dead-path", 1),
+        ("dead-path", 2),
+        ("dead-path", 2),
+        ("group", 1),
+        ("no-file", 1),
+        ("sparse", 1),
+        ("unselected", 1),
+    ];
+    let mut next = root.clone();
+    let mut entries = vec![];
+    for (index, (component, kind)) in expected.iter().enumerate() {
+        let page = store.item_source_children(&f.key, &next).await.unwrap();
+        page.validate().unwrap();
+        assert_eq!(page.version, f.version);
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.has_more, index + 1 < expected.len());
+        let position = match &page.entries[0] {
+            ItemSourceChild::Directory { position } => {
+                assert_eq!(*kind, 1);
+                assert_eq!(position, &f.position("namespace-a", &[component]));
+                json!({"kind":1,"namespace_id":f.id("namespace-a"),"source_id":"","path_id":"","edge_id":"","anchor_source":anchors[component]})
+            }
+            ItemSourceChild::File {
+                identity,
+                component: name,
+                item,
+                ..
+            } => {
+                assert_eq!(*kind, 2);
+                assert_eq!(name.as_str(), *component);
+                assert_eq!(identity.source_id, f.id("same-name-file"));
+                assert_eq!(identity.path_id, f.id("shared-path"));
+                assert_eq!(item.id, f.id("shared-file"));
+                json!({"kind":2,"namespace_id":identity.namespace_id,"source_id":identity.source_id,"path_id":identity.path_id,"edge_id":identity.edge_id,"anchor_source":identity.source_id})
+            }
+            _ => panic!("expected directory or file"),
+        };
+        let cursor: Value = serde_json::from_str(&page.through).unwrap();
+        assert_eq!(cursor["position"], position);
+        assert_eq!(
+            store.item_source_children(&f.key, &next).await.unwrap(),
+            page
+        );
+        next.after = page.through;
+        entries.extend(page.entries);
+    }
+    let done = store.item_source_children(&f.key, &next).await.unwrap();
+    assert!(done.entries.is_empty());
+    assert!(!done.has_more);
+    assert_eq!(done.through, next.after);
+    let wide = store
+        .item_source_children(
+            &f.key,
+            &ItemSourceChildrenRequest {
+                limit: 128,
+                ..root.clone()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(wide.entries, entries);
+    assert!(!wide.has_more);
+    let mut bindings = vec![f.edges["bytes-a"].clone(), f.edges["bytes-b"].clone()];
+    bindings.sort();
+    assert_eq!(
+        entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ItemSourceChild::File { identity, .. } => Some(identity.edge_id.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        bindings
+    );
+    for component in candidates.keys() {
+        let expected = if anchors.contains_key(component) {
+            vec![ItemSourceChild::Directory {
+                position: f.position("namespace-a", &[component]),
+            }]
+        } else {
+            vec![]
+        };
+        for lookup in [
+            ItemSourceChildrenRequest {
+                identity: Some(ItemSourceChildIdentity::Directory {
+                    position: f.position("namespace-a", &[component]),
+                }),
+                ..root.clone()
+            },
+            directory_hash(&f, "namespace-a", &[], component),
+            hash::directory_prefix(&f, "namespace-a", &[], component),
+        ] {
+            let lookup = ItemSourceChildrenRequest {
+                scope: root.scope.clone(),
+                ..lookup
+            };
+            let page = store.item_source_children(&f.key, &lookup).await.unwrap();
+            assert_eq!(page.entries, expected);
+            assert!(!page.has_more);
+            if matches!(
+                lookup.identity,
+                Some(ItemSourceChildIdentity::Directory { .. })
+            ) && !expected.is_empty()
+            {
+                let cursor: Value = serde_json::from_str(&page.through).unwrap();
+                assert_eq!(cursor["position"]["anchor_source"], anchors[component]);
+            }
+        }
+    }
+    let files = pages(
+        store,
+        &f.key,
+        &ItemReadPoint::Current,
+        ItemSourceChildrenRequest {
+            position: Some(f.position("namespace-a", &["unselected"])),
+            ..root
+        },
+    )
+    .await;
+    let expected: Vec<_> = candidates["unselected"][1..]
+        .iter()
+        .flat_map(|source| {
+            bindings
+                .iter()
+                .map(|edge| (f.id(source).to_owned(), edge.clone()))
+        })
+        .collect();
+    let actual: Vec<_> = files
+        .iter()
+        .map(|entry| match entry {
+            ItemSourceChild::File {
+                identity,
+                component,
+                item,
+                ..
+            } => {
+                assert_eq!(component, "leaf");
+                assert_eq!(identity.path_id, f.id("shared-path"));
+                assert_eq!(item.id, f.id("shared-file"));
+                (identity.source_id.clone(), identity.edge_id.clone())
+            }
+            _ => panic!("expected file occurrence"),
+        })
+        .collect();
+    assert_eq!(actual, expected);
 }
 
 pub(super) fn dated(

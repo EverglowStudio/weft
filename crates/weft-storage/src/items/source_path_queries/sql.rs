@@ -1,6 +1,6 @@
-//! Selected unit -> Source -> namespace and the same Source -> Path -> File.
+//! Candidate Source identities are reduced completely before keyset paging.
 use super::*;
-use sea_orm::sea_query::{OverStatement, WindowStatement};
+use sea_orm::sea_query::UnionType;
 
 const KEYS: [&str; 6] = [
     "component",
@@ -11,239 +11,16 @@ const KEYS: [&str; 6] = [
     "edge_id",
 ];
 
-fn witnesses(
-    input: &QuerySource,
-    key: &ItemSpaceKey,
-    plan: &plan::Plan,
-    request: &ItemSourceChildrenRequest,
-    backend: DbBackend,
-) -> ItemResult<SelectStatement> {
-    // Keep every SQLite witness chain keyed by the preceding edge, including
-    // identity lookups. Identity predicates still constrain the same witnesses.
-    let ordered = backend == DbBackend::Sqlite;
+fn candidates(backend: DbBackend) -> ItemResult<SelectStatement> {
     let mut query = Query::select();
     query
-        .from_as(Alias::new("selection_units"), Alias::new("sp_units"))
-        .expr_as(col("sp_units", "unit_id"), Alias::new("unit_id"));
-    plan::join_item_ordered(
-        input,
-        &mut query,
-        key,
-        "path_unit",
-        col("sp_units", "unit_id"),
-        ordered,
-    );
-    let (source, _) = plan::follow_ordered(
-        input,
-        &mut query,
-        key,
-        "path_unit",
-        &request.source_steps,
-        "source_path",
-        ordered,
-    )?;
-    if let Some(ItemSourceChildIdentity::DirectoryHash {
-        value_hash,
-        component_path,
-    }) = &request.identity
-    {
-        // The existing EAV lookup index supplies hash candidates. Keep the
-        // complete member bytes for verification against the actual path,
-        // rather than trusting an extra or stale array member as a directory.
-        plan::join(
-            &mut query,
-            input.table_as(QueryTable::Property, "component_value"),
-            Cond::all()
-                .add(input.scope(key, "component_value"))
-                .add(
-                    col("component_value", "path_id")
-                        .eq(physical_keys::path_expr(input.space(key), component_path)?),
-                )
-                .add(col("component_value", "value_kind").eq("string"))
-                .add(col("component_value", "value_hash").eq(validate::component_hash(value_hash)?))
-                .add(input.owner_match("component_value", &OwnerRef::item(&source))),
-            ordered,
-        )
-        .expr_as(
-            col("component_value", "value_data"),
-            Alias::new("lookup_component"),
-        );
-    }
-    selection::constrain(
-        input,
-        key,
-        &mut query,
-        &plan.scope.groups,
-        &request.source_steps,
-    )?;
-    if let Some(date) = &plan.date {
-        query.and_where(Expr::exists(date.correlated(
-            col("sp_units", "unit_id"),
-            &date_queries::GroupCorrelation {
-                selector: ItemGroupSelector::Target {
-                    steps: request.source_steps.clone(),
-                },
-                value: date_queries::GroupValue::Target {
-                    id: col(&source, "item_id"),
-                },
-            },
-        )?));
-    }
-    // Namespace metadata is a keyed lookup on the actual Source edge. Keep
-    // that lookup correlated so a space-wide namespace scan cannot drive
-    // the Source/Path/File witness relation.
-    plan::join(
-        &mut query,
-        input.table_as(QueryTable::Edge, "namespace_e0"),
-        Cond::all()
-            .add(input.scope(key, "namespace_e0"))
-            .add(col("namespace_e0", "parent_id").eq(col(&source, "item_id")))
-            .add(
-                col("namespace_e0", "relation_id").eq(physical_keys::name_expr(
-                    input.space(key),
-                    &request.namespace_relation,
-                )),
-            )
-            .add(col("namespace_e0", "alive").eq(true)),
-        ordered,
-    );
-    let namespace_id = col("namespace_e0", "child_id");
-    let namespace = Query::select()
-        .column((Alias::new("namespace_t0"), Alias::new("title")))
-        .from(input.table_as(QueryTable::Item, "namespace_t0"))
-        .cond_where(input.scope(key, "namespace_t0"))
-        .and_where(col("namespace_t0", "item_id").eq(namespace_id.clone()))
-        .and_where(col("namespace_t0", "alive").eq(true))
-        .to_owned();
-    query.and_where(Expr::exists(
-        namespace
-            .clone()
-            .clear_selects()
-            .expr(Expr::val(1_i32))
-            .to_owned(),
-    ));
-    let (path, _) = plan::follow_ordered(
-        input,
-        &mut query,
-        key,
-        &source,
-        &[validate::step(&request.path_relation)],
-        "path",
-        ordered,
-    )?;
-    let (file, edge) = plan::follow_ordered(
-        input,
-        &mut query,
-        key,
-        &path,
-        &[validate::step(&request.file_relation)],
-        "file",
-        ordered,
-    )?;
-    query.and_where(col(&file, "kind").eq("file"));
-    plan::join(
-        &mut query,
-        input.table_as(QueryTable::Property, "path_value"),
-        input
-            .owner_match("path_value", &OwnerRef::item(&source))
-            .add(
-                col("path_value", "path_id")
-                    .eq(physical_keys::path_expr(input.space(key), &request.path)?),
-            )
-            .add(col("path_value", "value_kind").eq("string")),
-        ordered,
-    );
-    // A Source with conflicting scalar values cannot own one exact path. Keep
-    // it out of the witness rather than arbitrarily selecting a path value.
-    let other = Query::select()
-        .expr(Expr::val(1_i32))
-        .from(input.table_as(QueryTable::Property, "other_path"))
-        .cond_where(input.owner_match("other_path", &OwnerRef::item(&source)))
-        .and_where(col("other_path", "path_id").eq(col("path_value", "path_id")))
-        .and_where(col("other_path", "entry_id").ne(col("path_value", "entry_id")))
-        .to_owned();
-    query.and_where(Expr::exists(other).not());
-    query.cond_where(bytes::valid(col("path_value", "value_data"), backend)?);
-    let prefix = match &request.position {
-        Some(position) => {
-            query.and_where(
-                namespace_id
-                    .clone()
-                    .eq(physical_keys::uuid_bytes(&position.namespace_id)?),
-            );
-            if position.components.is_empty() {
-                String::new()
-            } else {
-                format!("{}/", position.components.join("/"))
-            }
-        }
-        None => String::new(),
-    };
-    bytes::prefix(&mut query, &prefix)?;
-    let start = i32::try_from(prefix.len() + 1).map_err(|_| ItemError::Capacity)?;
+        .from_as(Alias::new("source_path_candidates"), Alias::new("w"))
+        .columns(["namespace_id", "witness_source"].map(|c| (Alias::new("w"), Alias::new(c))));
+    let (component, separator) = bytes::component(col("w", "tail"), backend)?;
+    let kind: Expr = Expr::case(separator.gt(0_i32), 1_i32).finally(2_i32).into();
     query
-        .expr_as(namespace_id, Alias::new("namespace_id"))
-        .expr_as(
-            bytes::text(Expr::SubQuery(None, Box::new(namespace.into())), backend)?,
-            Alias::new("namespace_title"),
-        )
-        .expr_as(col(&source, "item_id"), Alias::new("witness_source"))
-        .expr_as(col(&path, "item_id"), Alias::new("witness_path"))
-        .expr_as(col(&edge, "edge_id"), Alias::new("witness_edge"))
-        .expr_as(
-            bytes::slice(col("path_value", "value_data"), Expr::val(start), None),
-            Alias::new("tail"),
-        );
-    Ok(query)
-}
-
-fn candidates(
-    request: &ItemSourceChildrenRequest,
-    backend: DbBackend,
-) -> ItemResult<SelectStatement> {
-    let mut query = Query::select();
-    query
-        .from_as(Alias::new("source_path_witnesses"), Alias::new("w"))
-        .columns(
-            [
-                "namespace_id",
-                "witness_source",
-                "witness_path",
-                "witness_edge",
-            ]
-            .map(|c| (Alias::new("w"), Alias::new(c))),
-        );
-    if request.position.is_none() {
-        query
-            .expr_as(Expr::val(0_i32), Alias::new("child_kind"))
-            .expr_as(col("w", "namespace_title"), Alias::new("component"));
-    } else {
-        let separator = bytes::find(col("w", "tail"), b"/", backend)?;
-        let component: Expr = Expr::case(
-            separator.clone().gt(0_i32),
-            bytes::slice(
-                col("w", "tail"),
-                Expr::val(1_i32),
-                Some(separator.clone().sub(1_i32)),
-            ),
-        )
-        .finally(col("w", "tail"))
-        .into();
-        if matches!(
-            request.identity,
-            Some(ItemSourceChildIdentity::DirectoryHash { .. })
-        ) {
-            // Match the full raw next component at this exact parent, before
-            // directory deduplication and the 129-row overflow probe.
-            query
-                .and_where(separator.clone().gt(0_i32))
-                .and_where(component.clone().eq(col("w", "lookup_component")));
-        }
-        let kind: Expr = Expr::case(separator.gt(0_i32), 1_i32).finally(2_i32).into();
-        query
-            .expr_as(kind, Alias::new("child_kind"))
-            .expr_as(component, Alias::new("component"));
-    }
+        .expr_as(kind, Alias::new("child_kind"))
+        .expr_as(component, Alias::new("component"));
     Ok(query)
 }
 
@@ -268,27 +45,72 @@ fn identities() -> SelectStatement {
     query
 }
 
-fn children() -> SelectStatement {
-    // Pick the least UUID witness in its byte order. PostgreSQL has no MIN(bytea).
-    // Rank before paging so each namespace/directory/file identity stays unique.
-    let mut ranked = Query::select();
-    ranked
-        .from_as(Alias::new("source_child_identities"), Alias::new("c"))
-        .columns(KEYS.map(|c| (Alias::new("c"), Alias::new(c))))
-        .column((Alias::new("c"), Alias::new("anchor_source")))
-        .expr_window_as(
-            Func::cust(Alias::new("ROW_NUMBER")),
-            WindowStatement::new()
-                .partition_by_columns(KEYS.map(|c| (Alias::new("c"), Alias::new(c))))
-                .order_by((Alias::new("c"), Alias::new("anchor_source")), Order::Asc)
-                .to_owned(),
-            Alias::new("witness_rank"),
-        );
+fn directory_candidates(backend: DbBackend) -> ItemResult<SelectStatement> {
+    // Namespace + complete component is the entire directory identity. The
+    // minimum is a candidate only; it must still prove this Source's full graph.
+    Ok(Query::select()
+        .from_as(Alias::new("source_child_candidates"), Alias::new("c"))
+        .columns(["namespace_id", "component"].map(|c| (Alias::new("c"), Alias::new(c))))
+        .expr_as(
+            bytes::minimum_uuid(col("c", "witness_source"), backend)?,
+            Alias::new("first_source"),
+        )
+        .and_where(col("c", "child_kind").eq(1_i32))
+        .group_by_columns(["namespace_id", "component"].map(|c| (Alias::new("c"), Alias::new(c))))
+        .to_owned())
+}
+
+fn directories(backend: DbBackend) -> SelectStatement {
+    let first = Query::select()
+        .column((Alias::new("source_live"), Alias::new("item_id")))
+        .from(Alias::new("source_live"))
+        .and_where(col("source_live", "item_id").eq(col("d", "first_source")))
+        .to_owned();
+    let mut remaining = Query::select();
+    remaining
+        .from_as(Alias::new("source_child_candidates"), Alias::new("c"))
+        .expr(col("c", "witness_source"))
+        .and_where(col("c", "child_kind").eq(1_i32))
+        .and_where(col("c", "namespace_id").eq(col("d", "namespace_id")))
+        .and_where(col("c", "component").eq(col("d", "component")))
+        // The complete group's minimum is already known. Exclude it by
+        // inequality: a redundant > bound can make SQLite choose an Item UUID
+        // range scan instead of the equality probe supplied by this candidate.
+        .and_where(col("c", "witness_source").ne(col("d", "first_source")));
+    let known = col("source_live", "item_id").eq(col("c", "witness_source"));
+    if backend == DbBackend::Sqlite {
+        remaining
+            .cross_join(Alias::new("source_live"))
+            .and_where(known);
+    } else {
+        remaining.join(JoinType::InnerJoin, Alias::new("source_live"), known);
+    }
+    // Only an invalid minimum needs the remaining complete candidate set.
+    // COALESCE is lazy on both backends. There is no witness scan cap: LIMIT 1
+    // chooses the minimum after all same-Source qualification conditions.
+    remaining
+        .order_by_expr(col("c", "witness_source"), Order::Asc)
+        .limit(1);
+    let anchor: Expr = Func::coalesce([Expr::from(first), Expr::from(remaining)]).into();
+    let mut result = Query::select();
+    result
+        .from_as(Alias::new("source_directory_candidates"), Alias::new("d"))
+        .expr_as(col("d", "component"), Alias::new("component"))
+        .expr_as(Expr::val(1_i32), Alias::new("child_kind"))
+        .expr_as(col("d", "namespace_id"), Alias::new("namespace_id"));
+    for key in ["source_id", "path_id", "edge_id"] {
+        result.expr_as(Expr::val(Vec::<u8>::new()), Alias::new(key));
+    }
+    result.expr_as(anchor, Alias::new("anchor_source"));
+    result
+}
+
+fn directory_children() -> SelectStatement {
     Query::select()
-        .from_subquery(ranked, Alias::new("c"))
+        .from_as(Alias::new("source_directory_matches"), Alias::new("c"))
         .columns(KEYS.map(|c| (Alias::new("c"), Alias::new(c))))
         .column((Alias::new("c"), Alias::new("anchor_source")))
-        .and_where(col("c", "witness_rank").eq(1_i32))
+        .and_where(col("c", "anchor_source").is_not_null())
         .to_owned()
 }
 
@@ -323,7 +145,10 @@ fn exact(request: &ItemSourceChildrenRequest) -> ItemResult<Cond> {
                         .to_vec()),
                 );
         }
-        Some(ItemSourceChildIdentity::DirectoryHash { .. }) => {
+        Some(
+            ItemSourceChildIdentity::DirectoryHash { .. }
+            | ItemSourceChildIdentity::DirectoryPrefix { .. },
+        ) => {
             result = result.add(col("c", "child_kind").eq(1_i32));
         }
         Some(ItemSourceChildIdentity::File { identity }) => {
@@ -354,17 +179,89 @@ pub(super) fn select(
     cursor: &cursor::Cursor,
     backend: DbBackend,
 ) -> ItemResult<SelectStatement> {
-    let mut with = plan.with.clone();
-    with.cte(plan::cte(
-        "source_path_witnesses",
-        witnesses(input, key, plan, request, backend)?,
-    ))
-    .cte(plan::cte(
-        "source_child_candidates",
-        candidates(request, backend)?,
-    ))
-    .cte(plan::cte("source_child_identities", identities()))
-    .cte(plan::cte("source_children", children()));
+    // No global eligible/selection_units relation may precede the indexed
+    // Source candidate. The plan still supplies normalization and admission.
+    let mut with = WithClause::new();
+    if let Some(position) = &request.position {
+        with.cte(plan::cte(
+            "source_path_candidates",
+            witnesses::sources(
+                input,
+                key,
+                request,
+                Expr::val(physical_keys::uuid_bytes(&position.namespace_id)?),
+                backend,
+            )?,
+        ))
+        .cte(
+            plan::cte("source_child_candidates", candidates(backend)?)
+                .materialized(true)
+                .to_owned(),
+        )
+        // Each consumer supplies one candidate UUID. Never materialize this
+        // reusable qualification as a scan of every Item in the space.
+        .cte(
+            plan::cte(
+                "source_qualified",
+                witnesses::qualified_sources(input, key, plan, request, backend)?,
+            )
+            .materialized(false)
+            .to_owned(),
+        );
+        let mut children = if matches!(request.identity, Some(ItemSourceChildIdentity::File { .. }))
+        {
+            witnesses::files(input, key, request, backend)?
+        } else {
+            with.cte(
+                plan::cte(
+                    "source_live",
+                    witnesses::live_sources(input, key, request, backend)?,
+                )
+                .materialized(false)
+                .to_owned(),
+            )
+            .cte(plan::cte(
+                "source_directory_candidates",
+                directory_candidates(backend)?,
+            ))
+            .cte(
+                plan::cte("source_directory_matches", directories(backend))
+                    .materialized(true)
+                    .to_owned(),
+            );
+            directory_children()
+        };
+        if request.identity.is_none() {
+            children.union(
+                UnionType::All,
+                witnesses::files(input, key, request, backend)?,
+            );
+        }
+        with.cte(plan::cte("source_children", children));
+    } else {
+        with.cte(plan::cte(
+            "source_namespace_ids",
+            witnesses::namespace_ids(input, key, request)?,
+        ))
+        .cte(
+            plan::cte(
+                "source_child_candidates",
+                witnesses::namespaces(input, key, plan, request, backend)?,
+            )
+            .materialized(true)
+            .to_owned(),
+        )
+        .cte(plan::cte("source_child_identities", identities()))
+        .cte(plan::cte(
+            "source_children",
+            Query::select()
+                .from_as(Alias::new("source_child_identities"), Alias::new("c"))
+                .columns(KEYS.map(|c| (Alias::new("c"), Alias::new(c))))
+                .column((Alias::new("c"), Alias::new("anchor_source")))
+                .and_where(col("c", "anchor_source").is_not_null())
+                .to_owned(),
+        ));
+    }
     let mut page = Query::select();
     page.from_as(Alias::new("source_children"), Alias::new("c"))
         .columns(KEYS.map(|c| (Alias::new("c"), Alias::new(c))))

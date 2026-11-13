@@ -45,6 +45,15 @@ pub enum ItemSourceChildIdentity {
         /// total member bytes remain linear in the complete relative path.
         component_path: Vec<String>,
     },
+    /// Return complete raw directory components beginning with these UTF-8
+    /// bytes at request.position. Namespace candidates drive this residual
+    /// match; the property index does not provide a global prefix seek.
+    /// Requires limit = 128 and an empty after; overflow fails with Capacity.
+    DirectoryPrefix {
+        value_prefix: String,
+        /// The same indexed String/Many directory-member property as Hash.
+        component_path: Vec<String>,
+    },
     File {
         identity: ItemSourceFileIdentity,
     },

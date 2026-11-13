@@ -275,7 +275,7 @@ fn count_with_units(
             )?;
             (units, with)
         } else {
-            (member_ids(plan, &request.filter)?, plan.with.clone())
+            (member_ids(plan, &request.filter)?, plan.with())
         };
     if let DateCountMode::Threshold { threshold } = request.mode {
         units.limit(u64::from(threshold) + 1);
@@ -289,22 +289,18 @@ fn count_with_units(
 
 pub(super) fn extent(plan: &selection::Selection) -> SelectStatement {
     let mut select = Query::select();
-    // Return only four exact native-i64 boundaries, using the same range and
-    // membership predicates as the calendar scan.
+    select.from_as(Alias::new("date_selected"), Alias::new("u"));
+    // Scan admitted dates once for all four native-i64 boundaries. A missing
+    // family (including an empty relation) still yields NULL, as before.
     for (family, label) in [(0, "instant"), (1, "civil")] {
-        for (order, bound) in [(Order::Asc, "lo"), (Order::Desc, "hi")] {
-            let mut endpoint = Query::select()
-                .column((Alias::new("u"), Alias::new("time_key")))
-                .from_as(Alias::new("date_selected"), Alias::new("u"))
-                .and_where(col("u", "family").eq(family))
-                .order_by((Alias::new("u"), Alias::new("time_key")), order)
-                .limit(1)
-                .to_owned();
-            calendar_membership(plan, &mut endpoint);
-            select.expr_as(Expr::from(endpoint), Alias::new(format!("{bound}_{label}")));
-        }
+        let time: Expr = Expr::case(col("u", "family").eq(family), col("u", "time_key")).into();
+        select
+            .expr_as(time.clone().min(), Alias::new(format!("lo_{label}")))
+            .expr_as(time.max(), Alias::new(format!("hi_{label}")));
     }
-    plan.finish(select)
+    select.expr_as(Expr::exists(unknown_units(plan)), Alias::new("has_unknown"));
+    calendar_membership(plan, &mut select);
+    plan.finish_extent(select)
 }
 
 pub(super) fn groups(
@@ -331,7 +327,7 @@ pub(super) fn groups(
             }
         }
     }
-    let mut with = plan.with.clone();
+    let mut with = plan.with();
     with.cte(selection::cte(
         "date_ranges",
         ranges.ok_or(ItemError::InvalidPage)?,
@@ -362,7 +358,7 @@ pub(super) fn groups(
         .to_owned())
 }
 
-pub(super) fn unknown(plan: &selection::Selection) -> SelectStatement {
+fn unknown_units(plan: &selection::Selection) -> SelectStatement {
     let mut units = Query::select()
         .expr(Expr::val(1))
         .from_as(Alias::new("date_units"), Alias::new("u"))
@@ -370,7 +366,7 @@ pub(super) fn unknown(plan: &selection::Selection) -> SelectStatement {
         .limit(1)
         .to_owned();
     calendar_membership(plan, &mut units);
-    plan.finish(units)
+    units
 }
 
 fn calendar_membership(plan: &selection::Selection, query: &mut SelectStatement) {

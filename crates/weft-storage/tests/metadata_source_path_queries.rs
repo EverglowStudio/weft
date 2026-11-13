@@ -23,6 +23,103 @@ async fn sqlite_source_directory_hash_lookup_retained_and_capacity() {
     store.close().await.unwrap();
 }
 
+#[tokio::test]
+async fn sqlite_source_candidates_probe_hash_or_namespace_before_unit_selection() {
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    let f = source_path_support::seed(&store, "candidate-plan").await;
+    let hash = source_path_support::directory_hash(&f, "namespace-a", &[], "absent");
+    let namespace = f.request(Some(f.position("namespace-a", &[])));
+    let prefix = ItemSourceChildrenRequest {
+        identity: Some(ItemSourceChildIdentity::DirectoryPrefix {
+            value_prefix: "absent".into(),
+            component_path: vec!["directory_components".into()],
+        }),
+        limit: 128,
+        ..namespace.clone()
+    };
+    for (request, alias, index, keys) in [
+        (
+            &hash,
+            "component_value",
+            "weft_item_property_lookup",
+            &[
+                "space_id=?",
+                "path_id=?",
+                "value_kind=?",
+                "value_hash=?",
+                "owner_kind=?",
+            ][..],
+        ),
+        (
+            &namespace,
+            "namespace_e0",
+            "weft_item_parents",
+            &["space_id=?", "child_id=?", "relation_id=?", "alive=?"][..],
+        ),
+        (
+            &prefix,
+            "namespace_e0",
+            "weft_item_parents",
+            &["space_id=?", "child_id=?", "relation_id=?", "alive=?"][..],
+        ),
+    ] {
+        let plan = store
+            .item_source_children_explain(&f.key, request)
+            .await
+            .unwrap();
+        let probe = plan
+            .iter()
+            .find(|line| line.contains(&format!("SEARCH {alias} ")))
+            .expect("candidate index probe");
+        assert!(probe.contains(index), "{plan:#?}");
+        for key in keys {
+            assert!(probe.contains(key), "missing {key}: {plan:#?}");
+        }
+        for alias in ["path_unit", "source_path_t0"] {
+            assert!(
+                !plan
+                    .iter()
+                    .any(|line| line.contains(&format!("SCAN {alias}"))),
+                "{plan:#?}"
+            );
+            for probe in plan
+                .iter()
+                .filter(|line| line.contains(&format!("SEARCH {alias} ")))
+            {
+                assert!(
+                    probe.contains("item_id=?") || probe.contains("rowid=?"),
+                    "known candidates must use exact Item probes: {plan:#?}"
+                );
+            }
+        }
+        for relation in ["source_qualified", "source_live"] {
+            assert!(
+                !plan
+                    .iter()
+                    .any(|line| line.contains(&format!("MATERIALIZE {relation}"))),
+                "qualification must follow a known Source UUID: {plan:#?}"
+            );
+        }
+    }
+    assert!(
+        store
+            .item_source_children(&f.key, &hash)
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    assert!(
+        store
+            .item_source_children(&f.key, &prefix)
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    store.close().await.unwrap();
+}
+
 #[cfg(feature = "postgres")]
 #[tokio::test]
 #[ignore = "requires an isolated WEFT_TEST_DATABASE_URL PostgreSQL fixture"]

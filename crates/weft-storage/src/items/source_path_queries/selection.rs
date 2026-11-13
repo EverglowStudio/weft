@@ -36,27 +36,10 @@ pub(super) fn plan(
     let selector = ItemGroupSelector::Target {
         steps: request.source_steps.clone(),
     };
-    // First normalize the complete public scope. Unit-level Missing must
-    // not eliminate a candidate because a sibling Source has a known value.
+    // Keep the canonical normalization, admission and cursor binding. Execution
+    // qualifies a known unit below, not the plan's global selection_units CTE.
+    // In particular, shared-path Missing is checked on this Source witness.
     let mut plan = plan::Plan::for_groups(input, key, &scope, &selector)?;
-    let groups = plan.scope.groups.clone();
-    let mut independent = plan.scope.clone();
-    independent.groups.retain(|group| {
-        traversal(&group.selector)
-            .is_none_or(|(steps, _)| common(&request.source_steps, steps) == 0)
-    });
-    if independent.groups.len() != groups.len() {
-        plan = plan::Plan::for_groups(input, key, &independent, &selector)?;
-        for group in &groups {
-            if traversal(&group.selector)
-                .is_some_and(|(steps, _)| common(&request.source_steps, steps) > 0)
-            {
-                plan.add_selector(&group.selector)?;
-            }
-        }
-        // Binding and source witness constraints retain the normalized full scope.
-        plan.scope.groups = groups;
-    }
     // Replacing a predicate with false must retain its index admission without
     // increasing the public predicate depth/node budget with a synthetic AND.
     for steps in masked_steps {
@@ -67,6 +50,10 @@ pub(super) fn plan(
 
 fn traversal(selector: &ItemGroupSelector) -> Option<(&[DateRelationStep], DateSourceOwner)> {
     match selector {
+        ItemGroupSelector::Property {
+            source: DateSourceSelector::Unit,
+            ..
+        } => Some((&[], DateSourceOwner::Target)),
         ItemGroupSelector::Target { steps } => Some((steps, DateSourceOwner::Target)),
         ItemGroupSelector::Property {
             source: DateSourceSelector::Related { steps, owner },
@@ -76,8 +63,214 @@ fn traversal(selector: &ItemGroupSelector) -> Option<(&[DateRelationStep], DateS
     }
 }
 
+/// Reverse the original path, keeping predicates on their original target and
+/// edge. The final target is an already-live outer Item, never a unit scan.
+fn origins(
+    input: &QuerySource,
+    key: &ItemSpaceKey,
+    steps: &[DateRelationStep],
+    target: &str,
+    origin: &str,
+    prefix: &str,
+    ordered: bool,
+) -> ItemResult<SelectStatement> {
+    let mut query = Query::select();
+    query.expr(Expr::val(1_i32));
+    let mut next = target.to_owned();
+    for (index, step) in steps.iter().enumerate().rev() {
+        let edge = format!("{prefix}_e{index}");
+        let previous = if index == 0 {
+            origin.to_owned()
+        } else {
+            format!("{prefix}_t{}", index - 1)
+        };
+        let (from, to) = match step.direction {
+            ItemRelationDirection::Outgoing => ("parent_id", "child_id"),
+            ItemRelationDirection::Incoming => ("child_id", "parent_id"),
+        };
+        let condition = Cond::all()
+            .add(input.scope(key, &edge))
+            .add(col(&edge, to).eq(col(&next, "item_id")))
+            .add(
+                col(&edge, "relation_id")
+                    .eq(physical_keys::name_expr(input.space(key), &step.relation)),
+            )
+            .add(col(&edge, "alive").eq(true));
+        if index == steps.len() - 1 {
+            query
+                .from(input.table_as(QueryTable::Edge, &edge))
+                .cond_where(condition);
+        } else {
+            plan::join(
+                &mut query,
+                input.table_as(QueryTable::Edge, &edge),
+                condition,
+                ordered,
+            );
+        }
+        plan::join_item_ordered(input, &mut query, key, &previous, col(&edge, from), ordered);
+        query
+            .cond_where(graph_queries::date_edge_predicate(
+                input,
+                &step.edge_predicate,
+                key,
+                &edge,
+            )?)
+            .cond_where(graph_queries::date_item_predicate(
+                input,
+                &step.target_predicate,
+                key,
+                &next,
+            )?);
+        next = previous;
+    }
+    Ok(query)
+}
+
+fn query_condition(
+    input: &QuerySource,
+    key: &ItemSpaceKey,
+    query: &ItemQuery,
+    unit: &str,
+) -> ItemResult<Cond> {
+    Ok(Cond::all()
+        .add(graph_queries::date_item_predicate(
+            input,
+            &ItemPredicate::Scope {
+                scope: query.scope.clone(),
+            },
+            key,
+            unit,
+        )?)
+        .add(graph_queries::date_item_predicate(
+            input,
+            &query.predicate,
+            key,
+            unit,
+        )?))
+}
+
+fn unit_condition(
+    input: &QuerySource,
+    key: &ItemSpaceKey,
+    plan: &plan::Plan,
+    ordered: bool,
+) -> ItemResult<Cond> {
+    let (query, projection) = match &plan.scope.selection {
+        ItemSelection::Query { query } => (query, &DateUnitSelector::Identity),
+        ItemSelection::Dated { .. } => plan
+            .date
+            .as_ref()
+            .ok_or(ItemError::InvalidPage)?
+            .candidate_selection(),
+    };
+    let selected = match projection {
+        DateUnitSelector::Identity => query_condition(input, key, query, "path_unit")?,
+        DateUnitSelector::RelationPath { steps } => {
+            let mut origin = origins(
+                input,
+                key,
+                steps,
+                "path_unit",
+                "source_unit_origin",
+                "source_unit",
+                ordered,
+            )?;
+            origin.cond_where(query_condition(input, key, query, "source_unit_origin")?);
+            Cond::all().add(Expr::exists(origin))
+        }
+        DateUnitSelector::Ref {
+            path,
+            target_predicate,
+        } => {
+            let mut origin = Query::select();
+            origin
+                .expr(Expr::val(1_i32))
+                .from(input.table_as(QueryTable::Reference, "source_unit_ref"))
+                .cond_where(input.scope(key, "source_unit_ref"))
+                .and_where(col("source_unit_ref", "owner_kind").eq(Expr::Constant(
+                    physical_keys::OwnerKind::Item.as_i64().into(),
+                )))
+                .and_where(
+                    col("source_unit_ref", "property_id")
+                        .eq(physical_keys::name_expr(input.space(key), &path[0])),
+                )
+                .and_where(col("source_unit_ref", "target_id").eq(col("path_unit", "item_id")));
+            plan::join(
+                &mut origin,
+                input.table_as(QueryTable::Item, "source_unit_origin"),
+                input
+                    .scope(key, "source_unit_origin")
+                    .add(
+                        col("source_unit_origin", "local_id")
+                            .eq(col("source_unit_ref", "owner_key")),
+                    )
+                    .add(col("source_unit_origin", "alive").eq(true)),
+                ordered,
+            );
+            origin.cond_where(query_condition(input, key, query, "source_unit_origin")?);
+            Cond::all()
+                .add(Expr::exists(origin))
+                .add(graph_queries::date_item_predicate(
+                    input,
+                    target_predicate,
+                    key,
+                    "path_unit",
+                )?)
+        }
+    };
+    Ok(selected.add(graph_queries::date_item_predicate(
+        input,
+        &plan.scope.unit_predicate,
+        key,
+        "path_unit",
+    )?))
+}
+
+pub(super) fn qualifies(
+    input: &QuerySource,
+    key: &ItemSpaceKey,
+    plan: &plan::Plan,
+    request: &ItemSourceChildrenRequest,
+    source: &str,
+    ordered: bool,
+) -> ItemResult<SelectStatement> {
+    let mut query = origins(
+        input,
+        key,
+        &request.source_steps,
+        source,
+        "path_unit",
+        "source_path",
+        ordered,
+    )?;
+    query.cond_where(unit_condition(input, key, plan, ordered)?);
+    constrain(
+        input,
+        key,
+        &mut query,
+        &plan.scope.groups,
+        &request.source_steps,
+    )?;
+    if let Some(date) = &plan.date {
+        query.and_where(Expr::exists(date.correlated(
+            col("path_unit", "item_id"),
+            &date_queries::GroupCorrelation {
+                selector: ItemGroupSelector::Target {
+                    steps: request.source_steps.clone(),
+                },
+                value: date_queries::GroupValue::Target {
+                    id: col(source, "item_id"),
+                },
+            },
+        )?));
+    }
+    Ok(query)
+}
+
 struct GroupWitness {
     query: SelectStatement,
+    start: String,
     targets: Vec<String>,
     edges: Vec<String>,
 }
@@ -94,17 +287,21 @@ impl GroupWitness {
         let start = format!("sp_group_start_{index}");
         let prefix = format!("sp_group_tail_{index}");
         let mut query = Query::select();
+        let id = if count == 0 {
+            col("path_unit", "item_id")
+        } else {
+            col(&format!("source_path_t{}", count - 1), "item_id")
+        };
         query
             .expr(Expr::val(1_i32))
             .from(input.table_as(QueryTable::Item, &start))
             .cond_where(input.scope(key, &start))
             .and_where(col(&start, "alive").eq(true))
-            .and_where(
-                col(&start, "item_id").eq(col(&format!("source_path_t{}", count - 1), "item_id")),
-            );
+            .and_where(col(&start, "item_id").eq(id));
         plan::follow(input, &mut query, key, &start, &steps[count..], &prefix)?;
         let mut result = Self {
             query,
+            start,
             targets: (0..steps.len())
                 .map(|n| {
                     if n < count {
@@ -159,10 +356,15 @@ impl GroupWitness {
         group: &ItemGroupConstraint,
     ) -> ItemResult<Expr> {
         let (steps, owner) = traversal(&group.selector).ok_or(ItemError::InvalidPage)?;
-        let index = steps.len() - 1;
-        let (alias, owner_ref) = match owner {
-            DateSourceOwner::Target => (&self.targets[index], OwnerRef::item(&self.targets[index])),
-            DateSourceOwner::Edge => (&self.edges[index], OwnerRef::edge(&self.edges[index])),
+        let (alias, owner_ref) = match (steps.len().checked_sub(1), owner) {
+            (None, DateSourceOwner::Target) => (&self.start, OwnerRef::item(&self.start)),
+            (Some(index), DateSourceOwner::Target) => {
+                (&self.targets[index], OwnerRef::item(&self.targets[index]))
+            }
+            (Some(index), DateSourceOwner::Edge) => {
+                (&self.edges[index], OwnerRef::edge(&self.edges[index]))
+            }
+            _ => return Err(ItemError::InvalidPage),
         };
         match (&group.selector, &group.key) {
             (ItemGroupSelector::Target { .. }, ItemGroupKey::Target { id }) => {
@@ -214,21 +416,29 @@ pub(super) fn constrain(
         let Some((group_steps, _)) = traversal(&group.selector) else {
             continue;
         };
-        if common(steps, group_steps) == 0 {
-            continue;
-        }
         let missing = matches!(group.key, ItemGroupKey::Missing);
+        let shared = common(steps, group_steps) > 0;
         let mut witness = GroupWitness::new(input, key, steps, group_steps, index)?;
         for selected in groups {
             let Some((selected_steps, _)) = traversal(&selected.selector) else {
                 continue;
             };
-            if common(group_steps, selected_steps) != selected_steps.len()
+            let prefix = if shared {
+                common(group_steps, selected_steps) == selected_steps.len()
+            } else {
+                // Independent groups keep the canonical full-selector prefix
+                // semantics. Different predicates may select different paths.
+                group_steps.starts_with(selected_steps)
+            };
+            if group_steps.is_empty() != selected_steps.is_empty()
+                || !prefix
                 || (missing && matches!(selected.key, ItemGroupKey::Missing))
             {
                 continue;
             }
-            witness.predicates(input, key, selected_steps)?;
+            if shared {
+                witness.predicates(input, key, selected_steps)?;
+            }
             let condition = witness.condition(input, key, selected)?;
             witness.query.and_where(condition);
         }

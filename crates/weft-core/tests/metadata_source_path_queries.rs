@@ -156,6 +156,45 @@ async fn source_path_direct_protobuf_json_page_lookup_stale_and_close() {
             }
         }
     }
+    // A raw prefix returns both long components intact through all transports.
+    let prefix = ItemSourceChildrenRequest {
+        identity: Some(ItemSourceChildIdentity::DirectoryPrefix {
+            value_prefix: "é".repeat(128),
+            component_path: vec!["directory_components".into()],
+        }),
+        limit: 128,
+        ..f.request(Some(f.position("namespace-a", &[])))
+    };
+    let call = SourceChildren {
+        space: f.key.clone(),
+        request: prefix.clone(),
+    };
+    let found = direct.item_source_children(call.clone()).await.unwrap();
+    assert_eq!(
+        found.entries,
+        ["1", "2"].map(|suffix| ItemSourceChild::Directory {
+            position: f.position(
+                "namespace-a",
+                &[&source_path_support::long_component(suffix)]
+            ),
+        })
+    );
+    assert!(!found.has_more);
+    assert!(found.through.is_empty());
+    assert_eq!(http.item_source_children(call).await.unwrap(), found);
+    let json: ItemSourceChildrenPage = json_client
+        .source_children(pb::SourceChildrenRequest {
+            space: Some(wire_space(&f.key)).into(),
+            request_json: serde_json::to_vec(&prefix).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned()
+        .try_into()
+        .unwrap();
+    assert_eq!(json, found);
+
     let plan = ExplainSourceChildren {
         space: f.key.clone(),
         request: requests[2].clone(),

@@ -13,6 +13,12 @@ pub async fn retained_closure(store: &Store) {
         .item_source_children_at(&f.key, &point, &request)
         .await
         .unwrap();
+    let root = f.request(None);
+    let first_namespace = store
+        .item_source_children_at(&f.key, &point, &root)
+        .await
+        .unwrap();
+    assert!(first_namespace.has_more);
     assert_eq!(first.entries, current_first.entries);
     assert!(first.has_more);
     assert!(matches!(
@@ -76,6 +82,34 @@ pub async fn retained_closure(store: &Store) {
         store.item_source_children(&f.key, &request).await,
         Err(ItemError::StaleVersion)
     ));
+    let mut namespaces = first_namespace.entries;
+    namespaces.extend(
+        pages(
+            store,
+            &f.key,
+            &point,
+            ItemSourceChildrenRequest {
+                after: first_namespace.through,
+                ..root
+            },
+        )
+        .await,
+    );
+    let mut expected_namespaces = vec![f.id("namespace-a"), f.id("namespace-b")];
+    expected_namespaces.sort();
+    assert_eq!(
+        namespaces
+            .iter()
+            .map(|entry| match entry {
+                ItemSourceChild::Namespace { item } => {
+                    assert_eq!(item.title, "same namespace name");
+                    item.id.as_str()
+                }
+                _ => panic!("expected namespace"),
+            })
+            .collect::<Vec<_>>(),
+        expected_namespaces
+    );
     let mut all = first.entries;
     all.extend(
         pages(
@@ -142,9 +176,53 @@ pub async fn retained_closure(store: &Store) {
         },
     );
     assert_eq!(
-        source_ids(&pages(store, &f.key, &point, dates).await),
+        source_ids(&pages(store, &f.key, &point, dates.clone()).await),
         [f.id("first-b")]
     );
+    for lookup in [
+        directory_hash(&f, "namespace-a", &[], "abc"),
+        hash::directory_prefix(&f, "namespace-a", &[], "ab"),
+    ] {
+        let mut lookup = ItemSourceChildrenRequest {
+            scope: dates.scope.clone(),
+            ..lookup
+        };
+        lookup.scope.groups.push(ItemGroupConstraint {
+            selector: ItemGroupSelector::Property {
+                source: DateSourceSelector::Related {
+                    steps: vec![step("source")],
+                    owner: DateSourceOwner::Target,
+                },
+                path: vec!["provider".into()],
+            },
+            key: ItemGroupKey::Scalar {
+                value: ItemScalar::String("B".into()),
+            },
+        });
+        let page = store
+            .item_source_children_at(&f.key, &point, &lookup)
+            .await
+            .unwrap();
+        assert_eq!(
+            page.entries,
+            [ItemSourceChild::Directory {
+                position: f.position("namespace-a", &["abc"])
+            }]
+        );
+        assert!(!page.has_more);
+        assert!(page.through.is_empty());
+        lookup.scope.groups[0].key = ItemGroupKey::Scalar {
+            value: ItemScalar::String("A".into()),
+        };
+        assert!(
+            store
+                .item_source_children_at(&f.key, &point, &lookup)
+                .await
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+    }
     let mut groups = request.clone();
     groups.scope.groups.push(ItemGroupConstraint {
         selector: ItemGroupSelector::Property {
@@ -196,6 +274,129 @@ pub async fn retained_closure(store: &Store) {
             .is_empty()
     );
     store.item_release_retained(&input).await.unwrap();
+    assert!(matches!(
+        store
+            .item_source_children_at(&f.key, &point, &request)
+            .await,
+        Err(ItemError::StaleVersion)
+    ));
+    retained_qualification(store).await;
+}
+
+async fn retained_qualification(store: &Store) {
+    let (f, request) = contracts::qualification_fixture(store, "retained").await;
+    let retained = store
+        .item_retain_current(&f.key, "qualified-sources")
+        .await
+        .unwrap();
+    let point = ItemReadPoint::Retained(retained.clone());
+    let changed = store
+        .item_mutate(
+            &f.key,
+            "change-qualification",
+            None,
+            &[
+                ItemMutation::SetProperty {
+                    item: ItemRef::Id(f.id("unit-accepted").into()),
+                    key: "unit_state".into(),
+                    value: Some(json!("waiting")),
+                },
+                ItemMutation::SetProperty {
+                    item: ItemRef::Id(f.id("source-accepted").into()),
+                    key: "relative_path".into(),
+                    value: Some(json!("moved/file")),
+                },
+                ItemMutation::SetProperty {
+                    item: ItemRef::Id(f.id("source-accepted").into()),
+                    key: "directory_components".into(),
+                    value: Some(json!(["moved"])),
+                },
+                ItemMutation::Unlink {
+                    edge_id: f.edges["outgoing-alternate"].clone(),
+                },
+                ItemMutation::SetTitle {
+                    item: ItemRef::Id(f.id("namespace-a").into()),
+                    title: "current namespace".into(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let current = ItemSourceChildrenRequest {
+        expected: ItemReadVersion::from(&changed.state),
+        ..request.clone()
+    };
+    assert!(
+        pages(store, &f.key, &ItemReadPoint::Current, current)
+            .await
+            .is_empty()
+    );
+    // No source path was read at this retained point before the mutations.
+    // Qualification and reverse traversal must both use the retained graph.
+    let files = pages(store, &f.key, &point, request.clone()).await;
+    let mut expected = vec![
+        f.id("source-accepted").to_owned(),
+        f.id("source-alternate").to_owned(),
+    ];
+    expected.sort();
+    assert_eq!(source_ids(&files), expected);
+    for file in &files {
+        let exact = ItemSourceChildrenRequest {
+            identity: Some(identity(file)),
+            ..request.clone()
+        };
+        assert_eq!(
+            store
+                .item_source_children_at(&f.key, &point, &exact)
+                .await
+                .unwrap()
+                .entries,
+            [file.clone()]
+        );
+    }
+    let root = ItemSourceChildrenRequest {
+        position: None,
+        ..request.clone()
+    };
+    let namespaces = pages(store, &f.key, &point, root).await;
+    assert!(
+        matches!(namespaces.as_slice(), [ItemSourceChild::Namespace { item }] if item.id == f.id("namespace-a") && item.title == "same namespace name")
+    );
+    for lookup in [
+        directory_hash(&f, "namespace-a", &[], "pick"),
+        hash::directory_prefix(&f, "namespace-a", &[], "pi"),
+    ] {
+        let lookup = ItemSourceChildrenRequest {
+            scope: request.scope.clone(),
+            source_steps: request.source_steps.clone(),
+            ..lookup
+        };
+        let page = store
+            .item_source_children_at(&f.key, &point, &lookup)
+            .await
+            .unwrap();
+        assert_eq!(
+            page.entries,
+            [ItemSourceChild::Directory {
+                position: f.position("namespace-a", &["pick"])
+            }]
+        );
+        assert!(!page.has_more);
+        assert!(page.through.is_empty());
+        let current = ItemSourceChildrenRequest {
+            expected: ItemReadVersion::from(&changed.state),
+            ..lookup
+        };
+        assert!(
+            store
+                .item_source_children(&f.key, &current)
+                .await
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+    }
+    store.item_release_retained(&retained).await.unwrap();
     assert!(matches!(
         store
             .item_source_children_at(&f.key, &point, &request)

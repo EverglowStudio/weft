@@ -14,7 +14,8 @@ pub(super) struct Selection {
     pub calendar: calendar::Calendar,
     pub admission: ItemQuery,
     pub indexed: BTreeSet<String>,
-    pub with: WithClause,
+    with: WithClause,
+    selected: CommonTableExpression,
     pub unit_key: UnitKey,
     pub source_groups: Vec<ItemGroupConstraint>,
     /// Calendar membership over the completed date relation, using its `u` key.
@@ -229,7 +230,7 @@ impl Selection {
             }
         }
         let calendar = calendar::Calendar::new(&value.group_tz)?;
-        let with = build_relations(
+        let (with, selected) = build_relations(
             input,
             key,
             &value,
@@ -245,6 +246,7 @@ impl Selection {
             admission,
             indexed,
             with,
+            selected,
             unit_key,
             source_groups,
             calendar_filter: None,
@@ -273,7 +275,21 @@ impl Selection {
     }
 
     pub fn finish(&self, mut select: SelectStatement) -> SelectStatement {
-        select.with_cte(self.with.clone()).to_owned()
+        select.with_cte(self.with()).to_owned()
+    }
+
+    pub fn with(&self) -> WithClause {
+        let mut with = self.with.clone();
+        with.cte(self.selected.clone());
+        with
+    }
+
+    pub fn finish_extent(&self, mut select: SelectStatement) -> SelectStatement {
+        // Only extent shares the completed dates between bounds and Unknown.
+        // Other reads retain their existing CTE planning and correlation.
+        let mut with = self.with.clone();
+        with.cte(self.selected.clone().materialized(true).to_owned());
+        select.with_cte(with).to_owned()
     }
 
     fn unit_field(&self) -> Option<&DateField> {
@@ -425,7 +441,7 @@ impl Selection {
         // Reuse date selection semantics, including the native Time projection,
         // instead of introducing a second definition of a known date. Only the
         // owners change: the outer relation already admitted this live Item.
-        append_dates(
+        let selected = append_dates(
             input,
             &mut with,
             key,
@@ -437,6 +453,7 @@ impl Selection {
             &self.unit_key,
             &self.source_groups,
         )?;
+        with.cte(selected);
         let mut dates = sql::selected_dates_for_unit(&self.unit_key, "date_local_selected");
         Ok(Some(sql::filter_dates(
             &self.calendar,
@@ -467,11 +484,11 @@ impl Selection {
                 &self.source_groups,
             )?
         } else {
-            self.with.clone()
+            self.with()
         };
         // The completed membership/order/limit must bound annotation owners.
         with.cte(cte(MEMBER_PAGE, page).materialized(true).to_owned());
-        append_dates(
+        let selected = append_dates(
             input,
             &mut with,
             key,
@@ -483,6 +500,7 @@ impl Selection {
             &self.unit_key,
             &self.source_groups,
         )?;
+        with.cte(selected);
         Ok(with)
     }
 
@@ -512,7 +530,7 @@ impl Selection {
         } else {
             units
         };
-        self.with = build_relations(
+        (self.with, self.selected) = build_relations(
             input,
             key,
             &self.value,
@@ -706,7 +724,7 @@ fn build_relations(
     correlation: Option<&GroupCorrelation>,
     unit_key: &UnitKey,
     groups: &[ItemGroupConstraint],
-) -> ItemResult<WithClause> {
+) -> ItemResult<(WithClause, CommonTableExpression)> {
     let mut with = admitted_relations(
         input,
         key,
@@ -717,7 +735,7 @@ fn build_relations(
         unit_key,
         groups,
     )?;
-    append_dates(
+    let selected = append_dates(
         input,
         &mut with,
         key,
@@ -729,7 +747,7 @@ fn build_relations(
         unit_key,
         groups,
     )?;
-    Ok(with)
+    Ok((with, selected))
 }
 
 pub(super) fn admitted_relations(
@@ -752,7 +770,7 @@ pub(super) fn admitted_relations(
     admitted.from_as(Alias::new("date_candidate_units"), Alias::new("u"));
     for (index, constraint) in value.constraints.iter().enumerate() {
         let prefix = format!("date_constraint_{index}");
-        append_dates(
+        let selected = append_dates(
             input,
             &mut with,
             key,
@@ -764,6 +782,7 @@ pub(super) fn admitted_relations(
             unit_key,
             groups,
         )?;
+        with.cte(selected);
         admitted.and_where(sql::date_filter(
             calendar,
             unit_key,
@@ -802,27 +821,17 @@ fn field_owners(
             .expr_as(col("du", "unit_key"), Alias::new("owner_key"));
         return Ok(owners);
     }
-    let units_first = units == MEMBER_PAGE || correlation.is_some();
-    if units_first {
-        // Pages and correlated groups already identify the candidate units.
-        // Keep those identities ahead of source and Time projection lookups.
-        owners
-            .cross_join(input.table_as(QueryTable::Item, "source_start"))
-            .cond_where(
-                Cond::all()
-                    .add(input.scope(key, "source_start"))
-                    .add(col("source_start", "item_id").eq(col("du", "unit_id")))
-                    .add(col("source_start", "alive").eq(true)),
-            );
-    } else {
-        join_item(
-            input,
-            &mut owners,
-            key,
-            "source_start",
-            col("du", "unit_id"),
+    // All owner relations already have admitted candidate units, including
+    // global calendar scans. Keep those units ahead of Item and relation
+    // lookups so unrelated owners cannot drive a whole-space traversal.
+    owners
+        .cross_join(input.table_as(QueryTable::Item, "source_start"))
+        .cond_where(
+            Cond::all()
+                .add(input.scope(key, "source_start"))
+                .add(col("source_start", "item_id").eq(col("du", "unit_id")))
+                .add(col("source_start", "alive").eq(true)),
         );
-    }
     if matches!(unit_key, UnitKey::Item) {
         owners.and_where(col("source_start", "local_id").eq(col("du", "unit_key")));
     }
@@ -836,7 +845,7 @@ fn field_owners(
                 "source_start",
                 steps,
                 "source",
-                correlation.is_some(),
+                true,
             )?;
             unit_key.pin(&mut owners, steps, "du", "source");
             match owner {
@@ -871,7 +880,7 @@ fn append_dates(
     correlation: Option<&GroupCorrelation>,
     unit_key: &UnitKey,
     groups: &[ItemGroupConstraint],
-) -> ItemResult<()> {
+) -> ItemResult<CommonTableExpression> {
     let single_unit_path = matches!(unit_key, UnitKey::Item)
         && matches!(fields, [field]
             if matches!(&field.source, DateSourceSelector::Unit)
@@ -929,19 +938,11 @@ fn append_dates(
                 .add(col("dt", "owner_kind").eq(col("do", "owner_kind")))
                 .add(col("dt", "owner_key").eq(col("do", "owner_key")))
                 .add(col("dt", "path_id").eq(physical_keys::path_expr(input.space(key), path)?));
-            if units == MEMBER_PAGE || units == LOCAL_UNIT || correlation.is_some() {
-                // Drive the existing owner/path primary key from bounded owners.
-                // A correlated unit must not rescan the whole space's Time rows.
-                dates
-                    .cross_join(input.table_as(QueryTable::Time, "dt"))
-                    .cond_where(matching);
-            } else {
-                dates.join(
-                    JoinType::InnerJoin,
-                    input.table_as(QueryTable::Time, "dt"),
-                    matching,
-                );
-            }
+            // Drive the existing owner/path primary key from each field's owners.
+            // Time ahead of owners can scan the space once per field/family.
+            dates
+                .cross_join(input.table_as(QueryTable::Time, "dt"))
+                .cond_where(matching);
             if let Some(raw) = &mut raw {
                 raw.union(UnionType::All, dates);
             } else {
@@ -955,8 +956,7 @@ fn append_dates(
         // unique. Unit owners and their group predicates cannot multiply them.
         // Time has one native i64 per space/kind/owner/path at either read point,
         // so every reduce mode selects this same row, or no row for a missing date.
-        with.cte(cte(&format!("{prefix}_selected"), raw));
-        return Ok(());
+        return Ok(cte(&format!("{prefix}_selected"), raw));
     }
     let raw_name = format!("{prefix}_raw");
     let ranked_name = format!("{prefix}_ranked");
@@ -1005,8 +1005,6 @@ fn append_dates(
         .from_as(Alias::new(&ranked_name), Alias::new("d"))
         .and_where(col("d", "date_rank").eq(1))
         .distinct();
-    with.cte(cte(&raw_name, raw))
-        .cte(cte(&ranked_name, ranked))
-        .cte(cte(&format!("{prefix}_selected"), selected));
-    Ok(())
+    with.cte(cte(&raw_name, raw)).cte(cte(&ranked_name, ranked));
+    Ok(cte(&format!("{prefix}_selected"), selected))
 }

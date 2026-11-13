@@ -21,6 +21,49 @@ pub fn directory_hash(
     }
 }
 
+pub(super) fn directory_prefix(
+    f: &Fixture,
+    namespace: &str,
+    parent: &[&str],
+    prefix: &str,
+) -> ItemSourceChildrenRequest {
+    ItemSourceChildrenRequest {
+        identity: Some(ItemSourceChildIdentity::DirectoryPrefix {
+            value_prefix: prefix.into(),
+            component_path: vec!["directory_components".into()],
+        }),
+        limit: 128,
+        ..f.request(Some(f.position(namespace, parent)))
+    }
+}
+
+async fn prefix_lookup(
+    store: &Store,
+    f: &Fixture,
+    namespace: &str,
+    parent: &[&str],
+    prefix: &str,
+    components: &[&str],
+) {
+    let request = directory_prefix(f, namespace, parent, prefix);
+    let page = store.item_source_children(&f.key, &request).await.unwrap();
+    assert_eq!(page.version, f.version);
+    assert!(!page.has_more);
+    assert!(page.through.is_empty());
+    page.validate().unwrap();
+    let expected: Vec<_> = components
+        .iter()
+        .map(|component| {
+            let mut path = parent.to_vec();
+            path.push(component);
+            ItemSourceChild::Directory {
+                position: f.position(namespace, &path),
+            }
+        })
+        .collect();
+    assert_eq!(page.entries, expected, "{namespace}/{parent:?}: {prefix:?}");
+}
+
 async fn lookup(
     store: &Store,
     f: &Fixture,
@@ -138,8 +181,19 @@ pub async fn hash_lookup(store: &Store) {
         ("other-owner", "else/leaf", json!(["unindexed"])),
         ("leaf-member", "just-file", json!(["just-file"])),
         ("escaped", "%2F\\ name/file", json!(["%2F\\ name"])),
+        ("dot-prefix", ".hidden/file", json!([".hidden"])),
+        ("dotdot-prefix", "..hidden/file", json!(["..hidden"])),
     ] {
         mutations.extend(source(&f, name, relative, members));
+    }
+    for (suffix, child) in [("1", "nested"), ("2", "different")] {
+        let relative = format!("{}/{child}/leaf", long_component(suffix));
+        mutations.extend(source(
+            &f,
+            &format!("long-parent-{suffix}"),
+            &relative,
+            json!(directory_components(&relative)),
+        ));
     }
     mutate(store, &mut f, "hash-cases", &mutations).await;
     for (parent, component, exists) in [
@@ -160,43 +214,10 @@ pub async fn hash_lookup(store: &Store) {
         lookup(store, &f, "namespace-a", &parent, component, exists).await;
     }
     assert_eq!(directory_components("repeat/repeat/leaf"), ["repeat"]);
+    prefix_semantics(store, &f).await;
+    same_source_qualification(store, &f).await;
 
-    // The indexed component still belongs to the Source selected by dates/groups.
     let base = directory_hash(&f, "namespace-a", &[], "abc");
-    let dates = contracts::dated(
-        &base,
-        DateSourceSelector::Related {
-            steps: vec![step("source")],
-            owner: DateSourceOwner::Target,
-        },
-        DateMemberFilter::CivilRange {
-            start_day: 1000,
-            end_day: 1001,
-        },
-    );
-    let selected = store.item_source_children(&f.key, &dates).await.unwrap();
-    assert_eq!(selected.entries.len(), 1);
-    let mut crossed = dates.clone();
-    crossed.scope.groups.push(ItemGroupConstraint {
-        selector: ItemGroupSelector::Property {
-            source: DateSourceSelector::Related {
-                steps: vec![step("source")],
-                owner: DateSourceOwner::Target,
-            },
-            path: vec!["provider".into()],
-        },
-        key: ItemGroupKey::Scalar {
-            value: ItemScalar::String("A".into()),
-        },
-    });
-    assert!(
-        store
-            .item_source_children(&f.key, &crossed)
-            .await
-            .unwrap()
-            .entries
-            .is_empty()
-    );
     assert!(
         !store
             .item_source_children_explain(&f.key, &base)
@@ -240,6 +261,164 @@ pub async fn hash_lookup(store: &Store) {
     }
 }
 
+async fn prefix_semantics(store: &Store, f: &Fixture) {
+    prefix_lookup(store, f, "namespace-a", &[], "ab", &["abc", "abcd"]).await;
+    prefix_lookup(store, f, "namespace-b", &[], "ab", &["abc"]).await;
+    prefix_lookup(store, f, "namespace-empty", &[], "invis", &[]).await;
+    for (parent, prefix, expected) in [
+        (vec!["left"], "rep", vec!["repeat"]),
+        (vec!["right"], "rep", vec!["repeat"]),
+        (vec![], "rep", vec!["repeat"]),
+        (vec!["repeat"], "rep", vec!["repeat"]),
+        (vec!["other"], "rep", vec![]),
+        (vec!["lef"], "rep", vec![]),
+        (vec!["left"], "ri", vec![]),
+        (vec!["abc"], "first", vec![]),
+        (vec![], "fa", vec![]),
+        (vec!["real"], "fa", vec![]),
+        (vec![], "ol", vec![]),
+        (vec![], "mov", vec![]),
+        (vec!["left"], "uni", vec![]),
+        (vec![], "just", vec![]),
+        (vec![], "%2", vec!["%2F\\ name"]),
+        (vec![], ".", vec!["..hidden", ".hidden"]),
+        (vec![], "..", vec!["..hidden"]),
+        (vec!["猫"], "e", vec!["e\u{301}"]),
+        (vec!["猫"], "é", vec![]),
+    ] {
+        // An indexed member must equal the complete immediate component of
+        // this Source's raw path, not a leaf, stale member or another level.
+        prefix_lookup(store, f, "namespace-a", &parent, prefix, &expected).await;
+    }
+    let long_1 = long_component("1");
+    let long_2 = long_component("2");
+    prefix_lookup(
+        store,
+        f,
+        "namespace-a",
+        &[],
+        &"é".repeat(2500),
+        &[&long_1, &long_2],
+    )
+    .await;
+    prefix_lookup(store, f, "namespace-a", &[], &long_2, &[&long_2]).await;
+    prefix_lookup(store, f, "namespace-a", &[], &long_component("3"), &[]).await;
+    // These parents share the entire indexed key prefix. Only the complete
+    // raw parent may contribute its next component.
+    prefix_lookup(store, f, "namespace-a", &[&long_1], "n", &["nested"]).await;
+    prefix_lookup(store, f, "namespace-a", &[&long_2], "n", &[]).await;
+    let deep = deep_components();
+    let parent: Vec<_> = deep[..254].iter().map(String::as_str).collect();
+    prefix_lookup(store, f, "namespace-a", &parent, "d25", &[&deep[254]]).await;
+
+    let base = directory_prefix(f, "namespace-a", &[], "ab");
+    for invalid in 0..7 {
+        let mut request = base.clone();
+        match invalid {
+            0 => request.position = None,
+            1 => request.limit = 127,
+            2 => request.after = "cursor".into(),
+            3 => {
+                if let Some(ItemSourceChildIdentity::DirectoryPrefix { component_path, .. }) =
+                    &mut request.identity
+                {
+                    component_path.clear();
+                }
+            }
+            _ => {
+                if let Some(ItemSourceChildIdentity::DirectoryPrefix { value_prefix, .. }) =
+                    &mut request.identity
+                {
+                    *value_prefix = ["", "a/b", "a\0b"][invalid - 4].into();
+                }
+            }
+        }
+        assert!(matches!(
+            store.item_source_children(&f.key, &request).await,
+            Err(ItemError::InvalidPage)
+        ));
+    }
+    let mut unindexed = base;
+    if let Some(ItemSourceChildIdentity::DirectoryPrefix { component_path, .. }) =
+        &mut unindexed.identity
+    {
+        *component_path = vec!["not-indexed".into()];
+    }
+    assert!(
+        matches!(store.item_source_children(&f.key, &unindexed).await, Err(ItemError::PropertyNotIndexed { property }) if property == "not-indexed")
+    );
+}
+
+async fn same_source_qualification(store: &Store, f: &Fixture) {
+    let source = DateSourceSelector::Related {
+        steps: vec![step("source")],
+        owner: DateSourceOwner::Target,
+    };
+    for namespace in ["namespace-a", "namespace-b"] {
+        let directory = ItemSourceChild::Directory {
+            position: f.position(namespace, &["abc"]),
+        };
+        for request in [
+            directory_hash(f, namespace, &[], "abc"),
+            directory_prefix(f, namespace, &[], "ab"),
+            f.request(Some(f.position(namespace, &[]))),
+        ] {
+            let mut request = contracts::dated(
+                &request,
+                source.clone(),
+                DateMemberFilter::CivilRange {
+                    start_day: 1000,
+                    end_day: 1001,
+                },
+            );
+            request.scope.groups.push(ItemGroupConstraint {
+                selector: ItemGroupSelector::Property {
+                    source: source.clone(),
+                    path: vec!["provider".into()],
+                },
+                key: ItemGroupKey::Scalar {
+                    value: ItemScalar::String("B".into()),
+                },
+            });
+            let page = store.item_source_children(&f.key, &request).await.unwrap();
+            assert_eq!(
+                page.entries,
+                if namespace == "namespace-a" {
+                    vec![directory.clone()]
+                } else {
+                    vec![]
+                }
+            );
+            assert!(!page.has_more);
+            // first-a supplies A and first-b supplies day 1000. Neither the
+            // unit nor another namespace may lend facts to the chosen Source.
+            request.scope.groups[0].key = ItemGroupKey::Scalar {
+                value: ItemScalar::String("A".into()),
+            };
+            assert!(
+                store
+                    .item_source_children(&f.key, &request)
+                    .await
+                    .unwrap()
+                    .entries
+                    .is_empty()
+            );
+            request.scope.groups[0].key = ItemGroupKey::Scalar {
+                value: ItemScalar::String("B".into()),
+            };
+            request.source_steps[0].target_predicate = equal("provider", "A");
+            assert!(
+                store
+                    .item_source_children(&f.key, &request)
+                    .await
+                    .unwrap()
+                    .entries
+                    .is_empty()
+            );
+        }
+    }
+}
+
 fn indexing(f: &Fixture, enabled: bool) -> ItemMutation {
     ItemMutation::EditProperties {
         item: ItemRef::Id(f.id("index-directory_components").into()),
@@ -258,78 +437,111 @@ pub async fn hash_retained(store: &Store) {
         .await
         .unwrap();
     let old = ItemReadPoint::Retained(enabled.clone());
-    let request = directory_hash(&f, "namespace-a", &["猫"], "e\u{301}");
-    let expected = store.item_source_children(&f.key, &request).await.unwrap();
-    assert_eq!(expected.entries.len(), 1);
-    let changes = [indexing(&f, false)];
-    mutate(store, &mut f, "hash-disable-index", &changes).await;
-    let disabled_request = ItemSourceChildrenRequest {
-        expected: f.version.clone(),
-        ..request.clone()
-    };
-    assert!(
-        matches!(store.item_source_children(&f.key, &disabled_request).await,
-        Err(ItemError::PropertyNotIndexed { property }) if property == "directory_components")
-    );
-    let disabled = store
-        .item_retain_current(&f.key, "hash-disabled")
+    let requests = [
+        directory_hash(&f, "namespace-a", &["猫"], "e\u{301}"),
+        directory_prefix(&f, "namespace-a", &["猫"], "e"),
+    ];
+    let expected = store
+        .item_source_children(&f.key, &requests[0])
         .await
         .unwrap();
+    assert_eq!(expected.entries.len(), 1);
     assert_eq!(
         store
-            .item_source_children_at(&f.key, &old, &request)
+            .item_source_children(&f.key, &requests[1])
             .await
             .unwrap(),
         expected
     );
+    let changes = [indexing(&f, false)];
+    mutate(store, &mut f, "hash-disable-index", &changes).await;
+    let disabled_version = f.version.clone();
+    for request in &requests {
+        let disabled_request = ItemSourceChildrenRequest {
+            expected: disabled_version.clone(),
+            ..request.clone()
+        };
+        assert!(
+            matches!(store.item_source_children(&f.key, &disabled_request).await,
+            Err(ItemError::PropertyNotIndexed { property }) if property == "directory_components")
+        );
+    }
+    let disabled = store
+        .item_retain_current(&f.key, "hash-disabled")
+        .await
+        .unwrap();
+    for request in &requests {
+        assert_eq!(
+            store
+                .item_source_children_at(&f.key, &old, request)
+                .await
+                .unwrap(),
+            expected
+        );
+    }
     let changes = [
         indexing(&f, true),
         set(&f, "unicode", "relative_path", json!("new/leaf")),
         set(&f, "unicode", "directory_components", json!(["new"])),
     ];
     mutate(store, &mut f, "hash-enable-and-move", &changes).await;
-    assert!(
-        matches!(store.item_source_children_at(&f.key, &ItemReadPoint::Retained(disabled.clone()), &disabled_request).await,
-        Err(ItemError::PropertyNotIndexed { property }) if property == "directory_components")
-    );
+    for request in &requests {
+        let disabled_request = ItemSourceChildrenRequest {
+            expected: disabled_version.clone(),
+            ..request.clone()
+        };
+        assert!(
+            matches!(store.item_source_children_at(&f.key, &ItemReadPoint::Retained(disabled.clone()), &disabled_request).await,
+            Err(ItemError::PropertyNotIndexed { property }) if property == "directory_components")
+        );
+    }
     lookup(store, &f, "namespace-a", &["猫"], "e\u{301}", false).await;
     lookup(store, &f, "namespace-a", &[], "new", true).await;
-    assert_eq!(
-        store
-            .item_source_children_at(&f.key, &old, &request)
-            .await
-            .unwrap(),
-        expected
-    );
-    assert!(
-        !store
-            .item_source_children_explain_at(&f.key, &old, &request)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    prefix_lookup(store, &f, "namespace-a", &["猫"], "e", &[]).await;
+    prefix_lookup(store, &f, "namespace-a", &[], "ne", &["new"]).await;
+    for request in &requests {
+        assert_eq!(
+            store
+                .item_source_children_at(&f.key, &old, request)
+                .await
+                .unwrap(),
+            expected
+        );
+        assert!(
+            !store
+                .item_source_children_explain_at(&f.key, &old, request)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
     let changes = [ItemMutation::Delete {
         item: ItemRef::Id(f.id("shared-file").into()),
     }];
     mutate(store, &mut f, "hash-delete-file", &changes).await;
     lookup(store, &f, "namespace-a", &[], "new", false).await;
-    assert_eq!(
-        store
-            .item_source_children_at(&f.key, &old, &request)
-            .await
-            .unwrap(),
-        expected
-    );
-    assert!(matches!(
-        store.item_source_children(&f.key, &request).await,
-        Err(ItemError::StaleVersion)
-    ));
+    prefix_lookup(store, &f, "namespace-a", &[], "ne", &[]).await;
+    for request in &requests {
+        assert_eq!(
+            store
+                .item_source_children_at(&f.key, &old, request)
+                .await
+                .unwrap(),
+            expected
+        );
+        assert!(matches!(
+            store.item_source_children(&f.key, request).await,
+            Err(ItemError::StaleVersion)
+        ));
+    }
     store.item_release_retained(&enabled).await.unwrap();
     store.item_release_retained(&disabled).await.unwrap();
-    assert!(matches!(
-        store.item_source_children_at(&f.key, &old, &request).await,
-        Err(ItemError::StaleVersion)
-    ));
+    for request in &requests {
+        assert!(matches!(
+            store.item_source_children_at(&f.key, &old, request).await,
+            Err(ItemError::StaleVersion)
+        ));
+    }
 }
 
 pub const COLLISION: &str = "forced-component-collision";
@@ -407,11 +619,15 @@ pub async fn hash_collisions(store: &Store, label: &str) -> Fixture {
 
 pub async fn hash_capacity(store: &Store) {
     let mut f = hash_collisions(store, "store").await;
-    let request = directory_hash(&f, "namespace-a", &[], COLLISION);
-    assert!(matches!(
-        store.item_source_children(&f.key, &request).await,
-        Err(ItemError::Capacity)
-    ));
+    for request in [
+        directory_hash(&f, "namespace-a", &[], COLLISION),
+        directory_prefix(&f, "namespace-a", &[], "collision-"),
+    ] {
+        assert!(matches!(
+            store.item_source_children(&f.key, &request).await,
+            Err(ItemError::Capacity)
+        ));
+    }
     // 129 live Sources now witness 128 directories. The limit applies after
     // complete-component deduplication, not to candidate rows or occurrences.
     let changes = [
@@ -430,20 +646,22 @@ pub async fn hash_capacity(store: &Store) {
     ];
     mutate(store, &mut f, "collapse-one-directory", &changes).await;
     force_collisions(store, &f).await;
-    let page = store
-        .item_source_children(&f.key, &directory_hash(&f, "namespace-a", &[], COLLISION))
-        .await
-        .unwrap();
-    assert_eq!(page.entries.len(), 128);
-    assert!(!page.has_more);
-    assert!(page.through.is_empty());
-    for (n, entry) in page.entries.iter().enumerate() {
-        assert_eq!(
-            entry,
-            &ItemSourceChild::Directory {
-                position: f.position("namespace-a", &[&format!("collision-{n:03}")])
-            }
-        );
+    for request in [
+        directory_hash(&f, "namespace-a", &[], COLLISION),
+        directory_prefix(&f, "namespace-a", &[], "collision-"),
+    ] {
+        let page = store.item_source_children(&f.key, &request).await.unwrap();
+        assert_eq!(page.entries.len(), 128);
+        assert!(!page.has_more);
+        assert!(page.through.is_empty());
+        for (n, entry) in page.entries.iter().enumerate() {
+            assert_eq!(
+                entry,
+                &ItemSourceChild::Directory {
+                    position: f.position("namespace-a", &[&format!("collision-{n:03}")])
+                }
+            );
+        }
     }
     let changes = [ItemMutation::Delete {
         item: ItemRef::Id(f.id("shared-file").into()),
@@ -457,6 +675,7 @@ pub async fn hash_capacity(store: &Store) {
             .entries
             .is_empty()
     );
+    prefix_lookup(store, &f, "namespace-a", &[], "collision-", &[]).await;
     // Exact serialized envelope boundary, independent of Item property budgets.
     let mut bounded = ItemSourceChildrenPage {
         entries: vec![ItemSourceChild::Directory {

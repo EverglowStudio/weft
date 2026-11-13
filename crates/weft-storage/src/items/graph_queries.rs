@@ -185,6 +185,9 @@ struct CandidatePlan<'a> {
 }
 
 fn candidate_plan(query: &ItemQuery) -> CandidatePlan<'_> {
+    if predicates::has_ids(&query.predicate) || predicates::has_title(&query.predicate) {
+        return CandidatePlan::default();
+    }
     if matches!(
         query.scope,
         ItemQueryScope::Children { .. } | ItemQueryScope::Parents { .. }
@@ -279,6 +282,10 @@ fn apply_matching(
     has_edge: bool,
     plan: &CandidatePlan<'_>,
 ) -> ItemResult<bool> {
+    // Expose mandatory Item keys outside the lazy residual CASE so both
+    // SQLite and PostgreSQL can seek the existing binary ID/title indexes.
+    select.cond_where(predicates::required_ids(&query.predicate, "i")?);
+    select.cond_where(predicates::required_titles(&query.predicate, "i"));
     let candidate = plan.filter;
     let filter_gate = if let Some(filter) = candidate {
         filters::apply_candidate(input, select, filter, key)?
@@ -421,7 +428,10 @@ impl Store {
                 prepare_query(&input, point, backend, key, &query, after, limit, &plan)?;
             graph_schema::require_value_indexes_at(&tx, key, &query, &input).await?;
             let mut replan = false;
-            let probe = if prepared.has_edge {
+            let probe = if prepared.has_edge
+                || predicates::has_ids(&query.predicate)
+                || predicates::has_title(&query.predicate)
+            {
                 None
             } else if query.order.is_empty() {
                 filters::candidate(&query.predicate, &query.order)

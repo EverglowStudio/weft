@@ -116,6 +116,7 @@ fn budget(query: &ItemQuery) -> ItemResult<()> {
                 }
                 ItemPredicate::Filter { filter } => leaf = Some(filter),
                 ItemPredicate::Ids { ids } => targets += ids.len(),
+                ItemPredicate::Title { .. } => scalars += 1,
                 ItemPredicate::PropertyState { .. } => scalars += 1,
                 ItemPredicate::Scope { .. } => relations += 1,
                 ItemPredicate::ScopeEdge { predicate } => {
@@ -188,6 +189,14 @@ fn predicate(value: &mut ItemPredicate, has_edge: bool) -> ItemResult<()> {
         ItemPredicate::Not { predicate: value } => predicate(value, has_edge)?,
         ItemPredicate::Filter { filter: value } => filter(value)?,
         ItemPredicate::Ids { ids: value } => ids(value)?,
+        ItemPredicate::Title { value, prefix } => {
+            if value.len() > MAX_ITEM_TITLE_BYTES
+                || value.contains('\0')
+                || (*prefix && value.is_empty())
+            {
+                return Err(ItemError::InvalidPage);
+            }
+        }
         ItemPredicate::PropertyState { property, .. } => identifier(property)?,
         ItemPredicate::Scope { scope: value } => scope(value)?,
         ItemPredicate::ScopeEdge { predicate } => {

@@ -130,6 +130,23 @@ impl ItemSourceChildrenRequest {
                         return Err(ItemError::InvalidPage);
                     }
                 }
+                ItemSourceChildIdentity::DirectoryPrefix {
+                    value_prefix,
+                    component_path,
+                } => {
+                    // A nonempty raw prefix may itself be "." or "..";
+                    // complete candidates still pass normal path validation.
+                    if value_prefix.is_empty() || value_prefix.contains(['/', '\0']) {
+                        return Err(ItemError::InvalidPage);
+                    }
+                    selection_validate::path(component_path)?;
+                    if self.position.is_none()
+                        || self.limit != MAX_ITEM_PAGE
+                        || !self.after.is_empty()
+                    {
+                        return Err(ItemError::InvalidPage);
+                    }
+                }
                 ItemSourceChildIdentity::File { identity } => {
                     identity.validate()?;
                     if self.position.is_none() {

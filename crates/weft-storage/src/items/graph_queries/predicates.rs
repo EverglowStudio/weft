@@ -29,6 +29,7 @@ fn conjuncts<'a>(
         }
         ItemPredicate::Filter { .. }
         | ItemPredicate::Ids { .. }
+        | ItemPredicate::Title { .. }
         | ItemPredicate::PropertyState { .. } => local.push(value),
         // Do not lift conditions out of Or, Not, Exists targets or edge scopes.
         _ => residual.push(value),
@@ -145,15 +146,8 @@ pub(super) fn item(
                 filters::condition(input, filter, key, &OwnerRef::item(owner))?
             }
         }
-        ItemPredicate::Ids { ids } => Cond::all().add(if ids.is_empty() {
-            Expr::val(false)
-        } else {
-            col(owner, "item_id").is_in(
-                ids.iter()
-                    .map(|id| physical_keys::uuid_bytes(id))
-                    .collect::<ItemResult<Vec<_>>>()?,
-            )
-        }),
+        ItemPredicate::Ids { ids: values } => ids(owner, values)?,
+        ItemPredicate::Title { value, prefix } => title(owner, value, *prefix),
         ItemPredicate::PropertyState { property, state } => Cond::all().add(filters::presence(
             input,
             property,
@@ -299,8 +293,89 @@ pub(in crate::items) fn indexes<'a>(
             indexes(target_predicate, requested);
         }
         ItemPredicate::Ids { .. }
+        | ItemPredicate::Title { .. }
         | ItemPredicate::Scope { .. }
         | ItemPredicate::PropertyState { .. } => {}
+    }
+}
+
+fn ids(owner: &str, values: &[String]) -> ItemResult<Cond> {
+    Ok(Cond::all().add(if values.is_empty() {
+        Expr::val(false)
+    } else {
+        col(owner, "item_id").is_in(
+            values
+                .iter()
+                .map(|id| physical_keys::uuid_bytes(id))
+                .collect::<ItemResult<Vec<_>>>()?,
+        )
+    }))
+}
+
+/// Only positive mandatory owner IDs can select the public-key Item driver.
+/// IDs below Or/Not/Exists stay in their original predicate or witness scope.
+pub(super) fn has_ids(value: &ItemPredicate) -> bool {
+    match value {
+        ItemPredicate::Ids { .. } => true,
+        ItemPredicate::And { predicates } => predicates.iter().any(has_ids),
+        _ => false,
+    }
+}
+
+pub(super) fn required_ids(value: &ItemPredicate, owner: &str) -> ItemResult<Cond> {
+    match value {
+        ItemPredicate::Ids { ids: values } => ids(owner, values),
+        ItemPredicate::And { predicates } => {
+            predicates.iter().try_fold(Cond::all(), |condition, p| {
+                Ok(condition.add(required_ids(p, owner)?))
+            })
+        }
+        _ => Ok(Cond::all()),
+    }
+}
+
+fn title(owner: &str, value: &str, prefix: bool) -> Cond {
+    let bytes = value.as_bytes().to_vec();
+    if !prefix {
+        return Cond::all().add(col(owner, "title_sort").eq(bytes));
+    }
+    let mut upper = bytes.clone();
+    // Admitted nonempty UTF-8 ends in a byte below 0xff. The upper bound
+    // intentionally remains binary and need not itself be valid UTF-8.
+    *upper.last_mut().expect("admitted title prefix") += 1;
+    Cond::all()
+        .add(col(owner, "title_sort").gte(bytes))
+        .add(col(owner, "title_sort").lt(upper))
+}
+
+/// Only mandatory local title predicates can select the indexed Item driver.
+/// Keep conditions under Or/Not/Exists in their original witness scope.
+pub(super) fn has_title(value: &ItemPredicate) -> bool {
+    match value {
+        ItemPredicate::Title { .. } => true,
+        ItemPredicate::And { predicates } => predicates.iter().any(has_title),
+        ItemPredicate::Or { predicates } => {
+            !predicates.is_empty()
+                && predicates
+                    .iter()
+                    .all(|p| matches!(p, ItemPredicate::Title { .. }))
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn required_titles(value: &ItemPredicate, owner: &str) -> Cond {
+    match value {
+        ItemPredicate::Title { value, prefix } => title(owner, value, *prefix),
+        ItemPredicate::And { predicates } => predicates.iter().fold(Cond::all(), |condition, p| {
+            condition.add(required_titles(p, owner))
+        }),
+        ItemPredicate::Or { predicates } if has_title(value) => {
+            predicates.iter().fold(Cond::any(), |condition, p| {
+                condition.add(required_titles(p, owner))
+            })
+        }
+        _ => Cond::all(),
     }
 }
 
