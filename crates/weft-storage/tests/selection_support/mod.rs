@@ -880,20 +880,27 @@ pub async fn dated_selection(store: &Store) {
     );
 }
 
+// Keep concrete scenario-future construction out of `all`'s poll frame.
+// The constructor frame returns before the boxed scenario is polled.
+#[inline(never)]
+fn boxed_fixture<F: std::future::Future>(make_future: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(make_future())
+}
+
 pub async fn all(store: &Store) {
-    composite::representations_and_retained(store).await;
-    composite::occurrences_and_same_source(store).await;
-    composite::threshold_and_collision(store).await;
-    group_correlation::shared_prefix(store).await;
-    group_correlation::positive_missing(store).await;
-    support_queries::first_related_and_digest(store).await;
-    support_queries::dynamic_source_dates(store).await;
-    support_queries::projected_calendar(store).await;
-    item_calendar::projected_fallback_and_retained(store).await;
-    retained_support::old_input_support_reads(store).await;
-    correlated_groups(store).await;
-    assertions_and_paging(store).await;
-    dated_selection(store).await;
+    boxed_fixture(|| composite::representations_and_retained(store)).await;
+    boxed_fixture(|| composite::occurrences_and_same_source(store)).await;
+    boxed_fixture(|| composite::threshold_and_collision(store)).await;
+    boxed_fixture(|| group_correlation::shared_prefix(store)).await;
+    boxed_fixture(|| group_correlation::positive_missing(store)).await;
+    boxed_fixture(|| support_queries::first_related_and_digest(store)).await;
+    boxed_fixture(|| support_queries::dynamic_source_dates(store)).await;
+    boxed_fixture(|| support_queries::projected_calendar(store)).await;
+    boxed_fixture(|| item_calendar::projected_fallback_and_retained(store)).await;
+    boxed_fixture(|| retained_support::old_input_support_reads(store)).await;
+    boxed_fixture(|| correlated_groups(store)).await;
+    boxed_fixture(|| assertions_and_paging(store)).await;
+    boxed_fixture(|| dated_selection(store)).await;
 }
 
 pub async fn assertion_selection(
