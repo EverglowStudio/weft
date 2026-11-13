@@ -1742,8 +1742,8 @@ async fn candidate_query_contract(store: &Store) {
     let mut typed_roots = typed.clone();
     typed_roots.scope = roots.scope.clone();
     // Default Type pages retain the Item UUID stream. Equality and integer
-    // upper candidates may sort UUIDs after a local-key JOIN only once the
-    // same-snapshot admission has proved at most 4096 owners. This fixture's
+    // range candidates may sort UUIDs after a local-key JOIN only once the
+    // same-snapshot admission has proved at most 4096 raw matches. This fixture's
     // entire population fits that bound; the existing bounded_reach and
     // integer_upper contracts retain the 4096/4097 overflow result proofs.
     assert!(created.created_items.len() <= 4096);
@@ -1802,6 +1802,19 @@ async fn candidate_query_contract(store: &Store) {
         assert_eq!(final_cursor["keys"], json!([{"kind": "id"}]));
         let mut inspected = query.clone();
         let required_types = query_filter(&mut inspected).types.len();
+        let bounded_lower = driver.is_some()
+            && query_filter(&mut inspected)
+                .properties
+                .iter()
+                .any(|property| {
+                    matches!(
+                        property.operator,
+                        ItemPropertyOperator::Gt | ItemPropertyOperator::Gte
+                    ) && matches!(
+                        property.value,
+                        ItemScalar::Integer(_) | ItemScalar::Unsigned(_)
+                    )
+                });
         for after in ["", first.through.as_str()] {
             let plan = store
                 .item_query_explain(&key, query, after, 1)
@@ -1815,13 +1828,32 @@ async fn candidate_query_contract(store: &Store) {
             assert!(
                 !plan.iter().any(|line| {
                     (line.contains("MATERIALIZE")
-                        && !(bounded_range && line == "MATERIALIZE integer_upper_candidates"))
+                        && !(bounded_range && line == "MATERIALIZE integer_upper_candidates")
+                        && !(bounded_lower && line == "MATERIALIZE integer_lower_candidates"))
                         || line.contains("LIST SUBQUERY")
                         || (line.contains("USE TEMP B-TREE")
-                            && !(driver.is_some() && line == "USE TEMP B-TREE FOR ORDER BY"))
+                            && !(driver.is_some() && line == "USE TEMP B-TREE FOR ORDER BY")
+                            && !(bounded_lower && line == "USE TEMP B-TREE FOR DISTINCT"))
                 }),
                 "{plan:?}"
             );
+            if bounded_lower {
+                // Property's path/kind slice contains every integer witness;
+                // its raw-row cap precedes SQL owner deduplication. The shared
+                // lower-range contract proves 4095/4096/4097 and full overflow.
+                assert_eq!(
+                    plan.iter()
+                        .filter(|line| *line == "MATERIALIZE integer_lower_candidates")
+                        .count(),
+                    1,
+                    "{plan:?}"
+                );
+                assert!(
+                    plan.iter()
+                        .any(|line| line == "USE TEMP B-TREE FOR DISTINCT"),
+                    "{plan:?}"
+                );
+            }
             if bounded_range {
                 // The bounded Time probe precedes the complete Type overflow branch.
                 // Its 4097-owner limit and sentinel are covered by the shared range contract.
@@ -1844,24 +1876,44 @@ async fn candidate_query_contract(store: &Store) {
                 );
             }
             let item_position = if let Some(index) = driver {
+                let (alias, index) = if bounded_lower {
+                    ("range_property", "weft_item_property_lookup")
+                } else {
+                    ("candidate", index)
+                };
                 let driver_position = plan
                     .iter()
-                    .position(|line| line.contains("SEARCH candidate ") && line.contains(index))
+                    .position(|line| {
+                        line.contains(&format!("SEARCH {alias} ")) && line.contains(index)
+                    })
                     .unwrap_or_else(|| panic!("missing candidate index: {plan:?}"));
-                for bound in ["space_id=?", "path_id=?", "owner_kind=?"] {
+                for bound in ["space_id=?", "path_id=?"] {
                     assert!(
                         plan[driver_position].contains(bound),
                         "missing {bound}: {plan:?}"
                     );
                 }
-                if !bounded_range {
-                    for bound in ["value_kind=?", "value_hash=?"] {
+                if bounded_lower {
+                    assert!(plan[driver_position].contains("value_kind=?"), "{plan:?}");
+                    if !bounded_range {
+                        assert!(
+                            plan.iter().any(|line| {
+                                line.contains("SEARCH range_fallback ")
+                                    && line.contains("weft_item_property_lookup")
+                                    && line.contains("value_hash=?")
+                            }),
+                            "complete equality fallback: {plan:?}"
+                        );
+                    }
+                } else if !bounded_range {
+                    for bound in ["owner_kind=?", "value_kind=?", "value_hash=?"] {
                         assert!(
                             plan[driver_position].contains(bound),
                             "missing {bound}: {plan:?}"
                         );
                     }
                 } else {
+                    assert!(plan[driver_position].contains("owner_kind=?"), "{plan:?}");
                     assert!(plan[driver_position].contains("time_key<?"), "{plan:?}");
                 }
                 let item_position = plan
@@ -1875,7 +1927,7 @@ async fn candidate_query_contract(store: &Store) {
                     .filter(|(_, line)| *line == "USE TEMP B-TREE FOR ORDER BY")
                     .map(|(position, _)| position)
                     .collect();
-                if bounded_range {
+                if bounded_range || bounded_lower {
                     // Keep the existing compound range's ORDER BY allowance;
                     // do not prescribe how SQLite arranges its UNION branches.
                     assert!(

@@ -56,6 +56,7 @@ pub struct Store {
     pub(crate) connection: DatabaseConnection,
     pub(crate) body_cache: std::sync::Mutex<crate::items::BodyCache>,
     pub(crate) item_cache: std::sync::Mutex<crate::items::ItemCache>,
+    pub(crate) query_page_cache: std::sync::Mutex<crate::items::QueryPageCache>,
     // Field drop order releases the SQLite connection before closing the OPFS handle.
     #[cfg(target_arch = "wasm32")]
     _lease: crate::browser::Lease,
@@ -110,6 +111,7 @@ impl Store {
             connection,
             body_cache: Default::default(),
             item_cache: Default::default(),
+            query_page_cache: Default::default(),
             #[cfg(target_arch = "wasm32")]
             _lease: lease,
         };

@@ -35,7 +35,9 @@ async fn empty_uuid_owner_layout(url: &str, table: &str) {
         }));
         if name == "owner_kind" {
             column.text();
-        } else if name == "owner_key" || matches!(data_type.as_str(), "blob" | "bytea" | "varbinary_blob") {
+        } else if name == "owner_key"
+            || matches!(data_type.as_str(), "blob" | "bytea" | "varbinary_blob")
+        {
             column.blob();
         } else {
             match data_type.as_str() {

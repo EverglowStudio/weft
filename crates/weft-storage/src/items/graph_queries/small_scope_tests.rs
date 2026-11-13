@@ -615,7 +615,11 @@ async fn shuffle_relation_pages(
         let sql = tx.get_database_backend().build(&prepared.select).sql;
         assert_eq!(sql.contains(" AS \"rc\""), relation_driver);
         assert_eq!(sql.contains(" AS \"candidate\""), !relation_driver);
-        assert_eq!(sql.contains("\"integer_upper_candidates\""), range_driver);
+        assert_eq!(
+            sql.contains("\"integer_upper_candidates\"")
+                || sql.contains("\"integer_lower_candidates\""),
+            range_driver
+        );
         if matches!(query.scope, ItemQueryScope::Reachable { .. }) {
             assert!(sql.contains("\"re\".\"parent_id\" = \"r\".\"id\""));
             assert!(!sql.contains("\"rn\".\"item_id\" = \"i\".\"item_id\""));
@@ -970,8 +974,8 @@ async fn shuffle_relation_overflow_contract(store: &Store) {
                     &point,
                     &query,
                     expected,
-                    !matches!(property, Some(Eq | Lt)),
-                    property == Some(Lt),
+                    !matches!(property, Some(Eq | Lt | Gt)),
+                    matches!(property, Some(Lt | Gt)),
                 )
                 .await;
                 if !reachable && property.is_none() && targets == ["t1", "t2"] {

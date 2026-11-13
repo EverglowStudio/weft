@@ -4970,6 +4970,7 @@ dependencies = [
  "loro",
  "loro_fractional_index",
  "md-5",
+ "quick_cache",
  "sea-orm",
  "sea-orm-macros",
  "sea-orm-sync",

@@ -1,6 +1,6 @@
 //! Exact owner-scoped predicates and unique indexed owner candidates.
 use super::*;
-use sea_orm::sea_query::{CommonTableExpression, UnionType, WithClause};
+use sea_orm::sea_query::{CommonTableExpression, IntoIden, TableRef, UnionType, WithClause};
 
 fn owner_query(
     input: &QuerySource,
@@ -15,7 +15,11 @@ fn owner_query(
         .to_owned()
 }
 
-fn property_condition(alias: &str, property: &ItemPropertyFilter, space: Expr) -> ItemResult<Cond> {
+pub(super) fn property_condition(
+    alias: &str,
+    property: &ItemPropertyFilter,
+    space: Expr,
+) -> ItemResult<Cond> {
     if property.path.is_empty() {
         return Err(ItemError::InvalidPage);
     }
@@ -103,18 +107,19 @@ pub(super) fn presence(
     }
 }
 
-/// Keep the selected property's exact index with its owning filter. Equality
-/// probes and drivers share this selection; integer upper bounds are not probed.
+/// Keep the complete fallback driver and its owning filter. A bounded integer
+/// lower range may replace its owners, but never changes the filter witnesses.
 #[derive(Clone, Copy)]
 pub(super) struct Candidate<'a> {
     pub filter: &'a ItemFilter,
     property_index: Option<usize>,
     type_driver: Option<&'a str>,
+    lower_property: Option<&'a ItemPropertyFilter>,
 }
 
 impl Candidate<'_> {
     pub fn has_property_driver(self) -> bool {
-        self.property_index.is_some()
+        self.property_index.is_some() || self.lower_property.is_some()
     }
 }
 
@@ -130,6 +135,7 @@ pub(super) fn equality_candidate(predicate: &ItemPredicate) -> Option<Candidate<
                 filter,
                 property_index: Some(index),
                 type_driver: None,
+                lower_property: None,
             }),
         ItemPredicate::And { predicates } => predicates.iter().find_map(equality_candidate),
         _ => None,
@@ -160,8 +166,29 @@ fn integer_upper_candidate(predicate: &ItemPredicate) -> Option<Candidate<'_>> {
                 filter,
                 property_index: Some(index),
                 type_driver: None,
+                lower_property: None,
             }),
         ItemPredicate::And { predicates } => predicates.iter().find_map(integer_upper_candidate),
+        _ => None,
+    }
+}
+
+fn is_integer_lower_bound(property: &ItemPropertyFilter) -> bool {
+    matches!(
+        property.operator,
+        ItemPropertyOperator::Gt | ItemPropertyOperator::Gte
+    ) && matches!(
+        property.value,
+        ItemScalar::Integer(_) | ItemScalar::Unsigned(_)
+    )
+}
+
+fn integer_lower_candidate(predicate: &ItemPredicate) -> Option<&ItemPropertyFilter> {
+    match predicate {
+        ItemPredicate::Filter { filter } => {
+            filter.properties.iter().find(|p| is_integer_lower_bound(p))
+        }
+        ItemPredicate::And { predicates } => predicates.iter().find_map(integer_lower_candidate),
         _ => None,
     }
 }
@@ -179,6 +206,7 @@ pub(super) fn candidate<'a>(
                 filter,
                 property_index: None,
                 type_driver: None,
+                lower_property: None,
             }),
             ItemPredicate::And { predicates } => predicates.iter().find_map(typed),
             _ => None,
@@ -186,7 +214,7 @@ pub(super) fn candidate<'a>(
     }
     // Wide Title equality retains its order index. A separately probed small
     // equality may override this policy with the exact selected Candidate.
-    equality_candidate(predicate).or_else(|| {
+    let mut selected = equality_candidate(predicate).or_else(|| {
         if order.is_empty() || matches!(order, [ItemQueryOrder::Shuffle { .. }]) {
             // A single Shuffle sorts the complete matching stream anyway, so
             // it can use the same complete Type/range driver as membership.
@@ -204,59 +232,72 @@ pub(super) fn candidate<'a>(
         } else {
             None
         }
-    })
+    })?;
+    if order.is_empty() || matches!(order, [ItemQueryOrder::Shuffle { .. }]) {
+        // Property contains every integer witness, unlike Time's minimum i64.
+        // Probe its sparse path/kind slice before a potentially wide equality;
+        // the old complete driver remains available on raw-row overflow.
+        selected.lower_property = integer_lower_candidate(predicate);
+    }
+    Some(selected)
 }
 
-/// Return one scalar count from at most 4097 equality/range index matches.
-/// No owner keys are loaded into Rust. Count before the cursor and residual
-/// filters so overflow always retains the complete Item UUID stream.
+/// Probe at most 4097 raw matches per driver, without loading owner keys into
+/// Rust. A wide lower range can still use its independently small fallback;
+/// if neither proves small, UUID pages keep the complete Item stream.
 pub(super) async fn small_candidate(
     input: &QuerySource,
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,
     candidate: Candidate<'_>,
 ) -> ItemResult<bool> {
-    let Some(index) = candidate.property_index else {
-        return Ok(false);
-    };
-    let property = &candidate.filter.properties[index];
-    let mut limited = Query::select();
-    limited.expr(Expr::val(1));
-    if property.operator == ItemPropertyOperator::Eq {
-        limited
-            .from(input.table_as(QueryTable::Property, "bounded_property"))
-            .cond_where(input.scope(key, "bounded_property"))
-            .and_where(col("bounded_property", "owner_kind").eq(OwnerKind::Item.as_i64()))
-            .cond_where(property_condition(
-                "bounded_property",
-                property,
-                input.space(key),
-            )?);
-    } else if let Some(bound) = integer_upper_bound(property) {
-        limited
-            .from(input.table_as(QueryTable::Time, "bounded_property"))
-            .cond_where(input.scope(key, "bounded_property"))
-            .and_where(col("bounded_property", "owner_kind").eq(OwnerKind::Item.as_i64()))
-            .and_where(
-                col("bounded_property", "path_id")
-                    .eq(physical_keys::path_expr(input.space(key), &property.path)?),
-            )
-            .and_where(match property.operator {
-                ItemPropertyOperator::Lt => col("bounded_property", "time_key").lt(bound),
-                ItemPropertyOperator::Lte => col("bounded_property", "time_key").lte(bound),
-                _ => return Err(ItemError::InvalidPage),
-            });
-    } else {
-        return Ok(false);
+    let properties = candidate.lower_property.into_iter().chain(
+        candidate
+            .property_index
+            .map(|index| &candidate.filter.properties[index]),
+    );
+    for property in properties {
+        let mut limited = Query::select();
+        limited.expr(Expr::val(1));
+        if property.operator == ItemPropertyOperator::Eq || is_integer_lower_bound(property) {
+            limited
+                .from(input.table_as(QueryTable::Property, "bounded_property"))
+                .cond_where(input.scope(key, "bounded_property"))
+                .and_where(col("bounded_property", "owner_kind").eq(OwnerKind::Item.as_i64()))
+                .cond_where(property_condition(
+                    "bounded_property",
+                    property,
+                    input.space(key),
+                )?);
+        } else if let Some(bound) = integer_upper_bound(property) {
+            limited
+                .from(input.table_as(QueryTable::Time, "bounded_property"))
+                .cond_where(input.scope(key, "bounded_property"))
+                .and_where(col("bounded_property", "owner_kind").eq(OwnerKind::Item.as_i64()))
+                .and_where(
+                    col("bounded_property", "path_id")
+                        .eq(physical_keys::path_expr(input.space(key), &property.path)?),
+                )
+                .and_where(match property.operator {
+                    ItemPropertyOperator::Lt => col("bounded_property", "time_key").lt(bound),
+                    ItemPropertyOperator::Lte => col("bounded_property", "time_key").lte(bound),
+                    _ => return Err(ItemError::InvalidPage),
+                });
+        } else {
+            continue;
+        }
+        limited.limit(4097);
+        let count = Query::select()
+            .expr_as(Expr::val(1).count(), Alias::new("matches"))
+            .from_subquery(limited, Alias::new("bounded_candidates"))
+            .to_owned();
+        require_bindings(tx.get_database_backend(), &count)?;
+        let row = db!(tx.query_one(&count))?.ok_or(ItemError::Schema)?;
+        if row.try_get::<i64>("", "matches")? <= 4096 {
+            return Ok(true);
+        }
     }
-    limited.limit(4097);
-    let count = Query::select()
-        .expr_as(Expr::val(1).count(), Alias::new("matches"))
-        .from_subquery(limited, Alias::new("bounded_candidates"))
-        .to_owned();
-    require_bindings(tx.get_database_backend(), &count)?;
-    let row = db!(tx.query_one(&count))?.ok_or(ItemError::Schema)?;
-    Ok(row.try_get::<i64>("", "matches")? <= 4096)
+    Ok(false)
 }
 
 /// A bounded range is useful only when it really is small. Materialize at most
@@ -326,6 +367,109 @@ fn bounded_integer_owners(
         .to_owned())
 }
 
+/// Bound raw Property rows before deduplicating owners. Several array values
+/// can satisfy the same lower bound; counting unique owners first would hide
+/// overflow. Both admission and fallback live in the caller's SQL snapshot.
+fn bounded_integer_lower_owners(
+    input: &QuerySource,
+    key: &ItemSpaceKey,
+    property: &ItemPropertyFilter,
+    fallback: Candidate<'_>,
+) -> ItemResult<SelectStatement> {
+    let columns = || {
+        [
+            Alias::new("space_id"),
+            Alias::new("owner_kind"),
+            Alias::new("owner_key"),
+        ]
+    };
+    let mut limited = Query::select();
+    limited
+        .columns(columns())
+        .from(input.table_as(QueryTable::Property, "range_property"))
+        .cond_where(input.scope(key, "range_property"))
+        .and_where(col("range_property", "owner_kind").eq(OwnerKind::Item.as_i64()))
+        .cond_where(property_condition(
+            "range_property",
+            property,
+            input.space(key),
+        )?)
+        .limit(4097);
+    let name = "integer_lower_candidates";
+    let overflow = Query::select()
+        .expr(Expr::Constant(1.into()))
+        .from(Alias::new(name))
+        .offset(4096)
+        .limit(1)
+        .to_owned();
+    let mut chosen = Query::select();
+    chosen
+        .distinct()
+        .columns(columns())
+        .from(Alias::new(name))
+        .and_where(Expr::exists(overflow.clone()).eq(Expr::Constant(false.into())));
+    // A WHERE overflow predicate on the fallback can still visit every index
+    // match on SQLite. LIMIT prevents flattening this zero-or-one-row gate;
+    // CROSS JOIN keeps it outside the complete fallback's scan loop.
+    let gate = Query::select()
+        .expr(Expr::Constant(1.into()))
+        .and_where(Expr::exists(overflow).eq(Expr::Constant(true.into())))
+        .limit(1)
+        .to_owned();
+    let mut complete = Query::select();
+    complete
+        .columns(columns())
+        .from_subquery(gate, Alias::new("range_gate"));
+    if let Some(index) = fallback.property_index {
+        let property = &fallback.filter.properties[index];
+        if let Some(bound) = integer_upper_bound(property) {
+            complete.cross_join(TableRef::SubQuery(
+                Box::new(bounded_integer_owners(
+                    input,
+                    key,
+                    property,
+                    bound,
+                    fallback.type_driver.ok_or(ItemError::InvalidPage)?,
+                )?),
+                Alias::new("range_fallback").into_iden(),
+            ));
+        } else {
+            complete
+                .cross_join(input.table_as(QueryTable::Property, "range_fallback"))
+                .cond_where(property_condition(
+                    "range_fallback",
+                    property,
+                    input.space(key),
+                )?);
+        }
+    } else {
+        complete
+            .cross_join(input.table_as(QueryTable::Type, "range_fallback"))
+            .and_where(
+                col("range_fallback", "type_id").eq(physical_keys::name_expr(
+                    input.space(key),
+                    fallback
+                        .filter
+                        .types
+                        .first()
+                        .ok_or(ItemError::InvalidPage)?,
+                )),
+            );
+    }
+    complete
+        .cond_where(input.scope(key, "range_fallback"))
+        .and_where(col("range_fallback", "owner_kind").eq(OwnerKind::Item.as_i64()));
+    let cte = CommonTableExpression::new()
+        .table_name(Alias::new(name))
+        .materialized(true)
+        .query(limited)
+        .to_owned();
+    Ok(chosen
+        .union(UnionType::All, complete)
+        .with_cte(WithClause::new().cte(cte).to_owned())
+        .to_owned())
+}
+
 pub(super) fn apply_candidate(
     input: &QuerySource,
     query: &mut SelectStatement,
@@ -337,6 +481,7 @@ pub(super) fn apply_candidate(
     let property_candidate = candidate.property_index;
     let time_bound =
         property_candidate.and_then(|index| integer_upper_bound(&filter.properties[index]));
+    let gated = time_bound.is_some() || candidate.lower_property.is_some();
     let type_candidate = if property_candidate.is_none() {
         types.first()
     } else {
@@ -352,12 +497,17 @@ pub(super) fn apply_candidate(
         return Err(ItemError::InvalidPage);
     };
     // Equality rows are deduplicated by (owner, path, kind, value) during
-    // projection; type membership and Time at one path are unique per owner.
-    // None needs DISTINCT or an IN list. Resolve local keys before ordering
-    // by the public UUID; local allocation order never defines a page.
+    // projection; Type/Time are unique per owner and lower ranges deduplicate
+    // in SQL after admission. Resolve local keys before ordering by the public
+    // UUID; local allocation order never defines a page.
     // CROSS JOIN keeps this driver first on SQLite; PostgreSQL can cost the join.
     query.from_clear();
-    if let (Some(bound), Some(index)) = (time_bound, property_candidate) {
+    if let Some(property) = candidate.lower_property {
+        query.from_subquery(
+            bounded_integer_lower_owners(input, key, property, candidate)?,
+            Alias::new("candidate"),
+        );
+    } else if let (Some(bound), Some(index)) = (time_bound, property_candidate) {
         query.from_subquery(
             bounded_integer_owners(
                 input,
@@ -379,18 +529,18 @@ pub(super) fn apply_candidate(
         .order_by((Alias::new("i"), Alias::new("item_id")), Order::Asc);
     if let Some(index) = property_candidate {
         let property = &filter.properties[index];
-        if time_bound.is_none() {
+        if !gated {
             query.cond_where(property_condition("candidate", property, input.space(key))?);
         }
     }
-    if let Some(type_id) = type_candidate {
+    if let Some(type_id) = type_candidate.filter(|_| !gated) {
         query.and_where(
             col("candidate", "type_id").eq(physical_keys::name_expr(input.space(key), type_id)),
         );
     }
     let mut gate = Cond::all();
     for type_id in types {
-        if Some(type_id) == type_candidate {
+        if !gated && Some(type_id) == type_candidate {
             continue;
         }
         let mut exists = owner_query(input, QueryTable::Type, "ft", &OwnerRef::item("i"));
@@ -398,29 +548,29 @@ pub(super) fn apply_candidate(
             col("ft", "type_id").eq(physical_keys::name_expr(input.space(key), type_id)),
         );
         let condition = Expr::exists(exists);
-        if time_bound.is_some() {
+        if gated {
             gate = gate.add(condition);
         } else {
             query.and_where(condition);
         }
     }
     for (index, property) in filter.properties.iter().enumerate() {
-        // Time only narrows candidates. Keep every exact Property EXISTS,
-        // including the upper bound; separate bounds may match different values.
-        if time_bound.is_none() && Some(index) == property_candidate {
+        // Bounded ranges can fall back to another driver. Keep every exact
+        // Property EXISTS; separate bounds may match different array values.
+        if !gated && Some(index) == property_candidate {
             continue;
         }
         let mut exists = owner_query(input, QueryTable::Property, "fp", &OwnerRef::item("i"));
         exists.cond_where(property_condition("fp", property, input.space(key))?);
         // Apply the same scalar witness boundary to the selected filter.
         let condition = Expr::exists(exists).eq(Expr::Constant(true.into()));
-        if time_bound.is_some() {
+        if gated {
             gate = gate.add(condition);
         } else {
             query.and_where(condition);
         }
     }
-    Ok(time_bound.map(|_| gate))
+    Ok(gated.then_some(gate))
 }
 
 #[cfg(test)]
@@ -582,7 +732,7 @@ mod tests {
     }
 
     #[test]
-    fn integer_upper_sql_keeps_independent_property_witnesses() {
+    fn integer_ranges_keep_independent_property_witnesses() {
         let mut query = query(ItemPredicate::And {
             predicates: vec![
                 property(ItemPropertyOperator::Gte, ItemScalar::Integer(705)),
@@ -617,7 +767,7 @@ mod tests {
             assert!(sql.contains("\"fp\".\"value_data\" <="), "{sql}");
             // Neither multi-value witness may become an outer join loop when
             // normalization places the unique Type EXISTS after both bounds.
-            assert_eq!(sql.matches(") = TRUE").count(), 3, "{sql}");
+            assert_eq!(sql.matches(") = TRUE").count(), 4, "{sql}");
         }
         // Date/selection matching discards presentation order before planning.
         query.order = vec![ItemQueryOrder::Time {
@@ -639,14 +789,15 @@ mod tests {
             for forbidden in ["ORDER BY", "time_order"] {
                 assert!(!sql.contains(forbidden), "{forbidden}: {sql}");
             }
-            // One bounded input plus its two overflow witnesses; no final cap.
-            assert_eq!(sql.matches("LIMIT").count(), 3, "{sql}");
-            assert_eq!(sql.matches(") = TRUE").count(), 3, "{sql}");
+            // Each range has a bounded input and two overflow witnesses, plus
+            // the one-row lower fallback gate. Membership has no final cap.
+            assert_eq!(sql.matches("LIMIT").count(), 7, "{sql}");
+            assert_eq!(sql.matches(") = TRUE").count(), 4, "{sql}");
         }
     }
 
     #[test]
-    fn integer_upper_gate_keeps_one_complete_filter_before_relations() {
+    fn integer_range_gate_keeps_one_complete_filter_before_relations() {
         let selected: ItemPredicate = ItemFilter {
             types: vec!["work".into()],
             properties: [
@@ -710,14 +861,131 @@ mod tests {
             }
             assert!(sql[gate..then].contains("\"fp\".\"value_data\" >="));
             assert!(sql[gate..then].contains("\"fp\".\"value_data\" <"));
-            assert_eq!(sql.matches(") = TRUE").count(), 3);
+            assert_eq!(sql.matches(") = TRUE").count(), 4);
             assert_eq!(sql.matches("THEN TRUE").count(), 2);
             assert_eq!(sql.matches("ELSE FALSE").count(), 4);
-            // Pre-gate binding count: scope 3, bounded driver 19, candidate
+            // Pre-gate binding count: scope 3, bounded drivers 38, candidate
             // scope 2, selected type/bounds 17, three satisfied markers 3,
             // relation evidence 8. CASE booleans must add no parameters.
-            assert_eq!(bindings.0.len(), 52);
+            assert_eq!(bindings.0.len(), 71);
             assert!(bindings.0.len() <= normalize::MAX_BINDINGS);
+        }
+    }
+
+    #[test]
+    fn integer_lower_driver_bounds_raw_rows_before_owner_deduplication() {
+        for operator in [ItemPropertyOperator::Gt, ItemPropertyOperator::Gte] {
+            for value in [
+                ItemScalar::Integer(i64::MIN),
+                ItemScalar::Unsigned(u64::MAX),
+            ] {
+                for equality in [false, true] {
+                    let mut predicates = vec![property(operator, value.clone())];
+                    if equality {
+                        predicates.push(
+                            ItemFilter {
+                                types: vec![],
+                                properties: vec![ItemPropertyFilter {
+                                    path: vec!["kind".into()],
+                                    operator: ItemPropertyOperator::Eq,
+                                    value: ItemScalar::String("video".into()),
+                                }],
+                            }
+                            .into(),
+                        );
+                    }
+                    let mut query = query(ItemPredicate::And { predicates });
+                    query.order = vec![ItemQueryOrder::Shuffle { seed: 42 }];
+                    let eligible =
+                        super::super::eligible_item_select(&QuerySource::current(), &key(), &query)
+                            .unwrap();
+                    for sql in [
+                        sql(&query, DbBackend::Sqlite),
+                        sql(&query, DbBackend::Postgres),
+                        eligible.build(SqliteQueryBuilder).0,
+                        eligible.build(PostgresQueryBuilder).0,
+                    ] {
+                        assert!(sql.contains("\"integer_lower_candidates\""), "{sql}");
+                        assert!(
+                            sql.contains("FROM \"weft_item_property\" AS \"range_property\""),
+                            "{sql}"
+                        );
+                        // LIMIT applies to raw multi-value witnesses. DISTINCT
+                        // is outside that input, not inside its admission cap.
+                        let materialized = sql.find("MATERIALIZED").unwrap();
+                        let cap = sql[materialized..].find("LIMIT").unwrap() + materialized;
+                        let distinct = sql.find("SELECT DISTINCT").unwrap();
+                        assert!(cap < distinct, "{sql}");
+                        let fallback_table = if equality {
+                            "weft_item_property"
+                        } else {
+                            "weft_item_type"
+                        };
+                        assert!(
+                            sql.contains(&format!(
+                                "AS \"range_gate\" CROSS JOIN \"{fallback_table}\" AS \"range_fallback\""
+                            )),
+                            "{sql}"
+                        );
+                        assert!(sql.contains("UNION ALL"), "{sql}");
+                        assert!(sql.contains("\"range_property\".\"value_data\" >"), "{sql}");
+                        assert!(sql.contains("\"fp\".\"value_data\" >"), "{sql}");
+                        assert!(!sql.contains("\"weft_item_time\""), "{sql}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn integer_lower_driver_uses_only_positive_integer_conjuncts() {
+        let lower = property(ItemPropertyOperator::Gte, ItemScalar::Integer(60));
+        for predicate in [
+            property(ItemPropertyOperator::Gte, ItemScalar::Float(60.0)),
+            ItemPredicate::Or {
+                predicates: vec![lower.clone(), ItemPredicate::default()],
+            },
+            ItemPredicate::Not {
+                predicate: Box::new(lower.clone()),
+            },
+            ItemPredicate::Exists {
+                relation: "contains".into(),
+                direction: ItemRelationDirection::Outgoing,
+                edge_predicate: ItemEdgePredicate::default(),
+                target_predicate: Box::new(lower.clone()),
+            },
+        ] {
+            let mut query = query(predicate);
+            query.order = vec![ItemQueryOrder::Shuffle { seed: 42 }];
+            for backend in [DbBackend::Sqlite, DbBackend::Postgres] {
+                let sql = sql(&query, backend);
+                assert!(!sql.contains("\"integer_lower_candidates\""), "{sql}");
+                assert!(
+                    sql.contains("FROM \"weft_item_type\" AS \"candidate\""),
+                    "{sql}"
+                );
+            }
+        }
+        for order in [
+            vec![ItemQueryOrder::Title {
+                direction: ItemSortDirection::Asc,
+            }],
+            vec![ItemQueryOrder::Time {
+                path: vec!["ordinal".into()],
+                direction: ItemSortDirection::Asc,
+            }],
+            vec![
+                ItemQueryOrder::Shuffle { seed: 42 },
+                ItemQueryOrder::Title {
+                    direction: ItemSortDirection::Asc,
+                },
+            ],
+        ] {
+            let mut query = query(lower.clone());
+            query.order = order;
+            for backend in [DbBackend::Sqlite, DbBackend::Postgres] {
+                assert!(!sql(&query, backend).contains("\"integer_lower_candidates\""));
+            }
         }
     }
 
@@ -807,8 +1075,6 @@ mod tests {
                 "{positive}"
             );
             for predicate in [
-                property(ItemPropertyOperator::Gt, ItemScalar::Integer(705)),
-                property(ItemPropertyOperator::Gte, ItemScalar::Integer(705)),
                 property(
                     ItemPropertyOperator::Lte,
                     ItemScalar::Unsigned(i64::MAX as u64 + 1),

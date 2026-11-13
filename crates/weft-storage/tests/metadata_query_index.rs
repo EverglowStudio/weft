@@ -8,6 +8,8 @@ use item_query_support::*;
 mod bounded_reach;
 #[path = "metadata_query_index/composition.rs"]
 mod composition;
+#[path = "metadata_query_index/integer_lower.rs"]
+mod integer_lower;
 #[path = "metadata_query_index/integer_upper.rs"]
 mod integer_upper;
 #[path = "metadata_query_index/time_keys.rs"]

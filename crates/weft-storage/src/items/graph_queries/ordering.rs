@@ -106,7 +106,7 @@ pub(super) fn decode(after: &str, binding: &str, query: &ItemQuery) -> ItemResul
     Ok(Some(cursor))
 }
 
-fn shuffle_key(backend: DbBackend, seed: u64) -> ItemResult<Expr> {
+pub(super) fn shuffle_key(backend: DbBackend, seed: u64) -> ItemResult<Expr> {
     let seed = format!("{seed:016x}");
     let id = col("i", "item_id");
     Ok(match backend {
@@ -156,6 +156,32 @@ fn boundary(key: &Expr, saved: &SortKey, direction: ItemSortDirection) -> ItemRe
         later = later.add(key.clone().is_null());
     }
     Ok((equal, later))
+}
+
+/// Resume a precomputed single Shuffle key, with the same public UUID tie-break.
+/// The caller validates the complete cursor binding before building this clause.
+pub(super) fn shuffle_after(cursor: &Cursor) -> ItemResult<([u8; 16], [u8; 16])> {
+    let [SortKey::Shuffle { bytes }] = cursor.keys.as_slice() else {
+        return Err(ItemError::InvalidPage);
+    };
+    Ok((
+        unhex(bytes)?
+            .try_into()
+            .map_err(|_| ItemError::InvalidPage)?,
+        physical_keys::uuid_bytes(&cursor.id)?
+            .try_into()
+            .map_err(|_| ItemError::InvalidPage)?,
+    ))
+}
+
+pub(super) fn shuffle_boundary(key: Expr, id: Expr, cursor: &Cursor) -> ItemResult<Cond> {
+    let [saved @ SortKey::Shuffle { .. }] = cursor.keys.as_slice() else {
+        return Err(ItemError::InvalidPage);
+    };
+    let (equal, later) = boundary(&key, saved, ItemSortDirection::Asc)?;
+    Ok(Cond::any()
+        .add(later)
+        .add(equal.add(id.gt(physical_keys::uuid_bytes(&cursor.id)?))))
 }
 
 /// An exact ordered prefix of a superset of eligible Items. Its 4096-row cap

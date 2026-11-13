@@ -14,6 +14,7 @@ thiserror.workspace = true
 tracing.workspace = true
 web-time = "1"
 blake3 = "1"
+quick_cache = { version = "=0.6.24", default-features = false }
 md-5 = { version = "=0.11.0", default-features = false }
 # Dates never consult the host's timezone database. The direct tzdb pin also
 # supplies the TZif digest used by date-query cursors on every backend.

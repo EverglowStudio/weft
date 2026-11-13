@@ -4,8 +4,12 @@ mod eligible_tests;
 mod filters;
 mod normalize;
 mod ordering;
+mod page;
+mod page_cache;
+pub(crate) use page_cache::QueryPageCache;
 pub(super) mod predicates;
 mod relations;
+mod simple_owners;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod small_scope_tests;
 
@@ -189,7 +193,7 @@ fn candidate_plan(query: &ItemQuery) -> CandidatePlan<'_> {
     }
     let mut filter = filters::candidate(&query.predicate, &query.order);
     // Preserve the small-relation path before a wide Shuffle Type/range stream.
-    // A mandatory equality still has the existing first preference.
+    // A mandatory equality keeps its existing precedence over relation probing.
     let probe_relation = filter.is_none()
         || (matches!(query.order.as_slice(), [ItemQueryOrder::Shuffle { .. }])
             && filters::equality_candidate(&query.predicate).is_none());
@@ -321,8 +325,8 @@ fn apply_matching(
 /// use their Scope predicate membership in a node scope when that is intended.
 ///
 /// Uniqueness follows from one live Item row, unique equality/type candidates,
-/// and EXISTS/IN predicates. No IDs are materialized in Rust. The caller must
-/// admit value indexes and execute its enclosing SELECT in the same snapshot:
+/// SQL-deduplicated ranges and EXISTS/IN predicates. No IDs are materialized in
+/// Rust. The caller must admit value indexes and execute its enclosing SELECT in the same snapshot:
 /// normalize the query, clear its order, and pass that matching-only query to
 /// graph_schema::require_value_indexes_at. Also admit the enclosing query's own
 /// indexed paths and call require_bindings after adding its expressions.
@@ -352,6 +356,25 @@ pub(super) fn eligible_item_select(
     select
         .clear_order_by()
         .column((Alias::new("i"), Alias::new("item_id")));
+    Ok(select)
+}
+
+/// Combined pages carry both the public identity and the local rejoin key.
+/// Keep this matcher separate from the eligible-ID API used by counts and
+/// other consumers. The caller admits value indexes in the same snapshot and
+/// checks the final composed statement with `require_bindings`.
+fn combined_matching(
+    input: &QuerySource,
+    key: &ItemSpaceKey,
+    query: &ItemQuery,
+) -> ItemResult<SelectStatement> {
+    crdt::validate_key(key)?;
+    let query = normalize::query(query)?;
+    if let Some(select) = simple_owners::matching(input, key, &query)? {
+        return Ok(select);
+    }
+    let mut select = eligible_item_select(input, key, &query)?;
+    select.column((Alias::new("i"), Alias::new("local_id")));
     Ok(select)
 }
 

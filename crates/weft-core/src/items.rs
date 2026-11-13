@@ -3,6 +3,7 @@ mod body;
 mod date;
 mod organization;
 mod property_reads;
+mod query_page;
 mod selection;
 mod source_path;
 mod wire;
@@ -14,6 +15,7 @@ pub use body::{
 pub use date::*;
 pub use organization::*;
 pub use property_reads::*;
+pub use query_page::*;
 pub use selection::*;
 pub use source_path::*;
 
@@ -430,6 +432,7 @@ impl Owner {
     owner_method!(item_snapshot, GetItem, ItemSnapshot);
     owner_method!(item_children, ListItems, ItemList);
     owner_method!(item_query, QueryItems, ItemList);
+    owner_method!(item_query_page, QueryItemPage, ItemQueryPage);
     owner_method!(item_properties, ReadItemProperties, ItemPropertiesPage);
     owner_method!(item_date_groups, DateGroups, DateGroupPage);
     owner_method!(item_date_members, DateMembers, DateMemberPage);
@@ -571,6 +574,13 @@ impl Client {
         list
     );
     client_method!(item_query, QueryItems, ItemList, query_with_options, query);
+    client_method!(
+        item_query_page,
+        QueryItemPage,
+        ItemQueryPage,
+        query_page_with_options,
+        query_page
+    );
     client_method!(
         item_source_children,
         SourceChildren,
@@ -978,6 +988,12 @@ impl pb::ItemService for Handler {
     handler_method!(snapshot, pb::ItemKey, pb::ItemSnapshot, item_snapshot);
     handler_method!(children, pb::ListRequest, pb::ItemList, item_children);
     handler_method!(query, pb::QueryRequest, pb::ItemList, item_query);
+    handler_method!(
+        query_page,
+        pb::QueryPageRequest,
+        pb::QueryPageResult,
+        item_query_page
+    );
     handler_method!(
         source_children,
         pb::SourceChildrenRequest,
