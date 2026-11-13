@@ -1639,9 +1639,9 @@ async fn ordered_prefix_cap_contract(
         );
     }
 
-    // Restrict local candidates to three full summaries.
-    // Exercise a full prefix page and the exact-limit canonical fallback with
-    // complete summaries; the lookahead row must remain on the next page.
+    // Mandatory IDs restrict the candidates to three full summaries, before
+    // ordered-prefix or descendant probing. The lookahead row must still remain
+    // on the next page, including the exact-limit boundary.
     let expected: Vec<_> = ["tail-a", "tail-b", "tail-c"]
         .map(|name| seed.created_items[name].clone())
         .into();
@@ -1665,15 +1665,18 @@ async fn ordered_prefix_cap_contract(
         .into();
     for limit in [2, 3] {
         let plan = store.item_query_explain(key, &q, "", limit).await.unwrap();
-        let decision = if limit == 2 {
-            "WEFT PLAN: ordered prefix selected"
-        } else {
-            "WEFT PLAN: ordered prefix insufficient"
-        };
         assert!(
-            plan.iter().any(|line| line.starts_with(decision)),
+            !plan.iter().any(|line| line.starts_with("WEFT PLAN:")
+                || line.contains("ordered_prefix")
+                || line.contains("small_descendants")),
             "{plan:#?}"
         );
+        if store.connection().get_database_backend() == sea_orm::DbBackend::Sqlite {
+            let item = sqlite_plan_position(&plan, "SEARCH", "i", "mandatory ID Time page");
+            for bound in ["space_id=?", "item_id=?"] {
+                assert!(plan[item].contains(bound), "missing {bound}: {plan:#?}");
+            }
+        }
         let page = store.item_query(key, &q, "", limit).await.unwrap();
         assert_eq!(page.entries, summaries[..limit as usize]);
         assert_eq!(page.has_more, limit == 2);
