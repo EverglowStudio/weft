@@ -611,7 +611,7 @@ impl MountBridge {
         if lock(&self.inner.state).detached {
             let mut state = lock(&self.inner.state);
             state.items.remove(&native_id);
-            state.enumerations.retain(|e| e.native_id != native_id);
+            state.forget_directory(native_id);
             return Ok(());
         }
         let inner = self.inner.clone();
@@ -638,7 +638,7 @@ impl MountBridge {
                 io.reclaimed = true;
                 let mut state = lock(&inner.state);
                 state.items.remove(&native_id);
-                state.enumerations.retain(|e| e.native_id != native_id);
+                state.forget_directory(native_id);
                 // Keep the bounded attribute watermark for aliases/new native owners.
                 Ok(())
             })?

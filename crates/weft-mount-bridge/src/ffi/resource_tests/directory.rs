@@ -180,15 +180,20 @@ impl MountService for DirectoryFixture {
                 Some(&request.target)
             );
             self.pages.fetch_add(1, Ordering::SeqCst);
+            // Only this host can translate the opaque cursor back to a row index.
             let start = if request.through.is_empty() {
                 0
             } else {
-                request.through.parse::<usize>().unwrap()
+                self.rows
+                    .iter()
+                    .position(|row| row.entry.canonical_item_id == request.through)
+                    .ok_or_else(|| MountError::invalid("unknown fixture page cursor"))?
+                    + 1
             };
             let end = (start + request.limit as usize).min(self.rows.len());
             Ok(DirectoryPage {
                 entries: self.rows[start..end].to_vec(),
-                through: end.to_string(),
+                through: self.rows[end - 1].entry.canonical_item_id.clone(),
                 has_more: end < self.rows.len(),
             })
         }
@@ -303,6 +308,7 @@ impl Server {
 
     async fn close(self, bridge: &MountBridge, root: u64) {
         bridge.reclaim_item(root).await.unwrap();
+        assert!(lock(&bridge.inner.state).evicted_pages.is_empty());
         bridge.detach().await.unwrap();
         {
             let state = lock(&bridge.inner.state);
@@ -580,7 +586,7 @@ async fn s6_601_callback_replays_earlier_pages_without_rpc() {
 }
 
 #[tokio::test]
-async fn s6_601_global_page_budget_retires_only_evicted_cookies() {
+async fn s6_601_global_page_budget_refetches_evicted_pages_from_saved_cursors() {
     let fixture = DirectoryFixture::new();
     let expected = fixture.expected();
     let server = Server::start(fixture.clone()).await;
@@ -588,68 +594,99 @@ async fn s6_601_global_page_budget_retires_only_evicted_cookies() {
     let root = bridge
         .retain_item(bridge.root_item().await.unwrap())
         .unwrap();
-    let mut first_verifier = 0;
-
-    // Thirteen complete 601-row enumerations consume 65 pages from the shared
-    // 64-page budget, rather than reaching the simultaneous callback limit.
-    for enumeration in 0..13 {
+    let page_reads = || fixture.pages.load(Ordering::SeqCst);
+    let read_prefix = async |page_count: usize| {
         let lease = bridge.begin_directory(root, 0, 0).await.unwrap();
         let mut verifier = 0;
-        for (cookie, len) in [(0, 128), (128, 128), (256, 128), (384, 128), (512, 91)] {
+        for &cookie in &[0, 128, 256, 384, 512][..page_count] {
             let page = bridge
                 .enumerate_item(root, lease.clone(), cookie, verifier, true)
                 .await
                 .unwrap();
-            check_page(&page, &expected, cookie as usize, len);
+            let start = cookie as usize;
+            check_page(&page, &expected, start, 128.min(expected.len() - start));
             if cookie == 0 {
                 verifier = page.verifier;
-                if enumeration == 0 {
-                    first_verifier = verifier;
-                } else {
-                    assert_ne!(verifier, first_verifier);
-                }
             }
             assert_eq!(page.verifier, verifier);
-            if enumeration == 12 && cookie == 384 {
-                assert_eq!(fixture.pages.load(Ordering::SeqCst), 64);
-                let replay_lease = bridge
-                    .begin_directory(root, 114, first_verifier)
-                    .await
-                    .unwrap();
-                let replay = bridge
-                    .enumerate_item(root, replay_lease.clone(), 114, first_verifier, true)
-                    .await
-                    .expect("the first page must survive until the shared budget is exceeded");
-                check_page(&replay, &expected, 114, 14);
-                assert_eq!(replay.verifier, first_verifier);
-                assert_eq!(fixture.pages.load(Ordering::SeqCst), 64);
-                bridge.end_directory(replay_lease).await.unwrap();
-            }
         }
         bridge.end_directory(lease).await.unwrap();
+        verifier
+    };
+
+    let original = read_prefix(5).await;
+    // Twelve complete streams and four pages of another displace all five
+    // original payloads from the shared 64-page cache, one callback at a time.
+    for _ in 0..12 {
+        read_prefix(5).await;
     }
-    assert_eq!(fixture.pages.load(Ordering::SeqCst), 65);
+    let partial = read_prefix(4).await;
+    assert_ne!(partial, original);
+    assert_eq!(page_reads(), 69);
+    assert_eq!(lock(&bridge.inner.state).enumerations.len(), 64);
     assert!(lock(&fixture.leases).is_empty());
-    let lease = bridge
-        .begin_directory(root, 114, first_verifier)
+
+    // 513 exists in the directory, but this stream has only issued through 512.
+    let invalid = [(513, partial), (271, u64::MAX)];
+    for (cookie, verifier) in invalid {
+        assert!(matches!(
+            bridge.begin_directory(root, cookie, verifier).await,
+            Err(MountError::Failure {
+                code: FailureCode::InvalidDirectoryCookie,
+                ..
+            })
+        ));
+        assert!(
+            lock(&fixture.leases).is_empty(),
+            "failed admission leaked a lease"
+        );
+    }
+    assert_eq!(page_reads(), 69);
+
+    let lease = bridge.begin_directory(root, 271, original).await.unwrap();
+    for (cookie, verifier) in invalid {
+        assert!(matches!(
+            bridge
+                .enumerate_item(root, lease.clone(), cookie, verifier, true)
+                .await,
+            Err(MountError::Failure {
+                code: FailureCode::InvalidDirectoryCookie,
+                ..
+            })
+        ));
+    }
+    let replay = async |cookie, dots| {
+        let page = bridge
+            .enumerate_item(root, lease.clone(), cookie, original, dots)
+            .await
+            .unwrap();
+        assert_eq!(page.verifier, original);
+        page
+    };
+
+    // Even the final payload is cold: EOF must be known without reading it.
+    check_page(&replay(603, true).await, &expected, 603, 0);
+    assert_eq!(page_reads(), 69);
+
+    // With two dots, the third page starts at real row 254, and cookie 271
+    // resumes 15 entries into it. Only that page should be fetched again.
+    let suffix = replay(271, true).await;
+    check_page(&suffix, &expected, 271, 113);
+    assert_eq!(page_reads(), 70);
+    assert_eq!(replay(271, true).await, suffix);
+    check_page(&replay(256, true).await, &expected, 256, 128);
+    assert_eq!(page_reads(), 70, "the whole refetched page is cached");
+    bridge.end_directory(lease).await.unwrap();
+
+    // A later callback omits dots; replay still owes the original '..' at 1.
+    let lease = bridge.begin_directory(root, 1, original).await.unwrap();
+    let dots = bridge
+        .enumerate_item(root, lease.clone(), 1, original, false)
         .await
         .unwrap();
-    assert!(matches!(
-        bridge
-            .enumerate_item(root, lease.clone(), 114, first_verifier, true)
-            .await,
-        Err(MountError::Failure {
-            code: FailureCode::InvalidDirectoryCookie,
-            ..
-        })
-    ));
-    let retained = bridge
-        .enumerate_item(root, lease.clone(), 128, first_verifier, true)
-        .await
-        .expect("evicting page one must preserve page two of the same enumeration");
-    check_page(&retained, &expected, 128, 128);
-    assert_eq!(retained.verifier, first_verifier);
-    assert_eq!(fixture.pages.load(Ordering::SeqCst), 65);
+    check_page(&dots, &expected, 1, 127);
+    assert_eq!(dots.verifier, original);
+    assert_eq!(page_reads(), 71);
     bridge.end_directory(lease).await.unwrap();
     assert!(lock(&fixture.leases).is_empty());
     assert_eq!(

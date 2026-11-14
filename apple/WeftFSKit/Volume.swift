@@ -222,6 +222,10 @@ final class WeftVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler,
         do {
             let lease = try callbacks.admit()
             defer { lease.finish() }
+            // Darwin's getattrlistbulk uses the directory + getattr path when the
+            // filesystem cannot produce native bulk attribute records. Start in
+            // that mode before issuing a cookie or accepting any rows.
+            if request != nil { throw fsError(ENOTSUP) }
             let nativeID = try id(directory)
             let generationLease: String
             do {
@@ -232,7 +236,7 @@ final class WeftVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler,
             }
             do {
                 let result = try await enumeratePages(nativeID: nativeID, generationLease: generationLease,
-                    cookie: cookie, verifier: verifier, request: request, packer: packer)
+                    cookie: cookie, verifier: verifier, packer: packer)
                 try await bridge.endDirectory(leaseId: generationLease)
                 return result
             } catch {
@@ -245,7 +249,7 @@ final class WeftVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler,
     }
 
     private func enumeratePages(nativeID: UInt64, generationLease: String, cookie: FSDirectoryCookie,
-                                verifier: FSDirectoryVerifier, request: FSItem.GetAttributesRequest?,
+                                verifier: FSDirectoryVerifier,
                                 packer: FSDirectoryEntryPacker) async throws -> FSEnumerateDirectoryResult {
         var next = cookie.rawValue
         var current = verifier.rawValue
@@ -253,7 +257,7 @@ final class WeftVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler,
             let page: NativeDirectoryPage
             do {
                 page = try await bridge.enumerateItem(nativeId: nativeID, leaseId: generationLease, cookie: next,
-                                                     verifier: current, includeDots: request == nil)
+                                                     verifier: current, includeDots: true)
             } catch {
                 directoryFailure(error, stage: "page", cookie: next, verifier: current)
                 throw error
@@ -266,7 +270,7 @@ final class WeftVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler,
                     let attributes = try items.attributesLocked(entry.snapshot)
                     return packer.packEntry(name: FSFileName(string: entry.snapshot.entry.name),
                         itemType: attributes.type, itemID: attributes.fileID,
-                        nextCookie: FSDirectoryCookie(entry.nextCookie), attributes: request == nil ? nil : attributes)
+                        nextCookie: FSDirectoryCookie(entry.nextCookie), attributes: nil)
                 }
                 if !packed { return try required(FSEnumerateDirectoryResult(verifier: current)) }
                 next = entry.nextCookie

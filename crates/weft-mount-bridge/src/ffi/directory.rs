@@ -8,6 +8,93 @@ fn cookie_error() -> MountError {
     )
 }
 
+// Only evicted immutable pages need a second history. Bound both the number of
+// checkpoints and their strings: a single wire cursor can approach 400 KiB.
+const MAX_EVICTED_CHECKPOINTS: usize = MAX_ENUMERATIONS * 4;
+const MAX_CHECKPOINT_BYTES: usize = MAX_DIRECTORY_CURSOR_BYTES * 8;
+
+impl DirectoryCheckpoint {
+    fn bytes(&self) -> usize {
+        self.after.capacity() + self.through.capacity() + self.generation.capacity()
+    }
+}
+
+impl State {
+    fn directory_page(
+        &self,
+        native_id: u64,
+        generation: &str,
+        verifier: u64,
+        cookie: u64,
+    ) -> Option<(&DirectoryCheckpoint, Option<&[Snapshot]>)> {
+        self.enumerations
+            .iter()
+            .map(|p| (&p.checkpoint, Some(p.rows.as_slice())))
+            .chain(self.evicted_pages.iter().map(|p| (p, None)))
+            .filter(|(p, _)| {
+                p.native_id == native_id
+                    && p.generation == generation
+                    && p.verifier == verifier
+                    && (p.start..=p.end).contains(&cookie)
+            })
+            // At a shared boundary prefer the page starting there.
+            .max_by_key(|(p, _)| p.start)
+    }
+
+    fn cache_directory_page(&mut self, page: Enumeration) {
+        // Verifiers are bridge-wide. On cold replay move this page from
+        // checkpoint history back into the payload cache.
+        self.evicted_pages
+            .retain(|p| p.verifier != page.checkpoint.verifier || p.start != page.checkpoint.start);
+        if self.enumerations.len() == MAX_ENUMERATIONS {
+            let oldest = self.enumerations.pop_front().expect("full page cache");
+            // An empty activation identifies a mutable catalog directory. Its
+            // old range cannot safely be reconstructed from newly read rows.
+            if !oldest.checkpoint.generation.is_empty() {
+                let mut bytes = self
+                    .evicted_pages
+                    .iter()
+                    .map(DirectoryCheckpoint::bytes)
+                    .sum::<usize>();
+                bytes += oldest.checkpoint.bytes();
+                self.evicted_pages.push_back(oldest.checkpoint);
+                while self.evicted_pages.len() > MAX_EVICTED_CHECKPOINTS
+                    || bytes > MAX_CHECKPOINT_BYTES
+                {
+                    bytes -= self
+                        .evicted_pages
+                        .pop_front()
+                        .expect("over checkpoint budget")
+                        .bytes();
+                }
+            }
+        }
+        self.enumerations.push_back(page);
+    }
+
+    pub(super) fn forget_directory(&mut self, native_id: u64) {
+        self.enumerations
+            .retain(|p| p.checkpoint.native_id != native_id);
+        self.evicted_pages.retain(|p| p.native_id != native_id);
+    }
+}
+
+fn suffix(rows: &[Snapshot], point: &DirectoryCheckpoint, cookie: u64) -> NativeDirectoryPage {
+    NativeDirectoryPage {
+        entries: rows
+            .iter()
+            .enumerate()
+            .skip((cookie - point.start) as usize)
+            .map(|(index, snapshot)| NativeDirectoryEntry {
+                snapshot: snapshot.clone(),
+                next_cookie: point.start + index as u64 + 1,
+            })
+            .collect(),
+        verifier: point.verifier,
+        has_more: point.has_more,
+    }
+}
+
 impl MountBridge {
     /// FSKit may reclaim between unmount and deactivate. Successful host detach
     /// proves handle drain; a failed detach is never converted to local success.
@@ -71,11 +158,9 @@ impl MountBridge {
                 Ok(lease) if lease.lease_id == id => {
                     let mut state = lock(&inner.state);
                     let valid = cookie == 0 && verifier == 0
-                        || state.enumerations.iter().any(|e| {
-                            e.native_id == native_id
-                                && e.verifier == verifier
-                                && e.generation == lease.generation
-                        });
+                        || state
+                            .directory_page(native_id, &lease.generation, verifier, cookie)
+                            .is_some();
                     if valid {
                         state.directory_callbacks.insert(
                             id.clone(),
@@ -172,47 +257,48 @@ impl MountBridge {
             if io.reclaimed {
                 return Err(stale());
             }
-            let (next_verifier, through, start, dots) = {
+            let (next_verifier, mut scanned, start, dots, replay) = {
                 let mut state = lock(&inner.state);
                 if cookie == 0 && verifier == 0 {
                     state.enumeration_sequence = state
                         .enumeration_sequence
                         .checked_add(1)
                         .ok_or_else(capacity)?;
-                    (state.enumeration_sequence, String::new(), 0, include_dots)
+                    (
+                        state.enumeration_sequence,
+                        String::new(),
+                        0,
+                        include_dots,
+                        None,
+                    )
                 } else {
-                    let (e, end) = state
-                        .enumerations
-                        .iter()
-                        .filter(|e| {
-                            e.native_id == native_id
-                                && e.verifier == verifier
-                                && e.generation == generation
-                        })
-                        .filter_map(|e| {
-                            let end = e.start.checked_add(e.rows.len() as u64)?;
-                            (e.start <= cookie && cookie <= end).then_some((e, end))
-                        })
-                        .max_by_key(|(e, _)| e.start)
+                    let (point, rows) = state
+                        .directory_page(native_id, &generation, verifier, cookie)
                         .ok_or_else(cookie_error)?;
-                    if cookie < end || !e.has_more {
-                        let offset = (cookie - e.start) as usize;
-                        return Ok(NativeDirectoryPage {
-                            entries: e
-                                .rows
-                                .iter()
-                                .enumerate()
-                                .skip(offset)
-                                .map(|(index, snapshot)| NativeDirectoryEntry {
-                                    snapshot: snapshot.clone(),
-                                    next_cookie: e.start + index as u64 + 1,
-                                })
-                                .collect(),
-                            verifier: e.verifier,
-                            has_more: e.has_more,
-                        });
+                    if cookie == point.end {
+                        if !point.has_more {
+                            return Ok(NativeDirectoryPage {
+                                entries: Vec::new(),
+                                verifier,
+                                has_more: false,
+                            });
+                        }
+                        (verifier, point.through.clone(), cookie, false, None)
+                    } else if let Some(rows) = rows {
+                        return Ok(suffix(rows, point, cookie));
+                    } else {
+                        (
+                            verifier,
+                            point.after.clone(),
+                            point.start,
+                            point.dots,
+                            Some((
+                                point.end - point.start,
+                                point.through.clone(),
+                                point.has_more,
+                            )),
+                        )
                     }
-                    (e.verifier, e.through.clone(), end, false)
                 }
             };
             let mut prefix = Vec::new();
@@ -252,7 +338,6 @@ impl MountBridge {
                 prefix.push(current);
                 prefix.push(parent);
             }
-            let mut scanned = through.clone();
             let mut empty_steps = 0;
             let page = loop {
                 let page = inner
@@ -264,8 +349,20 @@ impl MountBridge {
                         limit: MAX_PAGE_ENTRIES - prefix.len() as u32,
                     })
                     .await?;
+                bound(page.entries.len() <= MAX_PAGE_ENTRIES as usize - prefix.len())?;
                 if page.has_more && page.through == scanned {
                     return Err(cookie_error());
+                }
+                if let Some((len, through, has_more)) = &replay {
+                    // Fail closed before exposing a suffix if the exact host
+                    // cursor no longer produces the same page boundary.
+                    if *len != (prefix.len() + page.entries.len()) as u64
+                        || *has_more != page.has_more
+                        || through != &page.through
+                    {
+                        return Err(cookie_error());
+                    }
+                    break page;
                 }
                 if !page.entries.is_empty() || !page.has_more {
                     break page;
@@ -277,38 +374,89 @@ impl MountBridge {
                 scanned = page.through;
             };
             prefix.extend(page.entries);
-            let response = NativeDirectoryPage {
-                entries: prefix
-                    .iter()
-                    .enumerate()
-                    .map(|(index, snapshot)| NativeDirectoryEntry {
-                        snapshot: snapshot.clone(),
-                        next_cookie: start + index as u64 + 1,
-                    })
-                    .collect(),
-                verifier: next_verifier,
-                has_more: page.has_more,
-            };
-            let mut state = lock(&inner.state);
-            // Keep earlier pages for kernel replay, including pages belonging
-            // to another concurrent enumeration of the same native directory.
-            state.enumerations.retain(|e| {
-                e.native_id != native_id || e.verifier != next_verifier || e.start != start
-            });
-            if state.enumerations.len() == MAX_ENUMERATIONS {
-                state.enumerations.pop_front();
-            }
-            state.enumerations.push_back(Enumeration {
+            let checkpoint = DirectoryCheckpoint {
                 generation,
                 native_id,
                 verifier: next_verifier,
                 start,
-                rows: prefix,
+                end: start
+                    .checked_add(prefix.len() as u64)
+                    .ok_or_else(capacity)?,
+                after: scanned,
                 through: page.through,
+                dots,
                 has_more: page.has_more,
+            };
+            let response = suffix(&prefix, &checkpoint, cookie);
+            lock(&inner.state).cache_directory_page(Enumeration {
+                checkpoint,
+                rows: prefix,
             });
             Ok(response)
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use super::*;
+
+    #[test]
+    fn cold_history_retires_by_count_and_bytes_and_excludes_mutable_pages() {
+        fn page(verifier: u64, cursor_bytes: usize, generation: &str) -> Enumeration {
+            Enumeration {
+                checkpoint: DirectoryCheckpoint {
+                    generation: generation.into(),
+                    native_id: 1,
+                    verifier,
+                    start: 0,
+                    end: 0,
+                    after: String::new(),
+                    through: "x".repeat(cursor_bytes),
+                    dots: false,
+                    has_more: false,
+                },
+                rows: vec![],
+            }
+        }
+        let mut state = State::default();
+        let count = MAX_ENUMERATIONS + MAX_EVICTED_CHECKPOINTS + 1;
+        for verifier in 1..=count as u64 {
+            state.cache_directory_page(page(verifier, 1, "immutable"));
+        }
+        assert_eq!(state.enumerations.len(), MAX_ENUMERATIONS);
+        assert_eq!(state.evicted_pages.len(), MAX_EVICTED_CHECKPOINTS);
+        assert!(state.directory_page(1, "immutable", 1, 0).is_none());
+        assert!(matches!(
+            state.directory_page(1, "immutable", 2, 0),
+            Some((_, None))
+        ));
+
+        // Flush large cursors into cold history, followed by one mutable page.
+        // One byte of generation metadata per point makes eight full cursors
+        // exceed the byte budget even though the count is well below its cap.
+        let last = count as u64 + 10;
+        for verifier in count as u64 + 1..last {
+            state.cache_directory_page(page(verifier, MAX_DIRECTORY_CURSOR_BYTES, "g"));
+        }
+        state.cache_directory_page(page(last, 1, ""));
+        for verifier in last + 1..=last + MAX_ENUMERATIONS as u64 {
+            state.cache_directory_page(page(verifier, 1, "g"));
+        }
+        assert!(state.directory_page(1, "g", last - 9, 0).is_none());
+        assert!(matches!(
+            state.directory_page(1, "g", last - 1, 0),
+            Some((_, None))
+        ));
+        assert!(state.directory_page(1, "", last, 0).is_none());
+        assert!(
+            state
+                .evicted_pages
+                .iter()
+                .map(DirectoryCheckpoint::bytes)
+                .sum::<usize>()
+                <= MAX_CHECKPOINT_BYTES
+        );
     }
 }

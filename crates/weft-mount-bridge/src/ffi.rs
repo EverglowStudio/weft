@@ -147,14 +147,22 @@ struct DirectoryCallback {
     generation: String,
 }
 
-struct Enumeration {
+struct DirectoryCheckpoint {
     generation: String,
     native_id: u64,
     verifier: u64,
     start: u64,
-    rows: Vec<Snapshot>,
+    end: u64,
+    // Request cursor of the page that produced the rows, after any empty steps.
+    after: String,
     through: String,
+    dots: bool,
     has_more: bool,
+}
+
+struct Enumeration {
+    checkpoint: DirectoryCheckpoint,
+    rows: Vec<Snapshot>,
 }
 
 #[derive(Default)]
@@ -175,6 +183,7 @@ struct State {
     retired_snapshot_floor: u64,
     enumeration_sequence: u64,
     enumerations: VecDeque<Enumeration>,
+    evicted_pages: VecDeque<DirectoryCheckpoint>,
     directory_callbacks: BTreeMap<String, DirectoryCallback>,
     pending: usize,
     cleanup_pending: usize,

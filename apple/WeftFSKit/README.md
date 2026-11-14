@@ -35,7 +35,18 @@ enumeration handler obtains a Rust directory callback lease, packs bounded pages
 and ends the lease before returning. Swift stores no generation history. Every
 new callback, including partial-page replay, checks the activation in Rust;
 cross-generation cookies fail InvalidDirectoryCookie. This source requires newly
-generated bindings and a matching host; actual OS capability testing is pending.
+generated bindings and a matching host.
+
+Directory enumeration uses names and IDs; attributes are supplied through the
+normal item-attribute handler. A request for native bulk attributes returns
+`ENOTSUP` before issuing a cookie or packing any entry, selecting Darwin's
+`getattrlistbulk` directory/getattr implementation. No partial attribute batch is
+reported as successful EOF. With macOS 27, the native FSKit bulk packer can accept
+71 entries after cookie 544 and still return `EINVAL` before delivering that
+batch. A 616-entry mixed file/directory mount reproduces it with Foundation's
+content-type and file-resource-ID keys; the supported directory/getattr path
+returns the full, identical set. Test both Foundation enumerators and array
+listings, short-buffer system calls, and Finder before enabling native bulk mode.
 
 `WeftItems` holds only native objects indexed by Rust-allocated native ID. Every
 item-returning delivery first calls `retainItem`; Rust deduplicates the exact

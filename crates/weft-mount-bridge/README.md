@@ -264,12 +264,15 @@ already durable writes; it does not close/seal a writeback session. The SDK's on
 
 `enumerateItem(nativeId:leaseId:cookie:verifier:includeDots:)` keeps opaque catalog
 cursors in Rust. It caches at most 64 pages of 128 entries across all enumerations.
-Pages retain their native directory, verifier and starting cookie, so kernel
-continuations can replay an earlier page after a later page has been packed.
-A retired verifier or older evicted page returns typed
-`InvalidDirectoryCookie`, mapped by Swift to the FSKit error. Dots, when
-requested, count toward the 128-entry bound. Caching never materializes the
-whole namespace.
+For immutable generations, up to 256 additional evicted pages keep just their
+issued cookie ranges and host cursors, with a shared string budget of eight
+maximum wire cursors. A cold resume reads the saved page directly under the new
+callback's generation lease, verifies its boundaries, and returns the suffix.
+The bridge rejects an unknown or expired range, a different directory or
+activation, or an unreproducible page with `InvalidDirectoryCookie`. Mutable
+directories replay only cached rows. Dots count toward the original page limit
+even if the resumed callback requests different attributes. Neither cache owns a
+host lease or survives native item reclaim.
 
 At most 4,096 native objects, 4,096 attribute watermarks, and 4,096 total native
 token slots (including reserved and pending-release slots) are admitted. A
