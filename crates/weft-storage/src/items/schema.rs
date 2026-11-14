@@ -29,7 +29,8 @@ pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
     }
     // Reject old layouts, including empty layouts, before any Item DDL. There is no migration.
     if db!(tx.query_one(&tables))?.is_some() {
-        return validate_schema(tx).await;
+        validate_schema(tx).await?;
+        return create_query_accelerators(tx).await;
     }
     super::physical_keys::create_schema(tx).await?;
     let schema = Schema::new(tx.get_database_backend());
@@ -304,7 +305,59 @@ pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
     db!(tx.execute(&property_owner))?;
     super::graph_schema::create_schema(tx).await?;
     super::retained_inputs::create_schema(tx).await?;
+    create_query_accelerators(tx).await
+}
+
+/// Optional indexes over the validated v13 layout. No new tables or persisted
+/// projections: fresh databases and existing valid layouts receive the same DDL.
+async fn create_query_accelerators(tx: &DatabaseTransaction) -> ItemResult<()> {
+    for index in query_accelerator_indexes(tx.get_database_backend()) {
+        db!(tx.execute_raw(index))?;
+    }
     Ok(())
+}
+
+fn query_accelerator_indexes(backend: DbBackend) -> [sea_orm::Statement; 4] {
+    [
+        ("weft_item_property", "path_leaf"),
+        ("weft_item_property_history", "path_leaf"),
+        ("weft_item_property", "value_prefix"),
+        ("weft_item_property_history", "value_prefix"),
+    ]
+    .map(|(table, suffix)| {
+        let mut index = Index::create();
+        index
+            .if_not_exists()
+            .name(format!("{table}_{suffix}"))
+            .table(Alias::new(table))
+            .col(Alias::new("space_id"))
+            .col(Alias::new("path_id"))
+            .col(Alias::new("value_kind"));
+        if suffix == "path_leaf" {
+            index.col(super::path_leaf::index_key(
+                backend,
+                Expr::col(Alias::new("value_data")),
+            ));
+        } else {
+            index.col(Alias::new("value_key"));
+        }
+        let index = index
+            .col(Alias::new("owner_kind"))
+            .col(Alias::new("owner_key"))
+            .to_owned();
+        if backend == DbBackend::Sqlite && suffix == "path_leaf" {
+            // SeaQuery 1.0.2's SQLite IndexBuilder panics on expression columns.
+            // Its PostgreSQL index renderer supports them, and this restricted
+            // CREATE INDEX syntax is identical on SQLite. The expression above
+            // still uses SQLite functions and only literal scalar constants.
+            sea_orm::Statement::from_string(
+                backend,
+                index.to_string(sea_orm::sea_query::PostgresQueryBuilder),
+            )
+        } else {
+            backend.build(&index)
+        }
+    })
 }
 
 pub async fn validate_schema(conn: &impl ConnectionTrait) -> ItemResult<()> {
@@ -382,6 +435,92 @@ fn owner_table(
 mod owner_layout_tests {
     use super::*;
     use sea_orm::sea_query::{ColumnType, PostgresQueryBuilder, SqliteQueryBuilder};
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn accelerators_are_added_to_valid_v13_only() {
+        use sea_orm::TransactionTrait;
+        let store = crate::Store::open("sqlite::memory:").await.unwrap();
+        let tx = store.connection.begin().await.unwrap();
+        let names = [
+            "weft_item_property_path_leaf",
+            "weft_item_property_history_path_leaf",
+            "weft_item_property_value_prefix",
+            "weft_item_property_history_value_prefix",
+        ];
+        let lookup = Query::select()
+            .column(Alias::new("name"))
+            .from(Alias::new("sqlite_schema"))
+            .and_where(Expr::col(Alias::new("type")).eq("index"))
+            .and_where(Expr::col(Alias::new("name")).is_in(names))
+            .to_owned();
+        assert_eq!(tx.query_all(&lookup).await.unwrap().len(), 4);
+        for name in names {
+            tx.execute(&Index::drop().name(name).to_owned())
+                .await
+                .unwrap();
+        }
+        validate_schema(&tx).await.unwrap();
+        assert!(tx.query_all(&lookup).await.unwrap().is_empty());
+        create_schema(&tx).await.unwrap();
+        create_schema(&tx).await.unwrap();
+        assert_eq!(tx.query_all(&lookup).await.unwrap().len(), 4);
+
+        // Even an empty incompatible layout must fail validation before any
+        // accelerator is created; this is not an implicit schema repair path.
+        for name in names {
+            tx.execute(&Index::drop().name(name).to_owned())
+                .await
+                .unwrap();
+        }
+        tx.execute(
+            &Table::drop()
+                .table(Alias::new("weft_item_property_history"))
+                .to_owned(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(create_schema(&tx).await, Err(ItemError::Schema)));
+        assert!(tx.query_all(&lookup).await.unwrap().is_empty());
+        tx.rollback().await.unwrap();
+        store.close().await.unwrap();
+    }
+
+    #[test]
+    fn path_leaf_indexes_share_the_query_expression_on_both_tables() {
+        for backend in [DbBackend::Sqlite, DbBackend::Postgres] {
+            let expression = Query::select()
+                .expr(super::super::path_leaf::index_key(
+                    backend,
+                    Expr::col(Alias::new("value_data")),
+                ))
+                .to_owned();
+            let expression = backend.build(&expression).sql;
+            let expression = expression.strip_prefix("SELECT ").unwrap();
+            for (index, name) in query_accelerator_indexes(backend).iter().zip([
+                "weft_item_property_path_leaf",
+                "weft_item_property_history_path_leaf",
+                "weft_item_property_value_prefix",
+                "weft_item_property_history_value_prefix",
+            ]) {
+                let sql = &index.sql;
+                assert!(sql.contains(&format!("IF NOT EXISTS \"{name}\"")), "{sql}");
+                if name.ends_with("path_leaf") {
+                    assert!(sql.contains(expression), "{sql}");
+                } else {
+                    assert!(
+                        sql.contains("\"value_kind\", \"value_key\", \"owner_kind\""),
+                        "{sql}"
+                    );
+                }
+                assert!(
+                    sql.contains("\"space_id\", \"path_id\", \"value_kind\","),
+                    "{sql}"
+                );
+                assert!(sql.ends_with("\"owner_kind\", \"owner_key\")"), "{sql}");
+            }
+        }
+    }
 
     #[test]
     fn owner_primary_keys_have_backend_specific_generation() {

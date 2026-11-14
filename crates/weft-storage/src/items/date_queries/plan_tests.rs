@@ -1970,19 +1970,32 @@ mod unit_unknown {
                         .is_none()
                 );
                 unchanged_count_sql(&input, &key, &plan, &filter);
+                // Member pages now support these ranges through the complete
+                // local proof, while the single-Unit count strategy is unchanged.
+                assert!(
+                    plan.member_membership(&input, &key, &filter)
+                        .unwrap()
+                        .is_some()
+                );
                 for backend in [DbBackend::Sqlite, DbBackend::Postgres] {
-                    let old =
-                        old_members(&input, &key, &plan, &filter, &ordering, backend, 2).unwrap();
                     let actual =
                         sql::members(&input, &key, &plan, &filter, &ordering, backend, 2).unwrap();
-                    assert_eq!(
-                        old.to_string(SqliteQueryBuilder),
-                        actual.to_string(SqliteQueryBuilder)
-                    );
-                    assert_eq!(
-                        old.to_string(PostgresQueryBuilder),
-                        actual.to_string(PostgresQueryBuilder)
-                    );
+                    graph_queries::require_bindings(backend, &actual).unwrap();
+                    for sql in [
+                        actual.to_string(SqliteQueryBuilder),
+                        actual.to_string(PostgresQueryBuilder),
+                    ] {
+                        let sql = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+                        assert!(!sql.contains("\"date_selected\""), "{sql}");
+                        assert!(sql.contains("date_eligible"), "{sql}");
+                        let page = sql.find("\"date_member_page\" AS MATERIALIZED").unwrap();
+                        let proof = page + sql[page..].find("date_seek_local_unit").unwrap();
+                        let limit = page + sql[page..].find("LIMIT 3").unwrap();
+                        let annotation = sql.find("\"date_member_owners_0\" AS").unwrap();
+                        assert!(proof < limit && limit < annotation, "{sql}");
+                        assert!(sql.contains("\"d\".\"time_key\" >="), "{sql}");
+                        assert!(sql.contains("\"d\".\"time_key\" <"), "{sql}");
+                    }
                 }
             }
             for mode in [

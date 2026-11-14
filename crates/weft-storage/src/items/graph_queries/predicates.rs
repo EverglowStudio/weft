@@ -30,6 +30,8 @@ fn conjuncts<'a>(
         ItemPredicate::Filter { .. }
         | ItemPredicate::Ids { .. }
         | ItemPredicate::Title { .. }
+        | ItemPredicate::FileHash { .. }
+        | ItemPredicate::PathLeaf { .. }
         | ItemPredicate::PropertyState { .. } => local.push(value),
         // Do not lift conditions out of Or, Not, Exists targets or edge scopes.
         _ => residual.push(value),
@@ -148,6 +150,27 @@ pub(super) fn item(
         }
         ItemPredicate::Ids { ids: values } => ids(owner, values)?,
         ItemPredicate::Title { value, prefix } => title(owner, value, *prefix),
+        ItemPredicate::FileHash { value, prefix } => file_hash(owner, value, *prefix),
+        ItemPredicate::PathLeaf {
+            path,
+            value,
+            prefix,
+        } => {
+            let exists = Query::select()
+                .expr(Expr::Constant(1.into()))
+                .from(input.table_as(QueryTable::Property, "path_leaf"))
+                .cond_where(input.owner_match("path_leaf", &OwnerRef::item(owner)))
+                .cond_where(super::super::path_leaf::condition(
+                    input,
+                    "path_leaf",
+                    path,
+                    value,
+                    *prefix,
+                    input.dictionary_space(key),
+                )?)
+                .to_owned();
+            Cond::all().add(Expr::exists(exists).eq(Expr::Constant(true.into())))
+        }
         ItemPredicate::PropertyState { property, state } => Cond::all().add(filters::presence(
             input,
             property,
@@ -282,6 +305,9 @@ pub(in crate::items) fn indexes<'a>(
         }
         ItemPredicate::Not { predicate } => indexes(predicate, requested),
         ItemPredicate::Filter { filter: value } => filter(value, requested),
+        ItemPredicate::PathLeaf { path, .. } => {
+            requested.extend(path.first().map(String::as_str));
+        }
         ItemPredicate::ScopeEdge { predicate } => edge(predicate, requested),
         ItemPredicate::Relation { filter } => edge(&filter.edge_predicate, requested),
         ItemPredicate::Exists {
@@ -294,6 +320,7 @@ pub(in crate::items) fn indexes<'a>(
         }
         ItemPredicate::Ids { .. }
         | ItemPredicate::Title { .. }
+        | ItemPredicate::FileHash { .. }
         | ItemPredicate::Scope { .. }
         | ItemPredicate::PropertyState { .. } => {}
     }
@@ -346,6 +373,54 @@ fn title(owner: &str, value: &str, prefix: bool) -> Cond {
     Cond::all()
         .add(col(owner, "title_sort").gte(bytes))
         .add(col(owner, "title_sort").lt(upper))
+}
+
+pub(super) fn file_hash(owner: &str, value: &str, prefix: bool) -> Cond {
+    // The null guard makes this leaf two-valued even under NOT, without
+    // wrapping the indexed native column in COALESCE or a SQL function.
+    let condition = Cond::all().add(col(owner, "file_hash").is_not_null());
+    if !prefix || value.len() == 64 {
+        return condition.add(col(owner, "file_hash").eq(value));
+    }
+    let mut upper = value.as_bytes().to_vec();
+    *upper.last_mut().expect("admitted file hash prefix") += 1;
+    let upper = String::from_utf8(upper).expect("ASCII file hash bound");
+    condition
+        .add(col(owner, "file_hash").gte(value))
+        .add(col(owner, "file_hash").lt(upper))
+}
+
+/// Keep positive hash constraints visible even when an ID/adjacency driver
+/// owns the SELECT. A target's hash and a negated hash never constrain its owner.
+pub(in crate::items) fn has_file_hash(value: &ItemPredicate) -> bool {
+    match value {
+        ItemPredicate::FileHash { .. } => true,
+        ItemPredicate::And { predicates } => predicates.iter().any(has_file_hash),
+        ItemPredicate::Or { predicates } => {
+            !predicates.is_empty() && predicates.iter().all(has_file_hash)
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn required_file_hashes(value: &ItemPredicate, owner: &str) -> Cond {
+    match value {
+        ItemPredicate::FileHash { value, prefix } => file_hash(owner, value, *prefix),
+        ItemPredicate::And { predicates } => predicates.iter().fold(Cond::all(), |condition, p| {
+            condition.add(required_file_hashes(p, owner))
+        }),
+        ItemPredicate::Or { predicates }
+            if !predicates.is_empty()
+                && predicates
+                    .iter()
+                    .all(|p| matches!(p, ItemPredicate::FileHash { .. })) =>
+        {
+            predicates.iter().fold(Cond::any(), |condition, p| {
+                condition.add(required_file_hashes(p, owner))
+            })
+        }
+        _ => Cond::all(),
+    }
 }
 
 /// Only mandatory local title predicates can select the indexed Item driver.

@@ -9,6 +9,7 @@ mod groups;
 pub(in crate::items) use group_source::{GroupCorrelation, GroupValue};
 #[cfg(test)]
 mod plan_tests;
+mod seek;
 mod selection;
 mod sql;
 
@@ -86,7 +87,7 @@ impl DateUnitPlan {
         filter: &DateMemberFilter,
     ) -> ItemResult<Self> {
         let plan = selection::Selection::new(input, key, selection)?;
-        let select = plan.finish(sql::member_ids(&plan, filter)?);
+        let select = sql::selection_members(input, key, &plan, filter)?;
         let fingerprint = fingerprint(key, &plan, filter)?;
         Ok(Self {
             input: input.clone(),
@@ -162,6 +163,70 @@ impl DateUnitPlan {
     /// It has no order/limit/offset. Apply the 900-bind guard after composition.
     pub(in crate::items) fn select(&self) -> SelectStatement {
         self.select.clone()
+    }
+
+    /// One identity Item is the unit and all of its context for this shape.
+    /// Read the native Item order directly: a broad property set may narrow it
+    /// by SQL membership, but cannot force all matching units through a sort.
+    pub(in crate::items) fn ordered_unknown_page(
+        &self,
+        request: &ItemSelectionMemberRequest,
+        ordering: &graph_queries::DateOrdering,
+        backend: DbBackend,
+    ) -> ItemResult<Option<SelectStatement>> {
+        let query = &self.plan.value;
+        if self.input.uses_history()
+            || !matches!(
+                self.filter,
+                DateMemberFilter::Group {
+                    key: DateGroupKey::Unknown
+                }
+            )
+            || !matches!(self.plan.unit_key, UnitKey::Item)
+            || !matches!(query.unit, DateUnitSelector::Identity)
+            || !matches!(query.query.scope, ItemQueryScope::All)
+            || !query.constraints.is_empty()
+            || !request.scope.groups.is_empty()
+            || !matches!(
+                request.order.as_slice(),
+                [] | [ItemQueryOrder::Title { .. }]
+            )
+        {
+            return Ok(None);
+        }
+        let value = &query.query.predicate;
+        let unit = &request.scope.unit_predicate;
+        let mut page =
+            queries::select_query(&self.input, &self.key, &query.query.scope, request.limit)?;
+        if !graph_queries::apply_ordered_member_keys(
+            &self.input,
+            &self.key,
+            value,
+            unit,
+            &mut page,
+        )? {
+            return Ok(None);
+        }
+        page.cond_where(graph_queries::date_item_predicate(
+            &self.input,
+            value,
+            &self.key,
+            "i",
+        )?)
+        .cond_where(graph_queries::date_item_predicate(
+            &self.input,
+            unit,
+            &self.key,
+            "i",
+        )?)
+        .and_where(
+            self.plan
+                .no_raw_dates(col("i", "item_id"), col("i", "local_id"))?,
+        );
+        ordering.apply(&self.input, &mut page, &self.key, backend)?;
+        Ok(graph_queries::require_bindings(backend, &page)
+            .is_ok()
+            .then_some(page))
     }
 
     /// Includes normalized selectors, strict constraints, browse fallback,
@@ -261,14 +326,9 @@ impl DateUnitPlan {
             plan.use_units(&self.input, &self.key, units, None)?;
         }
         // Item units are constrained before dates; Assertion candidates already
-        // include every final group/path constraint. Each computes dates once.
+        // include every final group/path constraint.
         // Browse membership must not change fallback or known/unknown status.
-        plan.calendar_filter = Some(sql::date_filter(
-            &plan.calendar,
-            &plan.unit_key,
-            &self.filter,
-            "date_selected",
-        )?);
+        plan.set_calendar_filter(&self.filter)?;
         let request = DateGroupRequest {
             selection: plan.value.clone(),
             granularity: request.granularity,

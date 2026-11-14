@@ -1,6 +1,9 @@
 //! SQL metadata queries. Every predicate is applied before the keyset limit.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod eligible_tests;
+mod filename_candidates;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod filename_tests;
 mod filters;
 mod normalize;
 mod ordering;
@@ -178,6 +181,7 @@ async fn select_if_sufficient(
 
 #[derive(Default)]
 struct CandidatePlan<'a> {
+    filename: Option<&'a ItemPredicate>,
     filter: Option<filters::Candidate<'a>>,
     relation: Option<&'a ItemRelationFilter>,
     reverse_reachable: bool,
@@ -193,13 +197,20 @@ fn candidate_plan(query: &ItemQuery) -> CandidatePlan<'_> {
             ..CandidatePlan::default()
         };
     }
-    if predicates::has_title(&query.predicate) {
-        return CandidatePlan::default();
-    }
     if matches!(
         query.scope,
         ItemQueryScope::Children { .. } | ItemQueryScope::Parents { .. }
     ) {
+        return CandidatePlan::default();
+    }
+    if let Some(filename) = filename_candidates::candidate(&query.predicate) {
+        return CandidatePlan {
+            filename: Some(filename),
+            reverse_reachable: matches!(query.scope, ItemQueryScope::Reachable { .. }),
+            ..CandidatePlan::default()
+        };
+    }
+    if predicates::has_title(&query.predicate) {
         return CandidatePlan::default();
     }
     let mut filter = filters::candidate(&query.predicate, &query.order);
@@ -221,11 +232,81 @@ fn candidate_plan(query: &ItemQuery) -> CandidatePlan<'_> {
         filter = None;
     }
     CandidatePlan {
+        filename: None,
         filter,
         relation,
         reverse_reachable: false,
         small_descendants: false,
     }
+}
+
+/// Restrict an Item-ordered date page without letting a broad property OR
+/// drive the output order. The caller still checks the complete predicate.
+pub(super) fn apply_ordered_member_keys(
+    input: &QuerySource,
+    key: &ItemSpaceKey,
+    predicate: &ItemPredicate,
+    unit_predicate: &ItemPredicate,
+    page: &mut SelectStatement,
+) -> ItemResult<bool> {
+    use sea_orm::sea_query::{CommonTableExpression, WithClause};
+    if [predicate, unit_predicate]
+        .into_iter()
+        .any(predicates::has_ids)
+    {
+        return Ok(false);
+    }
+    fn exact_title(p: &ItemPredicate) -> bool {
+        match p {
+            ItemPredicate::Title { prefix: false, .. } => true,
+            ItemPredicate::And { predicates } => predicates.iter().any(exact_title),
+            ItemPredicate::Or { predicates } => {
+                !predicates.is_empty()
+                    && predicates
+                        .iter()
+                        .all(|p| matches!(p, ItemPredicate::Title { prefix: false, .. }))
+            }
+            _ => false,
+        }
+    }
+    if [predicate, unit_predicate].into_iter().any(exact_title) {
+        // An ORDER BY UUID LIMIT can otherwise persuade SQLite to walk every
+        // live UUID looking for a small name bucket. Physically seek the title
+        // set first; a live Item has one unique local key in this space.
+        let mut titles = Query::select();
+        titles
+            .column((Alias::new("t"), Alias::new("local_id")))
+            .from(input.table_as(QueryTable::Item, "t"))
+            .cond_where(input.scope(key, "t"))
+            .and_where(col("t", "alive").eq(Expr::Constant(true.into())));
+        for value in [predicate, unit_predicate] {
+            titles.cond_where(predicates::required_titles(value, "t"));
+        }
+        let mut with = WithClause::new();
+        with.cte(
+            CommonTableExpression::new()
+                .table_name(Alias::new("member_title_keys"))
+                .query(titles)
+                .materialized(true)
+                .to_owned(),
+        );
+        page.from_clear()
+            .from(Alias::new("member_title_keys"))
+            .cross_join(input.table_as(QueryTable::Item, "i"))
+            .and_where(col("i", "local_id").eq(col("member_title_keys", "local_id")))
+            .with_cte(with);
+        return Ok(true);
+    }
+    let Some(driver) = [predicate, unit_predicate]
+        .into_iter()
+        .find_map(filename_candidates::candidate)
+    else {
+        return Ok(false);
+    };
+    page.and_where(
+        col("i", "local_id").in_subquery(filename_candidates::owner_keys(input, key, driver)?),
+    );
+    Ok(true)
 }
 
 /// UUID pages start from the UUID-ordered Item stream. A local-key driver is
@@ -294,13 +375,17 @@ fn apply_matching(
     // SQLite and PostgreSQL can seek the existing binary ID/title indexes.
     select.cond_where(predicates::required_ids(&query.predicate, "i")?);
     select.cond_where(predicates::required_titles(&query.predicate, "i"));
+    select.cond_where(predicates::required_file_hashes(&query.predicate, "i"));
+    if let Some(filename) = plan.filename {
+        filename_candidates::apply(input, select, key, filename)?;
+    }
     let candidate = plan.filter;
     let filter_gate = if let Some(filter) = candidate {
         filters::apply_candidate(input, select, filter, key)?
     } else {
         None
     };
-    let has_candidate = candidate.is_some();
+    let has_candidate = candidate.is_some() || plan.filename.is_some();
     if let Some(relation) = plan.relation {
         relations::apply_candidate(input, select, key, relation)?;
     }
@@ -437,6 +522,7 @@ impl Store {
             graph_schema::require_value_indexes_at(&tx, key, &query, &input).await?;
             let mut replan = false;
             let probe = if prepared.has_edge
+                || plan.filename.is_some()
                 || predicates::has_ids(&query.predicate)
                 || predicates::has_title(&query.predicate)
             {
@@ -486,6 +572,7 @@ impl Store {
                 }
             }
             if plan.filter.is_none()
+                && plan.filename.is_none()
                 && plan.relation.is_none()
                 && !plan.reverse_reachable
                 && matches!(
@@ -501,6 +588,7 @@ impl Store {
                 prepared = prepare_query(&input, point, backend, key, &query, after, limit, &plan)?;
             }
             if plan.filter.is_none()
+                && plan.filename.is_none()
                 && plan.relation.is_none()
                 && !plan.small_descendants
                 && !plan.reverse_reachable

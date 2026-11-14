@@ -47,7 +47,7 @@ fn statement(request: &ItemSourceChildrenRequest, backend: DbBackend) -> SelectS
         app_id: "source-plan".into(),
         workspace_id: "candidates".into(),
     };
-    let input = QuerySource::current();
+    let input = QuerySource::current_for_backend(backend);
     let request = validate::request(request).unwrap();
     let plan = selection::plan(&input, &key, &request).unwrap();
     let cursor = cursor::Cursor::new("", "plan-test".into(), request.expected.clone()).unwrap();
@@ -234,6 +234,197 @@ fn exact_file_identity_starts_at_its_source_and_pins_path_and_edge() {
         assert!(!sql.contains("source_directory_candidates"), "{sql}");
         assert!(!sql.contains("ROW_NUMBER"), "{sql}");
     }
+}
+
+#[test]
+fn files_drive_sources_before_namespace_and_bind_the_actual_file() {
+    let mut request = request();
+    request.identity = Some(ItemSourceChildIdentity::Files {
+        source_predicate: ItemPredicate::PathLeaf {
+            path: request.path.clone(),
+            value: "literal_猫%".into(),
+            prefix: true,
+        },
+        file_predicate: ItemPredicate::FileHash {
+            value: "a".repeat(64),
+            prefix: false,
+        },
+    });
+    for backend in [DbBackend::Sqlite, DbBackend::Postgres] {
+        let sql = sql(&request, backend);
+        local_units(&sql);
+        assert!(sql.contains("AS \"source_matches\""), "{sql}");
+        assert!(sql.contains("\"file_t0\".\"file_hash\""), "{sql}");
+        assert!(!sql.contains("source_directory_candidates"), "{sql}");
+        assert!(!sql.contains("source_live"), "{sql}");
+        assert_eq!(sql.matches("LIMIT 129").count(), 1, "{sql}");
+        let qualified = sql
+            .find("\"source_qualified\" AS NOT MATERIALIZED")
+            .unwrap();
+        assert!(
+            sql.find("AS \"source_matches\"").unwrap() < qualified,
+            "{sql}"
+        );
+        assert!(sql.find("\"namespace_e0\"").unwrap() < qualified, "{sql}");
+        assert!(!sql[..qualified].contains("path_unit"), "{sql}");
+        if backend == DbBackend::Sqlite {
+            assert!(sql.contains("AS \"source_matches\" CROSS JOIN \"weft_item\" AS \"source_path_t0\" CROSS JOIN \"weft_item_edge\" AS \"namespace_e0\""), "{sql}");
+        }
+    }
+}
+
+/// Mirror string_predicate(full path) followed by name_filter's owner OR.
+/// Keep And wrappers: normalization canonicalizes but does not flatten them.
+pub(super) fn full_path_candidates() -> Vec<(bool, ItemPredicate)> {
+    let mut cases = Vec::new();
+    for prefix in [false, true] {
+        for wrappers in 0..3 {
+            for alternatives in 1..=2 {
+                let predicates = ["parent/le", "absent/le"]
+                    .into_iter()
+                    .take(alternatives)
+                    .map(|value| {
+                        let properties = if prefix {
+                            vec![
+                                ItemPropertyFilter {
+                                    path: vec!["relative_path".into()],
+                                    operator: ItemPropertyOperator::Gte,
+                                    value: ItemScalar::String(value.into()),
+                                },
+                                ItemPropertyFilter {
+                                    path: vec!["relative_path".into()],
+                                    operator: ItemPropertyOperator::Lt,
+                                    value: ItemScalar::String(format!(
+                                        "{}f",
+                                        &value[..value.len() - 1]
+                                    )),
+                                },
+                            ]
+                        } else {
+                            vec![ItemPropertyFilter {
+                                path: vec!["relative_path".into()],
+                                operator: ItemPropertyOperator::Eq,
+                                value: ItemScalar::String(format!("{value}af")),
+                            }]
+                        };
+                        let filter = ItemFilter {
+                            types: vec![],
+                            properties,
+                        }
+                        .into();
+                        match wrappers {
+                            0 => filter,
+                            1 => ItemPredicate::And {
+                                predicates: vec![filter],
+                            },
+                            _ => ItemPredicate::And {
+                                predicates: vec![ItemPredicate::default(), filter],
+                            },
+                        }
+                    })
+                    .collect();
+                cases.push((prefix, ItemPredicate::Or { predicates }));
+            }
+        }
+    }
+    cases
+}
+
+#[test]
+fn files_full_path_filter_alternatives_drive_native_property_candidates() {
+    for (prefix, source_predicate) in full_path_candidates() {
+        let mut request = request();
+        request.position.as_mut().unwrap().components = vec!["parent".into()];
+        request.identity = Some(ItemSourceChildIdentity::Files {
+            source_predicate,
+            file_predicate: ItemPredicate::Or {
+                predicates: vec![ItemPredicate::default()],
+            },
+        });
+        for backend in [DbBackend::Sqlite, DbBackend::Postgres] {
+            let sql = sql(&request, backend);
+            local_units(&sql);
+            let candidates = sql.split("AS \"source_matches\"").next().unwrap();
+            assert!(
+                candidates.contains("FROM \"weft_item_property\" AS \"filename_value\""),
+                "{sql}"
+            );
+            assert!(
+                candidates.contains("\"filename_rows\" AS MATERIALIZED"),
+                "{sql}"
+            );
+            for column in [
+                "space_id",
+                "path_id",
+                "value_kind",
+                "owner_kind",
+                "value_data",
+            ] {
+                assert!(
+                    candidates.contains(&format!("\"filename_value\".\"{column}\"")),
+                    "{sql}"
+                );
+            }
+            let key = if prefix { "value_key" } else { "value_hash" };
+            assert!(
+                candidates.contains(&format!("\"filename_value\".\"{key}\"")),
+                "{sql}"
+            );
+            assert!(!candidates.contains("path_unit"), "{sql}");
+            assert!(!candidates.contains("LIMIT"), "{sql}");
+            assert_eq!(sql.matches("LIMIT 129").count(), 1, "{sql}");
+            assert!(
+                sql.contains("\"source_qualified\".\"item_id\" = \"c\".\"witness_source\""),
+                "{sql}"
+            );
+        }
+    }
+}
+
+#[test]
+fn files_require_a_complete_bucket_and_share_the_request_budget() {
+    let mut request = request();
+    request.identity = Some(ItemSourceChildIdentity::Files {
+        source_predicate: ItemPredicate::default(),
+        file_predicate: ItemPredicate::default(),
+    });
+    request.validate().unwrap();
+    for invalid in [
+        ItemSourceChildrenRequest {
+            position: None,
+            ..request.clone()
+        },
+        ItemSourceChildrenRequest {
+            after: "resume".into(),
+            ..request.clone()
+        },
+        ItemSourceChildrenRequest {
+            limit: 127,
+            ..request.clone()
+        },
+    ] {
+        assert!(matches!(invalid.validate(), Err(ItemError::InvalidPage)));
+    }
+    // Duplicates still consume raw admission budget before normalization.
+    // 64 + 63 + the one scope ID is valid; 64 + 64 + one is not.
+    for (file_ids, valid) in [(63, true), (64, false)] {
+        request.identity = Some(ItemSourceChildIdentity::Files {
+            source_predicate: ItemPredicate::Ids {
+                ids: vec![ID.into(); 64],
+            },
+            file_predicate: ItemPredicate::Ids {
+                ids: vec![ID.into(); file_ids],
+            },
+        });
+        assert_eq!(request.validate().is_ok(), valid);
+    }
+    request.identity = Some(ItemSourceChildIdentity::Files {
+        source_predicate: ItemPredicate::default(),
+        file_predicate: ItemPredicate::ScopeEdge {
+            predicate: ItemEdgePredicate::default(),
+        },
+    });
+    assert!(matches!(request.validate(), Err(ItemError::InvalidPage)));
 }
 
 #[test]

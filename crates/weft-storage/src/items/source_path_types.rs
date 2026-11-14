@@ -24,7 +24,7 @@ pub struct ItemSourceFileIdentity {
     pub edge_id: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ItemSourceChildIdentity {
     Namespace {
@@ -56,6 +56,13 @@ pub enum ItemSourceChildIdentity {
     },
     File {
         identity: ItemSourceFileIdentity,
+    },
+    /// Return every qualified File occurrence directly under request.position.
+    /// Predicates belong to the exact Source and bound File of each occurrence.
+    /// Requires limit = 128 and an empty after; overflow fails with Capacity.
+    Files {
+        source_predicate: ItemPredicate,
+        file_predicate: ItemPredicate,
     },
 }
 

@@ -161,6 +161,9 @@ fn exact(request: &ItemSourceChildrenRequest) -> ItemResult<Cond> {
                 .add(col("c", "path_id").eq(physical_keys::uuid_bytes(&identity.path_id)?))
                 .add(col("c", "edge_id").eq(physical_keys::uuid_bytes(&identity.edge_id)?));
         }
+        Some(ItemSourceChildIdentity::Files { .. }) => {
+            result = result.add(col("c", "child_kind").eq(2_i32));
+        }
     }
     Ok(result)
 }
@@ -169,6 +172,73 @@ fn order(query: &mut SelectStatement, alias: &str) {
     for key in KEYS {
         query.order_by_expr(col(alias, key), Order::Asc);
     }
+}
+
+/// Hydrate only the already-qualified page. These UUID constraints belong
+/// inside both native current/history arms: an outer LEFT JOIN cannot prevent
+/// SQLite from materializing an unconstrained retained view first.
+fn hydration(input: &QuerySource, key: &ItemSpaceKey, with: &mut WithClause) {
+    let edge_ids = Query::select()
+        .column(Alias::new("edge_id"))
+        .from(Alias::new("source_child_page"))
+        .and_where(Expr::col(Alias::new("child_kind")).eq(2_i32))
+        .to_owned();
+    let mut edges = Query::select();
+    edges
+        .columns(
+            [
+                "space_id",
+                "edge_id",
+                "parent_id",
+                "child_id",
+                "relation_id",
+                "types",
+                "name",
+                "position",
+                "properties",
+                "alive",
+            ]
+            .map(|column| (Alias::new("hydration_edge"), Alias::new(column))),
+        )
+        .cond_where(input.scope(key, "hydration_edge"))
+        .and_where(col("hydration_edge", "edge_id").in_subquery(edge_ids))
+        .and_where(col("hydration_edge", "alive").eq(true));
+    with.cte(
+        plan::cte(
+            "source_page_edges",
+            input.indexed_select(QueryTable::Edge, "hydration_edge", edges),
+        )
+        .materialized(true)
+        .to_owned(),
+    );
+
+    let mut item_ids = Query::select();
+    item_ids
+        .column(Alias::new("namespace_id"))
+        .from(Alias::new("source_child_page"))
+        .and_where(Expr::col(Alias::new("child_kind")).eq(0_i32))
+        .union(
+            UnionType::All,
+            Query::select()
+                .column(Alias::new("child_id"))
+                .from(Alias::new("source_page_edges"))
+                .to_owned(),
+        );
+    let mut items = Query::select();
+    plan::summaries(&mut items, "hydration_item");
+    items
+        .column((Alias::new("hydration_item"), Alias::new("space_id")))
+        .cond_where(input.scope(key, "hydration_item"))
+        .and_where(col("hydration_item", "item_id").in_subquery(item_ids))
+        .and_where(col("hydration_item", "alive").eq(true));
+    with.cte(
+        plan::cte(
+            "source_page_items",
+            input.indexed_select(QueryTable::Item, "hydration_item", items),
+        )
+        .materialized(true)
+        .to_owned(),
+    );
 }
 
 pub(super) fn select(
@@ -208,8 +278,10 @@ pub(super) fn select(
             .materialized(false)
             .to_owned(),
         );
-        let mut children = if matches!(request.identity, Some(ItemSourceChildIdentity::File { .. }))
-        {
+        let mut children = if matches!(
+            request.identity,
+            Some(ItemSourceChildIdentity::File { .. } | ItemSourceChildIdentity::Files { .. })
+        ) {
             witnesses::files(input, key, request, backend)?
         } else {
             with.cte(
@@ -274,33 +346,40 @@ pub(super) fn select(
         page.cond_where(position.resume("c")?);
     }
     order(&mut page, "c");
-    with.cte(plan::cte("source_child_page", page));
+    with.cte(
+        plan::cte("source_child_page", page)
+            .materialized(true)
+            .to_owned(),
+    );
+    hydration(input, key, &mut with);
     let mut result = Query::select();
     result
         .from_as(Alias::new("source_child_page"), Alias::new("c"))
         .columns(KEYS.map(|c| (Alias::new("c"), Alias::new(c))))
         .column((Alias::new("c"), Alias::new("anchor_source")))
-        .join(
+        .join_as(
             JoinType::LeftJoin,
-            input.table_as(QueryTable::Edge, "e"),
+            Alias::new("source_page_edges"),
+            Alias::new("page_edge"),
             Cond::all()
                 .add(col("c", "child_kind").eq(2_i32))
-                .add(input.scope(key, "e"))
-                .add(col("e", "edge_id").eq(col("c", "edge_id")))
-                .add(col("e", "alive").eq(true)),
+                .add(input.scope(key, "page_edge"))
+                .add(col("page_edge", "edge_id").eq(col("c", "edge_id")))
+                .add(col("page_edge", "alive").eq(true)),
         );
     let summary_id: Expr = Expr::case(col("c", "child_kind").eq(0_i32), col("c", "namespace_id"))
-        .finally(col("e", "child_id"))
+        .finally(col("page_edge", "child_id"))
         .into();
-    result.join(
+    result.join_as(
         JoinType::LeftJoin,
-        input.table_as(QueryTable::Item, "i"),
+        Alias::new("source_page_items"),
+        Alias::new("page_item"),
         Cond::all()
-            .add(input.scope(key, "i"))
-            .add(col("i", "item_id").eq(summary_id))
-            .add(col("i", "alive").eq(true)),
+            .add(input.scope(key, "page_item"))
+            .add(col("page_item", "item_id").eq(summary_id))
+            .add(col("page_item", "alive").eq(true)),
     );
-    plan::summaries(&mut result, "i");
+    plan::summaries(&mut result, "page_item");
     for column in [
         "edge_id",
         "parent_id",
@@ -310,10 +389,13 @@ pub(super) fn select(
         "position",
         "properties",
     ] {
-        result.expr_as(col("e", column), Alias::new(format!("edge_{column}")));
+        result.expr_as(
+            col("page_edge", column),
+            Alias::new(format!("edge_{column}")),
+        );
     }
     result.expr_as(
-        physical_keys::name_value(col("e", "relation_id")),
+        physical_keys::name_value(col("page_edge", "relation_id")),
         Alias::new("edge_relation"),
     );
     order(&mut result, "c");

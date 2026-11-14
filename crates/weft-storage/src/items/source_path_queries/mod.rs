@@ -1,6 +1,8 @@
 //! One SQL witness owns namespace, path and File; reduction precedes paging.
 mod bytes;
 mod cursor;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod files_tests;
 #[cfg(test)]
 mod plan_tests;
 mod selection;
@@ -55,6 +57,16 @@ async fn prepare(
     ) = &request.identity
     {
         plan.add_index(component_path);
+    }
+    if let Some(ItemSourceChildIdentity::Files {
+        source_predicate,
+        file_predicate,
+    }) = &request.identity
+    {
+        // Include both exact-owner predicates in the same snapshot's index
+        // admission, including any paths nested in their relation predicates.
+        plan.add_order(validate::predicate_query(source_predicate));
+        plan.add_order(validate::predicate_query(file_predicate));
     }
     plan.admit(tx, key, &input).await?;
     // Page size is deliberately not an identity; a caller may change it on resume.
@@ -114,10 +126,11 @@ impl Store {
                 Some(
                     ItemSourceChildIdentity::DirectoryHash { .. }
                         | ItemSourceChildIdentity::DirectoryPrefix { .. }
+                        | ItemSourceChildIdentity::Files { .. }
                 )
             ) {
-                // SQL has already deduplicated complete components under this
-                // parent. Never return a partial collision set or a cursor.
+                // SQL has already qualified and deduplicated complete
+                // components/occurrences. Never return a partial bucket.
                 if rows.len() > MAX_ITEM_PAGE as usize {
                     return Err(ItemError::Capacity);
                 }

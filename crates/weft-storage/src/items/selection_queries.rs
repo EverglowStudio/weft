@@ -315,8 +315,13 @@ async fn prepare(
                     .order_by((Alias::new("i"), Alias::new("item_id")), Order::Asc)
                     .limit(u64::from(r.limit) + 1);
                 sorted.apply(&input, &mut select, key, tx.get_database_backend())?;
+                let page = if let Some(date) = &plan.date {
+                    date.ordered_unknown_page(r, &sorted, tx.get_database_backend())?
+                } else {
+                    None
+                };
                 ordering = Some(sorted);
-                plan.finish(select)
+                page.unwrap_or_else(|| plan.finish(select))
             }
             Request::Count(r) => {
                 let mut units = plan::units();

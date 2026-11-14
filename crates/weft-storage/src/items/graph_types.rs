@@ -228,6 +228,21 @@ pub enum ItemPredicate {
         value: String,
         prefix: bool,
     },
+    /// Exact lowercase 64-digit file hash, or a literal 1..=64 digit prefix.
+    /// Missing hashes do not match; their negation includes missing hashes.
+    FileHash {
+        value: String,
+        prefix: bool,
+    },
+    /// Binary match on the final '/' component of an indexed string property.
+    /// Values retain their raw UTF-8 bytes, including normalization and escapes.
+    /// NUL and '/' are invalid in the requested leaf; prefixes are nonempty.
+    /// Stored strings containing NUL are excluded from matching.
+    PathLeaf {
+        path: Vec<String>,
+        value: String,
+        prefix: bool,
+    },
     PropertyState {
         property: String,
         state: ItemPropertyState,

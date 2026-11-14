@@ -54,6 +54,36 @@ pub(super) fn property_condition(
     }))
 }
 
+/// Both the canonical filter and the selected candidate's remaining checks
+/// probe values of one known owner. Only the global driver uses a value-range
+/// seek; a correlated range must not enumerate every matching owner's values.
+fn owner_property_witness(
+    input: &QuerySource,
+    key: &ItemSpaceKey,
+    owner: &OwnerRef,
+    property: &ItemPropertyFilter,
+) -> ItemResult<Expr> {
+    let mut exists = Query::select();
+    exists
+        .expr(Expr::Constant(1.into()))
+        .cond_where(input.owner_match("fp", owner));
+    let property_match = property_condition("fp", property, input.dictionary_space(key))?;
+    if property.operator == ItemPropertyOperator::Eq {
+        exists.cond_where(property_match);
+    } else {
+        exists.and_where(
+            Expr::case(property_match, Expr::Constant(true.into()))
+                .finally(Expr::Constant(false.into()))
+                .into(),
+        );
+    }
+    // Put the complete witness in both native arms before temporal validity.
+    let exists = input.indexed_select(QueryTable::Property, "fp", exists);
+    // Preserve scalar multi-value witnesses: SQLite can hoist a bare EXISTS
+    // into a join and miss its early exit behind a later unique Type lookup.
+    Ok(Expr::exists(exists).eq(Expr::Constant(true.into())))
+}
+
 /// Every leaf returns a two-valued EXISTS condition, so NOT includes missing
 /// fields rather than inheriting SQL NULL's three-valued comparison semantics.
 pub(super) fn condition(
@@ -77,16 +107,7 @@ pub(super) fn condition(
         condition = condition.add(Expr::exists(exists));
     }
     for property in &filter.properties {
-        let mut exists = owner_query(input, QueryTable::Property, "fp", owner);
-        exists.cond_where(property_condition(
-            "fp",
-            property,
-            input.dictionary_space(key),
-        )?);
-        // Keep multi-value witnesses scalar. SQLite 3.51.1 can hoist a bare
-        // EXISTS into a join and miss its early exit when a later unique Type
-        // lookup is the innermost loop. The literal adds no parameter binding.
-        condition = condition.add(Expr::exists(exists).eq(Expr::Constant(true.into())));
+        condition = condition.add(owner_property_witness(input, key, owner, property)?);
     }
     Ok(condition)
 }
@@ -560,10 +581,7 @@ pub(super) fn apply_candidate(
         if !gated && Some(index) == property_candidate {
             continue;
         }
-        let mut exists = owner_query(input, QueryTable::Property, "fp", &OwnerRef::item("i"));
-        exists.cond_where(property_condition("fp", property, input.space(key))?);
-        // Apply the same scalar witness boundary to the selected filter.
-        let condition = Expr::exists(exists).eq(Expr::Constant(true.into()));
+        let condition = owner_property_witness(input, key, &OwnerRef::item("i"), property)?;
         if gated {
             gate = gate.add(condition);
         } else {
@@ -846,7 +864,9 @@ mod tests {
             select.build(PostgresQueryBuilder),
         ] {
             let gate = sql.find("CASE WHEN").unwrap();
-            let then = gate + sql[gate..].find(" THEN ").unwrap();
+            // Each owner witness now contains its own CASE. The outer gate's
+            // THEN is the one that starts the lazy residual predicate.
+            let then = gate + sql[gate..].find(" THEN (CASE WHEN").unwrap();
             let evidence = sql.find("FROM \"weft_item_edge\" AS \"re\"").unwrap();
             assert!(
                 then < evidence,
@@ -862,8 +882,12 @@ mod tests {
             assert!(sql[gate..then].contains("\"fp\".\"value_data\" >="));
             assert!(sql[gate..then].contains("\"fp\".\"value_data\" <"));
             assert_eq!(sql.matches(") = TRUE").count(), 4);
-            assert_eq!(sql.matches("THEN TRUE").count(), 2);
-            assert_eq!(sql.matches("ELSE FALSE").count(), 4);
+            assert_eq!(
+                sql[gate..then].matches("THEN TRUE ELSE FALSE END").count(),
+                2
+            );
+            assert_eq!(sql[then..].matches("THEN TRUE").count(), 2);
+            assert_eq!(sql.matches("ELSE FALSE").count(), 6);
             // Pre-gate binding count: scope 3, bounded drivers 38, candidate
             // scope 2, selected type/bounds 17, three satisfied markers 3,
             // relation evidence 8. CASE booleans must add no parameters.

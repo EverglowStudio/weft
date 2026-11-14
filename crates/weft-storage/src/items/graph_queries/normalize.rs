@@ -116,7 +116,9 @@ fn budget(query: &ItemQuery) -> ItemResult<()> {
                 }
                 ItemPredicate::Filter { filter } => leaf = Some(filter),
                 ItemPredicate::Ids { ids } => targets += ids.len(),
-                ItemPredicate::Title { .. } => scalars += 1,
+                ItemPredicate::Title { .. }
+                | ItemPredicate::FileHash { .. }
+                | ItemPredicate::PathLeaf { .. } => scalars += 1,
                 ItemPredicate::PropertyState { .. } => scalars += 1,
                 ItemPredicate::Scope { .. } => relations += 1,
                 ItemPredicate::ScopeEdge { predicate } => {
@@ -192,6 +194,30 @@ fn predicate(value: &mut ItemPredicate, has_edge: bool) -> ItemResult<()> {
         ItemPredicate::Title { value, prefix } => {
             if value.len() > MAX_ITEM_TITLE_BYTES
                 || value.contains('\0')
+                || (*prefix && value.is_empty())
+            {
+                return Err(ItemError::InvalidPage);
+            }
+        }
+        ItemPredicate::FileHash { value, prefix } => {
+            if value.is_empty()
+                || value.len() > 64
+                || (!*prefix && value.len() != 64)
+                || !value
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Err(ItemError::InvalidPage);
+            }
+        }
+        ItemPredicate::PathLeaf {
+            path: value_path,
+            value,
+            prefix,
+        } => {
+            path(value_path)?;
+            if value.len() > MAX_ITEM_PROPERTIES_BYTES
+                || value.contains(['\0', '/'])
                 || (*prefix && value.is_empty())
             {
                 return Err(ItemError::InvalidPage);

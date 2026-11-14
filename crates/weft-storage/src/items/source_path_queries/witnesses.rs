@@ -23,6 +23,66 @@ fn namespace_edge(
         .add(col("namespace_e0", "alive").eq(true))
 }
 
+/// A hash-only name has no selective Source fact. Its exact File candidates
+/// narrow Source IDs through the two reverse adjacencies before namespace and
+/// selection qualification. This never replaces the bound File predicate.
+fn file_hash_sources(
+    input: &QuerySource,
+    key: &ItemSpaceKey,
+    request: &ItemSourceChildrenRequest,
+    file_predicate: &ItemPredicate,
+    ordered: bool,
+) -> ItemResult<SelectStatement> {
+    let files = graph_queries::eligible_item_select(
+        input,
+        key,
+        &validate::predicate_query(file_predicate),
+    )?;
+    let mut owners = Query::select();
+    owners
+        .column((Alias::new("filename_source_edge"), Alias::new("parent_id")))
+        .from_subquery(files, Alias::new("filename_files"));
+    plan::join(
+        &mut owners,
+        input.table_as(QueryTable::Edge, "filename_file_edge"),
+        input
+            .scope(key, "filename_file_edge")
+            .add(col("filename_file_edge", "child_id").eq(col("filename_files", "item_id")))
+            .add(
+                col("filename_file_edge", "relation_id").eq(physical_keys::name_expr(
+                    input.space(key),
+                    &request.file_relation,
+                )),
+            )
+            .add(col("filename_file_edge", "alive").eq(true)),
+        ordered,
+    );
+    plan::join_item_ordered(
+        input,
+        &mut owners,
+        key,
+        "filename_path",
+        col("filename_file_edge", "parent_id"),
+        ordered,
+    );
+    plan::join(
+        &mut owners,
+        input.table_as(QueryTable::Edge, "filename_source_edge"),
+        input
+            .scope(key, "filename_source_edge")
+            .add(col("filename_source_edge", "child_id").eq(col("filename_path", "item_id")))
+            .add(
+                col("filename_source_edge", "relation_id").eq(physical_keys::name_expr(
+                    input.space(key),
+                    &request.path_relation,
+                )),
+            )
+            .add(col("filename_source_edge", "alive").eq(true)),
+        ordered,
+    );
+    Ok(owners)
+}
+
 /// A hash miss performs no selected-unit work. Otherwise the parents index
 /// starts with one namespace, then each Source is qualified in a correlated
 /// EXISTS. Every table still comes from the same current/retained QuerySource.
@@ -64,6 +124,43 @@ pub(super) fn sources(
                 .add(col(&source, "alive").eq(true)),
             ordered,
         );
+        plan::join(
+            &mut query,
+            input.table_as(QueryTable::Edge, "namespace_e0"),
+            namespace_edge(input, key, request, namespace)
+                .add(col("namespace_e0", "parent_id").eq(col(&source, "item_id"))),
+            ordered,
+        );
+    } else if let Some(ItemSourceChildIdentity::Files {
+        source_predicate,
+        file_predicate,
+    }) = &request.identity
+    {
+        let mut eligible = graph_queries::eligible_item_select(
+            input,
+            key,
+            &validate::predicate_query(source_predicate),
+        )?;
+        if graph_queries::predicates::has_file_hash(file_predicate) {
+            eligible.and_where(col("i", "item_id").in_subquery(file_hash_sources(
+                input,
+                key,
+                request,
+                file_predicate,
+                ordered,
+            )?));
+        }
+        query.from_subquery(eligible, Alias::new("source_matches"));
+        plan::join_item_ordered(
+            input,
+            &mut query,
+            key,
+            &source,
+            col("source_matches", "item_id"),
+            ordered,
+        );
+        // Source candidates seek this namespace's adjacency before the
+        // complete selection/Path/File witness is qualified downstream.
         plan::join(
             &mut query,
             input.table_as(QueryTable::Edge, "namespace_e0"),
@@ -157,6 +254,13 @@ pub(super) fn sources(
     bytes::prefix(&mut query, &prefix)?;
     let start = i32::try_from(prefix.len() + 1).map_err(|_| ItemError::Capacity)?;
     let tail = bytes::slice(col("path_value", "value_data"), Expr::val(start), None);
+    if matches!(
+        request.identity,
+        Some(ItemSourceChildIdentity::Files { .. })
+    ) {
+        let (_, separator) = bytes::component(tail.clone(), backend)?;
+        query.and_where(separator.eq(0_i32));
+    }
     if matches!(
         request.identity,
         Some(
@@ -336,6 +440,14 @@ fn follow_file(
         ordered,
     )?;
     query.and_where(col(&file, "kind").eq("file"));
+    if let Some(ItemSourceChildIdentity::Files { file_predicate, .. }) = &request.identity {
+        query.cond_where(graph_queries::date_item_predicate(
+            input,
+            file_predicate,
+            key,
+            &file,
+        )?);
+    }
     if let Some(ItemSourceChildIdentity::File { identity }) = &request.identity {
         query
             .and_where(col(&path, "item_id").eq(physical_keys::uuid_bytes(&identity.path_id)?))

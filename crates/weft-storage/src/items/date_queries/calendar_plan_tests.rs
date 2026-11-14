@@ -16,6 +16,886 @@ const BOUNDS: [&str; 4] = ["lo_instant", "hi_instant", "lo_civil", "hi_civil"];
 // Adjacent integers above f64's exact range must remain native i64 values.
 const WIDE: i64 = 9_007_199_254_740_993;
 
+// Seek keeps the general builders as its independent semantic oracle. Check
+// SQLite storage classes too: decoding alone can hide a floating-point roundtrip.
+async fn extent_signature(
+    tx: &DatabaseTransaction,
+    extent: SelectStatement,
+) -> ([Option<i64>; 4], bool) {
+    let mut select = Query::select();
+    select
+        .from_subquery(extent, Alias::new("bounds"))
+        .expr(col("bounds", "has_unknown"));
+    for name in BOUNDS {
+        select.expr(col("bounds", name)).expr_as(
+            Func::cust(Alias::new("typeof")).arg(col("bounds", name)),
+            Alias::new(format!("type_{name}")),
+        );
+    }
+    let rows = tx.query_all(&select).await.unwrap();
+    assert_eq!(rows.len(), 1, "empty extent must still produce one row");
+    let bounds = BOUNDS.map(|name| {
+        let value: Option<i64> = rows[0].try_get("", name).unwrap();
+        let storage: String = rows[0].try_get("", &format!("type_{name}")).unwrap();
+        assert_eq!(storage, if value.is_some() { "integer" } else { "null" });
+        value
+    });
+    (bounds, rows[0].try_get("", "has_unknown").unwrap())
+}
+
+fn assert_seek_bindings(select: &SelectStatement) {
+    for backend in [DbBackend::Sqlite, DbBackend::Postgres] {
+        graph_queries::require_bindings(backend, select).unwrap();
+    }
+}
+
+async fn seek_extent_parity(
+    tx: &DatabaseTransaction,
+    plan: &selection::Selection,
+) -> ([Option<i64>; 4], bool) {
+    let seek = seek::extent(plan).unwrap().expect("supported seek extent");
+    assert_seek_bindings(&seek);
+    let actual = extent_signature(tx, seek).await;
+    assert_eq!(actual, extent_signature(tx, sql::extent(plan)).await);
+    actual
+}
+
+async fn group_days(tx: &DatabaseTransaction, select: SelectStatement) -> Vec<i64> {
+    tx.query_all(&select)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.try_get("", "bucket_day").unwrap())
+        .collect()
+}
+
+async fn seek_group_parity(
+    tx: &DatabaseTransaction,
+    plan: &selection::Selection,
+    buckets: &[calendar::Bucket],
+    direction: ItemSortDirection,
+    limit: usize,
+) -> Vec<i64> {
+    let seek = seek::groups(plan, buckets, direction, limit)
+        .unwrap()
+        .expect("supported seek groups");
+    assert_seek_bindings(&seek);
+    let actual = group_days(tx, seek).await;
+    assert_eq!(
+        actual,
+        group_days(tx, sql::groups(plan, buckets, direction, limit).unwrap()).await
+    );
+    actual
+}
+
+#[tokio::test]
+async fn seek_five_fields_preserve_priority_family_nulls_and_exact_i64_extents() {
+    let (store, key) = fixture().await;
+    store
+        .item_mutate(
+            &key,
+            "seek-integers",
+            None,
+            &[
+                create("absent", &["seek-undated"], json!({})),
+                create(
+                    "null",
+                    &["seek-undated"],
+                    json!({"first_import": {"ms": null, "day": null}}),
+                ),
+                create(
+                    "min",
+                    &["seek-i64"],
+                    json!({"first_import": {"ms": i64::MIN, "day": 0}}),
+                ),
+                create(
+                    "max",
+                    &["seek-i64"],
+                    json!({"first_import": {"ms": i64::MAX, "day": 1}}),
+                ),
+                create(
+                    "adjacent-low",
+                    &["seek-adjacent"],
+                    json!({"first_import": {"ms": -WIDE - 1}}),
+                ),
+                create(
+                    "adjacent-high",
+                    &["seek-adjacent"],
+                    json!({"first_import": {"ms": WIDE + 1}}),
+                ),
+            ],
+        )
+        .await
+        .unwrap();
+    let tx = store.item_query_snapshot().await.unwrap();
+    let input = QuerySource::resolve(&tx, &key, &ItemReadPoint::Current)
+        .await
+        .unwrap();
+    for reduce in [
+        DateSourceReduce::Earliest,
+        DateSourceReduce::Latest,
+        DateSourceReduce::AnyInRange,
+    ] {
+        for (kind, expected, unknown) in [
+            ("empty", [None; 4], false),
+            ("undated", [None; 4], true),
+            ("seek-undated", [None; 4], true),
+            ("instant", [Some(-WIDE), Some(WIDE), None, None], false),
+            ("civil", [None, None, Some(-2), Some(0)], false),
+            ("work", [Some(-WIDE), Some(WIDE), Some(-2), Some(0)], true),
+            (
+                "seek-i64",
+                [Some(i64::MIN), Some(i64::MAX), None, None],
+                false,
+            ),
+            (
+                "seek-adjacent",
+                [Some(-WIDE - 1), Some(WIDE + 1), None, None],
+                false,
+            ),
+        ] {
+            let mut value = query(kind);
+            value.reduce = reduce;
+            let mut plan = selection::Selection::new(&input, &key, &value).unwrap();
+            plan.set_calendar_filter(&DateMemberFilter::All).unwrap();
+            plan.admit(&tx, &key, &input).await.unwrap();
+            assert_eq!(
+                seek_extent_parity(&tx, &plan).await,
+                (expected, unknown),
+                "{kind}: {reduce:?}"
+            );
+        }
+    }
+    tx.rollback().await.unwrap();
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn seek_mixed_three_related_two_unit_fields_match_general_and_use_time_order() {
+    let (store, key) = related_fixture().await;
+    let tx = store.item_query_snapshot().await.unwrap();
+    let input = QuerySource::resolve(&tx, &key, &ItemReadPoint::Current)
+        .await
+        .unwrap();
+    // Retain the real supplied-unit shape, opting in via the normalized setter.
+    let mut plan = related_calendar_plan(&input, &key).clone();
+    plan.set_calendar_filter(&DateMemberFilter::All).unwrap();
+    plan.admit(&tx, &key, &input).await.unwrap();
+    assert_eq!(
+        seek_extent_parity(&tx, &plan).await,
+        (
+            [
+                Some(millis("2023-01-01T00:00Z")),
+                Some(millis("2026-05-06T00:00Z")),
+                Some(day("2024-02-03")),
+                Some(day("2027-06-07"))
+            ],
+            true
+        )
+    );
+    let buckets: Vec<_> = (2023..=2027)
+        .map(|year| plan.calendar.bucket(DateGroupKey::Year { year }).unwrap())
+        .collect();
+    for direction in [ItemSortDirection::Asc, ItemSortDirection::Desc] {
+        for limit in [1, 8] {
+            let mut expected: Vec<_> = buckets.iter().map(|bucket| bucket.start_day).collect();
+            if direction == ItemSortDirection::Desc {
+                expected.reverse();
+            }
+            expected.truncate(limit + 1);
+            assert_eq!(
+                seek_group_parity(&tx, &plan, &buckets, direction, limit).await,
+                expected
+            );
+        }
+    }
+    for select in [
+        seek::extent(&plan).unwrap().unwrap(),
+        seek::groups(&plan, &buckets[..1], ItemSortDirection::Asc, 1)
+            .unwrap()
+            .unwrap(),
+    ] {
+        let details = explain(&tx, &select).await.unwrap();
+        let candidates: Vec<_> = details
+            .iter()
+            .filter(|line| {
+                line.starts_with("SEARCH seek_time ") || line.starts_with("SCAN seek_time ")
+            })
+            .collect();
+        assert!(!candidates.is_empty(), "{details:#?}");
+        for candidate in candidates {
+            assert!(candidate.contains("weft_item_time_order"), "{candidate}");
+            for key in ["space_id=?", "owner_kind=?", "path_id=?"] {
+                assert!(candidate.contains(key), "missing {key}: {candidate}");
+            }
+        }
+    }
+    tx.rollback().await.unwrap();
+    store.close().await.unwrap();
+}
+
+fn seek_related_source(owner: DateSourceOwner) -> DateSourceSelector {
+    DateSourceSelector::Related {
+        steps: vec![DateRelationStep {
+            relation: "artifact".into(),
+            direction: ItemRelationDirection::Outgoing,
+            edge_predicate: ItemEdgePredicate::default(),
+            target_predicate: ItemPredicate::default(),
+        }],
+        owner,
+    }
+}
+
+#[tokio::test]
+async fn seek_related_target_and_edge_ties_reduce_before_calendar_membership() {
+    let (store, key) = fixture().await;
+    let january = millis("2024-01-02T00:00Z");
+    let february = millis("2024-02-03T00:00Z");
+    let mut seed = vec![create(
+        "seek-related",
+        &["seek-related"],
+        json!({"first_import": {"ms": -WIDE}}),
+    )];
+    for (name, time) in [("tie-a", january), ("tie-b", january), ("later", february)] {
+        seed.push(create(name, &["artifact"], json!({"first_import": {"ms": time, "day": day("1800-01-01")}, "published": {"ms": -WIDE}})));
+        let mut link = artifact_link("seek-related", name);
+        if let ItemMutation::Link { properties, .. } = &mut link {
+            *properties = serde_json::from_value(json!({"first_import": {"ms": time + 86_400_000, "day": day("1800-01-01")}, "published": {"ms": -WIDE}})).unwrap();
+        }
+        seed.push(link);
+    }
+    store
+        .item_mutate(&key, "seek-related", None, &seed)
+        .await
+        .unwrap();
+    let tx = store.item_query_snapshot().await.unwrap();
+    let input = QuerySource::resolve(&tx, &key, &ItemReadPoint::Current)
+        .await
+        .unwrap();
+    for owner in [DateSourceOwner::Target, DateSourceOwner::Edge] {
+        let offset = if owner == DateSourceOwner::Edge {
+            86_400_000
+        } else {
+            0
+        };
+        for reduce in [
+            DateSourceReduce::Earliest,
+            DateSourceReduce::Latest,
+            DateSourceReduce::AnyInRange,
+        ] {
+            let mut value = query("seek-related");
+            value.reduce = reduce;
+            for field in &mut value.fields {
+                field.source = seek_related_source(owner);
+            }
+            let mut plan = selection::Selection::new(&input, &key, &value).unwrap();
+            plan.set_calendar_filter(&DateMemberFilter::All).unwrap();
+            plan.admit(&tx, &key, &input).await.unwrap();
+            let lo = if reduce == DateSourceReduce::Latest {
+                february
+            } else {
+                january
+            } + offset;
+            let hi = if reduce == DateSourceReduce::Earliest {
+                january
+            } else {
+                february
+            } + offset;
+            assert_eq!(
+                seek_extent_parity(&tx, &plan).await,
+                ([Some(lo), Some(hi), None, None], false),
+                "{owner:?}: {reduce:?}"
+            );
+            let buckets: Vec<_> = [1, 2]
+                .map(|month| {
+                    plan.calendar
+                        .bucket(DateGroupKey::Month { year: 2024, month })
+                        .unwrap()
+                })
+                .into();
+            let expected: Vec<_> = buckets
+                .iter()
+                .enumerate()
+                .filter(|(n, _)| {
+                    reduce == DateSourceReduce::AnyInRange
+                        || *n == usize::from(reduce == DateSourceReduce::Latest)
+                })
+                .map(|(_, bucket)| bucket.start_day)
+                .collect();
+            assert_eq!(
+                seek_group_parity(&tx, &plan, &buckets, ItemSortDirection::Asc, 4).await,
+                expected
+            );
+            // Membership admits units, not individual dates. AnyInRange keeps
+            // February too once a January date has admitted this unit.
+            plan.set_calendar_filter(&DateMemberFilter::Group {
+                key: DateGroupKey::Month {
+                    year: 2024,
+                    month: 1,
+                },
+            })
+            .unwrap();
+            let admitted = reduce != DateSourceReduce::Latest;
+            assert_eq!(
+                seek_extent_parity(&tx, &plan).await,
+                if admitted {
+                    ([Some(lo), Some(hi), None, None], false)
+                } else {
+                    ([None; 4], false)
+                }
+            );
+            assert_eq!(
+                seek_group_parity(&tx, &plan, &buckets, ItemSortDirection::Asc, 4).await,
+                if admitted { expected } else { vec![] }
+            );
+        }
+    }
+    tx.rollback().await.unwrap();
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn seek_mixed_direction_two_hop_sources_match_general_target_and_terminal_edge() {
+    let (store, key) = fixture().await;
+    let target_time = millis("2024-01-02T00:00Z");
+    let edge_time = millis("2025-02-03T00:00Z");
+    let mut forward = artifact_link("chain-work", "chain-middle");
+    let mut incoming = artifact_link("chain-target", "chain-middle");
+    for (link, time) in [
+        (&mut forward, millis("1900-01-01T00:00Z")),
+        (&mut incoming, edge_time),
+    ] {
+        if let ItemMutation::Link { properties, .. } = link {
+            *properties = serde_json::from_value(json!({"first_import": {"ms": time}})).unwrap();
+        }
+    }
+    store
+        .item_mutate(
+            &key,
+            "seek-chain",
+            None,
+            &[
+                create("chain-work", &["seek-chain"], json!({})),
+                create(
+                    "chain-middle",
+                    &["artifact"],
+                    json!({"first_import": {"ms": millis("1850-01-01T00:00Z")}}),
+                ),
+                create(
+                    "chain-target",
+                    &["terminal"],
+                    json!({"first_import": {"ms": target_time}}),
+                ),
+                forward,
+                incoming,
+            ],
+        )
+        .await
+        .unwrap();
+    let tx = store.item_query_snapshot().await.unwrap();
+    let input = QuerySource::resolve(&tx, &key, &ItemReadPoint::Current)
+        .await
+        .unwrap();
+    for (owner, expected, year) in [
+        (DateSourceOwner::Target, target_time, 2024),
+        (DateSourceOwner::Edge, edge_time, 2025),
+    ] {
+        let mut value = query("seek-chain");
+        value.fields.truncate(1);
+        value.fields[0].source = DateSourceSelector::Related {
+            steps: [
+                (ItemRelationDirection::Outgoing, "artifact"),
+                (ItemRelationDirection::Incoming, "terminal"),
+            ]
+            .map(|(direction, kind)| DateRelationStep {
+                relation: "artifact".into(),
+                direction,
+                edge_predicate: ItemEdgePredicate::default(),
+                target_predicate: ItemFilter {
+                    types: vec![kind.into()],
+                    properties: vec![],
+                }
+                .into(),
+            })
+            .into(),
+            owner,
+        };
+        let mut plan = selection::Selection::new(&input, &key, &value).unwrap();
+        plan.set_calendar_filter(&DateMemberFilter::All).unwrap();
+        plan.admit(&tx, &key, &input).await.unwrap();
+        assert_eq!(
+            seek_extent_parity(&tx, &plan).await,
+            ([Some(expected), Some(expected), None, None], false),
+            "{owner:?}"
+        );
+        let buckets: Vec<_> = [2024, 2025]
+            .map(|year| plan.calendar.bucket(DateGroupKey::Year { year }).unwrap())
+            .into();
+        assert_eq!(
+            seek_group_parity(&tx, &plan, &buckets, ItemSortDirection::Asc, 2).await,
+            vec![day(&format!("{year}-01-01"))],
+            "{owner:?}"
+        );
+    }
+    tx.rollback().await.unwrap();
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn seek_higher_path_pruning_requires_the_same_owner_and_normalized_source() {
+    let (store, key) = fixture().await;
+    let selected = millis("2024-01-02T00:00Z");
+    store
+        .item_mutate(
+            &key,
+            "seek-pruning",
+            None,
+            &[
+                create("source-work", &["seek-source"], json!({})),
+                create(
+                    "source-target",
+                    &["artifact"],
+                    json!({"first_import": {"ms": -WIDE}, "published": {"ms": selected}}),
+                ),
+                artifact_link("source-work", "source-target"),
+                create("owner-work", &["seek-owner"], json!({})),
+                create(
+                    "priority-owner",
+                    &["artifact"],
+                    json!({"first_import": {"ms": selected}}),
+                ),
+                create(
+                    "fallback-owner",
+                    &["artifact"],
+                    json!({"published": {"ms": millis("2025-01-01T00:00Z")}}),
+                ),
+                artifact_link("owner-work", "priority-owner"),
+                artifact_link("owner-work", "fallback-owner"),
+            ],
+        )
+        .await
+        .unwrap();
+    let tx = store.item_query_snapshot().await.unwrap();
+    let input = QuerySource::resolve(&tx, &key, &ItemReadPoint::Current)
+        .await
+        .unwrap();
+    let mut restricted = seek_related_source(DateSourceOwner::Target);
+    if let DateSourceSelector::Related { steps, .. } = &mut restricted {
+        steps[0].target_predicate = ItemFilter {
+            types: vec!["chosen".into()],
+            properties: vec![],
+        }
+        .into();
+    }
+    for source in [
+        DateSourceSelector::Unit,
+        seek_related_source(DateSourceOwner::Edge),
+        restricted,
+    ] {
+        let mut value = query("seek-source");
+        value.fields = vec![value.fields[0].clone(), value.fields[3].clone()];
+        value.fields[0].source = source;
+        value.fields[1].source = seek_related_source(DateSourceOwner::Target);
+        let mut plan = selection::Selection::new(&input, &key, &value).unwrap();
+        plan.set_calendar_filter(&DateMemberFilter::All).unwrap();
+        plan.admit(&tx, &key, &input).await.unwrap();
+        assert_eq!(
+            seek_extent_parity(&tx, &plan).await,
+            ([Some(selected), Some(selected), None, None], false)
+        );
+        let buckets = [plan
+            .calendar
+            .bucket(DateGroupKey::Year { year: 2024 })
+            .unwrap()];
+        assert_eq!(
+            seek_group_parity(&tx, &plan, &buckets, ItemSortDirection::Asc, 1).await,
+            vec![buckets[0].start_day]
+        );
+    }
+    // A higher priority on another owner defeats the lower candidate only
+    // after proving the complete unit's dates, not by inspecting that raw owner.
+    let mut value = query("seek-owner");
+    for field in &mut value.fields {
+        field.source = seek_related_source(DateSourceOwner::Target);
+    }
+    for reduce in [
+        DateSourceReduce::Earliest,
+        DateSourceReduce::Latest,
+        DateSourceReduce::AnyInRange,
+    ] {
+        value.reduce = reduce;
+        let mut plan = selection::Selection::new(&input, &key, &value).unwrap();
+        plan.set_calendar_filter(&DateMemberFilter::All).unwrap();
+        plan.admit(&tx, &key, &input).await.unwrap();
+        assert_eq!(
+            seek_extent_parity(&tx, &plan).await,
+            ([Some(selected), Some(selected), None, None], false)
+        );
+        let buckets: Vec<_> = [2024, 2025]
+            .map(|year| plan.calendar.bucket(DateGroupKey::Year { year }).unwrap())
+            .into();
+        assert_eq!(
+            seek_group_parity(&tx, &plan, &buckets, ItemSortDirection::Asc, 2).await,
+            vec![buckets[0].start_day]
+        );
+    }
+    tx.rollback().await.unwrap();
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn seek_constraints_and_calendar_year_month_filters_match_general() {
+    let (store, key) = fixture().await;
+    let tx = store.item_query_snapshot().await.unwrap();
+    let input = QuerySource::resolve(&tx, &key, &ItemReadPoint::Current)
+        .await
+        .unwrap();
+    let mut value = query("work");
+    value.constraints.push(DateConstraint {
+        field: DateField {
+            name: "admission".into(),
+            source: DateSourceSelector::Unit,
+            instant_path: None,
+            civil_path: Some(vec!["first_import".into(), "admit".into()]),
+        },
+        reduce: DateSourceReduce::Earliest,
+        filter: DateMemberFilter::CivilRange {
+            start_day: 0,
+            end_day: 1,
+        },
+    });
+    for (filter, bounds, unknown, expected_days) in [
+        (
+            DateMemberFilter::CalendarRange {
+                start_day: Some(-1),
+                end_day: Some(1),
+            },
+            [Some(-1), Some(42), Some(0), Some(0)],
+            false,
+            vec![-1, 0],
+        ),
+        (
+            DateMemberFilter::Group {
+                key: DateGroupKey::Year { year: 1969 },
+            },
+            [Some(-1), Some(-1), Some(-2), Some(-2)],
+            false,
+            vec![-2, -1],
+        ),
+        (
+            DateMemberFilter::Group {
+                key: DateGroupKey::Year { year: 1970 },
+            },
+            [Some(42), Some(42), Some(0), Some(0)],
+            false,
+            vec![0],
+        ),
+        (
+            DateMemberFilter::Group {
+                key: DateGroupKey::Month {
+                    year: 1970,
+                    month: 1,
+                },
+            },
+            [Some(42), Some(42), Some(0), Some(0)],
+            false,
+            vec![0],
+        ),
+        (
+            DateMemberFilter::CivilRange {
+                start_day: -2,
+                end_day: 1,
+            },
+            [None, None, Some(-2), Some(0)],
+            false,
+            vec![-2, 0],
+        ),
+        (
+            DateMemberFilter::Group {
+                key: DateGroupKey::Day {
+                    year: 1969,
+                    month: 12,
+                    day: 31,
+                },
+            },
+            [Some(-1), Some(-1), None, None],
+            false,
+            vec![-1],
+        ),
+        (
+            DateMemberFilter::InstantRange {
+                start_ms: -1,
+                end_ms: 43,
+            },
+            [Some(-1), Some(42), None, None],
+            false,
+            vec![-1, 0],
+        ),
+        (
+            DateMemberFilter::Group {
+                key: DateGroupKey::Unknown,
+            },
+            [None; 4],
+            true,
+            vec![],
+        ),
+    ] {
+        let mut plan = selection::Selection::new(&input, &key, &value).unwrap();
+        plan.set_calendar_filter(&filter).unwrap();
+        plan.admit(&tx, &key, &input).await.unwrap();
+        assert_eq!(
+            seek_extent_parity(&tx, &plan).await,
+            (bounds, unknown),
+            "{filter:?}"
+        );
+        let buckets: Vec<_> = [-2, -1, 0, 31]
+            .into_iter()
+            .map(|day| {
+                plan.calendar
+                    .bucket(calendar::key_at(day, DateGranularity::Day).unwrap())
+                    .unwrap()
+            })
+            .collect();
+        for direction in [ItemSortDirection::Asc, ItemSortDirection::Desc] {
+            let mut expected = expected_days.clone();
+            if direction == ItemSortDirection::Desc {
+                expected.reverse();
+            }
+            expected.truncate(2); // limit + the lookahead row
+            assert_eq!(
+                seek_group_parity(&tx, &plan, &buckets, direction, 1).await,
+                expected,
+                "{filter:?}"
+            );
+        }
+    }
+    tx.rollback().await.unwrap();
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn seek_supplied_units_remain_the_membership_authority() {
+    let (store, key) = fixture().await;
+    let tx = store.item_query_snapshot().await.unwrap();
+    let input = QuerySource::resolve(&tx, &key, &ItemReadPoint::Current)
+        .await
+        .unwrap();
+    let mut plan = selection::Selection::new(&input, &key, &query("work")).unwrap();
+    let units = Query::select()
+        .expr_as(col("i", "item_id"), Alias::new("unit_id"))
+        .expr_as(col("i", "local_id"), Alias::new("unit_key"))
+        .from(input.table_as(QueryTable::Item, "i"))
+        .cond_where(input.scope(&key, "i"))
+        .and_where(col("i", "alive").eq(true))
+        .and_where(col("i", "title").eq("published"))
+        .to_owned();
+    plan.use_units(&input, &key, units, None).unwrap();
+    plan.set_calendar_filter(&DateMemberFilter::All).unwrap();
+    plan.admit(&tx, &key, &input).await.unwrap();
+    assert_eq!(
+        seek_extent_parity(&tx, &plan).await,
+        ([None, None, Some(0), Some(0)], false)
+    );
+    let buckets: Vec<_> = [1969, 1970]
+        .map(|year| plan.calendar.bucket(DateGroupKey::Year { year }).unwrap())
+        .into();
+    assert_eq!(
+        seek_group_parity(&tx, &plan, &buckets, ItemSortDirection::Asc, 1).await,
+        vec![buckets[1].start_day]
+    );
+    tx.rollback().await.unwrap();
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn seek_retained_extents_and_groups_survive_date_changes_and_owner_deletion() {
+    let (store, key) = fixture().await;
+    let made = store
+        .item_mutate(
+            &key,
+            "seek-retained-seed",
+            None,
+            &[
+                create(
+                    "deleted",
+                    &["seek-retained"],
+                    json!({"first_import": {"day": -1}}),
+                ),
+                create(
+                    "changed",
+                    &["seek-retained"],
+                    json!({"first_import": {"day": 0}}),
+                ),
+                create(
+                    "unchanged",
+                    &["seek-retained"],
+                    json!({"first_import": {"day": 10}}),
+                ),
+                create("unknown", &["seek-retained"], json!({})),
+            ],
+        )
+        .await
+        .unwrap();
+    let retained = store
+        .item_retain_current(&key, "seek-retained")
+        .await
+        .unwrap();
+    store
+        .item_mutate(
+            &key,
+            "seek-retained-change",
+            None,
+            &[
+                ItemMutation::Delete {
+                    item: ItemRef::Id(made.created_items["deleted"].clone()),
+                },
+                ItemMutation::SetProperty {
+                    item: ItemRef::Id(made.created_items["changed"].clone()),
+                    key: "first_import".into(),
+                    value: Some(json!({"day": 32})),
+                },
+                ItemMutation::SetProperty {
+                    item: ItemRef::Id(made.created_items["unknown"].clone()),
+                    key: "first_import".into(),
+                    value: Some(json!({"day": 1})),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let tx = store.item_query_snapshot().await.unwrap();
+    for (point, expected, unknown, days) in [
+        (
+            ItemReadPoint::Retained(retained.clone()),
+            [None, None, Some(-1), Some(10)],
+            true,
+            vec![-1, 0, 10],
+        ),
+        (
+            ItemReadPoint::Current,
+            [None, None, Some(1), Some(32)],
+            false,
+            vec![1, 10, 32],
+        ),
+    ] {
+        let input = QuerySource::resolve(&tx, &key, &point).await.unwrap();
+        assert_eq!(
+            input.uses_history(),
+            matches!(point, ItemReadPoint::Retained(_))
+        );
+        let mut plan = selection::Selection::new(&input, &key, &query("seek-retained")).unwrap();
+        plan.set_calendar_filter(&DateMemberFilter::All).unwrap();
+        plan.admit(&tx, &key, &input).await.unwrap();
+        assert_eq!(seek_extent_parity(&tx, &plan).await, (expected, unknown));
+        let buckets: Vec<_> = [-1, 0, 1, 10, 32]
+            .into_iter()
+            .map(|day| {
+                plan.calendar
+                    .bucket(calendar::key_at(day, DateGranularity::Day).unwrap())
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(
+            seek_group_parity(&tx, &plan, &buckets, ItemSortDirection::Asc, 8).await,
+            days
+        );
+    }
+    tx.rollback().await.unwrap();
+    store.item_release_retained(&retained).await.unwrap();
+    store.close().await.unwrap();
+}
+
+#[test]
+fn seek_budget_overflow_returns_none_while_general_builders_remain_valid() {
+    let input = QuerySource::current();
+    let key = ItemSpaceKey {
+        app_id: "seek-budget".into(),
+        workspace_id: "pure-builder".into(),
+    };
+    let mut value = query("work");
+    value.fields = (0..8)
+        .map(|index| {
+            let mut field = value.fields[0].clone();
+            field.name = format!("field-{index}");
+            let mut source = seek_related_source(DateSourceOwner::Target);
+            if let DateSourceSelector::Related { steps, .. } = &mut source {
+                steps[0].relation = format!("source-{index}");
+            }
+            field.source = source;
+            field
+        })
+        .collect();
+    let mut plan = selection::Selection::new(&input, &key, &value).unwrap();
+    plan.set_calendar_filter(&DateMemberFilter::All).unwrap();
+    let buckets = [plan
+        .calendar
+        .bucket(DateGroupKey::Year { year: 2024 })
+        .unwrap()];
+    for select in [
+        sql::extent(&plan),
+        sql::groups(&plan, &buckets, ItemSortDirection::Asc, 1).unwrap(),
+    ] {
+        assert_seek_bindings(&select);
+    }
+    assert!(seek::extent(&plan).unwrap().is_none());
+    assert!(
+        seek::groups(&plan, &buckets, ItemSortDirection::Asc, 1)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn seek_assertion_units_return_none_for_general_calendar_fallback() {
+    let input = QuerySource::current();
+    let key = ItemSpaceKey {
+        app_id: "seek-unsupported".into(),
+        workspace_id: "pure-builder".into(),
+    };
+    let mut value = query("work");
+    value.fields.truncate(1);
+    value.fields[0].source = DateSourceSelector::AssertionOwner {
+        owner: AssertionOwner::TerminalTargetItem,
+    };
+    let request = ItemAssertionDates {
+        fields: value.fields,
+        reduce: value.reduce,
+        constraints: vec![],
+        group_tz: value.group_tz,
+        filter: DateMemberFilter::All,
+    };
+    let DateSourceSelector::Related { steps, .. } = seek_related_source(DateSourceOwner::Target)
+    else {
+        unreachable!()
+    };
+    let units = Query::select()
+        .columns(["unit_id", "assertion_edge_id", "assertion_target_id"].map(Alias::new))
+        .from(Alias::new("supplied_assertions"))
+        .to_owned();
+    let mut plan = selection::Selection::assertions(
+        &input,
+        &key,
+        &request,
+        units,
+        UnitKey::Assertion { steps },
+        vec![],
+    )
+    .unwrap();
+    plan.set_calendar_filter(&request.filter).unwrap();
+    let buckets = [plan
+        .calendar
+        .bucket(DateGroupKey::Year { year: 2024 })
+        .unwrap()];
+    assert!(seek::extent(&plan).unwrap().is_none());
+    assert!(
+        seek::groups(&plan, &buckets, ItemSortDirection::Asc, 1)
+            .unwrap()
+            .is_none()
+    );
+    assert_seek_bindings(&sql::extent(&plan));
+    assert_seek_bindings(&sql::groups(&plan, &buckets, ItemSortDirection::Asc, 1).unwrap());
+}
+
 fn query(kind: &str) -> DateQuery {
     DateQuery {
         query: ItemQuery {
@@ -769,4 +1649,858 @@ async fn related_calendar_preserves_fallback_earliest_drill_and_unknown_tail() {
         }
     }
     store.close().await.unwrap();
+}
+
+mod incremental_members {
+    use super::*;
+
+    fn day_filter() -> DateMemberFilter {
+        DateMemberFilter::Group {
+            key: DateGroupKey::Day {
+                year: 2024,
+                month: 8,
+                day: 9,
+            },
+        }
+    }
+
+    fn selection() -> DateQuery {
+        let mut value = related_query();
+        value.constraints.push(DateConstraint {
+            field: DateField {
+                name: "admission".into(),
+                source: DateSourceSelector::Unit,
+                instant_path: None,
+                civil_path: Some(vec!["first_import".into(), "admit".into()]),
+            },
+            reduce: DateSourceReduce::Earliest,
+            filter: DateMemberFilter::CivilRange {
+                start_day: 0,
+                end_day: 1,
+            },
+        });
+        value
+    }
+
+    fn request() -> DateMemberRequest {
+        DateMemberRequest {
+            selection: selection(),
+            filter: day_filter(),
+            order: vec![ItemQueryOrder::Title {
+                direction: ItemSortDirection::Asc,
+            }],
+            after: String::new(),
+            limit: 32,
+        }
+    }
+
+    fn item_request(request: &DateMemberRequest) -> ItemSelectionMemberRequest {
+        ItemSelectionMemberRequest {
+            scope: ItemSelectionScope {
+                selection: ItemSelection::Dated {
+                    selection: request.selection.clone(),
+                    filter: request.filter.clone(),
+                },
+                groups: vec![],
+                unit_predicate: ItemPredicate::default(),
+                generation: "incremental-members".into(),
+            },
+            order: request.order.clone(),
+            after: String::new(),
+            limit: request.limit,
+        }
+    }
+
+    async fn fixture() -> (Store, ItemSpaceKey) {
+        let (store, key) = related_fixture().await;
+        let mut seed = Vec::new();
+        for index in 0..40 {
+            let name = format!("page-{index:02}");
+            let target = format!("page-artifact-{index:02}");
+            let field = index % FIELDS.len();
+            let date = if index % 2 == 0 {
+                // Instant wins over the competing civil family in the same field.
+                json!({"ms": millis("2024-08-08T16:00Z"), "day": day("1800-01-01")})
+            } else {
+                json!({"ms": "invalid", "day": day("2024-08-09")})
+            };
+            let mut unit = json!({"first_import": {"admit": 0}});
+            let mut artifact = json!({});
+            if field < 3 {
+                artifact[FIELDS[field]] = date;
+                // A lower-priority Unit date must not change the chosen field.
+                unit["published"] = json!({"day": day("1800-01-01")});
+            } else {
+                unit[FIELDS[field]] = date;
+            }
+            seed.push(create(&name, &["calendar-work"], unit));
+            seed.push(create(&target, &["artifact"], artifact));
+            seed.push(artifact_link(&name, &target));
+        }
+        seed.extend([
+            create("00-priority", &["calendar-work"], json!({"first_import": {"admit": 0}, "published": {"day": day("2024-08-09")}})),
+            create("01-reduction", &["calendar-work"], json!({"first_import": {"admit": 0}})),
+            create("02-constraint", &["calendar-work"], json!({"first_import": {"admit": 1}, "published": {"day": day("2024-08-09")}})),
+            create("03-unknown", &["calendar-work"], json!({"first_import": {"admit": 0, "ms": 0}, "published": {"ms": "12", "day": null}})),
+            create("priority-date", &["artifact"], json!({"first_import": {"day": day("2024-08-08")}})),
+            create("reduction-early", &["artifact"], json!({"first_import": {"day": day("2024-08-08")}})),
+            create("reduction-late", &["artifact"], json!({"first_import": {"day": day("2024-08-09")}})),
+            artifact_link("00-priority", "priority-date"),
+            artifact_link("01-reduction", "reduction-early"),
+            artifact_link("01-reduction", "reduction-late"),
+        ]);
+        store
+            .item_mutate(&key, "member-pages", None, &seed)
+            .await
+            .unwrap();
+        (store, key)
+    }
+
+    async fn ids(tx: &DatabaseTransaction, select: SelectStatement) -> Vec<String> {
+        let mut ids: Vec<String> = tx
+            .query_all(&select)
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| physical_keys::uuid_result(row, "", "unit_id").unwrap())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    async fn plan_parity(
+        store: &Store,
+        key: &ItemSpaceKey,
+        request: &DateMemberRequest,
+    ) -> Vec<String> {
+        let tx = store.item_query_snapshot().await.unwrap();
+        let input = QuerySource::resolve(&tx, key, &ItemReadPoint::Current)
+            .await
+            .unwrap();
+        let date = DateUnitPlan::new(&input, key, &request.selection, &request.filter).unwrap();
+        date.admit(&tx, &input).await.unwrap();
+        let selected = date.select();
+        assert_seek_bindings(&selected);
+        for sql in [
+            selected.to_string(SqliteQueryBuilder),
+            selected.to_string(PostgresQueryBuilder),
+        ] {
+            assert!(
+                !sql.contains("\"date_selected\""),
+                "global date rank: {sql}"
+            );
+            if matches!(
+                &request.filter,
+                DateMemberFilter::Group {
+                    key: DateGroupKey::Day { .. }
+                } | DateMemberFilter::CalendarRange { .. }
+            ) {
+                assert!(
+                    sql.contains("\"date_seek_paths\""),
+                    "binding budget must retain the mixed-source range driver: {sql}"
+                );
+            }
+        }
+        let expected = ids(
+            &tx,
+            date.plan
+                .finish(sql::member_ids(&date.plan, &request.filter).unwrap()),
+        )
+        .await;
+        assert_eq!(ids(&tx, selected).await, expected);
+        tx.rollback().await.unwrap();
+        expected
+    }
+
+    #[tokio::test]
+    async fn mixed_five_field_members_page_after_admission_and_match_general_ids() {
+        let (store, key) = fixture().await;
+        let mut direct = request();
+        let expected = plan_parity(&store, &key, &direct).await;
+        assert_eq!(expected.len(), 40);
+        let mut generic = item_request(&direct);
+        let mut actual = Vec::new();
+        for (start, count, more) in [(0, 32, true), (32, 8, false)] {
+            let page = store.item_date_members(&key, &direct).await.unwrap();
+            let items = store.item_selection_members(&key, &generic).await.unwrap();
+            assert_eq!(page.entries.len(), count);
+            assert_eq!(page.has_more, more);
+            assert_eq!(items.has_more, more);
+            assert_eq!(
+                items.entries,
+                page.entries
+                    .iter()
+                    .map(|entry| entry.item.clone())
+                    .collect::<Vec<_>>()
+            );
+            assert_ne!(page.through, direct.after);
+            assert_ne!(items.through, generic.after);
+            for (offset, entry) in page.entries.iter().enumerate() {
+                let index = start + offset;
+                assert_eq!(entry.item.title, format!("page-{index:02}"));
+                assert_eq!(
+                    entry.field_used.as_deref(),
+                    Some(FIELDS[index % FIELDS.len()])
+                );
+                assert_eq!(
+                    entry.family,
+                    Some(if index % 2 == 0 {
+                        DateFamily::Instant
+                    } else {
+                        DateFamily::Civil
+                    })
+                );
+                actual.push(entry.item.id.clone());
+            }
+            direct.after = page.through;
+            generic.after = items.through;
+        }
+        actual.sort();
+        assert_eq!(actual, expected);
+        let ended = store.item_date_members(&key, &direct).await.unwrap();
+        assert!(ended.entries.is_empty() && !ended.has_more);
+        assert_eq!(ended.through, direct.after);
+        let ended = store.item_selection_members(&key, &generic).await.unwrap();
+        assert!(ended.entries.is_empty() && !ended.has_more);
+        assert_eq!(ended.through, generic.after);
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn empty_day_type_selection_is_valid() {
+        let (store, key) = related_fixture().await;
+        let mut direct = request();
+        direct.selection.query.predicate = ItemFilter {
+            types: vec!["video".into()],
+            properties: vec![],
+        }
+        .into();
+        assert!(plan_parity(&store, &key, &direct).await.is_empty());
+        let page = store.item_date_members(&key, &direct).await.unwrap();
+        assert!(page.entries.is_empty() && !page.has_more);
+        let page = store
+            .item_selection_members(&key, &item_request(&direct))
+            .await
+            .unwrap();
+        assert!(page.entries.is_empty() && !page.has_more);
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn title_equality_cold_lookup_keeps_mixed_date_membership() {
+        let (store, key) = fixture().await;
+        // No preceding page read: exact lookup still has to prove the date.
+        for (title, count) in [
+            ("page-37", 1),
+            ("00-priority", 0),
+            ("01-reduction", 0),
+            ("02-constraint", 0),
+            ("03-unknown", 0),
+            ("absent", 0),
+        ] {
+            let mut lookup = item_request(&request());
+            lookup.scope.unit_predicate = ItemPredicate::Title {
+                value: title.into(),
+                prefix: false,
+            };
+            lookup.limit = 1;
+            let page = store.item_selection_members(&key, &lookup).await.unwrap();
+            assert_eq!(page.entries.len(), count, "{title}");
+            assert!(!page.has_more);
+            if count == 1 {
+                assert_eq!(page.entries[0].title, title);
+            }
+        }
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unknown_membership_precedes_limit_and_preserves_raw_known_dates() {
+        let (store, key) = fixture().await;
+        store
+            .item_mutate(
+                &key,
+                "member-unknown",
+                None,
+                &[
+                    create(
+                        "00-wide-known",
+                        &["calendar-work"],
+                        json!({"first_import": {"admit": 0}, "published": {"ms": i64::MAX}}),
+                    ),
+                    create(
+                        "zz-unknown",
+                        &["calendar-work"],
+                        json!({"first_import": {"admit": 0}, "published": {"ms": 1.5, "day": "0"}}),
+                    ),
+                ],
+            )
+            .await
+            .unwrap();
+        let mut direct = request();
+        direct.filter = DateMemberFilter::Group {
+            key: DateGroupKey::Unknown,
+        };
+        direct.limit = 1;
+        let expected = plan_parity(&store, &key, &direct).await;
+        assert_eq!(expected.len(), 2);
+        let mut generic = item_request(&direct);
+        let mut actual = Vec::new();
+        for (title, more) in [("03-unknown", true), ("zz-unknown", false)] {
+            let page = store.item_date_members(&key, &direct).await.unwrap();
+            let items = store.item_selection_members(&key, &generic).await.unwrap();
+            assert_eq!(page.entries.len(), 1);
+            assert_eq!(page.entries[0].item.title, title);
+            assert_eq!(page.entries[0].field_used, None);
+            assert_eq!(page.entries[0].family, None);
+            assert_eq!(page.has_more, more);
+            assert_eq!(items.entries, vec![page.entries[0].item.clone()]);
+            assert_eq!(items.has_more, more);
+            actual.push(page.entries[0].item.id.clone());
+            direct.after = page.through;
+            generic.after = items.through;
+        }
+        actual.sort();
+        assert_eq!(actual, expected);
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mixed_date_unit_plan_preserves_reduction_before_range_membership() {
+        let (store, key) = fixture().await;
+        for reduce in [
+            DateSourceReduce::Earliest,
+            DateSourceReduce::Latest,
+            DateSourceReduce::AnyInRange,
+        ] {
+            let mut direct = request();
+            direct.selection.reduce = reduce;
+            for filter in [
+                day_filter(),
+                DateMemberFilter::CalendarRange {
+                    start_day: Some(day("2024-08-09")),
+                    end_day: Some(day("2024-08-10")),
+                },
+            ] {
+                direct.filter = filter;
+                let expected = plan_parity(&store, &key, &direct).await;
+                assert_eq!(
+                    expected.len(),
+                    if reduce == DateSourceReduce::Earliest {
+                        40
+                    } else {
+                        41
+                    }
+                );
+            }
+        }
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn supplied_units_remain_authoritative_for_member_pages() {
+        let (store, key) = fixture().await;
+        let tx = store.item_query_snapshot().await.unwrap();
+        let input = QuerySource::resolve(&tx, &key, &ItemReadPoint::Current)
+            .await
+            .unwrap();
+        let mut plan = selection::Selection::new(&input, &key, &selection()).unwrap();
+        assert!(
+            plan.member_candidates(&input, &key, &day_filter())
+                .unwrap()
+                .is_some()
+        );
+        let units = Query::select()
+            .expr_as(col("i", "item_id"), Alias::new("unit_id"))
+            .expr_as(col("i", "local_id"), Alias::new("unit_key"))
+            .from(input.table_as(QueryTable::Item, "i"))
+            .cond_where(input.scope(&key, "i"))
+            .and_where(col("i", "alive").eq(true))
+            .and_where(col("i", "title").eq("page-37"))
+            .to_owned();
+        plan.use_units(&input, &key, units, None).unwrap();
+        plan.admit(&tx, &key, &input).await.unwrap();
+        let ordering = graph_queries::DateOrdering::new(
+            graph_queries::date_order_query(&request().order).unwrap(),
+            "supplied-members".into(),
+            "",
+        )
+        .unwrap();
+        // Both local membership and All must reuse the supplied admitted units.
+        for filter in [day_filter(), DateMemberFilter::All] {
+            assert!(
+                plan.member_candidates(&input, &key, &filter)
+                    .unwrap()
+                    .is_none()
+            );
+            let page = sql::members(
+                &input,
+                &key,
+                &plan,
+                &filter,
+                &ordering,
+                DbBackend::Sqlite,
+                1,
+            )
+            .unwrap();
+            assert_seek_bindings(&page);
+            let rows = tx.query_all(&page).await.unwrap();
+            assert_eq!(
+                rows.len(),
+                1,
+                "supplied units must also bound the lookahead"
+            );
+            assert_eq!(queries::summary(&rows[0]).unwrap().title, "page-37");
+            assert_eq!(
+                rows[0].try_get::<Option<i32>>("", "date_priority").unwrap(),
+                Some(5)
+            );
+        }
+        tx.rollback().await.unwrap();
+        store.close().await.unwrap();
+    }
+
+    #[test]
+    fn mixed_member_sql_proves_membership_before_limit_and_annotates_after_it() {
+        let input = QuerySource::current();
+        let key = ItemSpaceKey {
+            app_id: "member-shape".into(),
+            workspace_id: "pure-builder".into(),
+        };
+        let plan = selection::Selection::new(&input, &key, &selection()).unwrap();
+        let ordering = graph_queries::DateOrdering::new(
+            graph_queries::date_order_query(&request().order).unwrap(),
+            "member-shape".into(),
+            "",
+        )
+        .unwrap();
+        for filter in [
+            day_filter(),
+            DateMemberFilter::Group {
+                key: DateGroupKey::Unknown,
+            },
+        ] {
+            assert!(
+                plan.unit_membership(&input, &key, &filter)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                plan.member_membership(&input, &key, &filter)
+                    .unwrap()
+                    .is_some()
+            );
+            let page = sql::members(
+                &input,
+                &key,
+                &plan,
+                &filter,
+                &ordering,
+                DbBackend::Sqlite,
+                32,
+            )
+            .unwrap();
+            assert_seek_bindings(&page);
+            for sql in [
+                page.to_string(SqliteQueryBuilder),
+                page.to_string(PostgresQueryBuilder),
+            ] {
+                let sql = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+                assert!(!sql.contains("\"date_selected\""), "{sql}");
+                let page_start = sql.find("\"date_member_page\" AS MATERIALIZED").unwrap();
+                let limit = page_start + sql[page_start..].find("LIMIT 33").unwrap();
+                let witness = if filter == day_filter() {
+                    "date_seek_local_unit"
+                } else {
+                    "unknown_time"
+                };
+                let proof = page_start + sql[page_start..].find(witness).unwrap();
+                assert!(proof < limit, "membership must precede page LIMIT: {sql}");
+                assert!(
+                    limit < sql.find("\"date_member_owners_0\" AS").unwrap(),
+                    "annotations must use completed page: {sql}"
+                );
+                assert!(sql.contains("FROM \"date_member_page\""));
+                if filter == day_filter() {
+                    assert!(
+                        sql.contains("\"date_seek_paths\""),
+                        "mixed-source range driver: {sql}"
+                    );
+                    assert!(sql.contains("\"seek_time\".\"time_key\" >= \"r\".\"lo\""));
+                    assert!(sql.contains("\"seek_time\".\"time_key\" < \"r\".\"hi\""));
+                    assert!(!sql.contains("\"date_seek_units\""));
+                    assert!(!sql.contains("\"date_units\" AS MATERIALIZED"));
+                } else {
+                    let membership = &sql[page_start..limit];
+                    assert_eq!(
+                        membership
+                            .matches("\"weft_item_time\" AS \"unknown_time\"")
+                            .count(),
+                        2
+                    );
+                    assert_eq!(
+                        membership
+                            .matches("\"weft_item_edge\" AS \"unknown_source_e0\"")
+                            .count(),
+                        1
+                    );
+                    assert!(
+                        membership.contains("NOT EXISTS") && !membership.contains("DENSE_RANK"),
+                        "{sql}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+mod ordered_unknown_members {
+    use super::*;
+
+    fn provider(value: &str) -> ItemPredicate {
+        ItemFilter {
+            types: vec![],
+            properties: vec![ItemPropertyFilter {
+                path: vec!["snapshot".into()],
+                operator: ItemPropertyOperator::Eq,
+                value: ItemScalar::String(value.into()),
+            }],
+        }
+        .into()
+    }
+
+    fn request(cold: bool) -> ItemSelectionMemberRequest {
+        let mut selection = related_query();
+        let mut predicates = vec![
+            selection.query.predicate,
+            ItemPredicate::Or {
+                predicates: ["alpha", "beta", "gamma"].map(provider).into(),
+            },
+        ];
+        if cold {
+            predicates.push(ItemPredicate::Or {
+                predicates: ["row-31", "row-38", "00-related", "00-provider"]
+                    .map(|title| ItemPredicate::Title {
+                        value: title.into(),
+                        prefix: false,
+                    })
+                    .into(),
+            });
+        }
+        selection.query.predicate = ItemPredicate::And { predicates };
+        ItemSelectionMemberRequest {
+            scope: ItemSelectionScope {
+                selection: ItemSelection::Dated {
+                    selection,
+                    filter: DateMemberFilter::Group {
+                        key: DateGroupKey::Unknown,
+                    },
+                },
+                groups: vec![],
+                unit_predicate: ItemFilter {
+                    types: vec!["leaf-visible".into()],
+                    properties: vec![],
+                }
+                .into(),
+                generation: "ordered-unknown".into(),
+            },
+            order: if cold {
+                vec![]
+            } else {
+                vec![ItemQueryOrder::Title {
+                    direction: ItemSortDirection::Asc,
+                }]
+            },
+            after: String::new(),
+            limit: if cold { 128 } else { 32 },
+        }
+    }
+
+    async fn fixture() -> (Store, ItemSpaceKey, ItemMutationResult) {
+        let (store, key) = related_fixture().await;
+        let visible = ["calendar-work", "leaf-visible"];
+        let mut seed = vec![
+            create("00-related", &visible, json!({"snapshot":"alpha"})),
+            create("dated-source", &["artifact"], json!({"mtime":{"ms":0}})),
+            artifact_link("00-related", "dated-source"),
+            create(
+                "00-unit",
+                &visible,
+                json!({"snapshot":"beta","published":{"day":0}}),
+            ),
+            create("00-provider", &visible, json!({"snapshot":"other"})),
+            create("00-hidden", &["calendar-work"], json!({"snapshot":"alpha"})),
+        ];
+        for index in 0..40 {
+            let source = ["alpha", "beta", "gamma"][index % 3];
+            let mut row = create(
+                &format!("row-{index:02}"),
+                &visible,
+                json!({
+                    "snapshot":source,
+                    "published":{"ms":"invalid","day":null}
+                }),
+            );
+            if index == 32 {
+                let ItemMutation::Create { title, .. } = &mut row else {
+                    unreachable!()
+                };
+                *title = "row-31".into(); // Entries 32 and 33 share a title, not an ID.
+            }
+            seed.push(row);
+        }
+        let made = store
+            .item_mutate(&key, "ordered-unknown", None, &seed)
+            .await
+            .unwrap();
+        (store, key, made)
+    }
+
+    fn date_plan(
+        input: &QuerySource,
+        key: &ItemSpaceKey,
+        request: &ItemSelectionMemberRequest,
+    ) -> DateUnitPlan {
+        let ItemSelection::Dated { selection, filter } = &request.scope.selection else {
+            unreachable!()
+        };
+        DateUnitPlan::new(input, key, selection, filter).unwrap()
+    }
+
+    fn ordering(request: &ItemSelectionMemberRequest) -> graph_queries::DateOrdering {
+        graph_queries::DateOrdering::new(
+            graph_queries::date_order_query(&request.order).unwrap(),
+            "ordered-unknown".into(),
+            "",
+        )
+        .unwrap()
+    }
+
+    // The existing global date selection supplies the oracle independently of the
+    // new ordered route. Join the final unit predicate and order the complete set.
+    async fn general_ids(
+        tx: &DatabaseTransaction,
+        input: &QuerySource,
+        key: &ItemSpaceKey,
+        date: &DateUnitPlan,
+        request: &ItemSelectionMemberRequest,
+    ) -> Vec<String> {
+        let global = date
+            .plan
+            .finish(sql::member_ids(&date.plan, &date.filter).unwrap());
+        let mut query = Query::select();
+        query
+            .from_subquery(global, Alias::new("u"))
+            .cross_join(input.table_as(QueryTable::Item, "i"))
+            .cond_where(input.scope(key, "i"))
+            .and_where(col("i", "item_id").eq(col("u", "unit_id")))
+            .cond_where(
+                graph_queries::date_item_predicate(input, &request.scope.unit_predicate, key, "i")
+                    .unwrap(),
+            )
+            .expr_as(col("u", "unit_id"), Alias::new("unit_id"));
+        if !request.order.is_empty() {
+            query.order_by((Alias::new("i"), Alias::new("title_sort")), Order::Asc);
+        }
+        query.order_by((Alias::new("i"), Alias::new("item_id")), Order::Asc);
+        tx.query_all(&query)
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| physical_keys::uuid_result(row, "", "unit_id").unwrap())
+            .collect()
+    }
+
+    async fn check_first_page(
+        store: &Store,
+        key: &ItemSpaceKey,
+        request: &ItemSelectionMemberRequest,
+        cold: bool,
+    ) -> Vec<String> {
+        let tx = store.item_query_snapshot().await.unwrap();
+        let input = QuerySource::resolve(&tx, key, &ItemReadPoint::Current)
+            .await
+            .unwrap();
+        let date = date_plan(&input, key, request);
+        date.admit(&tx, &input).await.unwrap();
+        let expected = general_ids(&tx, &input, key, &date, request).await;
+        for backend in [DbBackend::Sqlite, DbBackend::Postgres] {
+            let page = date
+                .ordered_unknown_page(request, &ordering(request), backend)
+                .unwrap()
+                .expect("current ordered Unknown route");
+            let sql = match backend {
+                DbBackend::Sqlite => page.to_string(SqliteQueryBuilder),
+                DbBackend::Postgres => page.to_string(PostgresQueryBuilder),
+                _ => unreachable!(),
+            };
+            let sql = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+            let (before_limit, _) = sql
+                .rsplit_once(&format!("LIMIT {}", request.limit + 1))
+                .unwrap();
+            assert_eq!(
+                sql.contains("\"member_title_keys\" AS MATERIALIZED"),
+                cold,
+                "{sql}"
+            );
+            if cold {
+                assert!(
+                    before_limit.contains("FROM \"member_title_keys\" CROSS JOIN"),
+                    "{sql}"
+                );
+                assert!(
+                    !sql.contains("\"filename_value\""),
+                    "provider does not drive the cold lookup: {sql}"
+                );
+            } else {
+                assert!(
+                    before_limit.contains("\"i\".\"local_id\" IN (")
+                        && before_limit.contains("\"filename_value\""),
+                    "{sql}"
+                );
+            }
+            assert!(before_limit.contains("NOT EXISTS"));
+            assert_eq!(
+                before_limit
+                    .matches("\"weft_item_edge\" AS \"unknown_source_e0\"")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                before_limit
+                    .matches("\"weft_item_time\" AS \"unknown_time\"")
+                    .count(),
+                2
+            );
+            for forbidden in ["\"date_selected\"", "\"filename_rows\"", "DENSE_RANK"] {
+                assert!(!sql.contains(forbidden), "{forbidden}: {sql}");
+            }
+            if backend == DbBackend::Sqlite {
+                let eqp = explain(&tx, &page).await.unwrap();
+                if cold {
+                    assert!(
+                        eqp.iter()
+                            .any(|row| row.contains("weft_item_title")
+                                && row.contains("title_sort=?")),
+                        "{eqp:#?}"
+                    );
+                } else {
+                    assert!(
+                        eqp.iter().any(|row| row.contains("weft_item_title")),
+                        "{eqp:#?}"
+                    );
+                    assert!(
+                        !eqp.iter().any(|row| row.contains("FOR ORDER BY")),
+                        "{eqp:#?}"
+                    );
+                }
+                let ids: Vec<_> = tx
+                    .query_all(&page)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|row| physical_keys::uuid_result(row, "", "item_id").unwrap())
+                    .collect();
+                assert_eq!(
+                    ids.as_slice(),
+                    &expected[..expected.len().min(request.limit as usize + 1)]
+                );
+            }
+        }
+        tx.rollback().await.unwrap();
+        expected
+    }
+
+    #[tokio::test]
+    async fn unknown_four_title_lookup_materializes_title_keys_before_wide_provider_or() {
+        let (store, key, made) = fixture().await;
+        let request = request(true);
+        // This is a cold lookup, with no prior listing or cursor.
+        let page = store.item_selection_members(&key, &request).await.unwrap();
+        let actual: Vec<_> = page.entries.into_iter().map(|item| item.id).collect();
+        let mut expected =
+            ["row-31", "row-32", "row-38"].map(|name| made.created_items[name].clone());
+        expected.sort();
+        assert!(!page.has_more);
+        assert_eq!(actual.as_slice(), expected.as_slice());
+        assert_eq!(actual, check_first_page(&store, &key, &request, true).await);
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unknown_provider_listing_filters_before_limit_and_resumes_inside_title_tie() {
+        let (store, key, _) = fixture().await;
+        let mut request = request(false);
+        let expected = check_first_page(&store, &key, &request, false).await;
+        assert_eq!(expected.len(), 40);
+        for (start, end) in [(0, 32), (32, 40)] {
+            let page = store.item_selection_members(&key, &request).await.unwrap();
+            assert_eq!(page.has_more, end < expected.len());
+            assert_eq!(page.entries.len(), end - start);
+            let tie = if start == 0 {
+                page.entries.last()
+            } else {
+                page.entries.first()
+            };
+            assert_eq!(tie.unwrap().title, "row-31");
+            let ids: Vec<_> = page.entries.into_iter().map(|item| item.id).collect();
+            assert_eq!(ids.as_slice(), &expected[start..end]);
+            assert_ne!(page.through, request.after);
+            request.after = page.through;
+        }
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_retained_unknown_page_uses_general_fallback() {
+        let (store, key, made) = fixture().await;
+        let retained = store
+            .item_retain_current(&key, &uuid::Uuid::new_v4().to_string())
+            .await
+            .unwrap();
+        let changed = store
+            .item_mutate(
+                &key,
+                "date-one-match",
+                None,
+                &[ItemMutation::SetProperty {
+                    item: ItemRef::Id(made.created_items["row-38"].clone()),
+                    key: "published".into(),
+                    value: Some(json!({"day":0})),
+                }],
+            )
+            .await
+            .unwrap();
+        assert_ne!(ItemReadVersion::from(&changed.state), retained.version);
+        let point = ItemReadPoint::Retained(retained.clone());
+        let request = request(true);
+        let tx = store.item_query_snapshot().await.unwrap();
+        let input = QuerySource::resolve(&tx, &key, &point).await.unwrap();
+        let date = date_plan(&input, &key, &request);
+        assert!(
+            date.ordered_unknown_page(&request, &ordering(&request), DbBackend::Sqlite)
+                .unwrap()
+                .is_none()
+        );
+        tx.rollback().await.unwrap();
+        let old = store
+            .item_selection_members_at(&key, &point, &request)
+            .await
+            .unwrap();
+        let now = store.item_selection_members(&key, &request).await.unwrap();
+        assert_eq!(old.entries.len(), 3);
+        assert_eq!(now.entries.len(), 2);
+        assert!(
+            old.entries
+                .iter()
+                .any(|item| item.id == made.created_items["row-38"])
+        );
+        assert!(
+            now.entries
+                .iter()
+                .all(|item| item.id != made.created_items["row-38"])
+        );
+        store.item_release_retained(&retained).await.unwrap();
+        store.close().await.unwrap();
+    }
 }

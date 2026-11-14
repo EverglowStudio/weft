@@ -21,7 +21,8 @@ async fn extent(
     reads: &mut Reads<'_>,
     plan: &selection::Selection,
 ) -> ItemResult<(Option<(i64, i64)>, bool)> {
-    let rows = reads.all("date extent", &sql::extent(plan)).await?;
+    let select = seek::extent(plan)?.unwrap_or_else(|| sql::extent(plan));
+    let rows = reads.all("date extent", &select).await?;
     let row = rows.first().ok_or(ItemError::Schema)?;
     let mut days = Vec::with_capacity(4);
     for name in ["lo_instant", "hi_instant", "lo_civil", "hi_civil"] {
@@ -171,7 +172,10 @@ pub(super) async fn page_bound(
         // The final backend's exact bind count includes canonical predicates,
         // dates, source/units, and every repeated interval constant.
         let select = loop {
-            let select = sql::groups(plan, &buckets, request.direction, remaining)?;
+            let select = match seek::groups(plan, &buckets, request.direction, remaining)? {
+                Some(select) => select,
+                None => sql::groups(plan, &buckets, request.direction, remaining)?,
+            };
             match graph_queries::require_bindings(reads.tx.get_database_backend(), &select) {
                 Ok(()) => break select,
                 Err(ItemError::InvalidPage) if buckets.len() > 1 => {

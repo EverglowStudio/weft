@@ -153,6 +153,21 @@ impl ItemSourceChildrenRequest {
                         return Err(ItemError::InvalidPage);
                     }
                 }
+                ItemSourceChildIdentity::Files {
+                    source_predicate,
+                    file_predicate,
+                } => {
+                    // Both trees share the selection/traversal request budget,
+                    // before any clone, normalization or serialization.
+                    budget.item(source_predicate)?;
+                    budget.item(file_predicate)?;
+                    if self.position.is_none()
+                        || self.limit != MAX_ITEM_PAGE
+                        || !self.after.is_empty()
+                    {
+                        return Err(ItemError::InvalidPage);
+                    }
+                }
             }
         }
         transport::bounded_json(self, MAX_ITEM_COMMAND_BYTES)?;
@@ -162,7 +177,23 @@ impl ItemSourceChildrenRequest {
             step(&self.path_relation),
             step(&self.file_relation),
         ])?;
+        if let Some(ItemSourceChildIdentity::Files {
+            source_predicate,
+            file_predicate,
+        }) = &self.identity
+        {
+            predicate_query(source_predicate).normalized()?;
+            predicate_query(file_predicate).normalized()?;
+        }
         Ok(())
+    }
+}
+
+pub(super) fn predicate_query(predicate: &ItemPredicate) -> ItemQuery {
+    ItemQuery {
+        scope: ItemQueryScope::All,
+        predicate: predicate.clone(),
+        order: vec![],
     }
 }
 
@@ -170,6 +201,14 @@ pub(super) fn request(value: &ItemSourceChildrenRequest) -> ItemResult<ItemSourc
     value.validate()?;
     let mut value = value.clone();
     value.source_steps = selection_validate::steps(&value.source_steps)?;
+    if let Some(ItemSourceChildIdentity::Files {
+        source_predicate,
+        file_predicate,
+    }) = &mut value.identity
+    {
+        *source_predicate = predicate_query(source_predicate).normalized()?.predicate;
+        *file_predicate = predicate_query(file_predicate).normalized()?.predicate;
+    }
     Ok(value)
 }
 

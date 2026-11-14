@@ -13,6 +13,7 @@ mod graph_schema;
 mod mutation;
 mod ordering;
 mod organization_types;
+mod path_leaf;
 mod persistence;
 pub(crate) mod physical_keys;
 mod projection;

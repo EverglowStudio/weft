@@ -18,6 +18,7 @@ use sea_orm::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod additive;
 mod validation;
 use validation::{IssueMode, owner_query, owner_rows, owner_table, validate_ids, validate_page};
 
@@ -27,8 +28,19 @@ pub(super) struct Changes {
     pub items: BTreeSet<String>,
     pub edges: BTreeSet<String>,
     pub endpoints: BTreeSet<String>,
-    pub definitions: BTreeSet<(String, String)>,
+    // Some(id) is a single active property definition whose only edit enabled
+    // its value index. None, including repeated edits to the same registration,
+    // keeps the general reconciliation path.
+    definitions: BTreeMap<(String, String), Option<String>>,
     pub relation_sources: BTreeSet<(String, String)>,
+}
+impl Changes {
+    fn record_definition(&mut self, key: (String, String), enable: Option<String>) {
+        self.definitions
+            .entry(key)
+            .and_modify(|prior| *prior = None)
+            .or_insert(enable);
+    }
 }
 mod definition {
     use sea_orm::entity::prelude::*;
@@ -257,9 +269,11 @@ pub(super) async fn project_item(
     {
         return Ok(());
     }
-    changes
-        .definitions
-        .insert((model.kind.clone(), registration.name.clone()));
+    // Capture the prior rule while it is still available, before upserting
+    // this definition. Reconcile checks the winner against the final registry.
+    let enable = additive::only_enables_index(existing.as_ref(), &model, &registration.name)
+        .then(|| id.clone());
+    changes.record_definition((model.kind.clone(), registration.name.clone()), enable);
     if existing.is_some() {
         retained_inputs::capture(
             tx,
@@ -884,7 +898,9 @@ pub(super) async fn reconcile<'a>(
         all.items.extend(c.items.iter().cloned());
         all.edges.extend(c.edges.iter().cloned());
         all.endpoints.extend(c.endpoints.iter().cloned());
-        all.definitions.extend(c.definitions.iter().cloned());
+        for (definition, enable) in &c.definitions {
+            all.record_definition(definition.clone(), enable.clone());
+        }
         all.relation_sources
             .extend(c.relation_sources.iter().cloned());
     }
@@ -917,11 +933,22 @@ pub(super) async fn reconcile<'a>(
         )
         .await?;
     }
-    for (kind, name) in all.definitions {
+    // A mixed definition change must retain the existing full fanout, which
+    // may itself already have projected values for the same owners.
+    let single_definition = all.definitions.len() == 1;
+    for ((kind, name), enable) in all.definitions {
         if kind == "type" {
             type_users(tx, key, &name, &reg, reject_new).await?;
         } else if kind == "property" {
-            property_users(tx, key, &name, None, &reg, reject_new, next).await?;
+            if single_definition
+                && enable
+                    .as_deref()
+                    .is_some_and(|id| additive::is_winner(&reg, &name, id))
+            {
+                additive::project(tx, key, &name, &reg, next).await?;
+            } else {
+                property_users(tx, key, &name, None, &reg, reject_new, next).await?;
+            }
         } else {
             relation_users(tx, key, Some(&name), None, None, &reg, reject_new).await?;
         }

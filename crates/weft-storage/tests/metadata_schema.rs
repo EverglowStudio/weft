@@ -1,5 +1,7 @@
 //! Storage-level schema semantics, causal application, and offline conflict convergence.
 #![cfg(not(target_arch = "wasm32"))]
+#[path = "metadata_schema/additive_index.rs"]
+mod additive_index;
 #[path = "metadata_schema/endpoint_reconciliation.rs"]
 mod endpoint_reconciliation;
 mod item_support;

@@ -37,7 +37,9 @@ impl Budget {
                     }
                     ItemPredicate::Filter { filter } => leaf = Some(filter),
                     ItemPredicate::Ids { ids } => self.targets += ids.len(),
-                    ItemPredicate::Title { .. } => self.scalars += 1,
+                    ItemPredicate::Title { .. }
+                    | ItemPredicate::FileHash { .. }
+                    | ItemPredicate::PathLeaf { .. } => self.scalars += 1,
                     ItemPredicate::PropertyState { .. } => self.scalars += 1,
                     ItemPredicate::Scope { .. } => self.relations += 1,
                     ItemPredicate::ScopeEdge { predicate } => {

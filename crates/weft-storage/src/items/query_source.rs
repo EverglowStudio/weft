@@ -7,9 +7,10 @@ use super::{
     physical_keys::OwnerKind, retained_inputs,
 };
 use sea_orm::{
-    DatabaseTransaction,
+    ConnectionTrait, DatabaseTransaction, DbBackend,
     sea_query::{
-        Alias, Cond, Expr, ExprTrait, IntoIden, IntoTableRef, JoinType, Query, TableRef, UnionType,
+        Alias, Cond, Expr, ExprTrait, IntoIden, IntoTableRef, JoinType, Query, SelectStatement,
+        TableRef, UnionType,
     },
 };
 
@@ -273,6 +274,7 @@ impl QueryTable {
 /// Validated inside the same short snapshot as every query, admission and probe.
 #[derive(Clone, Debug)]
 pub(super) struct QuerySource {
+    backend: DbBackend,
     input: Option<RetainedItemInput>,
     version: ItemReadVersion,
     // Snapshot-local physical choice; the retained input keeps its owner identity.
@@ -284,7 +286,12 @@ pub(super) struct QuerySource {
 impl QuerySource {
     /// Pure current builders do not require a database or a historical context.
     pub(super) fn current() -> Self {
+        Self::current_for_backend(DbBackend::Sqlite)
+    }
+
+    pub(super) fn current_for_backend(backend: DbBackend) -> Self {
         Self {
+            backend,
             input: None,
             uses_history: false,
             space_id: None,
@@ -310,6 +317,7 @@ impl QuerySource {
             }
         };
         Ok(Self {
+            backend: tx.get_database_backend(),
             input: match point {
                 ItemReadPoint::Current => None,
                 ItemReadPoint::Retained(input) => Some(input.clone()),
@@ -322,6 +330,10 @@ impl QuerySource {
 
     pub(super) fn is_resolved(&self) -> bool {
         self.space_id.is_some()
+    }
+
+    pub(super) fn backend(&self) -> DbBackend {
+        self.backend
     }
 
     pub(super) fn space(&self, key: &ItemSpaceKey) -> Expr {
@@ -420,6 +432,19 @@ impl QuerySource {
                 );
             return TableRef::SubQuery(Box::new(select), Alias::new(alias).into_iden());
         }
+        self.indexed_table_as(table, alias)
+    }
+
+    /// A candidate scan must expose native columns so predicates can seek both
+    /// current and historical indexes. Ordinary Item joins keep their stable-PK
+    /// CASE view in `table_as`; join candidates back to that view by local_id.
+    pub(super) fn indexed_table_as(&self, table: QueryTable, alias: &str) -> TableRef {
+        let Some(input) = self.input.as_ref().filter(|_| self.uses_history()) else {
+            return Alias::new(table.name())
+                .into_table_ref()
+                .alias(Alias::new(alias));
+        };
+        let head = input.version.change_head as i64;
         let arm = |name: &str| {
             Query::select()
                 .columns(table.columns().iter().map(|column| Alias::new(*column)))
@@ -435,5 +460,283 @@ impl QuerySource {
             .and_where(Expr::col(Alias::new("input_epoch")).eq(&input.version.epoch));
         current.union(UnionType::All, history);
         TableRef::SubQuery(Box::new(current), Alias::new(alias).into_iden())
+    }
+
+    /// Put native candidate constraints directly in each retained UNION arm.
+    /// Historical validity is a residual fence: SQLite must not replace a
+    /// selective filename/hash seek with the broad retirement range index.
+    /// The supplied SELECT includes projections and complete space/candidate
+    /// conditions, but no FROM clause.
+    pub(super) fn indexed_select(
+        &self,
+        table: QueryTable,
+        alias: &str,
+        mut select: SelectStatement,
+    ) -> SelectStatement {
+        select.from_as(Alias::new(table.name()), Alias::new(alias));
+        let Some(input) = self.input.as_ref().filter(|_| self.uses_history()) else {
+            return select;
+        };
+        let column = |name: &str| Expr::col((Alias::new(alias), Alias::new(name)));
+        let head = input.version.change_head as i64;
+        let mut history = select.clone();
+        select.and_where(column("valid_from").lte(head));
+        let visible = Cond::all()
+            .add(column("input_epoch").eq(&input.version.epoch))
+            .add(column("valid_from").lte(head))
+            .add(column("valid_to").gt(head));
+        history
+            .from_clear()
+            .from_as(Alias::new(table.history()), Alias::new(alias))
+            .and_where(
+                Expr::case(visible, Expr::Constant(true.into()))
+                    .finally(Expr::Constant(false.into()))
+                    .into(),
+            );
+        select.union(UnionType::All, history);
+        select
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod indexed_tests {
+    use super::*;
+    use crate::{
+        Store,
+        items::{graph_index, path_leaf, physical_keys},
+    };
+    use sea_orm::{
+        Statement,
+        sea_query::{
+            CommonTableExpression, ExplainStatement, Order, SelectStatement, SqliteQueryBuilder,
+            WithClause,
+        },
+    };
+
+    fn historical(space_id: i64, key: &ItemSpaceKey) -> QuerySource {
+        let version = ItemReadVersion {
+            epoch: "path-leaf-test".into(),
+            change_head: 1,
+        };
+        QuerySource {
+            backend: DbBackend::Sqlite,
+            input: Some(RetainedItemInput {
+                database_id: "test".into(),
+                space: key.clone(),
+                version: version.clone(),
+                retention_id: "test".into(),
+            }),
+            version,
+            uses_history: true,
+            space_id: Some(Some(space_id)),
+        }
+    }
+
+    #[test]
+    fn item_candidates_use_native_columns_without_changing_regular_item_joins() {
+        let key = ItemSpaceKey {
+            app_id: "test".into(),
+            workspace_id: "test".into(),
+        };
+        let input = historical(1, &key);
+        let candidate = Query::select()
+            .column((Alias::new("i"), Alias::new("local_id")))
+            .from(input.indexed_table_as(QueryTable::Item, "i"))
+            .and_where(Expr::col((Alias::new("i"), Alias::new("file_hash"))).eq("abc"))
+            .to_owned();
+        for backend in [DbBackend::Sqlite, DbBackend::Postgres] {
+            let sql = backend.build(&candidate).sql;
+            assert!(sql.contains("UNION ALL"), "{sql}");
+            assert!(sql.contains("\"valid_from\" <="), "{sql}");
+            assert!(sql.contains("\"valid_to\" >"), "{sql}");
+            assert!(sql.contains("\"input_epoch\" ="), "{sql}");
+            assert!(!sql.contains("CASE"), "{sql}");
+            let regular = Query::select()
+                .expr(Expr::Constant(1_i32.into()))
+                .from(input.table_as(QueryTable::Item, "i"))
+                .to_owned();
+            assert!(backend.build(&regular).sql.contains("CASE"));
+        }
+        let current = QuerySource::current();
+        for table in QueryTable::ALL {
+            assert_eq!(
+                current.indexed_table_as(table, "v"),
+                current.table_as(table, "v")
+            );
+        }
+    }
+
+    fn leaf_candidates(
+        input: &QuerySource,
+        key: &ItemSpaceKey,
+        value: &str,
+        prefix: bool,
+    ) -> SelectStatement {
+        let raw = Query::select()
+            .columns(["space_id", "owner_key"].map(Alias::new))
+            .cond_where(input.scope(key, "p"))
+            .and_where(
+                Expr::col((Alias::new("p"), Alias::new("owner_kind")))
+                    .eq(Expr::Constant(0_i64.into())),
+            )
+            .cond_where(
+                path_leaf::condition(
+                    input,
+                    "p",
+                    &["path".into()],
+                    value,
+                    prefix,
+                    input.dictionary_space(key),
+                )
+                .unwrap(),
+            )
+            .to_owned();
+        let raw = input.indexed_select(QueryTable::Property, "p", raw);
+        let rows = CommonTableExpression::new()
+            .table_name(Alias::new("filename_rows"))
+            .materialized(true)
+            .query(raw)
+            .to_owned();
+        Query::select()
+            .distinct()
+            .columns(["space_id", "owner_key"].map(Alias::new))
+            .from(Alias::new("filename_rows"))
+            .with_cte(WithClause::new().cte(rows).to_owned())
+            .to_owned()
+    }
+
+    #[tokio::test]
+    async fn retained_leaf_seek_keeps_full_residuals_and_excludes_nul() {
+        let store = Store::open("sqlite::memory:").await.unwrap();
+        let tx = store.item_query_snapshot().await.unwrap();
+        let key = ItemSpaceKey {
+            app_id: "leaf-index".into(),
+            workspace_id: "test".into(),
+        };
+        let space_id = physical_keys::ensure_space(&tx, &key).await.unwrap();
+        let path_id = physical_keys::intern_path(&tx, space_id, &["path".into()])
+            .await
+            .unwrap();
+        let name = format!("{}.mkv", "a".repeat(64));
+        for (owner, history, value) in [
+            (1_i64, false, format!("root/{}.other", "a".repeat(64))),
+            (2, false, format!("root/{name}")),
+            (3, true, format!("old/{name}")),
+            (4, false, format!("root/{name}\0suffix")),
+            (5, true, format!("root\0/{name}")),
+            (6, false, "目录/界\\片.mkv".into()),
+            (7, true, "旧/界\\片.mkv".into()),
+            (8, false, "root/".into()),
+            (9, true, "".into()),
+            (10, false, "\0".into()),
+            (11, true, format!("expired/{name}")),
+            (12, true, format!("other-epoch/{name}")),
+            (13, false, format!("future/{name}")),
+            (14, true, format!("future-history/{name}")),
+        ] {
+            let mut columns: Vec<_> = QueryTable::Property
+                .columns()
+                .iter()
+                .map(|name| Alias::new(*name))
+                .collect();
+            let mut values: Vec<Expr> = vec![
+                space_id.into(),
+                0_i64.into(),
+                owner.into(),
+                vec![owner as u8].into(),
+                path_id.into(),
+                "string".into(),
+                graph_index::key_prefix(&value).to_vec().into(),
+                graph_index::value_hash(&value).into(),
+                value.into_bytes().into(),
+                if owner >= 13 { 2_i64 } else { 0_i64 }.into(),
+            ];
+            if history {
+                columns.extend(["input_epoch", "valid_to", "history_bytes"].map(Alias::new));
+                values.extend([
+                    if owner == 12 {
+                        "other-epoch"
+                    } else {
+                        "path-leaf-test"
+                    }
+                    .into(),
+                    if owner == 11 { 1_i64 } else { 3_i64 }.into(),
+                    0_i64.into(),
+                ]);
+            }
+            let table = if history {
+                QueryTable::Property.history()
+            } else {
+                QueryTable::Property.name().into()
+            };
+            let insert = Query::insert()
+                .into_table(Alias::new(table))
+                .columns(columns)
+                .values_panic(values)
+                .to_owned();
+            tx.execute(&insert).await.unwrap();
+        }
+        let input = historical(space_id, &key);
+        for (value, prefix, expected) in [
+            (name.as_str(), false, vec![2_i64, 3]),
+            (&name[..64], true, vec![1, 2, 3]),
+            ("a", true, vec![1, 2, 3]),
+            ("界\\片.mkv", false, vec![6, 7]),
+            ("", false, vec![8, 9]),
+        ] {
+            let query = leaf_candidates(&input, &key, value, prefix);
+            let mut owners: Vec<i64> = tx
+                .query_all(&query)
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.try_get("", "owner_key").unwrap())
+                .collect();
+            owners.sort();
+            assert_eq!(owners, expected, "{value:?}, prefix={prefix}");
+            let (sql, values) = ExplainStatement::new()
+                .statement(query)
+                .query_plan()
+                .build(SqliteQueryBuilder);
+            let plan = tx
+                .query_all_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    sql,
+                    values.0,
+                ))
+                .await
+                .unwrap();
+            let details: Vec<String> = plan
+                .iter()
+                .map(|row| row.try_get("", "detail").unwrap())
+                .collect();
+            for index in [
+                "weft_item_property_path_leaf",
+                "weft_item_property_history_path_leaf",
+            ] {
+                assert!(
+                    details.iter().any(|line| line.starts_with("SEARCH p ")
+                        && line.contains(index)
+                        && line.contains("<expr>")),
+                    "{details:?}"
+                );
+            }
+        }
+        // The first key tie is a nonmatch; a page limit cannot suppress owner 2.
+        let limited = leaf_candidates(&input, &key, &name, false)
+            .order_by(Alias::new("owner_key"), Order::Asc)
+            .limit(1)
+            .to_owned();
+        assert_eq!(
+            tx.query_one(&limited)
+                .await
+                .unwrap()
+                .unwrap()
+                .try_get::<i64>("", "owner_key")
+                .unwrap(),
+            2
+        );
+        tx.rollback().await.unwrap();
+        store.close().await.unwrap();
     }
 }

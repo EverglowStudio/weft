@@ -340,6 +340,114 @@ async fn sqlite_integer_lower_work_and_raw_cardinality() {
     contract(&url).await;
 }
 
+#[tokio::test]
+async fn sqlite_selected_rating_range_uses_owner_keys_at_both_read_points() {
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    let key = space("selected-rating-range");
+    let item = |name, ty, media: &str, rating: Value| {
+        create(
+            name,
+            name,
+            &[ty],
+            json!({"media_kind": media, "rating100": rating}),
+        )
+    };
+    let made = store
+        .item_mutate(
+            &key,
+            "seed",
+            None,
+            &[
+                definition("media_kind", true),
+                definition("rating100", true),
+                item("boundary", "Work", "video", json!(60)),
+                item("split", "Work", "video", json!([10, 60, 100])),
+                item("gallery", "Work", "gallery", json!(100)),
+                item("other", "Other", "video", json!(100)),
+            ],
+        )
+        .await
+        .unwrap();
+    let retained = store
+        .item_retain_current(&key, "before-rating")
+        .await
+        .unwrap();
+    let ids = &made.created_items;
+    store
+        .item_mutate(
+            &key,
+            "lower-rating",
+            None,
+            &[ItemMutation::SetProperty {
+                item: ItemRef::Id(ids["split"].clone()),
+                key: "rating100".into(),
+                value: Some(json!(59)),
+            }],
+        )
+        .await
+        .unwrap();
+
+    let query = matching(vec![bound(ItemPropertyOperator::Gte, 60)]);
+    for (point, expected) in [
+        (ItemReadPoint::Current, vec![ids["boundary"].clone()]),
+        (
+            ItemReadPoint::Retained(retained.clone()),
+            vec![ids["boundary"].clone(), ids["split"].clone()],
+        ),
+    ] {
+        let page = store
+            .item_query_at(&key, &point, &query, "", 2)
+            .await
+            .unwrap();
+        assert!(!page.has_more);
+        assert_eq!(
+            page.entries
+                .into_iter()
+                .map(|entry| entry.item.id)
+                .collect::<Vec<_>>(),
+            shuffled(expected),
+        );
+        let plan = store
+            .item_query_explain_at(&key, &point, &query, "", 2)
+            .await
+            .unwrap();
+        let current = matches!(point, ItemReadPoint::Current);
+        if current {
+            assert!(plan.iter().any(|row| row.starts_with("SEARCH range_property ")
+                && row.contains("weft_item_property_value_prefix (space_id=? AND path_id=? AND value_kind=? AND value_key>?)")),
+                "global lower bound: {plan:#?}");
+        }
+        // Both equality and range use fp. A good equality seek cannot excuse
+        // a scan or a value-only seek for the range in either native table.
+        let probes: Vec<_> = plan
+            .iter()
+            .filter(|row| row.split_ascii_whitespace().nth(1) == Some("fp"))
+            .collect();
+        assert!(
+            probes.iter().all(|row| row.starts_with("SEARCH fp ")
+                && row.contains("space_id=?")
+                && row.contains("owner_key=?")),
+            "correlated witnesses must seek the owner: {plan:#?}"
+        );
+        let history = probes
+            .iter()
+            .filter(|row| row.contains("weft_item_property_history_"))
+            .count();
+        assert_eq!(
+            probes.len() - history,
+            2,
+            "missing current equality or range witness: {plan:#?}"
+        );
+        assert_eq!(
+            history,
+            if current { 0 } else { 2 },
+            "missing retained equality or range witness: {plan:#?}"
+        );
+    }
+    store.item_release_retained(&retained).await.unwrap();
+    store.close().await.unwrap();
+}
+
 #[cfg(feature = "postgres")]
 #[tokio::test]
 #[ignore = "requires an isolated WEFT_TEST_DATABASE_URL PostgreSQL fixture"]
