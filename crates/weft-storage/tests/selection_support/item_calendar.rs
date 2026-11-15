@@ -101,6 +101,234 @@ async fn membership(
     }
 }
 
+// The admitted years fit in one calendar window. An excluded distant endpoint
+// must not start a sparse scan; an excluded year within the window must not fill a page.
+async fn assert_year_pages(
+    store: &Store,
+    key: &ItemSpaceKey,
+    point: &ItemReadPoint,
+    mut request: ItemSelectionDateGroupRequest,
+    mut expected: &[DateGroupKey],
+) {
+    loop {
+        let (groups, rest) = expected.split_at(expected.len().min(request.limit as usize));
+        let page = store
+            .item_selection_date_groups_at(key, point, &request)
+            .await
+            .unwrap();
+        assert_eq!(page.version, request.expected);
+        assert_eq!(page.entries.as_slice(), groups);
+        assert_eq!(page.has_more, !rest.is_empty());
+        assert_ne!(page.through, request.after);
+        request.after = page.through;
+        if rest.is_empty() {
+            break;
+        }
+        expected = rest;
+    }
+    let done = store
+        .item_selection_date_groups_at(key, point, &request)
+        .await
+        .unwrap();
+    assert!(done.entries.is_empty() && !done.has_more);
+    assert_eq!(done.through, request.after);
+}
+
+async fn identity_root_admission_and_paging(store: &Store) {
+    let key = space("identity-calendar-root");
+    let mut seed = vec![
+        index("imported_day"),
+        index("published_day"),
+        index("shelf"),
+        create("library", "library", json!({})),
+        create("old", "work", json!({"shelf":"featured"})),
+        create("source", "artifact", json!({"imported_day":0})),
+        link("old-source", "old", "source", "artifact", json!({})),
+        create("new", "work", json!({"published_day":1096})),
+        // A Work outside the library has the minimum; a non-Work inside has the maximum.
+        create(
+            "outside",
+            "work",
+            json!({"published_day":-100_000,"shelf":"featured"}),
+        ),
+        create(
+            "non-work",
+            "note",
+            json!({"published_day":100_000,"shelf":"featured"}),
+        ),
+        // The same two exclusions also fall between the admitted endpoints.
+        create("outside-gap", "work", json!({"published_day":365})),
+        create("non-work-gap", "note", json!({"published_day":730})),
+        create("outside-undated", "work", json!({"shelf":"featured"})),
+        create("pending", "note", json!({})),
+    ];
+    for child in ["old", "new", "non-work", "non-work-gap", "pending"] {
+        seed.push(link(
+            &format!("member-{child}"),
+            "library",
+            child,
+            "member",
+            json!({}),
+        ));
+    }
+    let made = store.item_mutate(&key, "seed", None, &seed).await.unwrap();
+    let mut selected = scope("work");
+    let ItemSelection::Query { mut query } = selected.selection else {
+        unreachable!()
+    };
+    let library = made.created_items["library"].clone();
+    let work = query.predicate.clone();
+    // Keep the top-level All scope; library membership and Work type are both
+    // input predicates on the selected Work, even when the date belongs to its source.
+    query.predicate = ItemPredicate::And {
+        predicates: vec![
+            query.predicate,
+            ItemPredicate::Scope {
+                scope: ItemQueryScope::Children {
+                    parent: library.clone(),
+                    relation: "member".into(),
+                },
+            },
+        ],
+    };
+    selected.selection = ItemSelection::Dated {
+        selection: DateQuery {
+            query,
+            unit: DateUnitSelector::Identity,
+            fields: vec![
+                field("imported_day", source("artifact")),
+                field("published_day", DateSourceSelector::Unit),
+            ],
+            reduce: DateSourceReduce::Earliest,
+            constraints: vec![],
+            group_tz: DateTimeZone::Fixed { seconds: 0 },
+            generation: "root-years".into(),
+        },
+        filter: DateMemberFilter::All,
+    };
+    let mut root = ItemSelectionDateGroupRequest {
+        scope: selected,
+        granularity: DateGranularity::Year,
+        parent: None,
+        direction: ItemSortDirection::Asc,
+        after: String::new(),
+        limit: 1,
+        expected: ItemReadVersion::from(&made.state),
+    };
+    let old = DateGroupKey::Year { year: 1970 };
+    let new = DateGroupKey::Year { year: 1973 };
+    let current = ItemReadPoint::Current;
+    assert_year_pages(store, &key, &current, root.clone(), &[old, new]).await;
+    assert_year_pages(
+        store,
+        &key,
+        &current,
+        ItemSelectionDateGroupRequest {
+            limit: 2,
+            ..root.clone()
+        },
+        &[old, new],
+    )
+    .await;
+
+    // One outgoing hop is the same membership, expressed as a non-All Item scope.
+    let mut scoped = root.clone();
+    let ItemSelection::Dated { selection, .. } = &mut scoped.scope.selection else {
+        unreachable!()
+    };
+    selection.query.scope = ItemQueryScope::Reachable {
+        root: library.clone(),
+        direction: ItemRelationDirection::Outgoing,
+        relation: "member".into(),
+        depth: ItemQueryDepth::UpTo { hops: 1 },
+        include_self: false,
+    };
+    selection.query.predicate = work;
+    assert_year_pages(store, &key, &current, scoped.clone(), &[old, new]).await;
+
+    // Top-level Children selects assertions, not the unique Items required here.
+    let ItemSelection::Dated { selection, .. } = &mut scoped.scope.selection else {
+        unreachable!()
+    };
+    selection.query.scope = ItemQueryScope::Children {
+        parent: library,
+        relation: "member".into(),
+    };
+    assert!(matches!(
+        store
+            .item_selection_date_groups_at(&key, &current, &scoped)
+            .await,
+        Err(ItemError::InvalidPage)
+    ));
+
+    let pending_or_outside = ItemPredicate::Ids {
+        ids: vec![
+            made.created_items["pending"].clone(),
+            made.created_items["outside"].clone(),
+        ],
+    };
+    let mut undated = root.clone();
+    let ItemSelection::Dated { selection, .. } = &mut undated.scope.selection else {
+        unreachable!()
+    };
+    selection.query.predicate = ItemPredicate::And {
+        predicates: vec![
+            selection.query.predicate.clone(),
+            pending_or_outside.clone(),
+        ],
+    };
+    assert_year_pages(store, &key, &current, undated.clone(), &[]).await;
+
+    // Admit just the undated library member. No dates or other memberships change.
+    let changed = store
+        .item_mutate(
+            &key,
+            "admit-pending",
+            None,
+            &[ItemMutation::AddType {
+                item: ItemRef::Id(made.created_items["pending"].clone()),
+                type_id: "work".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    root.expected = ItemReadVersion::from(&changed.state);
+    undated.expected = root.expected.clone();
+    assert_year_pages(store, &key, &current, undated, &[DateGroupKey::Unknown]).await;
+    root.direction = ItemSortDirection::Desc;
+    let retained = store
+        .item_retain_current(&key, &uuid::Uuid::new_v4().to_string())
+        .await
+        .unwrap();
+    for point in [current.clone(), ItemReadPoint::Retained(retained.clone())] {
+        assert_year_pages(
+            store,
+            &key,
+            &point,
+            root.clone(),
+            &[new, old, DateGroupKey::Unknown],
+        )
+        .await;
+    }
+    store.item_release_retained(&retained).await.unwrap();
+
+    let mut grouped = root.clone();
+    grouped.scope.groups.push(ItemGroupConstraint {
+        selector: property(DateSourceSelector::Unit, "shelf"),
+        key: scalar("featured"),
+    });
+    assert_year_pages(store, &key, &current, grouped, &[old]).await;
+    root.scope.unit_predicate = pending_or_outside;
+    assert_year_pages(store, &key, &current, root, &[DateGroupKey::Unknown]).await;
+}
+
+#[tokio::test]
+async fn sqlite_identity_root_admission_and_paging() {
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    boxed_fixture(|| identity_root_admission_and_paging(&store)).await;
+    store.close().await.unwrap();
+}
+
 pub async fn projected_fallback_and_retained(store: &Store) {
     let key = space("item-calendar");
     let mut mutations = vec![index("category"), index("provider")];

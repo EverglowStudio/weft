@@ -144,25 +144,35 @@ impl Plan {
 
     /// Apply the final Item constraints to projected units before calendar
     /// dates. Nesting selected members here would repeat the date pipeline.
-    pub(super) fn calendar_units(
+    pub(in crate::items) fn calendar_units(
         &self,
         input: &QuerySource,
         key: &ItemSpaceKey,
-    ) -> ItemResult<SelectStatement> {
+        request: &ItemSelectionDateGroupRequest,
+    ) -> ItemResult<Option<SelectStatement>> {
         if !matches!(self.unit_key, date_queries::UnitKey::Item) {
             return Err(ItemError::InvalidPage);
         }
-        let candidates = self
-            .date
-            .as_ref()
-            .ok_or(ItemError::InvalidPage)?
-            .candidate_units()?;
+        let date = self.date.as_ref().ok_or(ItemError::InvalidPage)?;
+        // Only the final-unit producer knows that no outer constraint was
+        // added. In this case rejoining the very same live Identity items
+        // contributes no membership evidence to the year root.
+        if matches!(
+            (request.granularity, request.parent),
+            (DateGranularity::Year, None)
+        ) && self.scope.groups.is_empty()
+            && self.scope.unit_predicate == ItemPredicate::default()
+            && date.can_probe_year_unit()
+        {
+            return Ok(None);
+        }
+        let candidates = date.candidate_units()?;
         let mut units = Query::select();
         units
             .from_subquery(candidates, Alias::new("u"))
             .expr_as(col("u", "unit_id"), Alias::new("unit_id"));
         self.constrain_units(input, key, &mut units)?;
-        Ok(units)
+        Ok(Some(units))
     }
 
     pub fn assertions(

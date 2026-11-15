@@ -1,8 +1,8 @@
 //! Native Time seeks with a complete, single-unit date-selection proof.
 //!
-//! The materialized admission is shared by every seek. The small path relation
-//! shares a proof across fields with identical source selectors, keeping five
-//! fields / ten families below the binding budget without global date ranking.
+//! The small path relation shares a proof across fields with identical source
+//! selectors. Known candidates either prove admission on their own live Item
+//! or use the shared, fully constrained unit relation.
 use super::*;
 use sea_orm::sea_query::IntoTableRef;
 
@@ -15,6 +15,7 @@ struct Seek<'a> {
     sources: Vec<&'a DateSourceSelector>,
     with: WithClause,
     paths: SelectStatement,
+    unit_predicate: Option<Cond>,
 }
 
 fn constant(value: i32) -> Expr {
@@ -30,10 +31,23 @@ fn union(select: &mut Option<SelectStatement>, row: SelectStatement) {
 }
 
 impl<'a> Seek<'a> {
-    fn new(plan: &'a selection::Selection) -> ItemResult<Option<Self>> {
+    fn calendar_select(
+        plan: &'a selection::Selection,
+        year_root: bool,
+        build: impl Fn(&Self) -> ItemResult<SelectStatement>,
+    ) -> ItemResult<Option<SelectStatement>> {
         let Some(mut seek) = Self::paths(plan)? else {
             return Ok(None);
         };
+        if year_root && plan.can_probe_year_unit() {
+            seek.unit_predicate = Some(seek.item_matching("seek_unit")?);
+            if let Some(select) = bounded(build(&seek)?) {
+                return Ok(Some(select));
+            }
+            // Repeating a large matching predicate per source may exceed the
+            // bind budget even when the shared admission below fits.
+            seek.unit_predicate = None;
+        }
         let mut with = plan.admitted.clone();
         with.cte(
             selection::cte(
@@ -52,7 +66,7 @@ impl<'a> Seek<'a> {
                 .to_owned(),
         );
         seek.with = with;
-        Ok(Some(seek))
+        Ok(bounded(build(&seek)?))
     }
 
     fn paths(plan: &'a selection::Selection) -> ItemResult<Option<Self>> {
@@ -112,7 +126,27 @@ impl<'a> Seek<'a> {
             sources,
             with,
             paths,
+            unit_predicate: None,
         }))
+    }
+
+    fn item_matching(&self, unit: &str) -> ItemResult<Cond> {
+        let plan = self.plan;
+        Ok(Cond::all()
+            .add(graph_queries::date_item_predicate(
+                &plan.input,
+                &ItemPredicate::Scope {
+                    scope: plan.value.query.scope.clone(),
+                },
+                &plan.key,
+                unit,
+            )?)
+            .add(graph_queries::date_item_predicate(
+                &plan.input,
+                &plan.value.query.predicate,
+                &plan.key,
+                unit,
+            )?))
     }
 
     fn join_item(&self, query: &mut SelectStatement, alias: &str, column: &str, id: Expr) {
@@ -253,16 +287,20 @@ impl<'a> Seek<'a> {
             .to_owned();
         let mut query = self.raw_candidate(source, range, query)?;
         let unit = "seek_unit";
-        let admitted = Query::select()
-            .expr(constant(1))
-            .from_as(Alias::new(UNITS), Alias::new("admitted"))
-            .and_where(col("admitted", "unit_key").eq(col(&unit, "local_id")))
-            .and_where(col("admitted", "unit_id").eq(col(&unit, "item_id")))
-            .to_owned();
-        query.and_where(Expr::exists(admitted));
+        if let Some(predicate) = &self.unit_predicate {
+            query.cond_where(predicate.clone());
+        } else {
+            let admitted = Query::select()
+                .expr(constant(1))
+                .from_as(Alias::new(UNITS), Alias::new("admitted"))
+                .and_where(col("admitted", "unit_key").eq(col(unit, "local_id")))
+                .and_where(col("admitted", "unit_id").eq(col(unit, "item_id")))
+                .to_owned();
+            query.and_where(Expr::exists(admitted));
+        }
         let local_unit = Query::select()
-            .expr_as(col(&unit, "item_id"), Alias::new("unit_id"))
-            .expr_as(col(&unit, "local_id"), Alias::new("unit_key"))
+            .expr_as(col(unit, "item_id"), Alias::new("unit_id"))
+            .expr_as(col(unit, "local_id"), Alias::new("unit_key"))
             .to_owned();
         let (with, _) = self.plan.local_dates(local_unit)?;
         let mut proof = Query::select();
@@ -300,9 +338,17 @@ impl<'a> Seek<'a> {
             .with_cte(with)
             .to_owned();
         let mut unknown = Query::select();
+        if self.unit_predicate.is_some() {
+            // Time cannot witness an undated Item. Stream the original admitted
+            // units for this one EXISTS; the known-date probes never reference it.
+            unknown
+                .from_as(Alias::new("date_units"), Alias::new("u"))
+                .with_cte(self.plan.admitted.clone());
+        } else {
+            unknown.from_as(Alias::new(UNITS), Alias::new("u"));
+        }
         unknown
             .expr(constant(1))
-            .from_as(Alias::new(UNITS), Alias::new("u"))
             .and_where(Expr::exists(dates).not())
             .limit(1);
         // No known-date filter admits an unknown unit. All and Unknown do.
@@ -394,28 +440,17 @@ pub(super) fn member_candidates(
         .and_where(col("i", "local_id").eq(col("candidate", "unit_key")))
         .and_where(col("i", "item_id").eq(col("candidate", "unit_id")))
         .and_where(col("i", "alive").eq(Expr::Constant(true.into())))
-        .cond_where(graph_queries::date_item_predicate(
-            &plan.input,
-            &ItemPredicate::Scope {
-                scope: plan.value.query.scope.clone(),
-            },
-            &plan.key,
-            "i",
-        )?)
-        .cond_where(graph_queries::date_item_predicate(
-            &plan.input,
-            &plan.value.query.predicate,
-            &plan.key,
-            "i",
-        )?)
+        .cond_where(seek.item_matching("i")?)
         .distinct();
     Ok(bounded(units.with_cte(seek.with).to_owned()))
 }
 
 pub(super) fn extent(plan: &selection::Selection) -> ItemResult<Option<SelectStatement>> {
-    let Some(seek) = Seek::new(plan)? else {
-        return Ok(None);
-    };
+    // Only the unparented Year root reads extent; children use parent bounds.
+    Seek::calendar_select(plan, true, extent_select)
+}
+
+fn extent_select(seek: &Seek<'_>) -> ItemResult<SelectStatement> {
     let mut endpoints = None;
     for (index, source) in seek.sources.iter().enumerate() {
         union(
@@ -438,7 +473,7 @@ pub(super) fn extent(plan: &selection::Selection) -> ItemResult<Option<SelectSta
     // At most sixteen paths, each with two LIMIT 1 endpoints. There is no
     // ordering/ranking/materialization of the complete selected-date relation.
     let unknown = seek.unknown()?;
-    let mut with = seek.with;
+    let mut with = seek.with.clone();
     with.cte(
         selection::cte(
             "date_seek_extrema",
@@ -457,7 +492,7 @@ pub(super) fn extent(plan: &selection::Selection) -> ItemResult<Option<SelectSta
             .expr_as(hi.max(), Alias::new(format!("hi_{label}")));
     }
     query.expr_as(Expr::exists(unknown), Alias::new("has_unknown"));
-    Ok(bounded(query.with_cte(with).to_owned()))
+    Ok(query.with_cte(with).to_owned())
 }
 
 pub(super) fn groups(
@@ -466,9 +501,21 @@ pub(super) fn groups(
     direction: ItemSortDirection,
     limit: usize,
 ) -> ItemResult<Option<SelectStatement>> {
-    let Some(seek) = Seek::new(plan)? else {
-        return Ok(None);
-    };
+    let year_root = matches!(
+        buckets.first().map(|bucket| bucket.key),
+        Some(DateGroupKey::Year { .. })
+    );
+    Seek::calendar_select(plan, year_root, |seek| {
+        group_select(seek, buckets, direction, limit)
+    })
+}
+
+fn group_select(
+    seek: &Seek<'_>,
+    buckets: &[calendar::Bucket],
+    direction: ItemSortDirection,
+    limit: usize,
+) -> ItemResult<SelectStatement> {
     let mut condition = Cond::any();
     for (index, source) in seek.sources.iter().enumerate() {
         condition = condition.add(
@@ -483,24 +530,22 @@ pub(super) fn groups(
         .and_where(col("p", "family").eq(col("r", "family")))
         .cond_where(condition)
         .to_owned();
-    let mut with = seek.with;
+    let mut with = seek.with.clone();
     with.cte(selection::cte("date_ranges", sql::ranges(buckets)?));
-    Ok(bounded(
-        Query::select()
-            .column((Alias::new("r"), Alias::new("bucket_day")))
-            .from_as(Alias::new("date_ranges"), Alias::new("r"))
-            .and_where(Expr::exists(dates))
-            .group_by_col((Alias::new("r"), Alias::new("bucket_day")))
-            .order_by(
-                (Alias::new("r"), Alias::new("bucket_day")),
-                if direction == ItemSortDirection::Asc {
-                    Order::Asc
-                } else {
-                    Order::Desc
-                },
-            )
-            .limit(limit as u64 + 1)
-            .with_cte(with)
-            .to_owned(),
-    ))
+    Ok(Query::select()
+        .column((Alias::new("r"), Alias::new("bucket_day")))
+        .from_as(Alias::new("date_ranges"), Alias::new("r"))
+        .and_where(Expr::exists(dates))
+        .group_by_col((Alias::new("r"), Alias::new("bucket_day")))
+        .order_by(
+            (Alias::new("r"), Alias::new("bucket_day")),
+            if direction == ItemSortDirection::Asc {
+                Order::Asc
+            } else {
+                Order::Desc
+            },
+        )
+        .limit(limit as u64 + 1)
+        .with_cte(with)
+        .to_owned())
 }

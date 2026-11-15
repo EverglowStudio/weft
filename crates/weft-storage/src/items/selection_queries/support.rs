@@ -67,7 +67,7 @@ impl Store {
             let binding =
                 queries::read_point_binding(point, &plan.binding(key, &"selection_calendar")?)?;
             plan.admit(&tx, key, &input).await?;
-            let units = plan.calendar_units(&input, key)?;
+            let units = plan.calendar_units(&input, key, request)?;
             bounded(
                 plan.date
                     .as_ref()

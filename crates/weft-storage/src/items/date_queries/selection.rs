@@ -277,6 +277,23 @@ impl Selection {
         Ok(())
     }
 
+    /// On this input the reverse seek already has the live Item in its space.
+    /// Its original matching query is the entire admission proof.
+    pub(super) fn can_probe_year_unit(&self) -> bool {
+        !self.input.uses_history()
+            && !self.supplied_units
+            && !self.correlated
+            && matches!(self.unit_key, UnitKey::Item)
+            && matches!(self.value.unit, DateUnitSelector::Identity)
+            && matches!(self.value.query.scope, ItemQueryScope::All)
+            && self.value.constraints.is_empty()
+            && self.source_groups.is_empty()
+            && matches!(
+                (&self.calendar_filter, &self.calendar_member_filter),
+                (None, None) | (Some(_), Some(DateMemberFilter::All))
+            )
+    }
+
     /// A complete date proof for one admitted Item. In particular, Related
     /// fields must traverse their own owners, not use LOCAL_UNIT's Unit shortcut.
     pub fn local_dates(&self, unit: SelectStatement) -> ItemResult<(WithClause, &'static str)> {

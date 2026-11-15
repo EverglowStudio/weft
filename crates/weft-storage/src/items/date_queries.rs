@@ -263,6 +263,10 @@ impl DateUnitPlan {
         self.plan.projected_units(&self.input, &self.key)
     }
 
+    pub(in crate::items) fn can_probe_year_unit(&self) -> bool {
+        matches!(self.filter, DateMemberFilter::All) && self.plan.can_probe_year_unit()
+    }
+
     /// The normalized query and projection that qualify a known candidate.
     /// Consumers can probe its origin without enumerating every eligible Item.
     pub(in crate::items) fn candidate_selection(&self) -> (&ItemQuery, &DateUnitSelector) {
@@ -316,13 +320,13 @@ impl DateUnitPlan {
     pub(in crate::items) async fn calendar_groups(
         &self,
         tx: &DatabaseTransaction,
-        units: SelectStatement,
+        units: Option<SelectStatement>,
         scope_binding: &str,
         request: &ItemSelectionDateGroupRequest,
         version: ItemReadVersion,
     ) -> ItemResult<ItemSelectionDateGroupPage> {
         let mut plan = self.plan.clone();
-        if matches!(plan.unit_key, UnitKey::Item) {
+        if let Some(units) = units {
             plan.use_units(&self.input, &self.key, units, None)?;
         }
         // Item units are constrained before dates; Assertion candidates already

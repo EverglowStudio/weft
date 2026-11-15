@@ -2,6 +2,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use super::*;
+use crate::items::selection_queries::plan::Plan;
 use sea_orm::sea_query::Func;
 use serde_json::{Value, json};
 
@@ -692,6 +693,11 @@ async fn seek_supplied_units_remain_the_membership_authority() {
     plan.use_units(&input, &key, units, None).unwrap();
     plan.set_calendar_filter(&DateMemberFilter::All).unwrap();
     plan.admit(&tx, &key, &input).await.unwrap();
+    let sql = seek::extent(&plan)
+        .unwrap()
+        .unwrap()
+        .to_string(SqliteQueryBuilder);
+    assert!(sql.contains("\"date_seek_units\""));
     assert_eq!(
         seek_extent_parity(&tx, &plan).await,
         ([None, None, Some(0), Some(0)], false)
@@ -786,6 +792,11 @@ async fn seek_retained_extents_and_groups_survive_date_changes_and_owner_deletio
         let mut plan = selection::Selection::new(&input, &key, &query("seek-retained")).unwrap();
         plan.set_calendar_filter(&DateMemberFilter::All).unwrap();
         plan.admit(&tx, &key, &input).await.unwrap();
+        let sql = seek::extent(&plan)
+            .unwrap()
+            .unwrap()
+            .to_string(SqliteQueryBuilder);
+        assert_eq!(sql.contains("\"date_seek_units\""), input.uses_history());
         assert_eq!(seek_extent_parity(&tx, &plan).await, (expected, unknown));
         let buckets: Vec<_> = [-1, 0, 1, 10, 32]
             .into_iter()
@@ -1544,19 +1555,14 @@ async fn combined_extent_confirms_unknown_before_paging_without_a_tail_read() {
     store.close().await.unwrap();
 }
 
-#[tokio::test]
-async fn related_calendar_preserves_fallback_earliest_drill_and_unknown_tail() {
-    let (store, key) = related_fixture().await;
-    let tx = store.item_query_snapshot().await.unwrap();
-    let input = QuerySource::resolve(&tx, &key, &ItemReadPoint::Current)
-        .await
-        .unwrap();
-    let version = input.version().clone();
-    tx.rollback().await.unwrap();
-    let root = ItemSelectionDateGroupRequest {
+fn year_root_request(
+    selection: DateQuery,
+    expected: ItemReadVersion,
+) -> ItemSelectionDateGroupRequest {
+    ItemSelectionDateGroupRequest {
         scope: ItemSelectionScope {
             selection: ItemSelection::Dated {
-                selection: related_query(),
+                selection,
                 filter: DateMemberFilter::All,
             },
             groups: vec![],
@@ -1568,8 +1574,221 @@ async fn related_calendar_preserves_fallback_earliest_drill_and_unknown_tail() {
         direction: ItemSortDirection::Desc,
         after: String::new(),
         limit: 1,
-        expected: version,
+        expected,
+    }
+}
+
+#[tokio::test]
+async fn year_root_current_and_same_head_retained_seek_only_matching_items() {
+    let (store, key) = related_fixture().await;
+    let retained = store.item_retain_current(&key, "year-root").await.unwrap();
+    let tx = store.item_query_snapshot().await.unwrap();
+    for point in [
+        ItemReadPoint::Current,
+        ItemReadPoint::Retained(retained.clone()),
+    ] {
+        let input = QuerySource::resolve(&tx, &key, &point).await.unwrap();
+        let request = year_root_request(related_query(), input.version().clone());
+        let outer = Plan::new(&input, &key, &request.scope).unwrap();
+        outer.admit(&tx, &key, &input).await.unwrap();
+        assert!(
+            outer
+                .calendar_units(&input, &key, &request)
+                .unwrap()
+                .is_none()
+        );
+        let date = outer.date.unwrap();
+        let mut plan = date.plan;
+        plan.set_calendar_filter(&date.filter).unwrap();
+        // Include unrelated Works' extrema and losing dates from the right Work.
+        let buckets: Vec<_> = [1780, 1790, 1800, 1890, 1900, 2023, 2024, 2025, 2026, 2027]
+            .map(|year| plan.calendar.bucket(DateGroupKey::Year { year }).unwrap())
+            .into();
+        let extent = seek::extent(&plan).unwrap().unwrap();
+        let window = seek::groups(&plan, &buckets, ItemSortDirection::Desc, 8)
+            .unwrap()
+            .unwrap();
+        for (has_unknown_probe, select) in [(true, &extent), (false, &window)] {
+            assert_seek_bindings(select);
+            for backend in [DbBackend::Sqlite, DbBackend::Postgres] {
+                let sql = backend.build(select).sql;
+                assert!(!sql.contains("\"date_seek_units\""));
+                assert_eq!(sql.contains("\"date_units\""), has_unknown_probe);
+                assert!(sql.contains("\"ft\".\"owner_key\" = \"seek_unit\".\"local_id\""));
+            }
+            let details = explain(&tx, select).await.unwrap();
+            assert!(
+                details
+                    .iter()
+                    .any(|line| line.starts_with("SEARCH seek_time ")
+                        && line.contains("weft_item_time_order")),
+                "{details:#?}"
+            );
+            assert!(
+                details.iter().all(|line| !line.contains("date_seek_units")
+                    && !line.starts_with("SEARCH admitted ")
+                    && !matches!(
+                        line.as_str(),
+                        "MATERIALIZE date_units"
+                            | "MATERIALIZE date_candidate_units"
+                            | "MATERIALIZE date_eligible"
+                    )),
+                "{details:#?}"
+            );
+        }
+        let actual = extent_signature(&tx, extent).await;
+        assert_eq!(actual, extent_signature(&tx, sql::extent(&plan)).await);
+        assert_eq!(
+            actual,
+            (
+                [
+                    Some(millis("2023-01-01T00:00Z")),
+                    Some(millis("2026-05-06T00:00Z")),
+                    Some(day("2024-02-03")),
+                    Some(day("2027-06-07")),
+                ],
+                true
+            )
+        );
+        let actual = group_days(&tx, window).await;
+        assert_eq!(
+            actual,
+            group_days(
+                &tx,
+                sql::groups(&plan, &buckets, ItemSortDirection::Desc, 8).unwrap()
+            )
+            .await
+        );
+        assert_eq!(
+            actual,
+            buckets[5..]
+                .iter()
+                .rev()
+                .map(|bucket| bucket.start_day)
+                .collect::<Vec<_>>()
+        );
+    }
+    tx.rollback().await.unwrap();
+    store.item_release_retained(&retained).await.unwrap();
+    store.close().await.unwrap();
+}
+
+#[test]
+fn year_root_keeps_outer_units_for_constrained_or_projected_selections() {
+    let input = QuerySource::current();
+    let key = ItemSpaceKey {
+        app_id: "year-root".into(),
+        workspace_id: "outer-units".into(),
     };
+    let mut value = query("work");
+    value.fields.truncate(1);
+    let request = |selection| year_root_request(selection, input.version().clone());
+    let supplied = |req: ItemSelectionDateGroupRequest| {
+        let outer = Plan::new(&input, &key, &req.scope).unwrap();
+        assert!(
+            outer.calendar_units(&input, &key, &req).unwrap().is_some(),
+            "{req:?}"
+        );
+    };
+    let mut grouped = request(value.clone());
+    grouped.scope.groups.push(ItemGroupConstraint {
+        selector: ItemGroupSelector::Property {
+            source: DateSourceSelector::Unit,
+            path: vec!["group".into()],
+        },
+        key: ItemGroupKey::Missing,
+    });
+    supplied(grouped);
+    let mut sparse = request(value.clone());
+    sparse.scope.unit_predicate = ItemPredicate::Ids { ids: vec![] };
+    supplied(sparse);
+    let mut month = request(value.clone());
+    month.granularity = DateGranularity::Month;
+    month.parent = Some(DateGroupKey::Year { year: 2024 });
+    supplied(month);
+    let mut filtered = request(value.clone());
+    let ItemSelection::Dated { filter, .. } = &mut filtered.scope.selection else {
+        unreachable!()
+    };
+    *filter = DateMemberFilter::CivilRange {
+        start_day: 0,
+        end_day: 1,
+    };
+    supplied(filtered);
+    let DateSourceSelector::Related { steps, .. } = seek_related_source(DateSourceOwner::Target)
+    else {
+        unreachable!()
+    };
+    for unit in [
+        DateUnitSelector::RelationPath { steps },
+        DateUnitSelector::Ref {
+            path: vec!["ref".into()],
+            target_predicate: ItemPredicate::default(),
+        },
+    ] {
+        supplied(request(DateQuery {
+            unit,
+            ..value.clone()
+        }));
+    }
+    let mut scoped = value.clone();
+    scoped.query.scope = ItemQueryScope::Roots {
+        relation: "parent".into(),
+    };
+    supplied(request(scoped));
+    value.constraints.push(DateConstraint {
+        field: value.fields[0].clone(),
+        reduce: value.reduce,
+        filter: DateMemberFilter::Group {
+            key: DateGroupKey::Unknown,
+        },
+    });
+    supplied(request(value));
+}
+
+#[test]
+fn year_root_wide_predicate_keeps_shared_seek_within_budget() {
+    let input = QuerySource::current();
+    let key = ItemSpaceKey {
+        app_id: "year-root".into(),
+        workspace_id: "bind-budget".into(),
+    };
+    let mut value = related_query();
+    // Two selectors produce four endpoint probes. These prefix alternatives
+    // fit admission once but repeated per endpoint would exceed 900 binds.
+    value.fields = vec![value.fields[0].clone(), value.fields[3].clone()];
+    for field in &mut value.fields {
+        field.civil_path = None;
+    }
+    value.query.predicate = ItemPredicate::Or {
+        predicates: (0..128)
+            .map(|n| ItemPredicate::Title {
+                value: format!("prefix-{n}"),
+                prefix: true,
+            })
+            .collect(),
+    };
+    let plan = selection::Selection::new(&input, &key, &value).unwrap();
+    let select = seek::extent(&plan)
+        .unwrap()
+        .expect("shared seek must still fit");
+    assert_seek_bindings(&select);
+    assert!(
+        select
+            .to_string(SqliteQueryBuilder)
+            .contains("\"date_seek_units\"")
+    );
+}
+
+#[tokio::test]
+async fn related_calendar_preserves_fallback_earliest_drill_and_unknown_tail() {
+    let (store, key) = related_fixture().await;
+    let tx = store.item_query_snapshot().await.unwrap();
+    let input = QuerySource::resolve(&tx, &key, &ItemReadPoint::Current)
+        .await
+        .unwrap();
+    let root = year_root_request(related_query(), input.version().clone());
+    tx.rollback().await.unwrap();
     for (granularity, parent, expected) in [
         (
             DateGranularity::Year,

@@ -266,9 +266,6 @@ impl Store {
             let (input, plan, _) = plan(&tx, key, point, &request.selection, None).await?;
             let binding =
                 queries::read_point_binding(point, &binding(key, &plan, &"assertion_calendar")?)?;
-            let mut units = Query::select();
-            plan.unit_key.project(&mut units, "u", true);
-            units.from_as(Alias::new("selection_units"), Alias::new("u"));
             let page = ItemSelectionDateGroupRequest {
                 scope: request.selection.scope.clone(),
                 granularity: request.granularity,
@@ -284,7 +281,7 @@ impl Store {
                     .ok_or(ItemError::InvalidPage)?
                     .calendar_groups(
                         &tx,
-                        plan.finish(units),
+                        None, // The date plan was built from the constrained assertion witnesses.
                         &binding,
                         &page,
                         input.version().clone(),
