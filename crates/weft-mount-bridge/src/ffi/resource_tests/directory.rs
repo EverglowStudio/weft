@@ -16,6 +16,10 @@ struct DirectoryFixture {
 
 impl DirectoryFixture {
     fn new() -> Arc<Self> {
+        Self::with_count(601)
+    }
+
+    fn with_count(count: u64) -> Arc<Self> {
         let root = Snapshot {
             entry: Entry {
                 occurrence_id: 2,
@@ -51,7 +55,7 @@ impl DirectoryFixture {
             sequence: 1,
             retain_id: None,
         };
-        let rows = (0..601)
+        let rows = (0..count)
             .map(|i| {
                 let mut row = root.clone();
                 row.entry.occurrence_id = i + 10;
@@ -76,7 +80,7 @@ impl DirectoryFixture {
                     total_bytes: 4096,
                     free_bytes: 4096,
                     available_bytes: 4096,
-                    total_files: 602,
+                    total_files: count + 1,
                     free_files: 0,
                 },
             },
@@ -980,4 +984,178 @@ async fn names_to_typed_cookie_keeps_dot_offsets_in_hot_and_cold_replay() {
 #[tokio::test]
 async fn typed_to_names_cookie_never_inserts_dots_in_hot_and_cold_replay() {
     mixed_attribute_mode_replay(false).await;
+}
+
+// The recorded syscall counts are synthetic acceptance budgets here, not a
+// claim about FSKit's actual callback sizes or byte packing. Exercise the real
+// bridge/protocol when a consumer resumes behind an already prefetched page.
+async fn typed_budget_replay(budgets: &[usize], resume: usize) {
+    let mut fixture = DirectoryFixture::with_count(616);
+    for (index, row) in Arc::get_mut(&mut fixture)
+        .unwrap()
+        .rows
+        .iter_mut()
+        .enumerate()
+    {
+        row.sequence = index as u64 + 2;
+        row.attributes.modify_time_ns = (index as i64 + 1) * 1_000_000_000;
+        if index >= 63 {
+            let size = index as u64 * 64;
+            row.entry.kind = EntryKind::File;
+            row.entry.file = Some(ItemFile {
+                hash: "a".repeat(64),
+                size,
+                media_type: "application/octet-stream".into(),
+            });
+            row.entry.content_revision = Some(1);
+            row.attributes.mode = 0o644;
+            row.attributes.size = size;
+            row.attributes.allocated_size = size;
+        }
+    }
+    let expected = fixture.rows.clone();
+    let server = Server::start(fixture.clone()).await;
+    let bridge = MountBridge::new(server.client.clone(), fixture.info.clone());
+    let root = bridge
+        .retain_item(bridge.root_item().await.unwrap())
+        .unwrap();
+
+    let pack = async |cookie: u64, verifier: u64, budget: usize| {
+        let lease = bridge
+            .begin_directory(root, cookie, verifier)
+            .await
+            .unwrap();
+        let mut next = cookie;
+        let mut current = verifier;
+        let mut accepted = Vec::new();
+        'callback: loop {
+            let page = bridge
+                .enumerate_item(root, lease.clone(), next, current, false)
+                .await
+                .unwrap();
+            let end = ((next as usize / 128 + 1) * 128).min(expected.len());
+            check_page(&page, &expected, next as usize, end - next as usize);
+            if current != 0 {
+                assert_eq!(page.verifier, current);
+            }
+            current = page.verifier;
+            for entry in page.entries {
+                // Swift selects attributes before packEntry, including the
+                // candidate rejected by a full packer. It creates no FSItem.
+                assert_eq!(
+                    bridge.select_snapshot(0, entry.snapshot.clone()).unwrap(),
+                    entry.snapshot
+                );
+                if accepted.len() == budget {
+                    assert_eq!(entry.snapshot, expected[next as usize]);
+                    assert_eq!(entry.next_cookie, next + 1);
+                    break 'callback;
+                }
+                next = entry.next_cookie;
+                accepted.push(entry);
+            }
+            if !page.has_more {
+                break;
+            }
+        }
+        assert_eq!(next, cookie + accepted.len() as u64);
+        bridge.end_directory(lease).await.unwrap();
+        assert!(lock(&fixture.leases).is_empty());
+        (accepted, current)
+    };
+
+    let mut accepted = Vec::new();
+    let mut verifier = 0;
+    for &budget in budgets {
+        let (batch, current) = pack(accepted.len() as u64, verifier, budget).await;
+        assert_eq!(batch.len(), budget);
+        accepted.extend(batch);
+        verifier = current;
+    }
+    assert_eq!(accepted.len(), resume);
+    assert_eq!(fixture.pages.load(Ordering::SeqCst), resume / 128 + 1);
+
+    let boundary = (resume / 128 + 1) * 128;
+    let lease = bridge
+        .begin_directory(root, resume as u64, verifier)
+        .await
+        .unwrap();
+    let suffix = bridge
+        .enumerate_item(root, lease.clone(), resume as u64, verifier, false)
+        .await
+        .unwrap();
+    check_page(&suffix, &expected, resume, boundary - resume);
+    let prefetched = bridge
+        .enumerate_item(root, lease.clone(), boundary as u64, verifier, false)
+        .await
+        .unwrap();
+    check_page(
+        &prefetched,
+        &expected,
+        boundary,
+        (expected.len() - boundary).min(128),
+    );
+    for entry in &prefetched.entries {
+        assert_eq!(
+            bridge.select_snapshot(0, entry.snapshot.clone()).unwrap(),
+            entry.snapshot
+        );
+    }
+    bridge.end_directory(lease).await.unwrap();
+    let reads = fixture.pages.load(Ordering::SeqCst);
+
+    // Reject the very first replayed row, end that callback, then cross the
+    // boundary in another callback. Neither refusal nor prefetch consumes it.
+    let (empty, current) = pack(resume as u64, verifier, 0).await;
+    assert!(empty.is_empty());
+    assert_eq!(current, verifier);
+    assert_eq!(fixture.pages.load(Ordering::SeqCst), reads);
+    let budget = *budgets.last().unwrap();
+    let (batch, current) = pack(resume as u64, verifier, budget).await;
+    assert_eq!(current, verifier);
+    assert_eq!(&batch[..boundary - resume], suffix.entries.as_slice());
+    assert_eq!(
+        &batch[boundary - resume..],
+        &prefetched.entries[..budget - (boundary - resume)]
+    );
+    assert_eq!(fixture.pages.load(Ordering::SeqCst), reads);
+    accepted.extend(batch);
+    while accepted.len() < expected.len() {
+        let (batch, current) = pack(accepted.len() as u64, verifier, budget).await;
+        assert_eq!(current, verifier);
+        assert!(!batch.is_empty());
+        accepted.extend(batch);
+    }
+    let (eof, current) = pack(accepted.len() as u64, verifier, budget).await;
+    assert!(eof.is_empty());
+    assert_eq!(current, verifier);
+    for (index, entry) in accepted.iter().enumerate() {
+        assert_eq!(entry.snapshot, expected[index]);
+        assert_eq!(entry.next_cookie, index as u64 + 1);
+    }
+    assert_eq!(accepted.len(), expected.len());
+    assert_eq!(fixture.pages.load(Ordering::SeqCst), 5);
+    assert!(lock(&fixture.dot_cursors).is_empty());
+    assert_eq!(lock(&fixture.retains).len(), 1);
+    {
+        let state = lock(&bridge.inner.state);
+        assert_eq!((state.items.len(), state.retains.len()), (1, 1));
+        assert_eq!((state.retain_reservations, state.unadopted), (0, 0));
+        assert!(state.releases.is_empty());
+    }
+    server.close(&bridge, root).await;
+}
+
+#[tokio::test]
+async fn typed_budget_replay_8k_383_after_prefetch() {
+    typed_budget_replay(
+        &[28, 28, 28, 28, 27, 28, 27, 26, 27, 27, 28, 27, 26, 28],
+        383,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn typed_budget_replay_16k_503_after_prefetch() {
+    typed_budget_replay(&[56, 57, 56, 54, 55, 56, 55, 57, 57], 503).await;
 }
