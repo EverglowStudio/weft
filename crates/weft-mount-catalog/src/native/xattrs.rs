@@ -79,12 +79,11 @@ impl CatalogStore {
         key: &str,
     ) -> CatalogResult<Vec<u8>> {
         name(key)?;
-        let tx = self.begin().await?;
+        let tx = self.attribute_read_snapshot().await?;
         let result = async {
             let value = crate::incarnation::validate(&tx, mount, occurrence, native_incarnation)
                 .await?
                 .entry;
-            config(&tx, mount).await?;
             let row = xattr::Entity::find_by_id((
                 mount.to_owned(),
                 sql::number(value.file_id.0)?,
@@ -110,12 +109,11 @@ impl CatalogStore {
         occurrence: OccurrenceId,
         native_incarnation: u64,
     ) -> CatalogResult<Vec<String>> {
-        let tx = self.begin().await?;
+        let tx = self.attribute_read_snapshot().await?;
         let result = async {
             let value = crate::incarnation::validate(&tx, mount, occurrence, native_incarnation)
                 .await?
                 .entry;
-            config(&tx, mount).await?;
             let names = xattr::Entity::find()
                 .select_only()
                 .column(xattr::Column::Name)
