@@ -6,8 +6,9 @@ use crate::{
     sql,
 };
 use sea_orm::{
-    ColumnTrait, DatabaseTransaction, EntityTrait, IntoActiveModel, PaginatorTrait, QueryFilter,
-    Set, sea_query::OnConflict,
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, FromQueryResult,
+    IntoActiveModel, Iterable, QueryFilter, Set,
+    sea_query::{Alias, Asterisk, Expr, ExprTrait, IdenStatic, OnConflict, Query},
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -30,6 +31,10 @@ async fn config(tx: &DatabaseTransaction, mount: &str) -> CatalogResult<native_m
         .one(tx)
         .await?
         .ok_or(CatalogError::Invalid)?;
+    config_row(value)
+}
+
+fn config_row(value: native_mount::Model) -> CatalogResult<native_mount::Model> {
     if !(0..i64::from(u32::MAX)).contains(&value.uid)
         || !(0..i64::from(u32::MAX)).contains(&value.gid)
     {
@@ -190,17 +195,70 @@ pub(crate) async fn raw_snapshot(
     value: Entry,
     parent_file_id: crate::FileId,
 ) -> CatalogResult<AttributeSnapshot> {
-    let owner = config(tx, mount).await?;
-    let row = load(tx, &owner, &value).await?;
-    let link_count = entry::Entity::find()
-        .filter(entry::Column::MountId.eq(mount))
-        .filter(entry::Column::FileId.eq(sql::number(value.file_id.0)?))
-        .filter(entry::Column::NativeIncarnation.eq(sql::number(value.native_incarnation)?))
-        .filter(entry::Column::Reserved.eq(false))
-        .filter(entry::Column::LiveName.is_not_null())
-        .count(tx)
-        .await?;
-    let revision = snapshot_revision(tx).await?;
+    // Bind out-of-range IDs as NULL, then report Capacity at the original
+    // validation points below instead of preceding the owner/attribute errors.
+    let file_id = i64::try_from(value.file_id.0).ok();
+    let incarnation = i64::try_from(value.native_incarnation).ok();
+    let links = Query::select()
+        .expr(Expr::col(Asterisk).count())
+        .from(entry::Entity)
+        .and_where(entry::Column::MountId.eq(mount))
+        .and_where(entry::Column::FileId.eq(file_id))
+        .and_where(entry::Column::NativeIncarnation.eq(incarnation))
+        .and_where(entry::Column::Reserved.eq(false))
+        .and_where(entry::Column::LiveName.is_not_null())
+        .to_owned();
+    let mut query = Query::select();
+    for column in native_mount::Column::iter() {
+        query.expr_as(
+            Expr::col(column.as_column_ref()),
+            Alias::new(format!("owner_{}", column.as_str())),
+        );
+    }
+    for column in attributes::Column::iter() {
+        query.expr_as(
+            Expr::col(column.as_column_ref()),
+            Alias::new(format!("attrs_{}", column.as_str())),
+        );
+    }
+    for column in metadata::Column::iter() {
+        query.expr_as(
+            Expr::col(column.as_column_ref()),
+            Alias::new(format!("revision_{}", column.as_str())),
+        );
+    }
+    query
+        .expr_as(links, Alias::new("link_count"))
+        .from(native_mount::Entity)
+        .left_join(
+            attributes::Entity,
+            Expr::col(attributes::Column::MountId.as_column_ref())
+                .eq(Expr::col(native_mount::Column::MountId.as_column_ref()))
+                .and(attributes::Column::FileId.eq(file_id)),
+        )
+        .left_join(metadata::Entity, metadata::Column::Id.eq(1))
+        .and_where(native_mount::Column::MountId.eq(mount));
+    let result = tx.query_one(&query).await?;
+    let result = result.ok_or(CatalogError::Invalid)?;
+    let owner = config_row(native_mount::Model::from_query_result(&result, "owner_")?)?;
+    sql::number(value.file_id.0)?;
+    // Only an absent joined primary key means defaults. Decode an existing
+    // row strictly so malformed fields cannot be mistaken for missing attrs.
+    let row = if result
+        .try_get::<Option<i64>>("", "attrs_file_id")?
+        .is_some()
+    {
+        Some(attributes::Model::from_query_result(&result, "attrs_")?)
+    } else {
+        None
+    };
+    let row = attribute_row(&owner, &value, row)?;
+    sql::number(value.native_incarnation)?;
+    let link_count = result.try_get::<i64>("", "link_count")? as u64;
+    if result.try_get::<Option<i32>>("", "revision_id")?.is_none() {
+        return Err(CatalogError::Schema);
+    }
+    let revision = revision_row(metadata::Model::from_query_result(&result, "revision_")?)?;
     Ok(assemble(
         value,
         parent_file_id,
@@ -216,6 +274,10 @@ async fn snapshot_revision(tx: &DatabaseTransaction) -> CatalogResult<u64> {
         .one(tx)
         .await?
         .ok_or(CatalogError::Schema)?;
+    revision_row(revision)
+}
+
+fn revision_row(revision: metadata::Model) -> CatalogResult<u64> {
     if revision.schema_version != crate::schema::VERSION || revision.revision < 0 {
         return Err(CatalogError::Schema);
     }
