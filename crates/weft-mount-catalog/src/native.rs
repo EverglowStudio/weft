@@ -12,6 +12,7 @@ use sea_orm::{
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod create;
+mod page;
 mod xattrs;
 
 fn now_ns() -> CatalogResult<i64> {
@@ -79,10 +80,18 @@ async fn load(
     let row =
         attributes::Entity::find_by_id((owner.mount_id.clone(), sql::number(value.file_id.0)?))
             .one(tx)
-            .await?
-            // Existing graph projections have stable mount defaults until their
-            // first explicit metadata mutation. Reads never create or repair rows.
-            .unwrap_or_else(|| initial(owner, value, owner.initialized_ns));
+            .await?;
+    attribute_row(owner, value, row)
+}
+
+fn attribute_row(
+    owner: &native_mount::Model,
+    value: &Entry,
+    row: Option<attributes::Model>,
+) -> CatalogResult<attributes::Model> {
+    // Existing graph projections have stable mount defaults until their
+    // first explicit metadata mutation. Reads never create or repair rows.
+    let row = row.unwrap_or_else(|| initial(owner, value, owner.initialized_ns));
     if !(0..=0o7777).contains(&row.mode)
         || row.flags < 0
         || row.flags > i64::from(u32::MAX)
@@ -186,6 +195,18 @@ pub(crate) async fn raw_snapshot(
         .filter(entry::Column::LiveName.is_not_null())
         .count(tx)
         .await?;
+    let revision = snapshot_revision(tx).await?;
+    Ok(assemble(
+        value,
+        parent_file_id,
+        &owner,
+        row,
+        link_count,
+        revision,
+    ))
+}
+
+async fn snapshot_revision(tx: &DatabaseTransaction) -> CatalogResult<u64> {
     let revision = metadata::Entity::find_by_id(1)
         .one(tx)
         .await?
@@ -193,7 +214,18 @@ pub(crate) async fn raw_snapshot(
     if revision.schema_version != crate::schema::VERSION || revision.revision < 0 {
         return Err(CatalogError::Schema);
     }
-    Ok(AttributeSnapshot {
+    Ok(revision.revision as u64)
+}
+
+fn assemble(
+    value: Entry,
+    parent_file_id: crate::FileId,
+    owner: &native_mount::Model,
+    row: attributes::Model,
+    link_count: u64,
+    revision: u64,
+) -> AttributeSnapshot {
+    AttributeSnapshot {
         entry: value,
         parent_file_id,
         attributes: Attributes {
@@ -209,8 +241,8 @@ pub(crate) async fn raw_snapshot(
             added_time_ns: row.added_time_ns,
             backup_time_ns: row.backup_time_ns,
         },
-        revision: revision.revision as u64,
-    })
+        revision,
+    }
 }
 
 /// Called only for a newly allocated inode, never to reset an alias's metadata.

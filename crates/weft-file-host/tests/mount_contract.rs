@@ -147,11 +147,16 @@ async fn real_unmounted_catalog_and_strict_storage_reopen() {
     assert!(f.temporary.path().exists());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn real_authenticated_connect_queries_the_composed_host() {
-    let f = Fixture::new().await;
-    let token = "mount-contract-auth-token-0000000000000001";
-    let expected = format!("Bearer {token}");
+const MOUNT_TOKEN: &str = "mount-contract-auth-token-0000000000000001";
+
+async fn serve_mount(
+    mount: Arc<MountHost>,
+) -> (
+    String,
+    weft_core::CancellationToken,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    let expected = format!("Bearer {MOUNT_TOKEN}");
     let authorize: wire::rpc::Authorizer = Arc::new(move |context| {
         if context
             .header("authorization")
@@ -165,7 +170,7 @@ async fn real_authenticated_connect_queries_the_composed_host() {
             ))
         }
     });
-    let router = wire::rpc::register(f.mount.clone(), authorize, connectrpc::Router::new());
+    let router = wire::rpc::register(mount, authorize, connectrpc::Router::new());
     let service = weft_core::rpc::configured_service(router);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -175,7 +180,14 @@ async fn real_authenticated_connect_queries_the_composed_host() {
         service,
         stop.clone(),
     ));
-    let client = wire::MountClient::authenticated_loopback(&url, token).unwrap();
+    (url, stop, server)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_authenticated_connect_queries_the_composed_host() {
+    let f = Fixture::new().await;
+    let (url, stop, server) = serve_mount(f.mount.clone()).await;
+    let client = wire::MountClient::authenticated_loopback(&url, MOUNT_TOKEN).unwrap();
     #[cfg(target_os = "macos")]
     let info = client
         .bootstrap(wire::BootstrapRequest {
@@ -296,6 +308,122 @@ mod macos {
         );
         f.mount.native_ready(first.session.clone()).await.unwrap();
         (first, identity)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn directory_page_matches_exact_snapshots_with_dirty_writer() {
+        let f = Fixture::new().await;
+        let process = Process::new();
+        let (info, _) = bootstrap(&f, &process).await;
+        let (url, stop, server) = serve_mount(f.mount.clone()).await;
+        let client = wire::MountClient::authenticated_loopback(&url, MOUNT_TOKEN).unwrap();
+        let target = |item: &wire::Snapshot| wire::ItemRequest {
+            session: info.session.clone(),
+            item: item.entry.identity(),
+            native_incarnation: item.native_incarnation,
+        };
+        let create = |name: &str, kind| {
+            client.create(wire::CreateRequest {
+                session: info.session.clone(),
+                operation_id: id(),
+                parent: info.root.entry.occurrence_id,
+                name: name.into(),
+                kind,
+                attributes: Default::default(),
+            })
+        };
+        let dirty = create("dirty", wire::EntryKind::File).await.unwrap().item;
+        create("clean", wire::EntryKind::File).await.unwrap();
+        create("folder", wire::EntryKind::Directory).await.unwrap();
+        let handle = wire::HandleRequest {
+            session: info.session.clone(),
+            handle_id: id(),
+        };
+        client
+            .open(wire::OpenRequest {
+                target: target(&dirty),
+                handle_id: handle.handle_id.clone(),
+                mode: wire::OpenMode::Write,
+            })
+            .await
+            .unwrap();
+        let bytes = b"unflushed bytes";
+        client
+            .write(wire::WriteRequest {
+                handle: handle.clone(),
+                operation_id: id(),
+                offset: 0,
+                data: bytes.to_vec(),
+            })
+            .await
+            .unwrap();
+
+        let catalog = CatalogStore::open(&f.host.platform()).await.unwrap();
+        let mut through = String::new();
+        let mut seen = Vec::new();
+        for (len, more) in [(2, true), (1, false), (0, false)] {
+            let listed = catalog
+                .page(
+                    &info.session.mount_id,
+                    weft_mount_catalog::OccurrenceId::ROOT,
+                    &through,
+                    2,
+                )
+                .await
+                .unwrap();
+            assert_eq!((listed.entries.len(), listed.has_more), (len, more));
+            let mut expected = Vec::new();
+            for entry in listed.entries {
+                let mut exact = client
+                    .get(wire::ItemRequest {
+                        session: info.session.clone(),
+                        item: wire::ItemIdentity {
+                            occurrence_id: entry.occurrence_id.0,
+                            file_id: entry.file_id.0,
+                        },
+                        native_incarnation: entry.native_incarnation,
+                    })
+                    .await
+                    .unwrap();
+                // This session's next observations are the same rows in one page.
+                exact.sequence += len as u64;
+                expected.push(exact);
+            }
+            let page = client
+                .page(wire::PageRequest {
+                    target: target(&info.root),
+                    through,
+                    limit: 2,
+                    lease_id: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                page,
+                wire::DirectoryPage {
+                    entries: expected,
+                    through: listed.through,
+                    has_more: listed.has_more,
+                }
+            );
+            through = page.through;
+            seen.extend(page.entries);
+        }
+        assert!(seen.iter().all(|item| item.retain_id.is_none()));
+        let displayed = seen
+            .iter()
+            .find(|item| item.entry.occurrence_id == dirty.entry.occurrence_id)
+            .unwrap();
+        assert_eq!(displayed.entry.file.as_ref().unwrap().size, 0);
+        assert_eq!(displayed.attributes.size, bytes.len() as u64);
+        assert_eq!(displayed.attributes.allocated_size, bytes.len() as u64);
+
+        client.close(handle).await.unwrap();
+        client.detach(info.session).await.unwrap();
+        f.host.close().await.unwrap();
+        client.close_transport().await;
+        stop.cancel();
+        server.await.unwrap().unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

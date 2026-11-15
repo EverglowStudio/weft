@@ -98,6 +98,69 @@ async fn replace(f: &Fixture, source: &Entry) -> (StagedPublication, Entry) {
 }
 
 #[tokio::test]
+async fn native_attribute_page_reads_reserved_replaced_and_pending_aliases_exactly() {
+    let f = configured(100).await;
+    let mount = &f.config.mount_id;
+    let old = f.path(&["P1", "alias.bin"]).await;
+    let pending = f.path(&["P2", "Shared", "media.bin"]).await;
+    remote(&f, &f.new).await;
+    let intent = plan(&f, &old, old.parent).await;
+    let stage = f.catalog.prepare_staged(&intent).await.unwrap();
+    let key = |entry: &Entry| (entry.occurrence_id, entry.native_incarnation);
+    let reserved = key(&stage.temporary);
+    assert!(matches!(
+        f.catalog
+            .attributes_native(mount, reserved.0, reserved.1)
+            .await,
+        Err(CatalogError::NotFound)
+    ));
+    assert!(matches!(
+        f.catalog
+            .attributes_native_page(mount, &[key(&old), reserved])
+            .await,
+        Err(CatalogError::NotFound)
+    ));
+    deliver(&f, &intent, &first(&stage)).await;
+    let current = deliver(&f, &intent, &terminal(&stage)).await.entry.unwrap();
+    assert_eq!(old.occurrence_id, current.occurrence_id);
+    assert_ne!(old.native_incarnation, current.native_incarnation);
+    assert_eq!(pending.file_id, current.file_id);
+    f.catalog
+        .set_attributes(&set_attrs(
+            &f,
+            &current,
+            AttributeUpdate {
+                mode: Some(0o601),
+                modify_time_ns: Some(17),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap();
+
+    let entries = [&current, &old, &stage.temporary, &pending, &current];
+    let page = f
+        .catalog
+        .attributes_native_page(mount, &entries.map(key))
+        .await
+        .unwrap();
+    assert_eq!(page.len(), entries.len());
+    for (actual, entry) in page.iter().zip(entries) {
+        assert_eq!(
+            serde_json::to_vec(actual).unwrap(),
+            serde_json::to_vec(&native(&f, entry).await).unwrap()
+        );
+    }
+    assert!(page[0].entry.present && page[3].entry.present);
+    assert!(!page[1].entry.present && !page[2].entry.present);
+    assert_eq!(page[0].attributes.mode, 0o601);
+    assert_eq!(page[1].attributes.mode, 0o644);
+    assert_eq!(page[2].entry.file.as_ref(), Some(&f.new));
+    assert_eq!(page[3].entry.file.as_ref(), Some(&f.old));
+    f.close().await;
+}
+
+#[tokio::test]
 async fn remote_aliases_share_new_native_object_but_each_waits_for_actual_replace() {
     tokio::time::timeout(WAIT, async {
         let f = configured(100).await;

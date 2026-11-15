@@ -461,17 +461,21 @@ impl MountService for MountHost {
                             generation.as_deref(),
                         )
                         .await?;
-                    let mut entries = Vec::with_capacity(page.entries.len());
-                    // Enumeration does not retain FSItems; lookup/open own explicit leases.
-                    for entry in page.entries {
+                    // Enumeration observes these exact identities without retaining FSItems.
+                    let requested: Vec<_> = page
+                        .entries
+                        .into_iter()
+                        .map(|entry| (entry.occurrence_id, entry.native_incarnation))
+                        .collect();
+                    let observed = inner
+                        .catalog
+                        .attributes_native_page(&inner.options.catalog.mount_id, &requested)
+                        .await?;
+                    let mut entries = Vec::with_capacity(observed.len());
+                    for snapshot in observed {
                         entries.push(
                             inner
-                                .snapshot_at(
-                                    entry.occurrence_id.0,
-                                    entry.native_incarnation,
-                                    &mut order,
-                                    &file_use,
-                                )
+                                .convert_snapshot(snapshot, &mut order, &file_use)
                                 .await?,
                         );
                     }

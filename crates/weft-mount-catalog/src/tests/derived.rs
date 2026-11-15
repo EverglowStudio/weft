@@ -10,6 +10,8 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+mod attribute_page;
+
 struct Files {
     store: Arc<Store>,
     lookups: Arc<AtomicUsize>,

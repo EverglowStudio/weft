@@ -251,6 +251,30 @@ pub(crate) async fn discard_temporary(
     Ok(())
 }
 
+pub(crate) fn unbound_generation(row: &entry::Model) -> bool {
+    row.generation_id.is_some() && row.bound_entry_id.is_none()
+}
+
+/// A derived file keeps its own revision and initial attributes, but its
+/// live link count still comes from this transaction's namespace.
+pub(crate) fn apply_derived_version(
+    snapshot: &mut AttributeSnapshot,
+    version: &incarnation::Model,
+) -> CatalogResult<()> {
+    if version.file_id != sql::number(snapshot.entry.file_id.0)?
+        || version.canonical_item_id != snapshot.entry.canonical_item_id
+    {
+        return Err(CatalogError::Schema);
+    }
+    if let Some(encoded) = &version.initial_attributes {
+        let mut attributes: Attributes = sql::decode(encoded)?;
+        attributes.link_count = snapshot.attributes.link_count;
+        snapshot.attributes = attributes;
+    }
+    snapshot.entry.content_revision = Some(version.revision as u64);
+    Ok(())
+}
+
 /// No latest-identity fallback: locate this exact current row or actual native
 /// tombstone, then resolve bytes/metadata only inside its own generation.
 pub(crate) async fn snapshot(
@@ -272,7 +296,7 @@ pub(crate) async fn snapshot(
     {
         let value = sql::snapshot(&row)?;
         let parent = sql::snapshot(&sql::entry(tx, mount, value.parent).await?)?.file_id;
-        if row.generation_id.is_some() && row.bound_entry_id.is_none() {
+        if unbound_generation(&row) {
             // Lazy derived files are readonly virtual inodes, not aliases of
             // the writable object table. Retirement keeps these bounded rows
             // for exact native handles without retaining the metadata input.
@@ -283,17 +307,7 @@ pub(crate) async fn snapshot(
                         .one(tx)
                         .await?
                         .ok_or(CatalogError::Schema)?;
-                if version.file_id != row.file_id
-                    || version.canonical_item_id != row.canonical_item_id
-                {
-                    return Err(CatalogError::Schema);
-                }
-                if let Some(attributes) = version.initial_attributes {
-                    let mut attributes: Attributes = sql::decode(&attributes)?;
-                    attributes.link_count = snapshot.attributes.link_count;
-                    snapshot.attributes = attributes;
-                }
-                snapshot.entry.content_revision = Some(version.revision as u64);
+                apply_derived_version(&mut snapshot, &version)?;
             }
             return Ok(snapshot);
         }
