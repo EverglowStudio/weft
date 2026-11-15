@@ -12,7 +12,7 @@ use std::collections::{BTreeSet, HashMap};
 
 impl CatalogStore {
     /// Keep the caller's occurrence order, including repeated identities. The
-    /// returned data is from one catalog fence; no read realizes or retains an item.
+    /// returned data is from one deferred snapshot; no read realizes or retains an item.
     pub async fn attributes_native_page(
         &self,
         mount: &str,
@@ -24,7 +24,7 @@ impl CatalogStore {
         if requested.is_empty() {
             return Ok(Vec::new());
         }
-        let tx = self.begin().await?;
+        let tx = self.attribute_read_snapshot().await?;
         let result = snapshots(&tx, mount, requested).await;
         sql::finish(tx, result).await
     }

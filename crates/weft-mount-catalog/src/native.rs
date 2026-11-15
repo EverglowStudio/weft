@@ -342,7 +342,7 @@ impl CatalogStore {
         mount: &str,
         occurrence: OccurrenceId,
     ) -> CatalogResult<AttributeSnapshot> {
-        let tx = self.begin().await?;
+        let tx = self.attribute_read_snapshot().await?;
         let result = snapshot(&tx, mount, occurrence).await;
         sql::finish(tx, result).await
     }
@@ -439,7 +439,7 @@ impl CatalogStore {
         occurrence: OccurrenceId,
         native_incarnation: u64,
     ) -> CatalogResult<AttributeSnapshot> {
-        let tx = self.begin().await?;
+        let tx = self.attribute_read_snapshot().await?;
         let result = crate::incarnation::snapshot(&tx, mount, occurrence, native_incarnation).await;
         sql::finish(tx, result).await
     }

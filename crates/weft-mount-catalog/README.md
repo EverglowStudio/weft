@@ -340,6 +340,16 @@ does not copy platform schema, CRDT checkpoints or the full graph. Public
 `CatalogStore::new(&Store)` constructs a handle without DDL or validation; use it
 only after explicit initialization/strict open of that same Store.
 
+`attributes`, `attributes_native` and nonempty `attributes_native_page` use one
+deferred SQLite read transaction per call. Identity, public parent mapping,
+attributes, links, file version and catalog revision share that snapshot,
+including exact retired native identities. With WAL, an independent uncommitted
+writer does not block these reads: they see committed data, and a later call sees
+the new version after commit. Reads keep the catalog schema/data checks and do
+not initialize or repair rows. They do not acquire the file-lifecycle writer
+fence; `validate_native`, mutations and composed lifecycle/writeback transactions
+still use the original Immediate transaction and fence.
+
 `CatalogStore::begin().await` uses the same SeaORM transaction mode as Item storage:
 
 ```rust,ignore

@@ -86,6 +86,15 @@ impl CatalogStore {
         Ok(tx)
     }
 
+    /// One deferred SQLite snapshot for the pure attribute readers. The Store
+    /// and catalog must already be initialized or strictly opened. These paths
+    /// neither retain file references nor perform lifecycle work, so they do
+    /// not need the metadata-writer fence in `begin`.
+    pub(crate) async fn attribute_read_snapshot(&self) -> CatalogResult<DatabaseTransaction> {
+        self.check_backend()?;
+        Ok(self.connection.begin_with_config(None, None).await?)
+    }
+
     pub async fn create_mount(&self, config: &MountConfig) -> CatalogResult<Entry> {
         sql::uuid(&config.mount_id)?;
         sql::uuid(&config.root_item_id)?;
