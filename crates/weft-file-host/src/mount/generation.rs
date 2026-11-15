@@ -195,7 +195,7 @@ impl Inner {
         files: Vec<weft_storage::items::ItemFile>,
     ) -> Result<std::collections::BTreeMap<String, weft_core::files::FileReader>> {
         let cas = self.files.clone();
-        Ok(tokio::task::spawn_blocking(move || -> Result<_> {
+        tokio::task::spawn_blocking(move || -> Result<_> {
             let mut readers = std::collections::BTreeMap::new();
             for file in files {
                 let reader = match readers.entry(file.hash.clone()) {
@@ -210,7 +210,7 @@ impl Inner {
             }
             Ok(readers)
         })
-        .await??)
+        .await?
     }
 
     pub(super) async fn pin_existing_generations(&self) -> Result<()> {
