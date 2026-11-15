@@ -1,3 +1,5 @@
+pub mod peer;
+
 use bytes::Bytes;
 use futures::{FutureExt, future::BoxFuture};
 use http::{Request, Response, StatusCode, header};
@@ -160,6 +162,15 @@ impl Server {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}/", listener.local_addr().unwrap());
         let client = Client::authenticated_loopback(&origin, PAIRING).unwrap();
+        Self::serve(store, listener, client, None)
+    }
+
+    fn serve(
+        store: FileStore,
+        listener: TcpListener,
+        client: Client,
+        peer: Option<peer::TlsPeer>,
+    ) -> Self {
         let probe = Arc::new(Probe::default());
         let state = probe.clone();
         let stop = CancellationToken::new();
@@ -176,15 +187,21 @@ impl Server {
                     accepted = listener.accept() => {
                         let (socket, _) = accepted.unwrap();
                         let (http, rpc, probe, stop) = (http.clone(), rpc.clone(), state.clone(), shutdown.clone());
+                        let peer = peer.clone();
                         connections.spawn(async move {
+                            let acceptor = peer.as_ref().map(|peer| peer.acceptor.clone());
                             let service = service_fn(move |request: Request<Incoming>| {
-                                let (http, rpc, probe) = (http.clone(), rpc.clone(), probe.clone());
+                                let (http, rpc, probe, peer) = (http.clone(), rpc.clone(), probe.clone(), peer.clone());
                                 async move {
+                                    let path = request.uri().path();
+                                    if let Some(peer) = &peer { peer.record(path); }
                                     let authorization = format!("Bearer {PAIRING}");
                                     if request.headers().get(header::AUTHORIZATION).and_then(|value| value.to_str().ok()) != Some(authorization.as_str()) {
                                         return Ok::<_, Infallible>(empty(StatusCode::UNAUTHORIZED));
                                     }
-                                    let response = if request.uri().path().starts_with(FILE_HTTP_PREFIX) {
+                                    let response = if let Some(peer) = peer && path == peer::IDENTIFY {
+                                        peer.service.oneshot(request).await.unwrap().map(connect_body)
+                                    } else if path.starts_with(FILE_HTTP_PREFIX) {
                                         range_response(&http, request, probe).await
                                     } else {
                                         probe.controls.fetch_add(1, Ordering::AcqRel);
@@ -196,12 +213,18 @@ impl Server {
                                 }
                             });
                             let builder = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
-                            let connection = builder.serve_connection(TokioIo::new(socket), service);
-                            tokio::pin!(connection);
+                            let connection = async {
+                                if let Some(acceptor) = acceptor {
+                                    let stream = acceptor.accept(socket).await.unwrap();
+                                    let _ = builder.serve_connection(TokioIo::new(stream), service).await;
+                                } else {
+                                    let _ = builder.serve_connection(TokioIo::new(socket), service).await;
+                                }
+                            };
                             tokio::select! {
                                 // Body faults intentionally break a connection. Both arms drop the
                                 // concrete hyper connection/body, not just a test observation flag.
-                                _ = &mut connection => {},
+                                _ = connection => {},
                                 _ = stop.cancelled() => {},
                             }
                         });

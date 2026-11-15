@@ -1,11 +1,10 @@
-use crate::{CacheError, CacheResult, CancellationToken, Manifest};
+use crate::{CacheError, CacheResult, CancellationToken, Manifest, ReadPeer};
 use connectrpc::client::ClientTransport;
 use http::{Request, StatusCode, Uri, header};
 use http_body_util::{BodyExt, Empty};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 use weft_core::{
-    client::Client,
     file_reads::ReadTicket,
     files::{CHUNK_SIZE, FileClient, FileError, FileRemote, MAX_MANIFEST_PAGE_CHUNKS},
     transport::Transport,
@@ -14,7 +13,7 @@ use weft_core::{
 /// Reuses the pairing's transport, TLS trust and authentication. No second HTTP client or routes.
 pub(crate) struct Remote {
     manifest: Manifest,
-    client: Client,
+    peer: ReadPeer,
     rpc: FileClient,
     transport: Transport,
     base: Uri,
@@ -24,12 +23,13 @@ pub(crate) struct Remote {
 }
 
 impl Remote {
-    pub fn new(manifest: Manifest, client: Client, ttl: u32) -> CacheResult<Arc<Self>> {
+    pub fn new(manifest: Manifest, peer: ReadPeer, ttl: u32) -> CacheResult<Arc<Self>> {
         manifest.validate()?;
         if !(1..=300).contains(&ttl) {
             return Err(CacheError::Invalid("ticket TTL must be 1..=300 seconds"));
         }
-        let (transport, config) = client
+        let (transport, config) = peer
+            .client()
             .connection()
             .ok_or(CacheError::Invalid("remote HTTP client required"))?;
         if !matches!(transport, Transport::Http(_))
@@ -40,7 +40,7 @@ impl Remote {
         }
         Ok(Arc::new(Self {
             manifest,
-            client,
+            peer,
             rpc: FileClient::new(transport.clone(), config.clone()),
             transport,
             base: config.base_uri().clone(),
@@ -55,17 +55,17 @@ impl Remote {
         index: u64,
         stop: &CancellationToken,
     ) -> CacheResult<(Vec<u8>, [u8; 32])> {
-        let lifetime = self.client.lifetime();
+        let lifetime = self.peer.client().lifetime();
         // Every request includes manifest-page and body work in one fixed deadline. Expiry alone
         // permits one same-hash renewal; no redirect, alternate origin, or new Item lookup occurs.
         tokio::select! {
             biased;
+            _ = lifetime.cancelled() => Err(CacheError::Closed),
             result = tokio::time::timeout(Duration::from_secs(30), self.fetch(index)) => {
                 result.map_err(|_| CacheError::Source(Arc::new(FileError::Remote(
                     weft_core::ConnectError::deadline_exceeded("cache read deadline")))))?
             },
             _ = stop.cancelled() => Err(CacheError::Cancelled),
-            _ = lifetime.cancelled() => Err(CacheError::Closed),
         }
     }
 
@@ -91,6 +91,7 @@ impl Remote {
 
     async fn fetch(&self, index: u64) -> CacheResult<(Vec<u8>, [u8; 32])> {
         let len = self.manifest.chunk_len(index)?;
+        self.peer.verify().await?;
         let summary = self.rpc.manifest(&self.manifest.hash).await?;
         if summary != self.manifest {
             return Err(CacheError::Integrity("remote hash/size changed"));

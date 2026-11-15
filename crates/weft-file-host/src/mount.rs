@@ -25,8 +25,8 @@ use std::{
 };
 use tokio::sync::{Notify, Semaphore, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
-use weft_core::{client::Client, files::FileStore, service::Owner};
-use weft_file_cache::{CacheLimits, FileCache};
+use weft_core::{files::FileStore, service::Owner};
+use weft_file_cache::{CacheLimits, FileCache, ReadPeer};
 use weft_mount_bridge::{ExtensionProcess, FileSystemType, MountSession};
 use weft_mount_catalog::{ActiveEntries, CatalogStore, EntryLease, MountConfig};
 use weft_mount_publisher::{MountedSession, Publisher};
@@ -40,6 +40,14 @@ pub const MAX_OPERATIONS: usize = 32;
 pub const MAX_REPLIES: usize = 128;
 pub const MAX_ITEMS: usize = 4096;
 
+fn read_peer_failure(error: &Error) -> Option<weft_core::peer::RouteError> {
+    match error {
+        Error::Cache(cache) => cache.peer_identity_failure(),
+        Error::Writeback(weft_writeback::Error::Cache(cache)) => cache.peer_identity_failure(),
+        _ => None,
+    }
+}
+
 /// Explicit node-local configuration. The catalog root Item must already exist.
 #[derive(Clone)]
 pub struct MountOptions {
@@ -52,7 +60,7 @@ pub struct MountOptions {
     pub gid: u32,
     pub volume_name: String,
     /// The existing authenticated connection, used only for non-local fixed versions.
-    pub remote: Option<Client>,
+    pub remote: Option<ReadPeer>,
     /// The fixed product adapter on this mount's Owner/Store; None for an
     /// authoritative-only mount. Required again when reopening derived state.
     pub derived_namespace: Option<Arc<dyn weft_mount_catalog::DerivedNamespace>>,
@@ -436,6 +444,9 @@ impl Inner {
     }
 
     fn retain_if_fatal(&self, error: &Error) {
+        if read_peer_failure(error).is_some() {
+            return;
+        }
         if !matches!(
             error,
             Error::Closed

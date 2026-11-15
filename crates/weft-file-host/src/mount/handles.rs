@@ -202,6 +202,9 @@ impl Inner {
         let handle = self.handle(&request.handle)?;
         match handle.resource()? {
             Resource::Read(reader) => {
+                // This handle returns its immutable opening snapshot. Directory
+                // pages and other reads must not wait behind a cold peer probe.
+                drop(order);
                 let size = reader.manifest().size;
                 let start = request.offset.min(size);
                 let end = start.saturating_add(u64::from(request.length)).min(size);

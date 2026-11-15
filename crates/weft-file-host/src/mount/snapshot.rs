@@ -329,6 +329,14 @@ pub(super) fn error(error: Error) -> wire::MountError {
     use catalog::CatalogError as C;
     use weft_storage::items::ItemError as I;
     use wire::FailureCode as F;
+    if let Some(reason) = super::read_peer_failure(&error) {
+        use weft_core::peer::RouteError;
+        let code = match reason {
+            RouteError::Timeout | RouteError::Unavailable => F::Unavailable,
+            _ => F::PermissionDenied,
+        };
+        return wire::MountError::new(code, "remote read peer unavailable or unauthorized");
+    }
     let code = match &error {
         Error::Invalid(_) | Error::Catalog(C::Invalid | C::Item(I::InvalidVersion)) => {
             F::InvalidArgument

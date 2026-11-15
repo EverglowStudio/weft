@@ -5,12 +5,14 @@
 
 mod disk;
 mod lifetime;
+mod peer;
 mod reader;
 mod remote;
 mod scheduler;
 mod types;
 
 pub use lifetime::CachePin;
+pub use peer::ReadPeer;
 pub use reader::{CacheReader, FileCache, ReadBuffer, ReadTask};
 pub use types::{CacheCoverage, CacheError, CacheLimits, CacheResult, CacheSnapshot, Priority};
 pub use weft_core::{CancellationToken, files::Manifest};

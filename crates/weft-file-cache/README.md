@@ -20,7 +20,7 @@ token). All APIs return `CacheResult<T>` with a typed `CacheError`.
 
 ```rust,ignore
 FileCache::open(root: impl AsRef<Path>, limits: CacheLimits) -> CacheResult<FileCache>
-cache.open_remote(expected: Manifest, client: Client, ttl_seconds: u32) -> CacheResult<CacheReader>
+cache.open_remote(expected: Manifest, peer: impl Into<ReadPeer>, ttl_seconds: u32) -> CacheResult<CacheReader>
 cache.open_local(reader: FileReader) -> CacheResult<CacheReader>
 cache.pin(expected: &Manifest) -> CacheResult<CachePin>
 cache.coverage(expected: &Manifest) -> CacheResult<CacheCoverage>
@@ -41,6 +41,17 @@ task.wait().await -> CacheResult<ReadBuffer>
 buffer.as_slice() -> &[u8] // also AsRef<[u8]>, len(), is_empty()
 pin.manifest() -> &Manifest
 ```
+
+An existing paired `Client` keeps its read behavior. To require a particular
+HTTPS service, construct `ReadPeer::scoped(client, scope, expected_node_id)`
+once and share that peer across the mount's readers. Construction validates the
+inputs without contacting the peer. Opening a reader, accessing local CAS, or
+reading a verified cache block needs no network. On the first cold block the same
+client must Identify the expected app, workspace and node before requesting a
+manifest, ticket or bytes. Concurrent misses share the attempt. Only success is
+remembered for this peer's lifetime; a denial, outage or timeout fails the read
+and leaves the mount usable for a later attempt. Closing the peer cancels that
+same client; the cache owns no separate transport or background retry task.
 
 Root open, reader open, pin, coverage and eviction are synchronous and belong on
 a native blocking worker. They can acquire the disk-index mutex. `read_at` only

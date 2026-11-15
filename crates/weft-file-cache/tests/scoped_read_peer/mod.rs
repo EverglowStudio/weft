@@ -1,0 +1,264 @@
+use crate::{
+    cache, close,
+    support::{
+        DEADLINE, Fixture, Server, pattern,
+        peer::{Call, PeerServer, scope},
+    },
+};
+use std::sync::atomic::Ordering;
+use weft_core::{ConnectError, ErrorCode, client::Client, files::CHUNK_SIZE, peer::RouteError};
+use weft_file_cache::{
+    CacheError, CacheReader, CacheResult, CancellationToken, FileCache, Priority, ReadBuffer,
+    ReadPeer, ReadTask,
+};
+
+fn scoped(server: &PeerServer) -> ReadPeer {
+    ReadPeer::scoped(server.client(), scope(), server.node_id.clone()).unwrap()
+}
+
+fn open(cache: &FileCache, fixture: &Fixture, peer: impl Into<ReadPeer>) -> CacheReader {
+    cache
+        .open_remote(fixture.manifest.clone(), peer, 60)
+        .unwrap()
+}
+
+fn submit(reader: &CacheReader, block: usize) -> ReadTask {
+    let start = (block * CHUNK_SIZE + 3) as u64;
+    reader
+        .read_at(
+            start,
+            start + 7,
+            Priority::Foreground,
+            CancellationToken::new(),
+        )
+        .unwrap()
+}
+
+async fn finish(task: ReadTask) -> CacheResult<ReadBuffer> {
+    tokio::time::timeout(DEADLINE, task.wait())
+        .await
+        .expect("read did not finish")
+}
+
+async fn expect_block(task: ReadTask, block: usize) {
+    let start = block * CHUNK_SIZE + 3;
+    assert_eq!(
+        finish(task).await.unwrap().as_slice(),
+        pattern(start, start + 7)
+    );
+}
+
+async fn expect_identity_error(task: ReadTask, reason: RouteError) {
+    let error = finish(task)
+        .await
+        .err()
+        .expect("read unexpectedly returned bytes");
+    assert_eq!(error.peer_identity_failure(), Some(reason), "{error:?}");
+}
+
+async fn both_in_flight(cache: &FileCache) {
+    tokio::time::timeout(DEADLINE, async {
+        while cache.snapshot().in_flight != 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the two distinct blocks never ran concurrently");
+}
+
+#[tokio::test]
+async fn scoped_rejects_plaintext_pairing_and_an_https_url_without_bearer() {
+    let fixture = Fixture::new(23);
+    let plain = Server::start(fixture.store.clone()).await;
+    let (_, config) = plain.client.connection().unwrap();
+    let https_url = format!("https://{}/", config.base_uri().authority().unwrap());
+    let bare = Client::http(&https_url).unwrap();
+    for client in [plain.client.clone(), bare] {
+        assert!(matches!(
+            ReadPeer::scoped(client, scope(), "fixture-node".into()),
+            Err(CacheError::Invalid(_))
+        ));
+    }
+    plain.close().await;
+}
+
+#[tokio::test]
+async fn open_and_warm_disk_hit_are_silent_and_a_wrong_node_gets_only_identify() {
+    let fixture = Fixture::new(CHUNK_SIZE + 17);
+    let server = PeerServer::start(fixture.store.clone()).await;
+    {
+        // A caller with an existing paired Client can still populate the disk cache.
+        let cache = cache(&fixture);
+        let reader = open(&cache, &fixture, server.client());
+        expect_block(submit(&reader, 0), 0).await;
+        close(&cache, &reader).await;
+    }
+    let priming = server.calls();
+    assert!(!priming.contains(&Call::Identify));
+    for call in [
+        Call::Manifest,
+        Call::ManifestPage,
+        Call::OpenRead,
+        Call::Range,
+    ] {
+        assert!(priming.contains(&call), "fixture never observed {call:?}");
+    }
+
+    let cache = cache(&fixture);
+    let peer = ReadPeer::scoped(server.client(), scope(), "different-node".into()).unwrap();
+    let reader = open(&cache, &fixture, peer.clone());
+    assert_eq!(
+        server.calls(),
+        priming,
+        "construction and open performed I/O"
+    );
+    expect_block(submit(&reader, 0), 0).await;
+    assert_eq!(
+        server.calls(),
+        priming,
+        "reopened disk hit contacted the peer"
+    );
+
+    expect_identity_error(submit(&reader, 1), RouteError::NodeMismatch).await;
+    assert_eq!(&server.calls()[priming.len()..], [Call::Identify]);
+    assert_eq!(cache.coverage(&fixture.manifest).unwrap().cached_blocks, 1);
+    close(&cache, &reader).await;
+    assert!(!server.client().lifetime().is_cancelled());
+    peer.close().await;
+    server.close().await;
+}
+
+#[tokio::test]
+async fn concurrent_cold_blocks_across_readers_share_one_successful_identify() {
+    let fixture = Fixture::new(2 * CHUNK_SIZE + 17);
+    let server = PeerServer::start(fixture.store.clone()).await;
+    let cache = cache(&fixture);
+    let peer = scoped(&server);
+    let first = open(&cache, &fixture, peer.clone());
+    let second = open(&cache, &fixture, peer.clone());
+    assert!(server.calls().is_empty());
+
+    let mut gate = server.gate_next_identify();
+    let a = submit(&first, 0);
+    let b = submit(&second, 1);
+    gate.entered().await;
+    both_in_flight(&cache).await;
+    assert_eq!(server.calls(), [Call::Identify]);
+    gate.reply(Ok(()));
+    tokio::join!(expect_block(a, 0), expect_block(b, 1));
+
+    // A new reader on the same peer still needs a cold range, but already knows the node.
+    first.close().await.unwrap();
+    second.close().await.unwrap();
+    let third = open(&cache, &fixture, peer.clone());
+    expect_block(submit(&third, 2), 2).await;
+    let calls = server.calls();
+    assert_eq!(calls.first(), Some(&Call::Identify));
+    assert_eq!(
+        calls.iter().filter(|&&call| call == Call::Identify).count(),
+        1
+    );
+    assert_eq!(calls.iter().filter(|&&call| call == Call::Range).count(), 3);
+    assert_eq!(cache.coverage(&fixture.manifest).unwrap().cached_blocks, 3);
+    close(&cache, &third).await;
+    peer.close().await;
+    server.close().await;
+}
+
+#[test]
+fn concurrent_denial_is_shared_and_later_reads_retry_denied_and_unavailable() {
+    // A single blocking worker lets a completed warm read fence the earlier cold disk lookups.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let fixture = Fixture::new(2 * CHUNK_SIZE + 17);
+        let server = PeerServer::start(fixture.store.clone()).await;
+        let cache = cache(&fixture);
+        let primer = open(&cache, &fixture, server.client());
+        expect_block(submit(&primer, 2), 2).await;
+        primer.close().await.unwrap();
+        let baseline = server.calls().len();
+        let peer = scoped(&server);
+        let first = open(&cache, &fixture, peer.clone());
+        let second = open(&cache, &fixture, peer.clone());
+
+        let mut denied = server.gate_next_identify();
+        let a = submit(&first, 0);
+        let b = submit(&second, 1);
+        denied.entered().await;
+        both_in_flight(&cache).await;
+        // This third block was cached above. It completes on the same scheduler after both
+        // misses' disk lookups, while the Identify RPC remains blocked on its reply.
+        expect_block(submit(&first, 2), 2).await;
+        assert_eq!(&server.calls()[baseline..], [Call::Identify]);
+        denied.reply(Err(ConnectError::permission_denied("synthetic denial")));
+        tokio::join!(
+            expect_identity_error(a, RouteError::ScopeMismatch),
+            expect_identity_error(b, RouteError::ScopeMismatch)
+        );
+        assert_eq!(
+            &server.calls()[baseline..],
+            [Call::Identify],
+            "one failed attempt for both readers"
+        );
+
+        let mut unavailable = server.gate_next_identify();
+        let retry = submit(&first, 0);
+        unavailable.entered().await;
+        unavailable.reply(Err(ConnectError::unavailable("synthetic outage")));
+        expect_identity_error(retry, RouteError::Unavailable).await;
+        assert_eq!(
+            &server.calls()[baseline..],
+            [Call::Identify, Call::Identify]
+        );
+        assert_eq!(cache.coverage(&fixture.manifest).unwrap().cached_blocks, 1);
+
+        expect_block(submit(&first, 0), 0).await;
+        let calls = server.calls();
+        let recovery = &calls[baseline + 2..];
+        assert_eq!(recovery.first(), Some(&Call::Identify));
+        assert_eq!(recovery.iter().filter(|&&c| c == Call::Identify).count(), 1);
+        assert!(recovery.contains(&Call::Range));
+        second.close().await.unwrap();
+        close(&cache, &first).await;
+        peer.close().await;
+        server.close().await;
+    });
+}
+
+#[tokio::test]
+async fn closing_a_peer_clone_cancels_pending_identify_and_closes_the_original_client() {
+    let fixture = Fixture::new(23);
+    let server = PeerServer::start(fixture.store.clone()).await;
+    let original = server.client();
+    let lifetime = original.lifetime();
+    let cache = cache(&fixture);
+    let peer = scoped(&server);
+    let reader = open(&cache, &fixture, peer.clone());
+    let mut gate = server.gate_next_identify();
+    let task = submit(&reader, 0);
+    gate.entered().await;
+    assert!(!lifetime.is_cancelled());
+
+    tokio::time::timeout(DEADLINE, peer.clone().close())
+        .await
+        .expect("close waited on the peer's reply");
+    assert!(lifetime.is_cancelled());
+    assert!(original.stats.closed.load(Ordering::Acquire));
+    assert_eq!(original.stats.calls.load(Ordering::Acquire), 0);
+    assert!(matches!(
+        finish(task).await,
+        Err(CacheError::Closed | CacheError::Cancelled)
+    ));
+    assert_eq!(
+        original.peer_identity(scope()).await.unwrap_err().code,
+        ErrorCode::FailedPrecondition
+    );
+    assert_eq!(server.calls(), [Call::Identify]);
+    drop(gate);
+    close(&cache, &reader).await;
+    server.close().await;
+}

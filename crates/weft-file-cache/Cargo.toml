@@ -18,6 +18,8 @@ thiserror.workspace = true
 blake3 = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 http-body.workspace = true
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "net", "time", "rt-multi-thread"] }

@@ -1,6 +1,6 @@
 use crate::{
     CacheCoverage, CacheError, CacheLimits, CachePin, CacheResult, CacheSnapshot,
-    CancellationToken, MAX_READERS, MAX_REQUESTS, Manifest, Priority,
+    CancellationToken, MAX_READERS, MAX_REQUESTS, Manifest, Priority, ReadPeer,
     disk::Disk,
     lifetime::{Gate, Memory, Operation, ReaderCore, ReaderLife, Shared, lock},
     remote::Remote,
@@ -18,10 +18,7 @@ use std::{
     },
 };
 use tokio::sync::{Notify, mpsc, oneshot};
-use weft_core::{
-    client::Client,
-    files::{CHUNK_SIZE, FileReader},
-};
+use weft_core::files::{CHUNK_SIZE, FileReader};
 
 pub(crate) enum Source {
     Remote(Arc<Remote>),
@@ -75,10 +72,10 @@ impl FileCache {
     pub fn open_remote(
         &self,
         expected: Manifest,
-        client: Client,
+        peer: impl Into<ReadPeer>,
         ttl_seconds: u32,
     ) -> CacheResult<CacheReader> {
-        let source = Source::Remote(Remote::new(expected.clone(), client, ttl_seconds)?);
+        let source = Source::Remote(Remote::new(expected.clone(), peer.into(), ttl_seconds)?);
         self.open_reader(expected, source)
     }
 

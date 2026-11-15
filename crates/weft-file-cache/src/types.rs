@@ -45,8 +45,25 @@ impl From<FileError> for CacheError {
 }
 
 impl CacheError {
+    /// A scoped Identify failed before a file RPC. The read is denied; a new
+    /// cold read can retry without retiring local readers or the mount.
+    pub fn peer_identity_failure(&self) -> Option<weft_core::peer::RouteError> {
+        use std::error::Error;
+        let Self::Source(source) = self else {
+            return None;
+        };
+        let FileError::Remote(error) = source.as_ref() else {
+            return None;
+        };
+        error
+            .source()?
+            .downcast_ref::<crate::peer::IdentifyFailure>()
+            .map(|failure| failure.0)
+    }
+
     pub(crate) fn retained(&self) -> bool {
         !matches!(self, Self::Cancelled | Self::Busy | Self::Closed)
+            && self.peer_identity_failure().is_none()
     }
 }
 

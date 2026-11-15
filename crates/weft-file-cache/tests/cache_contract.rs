@@ -1,5 +1,6 @@
 #![cfg(not(target_arch = "wasm32"))]
 
+mod scoped_read_peer;
 mod support;
 
 use futures::poll;
