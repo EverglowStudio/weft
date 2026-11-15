@@ -11,6 +11,7 @@ weft-core = { path = "../weft-core" }
 weft-storage = { path = "../weft-storage" }
 weft-mount-catalog = { path = "../weft-mount-catalog" }
 futures.workspace = true
+tracing.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 thiserror.workspace = true
 serde.workspace = true

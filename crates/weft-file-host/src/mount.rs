@@ -23,6 +23,7 @@ use std::{
     collections::BTreeMap,
     path::PathBuf,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use tokio::sync::{Notify, Semaphore, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -31,7 +32,7 @@ use weft_file_cache::{CacheLimits, FileCache, ReadPeer};
 use weft_mount_bridge::{ExtensionProcess, FileSystemType, MountSession};
 use weft_mount_catalog::{ActiveEntries, CatalogStore, EntryLease, MountConfig};
 use weft_mount_publisher::{MountedSession, Publisher};
-use weft_storage::Store;
+use weft_storage::{DatabaseBackend, DatabaseError, Store};
 use weft_writeback::{Limits, Writeback};
 
 pub(crate) type Opening = Shared<BoxFuture<'static, Result<Arc<MountHost>>>>;
@@ -44,6 +45,34 @@ pub const MAX_REPLIES: usize = 128;
 fn resource_failure(source: &'static str, error: &Error, a: usize, b: usize) {
     let weft_mount_bridge::MountError::Failure { code, .. } = snapshot::error(error.clone());
     tracing::warn!(target: "weft::mount_resource", source, code = ?code, a, b);
+}
+
+// Observe only this pool's direct Catalog failure. Do not peel Publisher or
+// nested errors to attribute them here, and never format a raw database cause.
+fn database_failure(
+    entry: &'static str,
+    op: &'static str,
+    scope: &'static str,
+    elapsed: Duration,
+    error: &Error,
+) {
+    let Error::Catalog(weft_mount_catalog::CatalogError::Database(error)) = error else {
+        return;
+    };
+    let diagnostic = DatabaseError::from(error.as_ref().clone());
+    let sqlite_code = diagnostic
+        .code()
+        .filter(|code| code.backend() == DatabaseBackend::Sqlite)
+        .and_then(|code| code.value().parse::<i32>().ok());
+    tracing::warn!(target: "weft::db_failure",
+        entry,
+        op,
+        pool = "platform",
+        scope,
+        elapsed_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX),
+        db_category = diagnostic.category().as_str(),
+        sqlite_code,
+    );
 }
 
 fn read_peer_failure(error: &Error) -> Option<weft_core::peer::RouteError> {
@@ -527,9 +556,17 @@ impl Inner {
                 match result {
                     Ok(progress) => {
                         let derived_more = if progress.mounted {
+                            let started = Instant::now();
                             match self.refresh_derived().await {
                                 Ok(more) => more,
                                 Err(error) => {
+                                    database_failure(
+                                        "maintenance",
+                                        "refresh_derived",
+                                        "maintenance_work",
+                                        started.elapsed(),
+                                        &error,
+                                    );
                                     self.derived_failure.send_replace(Some(error));
                                     false
                                 }
@@ -685,5 +722,122 @@ fn writeback_use_error(error: weft_core::managed_files::ManagedFileError) -> Err
         ManagedFileError::Closed => Error::Closed,
         ManagedFileError::Capacity => Error::Capacity,
         error => error.into(),
+    }
+}
+
+#[cfg(test)]
+mod database_failure_tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use weft_host_logging::{ACTIVE_FILE, Counts, Logging};
+    use weft_mount_catalog::CatalogError;
+    use weft_storage::sea_orm::{ConnAcquireErr, DbErr, RuntimeErr};
+
+    #[tokio::test]
+    async fn direct_catalog_database_failures_have_only_anonymous_source_fields() {
+        let directory = tempfile::tempdir().unwrap();
+        let logging = Logging::open(directory.path(), "weft::db_failure=warn").unwrap();
+        let cases = [
+            (
+                "native",
+                "get",
+                "native_work",
+                DbErr::ConnectionAcquire(ConnAcquireErr::Timeout),
+                "pool_timeout",
+            ),
+            (
+                "native_callback",
+                "callback_delivery",
+                "delivery_work",
+                DbErr::Query(RuntimeErr::Internal(
+                    "SELECT private_name FROM /private_path".into(),
+                )),
+                "query",
+            ),
+            (
+                "maintenance",
+                "refresh_derived",
+                "maintenance_work",
+                DbErr::Exec(RuntimeErr::Internal("5".into())),
+                "execution",
+            ),
+        ];
+        tracing::dispatcher::with_default(&logging.dispatch(), || {
+            for (entry, op, scope, cause, _) in &cases {
+                let cause = Arc::new(cause.clone());
+                let error = Error::Catalog(CatalogError::Database(cause.clone()));
+                database_failure(entry, op, scope, Duration::from_micros(17), &error);
+                let Error::Catalog(CatalogError::Database(retained)) = error else {
+                    panic!("the original error must remain intact");
+                };
+                assert!(Arc::ptr_eq(&cause, &retained));
+            }
+        });
+        assert_eq!(logging.close().await.unwrap(), Counts::default());
+        let output = std::fs::read_to_string(directory.path().join(ACTIVE_FILE)).unwrap();
+        let records: Vec<Value> = output
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), cases.len());
+        for (record, (entry, op, scope, _, category)) in records.iter().zip(&cases) {
+            assert_eq!(record["target"], "weft::db_failure");
+            assert_eq!(record["level"], "WARN");
+            assert_eq!(
+                record["fields"],
+                json!({
+                    "entry": entry,
+                    "op": op,
+                    "pool": "platform",
+                    "scope": scope,
+                    "elapsed_us": 17,
+                    "db_category": category,
+                })
+            );
+        }
+        assert!(!output.contains("private_name"));
+        assert!(!output.contains("private_path"));
+        assert!(!output.contains("SELECT"));
+    }
+
+    #[tokio::test]
+    async fn publisher_and_nested_database_failures_do_not_emit_host_source_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        let logging = Logging::open(directory.path(), "weft::db_failure=warn").unwrap();
+        let cause = Arc::new(DbErr::ConnectionAcquire(ConnAcquireErr::Timeout));
+        let direct = Error::Catalog(CatalogError::Database(cause.clone()));
+        let errors = [
+            Error::Publisher(weft_mount_publisher::Error::Catalog(
+                CatalogError::Database(cause.clone()),
+            )),
+            Error::Catalog(CatalogError::Rollback {
+                primary: Box::new(CatalogError::Database(cause.clone())),
+                rollback: cause.clone(),
+            }),
+            Error::Cleanup {
+                cause: Arc::new(direct),
+                cleanup: Arc::new(Error::Closed),
+            },
+            Error::Database(cause),
+            Error::Catalog(CatalogError::NotFound),
+            Error::Closed,
+        ];
+        tracing::dispatcher::with_default(&logging.dispatch(), || {
+            for error in &errors {
+                for (entry, op, scope) in [
+                    ("native", "get", "native_work"),
+                    ("native_callback", "callback_delivery", "delivery_work"),
+                    ("maintenance", "refresh_derived", "maintenance_work"),
+                ] {
+                    database_failure(entry, op, scope, Duration::from_micros(17), error);
+                }
+            }
+        });
+        assert_eq!(logging.close().await.unwrap(), Counts::default());
+        assert!(
+            std::fs::read(directory.path().join(ACTIVE_FILE))
+                .unwrap()
+                .is_empty()
+        );
     }
 }

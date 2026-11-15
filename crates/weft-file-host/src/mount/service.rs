@@ -6,6 +6,7 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::PathBuf,
     sync::Arc,
+    time::Instant,
 };
 use weft_core::files::FileUse;
 use weft_mount_bridge::{self as wire, MountFuture, MountService};
@@ -14,13 +15,38 @@ use weft_mount_catalog as catalog;
 fn call<T, F>(
     inner: Arc<Inner>,
     session: Option<wire::MountSession>,
+    op: &'static str,
     work: F,
 ) -> MountFuture<'static, T>
 where
     T: Send + 'static,
     F: FnOnce(Arc<Inner>) -> BoxFuture<'static, Result<T>> + Send + 'static,
 {
-    async move { inner.owned(session, work).await.map_err(snapshot::error) }.boxed()
+    async move {
+        inner
+            .owned(session, move |inner| {
+                async move {
+                    // Start inside the owned worker, before snapshot/CAS gates.
+                    let started = Instant::now();
+                    let result = work(inner).await;
+                    if let Err(error) = &result {
+                        super::database_failure(
+                            "native",
+                            op,
+                            "native_work",
+                            started.elapsed(),
+                            error,
+                        );
+                    }
+                    // `owned` retains fatal errors only after this future returns.
+                    result
+                }
+                .boxed()
+            })
+            .await
+            .map_err(snapshot::error)
+    }
+    .boxed()
 }
 
 impl MountHost {
@@ -295,7 +321,7 @@ impl Inner {
 
 impl MountService for MountHost {
     fn get_root(&self, mount_id: String) -> MountFuture<'_, wire::Snapshot> {
-        call(self.inner.clone(), None, |inner| {
+        call(self.inner.clone(), None, "get_root", |inner| {
             async move {
                 if mount_id != inner.options.catalog.mount_id {
                     return Err(Error::Conflict);
@@ -308,13 +334,13 @@ impl MountService for MountHost {
     }
 
     fn bootstrap(&self, request: wire::BootstrapRequest) -> MountFuture<'_, wire::MountInfo> {
-        call(self.inner.clone(), None, |inner| {
+        call(self.inner.clone(), None, "bootstrap", |inner| {
             inner.bootstrap(request).boxed()
         })
     }
 
     fn native_ready(&self, session: wire::MountSession) -> MountFuture<'_, ()> {
-        call(self.inner.clone(), Some(session), |inner| {
+        call(self.inner.clone(), Some(session), "native_ready", |inner| {
             async move {
                 inner
                     .admission
@@ -331,7 +357,7 @@ impl MountService for MountHost {
     }
 
     fn attach(&self, request: wire::AttachRequest) -> MountFuture<'_, wire::MountInfo> {
-        call(self.inner.clone(), None, |inner| {
+        call(self.inner.clone(), None, "attach", |inner| {
             inner.attach(request).boxed()
         })
     }
@@ -371,7 +397,7 @@ impl MountService for MountHost {
     }
 
     fn synchronize(&self, session: wire::MountSession) -> MountFuture<'_, ()> {
-        call(self.inner.clone(), Some(session), |inner| {
+        call(self.inner.clone(), Some(session), "synchronize", |inner| {
             async move {
                 let file_use = inner.acquire_writeback_use().await?;
                 let _order = inner.snapshots.lock().await;
@@ -388,7 +414,7 @@ impl MountService for MountHost {
     }
 
     fn statistics(&self, session: wire::MountSession) -> MountFuture<'_, wire::VolumeStatistics> {
-        call(self.inner.clone(), Some(session), |inner| {
+        call(self.inner.clone(), Some(session), "statistics", |inner| {
             async move {
                 let root = inner.root.clone();
                 tokio::task::spawn_blocking(move || process::statistics(&root)).await?
@@ -401,6 +427,7 @@ impl MountService for MountHost {
         call(
             self.inner.clone(),
             Some(request.target.session.clone()),
+            "lookup",
             move |inner| {
                 async move {
                     let file_use = inner.acquire_writeback_use().await?;
@@ -450,23 +477,29 @@ impl MountService for MountHost {
     }
 
     fn get(&self, request: wire::ItemRequest) -> MountFuture<'_, wire::Snapshot> {
-        call(self.inner.clone(), Some(request.session.clone()), |inner| {
-            async move {
-                let file_use = inner.acquire_writeback_use().await?;
-                let mut order = inner.snapshots.lock().await;
-                let observed = inner.native_attributes(&request).await?;
-                inner
-                    .convert_snapshot(observed, &mut order, &file_use)
-                    .await
-            }
-            .boxed()
-        })
+        call(
+            self.inner.clone(),
+            Some(request.session.clone()),
+            "get",
+            |inner| {
+                async move {
+                    let file_use = inner.acquire_writeback_use().await?;
+                    let mut order = inner.snapshots.lock().await;
+                    let observed = inner.native_attributes(&request).await?;
+                    inner
+                        .convert_snapshot(observed, &mut order, &file_use)
+                        .await
+                }
+                .boxed()
+            },
+        )
     }
 
     fn page(&self, request: wire::PageRequest) -> MountFuture<'_, wire::DirectoryPage> {
         call(
             self.inner.clone(),
             Some(request.target.session.clone()),
+            "page",
             move |inner| {
                 async move {
                     let limit = request
@@ -559,6 +592,7 @@ impl MountService for MountHost {
         call(
             self.inner.clone(),
             Some(request.target.session.clone()),
+            "begin_directory",
             move |inner| {
                 async move {
                     inner.begin_directory(request).await.inspect_err(|e| {
@@ -584,16 +618,21 @@ impl MountService for MountHost {
     }
 
     fn readlink(&self, request: wire::ItemRequest) -> MountFuture<'_, String> {
-        call(self.inner.clone(), Some(request.session.clone()), |inner| {
-            async move {
-                inner
-                    .checked(&request)
-                    .await?
-                    .link_target
-                    .ok_or(Error::Invalid("not a symbolic link"))
-            }
-            .boxed()
-        })
+        call(
+            self.inner.clone(),
+            Some(request.session.clone()),
+            "readlink",
+            |inner| {
+                async move {
+                    inner
+                        .checked(&request)
+                        .await?
+                        .link_target
+                        .ok_or(Error::Invalid("not a symbolic link"))
+                }
+                .boxed()
+            },
+        )
     }
 
     fn set_attributes(
@@ -603,6 +642,7 @@ impl MountService for MountHost {
         call(
             self.inner.clone(),
             Some(request.target.session.clone()),
+            "set_attributes",
             |inner| {
                 async move {
                     let file_use = inner.acquire_writeback_use().await?;
@@ -650,6 +690,7 @@ impl MountService for MountHost {
         call(
             self.inner.clone(),
             Some(request.target.session.clone()),
+            "get_xattr",
             |inner| {
                 async move {
                     inner.checked(&request.target).await?;
@@ -669,26 +710,32 @@ impl MountService for MountHost {
     }
 
     fn list_xattrs(&self, request: wire::ItemRequest) -> MountFuture<'_, Vec<String>> {
-        call(self.inner.clone(), Some(request.session.clone()), |inner| {
-            async move {
-                inner.checked(&request).await?;
-                Ok(inner
-                    .catalog
-                    .list_xattrs_native(
-                        &inner.options.catalog.mount_id,
-                        catalog::OccurrenceId(request.item.occurrence_id),
-                        request.native_incarnation,
-                    )
-                    .await?)
-            }
-            .boxed()
-        })
+        call(
+            self.inner.clone(),
+            Some(request.session.clone()),
+            "list_xattrs",
+            |inner| {
+                async move {
+                    inner.checked(&request).await?;
+                    Ok(inner
+                        .catalog
+                        .list_xattrs_native(
+                            &inner.options.catalog.mount_id,
+                            catalog::OccurrenceId(request.item.occurrence_id),
+                            request.native_incarnation,
+                        )
+                        .await?)
+                }
+                .boxed()
+            },
+        )
     }
 
     fn set_xattr(&self, request: wire::SetXattrRequest) -> MountFuture<'_, wire::Snapshot> {
         call(
             self.inner.clone(),
             Some(request.target.session.clone()),
+            "set_xattr",
             |inner| {
                 async move {
                     let file_use = inner.acquire_writeback_use().await?;
@@ -731,6 +778,7 @@ impl MountService for MountHost {
         call(
             self.inner.clone(),
             Some(request.target.session.clone()),
+            "open",
             |inner| async move { inner.open_handle(request).await }.boxed(),
         )
     }
@@ -738,6 +786,7 @@ impl MountService for MountHost {
         call(
             self.inner.clone(),
             Some(request.handle.session.clone()),
+            "read",
             |inner| async move { inner.read_handle(request).await }.boxed(),
         )
     }
@@ -745,6 +794,7 @@ impl MountService for MountHost {
         call(
             self.inner.clone(),
             Some(request.handle.session.clone()),
+            "write",
             |inner| async move { inner.write_handle(request).await }.boxed(),
         )
     }
@@ -752,18 +802,25 @@ impl MountService for MountHost {
         call(
             self.inner.clone(),
             Some(request.handle.session.clone()),
+            "truncate",
             |inner| async move { inner.truncate_handle(request).await }.boxed(),
         )
     }
     fn flush(&self, request: wire::HandleRequest) -> MountFuture<'_, wire::Snapshot> {
-        call(self.inner.clone(), Some(request.session.clone()), |inner| {
-            async move { inner.flush_handle(request).await }.boxed()
-        })
+        call(
+            self.inner.clone(),
+            Some(request.session.clone()),
+            "flush",
+            |inner| async move { inner.flush_handle(request).await }.boxed(),
+        )
     }
     fn close(&self, request: wire::HandleRequest) -> MountFuture<'_, ()> {
-        call(self.inner.clone(), Some(request.session.clone()), |inner| {
-            async move { inner.close_handle(request).await }.boxed()
-        })
+        call(
+            self.inner.clone(),
+            Some(request.session.clone()),
+            "close",
+            |inner| async move { inner.close_handle(request).await }.boxed(),
+        )
     }
 
     fn reclaim(&self, request: wire::ReclaimRequest) -> MountFuture<'_, ()> {
@@ -771,133 +828,148 @@ impl MountService for MountHost {
     }
 
     fn create(&self, request: wire::CreateRequest) -> MountFuture<'_, wire::MutationResult> {
-        call(self.inner.clone(), Some(request.session), move |inner| {
-            async move {
-                let file_use = inner.acquire_writeback_use().await?;
-                let mut order = inner.snapshots.lock().await;
-                if request.attributes.size.is_some_and(|size| size != 0) {
-                    return Err(Error::Invalid("creation requires empty bytes"));
+        call(
+            self.inner.clone(),
+            Some(request.session),
+            "create",
+            move |inner| {
+                async move {
+                    let file_use = inner.acquire_writeback_use().await?;
+                    let mut order = inner.snapshots.lock().await;
+                    if request.attributes.size.is_some_and(|size| size != 0) {
+                        return Err(Error::Invalid("creation requires empty bytes"));
+                    }
+                    let kind = snapshot::kind(&request.kind);
+                    let file = if kind == catalog::EntryKind::File {
+                        Some(inner.empty_file().await?)
+                    } else {
+                        None
+                    };
+                    let result = inner
+                        .catalog
+                        .create(
+                            &inner.store,
+                            &catalog::CreateEntry {
+                                operation_id: request.operation_id,
+                                mount_id: inner.options.catalog.mount_id.clone(),
+                                parent: catalog::OccurrenceId(request.parent),
+                                name: request.name,
+                                kind,
+                                file,
+                                attributes: snapshot::update(request.attributes),
+                            },
+                        )
+                        .await
+                        .map_err(Error::from);
+                    let receipt = Error::combine(result, refresh(&inner.owner).await)?;
+                    inner
+                        .mutation(
+                            receipt.entry,
+                            request.parent,
+                            None,
+                            None,
+                            &mut order,
+                            &file_use,
+                        )
+                        .await
                 }
-                let kind = snapshot::kind(&request.kind);
-                let file = if kind == catalog::EntryKind::File {
-                    Some(inner.empty_file().await?)
-                } else {
-                    None
-                };
-                let result = inner
-                    .catalog
-                    .create(
-                        &inner.store,
-                        &catalog::CreateEntry {
-                            operation_id: request.operation_id,
-                            mount_id: inner.options.catalog.mount_id.clone(),
-                            parent: catalog::OccurrenceId(request.parent),
-                            name: request.name,
-                            kind,
-                            file,
-                            attributes: snapshot::update(request.attributes),
-                        },
-                    )
-                    .await
-                    .map_err(Error::from);
-                let receipt = Error::combine(result, refresh(&inner.owner).await)?;
-                inner
-                    .mutation(
-                        receipt.entry,
-                        request.parent,
-                        None,
-                        None,
-                        &mut order,
-                        &file_use,
-                    )
-                    .await
-            }
-            .boxed()
-        })
+                .boxed()
+            },
+        )
     }
 
     fn rename(&self, request: wire::RenameRequest) -> MountFuture<'_, wire::MutationResult> {
-        call(self.inner.clone(), Some(request.session), move |inner| {
-            async move {
-                let file_use = inner.acquire_writeback_use().await?;
-                let mut order = inner.snapshots.lock().await;
-                let old = inner
-                    .catalog
-                    .get(
-                        &inner.options.catalog.mount_id,
-                        catalog::OccurrenceId(request.source.occurrence_id),
-                    )
-                    .await?;
-                let over = match request.replace.as_ref() {
-                    Some(stamp) => {
-                        let entry = inner
-                            .catalog
-                            .get(
-                                &inner.options.catalog.mount_id,
-                                catalog::OccurrenceId(stamp.occurrence_id),
-                            )
-                            .await?;
-                        Some((entry.occurrence_id.0, entry.native_incarnation))
-                    }
-                    None => None,
-                };
-                let destination = request.destination_parent;
-                let result = inner
-                    .catalog
-                    .rename(
-                        &inner.store,
-                        &catalog::RenameEntry {
-                            operation_id: request.operation_id,
-                            mount_id: inner.options.catalog.mount_id.clone(),
-                            source: snapshot::stamp(request.source),
-                            destination_parent: catalog::OccurrenceId(destination),
-                            name: request.name,
-                            replace: request.replace.map(snapshot::stamp),
-                        },
-                    )
-                    .await
-                    .map_err(Error::from);
-                let receipt = Error::combine(result, refresh(&inner.owner).await)?;
-                inner
-                    .mutation(
-                        receipt.entry,
-                        old.parent.0,
-                        Some(destination),
-                        over,
-                        &mut order,
-                        &file_use,
-                    )
-                    .await
-            }
-            .boxed()
-        })
+        call(
+            self.inner.clone(),
+            Some(request.session),
+            "rename",
+            move |inner| {
+                async move {
+                    let file_use = inner.acquire_writeback_use().await?;
+                    let mut order = inner.snapshots.lock().await;
+                    let old = inner
+                        .catalog
+                        .get(
+                            &inner.options.catalog.mount_id,
+                            catalog::OccurrenceId(request.source.occurrence_id),
+                        )
+                        .await?;
+                    let over = match request.replace.as_ref() {
+                        Some(stamp) => {
+                            let entry = inner
+                                .catalog
+                                .get(
+                                    &inner.options.catalog.mount_id,
+                                    catalog::OccurrenceId(stamp.occurrence_id),
+                                )
+                                .await?;
+                            Some((entry.occurrence_id.0, entry.native_incarnation))
+                        }
+                        None => None,
+                    };
+                    let destination = request.destination_parent;
+                    let result = inner
+                        .catalog
+                        .rename(
+                            &inner.store,
+                            &catalog::RenameEntry {
+                                operation_id: request.operation_id,
+                                mount_id: inner.options.catalog.mount_id.clone(),
+                                source: snapshot::stamp(request.source),
+                                destination_parent: catalog::OccurrenceId(destination),
+                                name: request.name,
+                                replace: request.replace.map(snapshot::stamp),
+                            },
+                        )
+                        .await
+                        .map_err(Error::from);
+                    let receipt = Error::combine(result, refresh(&inner.owner).await)?;
+                    inner
+                        .mutation(
+                            receipt.entry,
+                            old.parent.0,
+                            Some(destination),
+                            over,
+                            &mut order,
+                            &file_use,
+                        )
+                        .await
+                }
+                .boxed()
+            },
+        )
     }
 
     fn remove(&self, request: wire::RemoveRequest) -> MountFuture<'_, wire::MutationResult> {
-        call(self.inner.clone(), Some(request.session), |inner| {
-            async move {
-                let file_use = inner.acquire_writeback_use().await?;
-                let mut order = inner.snapshots.lock().await;
-                let result = inner
-                    .catalog
-                    .unlink(
-                        &inner.store,
-                        &catalog::UnlinkEntry {
-                            operation_id: request.operation_id,
-                            mount_id: inner.options.catalog.mount_id.clone(),
-                            expected: snapshot::stamp(request.expected),
-                        },
-                    )
-                    .await
-                    .map_err(Error::from);
-                let receipt = Error::combine(result, refresh(&inner.owner).await)?;
-                let parent = receipt.entry.parent.0;
-                inner
-                    .mutation(receipt.entry, parent, None, None, &mut order, &file_use)
-                    .await
-            }
-            .boxed()
-        })
+        call(
+            self.inner.clone(),
+            Some(request.session),
+            "remove",
+            |inner| {
+                async move {
+                    let file_use = inner.acquire_writeback_use().await?;
+                    let mut order = inner.snapshots.lock().await;
+                    let result = inner
+                        .catalog
+                        .unlink(
+                            &inner.store,
+                            &catalog::UnlinkEntry {
+                                operation_id: request.operation_id,
+                                mount_id: inner.options.catalog.mount_id.clone(),
+                                expected: snapshot::stamp(request.expected),
+                            },
+                        )
+                        .await
+                        .map_err(Error::from);
+                    let receipt = Error::combine(result, refresh(&inner.owner).await)?;
+                    let parent = receipt.entry.parent.0;
+                    inner
+                        .mutation(receipt.entry, parent, None, None, &mut order, &file_use)
+                        .await
+                }
+                .boxed()
+            },
+        )
     }
 
     fn capture_callback(

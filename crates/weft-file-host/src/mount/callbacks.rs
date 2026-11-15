@@ -6,6 +6,7 @@ use std::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
+    time::Instant,
 };
 use tokio::sync::{Semaphore, oneshot, watch};
 use tokio_util::task::TaskTracker;
@@ -383,18 +384,31 @@ impl Inner {
             delivery.obsolete.get_or_init(|| *reason);
         }
         let (dto, conversion) = match result {
-            Ok(result) => match self
-                .callback_delivery(&delivery.begin.actual, result, &mut order, &file_use)
-                .await
-            {
-                Ok(dto) => (dto, Ok(())),
-                Err(error) => (
-                    wire::CallbackDelivery::Failed {
-                        error: snapshot::error(error.clone()),
-                    },
-                    Err(error),
-                ),
-            },
+            Ok(result) => {
+                let started = Instant::now();
+                match self
+                    .callback_delivery(&delivery.begin.actual, result, &mut order, &file_use)
+                    .await
+                {
+                    Ok(dto) => (dto, Ok(())),
+                    Err(error) => {
+                        // Record conversion work before delivery/Complete can wait.
+                        super::database_failure(
+                            "native_callback",
+                            "callback_delivery",
+                            "delivery_work",
+                            started.elapsed(),
+                            &error,
+                        );
+                        (
+                            wire::CallbackDelivery::Failed {
+                                error: snapshot::error(error.clone()),
+                            },
+                            Err(error),
+                        )
+                    }
+                }
+            }
             Err(error) => (
                 wire::CallbackDelivery::Failed {
                     error: snapshot::error(error.into()),

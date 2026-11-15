@@ -1,6 +1,6 @@
 use crate::{Error, Result, native::Component};
 use futures::{FutureExt, future::BoxFuture};
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 use weft_core::service::Owner;
 use weft_mount_catalog::{
     AbandonStaged, AbandonmentReceipt, AttributeSnapshot, CatalogCursor, CatalogError,
@@ -8,7 +8,10 @@ use weft_mount_catalog::{
     MAX_PAGE, MountConfig, OccurrenceId, PendingPublication, PublicationCallback,
     PublicationCallbackResult, PublicationIntent, StagedPublication,
 };
-use weft_storage::items::{ItemList, ItemSpaceState};
+use weft_storage::{
+    DatabaseBackend, DatabaseError,
+    items::{ItemList, ItemSpaceState},
+};
 
 #[derive(Clone)]
 pub(crate) struct Repository {
@@ -45,7 +48,32 @@ impl Repository {
         let mount = self.config.mount_id.clone();
         self.owner
             .storage(move |store| {
-                async move { Ok(work(CatalogStore::new(store), mount).await) }.boxed()
+                async move {
+                    // Measure Catalog work, including its gates, after actor dispatch.
+                    // This does not isolate pool acquisition, BEGIN, or SQL time.
+                    let started = Instant::now();
+                    let result = work(CatalogStore::new(store), mount).await;
+                    if let Err(CatalogError::Database(db_err)) = &result {
+                        let elapsed = started.elapsed();
+                        let safe = DatabaseError::from(db_err.as_ref().clone());
+                        let sqlite_code = safe
+                            .code()
+                            .filter(|code| code.backend() == DatabaseBackend::Sqlite)
+                            .and_then(|code| code.value().parse::<i32>().ok());
+                        tracing::warn!(
+                            target: "weft::db_failure",
+                            entry = "publisher",
+                            pool = "owner",
+                            scope = "catalog_work",
+                            op = "catalog",
+                            elapsed_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX),
+                            db_category = safe.category().as_str(),
+                            sqlite_code,
+                        );
+                    }
+                    Ok(result)
+                }
+                .boxed()
             })
             .await?
             .map_err(Error::from)
