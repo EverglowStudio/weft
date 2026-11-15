@@ -157,10 +157,11 @@ pub(crate) async fn named(
 
 pub(crate) fn snapshot(row: &entry::Model) -> CatalogResult<Entry> {
     let kind = match row.kind.as_str() {
-        "directory" => EntryKind::Directory,
-        "file" => EntryKind::File,
+        "directory" | crate::generation::DIRECTORY | crate::generation::frozen::DIRECTORY => {
+            EntryKind::Directory
+        }
+        "file" | crate::generation::frozen::FILE => EntryKind::File,
         "cycle" => EntryKind::CycleLink,
-        "generation_link" => EntryKind::GenerationLink,
         _ => return Err(CatalogError::Schema),
     };
     let file = match (&row.file_hash, row.file_size, &row.media_type) {
@@ -175,7 +176,7 @@ pub(crate) fn snapshot(row: &entry::Model) -> CatalogResult<Entry> {
     // Generation directories keep a logical FileId across distinct native
     // incarnations. Ordinary directories and both link kinds keep one identity.
     let separate_incarnation =
-        kind == EntryKind::File || (kind == EntryKind::Directory && row.generation_id.is_some());
+        kind == EntryKind::File || (row.kind == "directory" && row.generation_id.is_some());
     if row.occurrence_id < 2
         || row.file_id < 2
         || row.native_incarnation < 2
@@ -185,8 +186,14 @@ pub(crate) fn snapshot(row: &entry::Model) -> CatalogResult<Entry> {
         || row.content_revision.is_some_and(|revision| revision < 0)
         || (kind == EntryKind::File) != file.is_some()
         || (kind == EntryKind::File) != row.content_revision.is_some()
-        || matches!(kind, EntryKind::CycleLink | EntryKind::GenerationLink)
-            != row.link_target.is_some()
+        || (kind == EntryKind::CycleLink) != row.link_target.is_some()
+        || (crate::generation::frozen::scoped(row)
+            && (row.generation_id.is_none()
+                || row.native_incarnation != row.occurrence_id
+                || row.bound_entry_id.as_ref() != Some(&row.canonical_item_id)))
+        || (row.kind == crate::generation::DIRECTORY
+            && (row.generation_id.as_ref() != Some(&row.canonical_item_id)
+                || row.file_id != row.occurrence_id))
     {
         return Err(CatalogError::Schema);
     }

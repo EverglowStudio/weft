@@ -13,6 +13,9 @@ use sea_orm::{
 use serde::{Deserialize, Serialize};
 use weft_storage::items::ItemFile;
 
+#[path = "native/public_parents.rs"]
+pub(crate) mod public_parents;
+
 #[derive(Serialize, Deserialize)]
 struct Frozen {
     file: ItemFile,
@@ -51,9 +54,10 @@ async fn local_attributes(
     {
         return Ok(None);
     }
-    let parent = sql::snapshot(&sql::entry(tx, mount, value.parent).await?)?;
+    let mut value = value.clone();
+    let parent = public_parents::project(tx, mount, &mut value).await?;
     Ok(Some(
-        crate::native::raw_snapshot(tx, mount, value.clone(), parent.file_id)
+        crate::native::raw_snapshot(tx, mount, value, parent)
             .await?
             .attributes,
     ))
@@ -211,12 +215,12 @@ pub(crate) async fn retire(
 ) -> CatalogResult<()> {
     let mut retired = value.clone();
     retired.present = false;
-    let parent = sql::snapshot(&sql::entry(tx, mount, value.parent).await?)?;
+    let parent = public_parents::project(tx, mount, &mut retired).await?;
     native_entry::Entity::insert(native_entry::ActiveModel {
         mount_id: Set(mount.into()),
         occurrence_id: Set(sql::number(value.occurrence_id.0)?),
         native_incarnation: Set(sql::number(value.native_incarnation)?),
-        parent_file_id: Set(sql::number(parent.file_id.0)?),
+        parent_file_id: Set(sql::number(parent.0)?),
         entry: Set(sql::encode(&retired)?),
     })
     .on_conflict(
@@ -251,8 +255,11 @@ pub(crate) async fn discard_temporary(
     Ok(())
 }
 
-pub(crate) fn unbound_generation(row: &entry::Model) -> bool {
-    row.generation_id.is_some() && row.bound_entry_id.is_none()
+// Both kinds of readonly inode carry immutable bytes/revision in their own
+// occurrence. Neither should be redirected to a later writable incarnation.
+pub(crate) fn readonly_projection(row: &entry::Model) -> bool {
+    (row.generation_id.is_some() && row.bound_entry_id.is_none())
+        || crate::generation::frozen::scoped(row)
 }
 
 /// A derived file keeps its own revision and initial attributes, but its
@@ -294,9 +301,9 @@ pub(crate) async fn snapshot(
     let (mut value, parent) = if let Some(row) =
         current_row.filter(|r| !r.reserved && r.native_incarnation == generation_sql)
     {
-        let value = sql::snapshot(&row)?;
-        let parent = sql::snapshot(&sql::entry(tx, mount, value.parent).await?)?.file_id;
-        if unbound_generation(&row) {
+        let mut value = sql::snapshot(&row)?;
+        let parent = public_parents::project(tx, mount, &mut value).await?;
+        if readonly_projection(&row) {
             // Lazy derived files are readonly virtual inodes, not aliases of
             // the writable object table. Retirement keeps these bounded rows
             // for exact native handles without retaining the metadata input.
@@ -390,7 +397,7 @@ pub(crate) async fn validate(
         .one(tx)
         .await?
     {
-        if row.generation_id.is_some() && row.bound_entry_id.is_none() {
+        if readonly_projection(&row) {
             // Retained virtual inodes do not have a writable object row.
             // Native mutation entry points separately enforce writable_native;
             // reads such as list/get xattr must still work on readonly entries.

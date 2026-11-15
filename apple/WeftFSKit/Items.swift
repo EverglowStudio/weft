@@ -17,6 +17,13 @@ final class WeftItem: FSItem {
 /// The only Swift map contains native FSItem objects keyed by Rust native ID.
 /// Rust owns incarnation selection and alias sharing, never a Swift version map.
 final class WeftItems: @unchecked Sendable {
+    // Every field below is populated by nativeAttributesLocked from one selected snapshot.
+    static let supportedAttributes: FSItem.Attribute = [
+        .type, .mode, .linkCount, .uid, .gid, .flags, .size, .allocSize, .fileID, .parentID,
+        .accessTime, .modifyTime, .changeTime, .birthTime, .backupTime, .addedTime,
+        .supportsLimitedXAttrs, .inhibitKernelOffloadedIO,
+    ]
+
     private let lock = NSLock()
     private let bridge: MountBridge
     private var values: [UInt64: WeftItem] = [:]
@@ -47,7 +54,7 @@ final class WeftItems: @unchecked Sendable {
 
     func attributesLocked(_ incoming: Snapshot) throws -> FSItem.Attributes {
         // The DTO carries its exact incarnation. Rust selects that scope's
-        // bounded high water mark, including unretained enumeration rows.
+        // bounded high water mark when attributes are actually delivered.
         // A current incarnation must never replace an old reader's size.
         let snapshot = try bridge.selectSnapshot(nativeId: 0, snapshot: incoming)
         return try nativeAttributesLocked(snapshot)
@@ -58,11 +65,7 @@ final class WeftItems: @unchecked Sendable {
         let attributes = FSItem.Attributes()
         attributes.fileID = try required(FSItem.Identifier(rawValue: snapshot.entry.fileId))
         attributes.parentID = try required(FSItem.Identifier(rawValue: snapshot.parentFileId))
-        switch snapshot.entry.kind {
-        case .file: attributes.type = .file
-        case .directory: attributes.type = .directory
-        case .cycleLink, .generationLink: attributes.type = .symlink
-        }
+        attributes.type = snapshot.entry.kind.nativeItemType
         guard let links = UInt32(exactly: source.linkCount) else { throw fsError(EOVERFLOW) }
         attributes.mode = source.mode
         attributes.uid = source.uid

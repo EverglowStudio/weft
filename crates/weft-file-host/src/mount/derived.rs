@@ -214,19 +214,32 @@ impl Inner {
     pub(super) async fn retire_derived(&self) -> Result<bool> {
         let _use = self.acquire_writeback_use().await?;
         let _order = self.snapshots.lock().await;
-        let leased: std::collections::BTreeSet<_> = self
+        let mut leased: std::collections::BTreeSet<_> = self
             .directory_leases
             .lock()
             .expect("directory leases")
             .values()
             .filter_map(|lease| lease.input_generation.clone())
             .collect();
-        for row in self
+        let retiring: Vec<_> = self
             .catalog
             .derived_generations(&self.options.catalog.mount_id)
             .await?
-        {
-            if row.phase == DerivedPhase::Retiring && !leased.contains(&row.binding.generation_id) {
+            .into_iter()
+            .filter(|row| row.phase == DerivedPhase::Retiring)
+            .collect();
+        if !retiring.is_empty() {
+            // A retained directory can open a new child or start a new page
+            // after cutover, even between enumeration callbacks.
+            let held = self.held_directory_occurrences();
+            leased.extend(
+                self.catalog
+                    .held_directory_inputs(&self.options.catalog.mount_id, &held)
+                    .await?,
+            );
+        }
+        for row in retiring {
+            if !leased.contains(&row.binding.generation_id) {
                 self.catalog
                     .release_derived(&self.options.catalog.mount_id, &row.binding.generation_id)
                     .await?;

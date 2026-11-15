@@ -379,6 +379,10 @@ impl MountService for Fixture {
                 Some(&request.target)
             );
             self.pages.fetch_add(1, Ordering::SeqCst);
+            let dots = request.include_dots.then(|| DirectoryDots {
+                current: self.info.root.clone(),
+                parent: self.info.root.clone(),
+            });
             if let Ok(left) =
                 self.empty_pages
                     .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
@@ -387,6 +391,7 @@ impl MountService for Fixture {
                     entries: vec![],
                     through: format!("empty-{left}"),
                     has_more: true,
+                    dots,
                 });
             }
             let after = if request.through.is_empty() || request.through.starts_with("empty-") {
@@ -397,13 +402,14 @@ impl MountService for Fixture {
                     .parse::<u64>()
                     .map_err(|_| MountError::invalid("fixture cursor"))?
             };
-            let end = (after + u64::from(request.limit)).min(130);
+            let end = (after + u64::from(request.child_limit().unwrap())).min(130);
             Ok(DirectoryPage {
                 entries: (after..end)
                     .map(|i| snapshot(10 + i, 20 + i, 10 + i))
                     .collect(),
                 through: end.to_string(),
                 has_more: end < 130,
+                dots,
             })
         }
         .boxed()
@@ -888,10 +894,12 @@ async fn derived_directory_identity_and_empty_progress_keep_exact_parent_and_cur
     assert_eq!(first.entries[1].snapshot.native_incarnation, 42);
     assert_eq!(first.entries[1].snapshot.entry.file_id, 2);
     assert_eq!(fixture.pages.load(Ordering::SeqCst), 3);
-    assert_eq!(
-        fixture.reclaimed.lock().unwrap().len(),
-        1,
-        "temporary parent retain released"
+    assert!(fixture.reclaimed.lock().unwrap().is_empty());
+    assert!(
+        first
+            .entries
+            .iter()
+            .all(|row| row.snapshot.retain_id.is_none())
     );
     let replay = bridge
         .enumerate_item(root, lease.clone(), 3, first.verifier, false)
@@ -911,6 +919,7 @@ fn derived_cursor_envelope_is_bounded_and_empty_progress_is_not_eof() {
         entries: vec![],
         through: "x".repeat(MAX_DIRECTORY_CURSOR_BYTES),
         has_more: true,
+        dots: None,
     };
     page.validate().unwrap();
     page.through.push('x');
@@ -919,6 +928,145 @@ fn derived_cursor_envelope_is_bounded_and_empty_progress_is_not_eof() {
     assert!(page.validate().is_err());
     page.has_more = false;
     page.validate().unwrap();
+}
+
+#[test]
+fn directory_page_dot_wire_checks_physical_parent_and_exact_target() {
+    use crate::wire::Wire;
+
+    let mut current = snapshot(20, 211, 1);
+    current.entry.kind = EntryKind::Directory;
+    current.entry.parent = 181;
+    current.parent_file_id = 18;
+    current.native_incarnation = 211;
+    let mut parent = snapshot(18, 181, 2);
+    parent.entry.kind = EntryKind::Directory;
+    parent.native_incarnation = 181;
+    let target = current.entry.identity();
+    let dots = DirectoryDots { current, parent };
+    let empty = DirectoryPage {
+        entries: vec![],
+        through: String::new(),
+        has_more: false,
+        dots: Some(dots.clone()),
+    };
+    let check = |page: &DirectoryPage| page.validate_for(&target, 211, true, 1);
+    let decoded = DirectoryPage::decode(empty.clone().encode()).unwrap();
+    assert_eq!(decoded, empty);
+    check(&decoded).unwrap();
+    assert!(decoded.validate_for(&target, 210, true, 1).is_err());
+    assert!(decoded.validate_for(&target, 211, false, 1).is_err());
+    assert!(
+        check(&DirectoryPage {
+            dots: None,
+            ..empty.clone()
+        })
+        .is_err()
+    );
+
+    let corrupt_headers: [fn(&mut DirectoryDots); 8] = [
+        |d: &mut DirectoryDots| d.parent.entry.occurrence_id = d.parent.entry.file_id,
+        |d| d.parent.entry.file_id += 1,
+        |d| d.parent.entry.kind = EntryKind::File,
+        |d| d.parent.native_incarnation = 0,
+        |d| d.current.entry.occurrence_id += 1,
+        |d| d.current.entry.file_id += 1,
+        |d| d.current.retain_id = Some(id()),
+        |d| d.parent.retain_id = Some(id()),
+    ];
+    for corrupt in corrupt_headers {
+        let mut bad = empty.clone();
+        corrupt(bad.dots.as_mut().unwrap());
+        assert!(check(&bad).is_err());
+    }
+    let mut root = info().root;
+    root.native_incarnation = 42;
+    let mut page = DirectoryPage {
+        dots: Some(DirectoryDots {
+            current: root.clone(),
+            parent: root.clone(),
+        }),
+        ..empty
+    };
+    page.validate_for(&root.entry.identity(), 42, true, 1)
+        .unwrap();
+    page.dots.as_mut().unwrap().parent.native_incarnation = 2;
+    assert!(
+        page.validate_for(&root.entry.identity(), 42, true, 1)
+            .is_err()
+    );
+}
+
+#[test]
+fn directory_page_children_keep_the_requested_public_activation() {
+    use crate::wire::Wire;
+
+    // G0 -> G1 -> G0: today's SQL attributes name the latest activation.
+    // The open G0 callback still enumerates the first occurrence of that public directory.
+    let mut old = snapshot(17, 101, 1);
+    old.entry.kind = EntryKind::Directory;
+    old.native_incarnation = 101;
+    let mut sql_child = snapshot(41, 411, 4);
+    sql_child.entry.parent = 303;
+    sql_child.parent_file_id = 29;
+    let mut request = PageRequest {
+        target: ItemRequest {
+            session: info().session,
+            item: old.entry.identity(),
+            native_incarnation: old.native_incarnation,
+        },
+        through: "saved-filtered-cursor".into(),
+        limit: MAX_PAGE_ENTRIES,
+        lease_id: Some(id()),
+        include_dots: false,
+    };
+    for dots in [false, true] {
+        request.include_dots = dots;
+        assert_eq!(
+            PageRequest::decode(request.clone().encode()).unwrap(),
+            request
+        );
+        let limit = request.child_limit().unwrap();
+        assert_eq!(limit, if dots { 126 } else { 128 });
+        let check = |page: &DirectoryPage| {
+            page.validate_for(
+                &request.target.item,
+                request.target.native_incarnation,
+                dots,
+                request.limit,
+            )
+        };
+        let mut page = DirectoryPage {
+            entries: vec![sql_child.clone()],
+            through: "next".into(),
+            has_more: true,
+            dots: dots.then(|| DirectoryDots {
+                current: old.clone(),
+                parent: info().root,
+            }),
+        };
+        assert!(
+            check(&page).is_err(),
+            "latest SQL parent is not the leased directory"
+        );
+        let projected = request.child_snapshot(sql_child.clone());
+        assert_eq!(projected.entry.parent, 101);
+        assert_eq!(projected.parent_file_id, 17);
+        assert_eq!(projected.entry.identity(), sql_child.entry.identity());
+        assert_eq!(projected.native_incarnation, sql_child.native_incarnation);
+        assert_eq!(projected.attributes, sql_child.attributes);
+        page.entries = vec![projected; limit as usize];
+        check(&page).unwrap();
+        if let Some(header) = &page.dots {
+            assert_eq!(header.current, old, "header keeps its own physical parent");
+        }
+        page.entries.push(page.entries[0].clone());
+        assert!(check(&page).is_err(), "total wire snapshots are bounded");
+    }
+    for (limit, expected) in [(0, None), (1, Some(1)), (129, None)] {
+        request.limit = limit;
+        assert_eq!(request.child_limit(), expected);
+    }
 }
 
 #[tokio::test]

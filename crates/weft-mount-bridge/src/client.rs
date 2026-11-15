@@ -101,7 +101,21 @@ impl MountClient {
     method!(statistics, MountSession, VolumeStatistics, false);
     method!(lookup, LookupRequest, Snapshot, false);
     method!(get, ItemRequest, Snapshot, false);
-    method!(page, PageRequest, DirectoryPage, false);
+    pub async fn page(&self, request: PageRequest) -> Result<DirectoryPage> {
+        request.validate()?;
+        let limit = request.limit;
+        let directory = request.target.item.clone();
+        let native = request.target.native_incarnation;
+        let dots = request.include_dots;
+        let rpc = self.rpc(false)?;
+        let reply = weft_core::timeout(Duration::from_secs(35), rpc.page(request.encode()))
+            .await
+            .map_err(transport_error)?
+            .map_err(transport_error)?;
+        let page = reply.into_owned().unpack()?;
+        page.validate_for(&directory, native, dots, limit)?;
+        Ok(page)
+    }
     method!(
         begin_directory,
         BeginDirectoryRequest,
@@ -304,10 +318,7 @@ impl Validate for PageRequest {
         if let Some(id) = &self.lease_id {
             operation(id)?;
         }
-        bound(
-            (1..=MAX_PAGE_ENTRIES).contains(&self.limit)
-                && self.through.len() <= MAX_DIRECTORY_CURSOR_BYTES,
-        )
+        bound(self.child_limit().is_some() && self.through.len() <= MAX_DIRECTORY_CURSOR_BYTES)
     }
 }
 impl Validate for BeginDirectoryRequest {
@@ -330,12 +341,60 @@ impl Validate for DirectoryLease {
 }
 impl Validate for DirectoryPage {
     fn validate(&self) -> Result<()> {
+        let header_len = if self.dots.is_some() { 2 } else { 0 };
         bound(
-            self.entries.len() <= MAX_PAGE_ENTRIES as usize
+            self.entries.len() <= MAX_PAGE_ENTRIES as usize - header_len
                 && self.through.len() <= MAX_DIRECTORY_CURSOR_BYTES
                 && (!self.has_more || !self.through.is_empty()),
         )?;
-        self.entries.iter().try_for_each(Validate::validate)
+        if self
+            .dots
+            .as_ref()
+            .is_some_and(|dots| !dots.has_exact_parent())
+        {
+            return Err(MountError::new(
+                FailureCode::Stale,
+                "directory page parent mismatch",
+            ));
+        }
+        for snapshot in self.entries.iter().chain(
+            self.dots
+                .iter()
+                .flat_map(|dots| [&dots.current, &dots.parent]),
+        ) {
+            bound(snapshot.retain_id.is_none())?;
+            snapshot.validate()?;
+        }
+        Ok(())
+    }
+}
+
+impl DirectoryPage {
+    pub(crate) fn validate_for(
+        &self,
+        directory: &ItemIdentity,
+        native: u64,
+        include_dots: bool,
+        limit: u32,
+    ) -> Result<()> {
+        self.validate()?;
+        bound(self.entries.len() <= limit as usize)?;
+        if self.dots.is_some() != include_dots
+            || self.dots.as_ref().is_some_and(|dots| {
+                dots.current.entry.identity() != *directory
+                    || dots.current.native_incarnation != native
+            })
+            || self.entries.iter().any(|child| {
+                child.entry.parent != directory.occurrence_id
+                    || child.parent_file_id != directory.file_id
+            })
+        {
+            return Err(MountError::new(
+                FailureCode::Stale,
+                "directory page target mismatch",
+            ));
+        }
+        Ok(())
     }
 }
 impl Validate for SetAttributesRequest {

@@ -9,7 +9,7 @@ use futures::{
     future::{BoxFuture, Shared},
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
     panic::AssertUnwindSafe,
     sync::{Arc, Mutex, MutexGuard},
@@ -89,6 +89,7 @@ impl ReplyTask {
 
 #[derive(Clone)]
 struct AttributesVersion {
+    owners: usize,
     sequence: u64,
     attributes: Attributes,
 }
@@ -133,7 +134,6 @@ struct NativeRetain {
     item: ItemIdentity,
     native_incarnation: u64,
     native_id: Option<u64>,
-    release: bool,
 }
 #[derive(Default)]
 struct ItemIo {
@@ -174,13 +174,15 @@ struct State {
     current_items: BTreeMap<NativeKey, u64>,
     retains: BTreeMap<String, NativeRetain>,
     retain_reservations: usize,
+    // Received but not bound to an FSItem, including surplus tokens awaiting ACK.
+    unadopted: usize,
+    releases: BTreeSet<String>,
     released_retains: VecDeque<String>,
     retain_release: Option<Completion>,
     // Aliases share attributes within one native incarnation. A remote version
     // can neither promote an old reader's size nor redirect its fixed identity.
     high: BTreeMap<NativeKey, AttributesVersion>,
-    high_order: VecDeque<NativeKey>,
-    retired_snapshot_floor: u64,
+    idle_high: BTreeSet<(u64, NativeKey)>,
     enumeration_sequence: u64,
     enumerations: VecDeque<Enumeration>,
     evicted_pages: VecDeque<DirectoryCheckpoint>,
@@ -214,6 +216,32 @@ fn capacity() -> MountError {
         FailureCode::Capacity,
         "native bridge resource limit reached",
     )
+}
+// Only fixed source labels and counts cross the native diagnostics boundary.
+fn resource_error(
+    code: FailureCode,
+    source: &'static str,
+    used: usize,
+    limit: usize,
+) -> MountError {
+    MountError::new(code, format!("resource {source} {used} {limit}"))
+}
+
+// Keep host protocol/transport failures distinct from local page checks. No
+// RPC error text, identity or cursor is copied into the diagnostic.
+fn page_error(error: MountError, source: &'static str) -> MountError {
+    let MountError::Failure { code, message } = error;
+    if code == FailureCode::InvalidDirectoryCookie {
+        return MountError::new(code, message);
+    }
+    let source = match message.as_str() {
+        "directory page parent mismatch" => "bridge_page_parent",
+        "directory page target mismatch" => "bridge_page_target",
+        "mount request/response exceeds its contract"
+        | "missing or invalid mount protocol field" => "bridge_page_wire",
+        _ => source,
+    };
+    resource_error(code, source, 0, 0)
 }
 fn closed() -> MountError {
     MountError::new(FailureCode::Closed, "native mount admission is closed")
@@ -272,7 +300,12 @@ impl Inner {
             return Err(closed());
         }
         if state.pending >= MAX_PENDING_OPERATIONS {
-            return Err(capacity());
+            return Err(resource_error(
+                FailureCode::Capacity,
+                "bridge_pending",
+                state.pending,
+                MAX_PENDING_OPERATIONS,
+            ));
         }
         state.pending += 1;
         Ok(Work {
@@ -302,7 +335,12 @@ impl Inner {
         let guard = {
             let mut state = lock(&self.state);
             if state.cleanup_pending >= MAX_PENDING_OPERATIONS {
-                let error = capacity();
+                let error = resource_error(
+                    FailureCode::Capacity,
+                    "bridge_cleanup",
+                    state.cleanup_pending,
+                    MAX_PENDING_OPERATIONS,
+                );
                 state
                     .reply_failure
                     .record(FailureStage::BridgeCleanup, error.clone());
@@ -551,6 +589,8 @@ impl MountBridge {
                             let mut state = lock(&inner.state);
                             state.detached = true;
                             state.retains.clear();
+                            state.releases.clear();
+                            state.unadopted = 0;
                         }
                         inner.client.close_transport().await;
                     }

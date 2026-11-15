@@ -1,4 +1,4 @@
-use super::{Inner, NativeRetain};
+use super::Inner;
 use crate::{Error, Result};
 use std::sync::Arc;
 use weft_core::files::FileUse;
@@ -16,15 +16,12 @@ impl Ordering {
     }
 }
 
-pub(super) fn uuid(value: &str) -> Result<()> {
-    if uuid::Uuid::parse_str(value)
-        .map_err(|_| Error::Invalid("UUID"))?
-        .to_string()
-        != value
-    {
+pub(super) fn uuid(value: &str) -> Result<uuid::Uuid> {
+    let id = uuid::Uuid::parse_str(value).map_err(|_| Error::Invalid("UUID"))?;
+    if id.to_string() != value {
         return Err(Error::Invalid("canonical UUID"));
     }
-    Ok(())
+    Ok(id)
 }
 
 pub(super) fn entry(value: catalog::Entry) -> wire::Entry {
@@ -112,14 +109,7 @@ impl Inner {
                 .items
                 .lock()
                 .expect("native items")
-                .values()
-                .any(|item| {
-                    let entry = item.lease.entry();
-                    item.session == target.session
-                        && entry.occurrence_id.0 == target.item.occurrence_id
-                        && entry.file_id.0 == target.item.file_id
-                        && entry.native_incarnation == target.native_incarnation
-                })
+                .contains(&target.session, &observed.entry)
         {
             return Err(Error::Stale);
         }
@@ -233,23 +223,18 @@ impl Inner {
         if native.drained {
             return Err(Error::Stale);
         }
-        let mut items = self.items.lock().expect("native items");
-        if items.len() >= super::MAX_ITEMS {
-            return Err(Error::Capacity);
-        }
-        let token = uuid::Uuid::new_v4().to_string();
-        items.insert(
-            token.clone(),
-            NativeRetain {
-                session: native.session.clone(),
-                lease: self.active.retain(entry)?,
-            },
-        );
-        Ok(token)
+        self.items
+            .lock()
+            .expect("native items")
+            .retain(&native.session, &entry)
+    }
+
+    pub(super) fn held_directory_occurrences(&self) -> Vec<catalog::OccurrenceId> {
+        self.items.lock().expect("native items").directories()
     }
 
     pub(super) fn reclaim(&self, request: wire::ReclaimRequest) -> Result<()> {
-        uuid(&request.retain_id)?;
+        let token = uuid(&request.retain_id)?;
         // Complete and Reclaim stay available during publisher/native drain.
         // Neither uses an ordinary worker, snapshot gate, SQL, or syscall lane.
         let admission = self.admission.lock().expect("mount admission");
@@ -257,16 +242,13 @@ impl Inner {
         if native.session != request.target.session || native.drained {
             return Err(Error::Stale);
         }
-        let mut items = self.items.lock().expect("native items");
-        if let Some(retained) = items.get(&request.retain_id) {
-            if retained.session != request.target.session
-                || retained.lease.entry().occurrence_id.0 != request.target.item.occurrence_id
-                || retained.lease.entry().file_id.0 != request.target.item.file_id
-                || retained.lease.entry().native_incarnation != request.target.native_incarnation
-            {
-                return Err(Error::Conflict);
-            }
-            items.remove(&request.retain_id);
+        if self
+            .items
+            .lock()
+            .expect("native items")
+            .reclaim(&request.target, token)?
+        {
+            self.wake.notify_one();
         }
         Ok(())
     }

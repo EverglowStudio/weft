@@ -107,14 +107,7 @@ impl Directory {
                 }
                 let target = std::str::from_utf8(&buffer[..length])
                     .map_err(|_| Error::ReconciliationRequired)?;
-                (
-                    if weft_mount_catalog::generation_target(target).is_some() {
-                        EntryKind::GenerationLink
-                    } else {
-                        EntryKind::CycleLink
-                    },
-                    Some(target.to_owned()),
-                )
+                (EntryKind::CycleLink, Some(target.to_owned()))
             }
             _ => return Err(Error::ReconciliationRequired),
         };
@@ -160,18 +153,9 @@ impl Directory {
                 fs::mkdirat(&*self.file, component, Mode::from_raw_mode(0o755))?;
             }
             EntryKind::GenerationLink => {
-                let target =
-                    link_target.ok_or(Error::Invalid("a generation link needs a target"))?;
-                if weft_mount_catalog::generation_target(target).is_none() {
-                    return Err(Error::Invalid("invalid generation root component"));
-                }
-                // Preparation is checked by the catalog. Here verify the target
-                // really is a directory on this mounted device before symlinkat.
-                let root = self.observe(target)?.ok_or(Error::ReconciliationRequired)?;
-                if root.kind != EntryKind::Directory {
-                    return Err(Error::ReconciliationRequired);
-                }
-                fs::symlinkat(target, &*self.file, component)?;
+                return Err(Error::Invalid(
+                    "a generation selector is not a native entry",
+                ));
             }
             EntryKind::CycleLink => {
                 let target = link_target.ok_or(Error::Invalid("a cycle link needs a target"))?;
@@ -214,15 +198,16 @@ impl Directory {
 
     pub(crate) fn remove(&self, component: &str, kind: EntryKind) -> Result<()> {
         name(component)?;
-        fs::unlinkat(
-            &*self.file,
-            component,
-            if kind == EntryKind::Directory {
-                AtFlags::REMOVEDIR
-            } else {
-                AtFlags::empty()
-            },
-        )?;
+        let flags = match kind {
+            EntryKind::Directory => AtFlags::REMOVEDIR,
+            EntryKind::File | EntryKind::CycleLink => AtFlags::empty(),
+            EntryKind::GenerationLink => {
+                return Err(Error::Invalid(
+                    "a generation selector is not a native entry",
+                ));
+            }
+        };
+        fs::unlinkat(&*self.file, component, flags)?;
         Ok(())
     }
 }

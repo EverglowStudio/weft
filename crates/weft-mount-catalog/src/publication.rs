@@ -171,7 +171,9 @@ pub(crate) async fn preconditions(
         .await?;
         if let Some(destination) = destination {
             if desired.kind == crate::EntryKind::GenerationLink {
-                if destination.kind != "generation_link" || destination.generation_id.is_some() {
+                if destination.kind != crate::generation::DIRECTORY
+                    || destination.bound_entry_id.as_ref() != Some(&desired.entry_id)
+                {
                     return Err(CatalogError::Conflict);
                 }
             } else {

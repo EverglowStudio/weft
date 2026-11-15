@@ -98,13 +98,13 @@ final class WeftVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler,
         await callbacks.drain()
         do {
             try await bridge.detach()
-            await callbacks.drain()
         }
         catch {
             // This SDK callback is nonthrowing. Rust retains the first typed
             // close failure; neither this callback nor a timeout proves drain.
             log.error("Unmount drain failed; inspect the library host's typed close result")
         }
+        await callbacks.drain()
     }
 
     func deactivateVolume(options: FSDeactivateOptions) async throws {
@@ -134,13 +134,13 @@ final class WeftVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler,
 
     func reclaimItem(_ item: FSItem) async throws {
         do {
-            let lease = try callbacks.admit(publisherPossible: true)
+            let lease = try await callbacks.admitReclaim()
             defer { lease.finish() }
             let item = try native(item)
             let completion = items.reclaim(item)
-            // Retirement was synchronous under the native lock. Join the old
-            // ID's cleanup outside it, even if retirement reported a failure.
-            try await completion.reclaim(using: bridge)
+            // Once tryReclaim retires the item, cancellation of the FSKit caller
+            // must not cancel its UniFFI cleanup. Hold the lease through completion.
+            try await Task { try await completion.reclaim(using: bridge) }.value
             if let failure = completion.failure { throw failure }
         } catch { throw nativeError(error) }
     }
@@ -149,29 +149,43 @@ final class WeftVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler,
                     replyHandler: @escaping (FSLookupItemResult?, Error?) -> Void) {
         let lease: NativeCallbackLease
         do { lease = try callbacks.admit() }
-        catch { replyHandler(nil, nativeError(error)); return }
+        catch { replyHandler(nil, directoryRejection(nativeError(error), stage: "lookup.admit")); return }
         Task {
             defer { lease.finish() }
             var completion = NativeReplyCompletion()
+            var stage: StaticString = "lookup.operand"
             do {
-                let snapshot = try await bridge.lookupItem(parentNativeId: id(directory), name: nativeName(name))
+                let parent = try id(directory)
+                let component = try nativeName(name)
+                stage = "lookup.bridge"
+                let snapshot = try await bridge.lookupItem(parentNativeId: parent, name: component)
                 completion = items.deliver(snapshot, make: { item, attributes in
                     try required(FSLookupItemResult(foundItem: required(item),
                         itemName: FSFileName(string: snapshot.entry.name), itemAttributes: attributes))
-                }, reply: replyHandler)
-            } catch { replyHandler(nil, nativeError(error)) }
+                }, reply: { result, error in
+                    // WeftItems already mapped the delivery failure.
+                    replyHandler(result, error.map { self.directoryRejection($0, stage: "lookup.deliver") })
+                })
+            } catch { replyHandler(nil, directoryRejection(nativeError(error), stage: stage)) }
             await finishNativeReply(completion)
         }
     }
 
     func attributes(_ request: FSItem.GetAttributesRequest, of item: FSItem,
                     context: FSContext) async throws -> FSGetAttributesResult {
+        var stage: StaticString = "getattr.admit"
         do {
             let lease = try callbacks.admit()
             defer { lease.finish() }
-            let snapshot = try await bridge.getItem(nativeId: id(item))
-            return try required(FSGetAttributesResult(attributes: items.attributes(snapshot)))
-        } catch { throw nativeError(error) }
+            stage = "getattr.operand"
+            let nativeID = try id(item)
+            stage = "getattr.bridge"
+            let snapshot = try await bridge.getItem(nativeId: nativeID)
+            stage = "getattr.select"
+            let attributes = try items.attributes(snapshot)
+            stage = "getattr.result"
+            return try required(FSGetAttributesResult(attributes: attributes))
+        } catch { throw directoryRejection(nativeError(error), stage: stage) }
     }
 
     func setAttributes(_ request: FSItem.SetAttributesRequest, on item: FSItem,
@@ -219,24 +233,33 @@ final class WeftVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler,
     func enumerateDirectory(_ directory: FSItem, startingAt cookie: FSDirectoryCookie, verifier: FSDirectoryVerifier,
                             attributes request: FSItem.GetAttributesRequest?, packer: FSDirectoryEntryPacker,
                             context: FSContext) async throws -> FSEnumerateDirectoryResult {
+        try await enumerateDirectory(directory, startingAt: cookie, verifier: verifier, attributes: request,
+                                     packEntry: packer.packEntry(name:itemType:itemID:nextCookie:attributes:))
+    }
+
+    typealias PackEntry = (FSFileName, FSItem.ItemType, FSItem.Identifier, FSDirectoryCookie, FSItem.Attributes?) -> Bool
+
+    func enumerateDirectory(_ directory: FSItem, startingAt cookie: FSDirectoryCookie, verifier: FSDirectoryVerifier,
+                            attributes request: FSItem.GetAttributesRequest?,
+                            packEntry: PackEntry) async throws -> FSEnumerateDirectoryResult {
+        let lease: NativeCallbackLease
+        do { lease = try callbacks.admit() }
+        catch { throw directoryRejection(nativeError(error), stage: "enumerate.admit") }
+        defer { lease.finish() }
+        // Reject unsupported fields before issuing a cookie or packing any entry.
+        if let request, !request.wantedAttributes.isSubset(of: WeftItems.supportedAttributes) {
+            throw fsError(ENOTSUP)
+        }
+        var stage: StaticString = "enumerate.operand"
         do {
-            let lease = try callbacks.admit()
-            defer { lease.finish() }
-            // Darwin's getattrlistbulk uses the directory + getattr path when the
-            // filesystem cannot produce native bulk attribute records. Start in
-            // that mode before issuing a cookie or accepting any rows.
-            if request != nil { throw fsError(ENOTSUP) }
             let nativeID = try id(directory)
-            let generationLease: String
-            do {
-                generationLease = try await bridge.beginDirectory(nativeId: nativeID, cookie: cookie.rawValue, verifier: verifier.rawValue)
-            } catch {
-                directoryFailure(error, stage: "begin", cookie: cookie.rawValue, verifier: verifier.rawValue)
-                throw error
-            }
+            stage = "enumerate.begin"
+            let generationLease = try await bridge.beginDirectory(nativeId: nativeID, cookie: cookie.rawValue,
+                                                                  verifier: verifier.rawValue)
             do {
                 let result = try await enumeratePages(nativeID: nativeID, generationLease: generationLease,
-                    cookie: cookie, verifier: verifier, packer: packer)
+                    cookie: cookie, verifier: verifier, request: request, stage: &stage, packEntry: packEntry)
+                stage = "enumerate.end"
                 try await bridge.endDirectory(leaseId: generationLease)
                 return result
             } catch {
@@ -245,32 +268,42 @@ final class WeftVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler,
                 do { try await bridge.endDirectory(leaseId: generationLease) } catch { }
                 throw primary
             }
-        } catch { throw nativeError(error) }
+        } catch { throw directoryRejection(nativeError(error), stage: stage) }
     }
 
     private func enumeratePages(nativeID: UInt64, generationLease: String, cookie: FSDirectoryCookie,
-                                verifier: FSDirectoryVerifier,
-                                packer: FSDirectoryEntryPacker) async throws -> FSEnumerateDirectoryResult {
+                                verifier: FSDirectoryVerifier, request: FSItem.GetAttributesRequest?,
+                                stage: inout StaticString,
+                                packEntry: PackEntry) async throws -> FSEnumerateDirectoryResult {
         var next = cookie.rawValue
         var current = verifier.rawValue
         while true {
-            let page: NativeDirectoryPage
-            do {
-                page = try await bridge.enumerateItem(nativeId: nativeID, leaseId: generationLease, cookie: next,
-                                                     verifier: current, includeDots: true)
-            } catch {
-                directoryFailure(error, stage: "page", cookie: next, verifier: current)
-                throw error
-            }
+            stage = "enumerate.page"
+            let page = try await bridge.enumerateItem(nativeId: nativeID, leaseId: generationLease, cookie: next,
+                                                      verifier: current, includeDots: request == nil)
+            stage = "enumerate.pack"
             guard page.entries.count <= 128, page.verifier != 0 else { throw fsError(EIO) }
             current = page.verifier
             for entry in page.entries {
                 guard entry.nextCookie != next else { throw fsError(EIO) }
-                let packed = try items.synchronized {
-                    let attributes = try items.attributesLocked(entry.snapshot)
-                    return packer.packEntry(name: FSFileName(string: entry.snapshot.entry.name),
-                        itemType: attributes.type, itemID: attributes.fileID,
-                        nextCookie: FSDirectoryCookie(entry.nextCookie), attributes: nil)
+                let row = entry.snapshot.entry
+                // A resumed names-only checkpoint retains its dot/cookie layout.
+                if request != nil && (row.name == "." || row.name == "..") {
+                    next = entry.nextCookie
+                    continue
+                }
+                let packed: Bool
+                if request != nil {
+                    packed = try items.synchronized {
+                        let attributes = try items.attributesLocked(entry.snapshot)
+                        return packEntry(FSFileName(string: row.name), attributes.type, attributes.fileID,
+                                         FSDirectoryCookie(entry.nextCookie), attributes)
+                    }
+                } else {
+                    // Names have no attribute delivery, native owner or high-water update.
+                    let itemID = try required(FSItem.Identifier(rawValue: row.fileId))
+                    packed = packEntry(FSFileName(string: row.name), row.kind.nativeItemType, itemID,
+                                       FSDirectoryCookie(entry.nextCookie), nil)
                 }
                 if !packed { return try required(FSEnumerateDirectoryResult(verifier: current)) }
                 next = entry.nextCookie
@@ -280,18 +313,12 @@ final class WeftVolume: FSVolume, FSVolume.Handler, FSVolume.ReadWriteHandler,
         }
     }
 
-    private func directoryFailure(_ error: Error, stage: String, cookie: UInt64, verifier: UInt64) {
-        // One bounded failure record; no item identity, names, lease or error text.
-        let cause: String
-        if case let MountError.Failure(code, message) = error, code == .invalidDirectoryCookie {
-            switch message {
-            case "directory cookie/verifier has retired": cause = "bridge_cookie"
-            case "mount operation failed": cause = "host_cookie"
-            default: cause = "other_cookie"
-            }
-        } else {
-            cause = "other"
-        }
-        log.error("directory stage=\(stage, privacy: .public) cookie=\(cookie) verifier=\(verifier) cause=\(cause, privacy: .public)")
+    private func directoryRejection(_ mapped: Error, stage: StaticString) -> Error {
+        // The origin of a resource rejection is recorded where the error is mapped.
+        // Record only the failing native operation; no row, cursor, path or error text.
+        let error = mapped as NSError
+        let code = error.domain == NSPOSIXErrorDomain ? String(error.code) : "nonposix"
+        log.error("directory reject stage=\(stage.description, privacy: .public) errno=\(code, privacy: .public)")
+        return mapped
     }
 }

@@ -334,7 +334,10 @@ mod macos {
         };
         let dirty = create("dirty", wire::EntryKind::File).await.unwrap().item;
         create("clean", wire::EntryKind::File).await.unwrap();
-        create("folder", wire::EntryKind::Directory).await.unwrap();
+        let folder = create("folder", wire::EntryKind::Directory)
+            .await
+            .unwrap()
+            .item;
         let handle = wire::HandleRequest {
             session: info.session.clone(),
             handle_id: id(),
@@ -395,6 +398,7 @@ mod macos {
                     through,
                     limit: 2,
                     lease_id: None,
+                    include_dots: false,
                 })
                 .await
                 .unwrap();
@@ -404,6 +408,7 @@ mod macos {
                     entries: expected,
                     through: listed.through,
                     has_more: listed.has_more,
+                    dots: None,
                 }
             );
             through = page.through;
@@ -417,6 +422,28 @@ mod macos {
         assert_eq!(displayed.entry.file.as_ref().unwrap().size, 0);
         assert_eq!(displayed.attributes.size, bytes.len() as u64);
         assert_eq!(displayed.attributes.allocated_size, bytes.len() as u64);
+
+        // A bounded, independent Page has the same exact unretained header as
+        // a leased one. A directory with no children still returns that header.
+        for (directory, count, more) in [(&info.root, 1, true), (&folder, 0, false)] {
+            let page = client
+                .page(wire::PageRequest {
+                    target: target(directory),
+                    through: String::new(),
+                    limit: 1,
+                    lease_id: None,
+                    include_dots: true,
+                })
+                .await
+                .unwrap();
+            assert_eq!((page.entries.len(), page.has_more), (count, more));
+            let dots = page.dots.unwrap();
+            assert_eq!(target(&dots.current), target(directory));
+            assert_eq!(target(&dots.parent), target(&info.root));
+            assert_eq!(dots.current.entry.parent, dots.parent.entry.occurrence_id);
+            assert_eq!(dots.current.parent_file_id, dots.parent.entry.file_id);
+            assert!(dots.current.retain_id.is_none() && dots.parent.retain_id.is_none());
+        }
 
         client.close(handle).await.unwrap();
         client.detach(info.session).await.unwrap();

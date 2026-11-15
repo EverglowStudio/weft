@@ -529,7 +529,8 @@ async fn exact_native_token_survives_old_reclaim_and_closing_ordinary_lane() {
     let old_token = old.retain_id.unwrap();
     let new_token = new.retain_id.unwrap();
     assert_ne!(old_token, new_token);
-    assert_eq!(mount.inner.active.stats().leases, 3);
+    assert_eq!(mount.inner.active.stats().leases, 1);
+    assert_eq!(mount.inner.items.lock().unwrap().len(), 2);
     let request = wire::ReclaimRequest {
         target: wire::ItemRequest {
             session: info.session.clone(),
@@ -546,7 +547,8 @@ async fn exact_native_token_survives_old_reclaim_and_closing_ordinary_lane() {
         .unwrap();
     mount.reclaim(request).await.unwrap();
     assert!(mount.inner.items.lock().unwrap().contains_key(&new_token));
-    assert_eq!(mount.inner.active.stats().leases, 2);
+    assert_eq!(mount.inner.active.stats().leases, 1);
+    assert_eq!(mount.inner.items.lock().unwrap().len(), 1);
     let mut wrong = wire::ReclaimRequest {
         target: wire::ItemRequest {
             session: info.session.clone(),
@@ -838,5 +840,166 @@ async fn queued_callback_keeps_ordinary_gate_free_and_survives_observer_drop() {
     );
     drop(ordinary);
     inner.callbacks.drain().await;
+    host.close().await.unwrap();
+}
+
+#[cfg(target_os = "macos")]
+fn hold_native_files(mount: &crate::mount::MountHost, prototype: &catalog::Entry) {
+    // Hold distinct physical file tokens without creating thousands of SQL
+    // rows. Their only input here is the native grant from a resolved entry.
+    for i in 0..5_077 {
+        let mut file = prototype.clone();
+        file.kind = catalog::EntryKind::File;
+        file.occurrence_id = catalog::OccurrenceId(1_000_000 + i);
+        file.file_id = catalog::FileId(1_000_000 + i);
+        file.native_incarnation = 1_000_000 + i;
+        mount.inner.retain_item(file).unwrap();
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resource_pressure_parent_lookup_vs_unretained_directory_metadata() {
+    use wire::MountService;
+    let (_temporary, host, mount) = host().await;
+    let mount_id = mount.inner.options.catalog.mount_id.clone();
+    let info = mount
+        .bootstrap(wire::BootstrapRequest {
+            mount_id: mount_id.clone(),
+            process: super::super::extension_process_identity(std::process::id(), id()).unwrap(),
+        })
+        .await
+        .unwrap();
+    let target = wire::ItemRequest {
+        session: info.session.clone(),
+        item: info.root.entry.identity(),
+        native_incarnation: info.root.native_incarnation,
+    };
+    let lease = mount
+        .begin_directory(wire::BeginDirectoryRequest {
+            target: target.clone(),
+            lease_id: id(),
+        })
+        .await
+        .unwrap();
+    let root = mount
+        .inner
+        .catalog
+        .get(&mount_id, catalog::OccurrenceId::ROOT)
+        .await
+        .unwrap();
+    hold_native_files(&mount, &root);
+    assert_eq!(
+        mount.inner.active.stats().leases,
+        2,
+        "root and active directory callback"
+    );
+    assert_eq!(mount.inner.items.lock().unwrap().len(), 5_077);
+    assert!(mount.inner.held_directory_occurrences().is_empty());
+    assert!(mount.get(target.clone()).await.unwrap().retain_id.is_none());
+    let parent = mount
+        .lookup(wire::LookupRequest {
+            target: target.clone(),
+            name: "..".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(parent.entry.identity(), info.root.entry.identity());
+    let pin = parent.retain_id.unwrap();
+    assert_eq!(
+        mount.inner.held_directory_occurrences(),
+        vec![catalog::OccurrenceId::ROOT]
+    );
+    mount
+        .reclaim(wire::ReclaimRequest {
+            target: target.clone(),
+            retain_id: pin,
+        })
+        .await
+        .unwrap();
+    assert!(mount.inner.held_directory_occurrences().is_empty());
+    let page = mount
+        .page(wire::PageRequest {
+            target: target.clone(),
+            lease_id: Some(lease.lease_id.clone()),
+            through: String::new(),
+            limit: 128,
+            include_dots: true,
+        })
+        .await
+        .unwrap();
+    assert!(page.entries.iter().all(|row| row.retain_id.is_none()));
+    let dots = page.dots.unwrap();
+    assert!(dots.current.retain_id.is_none() && dots.parent.retain_id.is_none());
+    assert_eq!(dots.current.entry.identity(), info.root.entry.identity());
+    assert_eq!(dots.parent.entry.identity(), info.root.entry.identity());
+    assert_eq!(mount.inner.active.stats().leases, 2);
+    assert_eq!(mount.inner.items.lock().unwrap().len(), 5_077);
+
+    // A mounted walk can visit any number of directories in succession. Only
+    // simultaneously outstanding directory callbacks consume this independent lane.
+    let mut others = Vec::new();
+    for _ in 1..wire::MAX_DIRECTORY_LEASES {
+        let acquired = mount
+            .begin_directory(wire::BeginDirectoryRequest {
+                target: target.clone(),
+                lease_id: id(),
+            })
+            .await
+            .unwrap();
+        others.push(acquired.lease_id);
+    }
+    let extra = wire::BeginDirectoryRequest {
+        target: target.clone(),
+        lease_id: id(),
+    };
+    assert!(matches!(
+        mount.begin_directory(extra.clone()).await,
+        Err(wire::MountError::Failure {
+            code: wire::FailureCode::Capacity,
+            ..
+        })
+    ));
+    let ended = others.pop().unwrap();
+    mount
+        .end_directory(wire::EndDirectoryRequest {
+            session: info.session.clone(),
+            lease_id: ended.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        mount
+            .page(wire::PageRequest {
+                target,
+                lease_id: Some(ended),
+                through: String::new(),
+                limit: 1,
+                include_dots: false
+            })
+            .await,
+        Err(wire::MountError::Failure {
+            code: wire::FailureCode::Stale,
+            ..
+        })
+    ));
+    others.push(mount.begin_directory(extra).await.unwrap().lease_id);
+    for lease_id in others {
+        mount
+            .end_directory(wire::EndDirectoryRequest {
+                session: info.session.clone(),
+                lease_id,
+            })
+            .await
+            .unwrap();
+    }
+    mount
+        .end_directory(wire::EndDirectoryRequest {
+            session: info.session.clone(),
+            lease_id: lease.lease_id,
+        })
+        .await
+        .unwrap();
+    mount.detach(info.session).await.unwrap();
     host.close().await.unwrap();
 }

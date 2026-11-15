@@ -1,5 +1,7 @@
-//! Bounded immutable namespaces and their single-link publication boundary.
+//! Bounded immutable namespaces and their atomic public directory boundary.
 //! The frozen input is explicit. This is not a historical graph query engine.
+pub(crate) mod frozen;
+mod upgrade;
 use crate::{
     CatalogError, CatalogResult, CatalogStore, DesiredEntry, Entry, EntryKind, EntryStamp,
     OccurrenceId, PublicationCallback, PublicationChange, PublicationIntent, PublicationReceipt,
@@ -7,6 +9,7 @@ use crate::{
     entities::{entry, generation, generation_publication},
     graph, names, sql, staging,
 };
+pub(crate) use frozen::detach as detach_frozen_members;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, IntoActiveModel,
     PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
@@ -14,11 +17,13 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+pub(crate) use upgrade::upgrade as upgrade_directories;
 use weft_storage::items::ItemFile;
 
 const MAX_GENERATIONS: u64 = 8;
 pub const MAX_GENERATION_NODES: usize = 4096;
 const PREFIX: &str = ".weft-publish-generation-";
+pub(crate) const DIRECTORY: &str = "generation_directory";
 
 /// A component, never an arbitrary relative or absolute path.
 pub fn generation_target(target: &str) -> Option<String> {
@@ -245,7 +250,7 @@ pub(crate) async fn installed(
 }
 
 pub(crate) fn writable(row: &entry::Model) -> CatalogResult<()> {
-    if row.generation_id.is_some() || row.kind == "generation_link" {
+    if row.generation_id.is_some() {
         Err(CatalogError::PermissionDenied)
     } else {
         Ok(())
@@ -513,11 +518,14 @@ impl CatalogStore {
             {
                 return Err(CatalogError::Conflict);
             }
-            let previous = sql::named(&tx, mount_id, request.next.parent, &request.next.name)
-                .await?
-                .as_ref()
-                .map(sql::snapshot)
-                .transpose()?;
+            let previous =
+                sql::named(&tx, mount_id, request.next.parent, &request.next.name).await?;
+            if previous.as_ref().is_some_and(|row| {
+                row.kind != DIRECTORY || row.entry_id.as_ref() != Some(&request.next.boundary_id)
+            }) {
+                return Err(CatalogError::Conflict);
+            }
+            let previous = previous.as_ref().map(sql::snapshot).transpose()?;
             if next_derived.is_none() {
                 if let Some(previous) = &previous {
                     if crate::entities::derived::Entity::find_by_id((
@@ -534,12 +542,7 @@ impl CatalogStore {
                     }
                 }
             }
-            if previous.as_ref().map(Entry::stamp) != request.expected
-                || previous.as_ref().is_some_and(|e| {
-                    e.kind != EntryKind::GenerationLink
-                        || e.entry_id.as_ref() != Some(&request.next.boundary_id)
-                })
-            {
+            if previous.as_ref().map(Entry::stamp) != request.expected {
                 return Err(CatalogError::Conflict);
             }
             let mount = sql::mount(&tx, mount_id).await?;
@@ -636,7 +639,7 @@ impl CatalogStore {
     }
 
     /// Publisher-only: the owned executor has joined every reply and verified
-    /// exact source absence / destination native identity with readlinkat.
+    /// the public directory inode and absence of the private staging name.
     pub async fn settle_generation(
         &self,
         mount: &str,
@@ -655,14 +658,31 @@ impl CatalogStore {
                 return Err(CatalogError::Conflict);
             }
             let issued = value.issued.as_ref().ok_or(CatalogError::Schema)?;
-            if issued.session_id == session && issued.step != step {
+            let stage = crate::entities::stage::Entity::find_by_id((
+                mount.to_owned(),
+                operation.to_owned(),
+            ))
+            .one(&tx)
+            .await?
+            .ok_or(CatalogError::Schema)?;
+            if stage.phase != "applied" || stage.active {
+                return Err(CatalogError::Conflict);
+            }
+            let parked = matches!((&issued.callback, &value.previous),
+                (PublicationCallback::Rename { file_id, native_incarnation, .. }, Some(old))
+                    if *file_id == old.file_id && *native_incarnation == old.native_incarnation);
+            let last_step = issued
+                .step
+                .checked_add(u64::from(parked))
+                .ok_or(CatalogError::Capacity)?;
+            if issued.session_id == session && last_step != step {
                 return Err(CatalogError::Conflict);
             }
             if issued.session_id == session
                 && value
                     .execution
                     .as_ref()
-                    .is_none_or(|e| e.step != step || e.session_id != session)
+                    .is_none_or(|e| e.step != issued.step || e.session_id != session)
             {
                 return Err(CatalogError::Conflict);
             }
@@ -740,9 +760,26 @@ pub(crate) async fn directory_generation(
     id: OccurrenceId,
 ) -> CatalogResult<String> {
     let row = sql::entry(tx, mount, id).await?;
-    if row.kind != "directory" || row.reserved {
+    if !matches!(
+        row.kind.as_str(),
+        "directory" | DIRECTORY | frozen::DIRECTORY
+    ) || row.reserved
+    {
         return Err(CatalogError::NotDirectory);
     }
+    if row.kind == DIRECTORY && row.bound_entry_id.is_none() && row.live_name.is_some() {
+        // The new materialized slot is empty. A parked old inode has a durable
+        // receipt and needs an existing native hold to reopen its old view.
+        if installed_activation(tx, mount, &row).await?.is_some() {
+            return Err(CatalogError::StaleDirectory);
+        }
+        return Ok(String::new());
+    }
+    let public_root = match row.kind.as_str() {
+        DIRECTORY => Some(row.occurrence_id),
+        frozen::DIRECTORY => Some(frozen::root(tx, mount, &row).await?.occurrence_id),
+        _ => None,
+    };
     let Some(generation_id) = row.generation_id else {
         return Ok(String::new());
     };
@@ -753,7 +790,10 @@ pub(crate) async fn directory_generation(
     let current = sql::named(tx, mount, OccurrenceId(root.parent as u64), &root.name)
         .await?
         .ok_or(CatalogError::StaleDirectory)?;
-    if current.kind != "generation_link" || current.canonical_item_id != generation_id {
+    if current.kind != DIRECTORY
+        || current.canonical_item_id != generation_id
+        || public_root.is_some_and(|root| root != current.occurrence_id)
+    {
         return Err(CatalogError::StaleDirectory);
     }
     if generation_publication::Entity::find()
@@ -767,6 +807,134 @@ pub(crate) async fn directory_generation(
         return Err(CatalogError::StaleDirectory);
     }
     Ok(current.occurrence_id.to_string())
+}
+
+/// Public identity and storage identity intentionally differ. A new activation
+/// gets its own inode; all immutable membership, including lazily visited rows
+/// in an upgraded library, stays keyed to the generation's durable root.
+pub(crate) async fn contents(
+    db: &impl ConnectionTrait,
+    mount: &str,
+    row: &entry::Model,
+    activation: Option<&str>,
+) -> CatalogResult<OccurrenceId> {
+    let id = OccurrenceId(row.occurrence_id as u64);
+    if !row.reserved && row.kind == frozen::DIRECTORY {
+        return frozen::contents(db, mount, row, activation).await;
+    }
+    if row.reserved || !matches!(row.kind.as_str(), DIRECTORY | "directory") {
+        return Err(CatalogError::NotDirectory);
+    }
+    if row.kind != DIRECTORY {
+        return Ok(id);
+    }
+    let exact = row.occurrence_id.to_string();
+    if activation.is_some_and(|token| !token.is_empty() && token != exact) {
+        return Err(CatalogError::StaleDirectory);
+    }
+    if row.bound_entry_id.is_none() && activation != Some(exact.as_str()) {
+        return if row.live_name.is_some() {
+            Ok(id)
+        } else {
+            Err(CatalogError::StaleDirectory)
+        };
+    }
+    let root = generation::Entity::find_by_id((mount.to_owned(), row.canonical_item_id.clone()))
+        .one(db)
+        .await?
+        .ok_or(CatalogError::StaleDirectory)?;
+    if Some(&root.boundary_id) != row.entry_id.as_ref() || root.parent != row.parent {
+        return Err(CatalogError::Schema);
+    }
+    Ok(OccurrenceId(root.root as u64))
+}
+
+async fn installed_activation(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    row: &entry::Model,
+) -> CatalogResult<Option<String>> {
+    use sea_orm::{DbBackend, Statement};
+    let Some(gen_id) = &row.generation_id else {
+        return Ok(None);
+    };
+    if row.reserved {
+        return Err(CatalogError::NotDirectory);
+    }
+    let exact = match row.kind.as_str() {
+        DIRECTORY => Some(row.occurrence_id),
+        frozen::DIRECTORY => Some(frozen::root(tx, mount, row).await?.occurrence_id),
+        // A derived generation can settle only once (ready -> current ->
+        // retiring). Its original native member is already activation-specific.
+        "directory" if row.bound_entry_id.is_none() => None,
+        // Private immutable input occurrences were never issued as public
+        // frozen directory entries. A held native item cannot prove which
+        // activation published those bytes.
+        "directory" => return Ok(None),
+        _ => return Err(CatalogError::NotDirectory),
+    };
+    let result = tx
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT s.occurrence_id FROM weft_mount_generation_publication p
+          JOIN weft_mount_stage s ON s.mount_id=p.mount_id AND s.operation_id=p.operation_id
+         WHERE p.mount_id=?1 AND p.generation_id=?2 AND p.phase IN ('installed','settled')
+           AND s.occurrence_id=json_extract(p.state, '$.receipt.occurrence_id')
+           AND (?3 IS NULL OR s.occurrence_id=?3)
+         GROUP BY p.mount_id,p.generation_id HAVING COUNT(*)=1",
+            [mount.into(), gen_id.as_str().into(), exact.into()],
+        ))
+        .await?;
+    result
+        .map(|r| Ok(r.try_get::<i64>("", "occurrence_id")?.to_string()))
+        .transpose()
+}
+
+impl CatalogStore {
+    /// Host-only admission for an exact native directory that the same session
+    /// still holds. A temporary which never installed has no publication proof.
+    pub async fn held_directory_generation(
+        &self,
+        mount: &str,
+        id: OccurrenceId,
+    ) -> CatalogResult<Option<String>> {
+        let tx = self.begin().await?;
+        let result = async {
+            let row = sql::entry(&tx, mount, id).await?;
+            installed_activation(&tx, mount, &row).await
+        }
+        .await;
+        sql::finish(tx, result).await
+    }
+
+    /// Resolve retained native directories in bounded sets. No count, path
+    /// string or graph lookup proves that an OS client holds a generation.
+    pub async fn held_directory_inputs(
+        &self,
+        mount: &str,
+        ids: &[OccurrenceId],
+    ) -> CatalogResult<BTreeSet<String>> {
+        let mut generations = BTreeSet::new();
+        for chunk in ids.chunks(crate::MAX_PAGE as usize) {
+            let ids = chunk
+                .iter()
+                .map(|id| sql::number(id.0))
+                .collect::<CatalogResult<Vec<_>>>()?;
+            let rows: Vec<String> = entry::Entity::find()
+                .select_only()
+                .column(entry::Column::GenerationId)
+                .filter(entry::Column::MountId.eq(mount))
+                .filter(entry::Column::OccurrenceId.is_in(ids))
+                .filter(entry::Column::Kind.is_in(["directory", DIRECTORY, frozen::DIRECTORY]))
+                .filter(entry::Column::GenerationId.is_not_null())
+                .distinct()
+                .into_tuple()
+                .all(&self.connection)
+                .await?;
+            generations.extend(rows);
+        }
+        Ok(generations)
+    }
 }
 
 impl CatalogStore {

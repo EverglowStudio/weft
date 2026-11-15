@@ -2,6 +2,16 @@ import Darwin
 import FSKit
 import WeftMountBridge
 
+extension EntryKind {
+    var nativeItemType: FSItem.ItemType {
+        switch self {
+        case .file: return .file
+        case .directory: return .directory
+        case .cycleLink, .generationLink: return .symlink
+        }
+    }
+}
+
 /// Converts the SDK request without storing any mutable file metadata in Swift.
 struct NativeAttributeRequest {
     let update: AttributeUpdate
@@ -62,13 +72,7 @@ struct NativeAttributeRequest {
     // operand. Type bits describe that object; they never request a type change.
     func validateType(_ kind: EntryKind) throws {
         guard let requestedType else { return }
-        let actual: FSItem.ItemType
-        switch kind {
-        case .file: actual = .file
-        case .directory: actual = .directory
-        case .cycleLink, .generationLink: actual = .symlink
-        }
-        guard requestedType == actual else { throw fsError(EINVAL) }
+        guard requestedType == kind.nativeItemType else { throw fsError(EINVAL) }
     }
 
     func finish(_ request: FSItem.SetAttributesRequest, kind: EntryKind) {

@@ -384,6 +384,35 @@ fn ordinary_disk_state(path: &std::path::Path) -> State {
     }
 }
 
+async fn generation_request(
+    repository: &Repository,
+    name: &'static str,
+) -> weft_mount_catalog::GenerationSwitch {
+    let next = repository
+        .catalog(move |catalog, mount| {
+            async move {
+                catalog
+                    .prepare_generation(&weft_mount_catalog::FrozenGeneration {
+                        mount_id: mount,
+                        boundary_id: Uuid::new_v4().to_string(),
+                        generation_id: Uuid::new_v4().to_string(),
+                        parent: OccurrenceId::ROOT,
+                        name: name.into(),
+                        nodes: Vec::new(),
+                    })
+                    .await
+            }
+            .boxed()
+        })
+        .await
+        .unwrap();
+    weft_mount_catalog::GenerationSwitch {
+        operation_id: Uuid::new_v4().to_string(),
+        next,
+        expected: None,
+    }
+}
+
 #[tokio::test]
 async fn generation_prepare_conflict_is_logical_and_does_not_poison_close() {
     let fixture = Fixture::new(vec![
@@ -393,24 +422,7 @@ async fn generation_prepare_conflict_is_logical_and_does_not_poison_close() {
     ])
     .await;
     let repository = fixture.repository().await;
-    let root = repository
-        .catalog(|catalog, mount| {
-            async move {
-                catalog
-                    .prepare_generation(&weft_mount_catalog::FrozenGeneration {
-                        mount_id: mount,
-                        boundary_id: Uuid::new_v4().to_string(),
-                        generation_id: Uuid::new_v4().to_string(),
-                        parent: OccurrenceId::ROOT,
-                        name: "occupied".into(),
-                        nodes: Vec::new(),
-                    })
-                    .await
-            }
-            .boxed()
-        })
-        .await
-        .unwrap();
+    let request = generation_request(&repository, "occupied").await;
     let disk = tempfile::tempdir().unwrap();
     let publisher = Publisher::open(fixture.owner.clone(), fixture.config.clone())
         .await
@@ -418,11 +430,6 @@ async fn generation_prepare_conflict_is_logical_and_does_not_poison_close() {
     *publisher.0.state.lock().unwrap() = Some(ordinary_disk_state(disk.path()));
     // Real SQL and an ordinary native root exercise only rejection before any
     // syscall. No callback or successful mount is simulated.
-    let request = weft_mount_catalog::GenerationSwitch {
-        operation_id: Uuid::new_v4().to_string(),
-        next: root,
-        expected: None,
-    };
     assert!(matches!(
         publisher
             .publish_generation(request.clone())
@@ -436,6 +443,57 @@ async fn generation_prepare_conflict_is_logical_and_does_not_poison_close() {
     publisher.close().await.unwrap();
     assert!(repository.pending(String::new()).await.unwrap().is_empty());
     assert!(std::fs::read_dir(disk.path()).unwrap().next().is_none());
+    fixture.owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn real_generation_mkdir_without_a_callback_cannot_install_or_settle() {
+    let fixture = Fixture::new(vec![folder("root")]).await;
+    let repository = fixture.repository().await;
+    let request = generation_request(&repository, "current").await;
+    let operation = request.operation_id.clone();
+    let disk = tempfile::tempdir().unwrap();
+    let publisher = Publisher::open(fixture.owner.clone(), fixture.config.clone())
+        .await
+        .unwrap();
+    *publisher.0.state.lock().unwrap() = Some(ordinary_disk_state(disk.path()));
+    publisher
+        .0
+        .gate
+        .session(Some(Uuid::new_v4().to_string()))
+        .unwrap();
+
+    // The ordinary filesystem executes the mkdir, but supplies no callback.
+    assert!(matches!(
+        publisher.publish_generation(request).unwrap().wait().await,
+        Err(Error::ReplyLost)
+    ));
+    let stage = repository.staging(operation.clone()).await.unwrap();
+    assert_eq!(stage.phase, PublicationStagePhase::Reserved);
+    assert!(stage.publication.receipt.is_none());
+    assert_eq!(stage.temporary.kind, EntryKind::Directory);
+    assert!(stage.temporary.link_target.is_none());
+    let slot = disk.path().join(&stage.temporary.name);
+    assert!(std::fs::symlink_metadata(&slot).unwrap().is_dir());
+    assert!(std::fs::read_dir(slot).unwrap().next().is_none());
+    assert_eq!(
+        std::fs::symlink_metadata(disk.path().join("current"))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
+    let header = repository
+        .catalog(move |catalog, mount| {
+            async move { catalog.generation_publication(&mount, &operation).await }.boxed()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        header.phase,
+        weft_mount_catalog::GenerationPublicationPhase::Prepared
+    );
+    assert!(header.issued.is_none() && header.receipt.is_none());
+    assert!(matches!(publisher.close().await, Err(Error::ReplyLost)));
     fixture.owner.close().await.unwrap();
 }
 

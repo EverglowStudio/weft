@@ -1,6 +1,6 @@
 use crate::{
     CallbackTicket, Direction, Error, Inspector, MountedSession, Progress, Result, Task,
-    executor::Executor,
+    executor::{Executor, is_generation_switch},
     gate::{Gate, obsolete, rejected},
     native::{self, Native},
     planner::{Planner, Tick},
@@ -166,7 +166,7 @@ impl Publisher {
     }
 
     /// Publish one prepared immutable group through the existing syscall owner.
-    /// A dropped observer never cancels Create, rename-over, callbacks or settlement.
+    /// A dropped observer never cancels mkdir, rename, cleanup or settlement.
     pub fn publish_generation(
         &self,
         request: weft_mount_catalog::GenerationSwitch,
@@ -197,24 +197,7 @@ impl Publisher {
                 };
                 CallbackCompletion::ordinary(
                     async {
-                        let operation = publication.intent.operation_id.clone();
-                        let stage = repository.staging(operation.clone()).await?;
-                        match executor.publish(stage).await? {
-                            crate::executor::Forward::Advanced(stage)
-                                if stage.phase == PublicationStagePhase::Applied => {}
-                            _ => return Err(Error::ReconciliationRequired),
-                        }
-                        let (session, step) = gate.quiescent()?;
-                        let result = repository
-                            .catalog(move |catalog, mount| {
-                                async move {
-                                    catalog
-                                        .settle_generation(&mount, &operation, &session, step)
-                                        .await
-                                }
-                                .boxed()
-                            })
-                            .await?;
+                        let result = executor.finish_generation(publication).await?;
                         state.restart();
                         Ok(result)
                     }
@@ -316,6 +299,9 @@ impl Publisher {
             async move {
                 let executor = state.executor(repository, gate)?;
                 let mut old = repository.staging(operation).await?;
+                if is_generation_switch(&old) {
+                    return Err(CatalogError::Conflict.into());
+                }
                 if matches!(
                     old.phase,
                     PublicationStagePhase::Materialized | PublicationStagePhase::Parked
@@ -421,9 +407,13 @@ async fn round_inner(
         more: true,
         mounted: state.binding.is_some(),
     };
+    let generations = repository
+        .catalog(|catalog, mount| async move { catalog.pending_generations(&mount).await }.boxed())
+        .await?;
     if state.binding.is_none() {
-        progress.more =
-            target.through > cursor.through || !repository.pending(String::new()).await?.is_empty();
+        progress.more = target.through > cursor.through
+            || !generations.is_empty()
+            || !repository.pending(String::new()).await?.is_empty();
         return Ok(progress);
     }
     if state.planner.is_none() {
@@ -432,29 +422,8 @@ async fn round_inner(
     }
     let mut executor = state.executor(repository, gate)?;
     executor.inspector = inspector.cloned();
-    let generations = repository
-        .catalog(|catalog, mount| async move { catalog.pending_generations(&mount).await }.boxed())
-        .await?;
     if let Some(generation) = generations.into_iter().next() {
-        let operation = generation.intent.operation_id.clone();
-        let stage = repository.staging(operation.clone()).await?;
-        match executor.publish(stage).await? {
-            crate::executor::Forward::Advanced(stage)
-                if stage.phase == PublicationStagePhase::Applied => {}
-            _ => return Err(Error::ReconciliationRequired),
-        }
-        let (session, step) = gate.quiescent()?;
-        repository
-            .catalog(move |catalog, mount| {
-                async move {
-                    catalog
-                        .settle_generation(&mount, &operation, &session, step)
-                        .await
-                        .map(|_| ())
-                }
-                .boxed()
-            })
-            .await?;
+        executor.finish_generation(generation).await?;
         state.restart();
         progress.published += 1;
         return Ok(progress);

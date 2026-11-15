@@ -58,6 +58,31 @@ impl MountHost {
 }
 
 impl Inner {
+    async fn directory_dots(
+        &self,
+        target: &wire::ItemRequest,
+        order: &mut snapshot::Ordering,
+        file_use: &Arc<FileUse>,
+    ) -> Result<wire::DirectoryDots> {
+        let observed = self.native_attributes(target).await?;
+        if observed.entry.kind != catalog::EntryKind::Directory {
+            return Err(catalog::CatalogError::NotDirectory.into());
+        }
+        let current = self.convert_snapshot(observed, order, file_use).await?;
+        let parent = if current.entry.occurrence_id == catalog::OccurrenceId::ROOT.0 {
+            current.clone()
+        } else {
+            // The catalog reads the native incarnation at this physical parent
+            // occurrence. Its public FileId may also name other generations.
+            self.snapshot(current.entry.parent, order, file_use).await?
+        };
+        let dots = wire::DirectoryDots { current, parent };
+        if !dots.has_exact_parent() {
+            return Err(Error::Stale);
+        }
+        Ok(dots)
+    }
+
     async fn info(
         &self,
         session: wire::MountSession,
@@ -400,19 +425,15 @@ impl MountService for MountHost {
                             )
                             .await?
                     } else {
+                        let generation =
+                            inner.directory_activation(directory.occurrence_id).await?;
                         inner
                             .catalog
-                            .directory_generation(
-                                &inner.options.catalog.mount_id,
-                                catalog::OccurrenceId(request.target.item.occurrence_id),
-                            )
-                            .await?;
-                        inner
-                            .catalog
-                            .lookup(
+                            .lookup_with_generation(
                                 &inner.options.catalog.mount_id,
                                 catalog::OccurrenceId(request.target.item.occurrence_id),
                                 &request.name,
+                                Some(&generation),
                             )
                             .await?
                     };
@@ -448,19 +469,48 @@ impl MountService for MountHost {
             Some(request.target.session.clone()),
             move |inner| {
                 async move {
+                    let limit = request
+                        .child_limit()
+                        .ok_or(Error::Invalid("directory page limit"))?;
                     let file_use = inner.acquire_writeback_use().await?;
                     let mut order = inner.snapshots.lock().await;
-                    let generation = inner.directory_page_target(&request).await?;
+                    let generation =
+                        inner
+                            .directory_page_target(&request)
+                            .await
+                            .inspect_err(|e| {
+                                super::resource_failure("host_page_target", e, 0, 0);
+                            })?;
                     let page = inner
                         .catalog
                         .page_with_generation(
                             &inner.options.catalog.mount_id,
                             catalog::OccurrenceId(request.target.item.occurrence_id),
                             &request.through,
-                            request.limit,
+                            limit,
                             generation.as_deref(),
                         )
-                        .await?;
+                        .await
+                        .inspect_err(|e| {
+                            super::resource_failure(
+                                "host_page_catalog",
+                                &Error::Catalog(e.clone()),
+                                0,
+                                0,
+                            )
+                        })?;
+                    let dots = if request.include_dots {
+                        Some(
+                            inner
+                                .directory_dots(&request.target, &mut order, &file_use)
+                                .await
+                                .inspect_err(|e| {
+                                    super::resource_failure("host_page_dots", e, 0, 0)
+                                })?,
+                        )
+                    } else {
+                        None
+                    };
                     // Enumeration observes these exact identities without retaining FSItems.
                     let requested: Vec<_> = page
                         .entries
@@ -470,20 +520,31 @@ impl MountService for MountHost {
                     let observed = inner
                         .catalog
                         .attributes_native_page(&inner.options.catalog.mount_id, &requested)
-                        .await?;
+                        .await
+                        .inspect_err(|e| {
+                            super::resource_failure(
+                                "host_page_attributes",
+                                &Error::Catalog(e.clone()),
+                                requested.len(),
+                                0,
+                            )
+                        })?;
                     let mut entries = Vec::with_capacity(observed.len());
                     for snapshot in observed {
-                        entries.push(
-                            inner
-                                .convert_snapshot(snapshot, &mut order, &file_use)
-                                .await?,
-                        );
+                        let snapshot = inner
+                            .convert_snapshot(snapshot, &mut order, &file_use)
+                            .await
+                            .inspect_err(|e| {
+                                super::resource_failure("host_page_convert", e, requested.len(), 0)
+                            })?;
+                        entries.push(request.child_snapshot(snapshot));
                     }
                     inner.wake.notify_one();
                     Ok(wire::DirectoryPage {
                         entries,
                         through: page.through,
                         has_more: page.has_more,
+                        dots,
                     })
                 }
                 .boxed()
@@ -498,7 +559,24 @@ impl MountService for MountHost {
         call(
             self.inner.clone(),
             Some(request.target.session.clone()),
-            move |inner| async move { inner.begin_directory(request).await }.boxed(),
+            move |inner| {
+                async move {
+                    inner.begin_directory(request).await.inspect_err(|e| {
+                        let leases = inner
+                            .directory_leases
+                            .lock()
+                            .expect("directory leases")
+                            .len();
+                        super::resource_failure(
+                            "host_begin_directory",
+                            e,
+                            leases,
+                            inner.active.stats().leases,
+                        );
+                    })
+                }
+                .boxed()
+            },
         )
     }
     fn end_directory(&self, request: wire::EndDirectoryRequest) -> MountFuture<'_, ()> {

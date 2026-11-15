@@ -10,6 +10,8 @@ struct DirectoryFixture {
     leases: Mutex<BTreeMap<String, ItemRequest>>,
     retains: Mutex<BTreeMap<String, ItemRequest>>,
     pages: AtomicUsize,
+    filtered_prefix: bool,
+    dot_cursors: Mutex<Vec<String>>,
 }
 
 impl DirectoryFixture {
@@ -82,6 +84,8 @@ impl DirectoryFixture {
             leases: Mutex::default(),
             retains: Mutex::default(),
             pages: AtomicUsize::new(0),
+            filtered_prefix: false,
+            dot_cursors: Mutex::default(),
         })
     }
 
@@ -135,22 +139,8 @@ impl MountService for DirectoryFixture {
         .boxed()
     }
 
-    fn get(&self, target: ItemRequest) -> MountFuture<'_, Snapshot> {
-        async move {
-            assert_eq!(target, self.target());
-            Ok(self.info.root.clone())
-        }
-        .boxed()
-    }
-
-    fn lookup(&self, request: LookupRequest) -> MountFuture<'_, Snapshot> {
-        async move {
-            assert_eq!(request.target, self.target());
-            assert_eq!(request.name, "..");
-            Ok(self.pin_root())
-        }
-        .boxed()
-    }
+    unsupported!(get, ItemRequest, Snapshot);
+    unsupported!(lookup, LookupRequest, Snapshot);
 
     fn begin_directory(&self, request: BeginDirectoryRequest) -> MountFuture<'_, DirectoryLease> {
         async move {
@@ -180,8 +170,26 @@ impl MountService for DirectoryFixture {
                 Some(&request.target)
             );
             self.pages.fetch_add(1, Ordering::SeqCst);
+            let dots = request.include_dots.then(|| {
+                lock(&self.dot_cursors).push(request.through.clone());
+                DirectoryDots {
+                    current: self.info.root.clone(),
+                    parent: self.info.root.clone(),
+                }
+            });
+            const FILTERED: &str = "after-filtered-prefix";
+            if self.filtered_prefix && request.through.is_empty() {
+                return Ok(DirectoryPage {
+                    dots,
+                    entries: vec![],
+                    through: FILTERED.into(),
+                    has_more: true,
+                });
+            }
             // Only this host can translate the opaque cursor back to a row index.
-            let start = if request.through.is_empty() {
+            let start = if request.through.is_empty()
+                || (self.filtered_prefix && request.through == FILTERED)
+            {
                 0
             } else {
                 self.rows
@@ -190,11 +198,15 @@ impl MountService for DirectoryFixture {
                     .ok_or_else(|| MountError::invalid("unknown fixture page cursor"))?
                     + 1
             };
-            let end = (start + request.limit as usize).min(self.rows.len());
+            let end = (start + request.child_limit().unwrap() as usize).min(self.rows.len());
+            let rows = &self.rows[start..end];
             Ok(DirectoryPage {
-                entries: self.rows[start..end].to_vec(),
-                through: self.rows[end - 1].entry.canonical_item_id.clone(),
+                entries: rows.to_vec(),
+                through: rows
+                    .last()
+                    .map_or(request.through, |row| row.entry.canonical_item_id.clone()),
                 has_more: end < self.rows.len(),
+                dots,
             })
         }
         .boxed()
@@ -383,7 +395,11 @@ async fn s6_601_single_enumeration_replays_and_drains() {
     check_page(&eof, &expected, 603, 0);
     assert_eq!(eof.verifier, verifier);
     assert_eq!(fixture.pages.load(Ordering::SeqCst), 5);
-    assert_eq!(lock(&fixture.retains).len(), 1, "dot-parent retain drained");
+    assert_eq!(
+        lock(&fixture.retains).len(),
+        1,
+        "only the native root is retained"
+    );
     bridge.end_directory(lease).await.unwrap();
     assert!(lock(&fixture.leases).is_empty());
     server.close(&bridge, root).await;
@@ -494,7 +510,7 @@ async fn s6_601_interleaved_enumerations_keep_independent_verifiers() {
     assert_eq!(
         lock(&fixture.retains).len(),
         1,
-        "both dot-parent retains drained"
+        "only the native root is retained"
     );
     bridge.end_directory(b_lease).await.unwrap();
     assert!(lock(&fixture.leases).is_empty());
@@ -581,13 +597,18 @@ async fn s6_601_callback_replays_earlier_pages_without_rpc() {
     assert_eq!(fixture.pages.load(Ordering::SeqCst), 5);
     bridge.end_directory(resumed).await.unwrap();
     assert!(lock(&fixture.leases).is_empty());
-    assert_eq!(lock(&fixture.retains).len(), 1, "dot-parent retain drained");
+    assert_eq!(
+        lock(&fixture.retains).len(),
+        1,
+        "only the native root is retained"
+    );
     server.close(&bridge, root).await;
 }
 
 #[tokio::test]
 async fn s6_601_global_page_budget_refetches_evicted_pages_from_saved_cursors() {
-    let fixture = DirectoryFixture::new();
+    let mut fixture = DirectoryFixture::new();
+    Arc::get_mut(&mut fixture).unwrap().filtered_prefix = true;
     let expected = fixture.expected();
     let server = Server::start(fixture.clone()).await;
     let bridge = MountBridge::new(server.client.clone(), fixture.info.clone());
@@ -622,7 +643,9 @@ async fn s6_601_global_page_budget_refetches_evicted_pages_from_saved_cursors() 
     }
     let partial = read_prefix(4).await;
     assert_ne!(partial, original);
-    assert_eq!(page_reads(), 69);
+    // Each of the fourteen streams skipped one empty wire page on first read.
+    assert_eq!(page_reads(), 83);
+    assert_eq!(*lock(&fixture.dot_cursors), vec![String::new(); 14]);
     assert_eq!(lock(&bridge.inner.state).enumerations.len(), 64);
     assert!(lock(&fixture.leases).is_empty());
 
@@ -641,7 +664,7 @@ async fn s6_601_global_page_budget_refetches_evicted_pages_from_saved_cursors() 
             "failed admission leaked a lease"
         );
     }
-    assert_eq!(page_reads(), 69);
+    assert_eq!(page_reads(), 83);
 
     let lease = bridge.begin_directory(root, 271, original).await.unwrap();
     for (cookie, verifier) in invalid {
@@ -666,16 +689,16 @@ async fn s6_601_global_page_budget_refetches_evicted_pages_from_saved_cursors() 
 
     // Even the final payload is cold: EOF must be known without reading it.
     check_page(&replay(603, true).await, &expected, 603, 0);
-    assert_eq!(page_reads(), 69);
+    assert_eq!(page_reads(), 83);
 
     // With two dots, the third page starts at real row 254, and cookie 271
     // resumes 15 entries into it. Only that page should be fetched again.
     let suffix = replay(271, true).await;
     check_page(&suffix, &expected, 271, 113);
-    assert_eq!(page_reads(), 70);
+    assert_eq!(page_reads(), 84);
     assert_eq!(replay(271, true).await, suffix);
     check_page(&replay(256, true).await, &expected, 256, 128);
-    assert_eq!(page_reads(), 70, "the whole refetched page is cached");
+    assert_eq!(page_reads(), 84, "the whole refetched page is cached");
     bridge.end_directory(lease).await.unwrap();
 
     // A later callback omits dots; replay still owes the original '..' at 1.
@@ -686,13 +709,275 @@ async fn s6_601_global_page_budget_refetches_evicted_pages_from_saved_cursors() 
         .unwrap();
     check_page(&dots, &expected, 1, 127);
     assert_eq!(dots.verifier, original);
-    assert_eq!(page_reads(), 71);
+    assert_eq!(page_reads(), 85);
+    assert_eq!(
+        lock(&fixture.dot_cursors).last().unwrap(),
+        "after-filtered-prefix"
+    );
     bridge.end_directory(lease).await.unwrap();
     assert!(lock(&fixture.leases).is_empty());
     assert_eq!(
         lock(&fixture.retains).len(),
         1,
-        "all dot-parent retains drained"
+        "only the native root is retained"
     );
     server.close(&bridge, root).await;
+}
+
+// Pure bridge checks. The client is lazy: no socket, listener or FSKit process.
+fn pressure_bridge() -> (Arc<MountBridge>, Snapshot) {
+    let fixture = DirectoryFixture::new();
+    let row = fixture.rows[0].clone();
+    (
+        MountBridge::new(
+            MountClient::authenticated_loopback("http://127.0.0.1:9", TOKEN).unwrap(),
+            fixture.info.clone(),
+        ),
+        row,
+    )
+}
+
+#[tokio::test]
+async fn resource_pressure_with_unreclaimed_native_owners() {
+    let (bridge, mut row) = pressure_bridge();
+    row.entry.kind = EntryKind::File;
+    let mut first = None;
+    for i in 0..5_077 {
+        row.entry.file_id = i + 10;
+        row.entry.occurrence_id = i + 10;
+        row.native_incarnation = i + 10;
+        row.sequence = i + 1;
+        row.retain_id = Some(uuid());
+        bridge
+            .inner
+            .reserve_retain()
+            .unwrap()
+            .receive(&row)
+            .unwrap();
+        let native_id = bridge.retain_item(row.clone()).unwrap();
+        if i == 0 {
+            first = Some((native_id, row.clone()));
+        }
+    }
+    let (old_id, mut old) = first.unwrap();
+    old.retain_id = None;
+    let mut replacement = old.clone();
+    replacement.native_incarnation += 10_000;
+    replacement.sequence += 10_000;
+    replacement.attributes.size = 99;
+    replacement.retain_id = Some(uuid());
+    let new_id = bridge.retain_item(replacement.clone()).unwrap();
+    assert_ne!(old_id, new_id);
+    assert_eq!(
+        bridge
+            .select_snapshot(old_id, old.clone())
+            .unwrap()
+            .attributes,
+        old.attributes
+    );
+    assert!(bridge.select_snapshot(old_id, replacement).is_err());
+    assert_eq!(lock(&bridge.inner.state).items.len(), 5_078);
+
+    // Delayed delivery still has a real bound. Distinguish outstanding RPCs
+    // from DTOs already received but not yet delivered or reclaimed.
+    let reserved: Vec<_> = (0..MAX_PENDING_OPERATIONS)
+        .map(|_| bridge.inner.reserve_retain().unwrap())
+        .collect();
+    assert_eq!(
+        bridge.inner.reserve_retain().err().unwrap(),
+        resource_error(
+            FailureCode::Capacity,
+            "bridge_retain_reserve",
+            0,
+            MAX_PENDING_OPERATIONS
+        )
+    );
+    let mut delivered = None;
+    for slot in reserved {
+        row.retain_id = Some(uuid());
+        slot.receive(&row).unwrap();
+        delivered = Some(row.clone());
+    }
+    assert_eq!(
+        bridge.inner.reserve_retain().err().unwrap(),
+        resource_error(
+            FailureCode::Capacity,
+            "bridge_retain_reserve",
+            MAX_PENDING_OPERATIONS,
+            0
+        )
+    );
+    let delivered = delivered.unwrap();
+    bridge.retain_item(delivered.clone()).unwrap(); // surplus alias, still charged until Reclaim ACK
+    let state = lock(&bridge.inner.state);
+    assert_eq!(state.releases.len(), 1);
+    assert!(
+        state
+            .releases
+            .contains(delivered.retain_id.as_ref().unwrap())
+    );
+    assert_eq!(state.unadopted, MAX_PENDING_OPERATIONS);
+}
+
+#[tokio::test]
+async fn resource_pressure_replays_older_directory_row_after_unrelated_watermarks() {
+    let (bridge, mut pending) = pressure_bridge();
+    pending.sequence = 1;
+    pending.retain_id = None;
+    let mut held = pending.clone();
+    held.entry.file_id += 1;
+    held.native_incarnation += 1;
+    held.entry.occurrence_id += 1;
+    held.retain_id = Some(uuid());
+    let held_id = bridge.retain_item(held.clone()).unwrap();
+    let mut latest = held.clone();
+    latest.sequence += 1;
+    latest.attributes.size += 1;
+    bridge.select_snapshot(held_id, latest.clone()).unwrap();
+    for i in 0..5_077 {
+        let mut other = pending.clone();
+        other.entry.file_id = i + 20;
+        other.entry.occurrence_id = i + 20;
+        other.native_incarnation = i + 20;
+        other.sequence = i + 3;
+        bridge.select_snapshot(0, other).unwrap();
+    }
+    assert_eq!(bridge.select_snapshot(0, pending.clone()).unwrap(), pending);
+    assert_eq!(
+        bridge.select_snapshot(held_id, held).unwrap().attributes,
+        latest.attributes
+    );
+    let state = lock(&bridge.inner.state);
+    assert_eq!(state.idle_high.len(), 4096);
+    assert_eq!(state.high.len(), state.idle_high.len() + 1);
+}
+
+// Attribute mode belongs to the native caller; issued cookies retain their
+// original dot layout. This exercises the actual bridge over the Page protocol.
+async fn mixed_attribute_mode_replay(initial_dots: bool) {
+    let fixture = DirectoryFixture::new();
+    let expected = if initial_dots {
+        fixture.expected()
+    } else {
+        fixture.rows.clone()
+    };
+    let server = Server::start(fixture.clone()).await;
+    let bridge = MountBridge::new(server.client.clone(), fixture.info.clone());
+    let root = bridge
+        .retain_item(bridge.root_item().await.unwrap())
+        .unwrap();
+    let lease = bridge.begin_directory(root, 0, 0).await.unwrap();
+    let first = bridge
+        .enumerate_item(root, lease.clone(), 0, 0, initial_dots)
+        .await
+        .unwrap();
+    check_page(&first, &expected, 0, 128);
+    let verifier = first.verifier;
+
+    // Change mode in the same callback at a partial cookie. A names-first
+    // stream still owes '..' at cookie 1; a typed-first stream owes child 1.
+    // The Swift typed packer alone skips any dots without renumbering rows.
+    let hot = bridge
+        .enumerate_item(root, lease.clone(), 1, verifier, !initial_dots)
+        .await
+        .unwrap();
+    assert_eq!(hot.entries, first.entries[1..]);
+    check_page(&hot, &expected, 1, 127);
+    assert_eq!(fixture.pages.load(Ordering::SeqCst), 1);
+    let second = bridge
+        .enumerate_item(root, lease.clone(), 128, verifier, !initial_dots)
+        .await
+        .unwrap();
+    check_page(&second, &expected, 128, 128);
+    assert_eq!(fixture.pages.load(Ordering::SeqCst), 2);
+    bridge.end_directory(lease).await.unwrap();
+
+    // New initial traversals evict both payloads but leave their immutable
+    // checkpoints. They do not alter the original stream's cookies or dots.
+    for _ in 0..64 {
+        let lease = bridge.begin_directory(root, 0, 0).await.unwrap();
+        let fresh = bridge
+            .enumerate_item(root, lease.clone(), 0, 0, !initial_dots)
+            .await
+            .unwrap();
+        assert_ne!(fresh.verifier, verifier);
+        bridge.end_directory(lease).await.unwrap();
+    }
+    assert!(
+        !lock(&bridge.inner.state)
+            .enumerations
+            .iter()
+            .any(|page| page.checkpoint.verifier == verifier)
+    );
+    let before = fixture.pages.load(Ordering::SeqCst);
+    let lease = bridge.begin_directory(root, 1, verifier).await.unwrap();
+    let cold = bridge
+        .enumerate_item(root, lease.clone(), 1, verifier, !initial_dots)
+        .await
+        .unwrap();
+    assert_eq!(cold, hot);
+    assert_eq!(fixture.pages.load(Ordering::SeqCst), before + 1);
+    assert_eq!(
+        bridge
+            .enumerate_item(root, lease.clone(), 1, verifier, initial_dots)
+            .await
+            .unwrap(),
+        cold,
+    );
+    assert_eq!(fixture.pages.load(Ordering::SeqCst), before + 1);
+    let cold_second = bridge
+        .enumerate_item(root, lease.clone(), 128, verifier, !initial_dots)
+        .await
+        .unwrap();
+    assert_eq!(cold_second, second);
+    assert_eq!(fixture.pages.load(Ordering::SeqCst), before + 2);
+
+    // Neither direction inserts or removes two cookie positions at a boundary.
+    for cookie in [256, 384, 512] {
+        let page = bridge
+            .enumerate_item(root, lease.clone(), cookie, verifier, !initial_dots)
+            .await
+            .unwrap();
+        check_page(
+            &page,
+            &expected,
+            cookie as usize,
+            (expected.len() - cookie as usize).min(128),
+        );
+    }
+    let reads = fixture.pages.load(Ordering::SeqCst);
+    let eof = bridge
+        .enumerate_item(
+            root,
+            lease.clone(),
+            expected.len() as u64,
+            verifier,
+            initial_dots,
+        )
+        .await
+        .unwrap();
+    check_page(&eof, &expected, expected.len(), 0);
+    assert_eq!(
+        fixture.pages.load(Ordering::SeqCst),
+        reads,
+        "known EOF does not fetch"
+    );
+    bridge.end_directory(lease).await.unwrap();
+    assert!(lock(&fixture.leases).is_empty());
+    assert_eq!(
+        lock(&fixture.retains).len(),
+        1,
+        "mode switches acquire no FSItem"
+    );
+    server.close(&bridge, root).await;
+}
+
+#[tokio::test]
+async fn names_to_typed_cookie_keeps_dot_offsets_in_hot_and_cold_replay() {
+    mixed_attribute_mode_replay(true).await;
+}
+
+#[tokio::test]
+async fn typed_to_names_cookie_never_inserts_dots_in_hot_and_cold_replay() {
+    mixed_attribute_mode_replay(false).await;
 }

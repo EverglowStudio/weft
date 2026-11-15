@@ -23,10 +23,15 @@ use weft_file_host::{
 };
 use weft_mount_bridge::{self as wire, MountService};
 use weft_mount_catalog::{
-    CatalogStore, EntryStamp, FrozenGeneration, FrozenNode, FrozenNodeKind, GenerationPublication,
-    GenerationPublicationPhase, GenerationRootRef, GenerationSwitch, MountConfig, OccurrenceId,
+    CatalogStore, Entry, EntryKind, EntryStamp, FrozenGeneration, FrozenNode, FrozenNodeKind,
+    GenerationExecution, GenerationPublication, GenerationPublicationPhase, GenerationRootRef,
+    GenerationSwitch, MountConfig, OccurrenceId, PublicationCallback, PublicationReceipt,
+    TemporarySlot, temporary_name,
 };
-use weft_storage::items::{ItemContentKind, ItemFile, ItemMutation, ItemSpaceKey};
+use weft_storage::{
+    items::{ItemContentKind, ItemFile, ItemMutation, ItemSpaceKey},
+    sea_orm::{ConnectionTrait, DbBackend, Statement},
+};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const G0: &[u8] = b"immutable synthetic generation zero bytes";
@@ -312,29 +317,72 @@ async fn publish(
     next: &GenerationRootRef,
     expected: Option<EntryStamp>,
     run: &Path,
-) -> Result<GenerationPublication> {
+) -> Result<(GenerationExecution, PublicationReceipt)> {
     record(
         run,
         "publication-admit",
         json!({"generation":next.generation_id,"nodes":next.nodes}),
     )?;
-    let value = native
-        .mount
-        .publish_generation(GenerationSwitch {
-            operation_id: id(),
-            next: next.clone(),
-            expected,
-        })
-        .await?;
+    let request = GenerationSwitch {
+        operation_id: id(),
+        next: next.clone(),
+        expected,
+    };
+    let value = native.mount.publish_generation(request.clone()).await?;
     record(run, "publication-settled", serde_json::to_value(&value)?)?;
     check(
-        value.phase == GenerationPublicationPhase::Settled
-            && value.receipt.is_some()
-            && value.execution.is_some()
-            && !value.recovered,
+        value.phase == GenerationPublicationPhase::Settled && !value.recovered,
         "publication lacks real joined execution",
     )?;
-    let execution = value.execution.as_ref().unwrap();
+    let execution = value.execution.ok_or("publication execution absent")?;
+    let receipt = value.receipt.ok_or("publication receipt absent")?;
+    let slot = temporary_name(&receipt.operation_id, TemporarySlot::Single)?;
+    check(
+        value.request == request
+            && value.previous.as_ref().map(Entry::stamp) == expected
+            && receipt.operation_id == request.operation_id
+            && native
+                .info
+                .as_ref()
+                .is_some_and(|i| i.session.mount_id == next.mount_id),
+        "settled publication did not match the frozen switch",
+    )?;
+    let (file_id, native_incarnation, source_name, destination_name) = match &value.previous {
+        Some(old) => {
+            check(
+                old.file_id != receipt.file_id && old.occurrence_id != receipt.occurrence_id,
+                "refresh reused the previous public directory",
+            )?;
+            (old.file_id, old.native_incarnation, old.name.clone(), slot)
+        }
+        None => (
+            receipt.file_id,
+            receipt.native_incarnation,
+            slot,
+            next.name.clone(),
+        ),
+    };
+    // First install moves the slot to public; refresh moves old/public to an
+    // absent parking name. That callback installs the new public inode.
+    let rename = PublicationCallback::Rename {
+        file_id,
+        native_incarnation,
+        source_parent: next.parent,
+        source_name,
+        destination_parent: next.parent,
+        destination_name,
+        over_file_id: None,
+        over_native_incarnation: None,
+    };
+    check(
+        value.settled_session.as_ref() == Some(&execution.session_id)
+            && value.issued.as_ref().is_some_and(|issued| {
+                issued.callback == rename
+                    && issued.session_id == execution.session_id
+                    && issued.step == execution.step
+            }),
+        "settled rename did not match the actual step and absent destination",
+    )?;
     let callback = value
         .callback_transaction_ns
         .ok_or("callback time absent")?;
@@ -346,9 +394,9 @@ async fn publish(
             && execution.callbacks_drained_ns <= settled,
         "publication time order",
     )?;
-    Ok(value)
+    Ok((execution, receipt))
 }
-async fn stamp(native: &Native) -> Result<EntryStamp> {
+async fn installed_boundary(native: &Native) -> Result<Entry> {
     Ok(CatalogStore::open(&native.host.platform())
         .await?
         .applied_lookup(
@@ -357,25 +405,90 @@ async fn stamp(native: &Native) -> Result<EntryStamp> {
             "adaptive",
         )
         .await?
-        .ok_or("boundary absent")?
-        .stamp())
+        .ok_or("boundary absent")?)
 }
-fn target(native: &Native, root: &GenerationRootRef) -> wire::ItemRequest {
+async fn check_public_directory(
+    native: &Native,
+    receipt: &PublicationReceipt,
+    expected_layout: &'static str,
+    checkpoint: &'static str,
+    run: &Path,
+) -> Result<()> {
+    let applied = installed_boundary(native).await?;
+    check(
+        applied.kind == EntryKind::Directory
+            && applied.occurrence_id == receipt.occurrence_id
+            && applied.file_id == receipt.file_id
+            && applied.native_incarnation == receipt.native_incarnation,
+        "public catalog entry does not match the installation receipt",
+    )?;
+    let parent = native.path.clone();
+    let file_id = receipt.file_id.0;
+    let layout = tokio::task::spawn_blocking(move || {
+        let directory = syscalls::open_installed_directory(&parent, "adaptive", file_id)?;
+        syscalls::layout(&directory)
+    })
+    .await??;
+    check(layout == expected_layout, "wrong public directory layout")?;
+    record(
+        run,
+        "public-directory",
+        json!({"checkpoint":checkpoint,"operation_id":receipt.operation_id,"occurrence_id":applied.occurrence_id,"file_id":file_id,"layout":layout}),
+    )?;
+    // Only this explicit synthetic gate calls the optional observer. Wait at
+    // the verified mount before admitting another switch or closing the mount.
+    if let Some(helper) = std::env::var_os("WEFT_FSKIT_GATE_FOUNDATION_PROBE") {
+        let mount = native.path.clone();
+        let probed = tokio::task::spawn_blocking(move || -> Result<()> {
+            check(
+                Path::new(&helper).is_absolute(),
+                "Foundation probe path must be absolute",
+            )?;
+            check(
+                mount.is_absolute(),
+                "Foundation probe mount path must be absolute",
+            )?;
+            let status = std::process::Command::new(helper)
+                .arg(mount)
+                .arg(layout)
+                .arg(file_id.to_string())
+                .status()?;
+            if !status.success() {
+                return Err(std::io::Error::other(format!(
+                    "Foundation probe at {checkpoint}: {status}"
+                ))
+                .into());
+            }
+            Ok(())
+        })
+        .await;
+        record(
+            run,
+            "foundation-probe",
+            json!({
+                "checkpoint":checkpoint,"layout":layout,"file_id":file_id,"ok":matches!(&probed,Ok(Ok(())))
+            }),
+        )?;
+        probed??;
+    }
+    Ok(())
+}
+fn target(native: &Native, entry: &Entry) -> wire::ItemRequest {
     wire::ItemRequest {
         session: native.info.as_ref().unwrap().session.clone(),
         item: wire::ItemIdentity {
-            occurrence_id: root.root.occurrence_id.0,
-            file_id: root.root.file_id.0,
+            occurrence_id: entry.occurrence_id.0,
+            file_id: entry.file_id.0,
         },
-        native_incarnation: root.root.native_incarnation,
+        native_incarnation: entry.native_incarnation,
     }
 }
-async fn typed_stale(native: &Native, root: &GenerationRootRef, run: &Path) -> Result<()> {
+async fn typed_stale(native: &Native, previous: &Entry, run: &Path) -> Result<()> {
     let lease_id = id();
     let result = native
         .mount
         .begin_directory(wire::BeginDirectoryRequest {
-            target: target(native, root),
+            target: target(native, previous),
             lease_id: lease_id.clone(),
         })
         .await;
@@ -405,27 +518,197 @@ async fn typed_stale(native: &Native, root: &GenerationRootRef, run: &Path) -> R
     )
 }
 
+/// Observe only the owned synthetic mount. An open directory's Darwin st_nlink
+/// need not fall after rmdir; the actual remove callback and namespace links
+/// establish which object was unlinked. Never replay a callback for evidence.
+async fn check_retirement(
+    native: &Native,
+    old: &Entry,
+    held: File,
+    timing: &GenerationExecution,
+    receipt: &PublicationReceipt,
+    checkpoint: &str,
+    run: &Path,
+) -> Result<()> {
+    let session = &native.info.as_ref().ok_or("not attached")?.session;
+    let platform = native.host.platform();
+    let catalog = CatalogStore::open(&platform).await?;
+    let parking_name = temporary_name(&receipt.operation_id, TemporarySlot::Single)?;
+    // The terminal operands are written only by the exact retirement callback.
+    // Do not reconstruct them from the expected operands or a stage phase.
+    let row = platform
+        .connection()
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT s.phase,s.active,json_extract(s.state,'$.terminal') AS terminal,
+                json_extract(s.state,'$.installation') AS installation,
+                json_extract(s.state,'$.parked_activation') AS parked,
+                p.state AS publication,e.bound_entry_id IS NOT NULL AS bound
+           FROM weft_mount_stage s JOIN weft_mount_generation_publication p
+             ON p.mount_id=s.mount_id AND p.operation_id=s.operation_id
+           JOIN weft_mount_entry e ON e.mount_id=s.mount_id
+          WHERE s.mount_id=? AND s.operation_id=? AND s.occurrence_id=?
+            AND e.occurrence_id=? AND e.file_id=? AND e.native_incarnation=?",
+            [
+                session.mount_id.as_str().into(),
+                receipt.operation_id.as_str().into(),
+                i64::try_from(receipt.occurrence_id.0)?.into(),
+                i64::try_from(old.occurrence_id.0)?.into(),
+                i64::try_from(old.file_id.0)?.into(),
+                i64::try_from(old.native_incarnation)?.into(),
+            ],
+        ))
+        .await?
+        .ok_or("missing retirement stage or old inode")?;
+    let terminal: PublicationCallback =
+        serde_json::from_str(&row.try_get::<String>("", "terminal")?)?;
+    let parked: Entry = serde_json::from_str(&row.try_get::<String>("", "parked")?)?;
+    let bound: bool = row.try_get("", "bound")?;
+    let installation: PublicationCallback =
+        serde_json::from_str(&row.try_get::<String>("", "installation")?)?;
+    let publication: GenerationPublication =
+        serde_json::from_str(&row.try_get::<String>("", "publication")?)?;
+    let issued = publication
+        .issued
+        .as_ref()
+        .ok_or("missing durable publisher ticket")?;
+    // MountSession authorizes the host request; the publisher independently
+    // allocated the session that issued the rename and joined the rmdir.
+    // settle_generation admits only the next quiescent step in THAT session.
+    let publisher_session = publication
+        .settled_session
+        .as_deref()
+        .ok_or("missing settled publisher session")?;
+    let remove_step = issued.step.checked_add(1).ok_or("remove step overflow")?;
+    let joined = row.try_get::<String>("", "phase")? == "applied"
+        && !row.try_get::<bool>("", "active")?
+        && publication.phase == GenerationPublicationPhase::Settled
+        && !publication.recovered
+        && publication.request.operation_id == receipt.operation_id
+        && publication.request.next.mount_id == session.mount_id
+        && publication.previous.as_ref() == Some(old)
+        && publication.receipt.as_ref() == Some(receipt)
+        && publication.execution.as_ref() == Some(timing)
+        && issued.session_id == publisher_session
+        && issued.session_id == timing.session_id
+        && issued.step == timing.step
+        && issued.callback == installation
+        && parked.kind == EntryKind::Directory
+        && parked.present
+        && parked.occurrence_id == old.occurrence_id
+        && parked.file_id == old.file_id
+        && parked.native_incarnation == old.native_incarnation
+        && parked.parent == old.parent
+        && parked.name == parking_name
+        && terminal
+            == (PublicationCallback::Remove {
+                file_id: old.file_id,
+                native_incarnation: old.native_incarnation,
+                parent: old.parent,
+                name: parking_name.clone(),
+            });
+    let retired = catalog
+        .attributes_native(&session.mount_id, old.occurrence_id, old.native_incarnation)
+        .await?;
+    let host = native.mount.get(target(native, old)).await?;
+    let parking = native.path.join(&parking_name);
+    let public = native.path.join(&old.name);
+    let (old_public_ino, old_public_nlink, new_public_ino, parking_absent) =
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let old = held.metadata()?;
+            let fresh = syscalls::open_directory(&public)?;
+            // lstat: a dangling symlink at the parking name is not absence.
+            let absent = match parking.symlink_metadata() {
+                Ok(_) => false,
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => true,
+                Err(e) => return Err(e.into()),
+            };
+            Ok((old.ino(), old.nlink(), fresh.metadata()?.ino(), absent))
+        })
+        .await??;
+    record(
+        run,
+        "refresh-parking",
+        json!({
+            "checkpoint":checkpoint,"operation_id":receipt.operation_id,
+            "old_public_ino":old_public_ino,"old_public_nlink":old_public_nlink,
+            "new_public_ino":new_public_ino,"parking_name":parking_name,"parking_absent":parking_absent,
+            "old_occurrence_id":old.occurrence_id,"old_native_incarnation":old.native_incarnation,
+            "remove_session_id":publisher_session,"rename_step":issued.step,"remove_step":remove_step,
+            "remove_callback":terminal,"rmdir_joined":joined,"catalog_present":retired.entry.present,
+            "catalog_bound":bound,"catalog_link_count":retired.attributes.link_count,
+            "host_present":host.entry.present,"host_link_count":host.attributes.link_count
+        }),
+    )?;
+    check(
+        joined,
+        "publisher did not finish the exact parking remove callback",
+    )?;
+    check(
+        retired.entry.occurrence_id == old.occurrence_id
+            && retired.entry.file_id == old.file_id
+            && retired.entry.native_incarnation == old.native_incarnation
+            && retired.entry.kind == EntryKind::Directory
+            && retired.entry.parent == old.parent
+            && retired.entry.name == parking_name
+            && !retired.entry.present
+            && !bound
+            && retired.attributes.link_count == 0
+            && host.entry.occurrence_id == old.occurrence_id.0
+            && host.entry.file_id == old.file_id.0
+            && host.native_incarnation == old.native_incarnation
+            && host.entry.kind == wire::EntryKind::Directory
+            && host.entry.parent == old.parent.0
+            && host.entry.name == parking_name
+            && !host.entry.present
+            && host.attributes.link_count == 0,
+        "old parking directory is still linked or catalog and host disagree on the retired inode",
+    )?;
+    check(
+        old_public_ino == old.file_id.0
+            && new_public_ino == receipt.file_id.0
+            && new_public_ino != old_public_ino
+            && parking_absent,
+        "settled parking name still exists or the public path does not match the new receipt",
+    )
+}
+
 async fn transition(
     native: &Native,
     old: &GenerationRootRef,
     next: &GenerationRootRef,
     old_count: usize,
+    checkpoint: &'static str,
     run: &Path,
-) -> Result<()> {
+) -> Result<PublicationReceipt> {
     let live = native.path.join("adaptive");
-    let directory_path = if old_count == 800 {
-        live.clone()
+    let previous = installed_boundary(native).await?;
+    let old_file_id = previous.file_id.0;
+    let (old_layout, next_layout) = if old_count == 800 {
+        ("flat800", "grouped801")
     } else {
-        live.join("provider")
+        ("grouped801", "flat800")
     };
-    let held = tokio::task::spawn_blocking(move || -> Result<File> {
-        let held = File::open(directory_path)?;
-        let first = syscalls::chunk(&held)?.ok_or("old directory unexpectedly empty")?;
+    let held_path = live.clone();
+    let (old_public, held, first) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let root = syscalls::open_directory(&held_path)?;
+        check(
+            root.metadata()?.ino() == old_file_id,
+            "old cursor opened the wrong public directory",
+        )?;
+        let held = if old_count == 800 {
+            root.try_clone()?
+        } else {
+            syscalls::open_directory_at(&root, Path::new("provider"))?
+        };
+        let first = syscalls::chunk(&held)?
+            .ok_or("old directory unexpectedly empty")?
+            .names;
         check(
             !first.is_empty() && first.len() < old_count,
             "small buffer did not produce a partial page",
         )?;
-        Ok(held)
+        Ok((root, held, first))
     })
     .await??;
     let stop = Arc::new(AtomicBool::new(false));
@@ -437,10 +720,13 @@ async fn transition(
         let mut events = std::collections::VecDeque::new();
         while !stopped.load(Ordering::Acquire) {
             let start = now();
-            let result = syscalls::layout(&observed_path);
+            let result = syscalls::open_directory(&observed_path)
+                .and_then(|root| Ok((root.metadata()?.ino(), syscalls::layout(&root)?)));
             let end = now();
             let value = match result {
-                Ok(layout) => json!({"started_ns":start,"ended_ns":end,"layout":layout}),
+                Ok((file_id, layout)) => {
+                    json!({"started_ns":start,"ended_ns":end,"file_id":file_id,"layout":layout})
+                }
                 Err(error) if syscalls::stale(&error) => {
                     json!({"started_ns":start,"ended_ns":end,"stale_errno":error.raw_os_error()})
                 }
@@ -460,7 +746,7 @@ async fn transition(
     });
     let switching = async {
         received.await?;
-        publish(native, next, Some(stamp(native).await?), run).await
+        publish(native, next, Some(previous.stamp()), run).await
     }
     .await;
     stop.store(true, Ordering::Release);
@@ -470,9 +756,8 @@ async fn transition(
         "concurrent-traversals",
         json!({"ok":observed.is_ok(),"observations":observed.as_ref().ok()}),
     )?;
-    let publication = switching?;
+    let (timing, receipt) = switching?;
     let observations = observed?;
-    let timing = publication.execution.as_ref().unwrap();
     check(
         observations.iter().any(|v| {
             v["started_ns"].as_u64().unwrap() <= timing.syscall_returned_ns
@@ -480,36 +765,36 @@ async fn transition(
         }),
         "no traversal overlapped the actual rename",
     )?;
-    typed_stale(native, old, run).await?;
-    let stale = tokio::task::spawn_blocking(move || {
-        syscalls::require_stale(&held, &syscalls::expected(old_count))
+    check(
+        observations.iter().all(|v| match v["layout"].as_str() {
+            Some(layout) => {
+                let file_id = v["file_id"].as_u64();
+                (layout == old_layout && file_id == Some(old_file_id))
+                    || (layout == next_layout && file_id == Some(receipt.file_id.0))
+            }
+            None => v["stale_errno"].is_i64(),
+        }),
+        "concurrent traversal mixed public directory identity and generation",
+    )?;
+    // This synthetic request names the immutable backing occurrence, which
+    // the OS never opened. The actual old public FD below has an OS retain.
+    typed_stale(native, &old.root, run).await?;
+    let continued = tokio::task::spawn_blocking(move || {
+        syscalls::finish_held(&held, first, &syscalls::expected(old_count))
     })
     .await?;
     record(
         run,
         "old-os-cursor",
-        json!({"errno":stale.as_ref().ok(),"passed":stale.is_ok()}),
+        json!({"checkpoint":checkpoint,"operation_id":receipt.operation_id,"complete_original_membership":continued.is_ok(),"count":old_count}),
     )?;
-    stale?;
-    let expected_layout = if old_count == 800 {
-        "grouped801"
-    } else {
-        "flat800"
-    };
-    let target_name = next.root.name.clone();
-    let observed = tokio::task::spawn_blocking(move || -> Result<_> {
-        check(
-            std::fs::symlink_metadata(&live)?.file_type().is_symlink(),
-            "boundary is not a symlink",
-        )?;
-        check(
-            std::fs::read_link(&live)? == Path::new(&target_name),
-            "OS link did not select the exact prepared root",
-        )?;
-        check(
-            syscalls::layout(&live)? == expected_layout,
-            "new successful traversal has wrong generation",
-        )?;
+    continued?;
+    check_public_directory(native, &receipt, next_layout, checkpoint, run).await?;
+    check_retirement(
+        native, &previous, old_public, &timing, &receipt, checkpoint, run,
+    )
+    .await?;
+    tokio::task::spawn_blocking(move || -> Result<()> {
         if old_count == 800 {
             check(
                 std::fs::read(live.join("provider/unit-0000.bin"))? == G1,
@@ -533,8 +818,25 @@ async fn transition(
         }
         Ok(())
     })
-    .await?;
-    observed
+    .await??;
+    Ok(receipt)
+}
+
+fn record_child_page(
+    cursor: &mut syscalls::ProviderCursor,
+    checkpoint: &str,
+    run: &Path,
+) -> Result<()> {
+    let (public_ino, child_ino, parent_ino) = cursor.inodes()?;
+    let page_members = cursor.partial_page()?;
+    record(
+        run,
+        "held-child-page",
+        json!({
+            "checkpoint":checkpoint,"public_ino":public_ino,"child_ino":child_ino,
+            "parent_ino":parent_ino,"page_members":page_members
+        }),
+    )
 }
 
 async fn exercise(
@@ -542,14 +844,11 @@ async fn exercise(
     g0: &GenerationRootRef,
     g1: &GenerationRootRef,
     run: &Path,
-) -> Result<()> {
-    publish(native, g0, None, run).await?;
+) -> Result<PublicationReceipt> {
+    let (_, initial) = publish(native, g0, None, run).await?;
+    check_public_directory(native, &initial, "flat800", "initial-flat", run).await?;
     let live = native.path.join("adaptive");
     let mut old_file = tokio::task::spawn_blocking(move || -> Result<File> {
-        check(
-            syscalls::layout(&live)? == "flat800",
-            "initial flat generation",
-        )?;
         check(
             std::fs::metadata(live.join("provider"))
                 .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
@@ -564,12 +863,57 @@ async fn exercise(
     })
     .await??;
     let held_identity = old_file.metadata()?.ino();
-    transition(native, g0, g1, 800, run).await?;
+    let first_grouped = transition(native, g0, g1, 800, "first-grouped", run).await?;
     old_file = check_old_file(old_file, held_identity).await?;
-    transition(native, g1, g0, 801, run).await?;
+    let mut first_a = tokio::task::block_in_place(|| -> Result<_> {
+        let mut cursor = syscalls::ProviderCursor::open(&native.path, first_grouped.file_id.0)?;
+        record_child_page(&mut cursor, "first-grouped", run)?;
+        Ok(cursor)
+    })?;
+
+    transition(native, g1, g0, 801, "second-flat", run).await?;
+    old_file = check_old_file(old_file, held_identity).await?;
+    tokio::task::block_in_place(|| record_child_page(&mut first_a, "second-flat", run))?;
+
+    // Publish the very same frozen grouped root while its first native
+    // activation still has an open public FD and a partially consumed child FD.
+    let final_receipt = transition(native, g0, g1, 800, "second-grouped", run).await?;
+    tokio::task::block_in_place(|| -> Result<()> {
+        record_child_page(&mut first_a, "second-grouped", run)?;
+        let mut second_a = syscalls::ProviderCursor::open(&native.path, final_receipt.file_id.0)?;
+        let (old_public_ino, old_child_ino, old_parent_ino) = first_a.inodes()?;
+        let (new_public_ino, new_child_ino, new_parent_ino) = second_a.inodes()?;
+        check(
+            old_public_ino != new_public_ino && old_child_ino != new_child_ino,
+            "reactivating the same frozen A reused a held public or direct child inode",
+        )?;
+        let from_path = syscalls::open_installed_directory(
+            &native.path.join("adaptive"),
+            "provider",
+            new_child_ino,
+        )?;
+        second_a.partial_page()?;
+        let old_members = first_a.finish(&syscalls::expected(801))?;
+        let new_members = second_a.finish(&old_members)?;
+        check(
+            syscalls::listing_fd(&from_path)? == new_members,
+            "raw listing by the fresh provider path disagrees with the held cursors",
+        )?;
+        record(
+            run,
+            "reactivated-child",
+            json!({
+                "old_public_ino":old_public_ino,"new_public_ino":new_public_ino,
+                "old_child_ino":old_child_ino,"new_child_ino":new_child_ino,
+                "old_parent_ino":old_parent_ino,"new_parent_ino":new_parent_ino,
+                "old_members":old_members.len(),"new_members":new_members.len()
+            }),
+        )
+    })?;
     old_file = check_old_file(old_file, held_identity).await?;
     drop(old_file);
-    record(run, "old-file-close", json!({"bytes_preserved":true}))
+    record(run, "old-file-close", json!({"bytes_preserved":true}))?;
+    Ok(final_receipt)
 }
 
 async fn check_old_file(mut file: File, identity: u64) -> Result<File> {
@@ -717,22 +1061,55 @@ async fn gate(run: &Path, filesystem_type: wire::FileSystemType) -> Result<()> {
         remote: None,
     };
     let mut native = Native::new(host.clone(), options.clone(), path.clone(), true).await?;
-    let prepared = async {
+    let prepared: Result<_> = async {
         let boundary = id();
         let mut roots = Vec::new();
-        for (count, bytes) in [(800,G0),(801,G1)] {
-            let source = run.join(format!("synthetic-{count}.bin")); std::fs::write(&source,bytes)?;
+        for (count, bytes) in [(800, G0), (801, G1)] {
+            let source = run.join(format!("synthetic-{count}.bin"));
+            std::fs::write(&source, bytes)?;
             let manifest = host.files().import_file(&source).await?;
-            let file = ItemFile{hash:manifest.hash,size:manifest.size,media_type:"application/octet-stream".into()};
+            let file = ItemFile {
+                hash: manifest.hash,
+                size: manifest.size,
+                media_type: "application/octet-stream".into(),
+            };
             let mut nodes = Vec::new();
-            if count == 801 { nodes.push(FrozenNode{parent:0,id:id(),name:"provider".into(),kind:FrozenNodeKind::Directory}); }
-            for i in 0..count { nodes.push(FrozenNode{parent:if count==801{1}else{0},id:id(),name:format!("unit-{i:04}.bin"),kind:FrozenNodeKind::File(file.clone())}); }
-            roots.push(native.mount.prepare_generation(FrozenGeneration{mount_id:options.catalog.mount_id.clone(),boundary_id:boundary.clone(),generation_id:id(),parent:OccurrenceId::ROOT,name:"adaptive".into(),nodes}).await?);
+            let parent = if count == 801 {
+                nodes.push(FrozenNode {
+                    parent: 0,
+                    id: id(),
+                    name: "provider".into(),
+                    kind: FrozenNodeKind::Directory,
+                });
+                1
+            } else {
+                0
+            };
+            for i in 0..count {
+                nodes.push(FrozenNode {
+                    parent,
+                    id: id(),
+                    name: format!("unit-{i:04}.bin"),
+                    kind: FrozenNodeKind::File(file.clone()),
+                });
+            }
+            let frozen = FrozenGeneration {
+                mount_id: options.catalog.mount_id.clone(),
+                boundary_id: boundary.clone(),
+                generation_id: id(),
+                parent: OccurrenceId::ROOT,
+                name: "adaptive".into(),
+                nodes,
+            };
+            roots.push(native.mount.prepare_generation(frozen).await?);
         }
         native.attach().await?;
-        record(run,"mounted",json!({"filesystem_type":native.filesystem_type.as_str(),"path":path,"mount_id":options.catalog.mount_id,"session":native.info.as_ref().unwrap().session.session_id}))?;
-        exercise(&native,&roots[0],&roots[1],run).await?;
-        Ok::<_,Box<dyn std::error::Error+Send+Sync>>(roots)
+        record(run, "mounted", json!({
+            "filesystem_type":native.filesystem_type.as_str(),"path":path,
+            "mount_id":options.catalog.mount_id,"session":native.info.as_ref().unwrap().session.session_id
+        }))?;
+        let final_receipt = exercise(&native, &roots[0], &roots[1], run).await?;
+        Ok((roots, final_receipt))
     }.await;
     let cleanup = native.close(run).await;
     record(
@@ -740,31 +1117,38 @@ async fn gate(run: &Path, filesystem_type: wire::FileSystemType) -> Result<()> {
         "first-session-result",
         json!({"business_ok":prepared.is_ok(),"business_error":prepared.as_ref().err().map(|e|e.to_string()),"cleanup_ok":cleanup.is_ok(),"cleanup_error":cleanup.as_ref().err().map(|e|e.to_string())}),
     )?;
-    let roots = prepared?;
+    let (roots, final_receipt) = prepared?;
     cleanup?;
     let reopened_host = FileHost::open(config(&library)).await?;
     let verified = async {
         let catalog = CatalogStore::open(&reopened_host.platform()).await?;
-        check(
-            catalog
-                .generation_root(&options.catalog.mount_id, &roots[0].generation_id)
-                .await?
-                == roots[0],
-            "frozen identity changed on reopen",
-        )
+        for root in &roots {
+            check(
+                catalog
+                    .generation_root(&options.catalog.mount_id, &root.generation_id)
+                    .await?
+                    == *root,
+                "frozen identity changed on reopen",
+            )?;
+        }
+        Ok(())
     }
     .await;
     startup(&reopened_host, verified).await?;
     let mut reopened = Native::new(reopened_host, options, path.clone(), false).await?;
     let business = async {
         reopened.attach().await?;
+        check_public_directory(
+            &reopened,
+            &final_receipt,
+            "grouped801",
+            "reopen-grouped",
+            run,
+        )
+        .await?;
         tokio::task::spawn_blocking(move || -> Result<()> {
             check(
-                syscalls::layout(&path.join("adaptive"))? == "flat800",
-                "strict reopen layout",
-            )?;
-            check(
-                std::fs::read(path.join("adaptive/unit-0000.bin"))? == G0,
+                std::fs::read(path.join("adaptive/provider/unit-0000.bin"))? == G1,
                 "strict reopen bytes",
             )
         })

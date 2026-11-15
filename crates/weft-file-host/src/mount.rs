@@ -6,6 +6,7 @@ mod derived;
 mod generation;
 mod handles;
 mod inspection;
+mod native_items;
 mod process;
 mod service;
 mod snapshot;
@@ -38,7 +39,12 @@ type Completion = Shared<BoxFuture<'static, Result<()>>>;
 pub const MAX_HANDLES: usize = 128;
 pub const MAX_OPERATIONS: usize = 32;
 pub const MAX_REPLIES: usize = 128;
-pub const MAX_ITEMS: usize = 4096;
+
+// This target is safe to aggregate independently of ordinary host logs.
+fn resource_failure(source: &'static str, error: &Error, a: usize, b: usize) {
+    let weft_mount_bridge::MountError::Failure { code, .. } = snapshot::error(error.clone());
+    tracing::warn!(target: "weft::mount_resource", source, code = ?code, a, b);
+}
 
 fn read_peer_failure(error: &Error) -> Option<weft_core::peer::RouteError> {
     match error {
@@ -81,11 +87,6 @@ struct Admission {
     session: Option<NativeSession>,
 }
 
-struct NativeRetain {
-    session: MountSession,
-    lease: EntryLease,
-}
-
 struct Inner {
     options: MountOptions,
     root: PathBuf,
@@ -102,7 +103,7 @@ struct Inner {
     slots: Arc<Semaphore>,
     callbacks: callbacks::Registry,
     handles: Mutex<BTreeMap<String, Arc<handles::Handle>>>,
-    items: Mutex<BTreeMap<String, NativeRetain>>,
+    items: Mutex<native_items::NativeItems>,
     root_pin: Mutex<Option<EntryLease>>,
     directory_leases: Mutex<BTreeMap<String, generation::DirectoryLease>>,
     generation_readers: Mutex<BTreeMap<String, weft_core::files::FileReader>>,
@@ -271,7 +272,7 @@ impl MountHost {
             cache,
             writeback,
             publisher,
-            active: ActiveEntries::new(MAX_ITEMS + MAX_HANDLES + 1)?,
+            active: ActiveEntries::new(1 + MAX_HANDLES + weft_mount_bridge::MAX_DIRECTORY_LEASES)?,
             admission: Mutex::new(Admission {
                 closing: false,
                 session: None,
@@ -280,7 +281,7 @@ impl MountHost {
             slots: Arc::new(Semaphore::new(MAX_OPERATIONS)),
             callbacks: callbacks::Registry::new(),
             handles: Mutex::new(BTreeMap::new()),
-            items: Mutex::new(BTreeMap::new()),
+            items: Mutex::default(),
             root_pin: Mutex::new(None),
             directory_leases: Mutex::new(BTreeMap::new()),
             generation_readers: Mutex::new(BTreeMap::new()),
@@ -407,11 +408,15 @@ impl Inner {
             if gate.closing {
                 return Err(Error::Closed);
             }
-            let permit = self
-                .slots
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| Error::Capacity)?;
+            let permit = self.slots.clone().try_acquire_owned().map_err(|_| {
+                resource_failure(
+                    "host_operations",
+                    &Error::Capacity,
+                    MAX_OPERATIONS,
+                    MAX_OPERATIONS,
+                );
+                Error::Capacity
+            })?;
             let inner = self.clone();
             let operation = self.clone();
             let worker = tokio::spawn(async move { work(operation).await });

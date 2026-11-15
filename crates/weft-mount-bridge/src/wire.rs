@@ -222,7 +222,8 @@ record!(PageRequest {
     target,
     through,
     limit,
-    lease_id
+    lease_id,
+    include_dots
 });
 record!(BeginDirectoryRequest { target, lease_id });
 record!(DirectoryLease {
@@ -242,10 +243,12 @@ impl Field for Vec<Snapshot> {
         value.into_iter().map(Snapshot::decode).collect()
     }
 }
+record!(DirectoryDots { current, parent });
 record!(DirectoryPage {
     entries,
     through,
-    has_more
+    has_more,
+    dots
 });
 record!(SetAttributesRequest {
     target,

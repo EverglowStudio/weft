@@ -95,12 +95,23 @@ message MountInfo {
 message ItemRequest { MountSession session = 1; ItemIdentity item = 2; uint64 native_incarnation = 3; }
 message ReclaimRequest { ItemRequest target = 1; string retain_id = 2; }
 message LookupRequest { ItemRequest target = 1; string name = 2; }
-message PageRequest { ItemRequest target = 1; string through = 2; uint32 limit = 3; optional string lease_id = 4; }
+message PageRequest {
+  ItemRequest target = 1; string through = 2; uint32 limit = 3; optional string lease_id = 4;
+  // Request both directory snapshots, including on an empty page or a replay
+  // starting at a nonempty cursor. limit bounds children; total snapshots <= 128.
+  bool include_dots = 5;
+}
 message BeginDirectoryRequest { ItemRequest target = 1; string lease_id = 2; }
 message DirectoryLease { string lease_id = 1; string generation = 2; }
 message EndDirectoryRequest { MountSession session = 1; string lease_id = 2; }
 message DirectoryLeaseReply { DirectoryLease value = 1; Failure error = 2; }
-message DirectoryPage { repeated Snapshot entries = 1; string through = 2; bool has_more = 3; }
+// Unretained metadata for the exact target and its physical parent. Names are
+// catalog names; only the native presentation labels them "." and "..".
+message DirectoryDots { Snapshot current = 1; Snapshot parent = 2; }
+message DirectoryPage {
+  repeated Snapshot entries = 1; string through = 2; bool has_more = 3;
+  DirectoryDots dots = 4;
+}
 message SetAttributesRequest { ItemRequest target = 1; AttributeUpdate update = 2; string operation_id = 3; }
 message XattrRequest { ItemRequest target = 1; string name = 2; }
 enum XattrPolicy { XATTR_POLICY_UNSPECIFIED = 0; XATTR_POLICY_UPSERT = 1; XATTR_POLICY_CREATE = 2; XATTR_POLICY_REPLACE = 3; XATTR_POLICY_DELETE = 4; }

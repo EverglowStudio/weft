@@ -248,10 +248,11 @@ Call synchronous `selectSnapshot(nativeId:snapshot:)` within the native Items
 lock **before** constructing `FSItem.Attributes`. `(FileId, incarnation)`-shared sequence
 watermarks prevent an old network response from receiving a newer framework
 attribute sequence. The old incarnation's reader/size cannot be promoted by a
-new incarnation's attributes. `nativeId == 0` supports unretained enumeration rows. An
-evicted watermark establishes a conservative sequence floor; an old unseen
-snapshot is rejected rather than delivered backward. The host assigns sequence
-numbers at the real SQL query/mutation linearization point.
+new incarnation's attributes. `nativeId == 0` selects by the snapshot's exact
+identity even when no FSItem is returned. Once that identity has no native
+owners and its idle watermark is evicted, a replay uses its original page
+snapshot. Live owners' watermarks survive idle-cache pressure. The host assigns
+sequence numbers at the SQL query/mutation linearization point.
 
 Rust owns at most one host read and one host write UUID per native item. UUIDs
 are assigned before open, so an uncertain open can use the exact same request.
@@ -270,13 +271,21 @@ maximum wire cursors. A cold resume reads the saved page directly under the new
 callback's generation lease, verifies its boundaries, and returns the suffix.
 The bridge rejects an unknown or expired range, a different directory or
 activation, or an unreproducible page with `InvalidDirectoryCookie`. Mutable
-directories replay only cached rows. Dots count toward the original page limit
-even if the resumed callback requests different attributes. Neither cache owns a
+directories replay only cached rows. A request for dots returns unretained snapshots of the directory and its exact
+physical parent with the child page. Neither uses a native lookup or reclaim.
+Dots count toward the original page limit even if the resumed callback requests
+different attributes. Neither cache owns a
 host lease or survives native item reclaim.
 
-At most 4,096 native objects, 4,096 attribute watermarks, and 4,096 total native
-token slots (including reserved and pending-release slots) are admitted. A
-128-token completed window deduplicates recent delivery replays; the host's
+A live FSItem owns its immutable native identity and attribute watermark until
+its exact reclaim finishes. These entries grow with actual OS ownership; they
+never compete with a new lookup's transfer slot. Up to 64 transfers may be in
+flight: a reservation before RPC, then its undelivered token until adoption or
+the acknowledgment of a surplus/failed delivery. A separate cache holds at most
+4,096 attribute versions for identities without native owners. Selection compares
+sequences only for the same identity; evicting an unrelated file cannot invalidate
+a cached directory row. Exact releases are queued directly, without scanning
+every live vnode for each reply. A 128-token completed window deduplicates recent delivery replays; the host's
 exact-token idempotency makes older release retries harmless. At most 64
 ordinary/callback operations and 64 native cleanup operations are admitted,
 with one shared owned token-release task. Protobuf frames are bounded at 1 MiB with a 2 MiB

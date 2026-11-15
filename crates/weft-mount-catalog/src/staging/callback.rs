@@ -261,6 +261,13 @@ async fn forward(
     value: &PublicationIntent,
     callback: &PublicationCallback,
 ) -> CatalogResult<Entry> {
+    if matches!(&value.change, PublicationChange::Put { desired, .. }
+        if desired.kind == EntryKind::GenerationLink)
+    {
+        // The physical temporary and applied entries are ordinary directories.
+        // Only the persisted generation intent authorizes this rename protocol.
+        return activation::install(tx, row, state, value, callback).await;
+    }
     let classify = obsolete::eligible(state, value);
     // Admission is against immutable operands, not a freshly loaded row that
     // might let an unrelated callback inherit a content-only disposition.
@@ -321,19 +328,6 @@ async fn forward(
             obsolete::reject(entry_changed.or(graph_changed))?;
             if let Some(target) = target {
                 hide(tx, &row.mount_id, target.occurrence_id).await?;
-                if desired.kind == EntryKind::GenerationLink {
-                    entry::Entity::update_many()
-                        .col_expr(
-                            entry::Column::BoundEntryId,
-                            Expr::val(Option::<String>::None),
-                        )
-                        .filter(entry::Column::MountId.eq(&row.mount_id))
-                        .filter(
-                            entry::Column::OccurrenceId.eq(sql::number(target.occurrence_id.0)?),
-                        )
-                        .exec(tx)
-                        .await?;
-                }
             }
             put(
                 tx,
@@ -359,21 +353,6 @@ async fn forward(
         applied.revision,
     )
     .await?;
-    if applied.kind == EntryKind::GenerationLink {
-        let issued =
-            crate::generation::load_for_callback(tx, &row.mount_id, &row.operation_id).await?;
-        if issued.callback != *callback {
-            return Err(CatalogError::Conflict);
-        }
-        let receipt = crate::PublicationReceipt {
-            operation_id: row.operation_id.clone(),
-            occurrence_id: applied.occurrence_id,
-            file_id: applied.file_id,
-            native_incarnation: applied.native_incarnation,
-            catalog_revision: applied.revision,
-        };
-        crate::generation::installed(tx, &row.mount_id, &row.operation_id, &receipt).await?;
-    }
     state.terminal = Some(callback.clone());
     state.terminal_entry = Some(applied.clone());
     write_state(tx, row, state, "applied", false).await?;
@@ -498,6 +477,42 @@ pub(super) async fn apply(
         .await?
     } else {
         match before.phase {
+            PublicationStagePhase::Reserved
+                if activation::is_refresh(&before.publication.intent) =>
+            {
+                Some(match activation::cleaned_temp(&state, callback) {
+                    Some(retired) => retired,
+                    None => {
+                        activation::install(
+                            tx,
+                            &mut row,
+                            &mut state,
+                            &before.publication.intent,
+                            callback,
+                        )
+                        .await?
+                    }
+                })
+            }
+            PublicationStagePhase::Materialized
+                if activation::is_refresh(&before.publication.intent) =>
+            {
+                Some(
+                    activation::discard_created_temp(
+                        tx,
+                        &mut row,
+                        &mut state,
+                        &before.publication.intent,
+                        callback,
+                    )
+                    .await?,
+                )
+            }
+            PublicationStagePhase::Installed
+                if activation::is_refresh(&before.publication.intent) =>
+            {
+                Some(activation::retire(tx, &mut row, &mut state, callback).await?)
+            }
             PublicationStagePhase::Abandoned
             | PublicationStagePhase::Parked
             | PublicationStagePhase::Installed => return Err(CatalogError::Schema),

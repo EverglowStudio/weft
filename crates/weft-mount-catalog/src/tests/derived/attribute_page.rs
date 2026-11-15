@@ -5,6 +5,22 @@ fn key(entry: &Entry) -> (OccurrenceId, u64) {
     (entry.occurrence_id, entry.native_incarnation)
 }
 
+async fn installed_parent(f: &Lazy, root: &GenerationRootRef) -> (OccurrenceId, FileId) {
+    let visible = f
+        .catalog
+        .applied_lookup(&root.mount_id, root.parent, &root.name)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(visible.kind, EntryKind::Directory);
+    assert_ne!(visible.occurrence_id, root.root.occurrence_id);
+    (visible.occurrence_id, visible.file_id)
+}
+
+fn parent_of(snapshot: &AttributeSnapshot) -> (OccurrenceId, FileId) {
+    (snapshot.entry.parent, snapshot.parent_file_id)
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct SqlCounts {
     statements: usize,
@@ -82,6 +98,7 @@ async fn native_attribute_page_batches_128_distinct_files_and_honors_limits() {
     f.mutate(&additions).await;
     let (_, root) = f.prepare(&f.request(&id(), false)).await;
     f.install(root.clone()).await;
+    let public = installed_parent(&f, &root).await;
     let files = f
         .catalog
         .page(mount, root.root.occurrence_id, "", MAX_PAGE)
@@ -109,9 +126,10 @@ async fn native_attribute_page_batches_128_distinct_files_and_honors_limits() {
     // Reverse enumeration order so returning rows in occurrence/SQL order fails.
     let requested: Vec<_> = files.entries.iter().rev().map(key).collect();
     let last = key(&tail.entries[0]);
-    check_page(&f.catalog, mount, &[last]).await;
+    let (tail, _) = check_page(&f.catalog, mount, &[last]).await;
     let (_, small) = check_page(&f.catalog, mount, &requested[..8]).await;
-    let (_, full) = check_page(&f.catalog, mount, &requested).await;
+    let (head, full) = check_page(&f.catalog, mount, &requested).await;
+    assert!(head.iter().chain(&tail).all(|row| parent_of(row) == public));
     assert!((1..=7).contains(&full.selects), "{full:?}");
     assert_eq!(full, small, "SQL work must not grow per file");
 
@@ -148,6 +166,7 @@ async fn native_attribute_page_keeps_alias_parents_and_retired_incarnations() {
     let request = f.request(&id(), true);
     let (old_generation, root) = f.prepare(&request).await;
     f.install(root.clone()).await;
+    let old_parent = installed_parent(&f, &root).await;
     let dirs = f
         .catalog
         .page(mount, root.root.occurrence_id, "", 2)
@@ -177,6 +196,7 @@ async fn native_attribute_page_keeps_alias_parents_and_retired_incarnations() {
     )
     .await;
     assert_eq!(aliases[0].parent_file_id, dirs[1].file_id);
+    assert_eq!(parent_of(&aliases[1]), old_parent);
     assert_eq!(aliases[2].parent_file_id, dirs[0].file_id);
     assert_eq!(aliases[0].attributes.link_count, 2);
 
@@ -187,6 +207,10 @@ async fn native_attribute_page_keeps_alias_parents_and_retired_incarnations() {
     .await;
     let (_, next) = f.prepare(&request).await;
     f.install(next.clone()).await;
+    let new_parent = installed_parent(&f, &next).await;
+    assert_ne!(old_parent, new_parent);
+    let (retiring, _) = check_page(&f.catalog, mount, &[key(&dirs[0])]).await;
+    assert_eq!(parent_of(&retiring[0]), old_parent);
     f.retire(&old_generation.binding.generation_id).await;
     let dir = f
         .catalog
@@ -207,7 +231,14 @@ async fn native_attribute_page_keeps_alias_parents_and_retired_incarnations() {
         .unwrap();
     assert_eq!(current.file_id, a.file_id);
     assert_ne!(current.native_incarnation, a.native_incarnation);
-    check_page(&f.catalog, mount, &[key(&current), key(&a), key(&dir)]).await;
+    let (held, _) = check_page(
+        &f.catalog,
+        mount,
+        &[key(&current), key(&a), key(&dir), key(&dirs[0])],
+    )
+    .await;
+    assert_eq!(parent_of(&held[2]), new_parent);
+    assert_eq!(parent_of(&held[3]), old_parent);
     let (mixed, _) = check_page(
         &f.catalog,
         mount,

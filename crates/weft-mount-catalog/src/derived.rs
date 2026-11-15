@@ -74,14 +74,15 @@ async fn load(db: &impl ConnectionTrait, mount: &str, id: &str) -> CatalogResult
         .ok_or(CatalogError::StaleDirectory)
 }
 
-pub(super) async fn source(
+async fn source(
     db: &impl ConnectionTrait,
     mount: &str,
-    id: OccurrenceId,
+    row: &entry::Model,
 ) -> CatalogResult<DirectorySource> {
-    let row = sql::entry(db, mount, id).await?;
-    if row.reserved || row.kind != "directory" {
-        return Err(CatalogError::NotDirectory);
+    if row.kind == crate::generation::DIRECTORY {
+        // The materialized preimage (or the detached private rename target)
+        // has no membership in its own physical directory.
+        return Ok(DirectorySource::Current);
     }
     let Some(generation_id) = &row.generation_id else {
         return Ok(DirectorySource::Current);
@@ -104,7 +105,7 @@ pub(super) async fn source(
     if matches!(header.phase.as_str(), "preparing" | "released") {
         return Err(CatalogError::StaleDirectory);
     }
-    let node = derived_node::Entity::find_by_id((mount.to_owned(), sql::number(id.0)?))
+    let node = derived_node::Entity::find_by_id((mount.to_owned(), row.occurrence_id))
         .one(db)
         .await?
         .ok_or(CatalogError::Schema)?;
@@ -120,14 +121,48 @@ pub(super) async fn source(
     })
 }
 
+async fn view(
+    db: &impl ConnectionTrait,
+    mount: &str,
+    id: OccurrenceId,
+    activation: Option<&str>,
+) -> CatalogResult<(OccurrenceId, DirectorySource)> {
+    let row = sql::entry(db, mount, id).await?;
+    let contents = crate::generation::contents(db, mount, &row, activation).await?;
+    let backing = if contents == id {
+        row
+    } else {
+        sql::entry(db, mount, contents).await?
+    };
+    Ok((contents, source(db, mount, &backing).await?))
+}
+
 impl CatalogStore {
     pub async fn directory_source(
         &self,
         mount: &str,
         id: OccurrenceId,
     ) -> CatalogResult<DirectorySource> {
+        self.directory_source_with_generation(mount, id, None).await
+    }
+
+    pub async fn directory_source_with_generation(
+        &self,
+        mount: &str,
+        id: OccurrenceId,
+        activation: Option<&str>,
+    ) -> CatalogResult<DirectorySource> {
+        Ok(self.directory_view(mount, id, activation).await?.1)
+    }
+
+    pub(crate) async fn directory_view(
+        &self,
+        mount: &str,
+        id: OccurrenceId,
+        activation: Option<&str>,
+    ) -> CatalogResult<(OccurrenceId, DirectorySource)> {
         let tx = self.begin().await?;
-        let result = source(&tx, mount, id).await;
+        let result = view(&tx, mount, id, activation).await;
         sql::finish(tx, result).await
     }
 

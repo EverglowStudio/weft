@@ -15,15 +15,24 @@ Historical mount publisher/module and graph reports remain separate evidence.
 
 ## Public entry points
 
-The source candidate also exposes `publish_generation(GenerationSwitch)` on the
-same owned syscall queue. It creates a typed link to an already prepared immutable
-root, then performs exactly one rename-over of the public boundary. The previous
-boundary remains installed until that rename; this path never parks it. The
-existing exact ticket, Begin, native reply and Complete protocol remains the
-authority. A durable generation header records the issued callback, actual
-syscall start/return, callback drain and settlement. Recovery verifies and settles
-an installed link forward. Dropping the returned Task observer does not cancel
-accepted work. Both explicit frozen roots and retained lazy roots use this same
+`publish_generation(GenerationSwitch)` publishes a directory on the same owned
+syscall queue. The catalog's generation selector names the immutable root.
+First publication creates an empty directory and renames it to the absent
+public name. A refresh reserves the new activation without creating a native
+temp. It renames the old public directory to the absent private name with
+no replacement. FSKit supplies no overItem. The mounted rename callback parks
+the old activation there and installs the reserved new public in the same
+catalog transaction. A pre-upgrade refresh whose temp was already created
+first removes that exact inode with a real `rmdir`; its callback records the
+tombstone and reserves a different identity for the new public directory.
+The publisher checks both directory inodes, removes the parked temp with
+`rmdir`, joins its callback and verifies temp absence and the new public inode
+before settlement. The header records the rename ticket and timing; settlement
+uses the session's last joined step, one after the rename when that session
+also ran the rmdir. A fresh session resumes an Installed stage before rmdir;
+an already Applied stage from a legacy forward rename only needs verification
+and settlement. Dropping the returned Task observer does not cancel accepted
+work. Both explicit frozen roots and retained lazy roots use this same
 publication path. For a lazy root, catalog settlement also changes its durable
 owner state to Current and the previous owner to Retiring; host callback leases
 govern release. The publisher neither runs product queries nor preloads members.

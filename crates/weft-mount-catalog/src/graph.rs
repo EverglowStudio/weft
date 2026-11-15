@@ -387,7 +387,10 @@ pub(crate) async fn ancestors(
         if value.live_name.is_none() {
             return Err(CatalogError::NotFound);
         }
-        if value.kind != "directory" {
+        if !matches!(
+            value.kind.as_str(),
+            "directory" | crate::generation::DIRECTORY
+        ) {
             return Err(CatalogError::NotDirectory);
         }
         if chain

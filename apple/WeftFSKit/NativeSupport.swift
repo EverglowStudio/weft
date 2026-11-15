@@ -1,6 +1,7 @@
 import Darwin
 import FSKit
 import Foundation
+import os
 import WeftMountBridge
 
 func fsError(_ code: Int32 = EIO) -> Error { fs_errorForPOSIXError(code) }
@@ -14,38 +15,75 @@ func nativeName(_ name: FSFileName) throws -> String {
     try required(name.string)
 }
 
-func nativeError(_ error: Error) -> Error {
-    guard let failure = error as? MountError else { return error }
-    switch failure {
-    case let .Failure(code, _):
-        let number: Int32
-        switch code {
-        case .invalidArgument: number = EINVAL
-        case .notFound: number = ENOENT
-        case .alreadyExists: number = EEXIST
-        case .notDirectory: number = ENOTDIR
-        case .isDirectory: number = EISDIR
-        case .notEmpty: number = ENOTEMPTY
-        case .permissionDenied: number = EPERM
-        case .noAttribute: number = ENOATTR
-        case .tooLarge: number = E2BIG
-        case .noSpace: number = ENOSPC
-        case .capacity: number = EBUSY
-        case .conflict: number = EAGAIN
-        case .stale: number = ESTALE
-        case .closed: number = ENODEV
-        case .unavailable, .replyLost: number = EIO
-        case .deadlineExceeded: number = ETIMEDOUT
-        case .io, .internal: number = EIO
-        case .unsupported: number = ENOTSUP
-        case .nameTooLong: number = ENAMETOOLONG
-        case .invalidDirectoryCookie:
-            // FSVolume enumeration specifies the POSIX domain with this FSKit
-            // code. Preserve the typed stale-cookie result at the OS boundary.
-            return NSError(domain: NSPOSIXErrorDomain, code: FSError.Code.invalidDirectoryCookie.rawValue)
+// Log only explicit source labels and unsigned counts. Host/transport strings
+// may be arbitrary; never forward one to unified logging.
+private let resourceLog = Logger(subsystem: "studio.everglow.weft.fskit", category: "MountResource")
+private let resourceSites: Set<String> = [
+    "bridge_pending", "bridge_cleanup", "bridge_retain_track", "bridge_retain_reserve",
+    "bridge_directory_callbacks", "directory_reclaimed",
+    "directory_page", "directory_empty_pages", "bridge_page_parent", "bridge_page_target", "bridge_page_wire",
+]
+
+private func recordResourceError(_ message: String, errno: Int32) {
+    let parts = message.split(separator: " ", maxSplits: 4)
+    if parts.count == 4, parts[0] == "resource", resourceSites.contains(String(parts[1])),
+       let a = UInt64(parts[2]), let b = UInt64(parts[3]) {
+        let source = String(parts[1])
+        resourceLog.error("source=\(source, privacy: .public) errno=\(errno) a=\(a) b=\(b)")
+    } else if errno == EBUSY || errno == ESTALE {
+        let source: String
+        switch message {
+        case "mount operation failed": source = "host_other"
+        case "native bridge resource limit reached", "native item or directory cookie is retired":
+            source = "bridge_other"
+        default: source = "other"
         }
-        return fsError(number)
+        resourceLog.error("source=\(source, privacy: .public) errno=\(errno) a=0 b=0")
     }
+}
+
+func nativeErrno(_ code: FailureCode) -> Int {
+    switch code {
+    case .invalidArgument: return Int(EINVAL)
+    case .notFound: return Int(ENOENT)
+    case .alreadyExists: return Int(EEXIST)
+    case .notDirectory: return Int(ENOTDIR)
+    case .isDirectory: return Int(EISDIR)
+    case .notEmpty: return Int(ENOTEMPTY)
+    case .permissionDenied: return Int(EPERM)
+    case .noAttribute: return Int(ENOATTR)
+    case .tooLarge: return Int(E2BIG)
+    case .noSpace: return Int(ENOSPC)
+    case .capacity: return Int(EBUSY)
+    case .conflict: return Int(EAGAIN)
+    case .stale: return Int(ESTALE)
+    case .closed: return Int(ENODEV)
+    case .unavailable, .replyLost: return Int(EIO)
+    case .deadlineExceeded: return Int(ETIMEDOUT)
+    case .io, .internal: return Int(EIO)
+    case .unsupported: return Int(ENOTSUP)
+    case .nameTooLong: return Int(ENAMETOOLONG)
+    case .invalidDirectoryCookie:
+        // FSVolume enumeration specifies the POSIX domain with this FSKit code.
+        return FSError.Code.invalidDirectoryCookie.rawValue
+    }
+}
+
+func nativeError(_ error: Error) -> Error {
+    guard case let MountError.Failure(code, message) = error else { return error }
+    let number = nativeErrno(code)
+    if code == .invalidDirectoryCookie {
+        let source: String
+        switch message {
+        case "directory cookie/verifier has retired": source = "bridge_cookie"
+        case "mount operation failed": source = "host_cookie"
+        default: source = "other_cookie"
+        }
+        resourceLog.error("source=\(source, privacy: .public) errno=\(number) a=0 b=0")
+        return NSError(domain: NSPOSIXErrorDomain, code: number)
+    }
+    recordResourceError(message, errno: Int32(number))
+    return fsError(Int32(number))
 }
 
 func replyFailure(_ error: Error) -> MountError {

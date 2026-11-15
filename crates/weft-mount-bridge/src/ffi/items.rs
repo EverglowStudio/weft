@@ -1,6 +1,7 @@
 use super::*;
 
 const MAX_RELEASED_RETAINS: usize = 128;
+const MAX_IDLE_ATTRIBUTES: usize = 4096;
 
 pub(super) struct RetainReservation {
     inner: Arc<Inner>,
@@ -46,20 +47,25 @@ fn track_retain(
     }
     // Production responses reserve this slot before their RPC. Keep the same
     // bound for direct Rust callers of synchronous retain/select.
-    if state.retains.len() + state.retain_reservations >= MAX_NATIVE_ITEMS {
-        let error = capacity();
+    if state.unadopted + state.retain_reservations >= MAX_PENDING_OPERATIONS {
+        let error = resource_error(
+            FailureCode::Capacity,
+            "bridge_retain_track",
+            state.unadopted,
+            state.retain_reservations,
+        );
         state
             .reply_failure
             .record(FailureStage::RetainDrain, error.clone());
         return Err(error);
     }
+    state.unadopted += 1;
     state.retains.insert(
         token.to_owned(),
         NativeRetain {
             item,
             native_incarnation,
             native_id: None,
-            release: false,
         },
     );
     Ok(())
@@ -76,10 +82,8 @@ fn release_snapshot(state: &mut State, snapshot: &Snapshot) -> Result<()> {
             snapshot.entry.identity(),
             snapshot.native_incarnation,
         )?;
-        if let Some(retained) = state.retains.get_mut(token)
-            && retained.native_id.is_none()
-        {
-            retained.release = true;
+        if state.retains[token].native_id.is_none() {
+            state.releases.insert(token.clone());
         }
     }
     Ok(())
@@ -91,8 +95,13 @@ impl Inner {
         if state.detached {
             return Err(closed());
         }
-        if state.retains.len() + state.retain_reservations >= MAX_NATIVE_ITEMS {
-            return Err(capacity());
+        if state.unadopted + state.retain_reservations >= MAX_PENDING_OPERATIONS {
+            return Err(resource_error(
+                FailureCode::Capacity,
+                "bridge_retain_reserve",
+                state.unadopted,
+                state.retain_reservations,
+            ));
         }
         state.retain_reservations += 1;
         Ok(RetainReservation {
@@ -109,11 +118,16 @@ impl Inner {
     }
 
     pub(super) fn release_unclaimed_retains(&self) {
-        for retained in lock(&self.state).retains.values_mut() {
-            if retained.native_id.is_none() {
-                retained.release = true;
-            }
-        }
+        let mut state = lock(&self.state);
+        let State {
+            retains, releases, ..
+        } = &mut *state;
+        releases.extend(
+            retains
+                .iter()
+                .filter(|(_, value)| value.native_id.is_none())
+                .map(|(token, _)| token.clone()),
+        );
     }
 
     /// Joins only retained-token cleanup, never the callback/ordinary tracker
@@ -127,7 +141,7 @@ impl Inner {
                 }
                 if let Some(done) = &state.retain_release {
                     done.clone()
-                } else if !state.retains.values().any(|v| v.release) {
+                } else if state.releases.is_empty() {
                     return Ok(());
                 } else {
                     let inner = self.clone();
@@ -172,13 +186,10 @@ impl Inner {
         loop {
             let pending = {
                 let state = lock(&self.state);
-                state
-                    .retains
-                    .iter()
-                    .find(|(_, value)| value.release)
-                    .map(|(token, value)| {
-                        (token.clone(), value.item.clone(), value.native_incarnation)
-                    })
+                state.releases.first().map(|token| {
+                    let value = &state.retains[token];
+                    (token.clone(), value.item.clone(), value.native_incarnation)
+                })
             };
             let Some((retain_id, item, native_incarnation)) = pending else {
                 return Ok(());
@@ -194,7 +205,14 @@ impl Inner {
                 })
                 .await?;
             let mut state = lock(&self.state);
-            state.retains.remove(&retain_id);
+            state.releases.remove(&retain_id);
+            if state
+                .retains
+                .remove(&retain_id)
+                .is_some_and(|v| v.native_id.is_none())
+            {
+                state.unadopted -= 1;
+            }
             if state.released_retains.len() == MAX_RELEASED_RETAINS {
                 state.released_retains.pop_front();
             }
@@ -248,6 +266,31 @@ impl Inner {
     }
 }
 
+impl State {
+    // Bound reusable cache entries, independently of keys pinned by live FSItems.
+    fn make_idle_room(&mut self) {
+        if self.idle_high.len() == MAX_IDLE_ATTRIBUTES {
+            let (_, key) = self.idle_high.pop_first().expect("full attribute cache");
+            self.high.remove(&key);
+        }
+    }
+
+    fn release_native_item(&mut self, native_id: u64) {
+        let Some(item) = self.items.remove(&native_id) else {
+            return;
+        };
+        let key = item.key();
+        let version = self.high.get_mut(&key).expect("native attributes");
+        version.owners -= 1;
+        if version.owners == 0 {
+            let sequence = version.sequence;
+            self.make_idle_room();
+            self.idle_high.insert((sequence, key));
+        }
+        self.forget_directory(native_id);
+    }
+}
+
 impl MountBridge {
     fn select(state: &mut State, native_id: u64, mut snapshot: Snapshot) -> Result<Snapshot> {
         snapshot.validate()?;
@@ -265,38 +308,26 @@ impl MountBridge {
                     return Err(stale());
                 }
             } else {
-                *high = AttributesVersion {
-                    sequence: snapshot.sequence,
-                    attributes: snapshot.attributes.clone(),
-                };
+                if high.owners == 0 {
+                    state.idle_high.remove(&(high.sequence, key));
+                    state.idle_high.insert((snapshot.sequence, key));
+                }
+                high.sequence = snapshot.sequence;
+                high.attributes = snapshot.attributes.clone();
             }
         } else {
-            if snapshot.sequence <= state.retired_snapshot_floor {
-                return Err(stale());
-            }
-            // Unretained enumeration rows use this same bounded high-water map.
-            // Evict only rows with no native owner. Re-delivery then requires a
-            // current host snapshot; native owners' high-water marks never evict.
-            if state.high.len() == MAX_NATIVE_ITEMS {
-                let evict = state
-                    .high_order
-                    .iter()
-                    .position(|file| !state.items.values().any(|item| item.key() == *file))
-                    .ok_or_else(capacity)?;
-                if let Some(old) = state.high_order.remove(evict)
-                    && let Some(old) = state.high.remove(&old)
-                {
-                    state.retired_snapshot_floor = state.retired_snapshot_floor.max(old.sequence);
-                }
-            }
+            // A sequence is ordered for a given physical identity. Eviction of
+            // a different identity cannot invalidate this snapshot or its cookie.
+            state.make_idle_room();
+            state.idle_high.insert((snapshot.sequence, key));
             state.high.insert(
                 key,
                 AttributesVersion {
+                    owners: 0,
                     sequence: snapshot.sequence,
                     attributes: snapshot.attributes.clone(),
                 },
             );
-            state.high_order.push_back(key);
         }
         Ok(snapshot)
     }
@@ -315,9 +346,7 @@ impl MountBridge {
         // Queue before every fallible selection/admission step. Successful
         // adoption below removes only this token from the release set.
         let token = snapshot.retain_id.as_ref().ok_or_else(stale)?.clone();
-        if state.released_retains.contains(&token)
-            || state.retains.get(&token).is_some_and(|v| v.release)
-        {
+        if state.released_retains.contains(&token) || state.releases.contains(&token) {
             return Err(stale());
         }
         release_snapshot(&mut state, &snapshot)?;
@@ -335,15 +364,20 @@ impl MountBridge {
             // alias token remains queued for owned release outside the Items lock.
             return Ok(native_id);
         }
-        if state.items.len() >= MAX_NATIVE_ITEMS {
-            return Err(capacity());
-        }
         let snapshot = Self::select(&mut state, 0, snapshot)?;
         let native_id = state.next_native.checked_add(1).ok_or_else(capacity)?;
         state.next_native = native_id;
         let retained = state.retains.get_mut(&token).ok_or_else(stale)?;
         retained.native_id = Some(native_id);
-        retained.release = false;
+        state.releases.remove(&token);
+        state.unadopted -= 1;
+        let high = state
+            .high
+            .get_mut(&key)
+            .expect("selected native attributes");
+        high.owners += 1;
+        let sequence = high.sequence;
+        state.idle_high.remove(&(sequence, key));
         state.items.insert(
             native_id,
             Arc::new(NativeItem {
@@ -364,9 +398,11 @@ impl MountBridge {
     /// Repeated retirement, including after exact cleanup, is an idempotent no-op.
     pub fn retire_item(&self, native_id: u64) -> Result<()> {
         let mut state = lock(&self.inner.state);
-        state
-            .current_items
-            .retain(|_, current| *current != native_id);
+        if let Some(key) = state.items.get(&native_id).map(|item| item.key())
+            && state.current_items.get(&key) == Some(&native_id)
+        {
+            state.current_items.remove(&key);
+        }
         Ok(())
     }
 
@@ -610,8 +646,7 @@ impl MountBridge {
         // waiting for that very reply. Never wait for detach from this path.
         if lock(&self.inner.state).detached {
             let mut state = lock(&self.inner.state);
-            state.items.remove(&native_id);
-            state.forget_directory(native_id);
+            state.release_native_item(native_id);
             return Ok(());
         }
         let inner = self.inner.clone();
@@ -630,15 +665,16 @@ impl MountBridge {
                 {
                     let mut state = lock(&inner.state);
                     if !state.detached {
-                        let retained = state.retains.get_mut(&item.retain_id).ok_or_else(stale)?;
-                        retained.release = true;
+                        if !state.retains.contains_key(&item.retain_id) {
+                            return Err(stale());
+                        }
+                        state.releases.insert(item.retain_id.clone());
                     }
                 }
                 inner.drain_retains().await?;
                 io.reclaimed = true;
                 let mut state = lock(&inner.state);
-                state.items.remove(&native_id);
-                state.forget_directory(native_id);
+                state.release_native_item(native_id);
                 // Keep the bounded attribute watermark for aliases/new native owners.
                 Ok(())
             })?

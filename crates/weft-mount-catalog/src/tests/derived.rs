@@ -484,16 +484,25 @@ async fn retained_unvisited_members_negative_lookup_and_old_reader_survive_cutov
             .created_items["added"]
             .clone();
         let mount = &f.config.mount_id;
+        let public0 = f
+            .catalog
+            .lookup(mount, request.parent, &request.name)
+            .await
+            .unwrap();
+        assert_eq!(
+            (public0.kind, public0.link_target.as_ref()),
+            (EntryKind::Directory, None)
+        );
         let old = f
             .catalog
-            .lookup(mount, root0.root.occurrence_id, &f.items["old"])
+            .lookup(mount, public0.occurrence_id, &f.items["old"])
             .await
             .unwrap();
         assert_eq!(old.file.as_ref(), Some(&f.old));
         let calls = f.lookups.load(Ordering::SeqCst);
         assert_eq!(
             f.catalog
-                .lookup(mount, root0.root.occurrence_id, &f.items["old"])
+                .lookup(mount, public0.occurrence_id, &f.items["old"])
                 .await
                 .unwrap(),
             old
@@ -530,7 +539,7 @@ async fn retained_unvisited_members_negative_lookup_and_old_reader_survive_cutov
         ));
         assert_eq!(
             f.catalog
-                .lookup(mount, root0.root.occurrence_id, &f.items["new"])
+                .lookup(mount, public0.occurrence_id, &f.items["new"])
                 .await
                 .unwrap()
                 .file
@@ -538,20 +547,18 @@ async fn retained_unvisited_members_negative_lookup_and_old_reader_survive_cutov
             Some(&f.new)
         );
         assert!(matches!(
-            f.catalog
-                .lookup(mount, root0.root.occurrence_id, &added)
-                .await,
+            f.catalog.lookup(mount, public0.occurrence_id, &added).await,
             Err(CatalogError::NotFound)
         ));
         let mut reader = f.cas.open_reader(&f.old.hash).unwrap();
         let first = f
             .catalog
-            .page(mount, root0.root.occurrence_id, "", 1)
+            .page(mount, public0.occurrence_id, "", 1)
             .await
             .unwrap();
         let activation = f
             .catalog
-            .directory_generation(mount, root0.root.occurrence_id)
+            .directory_generation(mount, public0.occurrence_id)
             .await
             .unwrap();
         let mut v2 = request.clone();
@@ -562,7 +569,7 @@ async fn retained_unvisited_members_negative_lookup_and_old_reader_survive_cutov
         assert_eq!(g0.binding.plan.root, g1.binding.plan.root);
         let DirectorySource::Derived { binding, .. } = f
             .catalog
-            .directory_source(mount, root0.root.occurrence_id)
+            .directory_source(mount, public0.occurrence_id)
             .await
             .unwrap()
         else {
@@ -574,14 +581,14 @@ async fn retained_unvisited_members_negative_lookup_and_old_reader_survive_cutov
         );
         assert_eq!(
             f.catalog
-                .page(mount, root0.root.occurrence_id, "", 1)
+                .page(mount, public0.occurrence_id, "", 1)
                 .await
                 .unwrap(),
             first
         );
         assert_eq!(
             f.catalog
-                .lookup(mount, root0.root.occurrence_id, &f.items["old"])
+                .lookup(mount, public0.occurrence_id, &f.items["old"])
                 .await
                 .unwrap()
                 .file,
@@ -604,10 +611,10 @@ async fn retained_unvisited_members_negative_lookup_and_old_reader_survive_cutov
             crate::sql::snapshot(&invalid),
             Err(CatalogError::Schema)
         ));
-        // A generation marker must not permit split identity on either link.
-        for kind in ["cycle", "generation_link"] {
+        // An ordinary cycle link cannot acquire a split native identity.
+        {
             invalid = row.clone();
-            invalid.kind = kind.into();
+            invalid.kind = "cycle".into();
             invalid.link_target = Some(root0.root.name.clone());
             assert!(matches!(
                 crate::sql::snapshot(&invalid),
@@ -624,9 +631,32 @@ async fn retained_unvisited_members_negative_lookup_and_old_reader_survive_cutov
             Err(CatalogError::Conflict)
         ));
         f.install(root1.clone()).await;
+        let public1 = f
+            .catalog
+            .lookup(mount, request.parent, &request.name)
+            .await
+            .unwrap();
+        assert_ne!(public0.occurrence_id, public1.occurrence_id);
+        assert_eq!(
+            f.catalog
+                .held_directory_inputs(
+                    mount,
+                    &[
+                        OccurrenceId::ROOT,
+                        public0.occurrence_id,
+                        public1.occurrence_id
+                    ]
+                )
+                .await
+                .unwrap(),
+            std::collections::BTreeSet::from([
+                g0.binding.generation_id.clone(),
+                g1.binding.generation_id.clone()
+            ])
+        );
         let DirectorySource::Derived { binding, .. } = f
             .catalog
-            .directory_source(mount, root1.root.occurrence_id)
+            .directory_source(mount, public1.occurrence_id)
             .await
             .unwrap()
         else {
@@ -635,13 +665,13 @@ async fn retained_unvisited_members_negative_lookup_and_old_reader_survive_cutov
         assert_eq!(binding, g1.binding);
         assert!(matches!(
             f.catalog
-                .page(mount, root0.root.occurrence_id, &first.through, 1)
+                .page(mount, public0.occurrence_id, &first.through, 1)
                 .await,
             Err(CatalogError::StaleDirectory)
         ));
         assert!(matches!(
             f.catalog
-                .page(mount, root1.root.occurrence_id, &first.through, 1)
+                .page(mount, public1.occurrence_id, &first.through, 1)
                 .await,
             Err(CatalogError::StaleDirectory)
         ));
@@ -649,7 +679,7 @@ async fn retained_unvisited_members_negative_lookup_and_old_reader_survive_cutov
             .catalog
             .page_with_generation(
                 mount,
-                root0.root.occurrence_id,
+                public0.occurrence_id,
                 &first.through,
                 128,
                 Some(&activation),
@@ -657,9 +687,29 @@ async fn retained_unvisited_members_negative_lookup_and_old_reader_survive_cutov
             .await
             .unwrap();
         assert_eq!(rest.entries.len(), 1);
+        assert_eq!(rest.entries[0].parent, public0.occurrence_id);
+        let held = f
+            .catalog
+            .lookup_with_generation(
+                mount,
+                public0.occurrence_id,
+                &f.items["old"],
+                Some(&activation),
+            )
+            .await
+            .unwrap();
+        assert_eq!(held, old);
         assert_eq!(
             f.catalog
-                .lookup(mount, root1.root.occurrence_id, &f.items["old"])
+                .attributes_native(mount, held.occurrence_id, held.native_incarnation)
+                .await
+                .unwrap()
+                .parent_file_id,
+            public0.file_id
+        );
+        assert_eq!(
+            f.catalog
+                .lookup(mount, public1.occurrence_id, &f.items["old"])
                 .await
                 .unwrap()
                 .file
@@ -668,12 +718,12 @@ async fn retained_unvisited_members_negative_lookup_and_old_reader_survive_cutov
         );
         assert!(matches!(
             f.catalog
-                .lookup(mount, root1.root.occurrence_id, &f.items["new"])
+                .lookup(mount, public1.occurrence_id, &f.items["new"])
                 .await,
             Err(CatalogError::NotFound)
         ));
         f.catalog
-            .lookup(mount, root1.root.occurrence_id, &added)
+            .lookup(mount, public1.occurrence_id, &added)
             .await
             .unwrap();
         f.retire(&g0.binding.generation_id).await;

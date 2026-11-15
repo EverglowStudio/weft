@@ -136,8 +136,13 @@ impl MountBridge {
             let id = uuid::Uuid::new_v4().to_string();
             {
                 let mut state = lock(&inner.state);
-                if state.directory_callbacks.len() >= MAX_ENUMERATIONS {
-                    return Err(capacity());
+                if state.directory_callbacks.len() >= MAX_DIRECTORY_LEASES {
+                    return Err(resource_error(
+                        FailureCode::Capacity,
+                        "bridge_directory_callbacks",
+                        state.directory_callbacks.len(),
+                        MAX_DIRECTORY_LEASES,
+                    ));
                 }
                 // Reserve before admission. If the response and cleanup both
                 // fail, detach still owns this exact possible remote lease.
@@ -255,7 +260,12 @@ impl MountBridge {
             // never the native attribute lock and never used by Complete.
             let io = item.io.lock().await;
             if io.reclaimed {
-                return Err(stale());
+                return Err(resource_error(
+                    FailureCode::Stale,
+                    "directory_reclaimed",
+                    0,
+                    0,
+                ));
             }
             let (next_verifier, mut scanned, start, dots, replay) = {
                 let mut state = lock(&inner.state);
@@ -302,54 +312,35 @@ impl MountBridge {
                 }
             };
             let mut prefix = Vec::new();
-            if dots {
-                let mut current = inner.client.get(item.target(inner.session())).await?;
-                item.check(&current)?;
-                let mut parent = inner
-                    .client
-                    .lookup(LookupRequest {
-                        target: item.target(inner.session()),
-                        name: "..".into(),
-                    })
-                    .await?;
-                // A stable directory FileId does not identify its physical
-                // incarnation. Resolve the exact parent through the existing
-                // lookup operation and release its temporary native retain.
-                let retain_id = parent.retain_id.take().ok_or_else(stale)?;
-                inner
-                    .client
-                    .reclaim(ReclaimRequest {
-                        target: ItemRequest {
-                            session: inner.session(),
-                            item: parent.entry.identity(),
-                            native_incarnation: parent.native_incarnation,
-                        },
-                        retain_id,
-                    })
-                    .await?;
-                if parent.entry.kind != EntryKind::Directory
-                    || parent.entry.occurrence_id != current.entry.parent
-                    || parent.entry.file_id != current.parent_file_id
-                {
-                    return Err(stale());
-                }
-                current.entry.name = ".".into();
-                parent.entry.name = "..".into();
-                prefix.push(current);
-                prefix.push(parent);
-            }
+            let limit = if dots {
+                MAX_PAGE_ENTRIES - 2
+            } else {
+                MAX_PAGE_ENTRIES
+            };
             let mut empty_steps = 0;
             let page = loop {
-                let page = inner
+                let mut page = inner
                     .client
                     .page(PageRequest {
                         target: item.target(inner.session()),
                         lease_id: Some(lease_id.clone()),
                         through: scanned.clone(),
-                        limit: MAX_PAGE_ENTRIES - prefix.len() as u32,
+                        limit,
+                        // A cold checkpoint may start after skipped empty pages.
+                        // Ask once, even when its saved cursor is nonempty.
+                        include_dots: dots && prefix.is_empty(),
                     })
-                    .await?;
-                bound(page.entries.len() <= MAX_PAGE_ENTRIES as usize - prefix.len())?;
+                    .await
+                    .map_err(|e| page_error(e, "directory_page"))?;
+                if let Some(DirectoryDots {
+                    mut current,
+                    mut parent,
+                }) = page.dots.take()
+                {
+                    current.entry.name = ".".into();
+                    parent.entry.name = "..".into();
+                    prefix.extend([current, parent]);
+                }
                 if page.has_more && page.through == scanned {
                     return Err(cookie_error());
                 }
@@ -369,7 +360,12 @@ impl MountBridge {
                 }
                 empty_steps += 1;
                 if empty_steps == 32 {
-                    return Err(capacity());
+                    return Err(resource_error(
+                        FailureCode::Capacity,
+                        "directory_empty_pages",
+                        empty_steps,
+                        32,
+                    ));
                 }
                 scanned = page.through;
             };

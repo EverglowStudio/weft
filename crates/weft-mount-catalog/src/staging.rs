@@ -13,6 +13,7 @@ use sea_orm::{
 use serde::{Deserialize, Serialize};
 
 mod abandon;
+mod activation;
 mod callback;
 mod content;
 mod obsolete;
@@ -34,19 +35,32 @@ pub(crate) async fn pending_slots(
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-struct State {
-    temporary: Entry,
+pub(crate) struct State {
+    pub(crate) temporary: Entry,
     old_temporary: Option<Entry>,
     parked: Option<PublicationCallback>,
+    // Exact old directory after a generation refresh rename, before its rmdir.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parked_activation: Option<Entry>,
+    // A refresh prepared by the old protocol may already own a real temp.
+    // Its rmdir and any previous rename ticket remain history after reissue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retired_generation_temp: Option<RetiredGenerationTemp>,
     installed: Option<Entry>,
     installation: Option<PublicationCallback>,
     restored: Option<Entry>,
     reversal: Option<PublicationCallback>,
     source: Option<Entry>,
-    destination: Option<Entry>,
-    first: Option<PublicationCallback>,
+    pub(crate) destination: Option<Entry>,
+    pub(crate) first: Option<PublicationCallback>,
     terminal: Option<PublicationCallback>,
-    terminal_entry: Option<Entry>,
+    pub(crate) terminal_entry: Option<Entry>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct RetiredGenerationTemp {
+    entry: Entry,
+    issued: Option<crate::GenerationStep>,
 }
 
 fn phase(row: &stage::Model) -> CatalogResult<PublicationStagePhase> {
@@ -74,6 +88,11 @@ async fn snapshot(
             .ok_or(CatalogError::Schema)?,
     )?;
     let phase = phase(row)?;
+    // The generation install callback receipts the new public directory before
+    // the publisher removes the parked old object. Ordinary Installed stages
+    // still receive their receipt only after retirement.
+    let installed_refresh =
+        phase == PublicationStagePhase::Installed && activation::is_refresh(&publication.intent);
     let slot = if state.old_temporary.is_some() {
         TemporarySlot::New
     } else {
@@ -81,14 +100,23 @@ async fn snapshot(
     };
     if state.temporary.occurrence_id.0 != row.occurrence_id as u64
         || state.temporary.name != names::temporary_name(&row.operation_id, slot)?
-        || (phase == PublicationStagePhase::Applied) != publication.receipt.is_some()
+        || (phase == PublicationStagePhase::Applied || installed_refresh)
+            != publication.receipt.is_some()
+        || (installed_refresh
+            && (state.parked_activation.is_none() || state.installation.is_none()))
         || (phase == PublicationStagePhase::Abandoned) != publication.abandonment.is_some()
     {
         return Err(CatalogError::Schema);
     }
     if let Some(receipt) = &publication.receipt {
-        let applied = state.terminal_entry.as_ref().ok_or(CatalogError::Schema)?;
-        if receipt.occurrence_id != applied.occurrence_id
+        let applied = if installed_refresh {
+            state.installed.as_ref()
+        } else {
+            state.terminal_entry.as_ref()
+        }
+        .ok_or(CatalogError::Schema)?;
+        if receipt.operation_id != row.operation_id
+            || receipt.occurrence_id != applied.occurrence_id
             || receipt.file_id != applied.file_id
             || receipt.native_incarnation != applied.native_incarnation
             || receipt.catalog_revision != applied.revision
@@ -571,6 +599,8 @@ pub(crate) async fn prepare_in_transaction(
         destination,
         first: None,
         parked: None,
+        parked_activation: None,
+        retired_generation_temp: None,
         installed: None,
         installation: None,
         restored: None,

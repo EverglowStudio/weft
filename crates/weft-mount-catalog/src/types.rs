@@ -43,7 +43,8 @@ pub enum EntryKind {
     Directory,
     File,
     CycleLink,
-    /// A publisher-only link to a prepared immutable root in this mount.
+    /// Durable publication intent selector for a prepared immutable generation.
+    /// Materialized entries and native callbacks use Directory, without a link target.
     GenerationLink,
 }
 

@@ -1,7 +1,6 @@
 //! Exact native attributes for one bounded directory page.
 use crate::{
-    AttributeSnapshot, CatalogError, CatalogResult, CatalogStore, EntryKind, MAX_PAGE,
-    OccurrenceId,
+    AttributeSnapshot, CatalogError, CatalogResult, CatalogStore, MAX_PAGE, OccurrenceId,
     entities::{attributes, entry, incarnation},
     sql,
 };
@@ -61,15 +60,15 @@ async fn snapshots(
             .collect(),
     )
     .await?;
-    let derived = requested.iter().map(|&(id, generation)| {
+    let projections = requested.iter().map(|&(id, generation)| {
         let row = current.get(&i64::try_from(id.0).ok()?)?;
         (!row.reserved
             && generation >= 2
             && Some(row.native_incarnation) == i64::try_from(generation).ok()
-            && crate::incarnation::unbound_generation(row))
+            && crate::incarnation::readonly_projection(row))
         .then_some(row)
     });
-    let Some(rows) = derived.collect::<Option<Vec<_>>>() else {
+    let Some(rows) = projections.collect::<Option<Vec<_>>>() else {
         // Bound aliases can point at writable objects or frozen bytes, while
         // retired identities can live only in native_entry. Let the exact
         // reader resolve those cases (and errors) in request order.
@@ -80,7 +79,12 @@ async fn snapshots(
         return Ok(result);
     };
 
-    let parents = occurrences(tx, mount, rows.iter().map(|row| row.parent).collect()).await?;
+    let parents = crate::incarnation::public_parents::batch(
+        tx,
+        mount,
+        rows.iter().map(|row| row.parent).collect(),
+    )
+    .await?;
     let owner = super::config(tx, mount).await;
     let file_ids: BTreeSet<_> = rows.iter().map(|row| row.file_id).collect();
     let attrs: HashMap<_, _> = attributes::Entity::find()
@@ -138,17 +142,16 @@ async fn snapshots(
 
     rows.into_iter()
         .map(|row| {
-            let value = sql::snapshot(row)?;
-            let parent = sql::snapshot(parents.get(&row.parent).ok_or(CatalogError::NotFound)?)?;
+            let mut value = sql::snapshot(row)?;
+            let parent = parents.project(&mut value)?;
             let owner = owner.as_ref().map_err(Clone::clone)?;
             let attr = super::attribute_row(owner, &value, attrs.get(&row.file_id).cloned())?;
             let links = links
                 .get(&(row.file_id, row.native_incarnation))
                 .copied()
                 .unwrap_or(0);
-            let mut result =
-                super::assemble(value, parent.file_id, owner, attr, links, revision.clone()?);
-            if result.entry.kind == EntryKind::File {
+            let mut result = super::assemble(value, parent, owner, attr, links, revision.clone()?);
+            if row.kind == "file" {
                 let version = versions
                     .get(&row.native_incarnation)
                     .ok_or(CatalogError::Schema)?;

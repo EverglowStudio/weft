@@ -41,10 +41,10 @@ most four characters per byte); ordinary catalog receipts keep their 16 KiB cap.
 There are at most 32 boundaries and 64 generation headers per mount. Each
 boundary has its current input plus at most one candidate or retiring input.
 All descendants share that owner; directories do not acquire extra retainers.
-Source changes update only the current generation's dirty head. The existing
-single-link publisher settles Ready to Current and the previous Current to
-Retiring after its real syscall/reply verification. The host releases Retiring
-only after its admitted callbacks and enumeration leases drain. Failed,
+Source changes update only the current generation's dirty head. The publisher
+settles Ready to Current and the previous Current to Retiring after native
+verification. The host keeps Retiring while an enumeration lease or a directory
+held by the attached native session still references its generation. Failed,
 unissued preparations release precisely their owner. Issued or Installed
 publication is recovered forward by the publisher, never guessed away.
 
@@ -69,19 +69,48 @@ results. Each root has a distinct occurrence and native FileId. Its reserved
 reconciliation. Preparation is atomic SQL work, not OS publication.
 
 `GenerationSwitch` names the exact prepared `GenerationRootRef`, stable boundary
-UUID, operation UUID and expected previous boundary stamp. It stages a new
-`GenerationLink` and replaces the old link with one rename-over; no old entry is
-parked first. Targets must resolve to a prepared root in the same mount and
-parent. Ordinary mutation cannot create these links or modify frozen members.
-Schema 8 is fresh-only; existing catalogs fail strict open, without migration.
+UUID, operation UUID and expected previous boundary stamp. First publication
+creates an empty staging directory and renames it to the absent public name.
+A refresh reserves a fresh occurrence without creating a staging inode on the
+mount, then exclusively renames the old public directory to the absent private
+parking name. The exact callback has no overwritten item. It parks the old
+inode and installs the reserved activation at the vacated public name in one
+transaction. The publisher verifies both names, removes the parked directory
+and verifies the result before settlement. An occupied parking name fails
+without changing the public entry.
+
+Every public activation is a native directory with its own occurrence and
+inode. It selects its immutable input by generation ID and root occurrence.
+Frozen inputs may be selected again: lookup and page lazily allocate a
+`frozen_public_directory` or `frozen_public_file` occurrence in the existing
+entry table under the exact public parent. A directory has a distinct FileId
+and native incarnation per activation. An immutable file keeps its logical
+FileId and has a separate native incarnation for each issued occurrence. The
+keyset cursor advances by the backing member, but belongs to its issued parent
+and activation. Parking detaches only links already realized under that
+activation. Their permanent, budgeted tombstones preserve the parent chain;
+retained old directories may finish their own membership, even after the same
+input returns. OS reclaim releases the native retain, never reuses an ID or
+authorizes a future read. Derived inputs can be published only once and keep
+their existing lazy member rows and native identities.
+
+Opening an existing mount normalizes its v8 generation-link rows and
+unfinished stages; settled journals, backing members, retained inputs and
+ordinary links are preserved. No member projections are built during open.
+If an earlier refresh actually created a private temp, recovery first
+removes it through its exact native callback and reserves a different
+occurrence. The old temp stays unlinked; its identity and prior issue ticket
+are recorded in that stage's JSON. A previously installed switch settles
+forward. No schema version, table or wire kind changes.
 
 `GenerationPublication` persists Prepared / Issued / Installed / Settled, the
 exact session/step/callback, immutable previous identity, callback receipt and
 observed timestamps. Installed is written by the real terminal callback;
 settlement requires the owned publisher's syscall and reply drain. A reopened
 publisher verifies an Installed operation forward. SQL state alone is not OS
-evidence. Callback leases hold one activation; independent old-directory pages
-return `StaleDirectory`, including after the same root is selected again.
+evidence. A lease or a held native directory can continue its immutable
+generation. An unheld retired directory returns `StaleDirectory`; choosing the
+same generation again does not revive an old activation cookie.
 
 These sources and catalog contracts have not been compiled or executed by the
 worker. The actual FSKit gate is in `weft-file-host/tests/generation_mount.rs`.

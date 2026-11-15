@@ -78,6 +78,23 @@ impl MountHost {
 }
 
 impl Inner {
+    // Caller holds snapshots: publication callbacks and derived retirement
+    // cannot pass between native identity validation and reader admission.
+    pub(super) async fn directory_activation(&self, id: OccurrenceId) -> Result<String> {
+        let mount = &self.options.catalog.mount_id;
+        match self.catalog.directory_generation(mount, id).await {
+            Err(weft_mount_catalog::CatalogError::StaleDirectory)
+                if self.held_directory_occurrences().contains(&id) =>
+            {
+                self.catalog
+                    .held_directory_generation(mount, id)
+                    .await?
+                    .ok_or_else(|| weft_mount_catalog::CatalogError::StaleDirectory.into())
+            }
+            result => Ok(result?),
+        }
+    }
+
     pub(super) async fn begin_directory(
         &self,
         request: wire::BeginDirectoryRequest,
@@ -90,12 +107,15 @@ impl Inner {
             ));
         }
         let generation = self
-            .catalog
-            .directory_generation(&self.options.catalog.mount_id, observed.entry.occurrence_id)
+            .directory_activation(observed.entry.occurrence_id)
             .await?;
         let input_generation = match self
             .catalog
-            .directory_source(&self.options.catalog.mount_id, observed.entry.occurrence_id)
+            .directory_source_with_generation(
+                &self.options.catalog.mount_id,
+                observed.entry.occurrence_id,
+                Some(&generation),
+            )
             .await?
         {
             weft_mount_catalog::DirectorySource::Current => None,
@@ -113,7 +133,7 @@ impl Inner {
                 generation: existing.generation.clone(),
             });
         }
-        if leases.len() >= 64 {
+        if leases.len() >= wire::MAX_DIRECTORY_LEASES {
             return Err(Error::Capacity);
         }
         leases.insert(
@@ -162,13 +182,10 @@ impl Inner {
             }
             return Ok(Some(lease.generation.clone()));
         }
-        self.catalog
-            .directory_generation(
-                &self.options.catalog.mount_id,
-                OccurrenceId(request.target.item.occurrence_id),
-            )
-            .await?;
-        Ok(None)
+        Ok(Some(
+            self.directory_activation(OccurrenceId(request.target.item.occurrence_id))
+                .await?,
+        ))
     }
 }
 

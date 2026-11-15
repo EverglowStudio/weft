@@ -7,7 +7,7 @@ pub const MAX_PAGE_ENTRIES: u32 = 128;
 pub const MAX_DIRECTORY_CURSOR_BYTES: usize = 6 * 64 * 1024 + 4096;
 pub const MAX_XATTR_BYTES: usize = 64 * 1024;
 pub const MAX_XATTR_NAMES: usize = 128;
-pub const MAX_NATIVE_ITEMS: usize = 4096;
+pub const MAX_DIRECTORY_LEASES: usize = 64;
 pub const MAX_PENDING_OPERATIONS: usize = 64;
 pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 
@@ -224,6 +224,30 @@ pub struct PageRequest {
     pub limit: u32,
     /// None is a single independent page; FSKit callbacks always own a lease.
     pub lease_id: Option<String>,
+    /// Include both directory snapshots independently of the child cursor.
+    pub include_dots: bool,
+}
+
+impl PageRequest {
+    /// The limit bounds child rows; the two optional snapshots also have to fit
+    /// in the wire page. Oversized or zero requests are invalid.
+    pub fn child_limit(&self) -> Option<u32> {
+        (1..=MAX_PAGE_ENTRIES).contains(&self.limit).then(|| {
+            if self.include_dots {
+                self.limit.min(MAX_PAGE_ENTRIES - 2)
+            } else {
+                self.limit
+            }
+        })
+    }
+
+    /// The catalog has admitted this direct child under the requested directory.
+    /// Its attribute snapshot may name a newer activation as its SQL parent.
+    pub fn child_snapshot(&self, mut snapshot: Snapshot) -> Snapshot {
+        snapshot.entry.parent = self.target.item.occurrence_id;
+        snapshot.parent_file_id = self.target.item.file_id;
+        snapshot
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -243,10 +267,31 @@ pub struct EndDirectoryRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct DirectoryDots {
+    pub current: Snapshot,
+    pub parent: Snapshot,
+}
+
+impl DirectoryDots {
+    /// A public FileId may span physical directories in different generations.
+    pub fn has_exact_parent(&self) -> bool {
+        self.current.entry.kind == EntryKind::Directory
+            && self.parent.entry.kind == EntryKind::Directory
+            && self.parent.entry.occurrence_id == self.current.entry.parent
+            && self.parent.entry.file_id == self.current.parent_file_id
+            && self.parent.native_incarnation != 0
+            && (self.current.entry.occurrence_id != self.parent.entry.occurrence_id
+                || (self.current.entry.file_id == self.parent.entry.file_id
+                    && self.current.native_incarnation == self.parent.native_incarnation))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct DirectoryPage {
     pub entries: Vec<Snapshot>,
     pub through: String,
     pub has_more: bool,
+    pub dots: Option<DirectoryDots>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]

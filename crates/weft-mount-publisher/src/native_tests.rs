@@ -255,59 +255,79 @@ fn same_inode_alias_requires_actual_unlink_instead_of_rename_noop() {
 }
 
 #[test]
-fn generation_link_uses_real_single_rename_over_and_keeps_old_directory_fd() {
+fn generation_refresh_parks_a_nonempty_public_only_at_an_absent_name_and_preserves_fds() {
     use std::io::Read;
+    use weft_mount_catalog::{TemporarySlot, temporary_name};
+
     let temporary = tempfile::tempdir().unwrap();
     let native = root(temporary.path());
     let top = native.directory(&[]).unwrap();
-    let g0 = format!(".weft-publish-generation-{}", uuid::Uuid::new_v4());
-    let g1 = format!(".weft-publish-generation-{}", uuid::Uuid::new_v4());
-    top.create(&g0, EntryKind::Directory, None).unwrap();
-    top.create(&g1, EntryKind::Directory, None).unwrap();
-    std::fs::write(temporary.path().join(&g0).join("old"), b"old bytes").unwrap();
-    std::fs::write(temporary.path().join(&g1).join("new"), b"new bytes").unwrap();
-    top.create("current", EntryKind::GenerationLink, Some(&g0))
+    let slot = || temporary_name(&uuid::Uuid::new_v4().to_string(), TemporarySlot::Single).unwrap();
+
+    let first = slot();
+    top.create(&first, EntryKind::Directory, None).unwrap();
+    let first_stat = top.observe(&first).unwrap().unwrap();
+    assert_eq!(first_stat.kind, EntryKind::Directory);
+    assert!(first_stat.link_target.is_none());
+    top.rename(&first, &top, "current", false).unwrap();
+    assert_eq!(top.observe("current").unwrap(), Some(first_stat.clone()));
+    assert!(top.observe(&first).unwrap().is_none());
+
+    let old_directory = native
+        .directory(&[Component {
+            name: "current".into(),
+            file_id: first_stat.file_id,
+        }])
         .unwrap();
-    let mut held = std::fs::File::open(temporary.path().join("current/old")).unwrap();
-    let old_directory = std::fs::File::open(temporary.path().join("current")).unwrap();
+    let member_path = temporary.path().join("current/member");
+    disk::write(&member_path, b"old bytes").unwrap();
+    let mut held = File::open(&member_path).unwrap();
+    let member = old_directory.observe("member").unwrap().unwrap();
     let old = top.observe("current").unwrap().unwrap();
-    assert!(
-        top.create("escape", EntryKind::GenerationLink, Some("../elsewhere"))
-            .is_err()
-    );
-    assert!(
-        top.create(
-            "missing",
-            EntryKind::GenerationLink,
-            Some(&format!(
-                ".weft-publish-generation-{}",
-                uuid::Uuid::new_v4()
-            ))
-        )
-        .is_err()
-    );
-    top.create("pending", EntryKind::GenerationLink, Some(&g1))
-        .unwrap();
-    top.rename("pending", &top, "current", true).unwrap();
-    assert_ne!(
-        top.observe("current").unwrap().unwrap().file_id,
-        old.file_id
-    );
+    // Even an empty destination directory cannot be overwritten. Both
+    // native identities survive an occupied private-name precondition.
+    let occupied = slot();
+    top.create(&occupied, EntryKind::Directory, None).unwrap();
+    let foreign = top.observe(&occupied).unwrap().unwrap();
+    assert!(top.rename("current", &top, &occupied, false).is_err());
+    assert_eq!(top.observe(&occupied).unwrap(), Some(foreign));
+    assert_eq!(top.observe("current").unwrap(), Some(old.clone()));
+
+    let pending = slot();
+    assert!(top.observe(&pending).unwrap().is_none());
+    top.rename("current", &top, &pending, false).unwrap();
+    assert_eq!(top.observe(&pending).unwrap(), Some(old.clone()));
+    // Plain rename moves the old tree. Only the mounted callback installs
+    // the new public and makes the parked name an empty detached placeholder.
+    assert!(top.observe("current").unwrap().is_none());
     assert_eq!(
-        top.observe("current")
-            .unwrap()
-            .unwrap()
-            .link_target
-            .as_deref(),
-        Some(g1.as_str())
+        fs::fstat(&*old_directory.file).unwrap().st_ino,
+        old.file_id.0
     );
-    assert_eq!(
-        std::fs::read(temporary.path().join("current/new")).unwrap(),
-        b"new bytes"
-    );
+    assert_eq!(held.metadata().unwrap().ino(), member.file_id.0);
+    assert_eq!(old_directory.observe("member").unwrap(), Some(member));
     let mut bytes = Vec::new();
     held.read_to_end(&mut bytes).unwrap();
     assert_eq!(bytes, b"old bytes");
-    assert!(old_directory.metadata().unwrap().is_dir());
-    assert!(top.observe("pending").unwrap().is_none());
+}
+
+#[test]
+fn a_generation_selector_cannot_create_or_remove_a_native_entry() {
+    let temporary = tempfile::tempdir().unwrap();
+    let top = root(temporary.path()).directory(&[]).unwrap();
+    let target = format!(".weft-publish-generation-{}", uuid::Uuid::new_v4());
+    top.create(&target, EntryKind::Directory, None).unwrap();
+    assert!(matches!(
+        top.create("current", EntryKind::GenerationLink, Some(&target)),
+        Err(Error::Invalid(_))
+    ));
+    assert!(top.observe("current").unwrap().is_none());
+    top.create("cycle", EntryKind::CycleLink, Some("."))
+        .unwrap();
+    let cycle = top.observe("cycle").unwrap();
+    assert!(matches!(
+        top.remove("cycle", EntryKind::GenerationLink),
+        Err(Error::Invalid(_))
+    ));
+    assert_eq!(top.observe("cycle").unwrap(), cycle);
 }

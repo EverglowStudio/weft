@@ -328,6 +328,15 @@ async fn remote_alias_replacement_keeps_fixed_reader_and_old_native_snapshot() {
     let f = Fixture::new().await;
     let old = f.open(&f.first, wire::OpenMode::Read).await;
     let fixed = f.read(&old, OLD, f.first.native_incarnation).await;
+    let prototype = f
+        .mount
+        .inner
+        .catalog
+        .get(&f.session.mount_id, catalog::OccurrenceId::ROOT)
+        .await
+        .unwrap();
+    super::hold_native_files(&f.mount, &prototype);
+    assert!(f.mount.inner.items.lock().unwrap().len() > 5_077);
     f.remote(NEW).await;
     let (new, _) = f.replace(f.first.entry.occurrence_id).await;
     let still_old = f.mount.get(target(&f.session, &f.alias)).await.unwrap();

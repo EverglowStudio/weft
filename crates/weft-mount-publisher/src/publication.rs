@@ -1,6 +1,6 @@
 use crate::{
     Error, Result,
-    executor::{Executor, Forward},
+    executor::{Executor, Forward, is_generation_switch},
     planner::{desired_at, put_change},
     repository::Repository,
     verification::Check,
@@ -238,6 +238,11 @@ fn retiring_directory(stage: &StagedPublication) -> Option<OccurrenceId> {
 async fn rollback_before_install(executor: &Executor, operation: &str) -> Result<()> {
     let stage = executor.repository.staging(operation.to_owned()).await?;
     match stage.phase {
+        PublicationStagePhase::Materialized if is_generation_switch(&stage) => {
+            // First publication still needs to rename this actual temp. An
+            // older refresh must remove it before reissuing without an over.
+            executor.verify_entry(stage.temporary).await
+        }
         PublicationStagePhase::Materialized | PublicationStagePhase::Parked => {
             let reverted = executor.revert(stage).await?;
             executor.verify_unmaterialized(&reverted).await.map(|_| ())
@@ -285,6 +290,11 @@ async fn recover(
     after: OccurrenceId,
     reuse_reserved: bool,
 ) -> Result<Recovery> {
+    if is_generation_switch(&stage) {
+        // Generation headers own their desired state. The executor checks the
+        // physical stage before proceeding, including Installed park cleanup.
+        return Ok(Recovery::Ready(stage));
+    }
     if stage.phase == PublicationStagePhase::Applied {
         // Receipt may be durable even when its reply was lost. No syscall or
         // business mutation is repeated; publish verifies the real namespace.

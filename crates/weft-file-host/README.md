@@ -475,8 +475,16 @@ or the complete mounted graph contract.
 ## Native leases and callback drain
 
 GetRoot, Lookup and every `MutationResult.item` allocate a fresh `retain_id`.
-There are at most 4096 native tokens, plus the independent root pin and open
-handle leases. Parents, over-item, page and attribute snapshots have no token.
+The session records each exact token and counts references to its physical
+(occurrence, FileId, incarnation) identity. Only the identity is needed to
+authorize subsequent reads of that incarnation's catalog history. A lookup does
+not open a file, retain a second copy of its catalog row, or consume a directory
+callback slot. Native references last through successful FSKit reclaim or real
+detach; they are not a cache that the host can evict. Counts for directories
+also keep their original activation available for old handles. The independent
+catalog lease budget is one root, 128 open file handles, and 64 concurrent
+directory callbacks. Parents, over-item, page (including both dot entries), and
+attribute snapshots have no token.
 An Applied callback's optional entry shares the mutation-item token when they
 name the same occurrence, FileId and incarnation. Mount publisher reproject retirement can return the new installed
 entry while the actual callback removes the old temporary inode; that separate
@@ -488,13 +496,27 @@ Reclaim carries `{ target: ItemRequest, retain_id }` and removes only that exact
 session/occurrence/FileId/incarnation lease. A delayed old reclaim cannot delete a later
 lookup's lease. Duplicate absent tokens in the current live session are harmless;
 cross-session or mismatched live-token targets fail. Reclaim runs directly in
-the resource registry, remains available while ordinary admission is closed,
+the resource registry, wakes retirement when the last physical directory reference
+is released, remains available while ordinary admission is closed,
 and uses the independent completion connection. It never waits for SQL or the
 ordinary snapshot gate. A stores the original token on each native object and
 owns a bounded queue for surplus tokens when Swift reuses an FSItem. C invokes
 owned release draining outside its lock after ordinary native blocks, and A
 joins it after publisher delivery before Complete. Delivery errors follow the
 same cleanup path; no native block is replied twice.
+
+To identify a native resource rejection, query the extension's unified log:
+`/usr/bin/log show --last 10m --style compact --predicate 'subsystem == "studio.everglow.weft.fskit" AND category == "MountResource"'`.
+Records contain only a source, errno and two counts. For
+`bridge_retain_reserve`/`bridge_retain_track`, the counts are received but
+unadopted tokens and outstanding reservations; OS-owned vnodes are excluded.
+`bridge_directory_callbacks` and `swift_callbacks` report use and limit.
+The host's JSON-lines target `weft::mount_resource` records only
+`fields.source`, `code`, `a`, and `b`: e.g. `host_operations`,
+`host_begin_directory`, `host_page_target`, `host_page_dots`,
+`host_page_catalog`, `host_page_attributes`, or `host_page_convert`.
+A cookie error, including framework code 4506, is distinct from a missing
+host lease or a busy resource. These are failure counts, not traversal counts.
 
 Begin reserves a reply ID, full public session, mount publisher ticket and exact actual
 callback before invoking mount publisher. Its owned tracker first takes a private callback

@@ -10,6 +10,9 @@ use weft_mount_catalog::{
     PublicationChange, PublicationStagePhase, StagedPublication,
 };
 
+mod generation;
+pub(crate) use generation::is_generation_switch;
+
 #[derive(Clone)]
 enum Call {
     Create {
@@ -218,6 +221,12 @@ impl Executor {
         let operation = stage.publication.intent.operation_id.clone();
         if stage.publication.superseded.is_some() {
             return Err(Error::ReconciliationRequired);
+        }
+        if is_generation_switch(&stage) {
+            return self
+                .publish_generation_stage(stage)
+                .await
+                .map(|stage| Forward::Advanced(Box::new(stage)));
         }
         if stage.phase == PublicationStagePhase::Applied {
             return Ok(match self.verify_applied(&stage).await? {
@@ -741,6 +750,9 @@ impl Executor {
 
     pub(crate) async fn verify_installed(&self, stage: &StagedPublication) -> Result<()> {
         require_phase(stage, PublicationStagePhase::Installed)?;
+        if is_generation_switch(stage) {
+            return self.verify_parked_generation(stage).await.map(|_| ());
+        }
         if stage.publication.receipt.is_some() {
             return Err(Error::ReconciliationRequired);
         }

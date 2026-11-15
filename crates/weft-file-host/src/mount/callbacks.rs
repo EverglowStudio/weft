@@ -500,9 +500,11 @@ impl Inner {
         // The publication receipt can name a different inode: reproject retire
         // returns the new installed entry while the actual remove targets old.
         // Bind the native result to the exact issued operands, never FileId alone.
-        let candidates = std::iter::once(&result.staging.temporary)
-            .chain(result.staging.old_temporary.iter())
-            .chain(result.staging.source.iter());
+        let refresh_source = generation_refresh_source(actual, &result)?;
+        let candidates =
+            std::iter::once(refresh_source.as_ref().unwrap_or(&result.staging.temporary))
+                .chain(result.staging.old_temporary.iter())
+                .chain(result.staging.source.iter());
         let mut identity = None;
         for candidate in candidates {
             let matches = match actual {
@@ -583,18 +585,44 @@ impl Inner {
                     .ok_or(Error::Conflict)
             })
             .transpose()?;
-        let exact = self
+        // An already-applied v8 rename (temp -> old/public) can still be
+        // replayed. Its actual overItem is the deleted old directory.
+        if let Some((occurrence, incarnation)) = over
+            && matches!(&result.staging.publication.intent.change, catalog::PublicationChange::Put { desired, .. }
+                if desired.kind == catalog::EntryKind::GenerationLink)
+        {
+            let removed = self
+                .catalog
+                .attributes_native(
+                    &self.options.catalog.mount_id,
+                    catalog::OccurrenceId(occurrence),
+                    incarnation,
+                )
+                .await?;
+            if removed.entry.present || removed.attributes.link_count != 0 {
+                return Err(Error::Conflict);
+            }
+        }
+        let observed = self
             .catalog
             .attributes_native(
                 &self.options.catalog.mount_id,
                 identity.occurrence_id,
                 identity.native_incarnation,
             )
-            .await?
-            .entry;
+            .await?;
+        let exact = observed.entry;
         if exact.file_id != identity.file_id
             || exact.native_incarnation != identity.native_incarnation
             || exact.canonical_item_id != identity.canonical_item_id
+        {
+            return Err(Error::Conflict);
+        }
+        if refresh_source.is_some()
+            && (exact.parent != result.staging.temporary.parent
+                || exact.name != result.staging.temporary.name
+                || exact.present != matches!(actual, wire::ActualCallback::Rename { .. })
+                || observed.attributes.link_count != u64::from(exact.present))
         {
             return Err(Error::Conflict);
         }
@@ -641,6 +669,102 @@ impl Inner {
             }),
         })
     }
+}
+
+// A refresh renames old/public to an absent private name, then removes that
+// old subject. The receipt belongs to the distinct new/public. A pre-upgrade
+// temp has its own earlier removal, with no publication receipt.
+fn generation_refresh_source(
+    actual: &wire::ActualCallback,
+    result: &catalog::PublicationCallbackResult,
+) -> Result<Option<catalog::Entry>> {
+    let stage = &result.staging;
+    let catalog::PublicationChange::Put {
+        expected: None,
+        desired,
+        replace: Some(stamp),
+    } = &stage.publication.intent.change
+    else {
+        return Ok(None);
+    };
+    if desired.kind != catalog::EntryKind::GenerationLink {
+        return Ok(None);
+    }
+    let old = stage.destination.as_ref().ok_or(Error::Conflict)?;
+    let new = &stage.temporary;
+    if stage.source.is_some()
+        || stage.old_temporary.is_some()
+        || old.stamp() != *stamp
+        || old.kind != catalog::EntryKind::Directory
+        || new.kind != catalog::EntryKind::Directory
+        || old.file_id == new.file_id
+        || old.parent != desired.parent
+        || old.name != desired.name
+        || new.parent != desired.parent
+        || new.canonical_item_id != desired.canonical_item_id
+    {
+        return Err(Error::Conflict);
+    }
+    let mut subject = old.clone();
+    match (stage.phase, actual) {
+        (catalog::PublicationStagePhase::Reserved, wire::ActualCallback::Remove { .. }) => {
+            let removed = result.entry.as_ref().ok_or(Error::Conflict)?;
+            if result.receipt.is_some()
+                || removed.present
+                || removed.kind != catalog::EntryKind::Directory
+                || removed.parent != new.parent
+                || removed.name != new.name
+                || removed.canonical_item_id != new.canonical_item_id
+                || removed.file_id == new.file_id
+                || removed.file_id == old.file_id
+            {
+                return Err(Error::Conflict);
+            }
+            return Ok(Some(removed.clone()));
+        }
+        (
+            catalog::PublicationStagePhase::Installed,
+            wire::ActualCallback::Rename {
+                destination_parent,
+                destination_name,
+                over_file_id,
+                over_native_incarnation,
+                ..
+            },
+        ) => {
+            if *destination_parent != new.parent.0
+                || *destination_name != new.name
+                || over_file_id.is_some()
+                || over_native_incarnation.is_some()
+            {
+                return Err(Error::Conflict);
+            }
+        }
+        (catalog::PublicationStagePhase::Applied, wire::ActualCallback::Remove { .. }) => {
+            subject.parent = new.parent;
+            subject.name.clone_from(&new.name);
+        }
+        _ => return Ok(None),
+    }
+    let installed = result.entry.as_ref().ok_or(Error::Conflict)?;
+    let receipt = result.receipt.as_ref().ok_or(Error::Conflict)?;
+    if receipt.operation_id != stage.publication.intent.operation_id
+        || Some(receipt) != stage.publication.receipt.as_ref()
+        || receipt.occurrence_id != new.occurrence_id
+        || receipt.file_id != new.file_id
+        || receipt.native_incarnation != new.native_incarnation
+        || installed.occurrence_id != receipt.occurrence_id
+        || installed.file_id != receipt.file_id
+        || installed.native_incarnation != receipt.native_incarnation
+        || installed.revision != receipt.catalog_revision
+        || installed.canonical_item_id != new.canonical_item_id
+        || installed.parent != desired.parent
+        || installed.name != desired.name
+        || !installed.present
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(Some(subject))
 }
 
 pub(super) fn ticket_in(value: &wire::CallbackTicket) -> publisher::CallbackTicket {

@@ -6,6 +6,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 
 struct Admission {
+    contents: OccurrenceId,
     binding: DerivedBinding,
     directory: DerivedDirectory,
     activation: String,
@@ -35,12 +36,13 @@ async fn admit(
             Some(activation) => activation.to_owned(),
             None => crate::generation::directory_generation(&tx, mount, parent).await?,
         };
-        let DirectorySource::Derived { binding, directory } = source(&tx, mount, parent).await?
-        else {
+        let (contents, source) = view(&tx, mount, parent, lease).await?;
+        let DirectorySource::Derived { binding, directory } = source else {
             return Err(CatalogError::Conflict);
         };
-        graph::ancestors(&tx, mount, parent).await?;
+        graph::ancestors(&tx, mount, contents).await?;
         Ok(Admission {
+            contents,
             binding,
             directory,
             activation,
@@ -68,27 +70,16 @@ impl CatalogStore {
         mount: &str,
         parent: OccurrenceId,
         name: &str,
+        lease: Option<&str>,
     ) -> CatalogResult<Entry> {
         let namespace = self
             .derived_namespace
             .as_ref()
             .ok_or(CatalogError::Unsupported)?;
-        let admission = admit(self, mount, parent, None).await?;
-        if name == "." || name == ".." {
-            let tx = self.begin().await?;
-            let result = async {
-                retained(&tx, mount, &admission).await?;
-                let row = sql::entry(&tx, mount, parent).await?;
-                sql::snapshot(&if name == "." {
-                    row
-                } else {
-                    sql::entry(&tx, mount, OccurrenceId(row.parent as u64)).await?
-                })
-            }
-            .await;
-            return sql::finish(tx, result).await;
-        }
+        let admission = admit(self, mount, parent, lease).await?;
         let name = names::component(name)?;
+        let public_parent = parent;
+        let parent = admission.contents;
         if names::reserved(&name) {
             return Err(CatalogError::NotFound);
         }
@@ -107,7 +98,8 @@ impl CatalogStore {
             sql::snapshot(&row).map(Some)
         }
         .await;
-        if let Some(entry) = sql::finish(tx, result).await? {
+        if let Some(mut entry) = sql::finish(tx, result).await? {
+            entry.parent = public_parent;
             return Ok(entry);
         }
         // No catalog transaction or Owner closure is held across product reads.
@@ -134,7 +126,9 @@ impl CatalogStore {
             .await
         }
         .await;
-        sql::finish(tx, result).await
+        let mut entry = sql::finish(tx, result).await?;
+        entry.parent = public_parent;
+        Ok(entry)
     }
 
     pub(crate) async fn page_derived(
@@ -154,6 +148,7 @@ impl CatalogStore {
             .as_ref()
             .ok_or(CatalogError::Unsupported)?;
         let admission = admit(self, mount, parent, lease).await?;
+        let public_parent = parent;
         let product_after = if after.is_empty() {
             String::new()
         } else {
@@ -204,7 +199,8 @@ impl CatalogStore {
         let tx = self.begin().await?;
         let result = async {
             retained(&tx, mount, &admission).await?;
-            let entries = realize::members(
+            let parent = admission.contents;
+            let mut entries = realize::members(
                 &tx,
                 mount,
                 &admission.binding.generation_id,
@@ -221,7 +217,7 @@ impl CatalogStore {
             let through = encode_bounded(
                 &Cursor {
                     mount: mount.into(),
-                    parent,
+                    parent: public_parent,
                     generation: admission.binding.generation_id,
                     activation: admission.activation,
                     retention: admission.binding.input.retention_id,
@@ -230,6 +226,9 @@ impl CatalogStore {
                 },
                 crate::MAX_DERIVED_CATALOG_CURSOR_BYTES,
             )?;
+            for entry in &mut entries {
+                entry.parent = public_parent;
+            }
             Ok(DirectoryPage {
                 entries,
                 through,
