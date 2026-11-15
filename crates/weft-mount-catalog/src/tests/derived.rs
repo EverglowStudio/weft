@@ -11,6 +11,7 @@ use std::sync::{
 };
 
 mod attribute_page;
+mod member_page;
 
 struct Files {
     store: Arc<Store>,

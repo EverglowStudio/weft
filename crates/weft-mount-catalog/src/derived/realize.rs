@@ -4,6 +4,7 @@ use crate::{
     DerivedEntry, DerivedTarget, Entry, EntryKind, catalog,
     entities::{derived_identity, incarnation, native_mount},
 };
+use std::collections::HashMap;
 
 pub(super) async fn root(
     tx: &DatabaseTransaction,
@@ -67,6 +68,109 @@ async fn identity_id(
     Ok(file_id)
 }
 
+fn encoded_identity(value: &DerivedEntry, root: bool) -> CatalogResult<String> {
+    if value.identity.is_empty()
+        || value.identity.len() > crate::MAX_DERIVED_KEY_BYTES
+        || names::component(&value.name)? != value.name
+        || (!root && names::reserved(&value.name))
+    {
+        return Err(CatalogError::Invalid);
+    }
+    encode_bounded(&value.identity, MAX_KEY_RECORD_BYTES)
+}
+
+fn identity_hash(value: &DerivedEntry) -> String {
+    blake3::hash(&value.identity).to_hex().to_string()
+}
+
+fn member_nodes(
+    mount: &str,
+    generation_id: &str,
+    parent: OccurrenceId,
+) -> CatalogResult<sea_orm::Select<derived_node::Entity>> {
+    Ok(derived_node::Entity::find()
+        .filter(derived_node::Column::MountId.eq(mount))
+        .filter(derived_node::Column::GenerationId.eq(generation_id))
+        .filter(derived_node::Column::Parent.eq(sql::number(parent.0)?)))
+}
+
+fn existing_member(
+    value: &DerivedEntry,
+    identity: &str,
+    old: &derived_node::Model,
+    row: &entry::Model,
+) -> CatalogResult<Entry> {
+    let entry = sql::snapshot(row)?;
+    let same_target = match &value.target {
+        DerivedTarget::Directory(key) => {
+            entry.kind == EntryKind::Directory
+                && old.directory.as_deref()
+                    == Some(encode_bounded(key, MAX_KEY_RECORD_BYTES)?.as_str())
+        }
+        DerivedTarget::File {
+            canonical_item_id,
+            file,
+        } => {
+            entry.kind == EntryKind::File
+                && entry.canonical_item_id == *canonical_item_id
+                && entry.file.as_ref() == Some(file)
+        }
+    };
+    if old.identity != identity || entry.name != value.name || !same_target || !entry.present {
+        return Err(CatalogError::Conflict);
+    }
+    Ok(entry)
+}
+
+/// Fetch materialized members of one bounded product page under its catalog transaction.
+pub(super) async fn members(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    generation_id: &str,
+    parent: OccurrenceId,
+    values: &[DerivedEntry],
+) -> CatalogResult<Vec<Entry>> {
+    if values.is_empty() {
+        return Ok(Vec::new());
+    }
+    let hashes: Vec<_> = values.iter().map(identity_hash).collect();
+    let nodes = member_nodes(mount, generation_id, parent)?
+        .filter(derived_node::Column::IdentityHash.is_in(hashes.iter()))
+        .all(tx)
+        .await?;
+    let rows: HashMap<_, _> = if nodes.is_empty() {
+        HashMap::new()
+    } else {
+        entry::Entity::find()
+            .filter(entry::Column::MountId.eq(mount))
+            .filter(entry::Column::OccurrenceId.is_in(nodes.iter().map(|node| node.occurrence_id)))
+            .all(tx)
+            .await?
+            .into_iter()
+            .map(|row| (row.occurrence_id, row))
+            .collect()
+    };
+    let by_hash: HashMap<_, _> = nodes
+        .iter()
+        .map(|node| (node.identity_hash.as_str(), node))
+        .collect();
+    let mut entries = Vec::with_capacity(values.len());
+    // Validate and allocate in product order to preserve the first member error.
+    for (value, hash) in values.iter().zip(hashes) {
+        let entry = if let Some(old) = by_hash.get(hash.as_str()) {
+            let identity = encoded_identity(value, false)?;
+            let id = sql::number(old.occurrence_id as u64)?;
+            let row = rows.get(&id).ok_or(CatalogError::NotFound)?;
+            existing_member(value, &identity, old, row)?
+        } else {
+            // Recheck misses: a preceding member may have allocated this hash.
+            member(tx, mount, generation_id, parent, value, false).await?
+        };
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
 pub(super) async fn member(
     tx: &DatabaseTransaction,
     mount: &str,
@@ -75,44 +179,15 @@ pub(super) async fn member(
     value: &DerivedEntry,
     root: bool,
 ) -> CatalogResult<Entry> {
-    if value.identity.is_empty()
-        || value.identity.len() > crate::MAX_DERIVED_KEY_BYTES
-        || names::component(&value.name)? != value.name
-        || (!root && names::reserved(&value.name))
-    {
-        return Err(CatalogError::Invalid);
-    }
-    let identity = encode_bounded(&value.identity, MAX_KEY_RECORD_BYTES)?;
-    let identity_hash = blake3::hash(&value.identity).to_hex().to_string();
-    if let Some(old) = derived_node::Entity::find()
-        .filter(derived_node::Column::MountId.eq(mount))
-        .filter(derived_node::Column::GenerationId.eq(generation_id))
-        .filter(derived_node::Column::Parent.eq(sql::number(parent.0)?))
+    let identity = encoded_identity(value, root)?;
+    let identity_hash = identity_hash(value);
+    if let Some(old) = member_nodes(mount, generation_id, parent)?
         .filter(derived_node::Column::IdentityHash.eq(&identity_hash))
         .one(tx)
         .await?
     {
-        let entry =
-            sql::snapshot(&sql::entry(tx, mount, OccurrenceId(old.occurrence_id as u64)).await?)?;
-        let same_target = match &value.target {
-            DerivedTarget::Directory(key) => {
-                entry.kind == EntryKind::Directory
-                    && old.directory.as_deref()
-                        == Some(encode_bounded(key, MAX_KEY_RECORD_BYTES)?.as_str())
-            }
-            DerivedTarget::File {
-                canonical_item_id,
-                file,
-            } => {
-                entry.kind == EntryKind::File
-                    && entry.canonical_item_id == *canonical_item_id
-                    && entry.file.as_ref() == Some(file)
-            }
-        };
-        if old.identity != identity || entry.name != value.name || !same_target || !entry.present {
-            return Err(CatalogError::Conflict);
-        }
-        return Ok(entry);
+        let row = sql::entry(tx, mount, OccurrenceId(old.occurrence_id as u64)).await?;
+        return existing_member(value, &identity, &old, &row);
     }
     if sql::named(tx, mount, parent, &value.name).await?.is_some() {
         return Err(CatalogError::Conflict);

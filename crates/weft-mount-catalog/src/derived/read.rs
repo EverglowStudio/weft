@@ -204,20 +204,14 @@ impl CatalogStore {
         let tx = self.begin().await?;
         let result = async {
             retained(&tx, mount, &admission).await?;
-            let mut entries = Vec::with_capacity(page.entries.len());
-            for entry in &page.entries {
-                entries.push(
-                    realize::member(
-                        &tx,
-                        mount,
-                        &admission.binding.generation_id,
-                        parent,
-                        entry,
-                        false,
-                    )
-                    .await?,
-                );
-            }
+            let entries = realize::members(
+                &tx,
+                mount,
+                &admission.binding.generation_id,
+                parent,
+                &page.entries,
+            )
+            .await?;
             entry::Entity::update_many()
                 .col_expr(entry::Column::Observed, Expr::val(true))
                 .filter(entry::Column::MountId.eq(mount))
