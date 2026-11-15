@@ -838,3 +838,444 @@ async fn two_reply_ids_share_the_step_without_holding_data_gate_across_native_co
     assert!(f.host.close().await.is_err());
     assert!(f.host.close().await.is_err());
 }
+
+fn assert_db_failure_pool_timeout_record(directory: &std::path::Path, source: [&str; 4]) -> String {
+    let output = std::fs::read_to_string(directory.join(weft_host_logging::ACTIVE_FILE)).unwrap();
+    assert!(output.ends_with('\n'));
+    let lines: Vec<_> = output.split_inclusive('\n').collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "one source row, no successful or replay rows"
+    );
+    assert!(lines[0].len() <= weft_host_logging::MAX_RECORD_BYTES);
+    let record: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(record.as_object().unwrap().len(), 4);
+    assert!(record["timestamp_ms"].as_u64().is_some());
+    assert_eq!(record["level"], "WARN");
+    assert_eq!(record["target"], "weft::db_failure");
+    let fields = record["fields"].as_object().unwrap();
+    assert_eq!(
+        fields.len(),
+        6,
+        "exact anonymous schema; no SQLite code for pool timeout"
+    );
+    for (key, expected) in ["entry", "op", "pool", "scope"].into_iter().zip(source) {
+        assert_eq!(fields[key], expected);
+    }
+    assert_eq!(fields["db_category"], "pool_timeout");
+    assert!(fields["elapsed_us"].as_u64().is_some());
+    output
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn db_failure_native_pool_timeout_is_single_and_keeps_fatal() {
+    use std::time::Duration;
+    use weft_host_logging::{Counts, Logging};
+    use weft_storage::{DatabaseCategory, DatabaseError};
+
+    const WAIT: Duration = Duration::from_secs(15);
+    let logs = tempfile::tempdir().unwrap();
+    let logging = Logging::open(logs.path(), "off,weft::db_failure=warn").unwrap();
+    let dispatch = logging.dispatch();
+    // All owned tasks run on this test's current-thread runtime.
+    let _default = tracing::dispatcher::set_default(&dispatch);
+    let f = Fixture::new().await;
+    let request = target(&f.session, &f.first);
+    let healthy = f.mount.get(request.clone()).await.unwrap();
+    assert_eq!(healthy.entry.identity(), f.first.entry.identity());
+    assert_eq!(healthy.native_incarnation, f.first.native_incarnation);
+    let mut missing = request.clone();
+    missing.native_incarnation = i64::MAX as u64;
+    assert!(matches!(
+        f.mount.get(missing).await,
+        Err(wire::MountError::Failure {
+            code: wire::FailureCode::NotFound,
+            ..
+        })
+    ));
+    let inner = &f.mount.inner;
+    assert!(inner.failure.borrow().is_none());
+    let pool = inner.store.connection().get_sqlite_connection_pool();
+    assert_eq!(pool.options().get_max_connections(), 1);
+    assert_eq!(pool.options().get_acquire_timeout(), Duration::from_secs(5));
+    let held = tokio::time::timeout(WAIT, pool.acquire())
+        .await
+        .unwrap()
+        .unwrap();
+    let error = tokio::time::timeout(WAIT, f.mount.get(request.clone()))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(
+        &error,
+        wire::MountError::Failure {
+            code: wire::FailureCode::Io,
+            ..
+        }
+    ));
+    let crate::Error::Catalog(catalog::CatalogError::Database(cause)) =
+        inner.failure.borrow().clone().unwrap()
+    else {
+        panic!("the original direct Catalog failure must remain fatal");
+    };
+    let safe = DatabaseError::from(cause.as_ref().clone());
+    assert_eq!(safe.category(), DatabaseCategory::PoolTimeout);
+    assert!(safe.code().is_none());
+    assert_eq!(
+        error,
+        crate::mount::snapshot::error(crate::Error::Catalog(catalog::CatalogError::Database(
+            cause.clone()
+        )))
+    );
+    let Some(crate::Error::Catalog(catalog::CatalogError::Database(host_cause))) =
+        inner.host_failure.borrow().clone()
+    else {
+        panic!("host and mount must retain the same failure");
+    };
+    assert!(Arc::ptr_eq(&cause, &host_cause));
+    assert!(inner.admission.lock().unwrap().closing);
+    assert!(matches!(
+        f.mount.get(request).await,
+        Err(wire::MountError::Failure {
+            code: wire::FailureCode::Closed,
+            ..
+        })
+    ));
+    drop(held);
+    assert!(
+        tokio::time::timeout(WAIT, f.mount.detach(f.session.clone()))
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert!(
+        tokio::time::timeout(WAIT, f.host.close())
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(logging.close().await.unwrap(), Counts::default());
+    assert_db_failure_pool_timeout_record(
+        logs.path(),
+        ["native", "get", "platform", "native_work"],
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn db_failure_callback_delivery_precedes_complete_and_survives_observer_drop() {
+    use std::{sync::atomic::Ordering, time::Duration};
+    use tokio::sync::oneshot;
+    use weft_host_logging::{ACTIVE_FILE, Counts, Logging};
+    use weft_mount_publisher as publisher;
+    use weft_storage::{
+        DatabaseCategory, DatabaseError,
+        sea_orm::{DbErr, RuntimeErr},
+    };
+
+    const WAIT: Duration = Duration::from_secs(15);
+    const PRIVATE: &str = "SELECT private_name FROM /s13-private-path?item_id=private-id";
+    let logs = tempfile::tempdir().unwrap();
+    let logging = Logging::open(logs.path(), "off,weft::db_failure=warn").unwrap();
+    let dispatch = logging.dispatch();
+    let _default = tracing::dispatcher::set_default(&dispatch);
+    let f = Fixture::new().await;
+    f.remote(NEW).await;
+    let inner = &f.mount.inner;
+    let old = inner
+        .catalog
+        .get(
+            &f.session.mount_id,
+            catalog::OccurrenceId(f.first.entry.occurrence_id),
+        )
+        .await
+        .unwrap();
+    let desired = inner
+        .catalog
+        .desired(
+            &f.session.mount_id,
+            old.parent,
+            old.entry_id.as_ref().unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let state = inner
+        .store
+        .item_state(&inner.options.catalog.space)
+        .await
+        .unwrap();
+    let plan = catalog::PublicationIntent {
+        mount_id: f.session.mount_id.clone(),
+        operation_id: id(),
+        cursor: catalog::CatalogCursor {
+            epoch: state.epoch,
+            through: state.change_head,
+        },
+        change: catalog::PublicationChange::Put {
+            expected: Some(old.stamp()),
+            desired,
+            replace: None,
+        },
+    };
+    let stage = inner.catalog.prepare_staged(&plan).await.unwrap();
+    let mut begin = super::request(&f.session.mount_id, 1);
+    begin.session = f.session.clone();
+    begin.ticket.operation_id = plan.operation_id;
+    begin.actual = wire::ActualCallback::Create {
+        parent: stage.temporary.parent.0,
+        name: stage.temporary.name,
+        kind: wire::EntryKind::File,
+        link_target: None,
+    };
+    let (slot, receive) = inner
+        .callbacks
+        .register(begin.clone(), &inner.publisher)
+        .unwrap();
+    let mut delivered = slot.delivery.subscribe();
+    let (prepared, ready) = oneshot::channel();
+    let (resume, resume_delivery) = oneshot::channel();
+    let worker = inner.clone();
+    let completing = slot.clone();
+    inner.callbacks.tasks.spawn(async move {
+        let file_use = worker.acquire_writeback_use().await.unwrap();
+        let _turn = worker.callbacks.turn.lock().await;
+        let order = worker.snapshots.clone().lock_owned().await;
+        let sql = worker
+            .catalog
+            .publication_callback(
+                &completing.begin.session.mount_id,
+                &completing.begin.ticket.operation_id,
+                &super::super::actual_in(&completing.begin.actual),
+            )
+            .await
+            .unwrap();
+        // Pause only after real successful SQL, before the production DTO conversion.
+        prepared.send(Arc::downgrade(&file_use)).unwrap();
+        resume_delivery.await.unwrap();
+        let replied = worker
+            .reply_callback(
+                completing.clone(),
+                receive.unwrap(),
+                order,
+                Ok(sql),
+                file_use.clone(),
+            )
+            .await;
+        let result = completing.completion_result(replied);
+        if let Err(error) = &result {
+            worker.retain_if_fatal(error);
+        }
+        completing.done.send_replace(Some(result));
+        completing.drained.store(true, Ordering::Release);
+    });
+    let retained = tokio::time::timeout(WAIT, ready).await.unwrap().unwrap();
+    let pool = inner.store.connection().get_sqlite_connection_pool();
+    assert_eq!(pool.options().get_max_connections(), 1);
+    assert_eq!(pool.options().get_acquire_timeout(), Duration::from_secs(5));
+    let held = tokio::time::timeout(WAIT, pool.acquire())
+        .await
+        .unwrap()
+        .unwrap();
+    resume.send(()).unwrap();
+    tokio::time::timeout(WAIT, async {
+        while delivered.borrow_and_update().is_none() {
+            delivered.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let dto = slot.delivery.borrow().clone().unwrap();
+    assert!(matches!(
+        &dto,
+        wire::CallbackDelivery::Failed {
+            error: wire::MountError::Failure {
+                code: wire::FailureCode::Io,
+                ..
+            }
+        }
+    ));
+    assert!(
+        inner.failure.borrow().is_none(),
+        "conversion fatal still waits for Complete"
+    );
+    assert!(!inner.admission.lock().unwrap().closing);
+    assert!(slot.done.borrow().is_none());
+    assert!(!slot.drained.load(Ordering::Acquire));
+    assert!(slot.reply.lock().unwrap().outcome.is_none());
+    assert!(inner.snapshots.try_lock().is_ok());
+    assert!(inner.callbacks.turn.try_lock().is_err());
+    assert!(retained.upgrade().is_some());
+    drop(delivered);
+    let (same, repeated_receive) = inner
+        .callbacks
+        .register(begin.clone(), &inner.publisher)
+        .unwrap();
+    assert!(Arc::ptr_eq(&same, &slot));
+    assert!(repeated_receive.is_none());
+    assert_eq!(same.delivery.borrow().clone(), Some(dto.clone()));
+
+    // A Publisher error skips conversion entirely. Queue this negative branch
+    // behind the real failing delivery, using the same reply/turn/Complete composition.
+    let mut negative = begin.clone();
+    negative.reply_id = id();
+    let (negative_slot, negative_receive) = inner
+        .callbacks
+        .register(negative.clone(), &inner.publisher)
+        .unwrap();
+    let mut negative_delivered = negative_slot.delivery.subscribe();
+    let private_cause = Arc::new(DbErr::Query(RuntimeErr::Internal(PRIVATE.into())));
+    let publisher_error =
+        publisher::Error::Catalog(catalog::CatalogError::Database(private_cause.clone()));
+    let worker = inner.clone();
+    let completing = negative_slot.clone();
+    inner.callbacks.tasks.spawn(async move {
+        let file_use = worker.acquire_writeback_use().await.unwrap();
+        let _turn = worker.callbacks.turn.lock().await;
+        let order = worker.snapshots.clone().lock_owned().await;
+        let replied = worker
+            .reply_callback(
+                completing.clone(),
+                negative_receive.unwrap(),
+                order,
+                Err(publisher_error.clone()),
+                file_use.clone(),
+            )
+            .await;
+        let result = completing.completion_result(match replied {
+            Ok(()) => Err(publisher_error),
+            Err(cleanup) => Err(publisher::Error::Cleanup {
+                cause: Arc::new(publisher_error),
+                cleanup: Arc::new(cleanup),
+            }),
+        });
+        if let Err(error) = &result {
+            worker.retain_if_fatal(error);
+        }
+        completing.done.send_replace(Some(result));
+        completing.drained.store(true, Ordering::Release);
+    });
+    let mut draining = Box::pin(inner.callbacks.drain());
+    assert!(futures::poll!(&mut draining).is_pending());
+    assert!(slot.done.borrow().is_none());
+    assert!(!slot.drained.load(Ordering::Acquire));
+    assert!(retained.upgrade().is_some());
+    // Only this test logger drains here. Production submits the event without
+    // flushing, and native Complete has not been signalled by any observer.
+    assert_eq!(logging.close().await.unwrap(), Counts::default());
+    let before_complete = assert_db_failure_pool_timeout_record(
+        logs.path(),
+        [
+            "native_callback",
+            "callback_delivery",
+            "platform",
+            "delivery_work",
+        ],
+    );
+    assert!(!before_complete.contains(PRIVATE));
+    assert!(inner.failure.borrow().is_none());
+    assert!(slot.reply.lock().unwrap().outcome.is_none());
+    assert!(inner.snapshots.try_lock().is_ok());
+    assert!(inner.callbacks.turn.try_lock().is_err());
+    assert!(retained.upgrade().is_some());
+    drop(held);
+    let complete = wire::CompleteCallbackRequest {
+        begin: begin.clone(),
+        outcome: wire::NativeReplyOutcome::Replied,
+    };
+    assert!(matches!(
+        tokio::time::timeout(WAIT, inner.complete_callback(complete.clone()))
+            .await
+            .unwrap(),
+        Err(crate::Error::Publisher(publisher::Error::ReplyLost))
+    ));
+    assert!(slot.drained.load(Ordering::Acquire));
+    assert!(
+        retained.upgrade().is_none(),
+        "the original owned FileUse really ended"
+    );
+    let crate::Error::Catalog(catalog::CatalogError::Database(cause)) =
+        inner.failure.borrow().clone().unwrap()
+    else {
+        panic!("Complete must retain the original direct conversion error");
+    };
+    let safe = DatabaseError::from(cause.as_ref().clone());
+    assert_eq!(safe.category(), DatabaseCategory::PoolTimeout);
+    assert!(safe.code().is_none());
+    assert_eq!(
+        dto,
+        wire::CallbackDelivery::Failed {
+            error: crate::mount::snapshot::error(crate::Error::Catalog(
+                catalog::CatalogError::Database(cause.clone())
+            )),
+        }
+    );
+    assert!(inner.admission.lock().unwrap().closing);
+    tokio::time::timeout(WAIT, async {
+        while negative_delivered.borrow_and_update().is_none() {
+            negative_delivered.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        &*negative_slot.delivery.borrow(),
+        Some(wire::CallbackDelivery::Failed { .. })
+    ));
+    assert!(negative_slot.done.borrow().is_none());
+    assert!(!negative_slot.drained.load(Ordering::Acquire));
+    assert!(futures::poll!(&mut draining).is_pending());
+    let Err(crate::Error::Publisher(publisher::Error::Catalog(catalog::CatalogError::Database(
+        returned,
+    )))) = tokio::time::timeout(
+        WAIT,
+        inner.complete_callback(wire::CompleteCallbackRequest {
+            begin: negative,
+            outcome: wire::NativeReplyOutcome::Replied,
+        }),
+    )
+    .await
+    .unwrap()
+    else {
+        panic!("the incoming Publisher error must continue unchanged");
+    };
+    assert!(Arc::ptr_eq(&private_cause, &returned));
+    tokio::time::timeout(WAIT, &mut draining).await.unwrap();
+    assert!(negative_slot.drained.load(Ordering::Acquire));
+    assert!(inner.callbacks.turn.try_lock().is_ok());
+    let (same, repeated_receive) = inner.callbacks.register(begin, &inner.publisher).unwrap();
+    assert!(Arc::ptr_eq(&same, &slot));
+    assert!(repeated_receive.is_none());
+    assert_eq!(same.delivery.borrow().clone(), Some(dto));
+    assert!(matches!(
+        inner.complete_callback(complete).await,
+        Err(crate::Error::Publisher(publisher::Error::ReplyLost))
+    ));
+    let Some(crate::Error::Catalog(catalog::CatalogError::Database(still_first))) =
+        inner.failure.borrow().clone()
+    else {
+        panic!("the first direct conversion failure must remain sticky");
+    };
+    assert!(Arc::ptr_eq(&cause, &still_first));
+    assert!(
+        tokio::time::timeout(WAIT, f.mount.detach(f.session.clone()))
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert!(
+        tokio::time::timeout(WAIT, f.host.close())
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(
+        logging.counts(),
+        Counts::default(),
+        "no attempted duplicate after the test logger closed"
+    );
+    assert_eq!(
+        std::fs::read_to_string(logs.path().join(ACTIVE_FILE)).unwrap(),
+        before_complete
+    );
+}

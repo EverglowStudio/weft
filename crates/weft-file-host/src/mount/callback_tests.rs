@@ -115,6 +115,132 @@ fn request(mount: &str, step: u64) -> wire::BeginCallbackRequest {
     }
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn db_failure_publisher_pool_timeout_is_owner_once() {
+    use serde_json::{Value, json};
+    use weft_host_logging::{ACTIVE_FILE, Counts, Logging, MAX_RECORD_BYTES};
+    use weft_storage::{
+        DatabaseCategory, DatabaseError,
+        sea_orm::{ConnAcquireErr, DbErr},
+    };
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let directory = tempfile::tempdir().unwrap();
+        let logging = Logging::open(directory.path(), "off,weft::db_failure=warn").unwrap();
+        // Keep the thread-local dispatcher across awaits so the current-thread
+        // runtime's owned publisher and Owner tasks use the same capture.
+        let guard = tracing::dispatcher::set_default(&logging.dispatch());
+        let (_temporary, host, mount) = host().await;
+        let inner = &mount.inner;
+        let pool = inner
+            .owner
+            .storage(|store| {
+                Box::pin(async move { Ok(store.connection().get_sqlite_connection_pool().clone()) })
+            })
+            .await
+            .unwrap();
+        assert_eq!(pool.options().get_max_connections(), 1);
+        assert_eq!(pool.options().get_acquire_timeout(), Duration::from_secs(5));
+        let progress = inner.publisher.reconcile().unwrap().wait().await.unwrap();
+        assert!(
+            !progress.mounted,
+            "the real fixture has no attached filesystem"
+        );
+        assert_eq!(logging.close().await.unwrap(), Counts::default());
+        let output = directory.path().join(ACTIVE_FILE);
+        assert!(
+            std::fs::read(&output).unwrap().is_empty(),
+            "successful setup and reconcile emit no database failure"
+        );
+        drop(guard);
+        drop(logging);
+
+        let logging = Logging::open(directory.path(), "off,weft::db_failure=warn").unwrap();
+        let _guard = tracing::dispatcher::set_default(&logging.dispatch());
+        // Acquire outside Owner.storage: the actor must reach Catalog work,
+        // where the unchanged five-second pool acquire timeout actually fails.
+        let checkout = pool.acquire().await.unwrap();
+        let error = inner
+            .publisher
+            .reconcile()
+            .unwrap()
+            .wait()
+            .await
+            .unwrap_err();
+        let publisher::Error::Catalog(catalog::CatalogError::Database(cause)) = &error else {
+            panic!("reconcile must retain the typed Catalog database error");
+        };
+        assert!(matches!(
+            cause.as_ref(),
+            DbErr::ConnectionAcquire(ConnAcquireErr::Timeout)
+        ));
+        let diagnostic = DatabaseError::from(cause.as_ref().clone());
+        assert_eq!(diagnostic.category(), DatabaseCategory::PoolTimeout);
+        assert!(diagnostic.code().is_none());
+        let cause = cause.clone();
+        let propagated = Error::from(error);
+        assert!(matches!(
+            snapshot::error(propagated.clone()),
+            wire::MountError::Failure {
+                code: wire::FailureCode::Io,
+                ..
+            }
+        ));
+        for (entry, op, scope) in [
+            ("native", "get", "native_work"),
+            ("native_callback", "callback_delivery", "delivery_work"),
+            ("maintenance", "refresh_derived", "maintenance_work"),
+        ] {
+            super::super::database_failure(entry, op, scope, Duration::ZERO, &propagated);
+        }
+        drop(checkout);
+        // Releasing the connection does not erase the worker's sticky fatal.
+        // Repeated publisher/host close must propagate the same cause, not log it again.
+        for _ in 0..2 {
+            assert!(matches!(
+                inner.publisher.close().await,
+                Err(publisher::Error::Catalog(catalog::CatalogError::Database(retained)))
+                    if Arc::ptr_eq(&cause, &retained)
+            ));
+            assert!(matches!(
+                host.close().await,
+                Err(Error::Publisher(publisher::Error::Catalog(
+                    catalog::CatalogError::Database(retained)
+                ))) if Arc::ptr_eq(&cause, &retained)
+            ));
+        }
+        assert_eq!(logging.close().await.unwrap(), Counts::default());
+        let bytes = std::fs::read(&output).unwrap();
+        assert!(bytes.ends_with(b"\n"), "complete final JSON line");
+        let lines: Vec<_> = bytes.split_inclusive(|byte| *byte == b'\n').collect();
+        assert_eq!(lines.len(), 1, "only the Owner Catalog execution emits");
+        assert!(lines[0].len() <= MAX_RECORD_BYTES);
+        let record: Value = serde_json::from_slice(lines[0]).unwrap();
+        let timestamp_ms = record["timestamp_ms"].as_u64().unwrap();
+        let elapsed_us = record["fields"]["elapsed_us"].as_u64().unwrap();
+        // Exact schema excludes sqlite_code and private cause, SQL, path/name,
+        // identity, request and queue-attribution fields.
+        assert_eq!(
+            record,
+            json!({
+                "timestamp_ms": timestamp_ms,
+                "level": "WARN",
+                "target": "weft::db_failure",
+                "fields": {
+                    "entry": "publisher",
+                    "op": "catalog",
+                    "pool": "owner",
+                    "scope": "catalog_work",
+                    "elapsed_us": elapsed_us,
+                    "db_category": "pool_timeout",
+                },
+            })
+        );
+    })
+    .await
+    .expect("publisher database failure contract deadline");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sql_failure_is_replayable_until_independent_native_completion() {
     let (_temporary, host, mount) = host().await;
