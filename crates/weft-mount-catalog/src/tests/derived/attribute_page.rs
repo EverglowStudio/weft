@@ -29,8 +29,8 @@ struct SqlCounts {
 }
 
 // SeaORM reports executed statements on this connection and its transactions.
-// BEGIN/COMMIT are driver operations; each CatalogStore::begin takes exactly
-// one observable lifecycle fence (UPDATE weft_metadata).
+// BEGIN/COMMIT are driver operations. Attribute readers use deferred snapshots
+// and must not execute a lifecycle fence (UPDATE weft_metadata).
 fn traced(catalog: &CatalogStore) -> (CatalogStore, Arc<Mutex<SqlCounts>>) {
     let mut catalog = catalog.clone();
     let counts = Arc::new(Mutex::new(SqlCounts::default()));
@@ -60,7 +60,7 @@ async fn check_page(
         .unwrap();
     let page_sql = std::mem::take(&mut *counts.lock().unwrap());
     assert_eq!(page.len(), requested.len());
-    assert_eq!(page_sql.fences, 1, "{page_sql:?}");
+    assert_eq!(page_sql.fences, 0, "{page_sql:?}");
     for (snapshot, &(occurrence, native)) in page.iter().zip(requested) {
         let single = reader
             .attributes_native(mount, occurrence, native)
@@ -73,7 +73,7 @@ async fn check_page(
         );
     }
     let singles = counts.lock().unwrap();
-    assert_eq!(singles.fences, requested.len(), "{singles:?}");
+    assert_eq!(singles.fences, 0, "{singles:?}");
     eprintln!(
         "{} attributes: page {page_sql:?}; single reads {singles:?}",
         requested.len()
