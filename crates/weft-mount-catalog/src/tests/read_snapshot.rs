@@ -324,3 +324,107 @@ async fn attribute_readers_reject_catalog_metadata_corruption_after_strict_open(
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn attribute_readers_reuse_occurrences_within_their_snapshot() {
+    use std::sync::{Arc, Mutex};
+
+    tokio::time::timeout(WAIT, async {
+        let f = Fixture::open(100).await;
+        let mount = &f.config.mount_id;
+        f.catalog
+            .configure_attributes(mount, 501, 20)
+            .await
+            .unwrap();
+        let root = f.path(&[]).await;
+        let original = f.path(&["P1", "alias.bin"]).await;
+        let alias = f.path(&["P2", "Shared", "media.bin"]).await;
+        let unlinked = f
+            .catalog
+            .unlink(
+                &f.store,
+                &UnlinkEntry {
+                    operation_id: id(),
+                    mount_id: mount.clone(),
+                    expected: original.stamp(),
+                },
+            )
+            .await
+            .unwrap()
+            .entry;
+        assert!(!unlinked.present);
+
+        // The callback sees SQL on this handle and its transactions; BEGIN and
+        // COMMIT are driver operations. Record all non-SELECT statements too.
+        let counts = Arc::new(Mutex::new((0_usize, 0_usize)));
+        let observed = counts.clone();
+        let mut catalog = f.catalog.clone();
+        catalog.connection.set_metric_callback(move |info| {
+            let mut counts = observed.lock().unwrap();
+            match info.statement.sql.split_ascii_whitespace().next() {
+                Some("SELECT" | "WITH") => counts.0 += 1,
+                _ => counts.1 += 1,
+            }
+        });
+        let take_counts = || std::mem::take(&mut *counts.lock().unwrap());
+        let mut expected = Vec::new();
+        let mut single_selects = 0;
+        for entry in [&alias, &root, &unlinked, &alias] {
+            let exact = catalog
+                .attributes_native(mount, entry.occurrence_id, entry.native_incarnation)
+                .await
+                .unwrap();
+            assert_eq!(exact.entry, *entry);
+            let reads = if entry.kind == EntryKind::File { 7 } else { 6 };
+            assert_eq!(take_counts(), (reads, 0));
+            assert_eq!(
+                catalog
+                    .attributes(mount, entry.occurrence_id)
+                    .await
+                    .unwrap(),
+                exact,
+            );
+            // Namespace-current reads used to reselect the same occurrence,
+            // costing eight SELECTs for a file and seven for a directory.
+            assert_eq!(take_counts(), (reads, 0));
+            single_selects += reads;
+            expected.push(exact);
+        }
+        let requested: Vec<_> = expected.iter().map(|row| key(&row.entry)).collect();
+        assert_eq!(
+            catalog
+                .attributes_native_page(mount, &requested)
+                .await
+                .unwrap(),
+            expected,
+        );
+        // One batch occurrence query replaces each single occurrence lookup,
+        // including the repeated identity and retained unlinked namespace row.
+        assert_eq!(take_counts(), (1 + single_selects - requested.len(), 0));
+
+        // A missing batch row is still an exact native-history lookup, not a
+        // reason to return a different incarnation or change first-error order.
+        let missing = (OccurrenceId(i64::MAX as u64), root.native_incarnation);
+        let invalid = (root.occurrence_id, 1);
+        let too_large = (root.occurrence_id, u64::MAX);
+        for (first, later) in [(missing, invalid), (invalid, missing), (too_large, invalid)] {
+            let expected = catalog
+                .attributes_native(mount, first.0, first.1)
+                .await
+                .unwrap_err();
+            let actual = catalog
+                .attributes_native_page(mount, &[first, later])
+                .await
+                .unwrap_err();
+            assert_eq!(
+                std::mem::discriminant(&actual),
+                std::mem::discriminant(&expected),
+                "{first:?}: {actual}",
+            );
+        }
+        drop(catalog);
+        f.close().await;
+    })
+    .await
+    .unwrap();
+}
