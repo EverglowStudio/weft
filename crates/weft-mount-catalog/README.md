@@ -350,6 +350,13 @@ not initialize or repair rows. They do not acquire the file-lifecycle writer
 fence; `validate_native`, mutations and composed lifecycle/writeback transactions
 still use the original Immediate transaction and fence.
 
+`get_xattr_native` and `list_xattrs_native` also use one deferred snapshot for
+current-incarnation validation and the bounded xattr read. They preserve native
+identity checks, missing-attribute errors and value/name limits. The validation
+already checks mount configuration in that transaction; the xattr read does not
+repeat it or acquire a writer fence. Xattr mutations keep their original
+Immediate transaction.
+
 `CatalogStore::begin().await` uses the same SeaORM transaction mode as Item storage:
 
 ```rust,ignore
