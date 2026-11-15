@@ -375,7 +375,9 @@ async fn attribute_readers_reuse_occurrences_within_their_snapshot() {
                 .await
                 .unwrap();
             assert_eq!(exact.entry, *entry);
-            let reads = if entry.kind == EntryKind::File { 7 } else { 6 };
+            // Owner, optional attrs, exact links and revision share one SELECT;
+            // occurrence, public parent and file version remain separate reads.
+            let reads = if entry.kind == EntryKind::File { 4 } else { 3 };
             assert_eq!(take_counts(), (reads, 0));
             assert_eq!(
                 catalog
@@ -384,8 +386,8 @@ async fn attribute_readers_reuse_occurrences_within_their_snapshot() {
                     .unwrap(),
                 exact,
             );
-            // Namespace-current reads used to reselect the same occurrence,
-            // costing eight SELECTs for a file and seven for a directory.
+            // Namespace-current reads reuse their occurrence and have the same
+            // fused metadata read as the exact native API.
             assert_eq!(take_counts(), (reads, 0));
             single_selects += reads;
             expected.push(exact);

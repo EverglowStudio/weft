@@ -13,6 +13,7 @@ mod directory;
 mod generation;
 mod native;
 mod publication;
+mod raw_attributes;
 mod read_snapshot;
 mod revision;
 mod staging;
