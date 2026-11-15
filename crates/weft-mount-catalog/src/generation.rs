@@ -503,10 +503,10 @@ impl CatalogStore {
             ))
             .one(&tx)
             .await?;
-            if let Some(derived) = &next_derived {
-                if derived.phase != "ready" {
-                    return Err(CatalogError::Conflict);
-                }
+            if let Some(derived) = &next_derived
+                && derived.phase != "ready"
+            {
+                return Err(CatalogError::Conflict);
             }
             if generation_publication::Entity::find()
                 .filter(generation_publication::Column::MountId.eq(mount_id))
@@ -526,21 +526,19 @@ impl CatalogStore {
                 return Err(CatalogError::Conflict);
             }
             let previous = previous.as_ref().map(sql::snapshot).transpose()?;
-            if next_derived.is_none() {
-                if let Some(previous) = &previous {
-                    if crate::entities::derived::Entity::find_by_id((
-                        mount_id.clone(),
-                        previous.canonical_item_id.clone(),
-                    ))
-                    .one(&tx)
-                    .await?
-                    .is_some()
-                    {
-                        // Frozen capability inputs cannot replace a retained
-                        // production owner without its retirement protocol.
-                        return Err(CatalogError::Unsupported);
-                    }
-                }
+            if next_derived.is_none()
+                && let Some(previous) = &previous
+                && crate::entities::derived::Entity::find_by_id((
+                    mount_id.clone(),
+                    previous.canonical_item_id.clone(),
+                ))
+                .one(&tx)
+                .await?
+                .is_some()
+            {
+                // Frozen capability inputs cannot replace a retained
+                // production owner without its retirement protocol.
+                return Err(CatalogError::Unsupported);
             }
             if previous.as_ref().map(Entry::stamp) != request.expected {
                 return Err(CatalogError::Conflict);

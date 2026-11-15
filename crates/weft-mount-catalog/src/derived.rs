@@ -113,7 +113,7 @@ async fn source(
         return Err(CatalogError::Schema);
     }
     Ok(DirectorySource::Derived {
-        binding: decode(&header)?.binding,
+        binding: Box::new(decode(&header)?.binding),
         directory: decode_bounded(
             node.directory.as_deref().ok_or(CatalogError::Schema)?,
             MAX_KEY_RECORD_BYTES,
@@ -477,22 +477,21 @@ pub(super) async fn settled(
     if row.phase != "ready" {
         return Err(CatalogError::Conflict);
     }
-    if let Some(previous) = &value.previous {
-        if let Some(old) =
+    if let Some(previous) = &value.previous
+        && let Some(old) =
             derived::Entity::find_by_id((mount.clone(), previous.canonical_item_id.clone()))
                 .one(tx)
                 .await?
-        {
-            if old.phase != "current" || old.boundary_id != row.boundary_id {
-                return Err(CatalogError::Conflict);
-            }
-            derived::Entity::update_many()
-                .col_expr(derived::Column::Phase, Expr::val("retiring"))
-                .filter(derived::Column::MountId.eq(mount))
-                .filter(derived::Column::GenerationId.eq(&old.generation_id))
-                .exec(tx)
-                .await?;
+    {
+        if old.phase != "current" || old.boundary_id != row.boundary_id {
+            return Err(CatalogError::Conflict);
         }
+        derived::Entity::update_many()
+            .col_expr(derived::Column::Phase, Expr::val("retiring"))
+            .filter(derived::Column::MountId.eq(mount))
+            .filter(derived::Column::GenerationId.eq(&old.generation_id))
+            .exec(tx)
+            .await?;
     }
     derived::Entity::update_many()
         .col_expr(derived::Column::Phase, Expr::val("current"))

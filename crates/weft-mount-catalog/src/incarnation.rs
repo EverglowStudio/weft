@@ -414,13 +414,12 @@ pub(crate) async fn validate(
     if let Some(row) = entry::Entity::find_by_id((mount.to_owned(), sql::number(occurrence.0)?))
         .one(tx)
         .await?
+        && readonly_projection(&row)
     {
-        if readonly_projection(&row) {
-            // Retained virtual inodes do not have a writable object row.
-            // Native mutation entry points separately enforce writable_native;
-            // reads such as list/get xattr must still work on readonly entries.
-            return Ok(value);
-        }
+        // Retained virtual inodes do not have a writable object row.
+        // Native mutation entry points separately enforce writable_native;
+        // reads such as list/get xattr must still work on readonly entries.
+        return Ok(value);
     }
     if value.entry.kind == EntryKind::File
         && object(tx, mount, &value.entry.canonical_item_id)

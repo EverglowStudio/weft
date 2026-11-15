@@ -577,7 +577,7 @@ async fn retained_unvisited_members_negative_lookup_and_old_reader_survive_cutov
             panic!("old typed source")
         };
         assert_eq!(
-            binding, g0.binding,
+            *binding, g0.binding,
             "candidate preparation cannot replace the old plan"
         );
         assert_eq!(
@@ -663,7 +663,7 @@ async fn retained_unvisited_members_negative_lookup_and_old_reader_survive_cutov
         else {
             panic!("new typed source")
         };
-        assert_eq!(binding, g1.binding);
+        assert_eq!(*binding, g1.binding);
         assert!(matches!(
             f.catalog
                 .page(mount, public0.occurrence_id, &first.through, 1)

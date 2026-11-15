@@ -111,7 +111,7 @@ pub enum DirectorySource {
     /// The original authoritative DIRECTORY_RELATION graph projection.
     Current,
     Derived {
-        binding: DerivedBinding,
+        binding: Box<DerivedBinding>,
         directory: DerivedDirectory,
     },
 }

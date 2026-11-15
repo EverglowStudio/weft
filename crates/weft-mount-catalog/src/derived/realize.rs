@@ -282,42 +282,41 @@ pub(super) async fn member(
         .await?;
     let result = sql::snapshot(&row)?;
     crate::native::allocated(tx, mount, &result).await?;
-    if let (Some(file), Some(base)) = (file, base) {
-        if incarnation::Entity::find_by_id((mount.to_owned(), native_incarnation))
+    if let (Some(file), Some(base)) = (file, base)
+        && incarnation::Entity::find_by_id((mount.to_owned(), native_incarnation))
             .one(tx)
             .await?
             .is_none()
+    {
+        let attributes = if native_mount::Entity::find_by_id(mount.to_owned())
+            .one(tx)
+            .await?
+            .is_some()
         {
-            let attributes = if native_mount::Entity::find_by_id(mount.to_owned())
-                .one(tx)
-                .await?
-                .is_some()
-            {
-                let parent_file = sql::snapshot(&sql::entry(tx, mount, parent).await?)?.file_id;
-                Some(sql::encode(
-                    &crate::native::raw_snapshot(tx, mount, result.clone(), parent_file)
-                        .await?
-                        .attributes,
-                )?)
-            } else {
-                None
-            };
-            incarnation::Entity::insert(incarnation::ActiveModel {
-                mount_id: Set(mount.into()),
-                native_incarnation: Set(native_incarnation),
-                canonical_item_id: Set(result.canonical_item_id.clone()),
-                file_id: Set(file_id),
-                base_incarnation: Set(base),
-                file_hash: Set(file.hash),
-                file_size: Set(sql::number(file.size)?),
-                media_type: Set(file.media_type),
-                revision: Set(sql::number(revision)?),
-                initial_attributes: Set(attributes),
-                frozen: Set(None),
-            })
-            .exec(tx)
-            .await?;
-        }
+            let parent_file = sql::snapshot(&sql::entry(tx, mount, parent).await?)?.file_id;
+            Some(sql::encode(
+                &crate::native::raw_snapshot(tx, mount, result.clone(), parent_file)
+                    .await?
+                    .attributes,
+            )?)
+        } else {
+            None
+        };
+        incarnation::Entity::insert(incarnation::ActiveModel {
+            mount_id: Set(mount.into()),
+            native_incarnation: Set(native_incarnation),
+            canonical_item_id: Set(result.canonical_item_id.clone()),
+            file_id: Set(file_id),
+            base_incarnation: Set(base),
+            file_hash: Set(file.hash),
+            file_size: Set(sql::number(file.size)?),
+            media_type: Set(file.media_type),
+            revision: Set(sql::number(revision)?),
+            initial_attributes: Set(attributes),
+            frozen: Set(None),
+        })
+        .exec(tx)
+        .await?;
     }
     derived_node::Entity::insert(derived_node::ActiveModel {
         mount_id: Set(mount.into()),

@@ -44,7 +44,7 @@ async fn admit(
         graph::ancestors_from_row(&tx, mount, backing).await?;
         Ok(Admission {
             contents,
-            binding,
+            binding: *binding,
             directory,
             activation,
         })
