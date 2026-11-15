@@ -175,8 +175,13 @@ async fn snapshot(
     mount: &str,
     id: OccurrenceId,
 ) -> CatalogResult<AttributeSnapshot> {
-    let value = fixed_entry(tx, mount, id).await?;
-    crate::incarnation::snapshot(tx, mount, id, value.native_incarnation).await
+    sql::uuid(mount)?;
+    let row = sql::entry(tx, mount, id).await?;
+    if row.reserved {
+        return Err(CatalogError::NotFound);
+    }
+    let generation = sql::snapshot(&row)?.native_incarnation;
+    crate::incarnation::snapshot_from_row(tx, mount, id, generation, Some(&row)).await
 }
 
 pub(crate) async fn raw_snapshot(

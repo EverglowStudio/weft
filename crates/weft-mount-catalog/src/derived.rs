@@ -126,7 +126,7 @@ async fn view(
     mount: &str,
     id: OccurrenceId,
     activation: Option<&str>,
-) -> CatalogResult<(OccurrenceId, DirectorySource)> {
+) -> CatalogResult<(entry::Model, DirectorySource)> {
     let row = sql::entry(db, mount, id).await?;
     let contents = crate::generation::contents(db, mount, &row, activation).await?;
     let backing = if contents == id {
@@ -134,7 +134,8 @@ async fn view(
     } else {
         sql::entry(db, mount, contents).await?
     };
-    Ok((contents, source(db, mount, &backing).await?))
+    let source = source(db, mount, &backing).await?;
+    Ok((backing, source))
 }
 
 impl CatalogStore {
@@ -162,7 +163,9 @@ impl CatalogStore {
         activation: Option<&str>,
     ) -> CatalogResult<(OccurrenceId, DirectorySource)> {
         let tx = self.begin().await?;
-        let result = view(&tx, mount, id, activation).await;
+        let result = view(&tx, mount, id, activation)
+            .await
+            .map(|(row, source)| (OccurrenceId(row.occurrence_id as u64), source));
         sql::finish(tx, result).await
     }
 

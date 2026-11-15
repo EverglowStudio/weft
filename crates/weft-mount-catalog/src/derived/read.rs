@@ -36,11 +36,12 @@ async fn admit(
             Some(activation) => activation.to_owned(),
             None => crate::generation::directory_generation(&tx, mount, parent).await?,
         };
-        let (contents, source) = view(&tx, mount, parent, lease).await?;
+        let (backing, source) = view(&tx, mount, parent, lease).await?;
         let DirectorySource::Derived { binding, directory } = source else {
             return Err(CatalogError::Conflict);
         };
-        graph::ancestors(&tx, mount, contents).await?;
+        let contents = OccurrenceId(backing.occurrence_id as u64);
+        graph::ancestors_from_row(&tx, mount, backing).await?;
         Ok(Admission {
             contents,
             binding,

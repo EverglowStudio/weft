@@ -71,10 +71,13 @@ async fn snapshots(
     let Some(rows) = projections.collect::<Option<Vec<_>>>() else {
         // Bound aliases can point at writable objects or frozen bytes, while
         // retired identities can live only in native_entry. Let the exact
-        // reader resolve those cases (and errors) in request order.
+        // reader resolve those cases (and errors) in request order, reusing
+        // this transaction's occurrence rows and misses.
         let mut result = Vec::with_capacity(requested.len());
         for &(id, generation) in requested {
-            result.push(crate::incarnation::snapshot(tx, mount, id, generation).await?);
+            let row = i64::try_from(id.0).ok().and_then(|id| current.get(&id));
+            result
+                .push(crate::incarnation::snapshot_from_row(tx, mount, id, generation, row).await?);
         }
         return Ok(result);
     };

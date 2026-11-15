@@ -294,16 +294,34 @@ pub(crate) async fn snapshot(
     if generation < 2 {
         return Err(CatalogError::Invalid);
     }
-    let generation_sql = sql::number(generation)?;
+    sql::number(generation)?;
     let current_row = entry::Entity::find_by_id((mount.to_owned(), sql::number(occurrence.0)?))
         .one(tx)
         .await?;
+    snapshot_from_row(tx, mount, occurrence, generation, current_row.as_ref()).await
+}
+
+/// Reuse this mount/occurrence lookup from the same transaction, including a
+/// proven miss. The caller has validated the mount and must not mutate the entry
+/// between that lookup and this read.
+pub(crate) async fn snapshot_from_row(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    occurrence: OccurrenceId,
+    generation: u64,
+    current_row: Option<&entry::Model>,
+) -> CatalogResult<AttributeSnapshot> {
+    if generation < 2 {
+        return Err(CatalogError::Invalid);
+    }
+    let generation_sql = sql::number(generation)?;
+    sql::number(occurrence.0)?;
     let (mut value, parent) = if let Some(row) =
         current_row.filter(|r| !r.reserved && r.native_incarnation == generation_sql)
     {
-        let mut value = sql::snapshot(&row)?;
+        let mut value = sql::snapshot(row)?;
         let parent = public_parents::project(tx, mount, &mut value).await?;
-        if readonly_projection(&row) {
+        if readonly_projection(row) {
             // Lazy derived files are readonly virtual inodes, not aliases of
             // the writable object table. Retirement keeps these bounded rows
             // for exact native handles without retaining the metadata input.

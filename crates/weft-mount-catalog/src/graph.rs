@@ -380,10 +380,17 @@ pub(crate) async fn ancestors(
     mount: &str,
     parent: OccurrenceId,
 ) -> CatalogResult<Vec<entry::Model>> {
+    ancestors_from_row(db, mount, sql::entry(db, mount, parent).await?).await
+}
+
+/// Reuse the first row already read in the caller's transaction.
+pub(crate) async fn ancestors_from_row(
+    db: &impl ConnectionTrait,
+    mount: &str,
+    mut value: entry::Model,
+) -> CatalogResult<Vec<entry::Model>> {
     let mut chain = Vec::new();
-    let mut cursor = parent;
-    for _ in 0..MAX_DEPTH {
-        let value = sql::entry(db, mount, cursor).await?;
+    loop {
         if value.live_name.is_none() {
             return Err(CatalogError::NotFound);
         }
@@ -399,14 +406,17 @@ pub(crate) async fn ancestors(
         {
             return Err(CatalogError::Schema);
         }
-        cursor = OccurrenceId(value.parent as u64);
+        let cursor = OccurrenceId(value.parent as u64);
         let root = value.occurrence_id == OccurrenceId::ROOT.0 as i64;
         chain.push(value);
         if root {
             return Ok(chain);
         }
+        if chain.len() == MAX_DEPTH {
+            return Err(CatalogError::Capacity);
+        }
+        value = sql::entry(db, mount, cursor).await?;
     }
-    Err(CatalogError::Capacity)
 }
 
 pub(crate) async fn desired(
