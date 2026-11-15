@@ -6,9 +6,9 @@ use crate::{
     sql,
 };
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, FromQueryResult,
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, FromQueryResult, IdenStatic,
     IntoActiveModel, Iterable, QueryFilter, Set,
-    sea_query::{Alias, Asterisk, Expr, ExprTrait, IdenStatic, OnConflict, Query},
+    sea_query::{Alias, Asterisk, Expr, ExprTrait, OnConflict, Query},
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
