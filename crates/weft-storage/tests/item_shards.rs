@@ -414,8 +414,10 @@ async fn historical_shards_and_initial_parent_buckets_preserve_batch_atomicity()
 
     // Independent writers own distinct historical shards even for the same initial parent.
     let mut historical_shards = BTreeSet::new();
+    let mut all_shards = BTreeSet::new();
     let mut operations = Vec::new();
-    for i in 0..32 {
+    let mut full_batch = Vec::new();
+    for i in 0..MAX_ITEM_MANIFEST_PARTS {
         let peer = Store::open("sqlite::memory:").await.unwrap();
         item_support::transfer(&store, &peer, &key, &seed_manifest).await;
         let label = format!("historical-{i}");
@@ -434,9 +436,22 @@ async fn historical_shards_and_initial_parent_buckets_preserve_batch_atomicity()
             .unwrap();
         let old = manifest(&peer, &key, &result).await;
         assert_eq!(old.parts.len(), 1);
-        assert!(historical_shards.insert(old.parts[0].doc_id.clone()));
+        assert!(all_shards.insert(old.parts[0].doc_id.clone()));
         item_support::transfer(&peer, &store, &key, &old).await;
+        peer.close().await.unwrap();
         let edge_id = &result.created_edges[&label];
+        full_batch.push(ItemMutation::EditEdgeProperties {
+            edge_id: edge_id.clone(),
+            mutations: vec![ItemPropertyMutation::MapSet {
+                path: vec![],
+                key: "visible".into(),
+                value: ItemPropertyValue::Json(true.into()),
+            }],
+        });
+        if i >= 32 {
+            continue;
+        }
+        historical_shards.insert(old.parts[0].doc_id.clone());
         operations.extend([
             ItemMutation::ReorderEdge {
                 edge_id: edge_id.clone(),
@@ -452,7 +467,6 @@ async fn historical_shards_and_initial_parent_buckets_preserve_batch_atomicity()
             },
             parent_link(&format!("collection-{i}"), collection, child),
         ]);
-        peer.close().await.unwrap();
     }
     let changed = store
         .item_mutate(&key, "many-shards", None, &operations)
@@ -471,22 +485,37 @@ async fn historical_shards_and_initial_parent_buckets_preserve_batch_atomicity()
         .await
         .unwrap();
     assert_eq!(collection_before.entries.len(), 32);
+    let full = store
+        .item_mutate(&key, "maximum-manifest-parts", None, &full_batch)
+        .await
+        .unwrap();
+    assert!(full.receipt.applied && full.receipt.durable);
+    let full_shards: BTreeSet<_> = manifest(&store, &key, &full)
+        .await
+        .parts
+        .into_iter()
+        .map(|p| p.doc_id)
+        .collect();
+    assert_eq!(full_shards, all_shards);
+    assert_eq!(full_shards.len(), MAX_ITEM_MANIFEST_PARTS);
     eprintln!(
-        "historical_shards={} batch_shards={} siblings=1000 sibling_shards={}",
+        "historical_shards={} batch_shards={} siblings=1000 sibling_shards={} maximum_batch_shards={}",
         historical_shards.len(),
         touched.len(),
-        sibling_shards.len()
+        sibling_shards.len(),
+        full_shards.len()
     );
     store.close().await.unwrap();
     let reopened = Store::open_existing(&url).await.unwrap();
-    assert_eq!(reopened.item_state(&key).await.unwrap(), changed.state);
-    assert_eq!(reopened.item_rebuild(&key).await.unwrap(), changed.state);
+    assert_eq!(reopened.item_state(&key).await.unwrap(), full.state);
+    assert_eq!(reopened.item_rebuild(&key).await.unwrap(), full.state);
     assert_eq!(
         reopened
             .item_children(&key, Some(collection), "", 128)
             .await
-            .unwrap(),
-        collection_before
+            .unwrap()
+            .entries,
+        collection_before.entries
     );
     reopened.close().await.unwrap();
 }

@@ -340,9 +340,26 @@ fn transfer_flags_are_explicit_paired_and_never_enable_seed() {
     assert!(super::options(&options).is_err());
 }
 
-#[tokio::test]
-async fn raw_seed_replica_uses_real_legacy_receipts_and_manifestless_noop_is_not_transferred()
--> Result<()> {
+#[test]
+fn raw_seed_replica_uses_real_legacy_receipts_and_manifestless_noop_is_not_transferred() {
+    // The source, receiver and mirror run nested CLI audits on the same debug thread.
+    std::thread::Builder::new()
+        .name("replica-audit".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(check_raw_seed_replica())
+                .unwrap();
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+async fn check_raw_seed_replica() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let source_options = fixture_options(directory.path().join("source"));
     let mut original = Fixture::open(&source_options)?;
