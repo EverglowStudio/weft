@@ -84,6 +84,10 @@ impl From<weft_core::files::FileError> for Error {
     }
 }
 impl Error {
+    pub(crate) fn task_lost<T>() -> Result<T> {
+        Err(Self::Invalid("host task ended without completion"))
+    }
+
     pub(crate) fn combine<T>(result: Result<T>, cleanup: Result<()>) -> Result<T> {
         match (result, cleanup) {
             (Ok(value), Ok(())) => Ok(value),

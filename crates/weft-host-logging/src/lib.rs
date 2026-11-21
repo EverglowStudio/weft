@@ -1,14 +1,22 @@
 //! Native host-owned tracing output. Logging is diagnostic, never a business receipt.
-#![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
+#[cfg(not(target_arch = "wasm32"))]
 mod control;
+#[cfg(not(target_arch = "wasm32"))]
 mod file;
+#[cfg(not(target_arch = "wasm32"))]
 mod record;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub use control::{Counts, Failure, InitError, Logging, Observer, Status};
+#[cfg(not(target_arch = "wasm32"))]
 pub use file::{ACTIVE_FILE, HISTORY_FILES, MAX_FILE_BYTES, OutputError};
-pub use record::{MAX_ERROR_DEPTH, MAX_FIELD_BYTES, MAX_FIELDS, MAX_RECORD_BYTES};
+#[cfg(not(target_arch = "wasm32"))]
+pub use record::{MAX_FIELDS, MAX_RECORD_BYTES};
+
+pub mod diagnostic;
+pub use diagnostic::{FfiErrorKind, MAX_ERROR_DEPTH, MAX_FIELD_BYTES};
 
 /// Waiting complete records, in addition to one record being written.
 pub const QUEUE_CAPACITY: usize = 1024;
@@ -37,5 +45,5 @@ impl std::fmt::Display for ErrorId {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;

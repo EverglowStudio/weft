@@ -11,11 +11,13 @@ mod entities;
 mod file_lifecycle;
 pub mod items;
 pub mod jobs;
+pub mod ledger;
 mod offline;
 pub mod pairings;
 pub mod relay;
 mod repository;
 pub mod routes;
+pub mod schema;
 
 pub use changes::{Changes, notify_changed};
 pub use database_error::{DatabaseBackend, DatabaseCategory, DatabaseCode, DatabaseError};

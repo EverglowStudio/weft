@@ -4705,6 +4705,7 @@ dependencies = [
  "uuid",
  "weft-core",
  "weft-file-cache",
+ "weft-host",
  "weft-host-logging",
  "weft-ingest",
  "weft-local-import",
@@ -4718,9 +4719,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "weft-host"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "rustix",
+ "socket2",
+ "tokio",
+ "url",
+ "weft-core",
+ "weft-host-logging",
+]
+
+[[package]]
 name = "weft-host-logging"
 version = "0.1.0"
 dependencies = [
+ "connectrpc",
  "futures",
  "sea-orm",
  "serde",

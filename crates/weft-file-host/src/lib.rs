@@ -12,10 +12,7 @@ mod reads;
 mod startup_contracts;
 
 pub use error::{Error, Result};
-use futures::{
-    FutureExt,
-    future::{BoxFuture, Shared},
-};
+use futures::future::BoxFuture;
 pub use reads::{MAX_READ_BYTES, ReadChunk};
 use std::{
     path::{Path, PathBuf},
@@ -52,7 +49,7 @@ pub type StartupCheck = Box<
         + Send,
 >;
 
-type Completion = Shared<BoxFuture<'static, Result<()>>>;
+type Completion = weft_core::task::Owned<Result<()>>;
 
 pub struct FileHost {
     services: Arc<Services>,
@@ -335,7 +332,8 @@ impl FileHost {
         self.services.read_tasks.close();
         let services = self.services.clone();
         let task = tokio::spawn(async move { services.close().await });
-        let completion = async move { task.await? }.boxed().shared();
+        let completion =
+            weft_core::task::Owned::observe(async move { task.await? }, Error::task_lost);
         *done = Some(completion.clone());
         completion
     }

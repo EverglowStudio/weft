@@ -11,6 +11,7 @@ use std::{
 use tokio::sync::{Semaphore, oneshot, watch};
 use tokio_util::task::TaskTracker;
 use weft_core::files::FileUse;
+use weft_core::task::{Completion, Owned};
 use weft_mount_bridge as wire;
 use weft_mount_catalog as catalog;
 use weft_mount_publisher as publisher;
@@ -19,6 +20,11 @@ const MAX_ACTIVE: usize = 64;
 const MAX_COMPLETED: usize = super::MAX_REPLIES;
 
 type NativeReplyCompletion = oneshot::Receiver<publisher::Result<()>>;
+
+struct CallbackWork {
+    receive: NativeReplyCompletion,
+    completion: Completion<Result<()>>,
+}
 
 struct Reply {
     outcome: Option<wire::NativeReplyOutcome>,
@@ -33,7 +39,7 @@ struct Slot {
     obsolete: OnceLock<catalog::CallbackObsoleteReason>,
     reply: Mutex<Reply>,
     drained: AtomicBool,
-    done: watch::Sender<Option<Result<()>>>,
+    done: Owned<Result<()>>,
 }
 
 impl Slot {
@@ -95,7 +101,7 @@ impl Registry {
         &self,
         begin: wire::BeginCallbackRequest,
         publisher: &publisher::Publisher,
-    ) -> Result<(Arc<Slot>, Option<NativeReplyCompletion>)> {
+    ) -> Result<(Arc<Slot>, Option<CallbackWork>)> {
         snapshot::uuid(&begin.reply_id)?;
         let mut state = self.state.lock().expect("callback registry");
         if let Some(slot) = state.slots.get(&begin.reply_id) {
@@ -146,6 +152,9 @@ impl Registry {
             state.retired_step_floor = state.retired_step_floor.max(step);
         }
         let (sender, receive) = oneshot::channel();
+        let (completion, done) = Owned::channel(weft_core::CancellationToken::new(), || {
+            Err(Error::Publisher(publisher::Error::ReplyLost))
+        });
         let slot = Arc::new(Slot {
             begin,
             delivery: watch::channel(None).0,
@@ -155,12 +164,18 @@ impl Registry {
                 sender: Some(sender),
             }),
             drained: AtomicBool::new(false),
-            done: watch::channel(None).0,
+            done,
         });
         state
             .slots
             .insert(slot.begin.reply_id.clone(), slot.clone());
-        Ok((slot, Some(receive)))
+        Ok((
+            slot,
+            Some(CallbackWork {
+                receive,
+                completion,
+            }),
+        ))
     }
 
     pub(super) fn seal(&self) {
@@ -300,11 +315,11 @@ impl Inner {
         }
     }
 
-    fn start_callback(
-        self: &Arc<Self>,
-        slot: Arc<Slot>,
-        receive: oneshot::Receiver<publisher::Result<()>>,
-    ) {
+    fn start_callback(self: &Arc<Self>, slot: Arc<Slot>, work: CallbackWork) {
+        let CallbackWork {
+            receive,
+            completion,
+        } = work;
         let ticket = ticket_in(&slot.begin.ticket);
         let actual = actual_in(&slot.begin.actual);
         let inner = self.clone();
@@ -364,8 +379,8 @@ impl Inner {
             if let Err(error) = &result {
                 inner.retain_if_fatal(error);
             }
-            completed.done.send_replace(Some(result));
             completed.drained.store(true, Ordering::Release);
+            completion.finish(result);
         });
     }
 
@@ -441,16 +456,7 @@ impl Inner {
             .try_acquire_owned()
             .map_err(|_| Error::Capacity)?;
         let slot = self.signal_callback(request)?;
-        // This is a plain registry watch. No SQL, callback or syscall lane.
-        let mut done = slot.done.subscribe();
-        loop {
-            if let Some(result) = done.borrow_and_update().clone() {
-                return result;
-            }
-            done.changed()
-                .await
-                .map_err(|_| Error::Publisher(publisher::Error::ReplyLost))?;
-        }
+        slot.done.wait().await
     }
 
     pub(super) fn capture(

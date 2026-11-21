@@ -4,6 +4,7 @@ mod date;
 mod organization;
 mod property_reads;
 mod query_page;
+pub mod schema;
 mod selection;
 mod source_path;
 mod wire;

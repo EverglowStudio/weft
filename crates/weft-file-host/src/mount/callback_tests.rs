@@ -286,12 +286,15 @@ async fn sql_failure_is_replayable_until_independent_native_completion() {
     };
     assert!(registry.register(changed, &inner.publisher).is_err());
 
-    let receive = receive.unwrap();
+    let CallbackWork {
+        receive,
+        completion,
+    } = receive.unwrap();
     let finished = slot.clone();
     registry.tasks.spawn(async move {
         let result = receive.await.unwrap().map_err(Error::from);
-        finished.done.send_replace(Some(result));
         finished.drained.store(true, Ordering::Release);
+        completion.finish(result);
     });
     assert!(
         registry.pending(),
@@ -342,12 +345,15 @@ async fn native_failure_and_exact_process_exit_retain_the_reply_slots() {
             error: wire::MountError::new(wire::FailureCode::Io, "native reply failed"),
         },
     };
-    let receive = receive.unwrap();
+    let CallbackWork {
+        receive,
+        completion: publish,
+    } = receive.unwrap();
     let finished = slot.clone();
     inner.callbacks.tasks.spawn(async move {
         let result = receive.await.unwrap().map_err(Error::from);
-        finished.done.send_replace(Some(result));
         finished.drained.store(true, Ordering::Release);
+        publish.finish(result);
     });
     assert!(inner.complete_callback(completion.clone()).await.is_err());
     assert!(inner.complete_callback(completion).await.is_err());
@@ -370,7 +376,7 @@ async fn native_failure_and_exact_process_exit_retain_the_reply_slots() {
     let (slot, receive) = registry
         .register(request.clone(), &inner.publisher)
         .unwrap();
-    let mut receive = receive.unwrap();
+    let mut receive = receive.unwrap().receive;
     registry.process_exited(&wire::MountSession {
         session_id: id(),
         ..request.session.clone()
@@ -465,7 +471,10 @@ async fn native_failure_is_retained_before_reply_wakeup() {
             observed: OnceLock::new(),
         });
         let waker = Waker::from(at_wake.clone());
-        let mut receive = receive.unwrap();
+        let CallbackWork {
+            mut receive,
+            completion,
+        } = receive.unwrap();
         // Install the waker even if initialization exhausted the poll budget.
         assert!(
             Pin::new(&mut tokio::task::unconstrained(&mut receive))
@@ -486,8 +495,8 @@ async fn native_failure_is_retained_before_reply_wakeup() {
             result,
             Err(Error::Publisher(publisher::Error::ReplyLost))
         ));
-        slot.done.send_replace(Some(result));
         slot.drained.store(true, Ordering::Release);
+        completion.finish(result);
         assert!(matches!(
             finishing.await,
             Err(Error::Publisher(publisher::Error::ReplyLost))
@@ -526,7 +535,7 @@ async fn acquisition_failure_delivers_typed_rejection_but_still_needs_native_com
     .await
     .unwrap();
     assert!(matches!(
-        slot.done.borrow().as_ref(),
+        slot.done.completed().as_ref(),
         Some(Err(Error::Writeback(weft_writeback::Error::Busy)))
     ));
     assert!(matches!(
@@ -608,10 +617,7 @@ async fn admission_error_still_waits_for_the_native_error_block() {
     // This is the real unmounted publisher's typed admission rejection, not a
     // fake mounted callback or manually successful catalog transaction.
     inner.start_callback(slot.clone(), receive.unwrap());
-    let mut done = slot.done.subscribe();
-    while done.borrow_and_update().is_none() {
-        done.changed().await.unwrap();
-    }
+    assert!(slot.done.wait().await.is_err());
     assert!(matches!(
         *slot.delivery.borrow(),
         Some(wire::CallbackDelivery::Failed { .. })
@@ -924,14 +930,14 @@ async fn queued_callback_keeps_ordinary_gate_free_and_survives_observer_drop() {
         .unwrap();
     drop(slot.delivery.subscribe());
     inner.start_callback(slot.clone(), receive.unwrap());
-    let mut done = slot.done.subscribe();
+    let done = &slot.done;
     let ordinary = tokio::time::timeout(Duration::from_secs(2), inner.snapshots.lock())
         .await
         .unwrap();
     assert!(slot.delivery.borrow().is_none());
     drop(turn);
     assert!(
-        tokio::time::timeout(Duration::from_millis(30), done.changed())
+        tokio::time::timeout(Duration::from_millis(30), done.wait())
             .await
             .is_err()
     );
@@ -940,13 +946,12 @@ async fn queued_callback_keeps_ordinary_gate_free_and_survives_observer_drop() {
         "accepted data owns the mutation gate first"
     );
     drop(ordinary);
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while done.borrow_and_update().is_none() {
-            done.changed().await.unwrap();
-        }
-    })
-    .await
-    .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), done.wait())
+            .await
+            .unwrap()
+            .is_err()
+    );
     assert!(matches!(
         *slot.delivery.borrow(),
         Some(wire::CallbackDelivery::Failed { .. })

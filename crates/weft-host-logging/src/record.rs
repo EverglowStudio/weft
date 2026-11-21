@@ -14,9 +14,8 @@ use tracing::{
 use tracing_subscriber::{Layer, layer::Context};
 
 pub const MAX_RECORD_BYTES: usize = 8 * 1024;
-pub const MAX_FIELD_BYTES: usize = 2048;
+use crate::{MAX_ERROR_DEPTH, MAX_FIELD_BYTES};
 pub const MAX_FIELDS: usize = 32;
-pub const MAX_ERROR_DEPTH: usize = 16;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Rejection {

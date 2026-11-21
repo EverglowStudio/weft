@@ -30,6 +30,7 @@ pub mod rpc;
 pub mod server;
 pub mod service;
 pub mod stats;
+pub mod task;
 pub mod transport;
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 compile_error!("weft requires non-atomics single-realm WASM");

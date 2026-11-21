@@ -14,7 +14,7 @@ use weft_mount_catalog::{self as catalog, CallbackObsoleteReason as Reason, Cata
 use weft_mount_publisher as publisher;
 use weft_storage::items::{ItemFile, ItemMutation, ItemRef};
 
-use super::super::{NativeReplyCompletion, Slot, actual_in};
+use super::super::{CallbackWork, Slot, actual_in};
 
 const WAIT: Duration = Duration::from_secs(2);
 const DATA: &[u8] = b"real content invalidates the immutable publication intent";
@@ -216,7 +216,7 @@ impl Fixture {
         );
     }
 
-    fn register(&self, begin: wire::BeginCallbackRequest) -> (Arc<Slot>, NativeReplyCompletion) {
+    fn register(&self, begin: wire::BeginCallbackRequest) -> (Arc<Slot>, CallbackWork) {
         let (slot, receiver) = self
             .mount
             .inner
@@ -226,12 +226,7 @@ impl Fixture {
         (slot, receiver.unwrap())
     }
 
-    fn queue(
-        &self,
-        slot: Arc<Slot>,
-        receiver: NativeReplyCompletion,
-        returned: Option<oneshot::Receiver<()>>,
-    ) {
+    fn queue(&self, slot: Arc<Slot>, work: CallbackWork, returned: Option<oneshot::Receiver<()>>) {
         let inner = self.mount.inner.clone();
         let tasks = inner.callbacks.tasks.clone();
         tasks.spawn(async move {
@@ -248,7 +243,13 @@ impl Fixture {
                 .await
                 .map_err(publisher::Error::from);
             let replied = inner
-                .reply_callback(slot.clone(), receiver, order, sql.clone(), file_use.clone())
+                .reply_callback(
+                    slot.clone(),
+                    work.receive,
+                    order,
+                    sql.clone(),
+                    file_use.clone(),
+                )
                 .await;
             // The same logical/operational error structure supplied by `weft-mount-publisher`.
             // This fixture owns SQL/reply work, not a fabricated Publisher Task.
@@ -267,8 +268,8 @@ impl Fixture {
             if let Err(error) = &result {
                 inner.retain_if_fatal(error);
             }
-            slot.done.send_replace(Some(result));
             slot.drained.store(true, Ordering::Release);
+            work.completion.finish(result);
         });
     }
 
@@ -387,7 +388,7 @@ async fn obsolete_negative_reply_keeps_turn_and_owned_drain_after_observer_drop(
     };
     let mut observer = Box::pin(inner.complete_callback(complete.clone()));
     assert!(futures::poll!(&mut observer).is_pending());
-    assert!(one.done.borrow().is_none());
+    assert!(one.done.completed().is_none());
     assert!(!one.drained.load(Ordering::Acquire));
     drop(observer);
     assert!(two.delivery.borrow().is_none());

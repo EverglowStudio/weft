@@ -730,7 +730,7 @@ async fn two_reply_ids_share_the_step_without_holding_data_gate_across_native_co
     // This controls only the already-admitted SQL boundary. Both jobs use real
     // SQLite and the production reply handler/turn/registry; it does not arm a
     // pretend Publisher Gate or claim that a native filesystem syscall occurred.
-    let queue = |slot: Arc<super::super::Slot>, receive| {
+    let queue = |slot: Arc<super::super::Slot>, work: super::super::CallbackWork| {
         let inner = inner.clone();
         let tasks = inner.callbacks.tasks.clone();
         tasks.spawn(async move {
@@ -747,11 +747,11 @@ async fn two_reply_ids_share_the_step_without_holding_data_gate_across_native_co
                 .await
                 .map_err(weft_mount_publisher::Error::from);
             let result = inner
-                .reply_callback(slot.clone(), receive, order, result, file_use.clone())
+                .reply_callback(slot.clone(), work.receive, order, result, file_use.clone())
                 .await
                 .map_err(crate::Error::from);
-            slot.done.send_replace(Some(result));
             slot.drained.store(true, Ordering::Release);
+            work.completion.finish(result);
         });
     };
     let mut delivered = one.delivery.subscribe();
@@ -1053,10 +1053,11 @@ async fn db_failure_callback_delivery_precedes_complete_and_survives_observer_dr
         // Pause only after real successful SQL, before the production DTO conversion.
         prepared.send(Arc::downgrade(&file_use)).unwrap();
         resume_delivery.await.unwrap();
+        let work = receive.unwrap();
         let replied = worker
             .reply_callback(
                 completing.clone(),
-                receive.unwrap(),
+                work.receive,
                 order,
                 Ok(sql),
                 file_use.clone(),
@@ -1066,8 +1067,8 @@ async fn db_failure_callback_delivery_precedes_complete_and_survives_observer_dr
         if let Err(error) = &result {
             worker.retain_if_fatal(error);
         }
-        completing.done.send_replace(Some(result));
         completing.drained.store(true, Ordering::Release);
+        work.completion.finish(result);
     });
     let retained = tokio::time::timeout(WAIT, ready).await.unwrap().unwrap();
     let pool = inner.store.connection().get_sqlite_connection_pool();
@@ -1100,7 +1101,7 @@ async fn db_failure_callback_delivery_precedes_complete_and_survives_observer_dr
         "conversion fatal still waits for Complete"
     );
     assert!(!inner.admission.lock().unwrap().closing);
-    assert!(slot.done.borrow().is_none());
+    assert!(slot.done.completed().is_none());
     assert!(!slot.drained.load(Ordering::Acquire));
     assert!(slot.reply.lock().unwrap().outcome.is_none());
     assert!(inner.snapshots.try_lock().is_ok());
@@ -1133,10 +1134,11 @@ async fn db_failure_callback_delivery_precedes_complete_and_survives_observer_dr
         let file_use = worker.acquire_writeback_use().await.unwrap();
         let _turn = worker.callbacks.turn.lock().await;
         let order = worker.snapshots.clone().lock_owned().await;
+        let work = negative_receive.unwrap();
         let replied = worker
             .reply_callback(
                 completing.clone(),
-                negative_receive.unwrap(),
+                work.receive,
                 order,
                 Err(publisher_error.clone()),
                 file_use.clone(),
@@ -1152,12 +1154,12 @@ async fn db_failure_callback_delivery_precedes_complete_and_survives_observer_dr
         if let Err(error) = &result {
             worker.retain_if_fatal(error);
         }
-        completing.done.send_replace(Some(result));
         completing.drained.store(true, Ordering::Release);
+        work.completion.finish(result);
     });
     let mut draining = Box::pin(inner.callbacks.drain());
     assert!(futures::poll!(&mut draining).is_pending());
-    assert!(slot.done.borrow().is_none());
+    assert!(slot.done.completed().is_none());
     assert!(!slot.drained.load(Ordering::Acquire));
     assert!(retained.upgrade().is_some());
     // Only this test logger drains here. Production submits the event without
@@ -1222,7 +1224,7 @@ async fn db_failure_callback_delivery_precedes_complete_and_survives_observer_dr
         &*negative_slot.delivery.borrow(),
         Some(wire::CallbackDelivery::Failed { .. })
     ));
-    assert!(negative_slot.done.borrow().is_none());
+    assert!(negative_slot.done.completed().is_none());
     assert!(!negative_slot.drained.load(Ordering::Acquire));
     assert!(futures::poll!(&mut draining).is_pending());
     let Err(crate::Error::Publisher(publisher::Error::Catalog(catalog::CatalogError::Database(

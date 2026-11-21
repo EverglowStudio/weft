@@ -12,6 +12,7 @@ weft-storage = { path = "../weft-storage" }
 weft-ingest = { path = "../weft-ingest" }
 weft-plugin-host = { path = "../weft-plugin-host" }
 weft-plugin-sdk = { path = "../weft-plugin-sdk" }
+weft-host = { path = "../weft-host" }
 weft-host-logging = { path = "../weft-host-logging" }
 weft-mount-catalog = { path = "../weft-mount-catalog" }
 weft-file-cache = { path = "../weft-file-cache" }

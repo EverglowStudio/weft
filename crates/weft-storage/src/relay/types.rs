@@ -145,6 +145,15 @@ pub struct RelayReceipt {
     pub acknowledged_revision: u64,
 }
 impl RelayReceipt {
+    pub fn state(&self) -> crate::ledger::ReceiptState {
+        crate::ledger::ReceiptState {
+            sequence: self.sequence as i64,
+            revision: self.revision as i64,
+            withdrawn: self.withdrawn,
+            acknowledged: self.acknowledged_revision as i64,
+        }
+    }
+
     pub fn validate(&self) -> RelayResult<()> {
         self.command.validate()?;
         if self.sequence == 0

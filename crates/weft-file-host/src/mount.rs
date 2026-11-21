@@ -15,10 +15,7 @@ pub use process::identity as extension_process_identity;
 pub use writeback::WritebackPage;
 
 use crate::{Error, FileHost, Result, Services};
-use futures::{
-    FutureExt,
-    future::{BoxFuture, Shared},
-};
+use futures::{FutureExt, future::BoxFuture};
 use std::{
     collections::BTreeMap,
     path::PathBuf,
@@ -35,8 +32,8 @@ use weft_mount_publisher::{MountedSession, Publisher};
 use weft_storage::{DatabaseBackend, DatabaseError, Store};
 use weft_writeback::{Limits, Writeback};
 
-pub(crate) type Opening = Shared<BoxFuture<'static, Result<Arc<MountHost>>>>;
-type Completion = Shared<BoxFuture<'static, Result<()>>>;
+pub(crate) type Opening = weft_core::task::Owned<Result<Arc<MountHost>>>;
+type Completion = weft_core::task::Owned<Result<()>>;
 pub const MAX_HANDLES: usize = 128;
 pub const MAX_OPERATIONS: usize = 32;
 pub const MAX_REPLIES: usize = 128;
@@ -186,7 +183,8 @@ impl FileHost {
                 }
                 result
             });
-            let opening = async move { task.await? }.boxed().shared();
+            let opening =
+                weft_core::task::Owned::observe(async move { task.await? }, Error::task_lost);
             *slot = Some(opening.clone());
             opening
         };
@@ -607,7 +605,7 @@ impl Inner {
             // then drops its root descriptor. Keep every bridge path alive here.
             inner.publisher.close().await.map_err(Error::from)
         });
-        let done = async move { task.await? }.boxed().shared();
+        let done = weft_core::task::Owned::observe(async move { task.await? }, Error::task_lost);
         *preparing = Some(done.clone());
         done
     }
@@ -622,7 +620,7 @@ impl Inner {
         let prepared = self.begin_prepare_unmount();
         let inner = self.clone();
         let task = tokio::spawn(async move { inner.drain(prepared).await });
-        let done = async move { task.await? }.boxed().shared();
+        let done = weft_core::task::Owned::observe(async move { task.await? }, Error::task_lost);
         *closing = Some(done.clone());
         done
     }
