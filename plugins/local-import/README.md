@@ -142,7 +142,7 @@ For `dir/movie.mp4`, the only sibling candidates are `dir/movie.json` and
 candidate reports `unreadable`. Neither wins. An entry with the
 case-sensitive extension `.json` is parsed as its own observation and stays an
 independently discoverable/readable file. Selecting a single JSON file permits
-parsing that file alone. No cover, subtitle, archive, provider-specific, post-export,
+parsing that file alone. No cover, subtitle, archive, third-party site export,
 or legacy normalized `downie.v1` format is interpreted. Unknown fields do not
 become product properties, and URLs are not fetched.
 

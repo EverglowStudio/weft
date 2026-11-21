@@ -1,4 +1,4 @@
-use crate::{RouteClientError as Error, RouteEndpoint, RouteLease};
+use super::{RouteClientError as Error, RouteEndpoint, RouteLease};
 use bytes::Bytes;
 use std::{sync::Arc, time::Duration};
 use tokio::{io::DuplexStream, net::TcpStream};

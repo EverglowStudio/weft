@@ -37,6 +37,16 @@ pub fn check_manifest(value: &Manifest) -> Result<(), ConnectError> {
     {
         return Err(ConnectError::invalid_argument("invalid plugin manifest"));
     }
+    if value.metadata.len() > MAX_MANIFEST_METADATA_BYTES {
+        return Err(ConnectError::resource_exhausted(
+            "plugin manifest metadata exceeds 16 KiB",
+        ));
+    }
+    if !value.metadata.is_empty() && std::str::from_utf8(&value.metadata).is_err() {
+        return Err(ConnectError::invalid_argument(
+            "invalid plugin manifest metadata",
+        ));
+    }
     for (index, capability) in value.capabilities.iter().enumerate() {
         if !matches!(
             capability.as_str(),

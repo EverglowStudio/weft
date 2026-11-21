@@ -1,3 +1,4 @@
+use crate::ffmpeg_progress::{FFMPEG_ARGS, Stage};
 use crate::{
     Container, DerivationRequest, Error, MAX_INPUT_PIXELS, Operation, Preset, Result,
     VideoStreamInfo, VideoStreamKind,
@@ -6,7 +7,6 @@ use crate::{
 };
 use serde::Deserialize;
 use std::{fs::File, path::Path};
-use crate::ffmpeg_progress::{FFMPEG_ARGS, Stage};
 use weft_plugin_sdk::ProgressPhase;
 
 const MAX_PACKETS: usize = 16_384;

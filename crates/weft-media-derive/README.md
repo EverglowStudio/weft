@@ -577,7 +577,7 @@ result remain. A finish does not cancel another invocation.
 
 Private CAS copy reports Transfer bytes; probe, generation, verification and
 candidate publication have distinct stages. Cache reuse emits Reused. Video
-FFmpeg stdout is parsed incrementally using `weft-media-derive::ffmpeg_progress`, with
+FFmpeg stdout is parsed incrementally using `weft-media-derive`'s `progress` parser, with
 that module's line/batch/stream limits and typed errors, in the original child
 and scoped pipe readers. FFprobe JSON and libvips capture paths retain their
 existing limits. Video processing uses raw `out_time_us` with Unknown total

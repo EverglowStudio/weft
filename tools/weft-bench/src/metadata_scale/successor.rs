@@ -40,7 +40,7 @@ const FILES: [&str; 5] = [
     "million-successor-growth.json",
     "million-successor-growth.next.json",
 ];
-const SOURCE_DIR: &str = "crates/weft-core/examples/metadata_scale/";
+const SOURCE_DIR: &str = "tools/weft-bench/src/metadata_scale/";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

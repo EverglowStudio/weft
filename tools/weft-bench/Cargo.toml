@@ -1,0 +1,49 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "weft-bench"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "metadata_scale"
+path = "src/metadata_scale.rs"
+
+[dependencies]
+blake3 = "1"
+md-5 = { version = "=0.11.0", default-features = false }
+sea-orm = { version = "=2.0.2", default-features = false, features = ["sqlx-sqlite", "runtime-tokio"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["sync", "macros", "rt", "rt-multi-thread", "time", "io-util", "fs", "process"] }
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
+uuid = { version = "1", features = ["v4"] }
+weft-core = { path = "../../crates/weft-core" }
+weft-storage = { path = "../../crates/weft-storage" }
+
+[profile.dev]
+debug = 0
+
+[profile.test]
+debug = 0
+
+[profile.release]
+debug = 0
+strip = "debuginfo"
+
+[profile.profiling]
+inherits = "release"
+opt-level = 3
+debug = 2
+strip = "none"
+incremental = false
+
+[patch.crates-io]
+tracing-core = { path = "../../vendor/tracing-core" }

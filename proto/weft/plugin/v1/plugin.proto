@@ -30,6 +30,9 @@ message Manifest {
   repeated string capabilities = 4; // discover, resolve, read, action
   // Assigned by SDK Server, unique to this serving process instance.
   string instance_id = 5;
+  // Optional bounded UTF-8 JSON metadata declared by the plugin (view layout,
+  // short code, diagnostic labels). Preserved opaquely by platform host.
+  bytes metadata = 6;
 }
 message Invocation {
   string request_id = 1;

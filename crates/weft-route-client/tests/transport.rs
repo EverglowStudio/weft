@@ -145,7 +145,7 @@ async fn socks_connector_preserves_domain_and_revocation_closes_idle_socket() {
         let len = socket.read_u8().await.unwrap();
         let mut domain = vec![0; len as usize];
         socket.read_exact(&mut domain).await.unwrap();
-        assert_eq!(domain, b"stream.invalid");
+        assert_eq!(domain, b"example.invalid");
         assert_eq!(socket.read_u16().await.unwrap(), 443);
         socket
             .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 1])
@@ -161,7 +161,7 @@ async fn socks_connector_preserves_domain_and_revocation_closes_idle_socket() {
     });
     let stop = CancellationToken::new();
     let client = RouteClient::new(lease(RouteEndpoint::Mixed { address }), stop.clone()).unwrap();
-    let mut stream = client.connect_tcp("stream.invalid", 443).await.unwrap();
+    let mut stream = client.connect_tcp("example.invalid", 443).await.unwrap();
     stream.write_all(&[42; 16]).await.unwrap();
     let mut nonce = [0; 16];
     stream.read_exact(&mut nonce).await.unwrap();
@@ -172,7 +172,7 @@ async fn socks_connector_preserves_domain_and_revocation_closes_idle_socket() {
         .unwrap()
         .unwrap();
     assert!(matches!(
-        client.connect_tcp("stream.invalid", 443).await,
+        client.connect_tcp("example.invalid", 443).await,
         Err(RouteClientError::Cancelled)
     ));
     server.await.unwrap();

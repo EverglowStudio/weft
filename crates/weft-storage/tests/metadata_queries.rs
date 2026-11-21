@@ -1877,7 +1877,7 @@ async fn candidate_query_contract(store: &Store) {
             }
             let item_position = if let Some(index) = driver {
                 let (alias, index) = if bounded_lower {
-                    ("range_property", "weft_item_property_lookup")
+                    ("range_property", "weft_item_property_value_prefix")
                 } else {
                     ("candidate", index)
                 };

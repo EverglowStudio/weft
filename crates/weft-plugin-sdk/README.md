@@ -127,8 +127,8 @@ complete encoded request and response each fit the existing
 `MAX_CONTROL_BYTES` (1 MiB), including identity and context. Payload and context
 are neither parsed nor logged by SDK/host. Providers own the whitelist,
 versioned action names and any smaller input/result limits. In particular,
-the `synthetic.quote.v1` / `synthetic.start.v1` contracts impose 32 KiB payload and
-result limits; that site policy is not a generic SDK payload limit.
+provider-specific action contracts may impose smaller payload and result limits
+(such as 32 KiB); that policy belongs to the provider rather than the SDK.
 
 `Manifest.capabilities` must explicitly contain `action`. Missing capability
 or the default trait method returns `Unimplemented`; there is no Resolve

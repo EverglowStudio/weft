@@ -4,8 +4,8 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
 };
-use weft_media_derive::{CasSource, DerivationRequest, RECIPE_VERSION};
 use weft_media_derive::ffmpeg_progress::{Parser, STREAM_BYTES};
+use weft_media_derive::{CasSource, DerivationRequest, RECIPE_VERSION};
 
 const RECIPE_SHA256: &str = "5c1028da1820749d903106727a04199ec63990b3fae13b13632bd1b76c75d682";
 

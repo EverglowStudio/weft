@@ -23,6 +23,8 @@ use weft_plugin_sdk::*;
 pub const DEADLINE: Duration = Duration::from_secs(5);
 pub const PENDING: Duration = Duration::from_millis(40);
 
+static SPAWN_GATE: Mutex<()> = Mutex::new(());
+
 type Key = (String, String, u64, u64);
 fn key(call: &Invocation) -> Key {
     (
@@ -133,22 +135,26 @@ impl ToolPlugin {
             .join(format!("call-{}", call.invocation.lease_id));
         std::fs::create_dir(&scratch).unwrap();
         std::fs::write(scratch.join("partial-output"), b"unpublished bytes").unwrap();
-        let (provider, provider_gone) = StdUnixStream::pair().unwrap();
-        provider_gone.set_nonblocking(true).unwrap();
-        let (release, observer_release) = UnixStream::pair().unwrap();
-        // The shell uses builtins and then execs cat: one direct child, with
-        // real stdin/stdout/stderr pipes and no descendant process tree.
-        let mut child = Command::new("/bin/sh")
-            .args([
-                "-c",
-                "printf 'stdout\n'; printf 'stderr\n' >&2; exec /bin/cat",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+        let (provider, provider_gone, release, observer_release, mut child) = {
+            let _gate = SPAWN_GATE.lock().unwrap();
+            let (provider, provider_gone) = StdUnixStream::pair().unwrap();
+            provider_gone.set_nonblocking(true).unwrap();
+            let (release, observer_release) = UnixStream::pair().unwrap();
+            // The shell uses builtins and then execs cat: one direct child, with
+            // real stdin/stdout/stderr pipes and no descendant process tree.
+            let child = Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "printf 'stdout\n'; printf 'stderr\n' >&2; exec /bin/cat",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            (provider, provider_gone, release, observer_release, child)
+        };
         let pid = child.id().unwrap();
         let stdin = child.stdin.take().unwrap();
         let mut stdout = child.stdout.take().unwrap();
@@ -214,11 +220,14 @@ impl ToolPlugin {
         // EOF is proof that the provider future/stream released its descriptor,
         // independent of its cancellation token or a synthetic completion flag.
         let mut byte = [0];
-        let order_error = match job.provider_gone.read(&mut byte) {
-            Ok(0) => None,
-            _ => Some(ConnectError::internal(
-                "provider was not dropped before cleanup",
-            )),
+        let order_error = {
+            let _gate = SPAWN_GATE.lock().unwrap();
+            match job.provider_gone.read(&mut byte) {
+                Ok(0) => None,
+                _ => Some(ConnectError::internal(
+                    "provider was not dropped before cleanup",
+                )),
+            }
         };
         self.0.finishing.try_send(call.invocation.clone()).unwrap();
         // A real pipe controls the test boundary; the child and scratch remain
@@ -386,6 +395,7 @@ pub fn assert_live(started: &Started) {
 }
 
 fn pid_alive(pid: u32) -> bool {
+    let _gate = SPAWN_GATE.lock().unwrap();
     std::process::Command::new("/bin/kill")
         .args(["-0", &pid.to_string()])
         .stdout(Stdio::null())

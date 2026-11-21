@@ -1,3 +1,4 @@
+use crate::ffmpeg_progress::Stage;
 use crate::{
     CasSource, DerivationReport, DerivationRequest, Error, MAX_CACHE_BYTES, MAX_CANDIDATES,
     MAX_OUTPUT_BYTES, MAX_SOURCE_BYTES, Result,
@@ -12,7 +13,6 @@ use std::{
     time::Instant,
 };
 use weft_core::files::{FileStore, FileUse};
-use crate::ffmpeg_progress::Stage;
 use weft_plugin_sdk::{ProgressPhase, ProgressTotalKind, ProgressUnit};
 
 pub(crate) struct Scratch {

@@ -761,7 +761,7 @@ async fn damaged_unsupported_and_oversized_sidecars_are_explicit_partial_results
         ("broken", b"{".to_vec(), SidecarStatus::Invalid),
         (
             "unknown",
-            br#"{"format":"unsupported","title":"not a supported sidecar"}"#.to_vec(),
+            br#"{"format":"external-export","title":"not a supported sidecar"}"#.to_vec(),
             SidecarStatus::Unsupported,
         ),
         (

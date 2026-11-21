@@ -5,7 +5,7 @@
 pub mod proto {
     include!(concat!(env!("OUT_DIR"), "/_connectrpc.rs"));
 }
-pub use connectrpc::{ConnectError, ErrorCode};
+pub use connectrpc::{ConnectError, ErrorCode, ErrorDetail};
 pub use proto::weft::plugin::v1::*;
 
 pub const PROTOCOL_VERSION: u32 = 2;
@@ -13,6 +13,7 @@ pub const MAX_PROGRESS_BYTES: usize = 4096;
 pub const MAX_PROGRESS_STAGES: u64 = 256;
 pub const PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 pub const MAX_PAGE_RECORDS: usize = 128;
+pub const MAX_MANIFEST_METADATA_BYTES: usize = 16 * 1024;
 pub const MAX_CONTROL_BYTES: usize = 1024 * 1024;
 pub const MAX_ACTION_NAME_BYTES: usize = 128;
 pub const MAX_CHUNK_BYTES: usize = 256 * 1024;
@@ -28,6 +29,9 @@ mod progress;
 #[cfg(unix)]
 pub use progress::ProgressReporter;
 pub use progress::{ProgressValidator, check_progress, check_progress_frame};
+
+#[cfg(feature = "route")]
+pub mod route;
 
 #[cfg(unix)]
 mod runtime;

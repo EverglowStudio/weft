@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: weft-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: never
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+    steps:
+      - name: Check read token
+        env:
+          WEFT_READ_TOKEN: ${{ secrets.WEFT_READ_TOKEN }}
+        run: |
+          if [ -z "$WEFT_READ_TOKEN" ]; then
+            echo "::error::secrets.WEFT_READ_TOKEN is required to fetch nested private fork submodules." >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.WEFT_READ_TOKEN }}
+          submodules: recursive
+          persist-credentials: false
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y pkg-config libssl-dev protobuf-compiler
+      - name: Install pinned Rust toolchain
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+          rustup toolchain install "$version" --profile minimal --component rustfmt --component clippy --target wasm32-unknown-unknown
+          echo "RUSTUP_TOOLCHAIN=$version" >> "$GITHUB_ENV"
+      - name: Format check
+        run: |
+          python3 - <<'PY'
+          import pathlib, subprocess, tomllib
+          members = tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["members"]
+          pkgs = sorted(tomllib.loads(pathlib.Path(m, "Cargo.toml").read_text())["package"]["name"] for m in members)
+          args = ["cargo", "fmt"] + [arg for pkg in pkgs for arg in ("-p", pkg)] + ["--", "--check"]
+          subprocess.run(args, check=True)
+          PY
+      - name: Clippy
+        run: |
+          cargo clippy --workspace --all-targets --locked -- \
+            -D clippy::await_holding_lock \
+            -D clippy::await_holding_refcell_ref \
+            -D clippy::dbg_macro
+      - name: Build local-import fixture provider
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+          proc = subprocess.run(
+              ["cargo", "build", "--manifest-path", "plugins/local-import/Cargo.toml",
+               "--locked", "--bin", "weft-local-import", "--message-format=json"],
+              text=True, capture_output=True, check=True,
+          )
+          msgs = [json.loads(line) for line in proc.stdout.splitlines() if line.strip().startswith("{")]
+          bins = [m for m in msgs if m.get("reason") == "compiler-artifact"
+                  and m.get("target", {}).get("name") == "weft-local-import" and m.get("executable")]
+          assert len(bins) == 1, f"expected 1 local-import bin, got {len(bins)}"
+          pkg_id = bins[0]["package_id"]
+          arts = [v for m in msgs if m.get("reason") == "build-script-executed" and m.get("package_id") == pkg_id
+                  for k, v in m.get("env", []) if k == "WEFT_LOCAL_IMPORT_ARTIFACT"]
+          assert len(arts) == 1, f"expected 1 artifact id, got {len(arts)}"
+          with open(os.environ["GITHUB_ENV"], "a") as fh:
+              fh.write(f"WEFT_LOCAL_IMPORT_EXECUTABLE={bins[0]['executable']}\n")
+              fh.write(f"WEFT_LOCAL_IMPORT_ARTIFACT={arts[0]}\n")
+          PY
+      - name: Native tests
+        run: cargo test --workspace --locked --no-fail-fast
+      - name: WASM check
+        run: cargo check --workspace --locked --target wasm32-unknown-unknown

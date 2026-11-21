@@ -60,7 +60,7 @@ fn action_names_are_bounded_utf8_bytes_without_site_specific_dispatch() {
         check_action_request(&request).unwrap_err().code,
         ErrorCode::InvalidArgument
     );
-    for name in ["synthetic.quote.v1", "synthetic.start.v1", "other.action.v9"] {
+    for name in ["example.quote.v1", "example.start.v1", "other.action.v9"] {
         request.action = name.into();
         check_action_request(&request).unwrap();
     }
@@ -70,6 +70,30 @@ fn action_names_are_bounded_utf8_bytes_without_site_specific_dispatch() {
     assert_eq!(
         check_action_request(&request).unwrap_err().code,
         ErrorCode::InvalidArgument
+    );
+}
+
+#[test]
+fn manifest_metadata_is_bounded_utf8() {
+    let mut manifest = Manifest {
+        protocol_version: PROTOCOL_VERSION,
+        plugin_id: "example.provider".into(),
+        artifact: "rev-1".into(),
+        capabilities: vec!["discover".into()],
+        instance_id: "instance-1".into(),
+        metadata: br#"{"view":{"id":"example","short_code":"ex"}}"#.to_vec(),
+        ..Default::default()
+    };
+    check_manifest(&manifest).unwrap();
+    manifest.metadata = vec![0xff];
+    assert_eq!(
+        check_manifest(&manifest).unwrap_err().code,
+        ErrorCode::InvalidArgument
+    );
+    manifest.metadata = vec![b'a'; MAX_MANIFEST_METADATA_BYTES + 1];
+    assert_eq!(
+        check_manifest(&manifest).unwrap_err().code,
+        ErrorCode::ResourceExhausted
     );
 }
 

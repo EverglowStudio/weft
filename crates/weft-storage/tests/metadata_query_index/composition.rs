@@ -109,7 +109,7 @@ pub(super) async fn heterogeneous_contract(store: &Store) {
             "longhair",
             "male",
             "female",
-            "fixture-alias",
+            "sample-alias",
             "unconfirmed-alias",
         ]
         .into_iter()
@@ -173,7 +173,7 @@ pub(super) async fn heterogeneous_contract(store: &Store) {
         ),
         assertion(
             "confirmed-alias",
-            &item["fixture-alias"],
+            &item["sample-alias"],
             &item["glasses"],
             "tag_alias",
             json!({"trove:confirmed":true}),
@@ -208,7 +208,7 @@ pub(super) async fn heterogeneous_contract(store: &Store) {
         ));
         if name != "untagged" {
             let tag = match name {
-                "alias" => "fixture-alias",
+                "alias" => "sample-alias",
                 "unconfirmed" => "unconfirmed-alias",
                 "child" => "child-tag",
                 _ => "glasses",
