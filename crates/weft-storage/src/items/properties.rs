@@ -264,12 +264,17 @@ fn read_value(value: ValueOrContainer, depth: usize, budget: &mut Budget) -> Ite
 
 fn root(meta: &LoroMap) -> ItemResult<LoroMap> {
     match meta.get("properties") {
-        Some(ValueOrContainer::Container(Container::Map(map))) => Ok(map),
+        Some(ValueOrContainer::Container(Container::Map(map))) if map.id().is_mergeable() => {
+            Ok(map)
+        }
         _ => Err(ItemError::Schema),
     }
 }
 
 pub(super) fn read(meta: &LoroMap) -> ItemResult<ItemProperties> {
+    if meta.get("properties").is_none() {
+        return Ok(ItemProperties::new());
+    }
     let Value::Object(values) = read_value(
         ValueOrContainer::Container(Container::Map(root(meta)?)),
         0,
@@ -418,6 +423,9 @@ fn list_value(list: &LoroList, index: usize, value: &ItemPropertyValue) -> ItemR
 }
 
 pub(super) fn write(meta: &LoroMap, values: &ItemProperties) -> ItemResult<()> {
+    if values.is_empty() && meta.get("properties").is_none() {
+        return Ok(());
+    }
     let mut budget = Budget::default();
     budget.collection(values.len())?;
     for (key, value) in values {
@@ -443,7 +451,12 @@ pub(super) fn set(meta: &LoroMap, key: &str, value: Option<&Value>) -> ItemResul
         budget.key(key)?;
         validate_json(value, 1, &mut budget)?;
     }
-    let map = root(meta)?;
+    if value.is_none() && meta.get("properties").is_none() {
+        return Ok(());
+    }
+    let map = meta
+        .ensure_mergeable_map("properties")
+        .map_err(crdt::loro_error)?;
     match value {
         Some(value) => map_json(&map, key, value)?,
         None => map.delete(key).map_err(|_| ItemError::Crdt)?,
@@ -530,8 +543,17 @@ fn range(index: u32, len: u32, size: usize) -> ItemResult<()> {
 
 pub(super) fn edit(meta: &LoroMap, mutations: &[ItemPropertyMutation]) -> ItemResult<()> {
     validate_mutations(mutations)?;
-    let root = root(meta)?;
     for mutation in mutations {
+        let root = match crdt::optional_map(meta, "properties")? {
+            Some(map) => map,
+            None => match mutation {
+                ItemPropertyMutation::MapSet { path, .. } if path.is_empty() => meta
+                    .ensure_mergeable_map("properties")
+                    .map_err(crdt::loro_error)?,
+                ItemPropertyMutation::MapDelete { path, .. } if path.is_empty() => continue,
+                _ => return Err(ItemError::InvalidMutation),
+            },
+        };
         match mutation {
             ItemPropertyMutation::MapSet { path, key, value } => {
                 let Container::Map(map) = resolve(&root, path)? else {

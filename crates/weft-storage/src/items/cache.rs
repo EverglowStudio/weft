@@ -6,7 +6,7 @@ use super::{
     *,
 };
 use crate::{Store, repository::db};
-use loro::{ExportMode, LoroDoc, LoroGraph, VersionVector};
+use loro::{ExportMode, GlobalMemoryBudget, LoroDoc, LoroMap, MemoryBudget, VersionVector};
 use sea_orm::{DatabaseTransaction, EntityTrait, QuerySelect};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -36,20 +36,20 @@ impl Candidate {
     pub fn append(
         &mut self,
         count: usize,
-        write: &impl Fn(&LoroGraph, usize) -> ItemResult<()>,
+        write: &impl Fn(&LoroMap, usize) -> ItemResult<()>,
     ) -> ItemResult<usize> {
         if self.allocation_full {
             return Ok(0);
         }
-        let mut count = count.min(MAX_ITEM_SHARD_RECORDS - self.records);
+        let mut count = count.min(self.kind.record_limit() - self.records);
         while count > 0 {
             let _timer = Timer::start(Phase::ShardAppendTrial);
             let doc = self.doc.fork();
             doc.set_peer_id(self.doc.peer_id())
                 .map_err(|_| ItemError::Crdt)?;
             let watch = crdt::Watch::new(&doc, self.kind);
-            write(&doc.get_graph(self.kind.name()), count)?;
-            doc.commit();
+            write(&doc.get_map(self.kind.name()), count)?;
+            doc.try_commit().map_err(crdt::loro_error)?;
             let bytes = timed!(
                 ShardTrialSnapshotEncode,
                 doc.export(ExportMode::Snapshot)
@@ -67,8 +67,8 @@ impl Candidate {
         Ok(0)
     }
 
-    pub fn graph(&self) -> LoroGraph {
-        self.doc.get_graph(self.kind.name())
+    pub fn root(&self) -> LoroMap {
+        self.doc.get_map(self.kind.name())
     }
     pub fn snapshot(&self) -> ItemResult<Vec<u8>> {
         let _timer = Timer::start(Phase::ShardSnapshotEncode);
@@ -193,6 +193,26 @@ pub(super) fn writer(peer: u64, doc_id: &str) -> u64 {
             .expect("fixed hash prefix"),
     )
 }
+fn configure_global_budget() {
+    static GLOBAL: std::sync::Once = std::sync::Once::new();
+    GLOBAL.call_once(|| {
+        loro::set_global_memory_budget(
+            GlobalMemoryBudget::new()
+                .with_max_heap_bytes(512 * 1024 * 1024)
+                .with_max_kv_block_cache_bytes(16 * 1024 * 1024),
+        );
+    });
+}
+
+/// A document can expand well beyond its compressed snapshot during replay.
+fn configure_shard(doc: &LoroDoc) {
+    doc.set_memory_budget(
+        MemoryBudget::new()
+            .with_max_doc_bytes(128 * 1024 * 1024)
+            .with_max_import_blob_bytes(MAX_ITEM_SHARD_BYTES),
+    );
+}
+
 pub(super) fn fresh(
     key: &ItemSpaceKey,
     id: String,
@@ -201,7 +221,9 @@ pub(super) fn fresh(
     peer: u64,
     header: bool,
 ) -> ItemResult<Candidate> {
+    configure_global_budget();
     let doc = LoroDoc::new();
+    configure_shard(&doc);
     doc.set_peer_id(writer(peer, &id))
         .map_err(|_| ItemError::Crdt)?;
     let watch = crdt::Watch::new(&doc, kind);
@@ -256,9 +278,6 @@ impl Store {
         if candidates.contains_key(id) {
             return Ok(());
         }
-        if candidates.len() >= MAX_ITEM_SHARD_DOCS {
-            return Err(ItemError::Capacity);
-        }
         use shard::Column::*;
         let row = db!(shard::Entity::find_by_id((
             key.app_id.clone(),
@@ -272,6 +291,7 @@ impl Store {
             DocId,
             Kind,
             AllocationOwner,
+            AllocationBucket,
             Records,
             Revision,
             SnapshotBytes,
@@ -290,6 +310,16 @@ impl Store {
             return Err(ItemError::Schema);
         }
         let kind = ItemShardKind::parse(&row.kind)?;
+        if row.allocation_bucket != kind.bucket_for_id(id)?
+            || row.records as usize > kind.record_limit()
+        {
+            return Err(ItemError::Schema);
+        }
+        if candidates.values().map(|c| c.encoded_bytes).sum::<usize>() + row.snapshot_bytes as usize
+            > MAX_ITEM_CANDIDATE_BYTES
+        {
+            return Err(ItemError::Capacity);
+        }
         let cached = self
             .item_cache
             .lock()
@@ -313,11 +343,11 @@ impl Store {
             {
                 return Err(ItemError::Schema);
             }
-            let doc = LoroDoc::new();
-            let status = doc.import(&bytes).map_err(|_| ItemError::Schema)?;
-            if status.pending.is_some() {
-                return Err(ItemError::Schema);
-            }
+            configure_global_budget();
+            let doc = LoroDoc::from_snapshot_bytes(bytes.into())
+                .map_err(|error| crdt::import_error(error, ItemError::Schema))?;
+            configure_shard(&doc);
+            doc.try_reclaim_to_budget().map_err(crdt::loro_error)?;
             // A caller may own an uncommitted outer transaction. Never cache SQL reads here.
             self.item_cache
                 .lock()

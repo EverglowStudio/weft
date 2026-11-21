@@ -18,7 +18,6 @@ struct Entry {
     edge_id: Vec<u8>,
     parent_id: Vec<u8>,
     doc_id: String,
-    native_id: String,
     position: Vec<u8>,
 }
 fn col(t: &str, c: &str) -> Expr {
@@ -31,7 +30,7 @@ fn visible(
     exclude: &str,
 ) -> ItemResult<SelectStatement> {
     let mut q = Query::select();
-    for c in ["edge_id", "parent_id", "doc_id", "native_id", "position"] {
+    for c in ["edge_id", "parent_id", "doc_id", "position"] {
         q.column((Alias::new("e"), Alias::new(c)));
     }
     q.from_as(Alias::new("weft_item_edge"), Alias::new("e"))
@@ -305,8 +304,10 @@ impl Store {
             self.load_shard(tx, key, peer, candidates, &entry.doc_id)
                 .await?;
             crdt::set_placement(
-                &candidates[&entry.doc_id].graph(),
-                crdt::native_edge(&entry.native_id)?,
+                &crdt::entity(
+                    &candidates[&entry.doc_id].root(),
+                    &physical_keys::uuid_string(&entry.edge_id)?,
+                )?,
                 &crdt::Placement {
                     parent_id: parent.into(),
                     position,

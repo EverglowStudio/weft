@@ -126,16 +126,16 @@ async fn selected_rows_keep_missing_duplicate_extra_and_wrap_order() {
 }
 
 #[test]
-fn planning_never_expands_four_operations_or_eight_parts_or_validates_early() {
+fn planning_bounds_operations_and_manifest_parts_without_early_validation() {
     let key = key();
     let manifests: Vec<_> = (1..=5)
-        .map(|i| manifest(&key, i, MAX_ITEM_SHARD_DOCS))
+        .map(|i| manifest(&key, i, MAX_ITEM_MANIFEST_PARTS))
         .collect();
     let ids: Vec<_> = manifests.iter().map(|m| m.batch_id.clone()).collect();
     let mut rows: Vec<_> = manifests.iter().map(operation).collect();
     assert_eq!(
         RecoveryOffsets::new(&ids, &rows).parts.len(),
-        4 * MAX_ITEM_SHARD_DOCS
+        4 * MAX_ITEM_MANIFEST_PARTS
     );
     rows[0].manifest = None;
     rows[1].manifest = Some(b"{".to_vec());
@@ -152,9 +152,8 @@ fn planning_never_expands_four_operations_or_eight_parts_or_validates_early() {
 
 async fn query_contract(store: &Store) {
     let key = key();
-    let manifests: Vec<_> = (1..=4)
-        .map(|i| manifest(&key, i, MAX_ITEM_SHARD_DOCS))
-        .collect();
+    const PARTS: usize = 9;
+    let manifests: Vec<_> = (1..=4).map(|i| manifest(&key, i, PARTS)).collect();
     let ids: Vec<_> = manifests.iter().map(|m| m.batch_id.clone()).collect();
     let operations: Vec<_> = manifests.iter().map(operation).collect();
     let tx = persistence::begin(store).await.unwrap();
@@ -198,9 +197,9 @@ async fn query_contract(store: &Store) {
         }
     }
     assert!(facts.loaded);
-    assert_eq!(facts.parts.len(), 32);
+    assert_eq!(facts.parts.len(), 4 * PARTS);
     assert!(facts.parts.iter().all(|p| p.rows.len() <= 33));
-    assert!(facts.parts.iter().map(|p| p.rows.len()).sum::<usize>() <= 4 * 8 * 33);
+    assert!(facts.parts.iter().map(|p| p.rows.len()).sum::<usize>() <= 4 * PARTS * 33);
     assert_eq!(
         facts
             .missing(&tx, &key, &manifests[0].batch_id, &manifests[0].parts[0])
@@ -212,7 +211,7 @@ async fn query_contract(store: &Store) {
     assert!(facts.parts[1].rows.is_empty());
     // Repeated offset facts have the original BTreeSet semantics, not a count heuristic.
     let complete = &manifests[1];
-    facts.parts[8].rows = vec![Ok(0), Ok(0)];
+    facts.parts[PARTS].rows = vec![Ok(0), Ok(0)];
     assert_eq!(
         facts
             .missing(&tx, &key, &complete.batch_id, &complete.parts[0])

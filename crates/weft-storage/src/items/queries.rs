@@ -462,7 +462,7 @@ fn decode_list_at(
         let item = summary(&row)?;
         let edge = if anchor.is_some() {
             let id = physical_keys::uuid_result(&row, "", "edge_edge_id")?;
-            let position = loro::GraphPosition::try_from_bytes(row.try_get("", "edge_position")?)
+            let position = crdt::position_bytes(row.try_get("", "edge_position")?)
                 .map_err(|_| ItemError::Schema)?
                 .to_string();
             through = if ordered {
@@ -507,7 +507,7 @@ pub(super) fn edge_value(row: &QueryResult) -> ItemResult<ItemEdge> {
         relation,
         types: projected_types(&row.try_get::<String>("", "edge_types")?)?,
         name: row.try_get("", "edge_name")?,
-        position: loro::GraphPosition::try_from_bytes(row.try_get("", "edge_position")?)
+        position: crdt::position_bytes(row.try_get("", "edge_position")?)
             .map_err(|_| ItemError::Schema)?
             .to_string(),
         alive: true,
@@ -644,7 +644,6 @@ impl Store {
             "space_id",
             "item_id",
             "doc_id",
-            "native_id",
             "created_by",
             "kind",
             "types",
@@ -1237,9 +1236,7 @@ mod read_point_cursor_tests {
             retained("00000000-0000-4000-8000-000000000005"),
             retained("00000000-0000-4000-8000-000000000006"),
         ];
-        let position = loro::GraphPosition::try_from_bytes(vec![0x80])
-            .unwrap()
-            .to_string();
+        let position = crdt::position_bytes(vec![0x80]).unwrap().to_string();
         for point in &points {
             let ordered = ordered_cursor_at(point, &key, parent, &position, id).unwrap();
             for other in &points {

@@ -366,7 +366,7 @@ async fn entry_snapshots(store: &Store, expected: usize) -> BTreeMap<String, Sna
             let bytes = usize::try_from(row.try_get::<i32>("", "snapshot_bytes").unwrap()).unwrap();
             let hash: Vec<u8> = row.try_get("", "snapshot_hash").unwrap();
             let snapshot: Vec<u8> = row.try_get("", "snapshot").unwrap();
-            assert!((1..=4096).contains(&records));
+            assert!((1..=MAX_ITEM_ENTRY_SHARD_RECORDS).contains(&records));
             assert!((1..=8 * 1024 * 1024).contains(&bytes));
             assert_eq!(bytes, snapshot.len());
             assert_eq!(hash.as_slice(), blake3::hash(&snapshot).as_bytes());
@@ -537,7 +537,7 @@ async fn mixed_end_link_prefixes_cross_byte_shards_and_replay_after_reopen() {
     );
     const {
         assert!(
-            BATCHES * BATCH_SIZE < 4096,
+            BATCHES * BATCH_SIZE < MAX_ITEM_ENTRY_SHARD_RECORDS,
             "this fixture must hit bytes before records"
         );
     }
@@ -586,12 +586,12 @@ async fn mixed_end_link_prefixes_cross_the_record_limit_without_consuming_reject
     let store = Store::open("sqlite::memory:").await.unwrap();
     let seeded = seed(&store).await;
     let p = &seeded.created_items["p"];
-    let q = &seeded.created_items["q"];
+    // A single initial parent exercises record rollover within its allocation bucket.
     let c = &seeded.created_items["c"];
-    const BEFORE: usize = MAX_ITEM_SHARD_RECORDS - 17;
+    const BEFORE: usize = MAX_ITEM_ENTRY_SHARD_RECORDS - 17;
     const ADDED: usize = 64;
     let mut expected: Vec<_> = (0..BEFORE)
-        .map(|index| mixed_link(index, p, q, c))
+        .map(|index| mixed_link(index, p, p, c))
         .collect();
     let mut ids = BTreeMap::new();
     for (batch, mutations) in expected.chunks(MAX_ITEM_MUTATIONS).enumerate() {
@@ -608,13 +608,13 @@ async fn mixed_end_link_prefixes_cross_the_record_limit_without_consuming_reject
         "this fixture must hit records before bytes"
     );
     let mutations: Vec<_> = (BEFORE..BEFORE + ADDED)
-        .map(|index| mixed_link(index, p, q, c))
+        .map(|index| mixed_link(index, p, p, c))
         .collect();
     let before_state = store.item_state(&key()).await.unwrap();
     let mut invalid = mutations.clone();
     invalid.push(graph_link(
         "invalid-after-split",
-        q,
+        p,
         c,
         AUTHORED,
         &[""],
@@ -639,7 +639,7 @@ async fn mixed_end_link_prefixes_cross_the_record_limit_without_consuming_reject
     let after = entry_snapshots(&store, BEFORE + ADDED).await;
     assert_eq!(after.len(), 2);
     let old_id = before.keys().next().unwrap();
-    assert_eq!(after[old_id].records, MAX_ITEM_SHARD_RECORDS);
+    assert_eq!(after[old_id].records, MAX_ITEM_ENTRY_SHARD_RECORDS);
     assert_eq!(
         after
             .iter()

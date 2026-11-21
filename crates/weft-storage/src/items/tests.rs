@@ -4,29 +4,34 @@ use loro::LoroDoc;
 #[test]
 fn nested_property_events_mark_only_the_owning_item() {
     let doc = LoroDoc::new();
-    let graph = doc.get_graph("items");
-    let parent = graph.create_node().unwrap();
-    let child = graph.create_node().unwrap();
-    let unrelated = graph.create_node().unwrap();
-    let edge = graph.create_edge(parent, child).unwrap();
-    let other_edge = graph.create_edge(parent, unrelated).unwrap();
-    let metadata = graph.node_meta(child).unwrap();
-    let properties = metadata.ensure_mergeable_map("properties").unwrap();
-    doc.commit();
-
-    let watch = Watch::new(&doc, ItemShardKind::Items);
-    properties.insert("source", "\"JSON string\"").unwrap();
-    doc.commit();
-    let dirty = watch.take(&graph).unwrap();
-    assert_eq!(dirty.nodes, [child].into_iter().collect());
-    assert!(dirty.edges.is_empty());
-
-    graph.delete_node(child).unwrap();
-    doc.commit();
-    let dirty = watch.take(&graph).unwrap();
-    assert_eq!(dirty.nodes, [child].into_iter().collect());
-    assert_eq!(dirty.edges, [edge].into_iter().collect());
-    assert!(!dirty.edges.contains(&other_edge));
+    for kind in [ItemShardKind::Items, ItemShardKind::Entries] {
+        let root = doc.get_map(kind.name());
+        let id = uuid::Uuid::new_v4();
+        let other = uuid::Uuid::new_v4();
+        let entity = root.ensure_mergeable_map(&id.to_string()).unwrap();
+        let unrelated = root.ensure_mergeable_map(&other.to_string()).unwrap();
+        crdt::write_types(&unrelated, &[]).unwrap();
+        crdt::write_properties(&unrelated, &Default::default()).unwrap();
+        for key in ["types", "properties", "deletes"] {
+            assert!(unrelated.get(key).is_none());
+        }
+        assert!(crdt::alive(&unrelated).unwrap());
+        let properties = entity.ensure_mergeable_map("properties").unwrap();
+        let nested = properties.ensure_mergeable_map("nested").unwrap();
+        doc.commit();
+        let watch = Watch::new(&doc, kind);
+        nested.insert("source", "text").unwrap();
+        doc.commit();
+        assert_eq!(watch.take().unwrap(), [id].into_iter().collect());
+        crdt::delete(&entity).unwrap();
+        doc.commit();
+        assert_eq!(watch.take().unwrap(), [id].into_iter().collect());
+        assert!(!crdt::alive(&entity).unwrap());
+        crdt::restore(&entity).unwrap();
+        doc.commit();
+        assert_eq!(watch.take().unwrap(), [id].into_iter().collect());
+        assert!(crdt::alive(&entity).unwrap());
+    }
 }
 
 #[test]

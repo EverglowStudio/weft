@@ -82,7 +82,7 @@ pub(crate) async fn publication_edge(
         relation,
         types: serde_json::from_str(&row.types).map_err(|_| ItemError::Schema)?,
         name: row.name,
-        position: loro::GraphPosition::try_from_bytes(row.position)
+        position: crdt::position_bytes(row.position)
             .map_err(|_| ItemError::Schema)?
             .to_string(),
         alive: row.alive,

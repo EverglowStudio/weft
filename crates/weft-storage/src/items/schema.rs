@@ -9,7 +9,7 @@ use sea_orm::{
     },
 };
 
-pub(super) const SCHEMA_VERSION: i32 = 13;
+pub(super) const SCHEMA_VERSION: i32 = 14;
 
 pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
     let mut tables = Query::select();
@@ -120,6 +120,7 @@ pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
                 "workspace_id",
                 "kind",
                 "allocation_owner",
+                "allocation_bucket",
                 "records",
                 "doc_id",
             ],
@@ -138,12 +139,6 @@ pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
             true,
         ),
         (
-            "weft_item_native",
-            "weft_item",
-            vec!["space_id", "doc_id", "native_id"],
-            true,
-        ),
-        (
             "weft_item_title",
             "weft_item",
             vec!["space_id", "alive", "title_sort", "item_id"],
@@ -154,24 +149,6 @@ pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
             "weft_item",
             vec!["space_id", "alive", "item_id"],
             false,
-        ),
-        (
-            "weft_item_edge_native",
-            "weft_item_edge",
-            vec!["space_id", "doc_id", "native_id"],
-            true,
-        ),
-        (
-            "weft_item_edge_anchor",
-            "weft_item_edge",
-            vec!["space_id", "doc_id", "anchor_id"],
-            true,
-        ),
-        (
-            "weft_item_edge_reference",
-            "weft_item_edge",
-            vec!["space_id", "doc_id", "reference_id"],
-            true,
         ),
         (
             "weft_item_children",

@@ -35,7 +35,7 @@ impl RecoveryOffsets {
             let Ok(manifest) = persistence::manifest(op) else {
                 continue;
             };
-            if manifest.parts.len() > MAX_ITEM_SHARD_DOCS
+            if manifest.parts.len() > MAX_ITEM_MANIFEST_PARTS
                 || crdt::node_id(&manifest.batch_id).is_err()
             {
                 continue;
@@ -61,9 +61,9 @@ impl RecoveryOffsets {
         }
     }
 
-    fn query(&self, key: &ItemSpaceKey) -> SelectStatement {
+    fn query(parts: &[Part], key: &ItemSpaceKey) -> SelectStatement {
         let mut query = Query::select();
-        for (index, part) in self.parts.iter().enumerate() {
+        for (index, part) in parts.iter().enumerate() {
             // Keep the original per-part ORDER/LIMIT, including its extra row.
             // A global LIMIT would let one damaged part starve another part.
             let rows = chunks(key, &part.batch)
@@ -105,16 +105,19 @@ impl RecoveryOffsets {
         };
         if !self.loaded {
             // No SQL until an attempt actually reaches its first offsets read.
-            let rows = db!(tx.query_all(&self.query(key)))?;
-            for row in rows {
-                let slot: i32 = row.try_get("", "part")?;
-                let slot = usize::try_from(slot).map_err(|_| ItemError::Schema)?;
-                let destination = self.parts.get_mut(slot).ok_or(ItemError::Schema)?;
-                // A later part's decode error must not mask an earlier attempt's
-                // typed error or the first missing part's normal short circuit.
-                destination
-                    .rows
-                    .push(row.try_get("", "offset").map_err(ItemError::from));
+            // Bound compound SELECT terms and bind parameters on both SQL backends.
+            for group in self.parts.chunks_mut(32) {
+                let rows = db!(tx.query_all(&Self::query(group, key)))?;
+                for row in rows {
+                    let slot: i32 = row.try_get("", "part")?;
+                    let slot = usize::try_from(slot).map_err(|_| ItemError::Schema)?;
+                    let destination = group.get_mut(slot).ok_or(ItemError::Schema)?;
+                    // A later part's decode error must not mask an earlier attempt's
+                    // typed error or the first missing part's normal short circuit.
+                    destination
+                        .rows
+                        .push(row.try_get("", "offset").map_err(ItemError::from));
+                }
             }
             self.loaded = true;
         }

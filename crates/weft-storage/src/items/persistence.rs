@@ -206,7 +206,7 @@ pub(super) async fn save_candidates(
     for (_, mut candidate) in candidates {
         let bytes = candidate.snapshot()?;
         total += bytes.len();
-        if total > MAX_ITEM_ASSEMBLY_BYTES {
+        if total > MAX_ITEM_CANDIDATE_BYTES {
             return Err(ItemError::Capacity);
         }
         for dep in &manifest.dependencies {
@@ -227,6 +227,7 @@ pub(super) async fn save_candidates(
             doc_id: candidate.id.clone(),
             kind: candidate.kind.name().into(),
             allocation_owner: candidate.owner.to_string(),
+            allocation_bucket: candidate.kind.bucket_for_id(&candidate.id)?,
             records: candidate.records as i32,
             revision: candidate.revision,
             snapshot_bytes: bytes.len() as i32,
@@ -343,32 +344,37 @@ impl Store {
         peer: u64,
         candidates: &mut Candidates,
         kind: ItemShardKind,
-        append: (usize, impl Fn(&loro::LoroGraph, usize) -> ItemResult<()>),
-    ) -> ItemResult<usize> {
+        bucket: Option<u8>,
+        append: (usize, impl Fn(&loro::LoroMap, usize) -> ItemResult<()>),
+    ) -> ItemResult<(String, usize)> {
         let (count, write) = append;
+        let prefix = bucket.map(|b| format!("{b:02x}"));
         let excluded = candidates.keys().cloned().collect::<Vec<_>>();
-        for candidate in candidates
-            .values_mut()
-            .filter(|c| c.kind == kind && c.owner == peer && c.records < MAX_ITEM_SHARD_RECORDS)
-        {
+        for candidate in candidates.values_mut().filter(|c| {
+            c.kind == kind
+                && c.owner == peer
+                && c.records < kind.record_limit()
+                && prefix.as_ref().is_none_or(|p| c.id.starts_with(p))
+        }) {
             let accepted = candidate.append(count, &write)?;
             if accepted > 0 {
-                return Ok(accepted);
+                return Ok((candidate.id.clone(), accepted));
             }
         }
         // A rejected cold candidate has no transaction changes to retain.
         candidates.retain(|_, c| !c.allocation_full || c.doc.oplog_vv() != c.base);
-        // Keep the final slot for rollover. Filling another nearly full cold
-        // shard could dirty every slot while leaving part of this append unplaced.
-        if candidates.len() < MAX_ITEM_SHARD_DOCS - 1 {
+        {
             use shard::Column::*;
             let mut query = shards(key)
                 .select_only()
                 .column(DocId)
                 .filter(Kind.eq(kind.name()))
                 .filter(AllocationOwner.eq(peer.to_string()))
-                .filter(Records.lt(MAX_ITEM_SHARD_RECORDS as i32))
+                .filter(Records.lt(kind.record_limit() as i32))
                 .order_by_asc(SnapshotBytes);
+            if let Some(bucket) = bucket {
+                query = query.filter(AllocationBucket.eq(i32::from(bucket)));
+            }
             if !excluded.is_empty() {
                 query = query.filter(DocId.is_not_in(excluded));
             }
@@ -379,15 +385,18 @@ impl Store {
                     .ok_or(ItemError::Schema)?
                     .append(count, &write)?;
                 if accepted > 0 {
-                    return Ok(accepted);
+                    return Ok((id, accepted));
                 }
                 candidates.remove(&id);
             }
         }
-        if candidates.len() >= MAX_ITEM_SHARD_DOCS {
-            return Err(ItemError::Capacity);
+        // A bucket occupies the first byte of an otherwise random v4 shard UUID.
+        // Readers and MoveEdge continue to address the original immutable doc_id.
+        let mut bytes = uuid::Uuid::new_v4().into_bytes();
+        if let Some(bucket) = bucket {
+            bytes[0] = bucket;
         }
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = uuid::Uuid::from_bytes(bytes).to_string();
         candidates.insert(
             id.clone(),
             super::cache::fresh(key, id.clone(), kind, peer, peer, true)?,
@@ -403,7 +412,7 @@ impl Store {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .observe(candidates);
-        Ok(accepted)
+        Ok((id, accepted))
     }
 }
 pub(super) fn dependencies(candidates: &Candidates) -> ItemResult<Vec<String>> {

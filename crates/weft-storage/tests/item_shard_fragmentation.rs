@@ -96,10 +96,10 @@ fn command_bounds(key: &ItemSpaceKey, command: &str, mutations: &[ItemMutation])
 fn cache_bounds(store: &Store) {
     let stats = store.item_cache_stats();
     assert!(stats.resident_docs <= SHARDS && stats.peak_docs <= SHARDS);
-    assert!(stats.candidate_peak_docs <= SHARDS);
+    assert!(stats.candidate_peak_docs <= MAX_ITEM_MANIFEST_PARTS);
     assert!(stats.resident_encoded_bytes <= 64 * 1024 * 1024);
     assert!(stats.peak_encoded_bytes <= 64 * 1024 * 1024);
-    assert!(stats.candidate_peak_encoded_bytes <= 64 * 1024 * 1024);
+    assert!(stats.candidate_peak_encoded_bytes <= MAX_ITEM_CANDIDATE_BYTES);
 }
 
 fn select(table: &str, key: &ItemSpaceKey) -> SelectStatement {
@@ -465,7 +465,7 @@ async fn tx_manifest(tx: &DatabaseTransaction, key: &ItemSpaceKey, batch: &str) 
 }
 
 fn manifest_bounds(manifest: &ItemManifest, result: &ItemMutationResult) {
-    assert!(!manifest.parts.is_empty() && manifest.parts.len() <= SHARDS);
+    assert!(!manifest.parts.is_empty() && manifest.parts.len() <= MAX_ITEM_MANIFEST_PARTS);
     let ids: BTreeSet<_> = manifest.parts.iter().map(|part| &part.doc_id).collect();
     assert_eq!(ids.len(), manifest.parts.len());
     assert!(
@@ -562,7 +562,7 @@ async fn assert_created(
 
 #[tokio::test]
 async fn cold_fragmented_shards_admit_a_complete_small_page_and_preserve_atomicity() {
-    assert_eq!(MAX_ITEM_SHARD_DOCS, SHARDS);
+    assert!(MAX_ITEM_MANIFEST_PARTS > SHARDS);
     assert_eq!(MAX_ITEM_SHARD_RECORDS, RECORDS);
     assert_eq!(MAX_ITEM_SHARD_BYTES, SHARD_BYTES);
     assert_eq!(MAX_ITEM_ASSEMBLY_BYTES, 64 * 1024 * 1024);
@@ -636,11 +636,20 @@ async fn cold_fragmented_shards_admit_a_complete_small_page_and_preserve_atomici
         .collect();
     dirty.extend(page.clone());
     command_bounds(&key, "eight-dirty", &dirty);
-    assert_eq!(
-        store.item_mutate(&key, "eight-dirty", None, &dirty).await,
-        Err(ItemError::Capacity)
+    let tx = begin(&store).await;
+    let changed = store
+        .item_mutate_in_transaction(&tx, &key, "eight-dirty", None, &dirty)
+        .await
+        .unwrap();
+    assert!(
+        tx_manifest(&tx, &key, &changed.receipt.batch_id)
+            .await
+            .parts
+            .len()
+            > SHARDS
     );
-    assert_rollback(&store, &key, &anchors, &before, None).await;
+    tx.rollback().await.unwrap();
+    assert_rollback(&store, &key, &anchors, &before, Some(&changed)).await;
 
     // Clean loaded shards rejected by a large Create must release their slots.
     // Roll this check back so it cannot hide the small-page bug with a fresh tail.
@@ -698,10 +707,6 @@ async fn cold_fragmented_shards_admit_a_complete_small_page_and_preserve_atomici
     assert_eq!(
         after.values().map(|shard| shard.records).sum::<usize>(),
         FIXTURE_ITEMS + PAGE
-    );
-    assert!(
-        before.shards.iter().any(|(id, old)| &after[id] == old),
-        "at least one old shard must remain untouched when a fresh slot is needed"
     );
     let changed: BTreeSet<_> = after
         .iter()

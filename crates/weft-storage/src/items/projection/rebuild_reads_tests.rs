@@ -1,15 +1,16 @@
 //! Real Store contracts for bounded Entry reads and per-edge error precedence.
 use super::*;
 use crate::Store;
-use loro::{ExportMode, GraphEdgeId, LoroDoc};
+use loro::{ExportMode, LoroDoc, LoroValue};
 use sea_orm::sea_query::ExprTrait;
+use uuid::Uuid;
 
 const RELATION: &str = "test:rebuild-read-batch";
 
 struct Fixture {
     key: ItemSpaceKey,
     rows: Vec<edge::Model>,
-    ids: Vec<GraphEdgeId>,
+    ids: Vec<Uuid>,
     raw: Vec<u8>,
     owner: u64,
     parent: String,
@@ -25,7 +26,7 @@ async fn edge_rows(store: &Store, key: &ItemSpaceKey) -> Vec<edge::Model> {
         )
         .all(store.connection()))
     .unwrap();
-    rows.sort_by_key(|row| crdt::native_edge(&row.native_id).unwrap());
+    rows.sort_by_key(|row| Uuid::from_slice(&row.edge_id).unwrap());
     rows
 }
 
@@ -61,7 +62,7 @@ async fn seed(store: &Store) -> Fixture {
             let pair = if i < READ_ROWS { i } else { 0 };
             ItemMutation::Link {
                 temp_id: format!("edge-{i}"),
-                parent: ItemRef::Id(made.created_items[&format!("item-{}", pair * 2)].clone()),
+                parent: ItemRef::Id(parent.clone()),
                 child: ItemRef::Id(
                     made.created_items
                         [&format!("item-{}", if i == READ_ROWS + 1 { 0 } else { pair * 2 + 1 })]
@@ -83,6 +84,19 @@ async fn seed(store: &Store) -> Fixture {
         .item_mutate(&key, "edges", None, &links)
         .await
         .unwrap();
+    // Allocate siblings together, then move them to the independent final parents.
+    // Rebuild still sees a full chunk of distinct endpoints in a single historical shard.
+    let moves = (0..READ_ROWS + 2)
+        .map(|i| {
+            let pair = if i < READ_ROWS { i } else { 0 };
+            ItemMutation::MoveEdge {
+                edge_id: linked.created_edges[&format!("edge-{i}")].clone(),
+                parent: ItemRef::Id(made.created_items[&format!("item-{}", pair * 2)].clone()),
+                order: ItemOrderTarget::End,
+            }
+        })
+        .collect::<Vec<_>>();
+    store.item_mutate(&key, "move", None, &moves).await.unwrap();
     store
         .item_mutate(
             &key,
@@ -104,7 +118,7 @@ async fn seed(store: &Store) -> Fixture {
     assert!(rows.iter().all(|row| row.doc_id == rows[0].doc_id));
     let ids = rows
         .iter()
-        .map(|row| crdt::native_edge(&row.native_id).unwrap())
+        .map(|row| Uuid::from_slice(&row.edge_id).unwrap())
         .collect();
     let tx = persistence::begin(store).await.unwrap();
     let row = persistence::lock_space(&tx, &key).await.unwrap();
@@ -200,10 +214,15 @@ async fn live_contract(store: &Store, fixture: &Fixture) {
 async fn bounds_contract(store: &Store, fixture: &Fixture) {
     let doc = LoroDoc::new();
     doc.import(&fixture.raw).unwrap();
-    let graph = doc.get_graph("entries");
-    let mut chunk = RebuildReadChunk::new(&graph, fixture.ids.iter().copied());
+    let root = doc.get_map("entries");
+    let mut chunk = RebuildReadChunk::new(&root, fixture.ids.iter().copied());
     assert_eq!(chunk.owners.len(), READ_ROWS);
-    assert_eq!(chunk.endpoints.len(), READ_ROWS * 2);
+    let unique_endpoints = fixture.rows[..READ_ROWS]
+        .iter()
+        .flat_map(|row| [&row.parent_id, &row.child_id])
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    assert_eq!(chunk.endpoints.len(), unique_endpoints);
     assert!(!chunk.owners_loaded && !chunk.endpoints_loaded);
     let tx = persistence::begin(store).await.unwrap();
     persistence::lock_space(&tx, &fixture.key).await.unwrap();
@@ -220,16 +239,27 @@ async fn bounds_contract(store: &Store, fixture: &Fixture) {
     // The deleted canonical endpoint is present. Visibility is a later concern.
     assert!(
         chunk
-            .endpoint(&tx, space_id, &crdt::node_id(&fixture.child).unwrap())
+            .endpoint(
+                &tx,
+                space_id,
+                &Uuid::from_slice(&fixture.rows[0].child_id).unwrap()
+            )
             .await
             .unwrap()
     );
     assert!(chunk.endpoints_loaded);
     assert_eq!(chunk.owners.len(), READ_ROWS);
-    assert_eq!(chunk.endpoints.len(), READ_ROWS * 2);
-    let mut tail = RebuildReadChunk::new(&graph, fixture.ids.iter().copied().skip(READ_ROWS));
+    assert_eq!(chunk.endpoints.len(), unique_endpoints);
+    let mut tail = RebuildReadChunk::new(&root, fixture.ids.iter().copied().skip(READ_ROWS));
     assert_eq!(tail.owners.len(), 2);
-    assert_eq!(tail.endpoints.len(), 2);
+    assert_eq!(
+        tail.endpoints.len(),
+        fixture.rows[READ_ROWS..]
+            .iter()
+            .flat_map(|row| [&row.parent_id, &row.child_id])
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    );
     assert!(
         tail.owner(&tx, space_id, &fixture.rows[READ_ROWS].edge_id)
             .await
@@ -241,7 +271,7 @@ async fn bounds_contract(store: &Store, fixture: &Fixture) {
 
 #[derive(Clone, Copy)]
 enum Fault {
-    Duplicate(usize),
+    ForeignCreator(usize),
     Missing(usize),
     InvalidUuid(usize),
     Properties(usize),
@@ -250,40 +280,24 @@ enum Fault {
 fn changed(fixture: &Fixture, faults: &[Fault], other_shard: bool) -> (String, Vec<u8>) {
     let doc = LoroDoc::new();
     doc.import(&fixture.raw).unwrap();
-    let graph = doc.get_graph("entries");
+    let root = doc.get_map("entries");
     for fault in faults {
         match *fault {
-            Fault::Duplicate(at) => {
-                let id = physical_keys::uuid_string(&fixture.rows[0].edge_id).unwrap();
-                let edge = fixture.ids[at];
-                graph
-                    .edge_meta(edge)
-                    .unwrap()
-                    .insert("id", id.as_str())
-                    .unwrap();
-                let anchor = graph.edge_record(edge).unwrap().source;
-                graph
-                    .node_meta(anchor)
-                    .unwrap()
-                    .insert("id", id.as_str())
-                    .unwrap();
+            Fault::ForeignCreator(at) => {
+                let meta = crdt::entity(&root, &fixture.ids[at].to_string()).unwrap();
+                crdt::put_uuid(&meta, "created_by", Uuid::new_v4()).unwrap();
             }
             Fault::Missing(at) | Fault::InvalidUuid(at) => {
-                let id = if matches!(*fault, Fault::Missing(_)) {
-                    uuid::Uuid::new_v4().to_string()
+                let meta = crdt::entity(&root, &fixture.ids[at].to_string()).unwrap();
+                if matches!(*fault, Fault::Missing(_)) {
+                    crdt::put_uuid(&meta, "child_id", Uuid::new_v4()).unwrap();
                 } else {
-                    "invalid-uuid".into()
-                };
-                let reference = graph.edge_record(fixture.ids[at]).unwrap().target;
-                graph
-                    .node_meta(reference)
-                    .unwrap()
-                    .insert("id", id.as_str())
-                    .unwrap();
+                    meta.insert("child_id", LoroValue::Binary(vec![0; 15].into()))
+                        .unwrap();
+                }
             }
             Fault::Properties(at) => {
-                graph
-                    .edge_meta(fixture.ids[at])
+                crdt::entity(&root, &fixture.ids[at].to_string())
                     .unwrap()
                     .insert("properties", "not-a-map")
                     .unwrap();
@@ -393,13 +407,13 @@ async fn error_contract(store: &Store, fixture: &Fixture) {
     let state = store.item_state(&fixture.key).await.unwrap();
     let cases = [
         (
-            vec![Duplicate(1), Missing(1), Properties(2)],
-            ItemError::Conflict,
+            vec![ForeignCreator(1), Missing(1), Properties(2)],
+            ItemError::InvalidBatch,
             1,
         ),
         (
-            vec![Duplicate(READ_ROWS), Properties(READ_ROWS + 1)],
-            ItemError::Conflict,
+            vec![ForeignCreator(READ_ROWS), Properties(READ_ROWS + 1)],
+            ItemError::InvalidBatch,
             READ_ROWS as u64,
         ),
         (vec![Missing(1), Properties(2)], ItemError::InvalidBatch, 1),
@@ -409,8 +423,8 @@ async fn error_contract(store: &Store, fixture: &Fixture) {
             READ_ROWS as u64,
         ),
         (vec![Properties(0), Missing(1)], ItemError::Schema, 0),
-        (vec![Properties(1), Duplicate(1)], ItemError::Schema, 1),
-        (vec![InvalidUuid(1), Missing(2)], ItemError::InvalidKey, 1),
+        (vec![Properties(1), ForeignCreator(1)], ItemError::Schema, 1),
+        (vec![InvalidUuid(1), Missing(2)], ItemError::InvalidBatch, 1),
         (vec![Missing(1), InvalidUuid(2)], ItemError::InvalidBatch, 1),
     ];
     for (faults, expected, prefix) in cases {

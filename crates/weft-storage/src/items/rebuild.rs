@@ -177,6 +177,8 @@ impl Store {
                             if batches.is_empty() {
                                 break;
                             }
+                            let mut blobs = Vec::new();
+                            let mut blob_bytes = 0;
                             for batch in batches {
                                 let mut raw = details.start(raw_read);
                                 sequence =
@@ -199,11 +201,22 @@ impl Store {
                                 let parts =
                                     replay.check(raw.finish(parts.ok_or(ItemError::Schema)))?;
                                 for bytes in parts {
-                                    replay.check(details.start(import).finish(
-                                        candidate.doc.import(&bytes).map_err(|_| ItemError::Schema),
-                                    ))?;
+                                    if blob_bytes + bytes.len() > MAX_ITEM_ASSEMBLY_BYTES {
+                                        replay.check(details.start(import).finish(
+                                            crdt::import(&candidate.doc, &blobs, ItemError::Schema),
+                                        ))?;
+                                        blobs.clear();
+                                        blob_bytes = 0;
+                                    }
+                                    blob_bytes += bytes.len();
+                                    blobs.push(bytes);
                                 }
                             }
+                            replay.check(details.start(import).finish(crdt::import(
+                                &candidate.doc,
+                                &blobs,
+                                ItemError::Schema,
+                            )))?;
                         }
                         if candidate.doc.state_vv() != checkpoint.doc.state_vv()
                             || candidate.doc.oplog_vv() != candidate.doc.state_vv()

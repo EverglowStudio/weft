@@ -27,7 +27,7 @@ async fn count(tx: &DatabaseTransaction, table: &str, space_id: i64) -> i64 {
 }
 
 // UUID storage checks belong to the real Item row; EAV stores only its local key.
-fn item_insert(space_id: i64, identity: Expr, native_id: &str) -> InsertStatement {
+fn item_insert(space_id: i64, identity: Expr) -> InsertStatement {
     Query::insert()
         .into_table(Alias::new("weft_item"))
         .columns(
@@ -35,7 +35,6 @@ fn item_insert(space_id: i64, identity: Expr, native_id: &str) -> InsertStatemen
                 "space_id",
                 "item_id",
                 "doc_id",
-                "native_id",
                 "created_by",
                 "kind",
                 "types",
@@ -52,7 +51,6 @@ fn item_insert(space_id: i64, identity: Expr, native_id: &str) -> InsertStatemen
             space_id.into(),
             identity,
             "physical-uuid-order".into(),
-            native_id.into(),
             "physical-key-contract".into(),
             "metadata".into(),
             "[\"test:type\"]".into(),
@@ -241,7 +239,7 @@ async fn contract(store: &Store) {
         let bytes = uuid_bytes(id).unwrap();
         assert_eq!(bytes.len(), 16);
         assert_eq!(uuid_string(&bytes).unwrap(), id);
-        let owner = item_insert(space_id, bytes.into(), id);
+        let owner = item_insert(space_id, bytes.into());
         let local_id: i64 = db!(tx.query_one(&owner))
             .unwrap()
             .unwrap()
@@ -315,14 +313,14 @@ async fn contract(store: &Store) {
     for malformed in [Expr::val(vec![0_u8; 15]), Expr::val(vec![0_u8; 17])] {
         let tx = persistence::begin(store).await.unwrap();
         persistence::lock_space(&tx, &key).await.unwrap();
-        let invalid = item_insert(space_id, malformed, "invalid-width");
+        let invalid = item_insert(space_id, malformed);
         assert!(db!(tx.query_one(&invalid)).is_err());
         db!(tx.rollback()).unwrap();
     }
     if store.connection().get_database_backend() == DbBackend::Sqlite {
         let tx = persistence::begin(store).await.unwrap();
         persistence::lock_space(&tx, &key).await.unwrap();
-        let text_identity = item_insert(space_id, "0123456789abcdef".into(), "invalid-text");
+        let text_identity = item_insert(space_id, "0123456789abcdef".into());
         assert!(db!(tx.query_one(&text_identity)).is_err());
         db!(tx.rollback()).unwrap();
     }

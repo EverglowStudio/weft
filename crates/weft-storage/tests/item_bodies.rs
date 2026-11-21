@@ -145,7 +145,9 @@ fn malformed_list_update() -> Vec<u8> {
     source.get_list("list").insert(0, "seed").unwrap();
     source.get_list("list").insert(1, "tail").unwrap();
     source.commit();
-    let mut json = source.export_json_updates(&Default::default(), &source.oplog_vv());
+    let mut json = source
+        .export_json_updates(&Default::default(), &source.oplog_vv())
+        .unwrap();
     let op = json.changes.last_mut().unwrap().ops.last_mut().unwrap();
     match &mut op.content {
         JsonOpContent::List(JsonListOp::Insert { pos, .. }) => *pos = 1000,

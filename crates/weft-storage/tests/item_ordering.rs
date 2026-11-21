@@ -1,6 +1,6 @@
 #![cfg(not(target_arch = "wasm32"))]
 
-use loro::{ExportMode, GraphPosition, LoroDoc};
+use loro::{ExportMode, LoroDoc};
 use std::collections::BTreeMap;
 use weft_storage::{Store, items::*};
 
@@ -478,7 +478,7 @@ async fn placement_fixture(
     store: &Store,
     positions: Vec<Vec<u8>>,
 ) -> (String, Vec<String>, ItemManifest, Vec<ItemFragmentChunk>) {
-    use loro::{LoroValue, ValueOrContainer};
+    use loro::LoroValue;
     let mut mutations = vec![create("p"), create("c")];
     for i in 0..positions.len() {
         mutations.push(link(
@@ -517,17 +517,17 @@ async fn placement_fixture(
     doc.import(&raw).unwrap();
     doc.set_peer_id(12345).unwrap();
     let before = doc.oplog_vv();
-    let graph = doc.get_graph("entries");
+    let root = doc.get_map("entries");
     let ids: Vec<_> = (0..positions.len())
         .map(|i| made.created_edges[&format!("e{i}")].clone())
         .collect();
-    for edge in graph.edge_records() {
-        let meta = graph.edge_meta(edge.id).unwrap();
-        let Some(ValueOrContainer::Value(LoroValue::String(id))) = meta.get("id") else {
-            panic!("public edge id")
-        };
-        let index = ids.iter().position(|v| v == id.as_ref()).unwrap();
-        meta.insert("placement",serde_json::to_string(&serde_json::json!({"parent_id":made.created_items["p"],"position":positions[index]})).unwrap()).unwrap();
+    let parent = uuid::Uuid::parse_str(&made.created_items["p"]).unwrap();
+    for (id, position) in ids.iter().zip(&positions) {
+        let meta = root.ensure_mergeable_map(id).unwrap();
+        let mut bytes = parent.as_bytes().to_vec();
+        bytes.extend(position);
+        meta.insert("placement", LoroValue::Binary(bytes.into()))
+            .unwrap();
     }
     doc.commit();
     let bytes = doc.export(ExportMode::updates(&before)).unwrap();
@@ -621,9 +621,7 @@ async fn long_tail_appends_and_insertions_survive_paging_rebuild_and_reopen() {
     let store = Store::open(&url).await.unwrap();
     let mut tail = vec![u8::MAX; 250];
     tail.extend_from_slice(&[0x85, 0x80]);
-    let tail_hex = GraphPosition::try_from_bytes(tail.clone())
-        .unwrap()
-        .to_string();
+    let tail_hex = fractional_index::bytes_to_hex(&tail);
     let (parent, mut expected, manifest, chunks) = placement_fixture(&store, vec![tail]).await;
     store
         .item_receive_manifest(&key(), &manifest)
@@ -731,7 +729,7 @@ async fn long_tail_appends_and_insertions_survive_paging_rebuild_and_reopen() {
             .all(|pair| pair[0].position < pair[1].position)
     );
     for edge in &ordered {
-        let position = GraphPosition::try_from_hex(&edge.position).unwrap();
+        let position = fractional_index::FractionalIndex::from_hex_string(&edge.position);
         assert!(position.as_bytes().len() <= MAX_ITEM_POSITION_BYTES);
         assert_eq!(position.to_string(), edge.position);
     }

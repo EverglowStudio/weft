@@ -3,9 +3,12 @@ use super::{ItemBatchReceipt, ItemPeerVersion, ItemSpaceKey, ItemSpaceState, Ite
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const ITEM_ORGANIZATION_SCHEMA_VERSION: u32 = 3;
+pub const ITEM_ORGANIZATION_SCHEMA_VERSION: u32 = 4;
 pub const MAX_ITEM_SHARD_RECORDS: usize = 4096;
-pub const MAX_ITEM_SHARD_DOCS: usize = 8;
+/// Wire bound on fragment descriptors. Write admission uses encoded Updates and memory.
+pub const MAX_ITEM_MANIFEST_PARTS: usize = 128;
+pub const MAX_ITEM_CANDIDATE_BYTES: usize = 256 * 1024 * 1024;
+pub const MAX_ITEM_ENTRY_SHARD_RECORDS: usize = 2_048;
 pub const MAX_ITEM_SHARD_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_ITEM_ASSEMBLY_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_ITEM_MANIFEST_BYTES: usize = 1024 * 1024;
@@ -22,6 +25,15 @@ pub const MAX_ITEM_RECOVERY_OPERATIONS: u32 = 128;
 pub enum ItemShardKind {
     Items,
     Entries,
+}
+
+impl ItemShardKind {
+    pub(super) fn record_limit(self) -> usize {
+        match self {
+            Self::Items => MAX_ITEM_SHARD_RECORDS,
+            Self::Entries => MAX_ITEM_ENTRY_SHARD_RECORDS,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

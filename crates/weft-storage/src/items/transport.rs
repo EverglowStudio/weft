@@ -62,7 +62,7 @@ fn validate_manifest(key: &ItemSpaceKey, m: &ItemManifest) -> ItemResult<Vec<u8>
         return Err(ItemError::InvalidVersion);
     }
     if m.parts.is_empty()
-        || m.parts.len() > MAX_ITEM_SHARD_DOCS
+        || m.parts.len() > MAX_ITEM_MANIFEST_PARTS
         || m.dependencies.len() > MAX_ITEM_DEPENDENCIES
         || m.created_items.len() + m.created_edges.len() > MAX_ITEM_MUTATIONS
     {
@@ -194,7 +194,7 @@ pub(super) async fn stage_manifest(
             chunk::Column::Hash
         ])
         .distinct()
-        .limit(MAX_ITEM_SHARD_DOCS as u64 + 1)
+        .limit(MAX_ITEM_MANIFEST_PARTS as u64 + 1)
         .into_tuple::<(String, i32, String)>()
         .all(tx))?;
     for (doc, total, hash) in headers {
@@ -248,7 +248,7 @@ pub(super) async fn put_chunk(
             chunk::Column::Hash
         ])
         .distinct()
-        .limit(MAX_ITEM_SHARD_DOCS as u64 + 1)
+        .limit(MAX_ITEM_MANIFEST_PARTS as u64 + 1)
         .into_tuple::<(String, i32, String)>()
         .all(tx))?;
     let mut found = false;
@@ -263,7 +263,7 @@ pub(super) async fn put_chunk(
             total += *size as usize;
         }
     }
-    if (!found && headers.len() >= MAX_ITEM_SHARD_DOCS) || total > MAX_ITEM_ASSEMBLY_BYTES {
+    if (!found && headers.len() >= MAX_ITEM_MANIFEST_PARTS) || total > MAX_ITEM_ASSEMBLY_BYTES {
         return Err(ItemError::Capacity);
     }
     if let Some(old) = db!(chunks(key, &c.batch_id)
@@ -464,7 +464,7 @@ impl Store {
             if c.kind != meta.kind || c.owner != meta.allocation_owner {
                 return Err(ItemError::Conflict);
             }
-            let status = c.doc.import(&bytes).map_err(|_| ItemError::InvalidBatch)?;
+            let status = crdt::import(&c.doc, &[bytes], ItemError::InvalidBatch)?;
             if status.pending.is_some() {
                 return Ok(vec![]);
             }
@@ -888,7 +888,7 @@ impl Store {
                 through = *sequence as u64;
                 let doc_ids: Vec<String> =
                     serde_json::from_slice(encoded_ids).map_err(|_| ItemError::Schema)?;
-                if doc_ids.len() > MAX_ITEM_SHARD_DOCS {
+                if doc_ids.len() > MAX_ITEM_MANIFEST_PARTS {
                     return Err(ItemError::Schema);
                 }
                 entries.push(ItemAppliedChange {

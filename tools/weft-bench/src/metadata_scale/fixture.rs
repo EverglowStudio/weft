@@ -973,9 +973,9 @@ impl Fixture {
             "continuous_fresh": initial_items == 0 && initial_edges == 0 && duplicate_batches == 0,
             "batch_contract": {"target_actual_mutations": self.manifest.batch_size, "max_actual_mutations": MAX_ITEM_MUTATIONS,
                 "max_complete_command_bytes": MAX_ITEM_COMMAND_BYTES, "source_page_ordinals": 128,
-                "max_shard_docs": MAX_ITEM_SHARD_DOCS, "max_shard_bytes": MAX_ITEM_SHARD_BYTES, "max_assembly_bytes": MAX_ITEM_ASSEMBLY_BYTES},
+                "max_manifest_parts": MAX_ITEM_MANIFEST_PARTS, "max_candidate_bytes": MAX_ITEM_CANDIDATE_BYTES, "max_shard_bytes": MAX_ITEM_SHARD_BYTES, "max_assembly_bytes": MAX_ITEM_ASSEMBLY_BYTES},
             "interval_contract": "Fixed deciles separately for entity growth and relationship growth, including early 0-10%, middle 40-60%, late 90-100%. Counts/bytes are actual command payloads. Effective rates exclude duplicate mutations; apply-rate also excludes duplicate apply time; wall-rate includes source construction, map/progress fsync. Missing resumed windows remain zero, never reconstructed as fresh measurements.",
-            "resume": "Deterministic versioned command payload/boundaries, durable receipt, fsynced ordinal UUID map, atomic progress; storage Capacity remains an error, original shard limits unchanged"}),
+            "resume": "Deterministic versioned command payload/boundaries, durable receipt, fsynced ordinal UUID map, atomic progress; storage Capacity remains an error, byte-bounded shard admission"}),
         )
     }
 

@@ -755,11 +755,11 @@ fn depth_and_batch_bounds_are_checked_before_recursive_writes() {
 fn projection_rejects_invalid_roots_and_malformed_number_registers() {
     let a = doc(1);
     let meta = a.get_map("meta");
-    assert_eq!(read(&meta), Err(ItemError::Schema));
+    assert_eq!(read(&meta).unwrap(), ItemProperties::new());
     meta.insert("properties", "invalid").unwrap();
     assert_eq!(read(&meta), Err(ItemError::Schema));
     meta.delete("properties").unwrap();
-    write(&meta, &properties(json!({}))).unwrap();
+    meta.ensure_mergeable_map("properties").unwrap();
     for bytes in [vec![], vec![b'u'; 8], vec![b'x'; 9], {
         let mut bytes = vec![b'f'];
         bytes.extend_from_slice(&f64::INFINITY.to_bits().to_be_bytes());

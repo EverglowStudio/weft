@@ -1,10 +1,10 @@
+use super::crdt;
 use super::{ItemError, MAX_ITEM_POSITION_BYTES, open_position, positions};
-use loro::GraphPosition;
 
 fn canonical(position: &[u8], width: usize) {
     assert_eq!(position.len(), width);
     assert!(width <= MAX_ITEM_POSITION_BYTES);
-    let parsed = GraphPosition::try_from_bytes(position.to_vec()).unwrap();
+    let parsed = crdt::position_bytes(position.to_vec()).unwrap();
     assert_eq!(parsed.as_bytes(), position);
 }
 

@@ -35,6 +35,15 @@ struct Linking<'a> {
     position: Vec<u8>,
 }
 
+fn entry_bucket(key: &ItemSpaceKey, parent: &str) -> u8 {
+    let mut hash = blake3::Hasher::new_derive_key("weft.item.entry-bucket.v4");
+    for field in [&key.app_id[..], &key.workspace_id, parent] {
+        hash.update(&(field.len() as u64).to_be_bytes());
+        hash.update(field.as_bytes());
+    }
+    hash.finalize().as_bytes()[0] % 32
+}
+
 async fn item_row(
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,
@@ -232,21 +241,21 @@ impl Store {
                     }
                     // Consecutive creates have no references to each other. Admit
                     // an encoded prefix, then project it once in this same tx.
-                    let accepted = self
+                    let (_, accepted) = self
                         .allocate_shard(
                             tx,
                             key,
                             peer,
                             &mut candidates,
                             ItemShardKind::Items,
-                            (records.len(), |graph, count| {
+                            None,
+                            (records.len(), |root, count| {
                                 for record in records.iter().take(count) {
-                                    let node = graph.create_node().map_err(|_| ItemError::Crdt)?;
-                                    let meta =
-                                        graph.node_meta(node).map_err(|_| ItemError::Crdt)?;
+                                    let meta = root
+                                        .ensure_mergeable_map(&record.id)
+                                        .map_err(crdt::loro_error)?;
+                                    crdt::put_uuid(&meta, "created_by", crdt::node_id(&batch_id)?)?;
                                     for (k, v) in [
-                                        ("id", record.id.as_str()),
-                                        ("created_by", batch_id.as_str()),
                                         ("kind", crdt::kind_name(record.kind)),
                                         ("title", record.title),
                                     ] {
@@ -260,10 +269,6 @@ impl Store {
                                         record.properties,
                                     )?;
                                     crdt::write_properties(&meta, record.properties)?;
-                                    if record.kind.has_body() {
-                                        meta.insert("body_ref", record.id.as_str())
-                                            .map_err(|_| ItemError::Crdt)?;
-                                    }
                                     if let Some(file) = record.file {
                                         crdt::set_file(&meta, file)?;
                                     }
@@ -472,58 +477,75 @@ impl Store {
                     // Order repair may have changed an existing candidate. Drain
                     // its projection before the append's isolated encoding trial.
                     flush(tx, key, &mut row, &mut candidates, next).await?;
-                    let accepted = self
-                        .allocate_shard(
-                            tx,
-                            key,
-                            peer,
-                            &mut candidates,
-                            ItemShardKind::Entries,
-                            (records.len(), |graph, count| {
-                                for record in records.iter().take(count) {
-                                    let anchor =
-                                        graph.create_node().map_err(|_| ItemError::Crdt)?;
-                                    let reference =
-                                        graph.create_node().map_err(|_| ItemError::Crdt)?;
-                                    let a = graph.node_meta(anchor).map_err(|_| ItemError::Crdt)?;
-                                    a.insert("id", record.id.as_str())
-                                        .map_err(|_| ItemError::Crdt)?;
-                                    a.insert("role", "entry_anchor")
-                                        .map_err(|_| ItemError::Crdt)?;
-                                    let c =
-                                        graph.node_meta(reference).map_err(|_| ItemError::Crdt)?;
-                                    c.insert("id", record.child.as_str())
-                                        .map_err(|_| ItemError::Crdt)?;
-                                    c.insert("role", "item_ref").map_err(|_| ItemError::Crdt)?;
-                                    let edge = graph
-                                        .create_edge(anchor, reference)
-                                        .map_err(|_| ItemError::Crdt)?;
-                                    let meta =
-                                        graph.edge_meta(edge).map_err(|_| ItemError::Crdt)?;
-                                    for (k, v) in [
-                                        ("id", record.id.clone()),
-                                        ("created_by", batch_id.clone()),
-                                        ("name", crdt::edge_name(&record.relation, record.name)?),
-                                        ("relation", record.relation.clone()),
-                                    ] {
-                                        meta.insert(k, v).map_err(|_| ItemError::Crdt)?;
-                                    }
-                                    crdt::write_types(&meta, &record.types)?;
-                                    crdt::write_properties(&meta, record.properties)?;
-                                    crdt::set_placement(
-                                        graph,
-                                        edge,
-                                        &crdt::Placement {
-                                            parent_id: record.parent.clone(),
-                                            position: record.position.clone(),
-                                        },
-                                    )?;
-                                }
-                                Ok(())
-                            }),
-                        )
-                        .await?;
-                    for record in records.into_iter().take(accepted) {
+                    let mut buckets = BTreeMap::<u8, Vec<&Linking<'_>>>::new();
+                    for record in &records {
+                        buckets
+                            .entry(entry_bucket(key, &record.parent))
+                            .or_default()
+                            .push(record);
+                    }
+                    for (bucket, group) in buckets {
+                        let mut pending = &group[..];
+                        while !pending.is_empty() {
+                            let (doc_id, accepted) = self
+                                .allocate_shard(
+                                    tx,
+                                    key,
+                                    peer,
+                                    &mut candidates,
+                                    ItemShardKind::Entries,
+                                    Some(bucket),
+                                    (pending.len(), |root, count| {
+                                        for record in &pending[..count] {
+                                            let meta = root
+                                                .ensure_mergeable_map(&record.id)
+                                                .map_err(crdt::loro_error)?;
+                                            crdt::put_uuid(
+                                                &meta,
+                                                "created_by",
+                                                crdt::node_id(&batch_id)?,
+                                            )?;
+                                            crdt::put_uuid(
+                                                &meta,
+                                                "child_id",
+                                                crdt::node_id(&record.child)?,
+                                            )?;
+                                            meta.insert("relation", record.relation.as_str())
+                                                .map_err(crdt::loro_error)?;
+                                            meta.insert(
+                                                "name",
+                                                crdt::edge_name(&record.relation, record.name)?,
+                                            )
+                                            .map_err(crdt::loro_error)?;
+                                            crdt::write_types(&meta, &record.types)?;
+                                            crdt::write_properties(&meta, record.properties)?;
+                                            crdt::set_placement(
+                                                &meta,
+                                                &crdt::Placement {
+                                                    parent_id: record.parent.clone(),
+                                                    position: record.position.clone(),
+                                                },
+                                            )?;
+                                        }
+                                        Ok(())
+                                    }),
+                                )
+                                .await?;
+                            pending = &pending[accepted..];
+                            if !pending.is_empty() {
+                                projection::project(
+                                    tx,
+                                    key,
+                                    &mut row,
+                                    candidates.get_mut(&doc_id).ok_or(ItemError::Schema)?,
+                                    next,
+                                )
+                                .await?;
+                            }
+                        }
+                    }
+                    let accepted = records.len();
+                    for record in records {
                         if matches!(order, ItemOrderTarget::End) {
                             append
                                 .get_mut(&(record.parent, record.relation))
@@ -548,9 +570,10 @@ impl Store {
                     )?;
                     self.load_shard(tx, key, peer, &mut candidates, &item.doc_id)
                         .await?;
-                    let graph = candidates[&item.doc_id].graph();
-                    let node = crdt::native_node(&item.native_id)?;
-                    let meta = graph.node_meta(node).map_err(|_| ItemError::Crdt)?;
+                    let meta = crdt::entity(
+                        &candidates[&item.doc_id].root(),
+                        resolve(r, &created_items)?,
+                    )?;
                     match mutation {
                         ItemMutation::SetTitle { title, .. } => {
                             crdt::validate_text(title, MAX_ITEM_TITLE_BYTES)?;
@@ -576,10 +599,10 @@ impl Store {
                             crdt::set_file(&meta, file)?;
                         }
                         ItemMutation::Delete { .. } => {
-                            graph.delete_node(node).map_err(|_| ItemError::Crdt)?;
+                            crdt::delete(&meta)?;
                         }
                         ItemMutation::Restore { .. } => {
-                            graph.restore_node(node).map_err(|_| ItemError::Crdt)?;
+                            crdt::restore(&meta)?;
                         }
                         _ => unreachable!(),
                     }
@@ -615,41 +638,26 @@ impl Store {
                     let child_id = physical_keys::uuid_string(&old.child_id)?;
                     self.load_shard(tx, key, peer, &mut candidates, &old.doc_id)
                         .await?;
-                    let graph = candidates[&old.doc_id].graph();
-                    let edge = crdt::native_edge(&old.native_id)?;
+                    let meta = crdt::entity(&candidates[&old.doc_id].root(), edge_id)?;
                     match mutation {
                         ItemMutation::SetEdgeName { name, .. } => {
-                            graph
-                                .edge_meta(edge)
-                                .map_err(|_| ItemError::Crdt)?
-                                .insert("name", crdt::edge_name(&relation, name)?)
+                            meta.insert("name", crdt::edge_name(&relation, name)?)
                                 .map_err(|_| ItemError::Crdt)?;
                         }
                         ItemMutation::EditEdgeProperties { mutations, .. } => {
-                            properties::edit(
-                                &graph.edge_meta(edge).map_err(|_| ItemError::Crdt)?,
-                                mutations,
-                            )?;
+                            properties::edit(&meta, mutations)?;
                         }
                         ItemMutation::AddEdgeType { type_id, .. } => {
-                            crdt::edit_type(
-                                &graph.edge_meta(edge).map_err(|_| ItemError::Crdt)?,
-                                type_id,
-                                true,
-                            )?;
+                            crdt::edit_type(&meta, type_id, true)?;
                         }
                         ItemMutation::RemoveEdgeType { type_id, .. } => {
-                            crdt::edit_type(
-                                &graph.edge_meta(edge).map_err(|_| ItemError::Crdt)?,
-                                type_id,
-                                false,
-                            )?;
+                            crdt::edit_type(&meta, type_id, false)?;
                         }
                         ItemMutation::Unlink { .. } => {
-                            graph.delete_edge(edge).map_err(|_| ItemError::Crdt)?;
+                            crdt::delete(&meta)?;
                         }
                         ItemMutation::RestoreEdge { .. } => {
-                            graph.restore_edge(edge).map_err(|_| ItemError::Crdt)?;
+                            crdt::restore(&meta)?;
                         }
                         ItemMutation::MoveEdge { parent, order, .. } => {
                             if !old.alive {
@@ -671,8 +679,7 @@ impl Store {
                                 )
                                 .await?;
                             crdt::set_placement(
-                                &graph,
-                                edge,
+                                &meta,
                                 &crdt::Placement {
                                     parent_id: parent,
                                     position,
@@ -707,8 +714,7 @@ impl Store {
                                 )
                                 .await?;
                             crdt::set_placement(
-                                &graph,
-                                edge,
+                                &meta,
                                 &crdt::Placement {
                                     parent_id,
                                     position,

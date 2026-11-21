@@ -70,7 +70,7 @@ fn validate_manifest(value: &ItemManifest) -> Result<(), ConnectError> {
         || value.writer.counter > i32::MAX as u32
         || value.command_digest.len() != 32
         || value.parts.is_empty()
-        || value.parts.len() > MAX_ITEM_SHARD_DOCS
+        || value.parts.len() > MAX_ITEM_MANIFEST_PARTS
         || value.dependencies.len() > MAX_ITEM_DEPENDENCIES
         || value
             .dependencies
@@ -548,7 +548,7 @@ impl TryFrom<pb::PendingPage> for ItemPendingPage {
                     || !valid_versions(&version)
                     || v.missing_dependencies.len() > MAX_ITEM_DEPENDENCIES
                     || v.missing_dependencies.iter().any(|id| !valid_epoch(id))
-                    || v.missing_fragments.len() > MAX_ITEM_SHARD_DOCS
+                    || v.missing_fragments.len() > MAX_ITEM_MANIFEST_PARTS
                     || v.missing_fragments.iter().any(|part| {
                         !valid_epoch(&part.doc_id)
                             || part.offsets.len()
@@ -629,7 +629,7 @@ impl TryFrom<pb::ChangePage> for ItemChangePage {
         if value.entries.len() > MAX_ITEM_PAGE as usize
             || value.entries.iter().any(|v| {
                 !valid_epoch(&v.batch_id)
-                    || v.doc_ids.len() > MAX_ITEM_SHARD_DOCS
+                    || v.doc_ids.len() > MAX_ITEM_MANIFEST_PARTS
                     || v.doc_ids.iter().any(|id| !valid_epoch(id))
             })
         {

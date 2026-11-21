@@ -377,13 +377,12 @@ impl Store {
                 .rows
                 .iter()
                 .filter(|b| rebuild || !b.checkpointed)
-                .map(|b| b.raw.as_slice())
+                .map(|b| b.raw.clone())
                 .collect();
             for raw in &tail {
                 metadata(raw)?;
             }
-            doc.import_updates_batch(&tail)
-                .map_err(|_| ItemError::InvalidBatch)?;
+            crdt::import(&doc, &tail, ItemError::InvalidBatch)?;
             #[cfg(test)]
             {
                 let mut cache = self.body_cache_guard();

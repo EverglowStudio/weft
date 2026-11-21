@@ -100,11 +100,14 @@ async fn project_inner(
     defer_values: bool,
     mut rebuild_endpoints: Option<&mut RebuildEndpoints>,
 ) -> ItemResult<()> {
-    let space_id = physical_keys::ensure_space(tx, key).await?;
-    candidate.doc.commit();
+    candidate.doc.try_commit().map_err(crdt::loro_error)?;
     candidate.validate_header()?;
-    let graph = candidate.graph();
-    let mut dirty = candidate.watch.take(&graph)?;
+    let dirty = candidate.watch.take()?;
+    if dirty.is_empty() {
+        return Ok(());
+    }
+    let root = candidate.root();
+    let space_id = physical_keys::ensure_space(tx, key).await?;
     // Only canonical rows and schema registrations are read inside this loop.
     // Generic index users (including schema reconciliation) run after we return.
     // Keep INSERT buffers local to this projection and flush its tail below.
@@ -117,15 +120,11 @@ async fn project_inner(
     };
     match candidate.kind {
         ItemShardKind::Items => {
-            if !dirty.edges.is_empty() {
-                return Err(ItemError::InvalidBatch);
-            }
-            for id in dirty.nodes {
+            for id in dirty {
                 let _timer = Timer::start(Phase::OwnerProjection);
-                let value = crdt::read_item(&graph, id)?.ok_or(ItemError::InvalidBatch)?;
-                let meta = graph.node_meta(id).map_err(|_| ItemError::Crdt)?;
-                let created_by = crdt::text(&meta, "created_by")?;
-                crdt::node_id(&created_by)?;
+                let meta = crdt::entity(&root, &id.to_string())?;
+                let value = crdt::read_item(&meta, id)?;
+                let created_by = crdt::get_uuid(&meta, "created_by")?.to_string();
                 let pk = (space_id, physical_keys::uuid_bytes(&value.summary.id)?);
                 let old = timed!(
                     OwnerRead,
@@ -136,7 +135,6 @@ async fn project_inner(
                 )?;
                 if let Some(old) = &old {
                     if old.doc_id != candidate.id
-                        || old.native_id != id.to_string()
                         || old.created_by != created_by
                         || old.kind != crdt::kind_name(value.summary.kind)
                         || old.body_ref != value.body_ref
@@ -144,7 +142,9 @@ async fn project_inner(
                         return Err(ItemError::Conflict);
                     }
                 } else {
-                    if id.peer != super::cache::writer(candidate.owner, &candidate.id) {
+                    if meta.get_last_editor("created_by")
+                        != Some(super::cache::writer(candidate.owner, &candidate.id))
+                    {
                         return Err(ItemError::InvalidBatch);
                     }
                     candidate
@@ -190,7 +190,6 @@ async fn project_inner(
                     space_id: Set(space_id),
                     item_id: Set(pk.1.clone()),
                     doc_id: Set(candidate.id.clone()),
-                    native_id: Set(id.to_string()),
                     created_by: Set(created_by),
                     kind: Set(crdt::kind_name(value.summary.kind).into()),
                     types: Set(types),
@@ -258,30 +257,7 @@ async fn project_inner(
             }
         }
         ItemShardKind::Entries => {
-            // Metadata edits to immutable endpoints must also validate their owning edge.
-            let mut covered = BTreeSet::new();
-            for id in &dirty.edges {
-                let record = graph.edge_record(*id).ok_or(ItemError::InvalidBatch)?;
-                covered.insert(record.source);
-                covered.insert(record.target);
-            }
-            for id in dirty.nodes.difference(&covered) {
-                let rows = timed!(
-                    OwnerRead,
-                    db!(edge::Entity::find()
-                        .filter(edge::Column::SpaceId.eq(space_id))
-                        .filter(edge::Column::DocId.eq(&candidate.id))
-                        .filter(
-                            Cond::any()
-                                .add(edge::Column::AnchorId.eq(id.to_string()))
-                                .add(edge::Column::ReferenceId.eq(id.to_string()))
-                        )
-                        .one(tx))
-                )?;
-                let mapping = rows.ok_or(ItemError::InvalidBatch)?;
-                dirty.edges.insert(crdt::native_edge(&mapping.native_id)?);
-            }
-            for (ordinal, id) in dirty.edges.iter().copied().enumerate() {
+            for (ordinal, id) in dirty.iter().copied().enumerate() {
                 if let Some(endpoints) = rebuild_endpoints.as_deref_mut()
                     && ordinal.is_multiple_of(READ_ROWS)
                 {
@@ -289,59 +265,29 @@ async fn project_inner(
                     // original edge position; SQL loads at its original read site.
                     // Release the preceding chunk before collecting new keys.
                     endpoints.reads = None;
-                    endpoints.reads = Some(RebuildReadChunk::new(
-                        &graph,
-                        dirty.edges.range(id..).copied(),
-                    ));
+                    endpoints.reads =
+                        Some(RebuildReadChunk::new(&root, dirty.range(id..).copied()));
                 }
                 let _timer = Timer::start(Phase::OwnerProjection);
-                let record = graph.edge_record(id).ok_or(ItemError::InvalidBatch)?;
-                let meta = graph.edge_meta(id).map_err(|_| ItemError::Crdt)?;
+                let public_id = id.to_string();
+                let meta = crdt::entity(&root, &public_id)?;
                 crdt::check_keys(
                     &meta,
                     &[
-                        "id",
+                        "child_id",
                         "created_by",
                         "name",
                         "relation",
                         "types",
                         "placement",
                         "properties",
+                        "deletes",
                     ],
                 )?;
-                let public_id = crdt::text(&meta, "id")?;
-                crdt::edge_id(&public_id)?;
-                let created_by = crdt::text(&meta, "created_by")?;
-                crdt::node_id(&created_by)?;
-                let anchor = graph
-                    .node_meta(record.source)
-                    .map_err(|_| ItemError::Crdt)?;
-                let reference = graph
-                    .node_meta(record.target)
-                    .map_err(|_| ItemError::Crdt)?;
-                crdt::check_keys(&anchor, &["id", "role"])?;
-                crdt::check_keys(&reference, &["id", "role"])?;
-                if crdt::text(&anchor, "id")? != public_id
-                    || crdt::text(&anchor, "role")? != "entry_anchor"
-                    || crdt::text(&reference, "role")? != "item_ref"
-                    || !graph.node_record(record.source).is_some_and(|n| n.alive)
-                    || !graph.node_record(record.target).is_some_and(|n| n.alive)
-                {
-                    return Err(ItemError::InvalidBatch);
-                }
-                let child_id = crdt::text(&reference, "id")?;
-                crdt::node_id(&child_id)?;
-                let placement: crdt::Placement =
-                    serde_json::from_str(&crdt::text(&meta, "placement")?)
-                        .map_err(|_| ItemError::InvalidBatch)?;
-                crdt::node_id(&placement.parent_id)?;
-                if placement.position.is_empty()
-                    || placement.position.len() > MAX_ITEM_POSITION_BYTES
-                {
-                    return Err(ItemError::Capacity);
-                }
-                loro::GraphPosition::try_from_bytes(placement.position.clone())
-                    .map_err(|_| ItemError::InvalidBatch)?;
+                let created_by = crdt::get_uuid(&meta, "created_by")?.to_string();
+                let child_id = crdt::get_uuid(&meta, "child_id")?.to_string();
+                let placement = crdt::placement(&meta)?;
+                let alive = crdt::alive(&meta)?;
                 let relation = crdt::text(&meta, "relation")?;
                 if crdt::identifier(&relation)? != relation {
                     return Err(ItemError::InvalidBatch);
@@ -375,21 +321,15 @@ async fn project_inner(
                 };
                 if let Some(old) = &old {
                     if old.doc_id != candidate.id
-                        || old.native_id != id.to_string()
                         || old.created_by != created_by
                         || old.relation_id != relation_id
                         || old.child_id != child_id_bytes
-                        || old.anchor_id != record.source.to_string()
-                        || old.reference_id != record.target.to_string()
                     {
                         return Err(ItemError::Conflict);
                     }
                 } else {
                     let owner = super::cache::writer(candidate.owner, &candidate.id);
-                    if id.peer != owner
-                        || record.source.peer != owner
-                        || record.target.peer != owner
-                    {
+                    if meta.get_last_editor("created_by") != Some(owner) {
                         return Err(ItemError::InvalidBatch);
                     }
                     candidate
@@ -430,7 +370,7 @@ async fn project_inner(
                 }
                 let types_json = serde_json::to_string(&types).map_err(|_| ItemError::Schema)?;
                 row.edge_count +=
-                    i64::from(record.alive) - i64::from(old.as_ref().is_some_and(|v| v.alive));
+                    i64::from(alive) - i64::from(old.as_ref().is_some_and(|v| v.alive));
                 let size = (properties.len()
                     + types_json.len()
                     + relation.len()
@@ -452,9 +392,6 @@ async fn project_inner(
                     space_id: Set(space_id),
                     edge_id: Set(edge_id.clone()),
                     doc_id: Set(candidate.id.clone()),
-                    native_id: Set(id.to_string()),
-                    anchor_id: Set(record.source.to_string()),
-                    reference_id: Set(record.target.to_string()),
                     created_by: Set(created_by.clone()),
                     parent_id: Set(physical_keys::uuid_bytes(&placement.parent_id)?),
                     child_id: Set(child_id_bytes.clone()),
@@ -462,7 +399,7 @@ async fn project_inner(
                     types: Set(types_json),
                     name: Set(name),
                     position: Set(placement.position),
-                    alive: Set(record.alive),
+                    alive: Set(alive),
                     properties: Set(properties),
                     projected_bytes: Set(size),
                     valid_from: Set(next),
@@ -501,14 +438,11 @@ async fn project_inner(
                         local_id,
                         edge_id,
                         doc_id: candidate.id.clone(),
-                        native_id: id.to_string(),
                         created_by,
                         relation_id,
                         child_id: child_id_bytes,
-                        anchor_id: record.source.to_string(),
-                        reference_id: record.target.to_string(),
                         parent_id: physical_keys::uuid_bytes(&placement.parent_id)?,
-                        alive: record.alive,
+                        alive,
                         projected_bytes: size,
                     };
                     rebuild_endpoints
@@ -524,7 +458,7 @@ async fn project_inner(
             }
         }
     }
-    if candidate.records > MAX_ITEM_SHARD_RECORDS {
+    if candidate.records > candidate.kind.record_limit() {
         return Err(ItemError::Capacity);
     }
     indexes.flush().await

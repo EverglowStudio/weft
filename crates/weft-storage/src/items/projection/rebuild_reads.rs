@@ -13,12 +13,9 @@ pub(super) struct EdgeOwner {
     pub(super) local_id: i64,
     pub(super) edge_id: Vec<u8>,
     pub(super) doc_id: String,
-    pub(super) native_id: String,
     pub(super) created_by: String,
     pub(super) relation_id: i64,
     pub(super) child_id: Vec<u8>,
-    pub(super) anchor_id: String,
-    pub(super) reference_id: String,
     pub(super) parent_id: Vec<u8>,
     pub(super) alive: bool,
     pub(super) projected_bytes: i64,
@@ -34,12 +31,9 @@ impl From<edge::Model> for EdgeOwner {
             local_id: row.local_id,
             edge_id: row.edge_id,
             doc_id: row.doc_id,
-            native_id: row.native_id,
             created_by: row.created_by,
             relation_id: row.relation_id,
             child_id: row.child_id,
-            anchor_id: row.anchor_id,
-            reference_id: row.reference_id,
             parent_id: row.parent_id,
             alive: row.alive,
             projected_bytes: row.projected_bytes,
@@ -54,22 +48,14 @@ impl EdgeOwner {
             local_id: row.local_id,
             edge_id: row.edge_id.clone(),
             doc_id: row.doc_id.clone(),
-            native_id: row.native_id.clone(),
             created_by: row.created_by.clone(),
             relation_id: row.relation_id,
             child_id: row.child_id.clone(),
-            anchor_id: row.anchor_id.clone(),
-            reference_id: row.reference_id.clone(),
             parent_id: row.parent_id.clone(),
             alive: row.alive,
             projected_bytes: row.projected_bytes,
         }
     }
-}
-
-#[derive(serde::Deserialize)]
-struct ParentKey {
-    parent_id: String,
 }
 
 /// At most 80 owner keys/snapshots and 160 endpoint UUIDs, never a whole shard.
@@ -82,35 +68,21 @@ pub(super) struct RebuildReadChunk {
 }
 
 impl RebuildReadChunk {
-    pub(super) fn new(
-        graph: &loro::LoroGraph,
-        ids: impl Iterator<Item = loro::GraphEdgeId>,
-    ) -> Self {
+    pub(super) fn new(root: &loro::LoroMap, ids: impl Iterator<Item = uuid::Uuid>) -> Self {
         let mut owners = BTreeMap::new();
         let mut endpoints = BTreeMap::new();
         for id in ids.take(READ_ROWS) {
-            let Some(record) = graph.edge_record(id) else {
-                continue;
-            };
-            let Ok(meta) = graph.edge_meta(id) else {
-                continue;
-            };
-            if let Ok(id) = crdt::text(&meta, "id").and_then(|id| crdt::edge_id(&id)) {
-                owners.insert(id.as_bytes().to_vec(), None);
-            }
-            // These are key hints, not validation. In particular, do not read
-            // properties or report a later edge's malformed placement early.
-            // Only parent_id is deserialized; no position vector is retained.
-            if let Ok(raw) = crdt::text(&meta, "placement")
-                && let Ok(parent) = serde_json::from_str::<ParentKey>(&raw)
-                && let Ok(id) = crdt::node_id(&parent.parent_id)
-            {
-                endpoints.insert(id, false);
-            }
-            if let Ok(reference) = graph.node_meta(record.target)
-                && let Ok(id) = crdt::text(&reference, "id").and_then(|id| crdt::node_id(&id))
-            {
-                endpoints.insert(id, false);
+            owners.insert(id.as_bytes().to_vec(), None);
+            // Collect bounded lookup hints. Validation stays in projection order.
+            if let Ok(meta) = crdt::entity(root, &id.to_string()) {
+                if let Ok(parent) = crdt::placement(&meta) {
+                    if let Ok(parent) = crdt::node_id(&parent.parent_id) {
+                        endpoints.insert(parent, false);
+                    }
+                }
+                if let Ok(child) = crdt::get_uuid(&meta, "child_id") {
+                    endpoints.insert(child, false);
+                }
             }
         }
         Self {
@@ -138,12 +110,9 @@ impl RebuildReadChunk {
                             LocalId,
                             EdgeId,
                             DocId,
-                            NativeId,
                             CreatedBy,
                             RelationId,
                             ChildId,
-                            AnchorId,
-                            ReferenceId,
                             ParentId,
                             Alive,
                             ProjectedBytes,

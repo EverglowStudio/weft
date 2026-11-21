@@ -122,14 +122,8 @@ async fn append_command(
     // journal preserves its pending dependencies too, exactly as a receiving store
     // would, without checking out or otherwise modifying the exclusive candidate.
     let validator = LoroDoc::new();
-    let prior: Vec<_> = journal
-        .rows
-        .iter()
-        .map(|batch| batch.raw.as_slice())
-        .collect();
-    validator
-        .import_updates_batch(&prior)
-        .map_err(|_| ItemError::Crdt)?;
+    let prior: Vec<_> = journal.rows.iter().map(|batch| batch.raw.clone()).collect();
+    crdt::import(&validator, &prior, ItemError::Crdt)?;
     let key = key_of(row);
     loop {
         let mut through = end;
@@ -147,9 +141,7 @@ async fn append_command(
             }
             through = start + (through - start) / 2;
         };
-        validator
-            .import_updates_batch(&[piece.as_slice()])
-            .map_err(|_| ItemError::Crdt)?;
+        crdt::import(&validator, std::slice::from_ref(&piece), ItemError::Crdt)?;
         projection(&validator, &key)?;
         let last = through == end;
         let batch = append(
@@ -765,7 +757,7 @@ impl Store {
                         append(&tx, &mut row, &entry.batch_id, &entry.bytes, None).await?,
                         false,
                     ));
-                    incoming.push(entry.bytes.as_slice());
+                    incoming.push(entry.bytes.clone());
                 }
             }
             let Some(doc) = candidate else {
@@ -777,8 +769,7 @@ impl Store {
                     None,
                 ));
             };
-            doc.import_updates_batch(&incoming)
-                .map_err(|_| ItemError::InvalidBatch)?;
+            crdt::import(&doc, &incoming, ItemError::InvalidBatch)?;
             let journal = finalize(&tx, &mut row, &doc, false).await?;
             let receipts = batches
                 .iter()
