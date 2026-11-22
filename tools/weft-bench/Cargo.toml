@@ -48,3 +48,4 @@ incremental = false
 
 [patch.crates-io]
 tracing-core = { path = "../../vendor/tracing-core" }
+generic-btree = { path = "../../loro/crates/generic-btree" }
