@@ -45,12 +45,14 @@ fn plain(map: &LoroMap) -> bool {
             _ => false,
         };
     directory_name
-        && !map.keys().any(|key| key.starts_with('t'))
-        && ["p", "d"].iter().all(|key| match map.get(key) {
+        && !map
+            .keys()
+            .any(|key| key.starts_with('t') || key.starts_with('p'))
+        && match map.get("d") {
             None => true,
             Some(ValueOrContainer::Container(Container::Map(child))) => child.is_empty(),
             _ => false,
-        })
+        }
 }
 
 struct Shard {

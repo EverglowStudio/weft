@@ -142,13 +142,7 @@ async fn project_inner(
                 {
                     return Err(ItemError::Conflict);
                 }
-                let container_counter = crdt::birth_counter(
-                    &root,
-                    id,
-                    &meta,
-                    owner,
-                    old.as_ref().map(|o| o.container_counter),
-                )?;
+                crdt::verify_entity_owner(&root, id, &meta, owner)?;
                 if old.is_none() {
                     candidate
                         .created_items
@@ -193,7 +187,6 @@ async fn project_inner(
                     space_id: Set(space_id),
                     item_id: Set(pk.1.clone()),
                     doc_id: Set(candidate.id.clone()),
-                    container_counter: Set(container_counter),
                     created_by: Set(created_by),
                     kind: Set(crdt::kind_name(value.summary.kind).into()),
                     types: Set(types),
@@ -277,13 +270,7 @@ async fn project_inner(
                 let meta = crdt::entity(&root, id)?;
                 let types = crdt::entity_types(
                     &meta,
-                    &[
-                        crdt::HEADER,
-                        crdt::NAME,
-                        crdt::PLACEMENT,
-                        crdt::PROPERTIES,
-                        crdt::DELETES,
-                    ],
+                    &[crdt::HEADER, crdt::NAME, crdt::PLACEMENT, crdt::DELETES],
                 )?;
                 let header = crdt::edge_header(&meta)?;
                 let created_by = header.created_by.to_string();
@@ -328,13 +315,7 @@ async fn project_inner(
                 {
                     return Err(ItemError::Conflict);
                 }
-                let container_counter = crdt::birth_counter(
-                    &root,
-                    id,
-                    &meta,
-                    owner,
-                    old.as_ref().map(|o| o.container_counter),
-                )?;
+                crdt::verify_entity_owner(&root, id, &meta, owner)?;
                 if old.is_none() {
                     candidate
                         .created_edges
@@ -396,7 +377,6 @@ async fn project_inner(
                     space_id: Set(space_id),
                     edge_id: Set(edge_id.clone()),
                     doc_id: Set(candidate.id.clone()),
-                    container_counter: Set(container_counter),
                     created_by: Set(created_by.clone()),
                     parent_id: Set(physical_keys::uuid_bytes(&placement.parent_id)?),
                     child_id: Set(child_id_bytes.clone()),
@@ -443,7 +423,6 @@ async fn project_inner(
                         local_id,
                         edge_id,
                         doc_id: candidate.id.clone(),
-                        container_counter,
                         created_by,
                         relation_id,
                         child_id: child_id_bytes,

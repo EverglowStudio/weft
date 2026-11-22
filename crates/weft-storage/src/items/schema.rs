@@ -9,7 +9,7 @@ use sea_orm::{
     },
 };
 
-pub(super) const SCHEMA_VERSION: i32 = 15;
+pub(super) const SCHEMA_VERSION: i32 = 14;
 
 pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
     let mut tables = Query::select();

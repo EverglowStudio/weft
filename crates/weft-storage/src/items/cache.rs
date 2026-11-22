@@ -93,7 +93,7 @@ impl Candidate {
     pub fn import(&self, blobs: &[Vec<u8>], invalid: ItemError) -> ItemResult<loro::ImportStatus> {
         let status = crdt::import(&self.doc, blobs, invalid)?;
         // Hidden child edits may not emit a visible map event. Inspect only the
-        // imported op ranges and never resolve a missing delete-set container.
+        // imported op ranges and never resolve a missing entity or delete-set container.
         let root = self.root();
         let root_id = root.id();
         for (&peer, &(start, end)) in status.success.iter() {
@@ -102,14 +102,11 @@ impl Candidate {
                 .try_get_changed_containers_in(loro::ID::new(peer, start), (end - start) as usize)
                 .map_err(crdt::loro_error)?;
             for id in ids {
-                if let Some((parent, key, loro::ContainerType::Map)) = id.parse_mergeable()
-                    && key == crdt::DELETES
-                    && let Some(path) = self.doc.get_path_to_container(&parent)
-                    && let [(parent_root, _), (_, loro::Index::Key(entity))] = path.as_slice()
-                    && *parent_root == root_id
-                {
-                    let meta = crdt::entity(&root, crdt::decode_entity_key(entity)?)?;
-                    crdt::delete_tags(&meta, true)?;
+                if let Some((entity, is_deletes)) = crdt::mergeable_entity_target(&id, &root_id)? {
+                    let meta = crdt::entity(&root, crdt::decode_entity_key(&entity)?)?;
+                    if is_deletes {
+                        crdt::delete_tags(&meta, true)?;
+                    }
                 }
             }
         }

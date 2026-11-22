@@ -19,7 +19,7 @@ pub(super) const TITLE: &str = "h";
 pub(super) const FILE: &str = "f";
 pub(super) const SCHEMA_REGISTRATION: &str = "s";
 pub(super) const TYPE_PREFIX: &str = "t";
-pub(super) const PROPERTIES: &str = "p";
+pub(super) const PROPERTY_PREFIX: &str = "p";
 pub(super) const DELETES: &str = "d";
 
 pub(super) fn entity_key(id: uuid::Uuid) -> String {
@@ -271,43 +271,65 @@ fn optional_map(map: &LoroMap, key: &str) -> ItemResult<Option<LoroMap>> {
     }
 }
 pub(super) fn entity(root: &LoroMap, id: uuid::Uuid) -> ItemResult<LoroMap> {
-    optional_map(root, &entity_key(id))?.ok_or(ItemError::InvalidBatch)
+    let key = entity_key(id);
+    match mergeable_map(root, &key)? {
+        Some(map) => Ok(map),
+        None if root.get_last_editor(&key).is_some() => Err(ItemError::Schema),
+        None => Err(ItemError::InvalidBatch),
+    }
 }
 
-pub(super) fn birth_counter(
+pub(super) fn verify_entity_owner(
     root: &LoroMap,
     id: uuid::Uuid,
     meta: &LoroMap,
     owner: u64,
-    previous: Option<i64>,
-) -> ItemResult<i64> {
+) -> ItemResult<()> {
     let key = entity_key(id);
-    let ContainerID::Normal {
-        peer,
-        counter,
-        container_type: ContainerType::Map,
-    } = meta.id()
-    else {
-        return Err(ItemError::InvalidBatch);
-    };
-    if peer != owner
-        || root.get_last_editor(&key) != Some(owner)
-        || meta.get_last_editor(HEADER) != Some(owner)
-    {
+    if meta.id() != ContainerID::new_mergeable(&root.id(), &key, ContainerType::Map) {
+        return Err(ItemError::Schema);
+    }
+    if root.get_last_editor(&key) != Some(owner) || meta.get_last_editor(HEADER) != Some(owner) {
         return Err(ItemError::InvalidBatch);
     }
-    let counter = i64::from(counter);
-    if previous.is_some_and(|old| old != counter) {
-        return Err(ItemError::Conflict);
-    }
-    Ok(counter)
+    Ok(())
 }
 
-// Only the allocation owner creates each public UUID. Its initial maps share
-// the birth change; replicas creating an absent field later need a shared ID.
+// Every public Item and Edge uses a deterministic mergeable map keyed by its UUID.
 pub(super) fn create_entity(root: &LoroMap, id: uuid::Uuid) -> ItemResult<LoroMap> {
-    root.insert_container(&entity_key(id), LoroMap::new())
-        .map_err(loro_error)
+    let key = entity_key(id);
+    if root.get(&key).is_some() || root.get_last_editor(&key).is_some() {
+        return Err(ItemError::Conflict);
+    }
+    root.ensure_mergeable_map(&key).map_err(loro_error)
+}
+
+pub(super) fn mergeable_entity_target(
+    id: &ContainerID,
+    root_id: &ContainerID,
+) -> ItemResult<Option<(String, bool)>> {
+    let mut current = id.clone();
+    let mut direct_child: Option<(String, ContainerType)> = None;
+    while let Some((parent, key, container_type)) = current.parse_mergeable() {
+        if &parent == root_id {
+            if container_type != ContainerType::Map {
+                return Err(ItemError::Schema);
+            }
+            let is_deletes = match direct_child {
+                Some((child_key, child_type)) if child_key == DELETES => {
+                    if child_type != ContainerType::Map {
+                        return Err(ItemError::Schema);
+                    }
+                    true
+                }
+                _ => false,
+            };
+            return Ok(Some((key, is_deletes)));
+        }
+        direct_child = Some((key, container_type));
+        current = parent;
+    }
+    Ok(None)
 }
 
 pub(super) fn mergeable_map(meta: &LoroMap, key: &str) -> ItemResult<Option<LoroMap>> {
@@ -318,13 +340,6 @@ pub(super) fn mergeable_map(meta: &LoroMap, key: &str) -> ItemResult<Option<Loro
         return Err(ItemError::Schema);
     }
     Ok(child)
-}
-
-pub(super) fn ensure_map(meta: &LoroMap, key: &str) -> ItemResult<LoroMap> {
-    match mergeable_map(meta, key)? {
-        Some(map) => Ok(map),
-        None => meta.ensure_mergeable_map(key).map_err(loro_error),
-    }
 }
 
 pub(super) fn delete_tags(meta: &LoroMap, has_tag_ops: bool) -> ItemResult<Option<LoroMap>> {
@@ -579,6 +594,10 @@ pub(super) fn entity_types(meta: &LoroMap, fields: &[&str]) -> ItemResult<Vec<St
                 return Err(ItemError::Schema);
             }
             types.push(type_id.to_owned());
+        } else if let Some(prop_key) = key.strip_prefix(PROPERTY_PREFIX) {
+            if !valid_id(prop_key) {
+                return Err(ItemError::Schema);
+            }
         } else if !fields.contains(&key.as_str()) {
             return Err(ItemError::Schema);
         }
@@ -605,17 +624,7 @@ pub(super) fn check_keys(meta: &LoroMap, keys: &[&str]) -> ItemResult<()> {
     }
 }
 pub(super) fn read_item(meta: &LoroMap, id: uuid::Uuid) -> ItemResult<(Item, uuid::Uuid)> {
-    let types = entity_types(
-        meta,
-        &[
-            HEADER,
-            TITLE,
-            FILE,
-            SCHEMA_REGISTRATION,
-            PROPERTIES,
-            DELETES,
-        ],
-    )?;
+    let types = entity_types(meta, &[HEADER, TITLE, FILE, SCHEMA_REGISTRATION, DELETES])?;
     let Some(ValueOrContainer::Value(LoroValue::Binary(bytes))) = meta.get(HEADER) else {
         return Err(ItemError::InvalidBatch);
     };

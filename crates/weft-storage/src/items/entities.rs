@@ -117,7 +117,6 @@ pub(super) mod item {
         pub item_id: Vec<u8>,
         pub doc_id: String,
         pub created_by: String,
-        pub container_counter: i64,
         pub kind: String,
         #[sea_orm(column_type = "Text")]
         pub types: String,
@@ -152,7 +151,6 @@ pub(super) mod edge {
         pub edge_id: Vec<u8>,
         pub doc_id: String,
         pub created_by: String,
-        pub container_counter: i64,
         pub parent_id: Vec<u8>,
         pub child_id: Vec<u8>,
         pub relation_id: i64,

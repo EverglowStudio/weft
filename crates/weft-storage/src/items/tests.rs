@@ -29,13 +29,15 @@ fn nested_property_events_mark_only_the_owning_item() {
         let unrelated = crdt::create_entity(&root, other).unwrap();
         crdt::write_types(&unrelated, &[]).unwrap();
         crdt::write_properties(&unrelated, &Default::default()).unwrap();
-        for key in [crdt::PROPERTIES, crdt::DELETES] {
-            assert!(unrelated.get(key).is_none());
-        }
+        assert!(entity.id().is_mergeable());
+        assert!(unrelated.get(crdt::DELETES).is_none());
+        assert!(
+            !unrelated
+                .keys()
+                .any(|key| key.starts_with(crdt::PROPERTY_PREFIX))
+        );
         assert!(crdt::alive(&unrelated).unwrap());
-        let properties = entity.ensure_mergeable_map(crdt::PROPERTIES).unwrap();
-        assert!(properties.id().is_mergeable());
-        let nested = properties.ensure_mergeable_map("nested").unwrap();
+        let nested = entity.ensure_mergeable_map("pnested").unwrap();
         assert!(nested.id().is_mergeable());
         doc.commit();
         let watch = Watch::new(&doc, kind);
@@ -85,6 +87,15 @@ fn owner_and_field_identity_checks_keep_compact_births_and_delete_history() {
     let root = doc.get_map("items");
     let uuid = uuid::Uuid::new_v4();
     let meta = crdt::create_entity(&root, uuid).unwrap();
+    assert!(meta.id().is_mergeable());
+    assert_eq!(
+        meta.id(),
+        loro::ContainerID::new_mergeable(
+            &root.id(),
+            &crdt::entity_key(uuid),
+            loro::ContainerType::Map,
+        )
+    );
     crdt::set_item_header(&meta, ItemContentKind::Metadata, uuid).unwrap();
     doc.try_commit().unwrap();
     assert!(crdt::delete_tags(&meta, false).unwrap().is_none());
@@ -93,33 +104,47 @@ fn owner_and_field_identity_checks_keep_compact_births_and_delete_history() {
         Err(ItemError::Schema)
     ));
     assert!(meta.get(crdt::DELETES).is_none());
-    let initial = crdt::birth_counter(&root, uuid, &meta, owner, None).unwrap();
+    crdt::verify_entity_owner(&root, uuid, &meta, owner).unwrap();
     assert_eq!(
-        crdt::birth_counter(&root, uuid, &meta, owner ^ 1, None),
+        crdt::verify_entity_owner(&root, uuid, &meta, owner ^ 1),
         Err(ItemError::InvalidBatch)
-    );
-    assert_eq!(
-        crdt::birth_counter(&root, uuid, &meta, owner, Some(initial + 1)),
-        Err(ItemError::Conflict)
     );
     let snapshot = doc.export(loro::ExportMode::Snapshot).unwrap();
     let reopened = LoroDoc::from_snapshot_bytes(snapshot.into()).unwrap();
     let root = reopened.get_map("items");
     let loaded = crdt::entity(&root, uuid).unwrap();
+    crdt::verify_entity_owner(&root, uuid, &loaded, owner).unwrap();
+    // Deleting and re-ensuring a mergeable entity reattaches the same container,
+    // so delete tags survive and the entity cannot resurrect.
+    crdt::delete(&loaded).unwrap();
+    assert!(!crdt::alive(&loaded).unwrap());
+    let key = crdt::entity_key(uuid);
+    root.delete(&key).unwrap();
+    assert_eq!(crdt::entity(&root, uuid).unwrap_err(), ItemError::Schema);
+    let reattached = root.ensure_mergeable_map(&key).unwrap();
+    assert_eq!(reattached.id(), loaded.id());
+    assert!(!crdt::alive(&reattached).unwrap());
+    // Replacing an entity slot or delete set with a regular container is rejected.
+    let regular_root = doc.get_map("regular_items");
+    let regular_meta = regular_root
+        .insert_container(&key, loro::LoroMap::new())
+        .unwrap();
     assert_eq!(
-        crdt::birth_counter(&root, uuid, &loaded, owner, Some(initial)),
-        Ok(initial)
+        crdt::entity(&regular_root, uuid).unwrap_err(),
+        ItemError::Schema
     );
-    for field in [crdt::DELETES, crdt::PROPERTIES] {
-        let regular = doc.get_map("scratch");
-        regular
-            .insert_container(field, loro::LoroMap::new())
-            .unwrap();
-        assert!(matches!(
-            crdt::mergeable_map(&regular, field),
-            Err(ItemError::Schema)
-        ));
-    }
+    assert_eq!(
+        crdt::verify_entity_owner(&regular_root, uuid, &regular_meta, owner),
+        Err(ItemError::Schema)
+    );
+    let regular = doc.get_map("scratch");
+    regular
+        .insert_container(crdt::DELETES, loro::LoroMap::new())
+        .unwrap();
+    assert!(matches!(
+        crdt::mergeable_map(&regular, crdt::DELETES),
+        Err(ItemError::Schema)
+    ));
     // A removed mergeable reference keeps its editor, even when its map was
     // already empty and the state is reopened from a snapshot.
     for (name, cleared) in [("tagged", false), ("cleared", true)] {

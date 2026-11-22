@@ -645,7 +645,6 @@ impl Store {
             "item_id",
             "doc_id",
             "created_by",
-            "container_counter",
             "kind",
             "types",
             "title",

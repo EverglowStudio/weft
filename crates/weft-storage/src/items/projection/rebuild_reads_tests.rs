@@ -317,7 +317,7 @@ fn changed(fixture: &Fixture, faults: &[Fault], other_shard: bool) -> (String, V
             Fault::Properties(at) => {
                 crdt::entity(&root, fixture.ids[at])
                     .unwrap()
-                    .insert(crdt::PROPERTIES, "not-a-map")
+                    .insert(crdt::PROPERTY_PREFIX, "not-a-map")
                     .unwrap();
             }
         }

@@ -1,12 +1,17 @@
 #![cfg(not(target_arch = "wasm32"))]
 
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use loro::{
+    Container, ContainerID, ContainerTrait, ContainerType, ExportMode, LoroDoc, LoroMap,
+    ValueOrContainer,
+};
 use std::collections::BTreeMap;
 use weft_storage::{
     Store,
     items::*,
     sea_orm::{
         ConnectionTrait,
-        sea_query::{Alias, Expr, ExprTrait, Query},
+        sea_query::{Alias, Query},
     },
 };
 
@@ -128,7 +133,7 @@ async fn heads(store: &Store) -> ShardHeads {
 }
 
 #[tokio::test]
-async fn incremental_import_requires_the_recorded_birth_before_item_and_edge_restore() {
+async fn deterministic_mergeable_entities_survive_delete_restore_and_rebuild() {
     let key = ItemSpaceKey {
         app_id: "birth".into(),
         workspace_id: "import".into(),
@@ -145,7 +150,7 @@ async fn incremental_import_requires_the_recorded_birth_before_item_and_edge_res
                 kind: ItemContentKind::Metadata,
                 title: "item".into(),
                 types: vec![],
-                properties: Default::default(),
+                properties: [("role".into(), serde_json::json!("primary"))].into(),
                 file: None,
             },
             ItemMutation::Link {
@@ -155,7 +160,7 @@ async fn incremental_import_requires_the_recorded_birth_before_item_and_edge_res
                 relation: DIRECTORY_RELATION.into(),
                 types: vec![],
                 name: "self".into(),
-                properties: Default::default(),
+                properties: [("confirmed".into(), serde_json::json!(true))].into(),
                 order: ItemOrderTarget::End,
             },
         ],
@@ -179,41 +184,28 @@ async fn incremental_import_requires_the_recorded_birth_before_item_and_edge_res
     )
     .await;
     assert!(deleted.receive(&replica).await);
-    for (table, mutation) in [
-        (
-            "weft_item",
+    let before = replica.item_state(&key).await.unwrap();
+    assert_eq!(before.item_count, 0);
+    assert_eq!(before.edge_count, 0);
+    let rebuilt_deleted = replica.item_rebuild(&key).await.unwrap();
+    assert_eq!(rebuilt_deleted.applied_version, before.applied_version);
+    assert_eq!(rebuilt_deleted.item_count, 0);
+    assert_eq!(rebuilt_deleted.edge_count, 0);
+    let restored_batch = Batch::commit(
+        &source,
+        &key,
+        "restore",
+        &[
             ItemMutation::Restore {
                 item: ItemRef::Id(item.into()),
             },
-        ),
-        (
-            "weft_item_edge",
             ItemMutation::RestoreEdge {
                 edge_id: edge.clone(),
             },
-        ),
-    ] {
-        // Only the replica's SQL birth fact differs. The incoming restore is a
-        // regular committed mutation and can be retried after a raw rebuild.
-        let counter = Alias::new("container_counter");
-        replica
-            .connection()
-            .execute(
-                Query::update()
-                    .table(Alias::new(table))
-                    .value(counter.clone(), Expr::col(counter).add(1)),
-            )
-            .await
-            .unwrap();
-        let before = replica.item_state(&key).await.unwrap();
-        let change = Batch::commit(&source, &key, table, &[mutation]).await;
-        assert_eq!(change.try_receive(&replica).await, Err(ItemError::Conflict));
-        let rebuilt = replica.item_rebuild(&key).await.unwrap();
-        assert_eq!(rebuilt.applied_version, before.applied_version);
-        assert_eq!(rebuilt.item_count, before.item_count);
-        assert_eq!(rebuilt.edge_count, before.edge_count);
-        assert!(change.receive(&replica).await);
-    }
+        ],
+    )
+    .await;
+    assert!(restored_batch.receive(&replica).await);
     let restored = replica.item_state(&key).await.unwrap();
     assert_eq!(restored.item_count, 1);
     assert_eq!(restored.edge_count, 1);
@@ -221,6 +213,10 @@ async fn incremental_import_requires_the_recorded_birth_before_item_and_edge_res
         replica.item_get(&key, item).await.unwrap(),
         source.item_get(&key, item).await.unwrap()
     );
+    let rebuilt_restored = replica.item_rebuild(&key).await.unwrap();
+    assert_eq!(rebuilt_restored.applied_version, restored.applied_version);
+    assert_eq!(rebuilt_restored.item_count, 1);
+    assert_eq!(rebuilt_restored.edge_count, 1);
     source.close().await.unwrap();
     replica.close().await.unwrap();
 }
@@ -361,4 +357,345 @@ async fn nine_shards_collapse_513_heads_and_wait_for_an_unlisted_predecessor() {
     }
     source.close().await.unwrap();
     target.close().await.unwrap();
+}
+
+fn forged_batch(
+    key: &ItemSpaceKey,
+    part: &ItemFragmentMeta,
+    base_version: Vec<ItemPeerVersion>,
+    dependencies: Vec<String>,
+    peer_id: u64,
+    bytes: Vec<u8>,
+    command_id: &str,
+) -> Batch {
+    let batch_id = uuid::Uuid::new_v4().to_string();
+    let meta = ItemFragmentMeta {
+        bytes: bytes.len() as u32,
+        hash: blake3::hash(&bytes).to_hex().to_string(),
+        ..part.clone()
+    };
+    let manifest = ItemManifest {
+        schema_version: ITEM_ORGANIZATION_SCHEMA_VERSION,
+        space: key.clone(),
+        batch_id: batch_id.clone(),
+        writer: ItemPeerVersion {
+            peer_id,
+            counter: 1,
+        },
+        base_version,
+        dependencies,
+        parts: vec![meta.clone()],
+        command_id: command_id.into(),
+        command_digest: vec![7; 32],
+        created_items: Default::default(),
+        created_edges: Default::default(),
+    };
+    let chunks = bytes
+        .chunks(MAX_ITEM_FRAGMENT_CHUNK_BYTES)
+        .enumerate()
+        .map(|(index, chunk)| ItemFragmentChunk {
+            batch_id: batch_id.clone(),
+            doc_id: part.doc_id.clone(),
+            offset: (index * MAX_ITEM_FRAGMENT_CHUNK_BYTES) as u32,
+            total_bytes: meta.bytes,
+            hash: meta.hash.clone(),
+            bytes: chunk.to_vec(),
+        })
+        .collect();
+    Batch { manifest, chunks }
+}
+
+#[tokio::test]
+async fn tampered_entity_containers_and_delete_sets_are_rejected_on_receive() {
+    let key = ItemSpaceKey {
+        app_id: "tamper".into(),
+        workspace_id: "mergeable".into(),
+    };
+    let source = Store::open("sqlite::memory:").await.unwrap();
+    let target = Store::open("sqlite::memory:").await.unwrap();
+    let created = Batch::commit(
+        &source,
+        &key,
+        "create",
+        &[ItemMutation::Create {
+            temp_id: "item".into(),
+            kind: ItemContentKind::Metadata,
+            title: "victim".into(),
+            types: vec![],
+            properties: [("role".into(), serde_json::json!("primary"))].into(),
+            file: None,
+        }],
+    )
+    .await;
+    assert!(created.receive(&target).await);
+    let item_id = created.item_id().to_owned();
+    let deleted = Batch::commit(
+        &source,
+        &key,
+        "delete",
+        &[ItemMutation::Delete {
+            item: ItemRef::Id(item_id.clone()),
+        }],
+    )
+    .await;
+    assert!(deleted.receive(&target).await);
+    let part = created
+        .manifest
+        .parts
+        .iter()
+        .find(|part| part.kind == ItemShardKind::Items)
+        .unwrap()
+        .clone();
+    let mut base_doc_bytes = Vec::new();
+    for batch in [&created, &deleted] {
+        let mut shard_bytes = Vec::new();
+        for chunk in &batch.chunks {
+            if chunk.doc_id == part.doc_id {
+                shard_bytes.extend_from_slice(&chunk.bytes);
+            }
+        }
+        base_doc_bytes.push(shard_bytes);
+    }
+    let base_version = target.item_state(&key).await.unwrap().applied_version;
+    let dependencies = vec![deleted.manifest.batch_id.clone()];
+    let entity_key = URL_SAFE_NO_PAD.encode(uuid::Uuid::parse_str(&item_id).unwrap().as_bytes());
+
+    let build_tamper = |peer_id: u64, mutate: &dyn Fn(&LoroDoc, &LoroMap)| -> Vec<u8> {
+        let doc = LoroDoc::new();
+        for blob in &base_doc_bytes {
+            doc.import(blob).unwrap();
+        }
+        doc.set_peer_id(peer_id).unwrap();
+        let before = doc.oplog_vv();
+        let root = doc.get_map("items");
+        mutate(&doc, &root);
+        doc.commit();
+        doc.export(ExportMode::updates(&before)).unwrap()
+    };
+
+    let cases: Vec<(&str, u64, ItemError, Vec<u8>)> = vec![
+        (
+            "replace-with-regular-map",
+            50_001,
+            ItemError::Schema,
+            build_tamper(50_001, &|_, root| {
+                let Some(ValueOrContainer::Container(Container::Map(existing))) =
+                    root.get(&entity_key)
+                else {
+                    panic!("missing item");
+                };
+                let header = existing.get("i").unwrap().into_value().unwrap();
+                let fake = root.insert_container(&entity_key, LoroMap::new()).unwrap();
+                fake.insert("i", header).unwrap();
+            }),
+        ),
+        (
+            "delete-root-entity-key",
+            50_002,
+            ItemError::Schema,
+            build_tamper(50_002, &|_, root| {
+                root.delete(&entity_key).unwrap();
+            }),
+        ),
+        (
+            "delete-delete-set",
+            50_003,
+            ItemError::Schema,
+            build_tamper(50_003, &|_, root| {
+                let Some(ValueOrContainer::Container(Container::Map(meta))) = root.get(&entity_key)
+                else {
+                    panic!("missing item");
+                };
+                meta.delete("d").unwrap();
+            }),
+        ),
+        (
+            "detached-mergeable-entity-write",
+            50_004,
+            ItemError::InvalidBatch,
+            {
+                let doc = LoroDoc::new();
+                for blob in &base_doc_bytes {
+                    doc.import(blob).unwrap();
+                }
+                doc.set_peer_id(50_004).unwrap();
+                let before = doc.oplog_vv();
+                let root = doc.get_map("items");
+                let Some(ValueOrContainer::Container(Container::Map(meta))) = root.get(&entity_key)
+                else {
+                    panic!("missing item");
+                };
+                meta.insert("h", "ghost").unwrap();
+                doc.commit();
+                let mut json = doc.export_json_updates(&before, &doc.oplog_vv()).unwrap();
+                let ghost_key = URL_SAFE_NO_PAD.encode(uuid::Uuid::new_v4().as_bytes());
+                json.changes[0].ops[0].container =
+                    ContainerID::new_mergeable(&root.id(), &ghost_key, ContainerType::Map);
+                let carrier = LoroDoc::new();
+                for blob in &base_doc_bytes {
+                    carrier.import(blob).unwrap();
+                }
+                carrier.import_json_updates(json).unwrap();
+                carrier.export(ExportMode::updates(&before)).unwrap()
+            },
+        ),
+        (
+            "non-owner-entity-creation",
+            50_005,
+            ItemError::InvalidBatch,
+            build_tamper(50_005, &|_, root| {
+                let forged_key = URL_SAFE_NO_PAD.encode(uuid::Uuid::new_v4().as_bytes());
+                let forged = root.ensure_mergeable_map(&forged_key).unwrap();
+                let mut header = vec![0u8];
+                header.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
+                forged
+                    .insert("i", loro::LoroValue::Binary(header.into()))
+                    .unwrap();
+            }),
+        ),
+    ];
+
+    for (name, peer_id, expected, bytes) in cases {
+        let forged = forged_batch(
+            &key,
+            &part,
+            base_version.clone(),
+            dependencies.clone(),
+            peer_id,
+            bytes,
+            name,
+        );
+        assert_eq!(forged.try_receive(&target).await, Err(expected), "{name}");
+    }
+
+    let state = target.item_state(&key).await.unwrap();
+    assert_eq!(state.applied_version, base_version);
+    assert_eq!(state.item_count, 0);
+    assert!(
+        !target
+            .item_get(&key, &item_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .summary
+            .alive
+    );
+    let rebuilt = target.item_rebuild(&key).await.unwrap();
+    assert_eq!(rebuilt.applied_version, base_version);
+    assert_eq!(rebuilt.item_count, 0);
+    source.close().await.unwrap();
+    target.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_offline_flat_and_nested_properties_converge_and_rebuild() {
+    let key = ItemSpaceKey {
+        app_id: "props".into(),
+        workspace_id: "converge".into(),
+    };
+    let origin = Store::open("sqlite::memory:").await.unwrap();
+    let left = Store::open("sqlite::memory:").await.unwrap();
+    let right = Store::open("sqlite::memory:").await.unwrap();
+    let created = Batch::commit(
+        &origin,
+        &key,
+        "seed",
+        &[ItemMutation::Create {
+            temp_id: "item".into(),
+            kind: ItemContentKind::Metadata,
+            title: "initial".into(),
+            types: vec![],
+            properties: [
+                ("status".into(), serde_json::json!("new")),
+                ("meta".into(), serde_json::json!({"base": true})),
+            ]
+            .into(),
+            file: None,
+        }],
+    )
+    .await;
+    assert!(created.receive(&left).await);
+    assert!(created.receive(&right).await);
+    let item_id = created.item_id().to_owned();
+
+    let left_edit = Batch::commit(
+        &left,
+        &key,
+        "left-edit",
+        &[
+            ItemMutation::SetProperty {
+                item: ItemRef::Id(item_id.clone()),
+                key: "status".into(),
+                value: Some(serde_json::json!("archived")),
+            },
+            ItemMutation::EditProperties {
+                item: ItemRef::Id(item_id.clone()),
+                mutations: vec![ItemPropertyMutation::MapSet {
+                    path: vec![ItemPropertyPathSegment::Key("meta".into())],
+                    key: "left".into(),
+                    value: ItemPropertyValue::Json(serde_json::json!(1)),
+                }],
+            },
+            ItemMutation::Delete {
+                item: ItemRef::Id(item_id.clone()),
+            },
+        ],
+    )
+    .await;
+    let right_edit = Batch::commit(
+        &right,
+        &key,
+        "right-edit",
+        &[
+            ItemMutation::SetProperty {
+                item: ItemRef::Id(item_id.clone()),
+                key: "priority".into(),
+                value: Some(serde_json::json!(2)),
+            },
+            ItemMutation::EditProperties {
+                item: ItemRef::Id(item_id.clone()),
+                mutations: vec![ItemPropertyMutation::MapSet {
+                    path: vec![ItemPropertyPathSegment::Key("meta".into())],
+                    key: "right".into(),
+                    value: ItemPropertyValue::Json(serde_json::json!(3)),
+                }],
+            },
+            ItemMutation::SetTitle {
+                item: ItemRef::Id(item_id.clone()),
+                title: "updated".into(),
+            },
+        ],
+    )
+    .await;
+
+    assert!(right_edit.receive(&left).await);
+    assert!(left_edit.receive(&right).await);
+
+    let left_item = left.item_get(&key, &item_id).await.unwrap().unwrap();
+    let right_item = right.item_get(&key, &item_id).await.unwrap().unwrap();
+    assert_eq!(left_item, right_item);
+    assert!(!left_item.summary.alive);
+    assert_eq!(left_item.summary.title, "updated");
+    assert_eq!(
+        left_item.properties["status"],
+        serde_json::json!("archived")
+    );
+    assert_eq!(left_item.properties["priority"], serde_json::json!(2));
+    assert_eq!(
+        left_item.properties["meta"],
+        serde_json::json!({"base": true, "left": 1, "right": 3})
+    );
+    for store in [&left, &right] {
+        let before = store.item_state(&key).await.unwrap();
+        let rebuilt = store.item_rebuild(&key).await.unwrap();
+        assert_eq!(rebuilt.applied_version, before.applied_version);
+        assert_eq!(rebuilt.item_count, 0);
+        assert_eq!(
+            store.item_get(&key, &item_id).await.unwrap().unwrap(),
+            left_item
+        );
+    }
+    origin.close().await.unwrap();
+    left.close().await.unwrap();
+    right.close().await.unwrap();
 }

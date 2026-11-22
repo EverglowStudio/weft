@@ -55,7 +55,7 @@ fn converge(a: &LoroDoc, b: &LoroDoc) -> ItemProperties {
 }
 
 fn container(meta: &LoroMap, path: &[ItemPropertyPathSegment]) -> Container {
-    resolve(&root(meta).unwrap(), path).unwrap()
+    resolve(meta, path).unwrap()
 }
 
 #[test]
@@ -89,7 +89,7 @@ fn json_initialization_uses_real_containers_and_preserves_all_scalar_kinds() {
     nested.push(ItemPropertyPathSegment::Index(2));
     assert!(matches!(container(&meta, &nested), Container::Map(_)));
     assert!(matches!(
-        root(&meta).unwrap().get("string"),
+        meta.get(&prefixed("string")),
         Some(ValueOrContainer::Value(LoroValue::String(_)))
     ));
     let b = doc(2);
@@ -534,7 +534,7 @@ fn atomic_replacement_is_one_register_and_cannot_be_edited_internally() {
     assert!(values["value"] == left || values["value"] == right);
     let meta = a.get_map("meta");
     assert!(matches!(
-        root(&meta).unwrap().get("value"),
+        meta.get(&prefixed("value")),
         Some(ValueOrContainer::Value(LoroValue::Map(_)))
     ));
     assert_eq!(
@@ -694,7 +694,7 @@ fn exact_json_byte_budget_applies_to_local_writes_and_allows_concurrent_growth()
         ),
         Err(ItemError::Capacity)
     );
-    assert!(meta.get(crdt::PROPERTIES).is_none());
+    assert!(!has_properties(&meta));
     write(&meta, &properties(json!({}))).unwrap();
     assert_eq!(
         edit(
@@ -754,10 +754,7 @@ fn depth_and_batch_bounds_are_checked_before_recursive_writes() {
         ),
         Err(ItemError::Capacity)
     );
-    let mut child = root(&meta)
-        .unwrap()
-        .ensure_mergeable_list("remote")
-        .unwrap();
+    let mut child = meta.ensure_mergeable_list(&prefixed("remote")).unwrap();
     for _ in 1..=MAX_PROPERTY_DEPTH {
         child = child.insert_container(0, LoroList::new()).unwrap();
     }
@@ -769,23 +766,20 @@ fn projection_rejects_invalid_roots_and_malformed_number_registers() {
     let a = doc(1);
     let meta = a.get_map("meta");
     assert_eq!(read(&meta).unwrap(), ItemProperties::new());
-    meta.insert(crdt::PROPERTIES, "invalid").unwrap();
+    meta.insert(crdt::PROPERTY_PREFIX, "invalid").unwrap();
     assert_eq!(read(&meta), Err(ItemError::Schema));
-    meta.delete(crdt::PROPERTIES).unwrap();
-    meta.ensure_mergeable_map(crdt::PROPERTIES).unwrap();
+    meta.delete(crdt::PROPERTY_PREFIX).unwrap();
     for bytes in [vec![], vec![b'u'; 8], vec![b'x'; 9], {
         let mut bytes = vec![b'f'];
         bytes.extend_from_slice(&f64::INFINITY.to_bits().to_be_bytes());
         bytes
     }] {
-        root(&meta)
-            .unwrap()
-            .insert("number", LoroValue::Binary(bytes.into()))
+        meta.insert(&prefixed("number"), LoroValue::Binary(bytes.into()))
             .unwrap();
         assert_eq!(read(&meta), Err(ItemError::Schema));
     }
-    root(&meta).unwrap().delete("number").unwrap();
-    root(&meta).unwrap().insert("", LoroValue::Null).unwrap();
+    meta.delete(&prefixed("number")).unwrap();
+    meta.insert(crdt::PROPERTY_PREFIX, LoroValue::Null).unwrap();
     assert_eq!(read(&meta), Err(ItemError::Schema));
 }
 

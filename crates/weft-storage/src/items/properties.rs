@@ -67,6 +67,18 @@ fn validate_key(key: &str) -> ItemResult<()> {
     Ok(())
 }
 
+fn prefixed(key: &str) -> String {
+    let mut full = String::with_capacity(crdt::PROPERTY_PREFIX.len() + key.len());
+    full.push_str(crdt::PROPERTY_PREFIX);
+    full.push_str(key);
+    full
+}
+
+fn has_properties(meta: &LoroMap) -> bool {
+    meta.keys()
+        .any(|key| key.starts_with(crdt::PROPERTY_PREFIX))
+}
+
 fn validate_json(value: &Value, depth: usize, budget: &mut Budget) -> ItemResult<()> {
     budget.depth(depth)?;
     match value {
@@ -262,26 +274,37 @@ fn read_value(value: ValueOrContainer, depth: usize, budget: &mut Budget) -> Ite
     })
 }
 
-#[cfg(test)]
-fn root(meta: &LoroMap) -> ItemResult<LoroMap> {
-    crdt::mergeable_map(meta, crdt::PROPERTIES)?.ok_or(ItemError::Schema)
-}
-
 pub(super) fn read(meta: &LoroMap) -> ItemResult<ItemProperties> {
     read_bounded(meta, &mut Budget(MAX_ITEM_SHARD_BYTES))
 }
 
 fn read_bounded(meta: &LoroMap, budget: &mut Budget) -> ItemResult<ItemProperties> {
-    let Some(map) = crdt::mergeable_map(meta, crdt::PROPERTIES)? else {
-        budget.collection(0)?;
+    let count = meta
+        .keys()
+        .filter(|key| key.starts_with(crdt::PROPERTY_PREFIX))
+        .count();
+    budget.collection(count)?;
+    if count == 0 {
         return Ok(ItemProperties::new());
-    };
-    let Value::Object(values) =
-        read_value(ValueOrContainer::Container(Container::Map(map)), 0, budget)?
-    else {
-        return Err(ItemError::Schema);
-    };
-    Ok(values.into_iter().collect())
+    }
+    let mut values = ItemProperties::new();
+    let mut result = Ok(());
+    meta.for_each(|key, value| {
+        if result.is_ok()
+            && let Some(prop_key) = key.strip_prefix(crdt::PROPERTY_PREFIX)
+        {
+            result = (|| {
+                if !crdt::valid_id(prop_key) {
+                    return Err(ItemError::Schema);
+                }
+                budget.key(prop_key)?;
+                values.insert(prop_key.to_owned(), read_value(value, 1, budget)?);
+                Ok(())
+            })();
+        }
+    });
+    result?;
+    Ok(values)
 }
 
 fn write_limit(meta: &LoroMap, limit: usize) -> ItemResult<usize> {
@@ -429,7 +452,7 @@ fn list_value(list: &LoroList, index: usize, value: &ItemPropertyValue) -> ItemR
 }
 
 pub(super) fn write(meta: &LoroMap, values: &ItemProperties) -> ItemResult<()> {
-    if values.is_empty() && meta.get(crdt::PROPERTIES).is_none() {
+    if values.is_empty() && !has_properties(meta) {
         return Ok(());
     }
     let limit = write_limit(meta, MAX_ITEM_SHARD_BYTES)?;
@@ -440,11 +463,25 @@ pub(super) fn write(meta: &LoroMap, values: &ItemProperties) -> ItemResult<()> {
         budget.key(key)?;
         validate_json(value, 1, &mut budget)?;
     }
-    let map = crdt::ensure_map(meta, crdt::PROPERTIES)?;
-    replace_map(
-        &map,
-        values.iter().map(|(key, value)| (key.as_str(), value)),
-    )?;
+    if meta.len() > MAX_ITEM_SHARD_BYTES {
+        return Err(ItemError::Capacity);
+    }
+    let mut removed = BTreeSet::new();
+    let mut keys = Budget(MAX_ITEM_SHARD_BYTES);
+    for key in meta.keys() {
+        if let Some(prop_key) = key.strip_prefix(crdt::PROPERTY_PREFIX) {
+            keys.key(prop_key)?;
+            removed.insert(key.to_string());
+        }
+    }
+    for (key, value) in values {
+        let full = prefixed(key);
+        removed.remove(&full);
+        map_json(meta, &full, value)?;
+    }
+    for key in removed {
+        meta.delete(&key).map_err(|_| ItemError::Crdt)?;
+    }
     write_limit(meta, limit).map(|_| ())
 }
 
@@ -457,13 +494,13 @@ pub(super) fn set(meta: &LoroMap, key: &str, value: Option<&Value>) -> ItemResul
         budget.key(key)?;
         validate_json(value, 1, &mut budget)?;
     }
-    if value.is_none() && meta.get(crdt::PROPERTIES).is_none() {
+    let full = prefixed(key);
+    if value.is_none() && meta.get(&full).is_none() {
         return Ok(());
     }
-    let map = crdt::ensure_map(meta, crdt::PROPERTIES)?;
     match value {
-        Some(value) => map_json(&map, key, value)?,
-        None => map.delete(key).map_err(|_| ItemError::Crdt)?,
+        Some(value) => map_json(meta, &full, value)?,
+        None => meta.delete(&full).map_err(|_| ItemError::Crdt)?,
     }
     write_limit(meta, limit).map(|_| ())
 }
@@ -520,9 +557,18 @@ fn validate_mutations(mutations: &[ItemPropertyMutation], limit: usize) -> ItemR
     Ok(())
 }
 
-fn resolve(root: &LoroMap, path: &[ItemPropertyPathSegment]) -> ItemResult<Container> {
-    let mut current = Container::Map(root.clone());
-    for segment in path {
+fn resolve(meta: &LoroMap, path: &[ItemPropertyPathSegment]) -> ItemResult<Container> {
+    let Some((first, rest)) = path.split_first() else {
+        return Ok(Container::Map(meta.clone()));
+    };
+    let ItemPropertyPathSegment::Key(key) = first else {
+        return Err(ItemError::InvalidMutation);
+    };
+    let mut current = match meta.get(&prefixed(key)) {
+        Some(ValueOrContainer::Container(container)) => container,
+        _ => return Err(ItemError::InvalidMutation),
+    };
+    for segment in rest {
         let next = match (&current, segment) {
             (Container::Map(map), ItemPropertyPathSegment::Key(key)) => map.get(key),
             (Container::List(list), ItemPropertyPathSegment::Index(index)) => {
@@ -549,35 +595,36 @@ pub(super) fn edit(meta: &LoroMap, mutations: &[ItemPropertyMutation]) -> ItemRe
     let mut limit = write_limit(meta, MAX_ITEM_SHARD_BYTES)?;
     validate_mutations(mutations, limit)?;
     for mutation in mutations {
-        let root = match crdt::mergeable_map(meta, crdt::PROPERTIES)? {
-            Some(map) => map,
-            None => match mutation {
-                ItemPropertyMutation::MapSet { path, .. } if path.is_empty() => meta
-                    .ensure_mergeable_map(crdt::PROPERTIES)
-                    .map_err(crdt::loro_error)?,
-                ItemPropertyMutation::MapDelete { path, .. } if path.is_empty() => continue,
-                _ => return Err(ItemError::InvalidMutation),
-            },
-        };
         match mutation {
             ItemPropertyMutation::MapSet { path, key, value } => {
-                let Container::Map(map) = resolve(&root, path)? else {
-                    return Err(ItemError::InvalidMutation);
-                };
-                map_value(&map, key, value)?;
+                if path.is_empty() {
+                    map_value(meta, &prefixed(key), value)?;
+                } else {
+                    let Container::Map(map) = resolve(meta, path)? else {
+                        return Err(ItemError::InvalidMutation);
+                    };
+                    map_value(&map, key, value)?;
+                }
             }
             ItemPropertyMutation::MapDelete { path, key } => {
-                let Container::Map(map) = resolve(&root, path)? else {
-                    return Err(ItemError::InvalidMutation);
-                };
-                map.delete(key).map_err(|_| ItemError::Crdt)?;
+                if path.is_empty() {
+                    let full = prefixed(key);
+                    if meta.get(&full).is_some() {
+                        meta.delete(&full).map_err(|_| ItemError::Crdt)?;
+                    }
+                } else {
+                    let Container::Map(map) = resolve(meta, path)? else {
+                        return Err(ItemError::InvalidMutation);
+                    };
+                    map.delete(key).map_err(|_| ItemError::Crdt)?;
+                }
             }
             ItemPropertyMutation::ListInsert {
                 path,
                 index,
                 values,
             } => {
-                let Container::List(list) = resolve(&root, path)? else {
+                let Container::List(list) = resolve(meta, path)? else {
                     return Err(ItemError::InvalidMutation);
                 };
                 range(*index, 0, list.len())?;
@@ -586,7 +633,7 @@ pub(super) fn edit(meta: &LoroMap, mutations: &[ItemPropertyMutation]) -> ItemRe
                 }
             }
             ItemPropertyMutation::ListDelete { path, index, len } => {
-                let Container::List(list) = resolve(&root, path)? else {
+                let Container::List(list) = resolve(meta, path)? else {
                     return Err(ItemError::InvalidMutation);
                 };
                 range(*index, *len, list.len())?;
@@ -596,7 +643,7 @@ pub(super) fn edit(meta: &LoroMap, mutations: &[ItemPropertyMutation]) -> ItemRe
                 }
             }
             ItemPropertyMutation::TextInsert { path, index, text } => {
-                let Container::Text(value) = resolve(&root, path)? else {
+                let Container::Text(value) = resolve(meta, path)? else {
                     return Err(ItemError::InvalidMutation);
                 };
                 range(*index, 0, value.len_unicode())?;
@@ -607,7 +654,7 @@ pub(super) fn edit(meta: &LoroMap, mutations: &[ItemPropertyMutation]) -> ItemRe
                 }
             }
             ItemPropertyMutation::TextDelete { path, index, len } => {
-                let Container::Text(value) = resolve(&root, path)? else {
+                let Container::Text(value) = resolve(meta, path)? else {
                     return Err(ItemError::InvalidMutation);
                 };
                 range(*index, *len, value.len_unicode())?;

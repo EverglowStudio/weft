@@ -26,7 +26,6 @@ pub(super) fn integer(name: &str) -> bool {
             | "local_id"
             | "owner_key"
             | "owner_kind"
-            | "container_counter"
             | "type_id"
             | "relation_id"
             | "property_id"

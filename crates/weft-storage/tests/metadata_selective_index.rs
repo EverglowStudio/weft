@@ -171,11 +171,11 @@ async fn snapshot_current_tables(
     for (table, columns) in [
         (
             "weft_item",
-            "space_id local_id item_id doc_id created_by container_counter kind types alive file_hash file_size media_type projected_bytes valid_from title title_sort properties body_ref",
+            "space_id local_id item_id doc_id created_by kind types alive file_hash file_size media_type projected_bytes valid_from title title_sort properties body_ref",
         ),
         (
             "weft_item_edge",
-            "space_id local_id edge_id doc_id created_by container_counter parent_id child_id relation_id types position alive projected_bytes valid_from name properties",
+            "space_id local_id edge_id doc_id created_by parent_id child_id relation_id types position alive projected_bytes valid_from name properties",
         ),
         (
             "weft_item_type",
@@ -251,9 +251,7 @@ async fn snapshot_current_tables(
                 | "value_key" | "value_hash" | "value_data" => {
                     SqlValue::from(row.try_get::<Vec<u8>>("", column).unwrap())
                 }
-                "local_id" | "owner_key" | "container_counter" => {
-                    SqlValue::from(row.try_get::<i64>("", column).unwrap())
-                }
+                "local_id" | "owner_key" => SqlValue::from(row.try_get::<i64>("", column).unwrap()),
                 "owner_kind" if item_support::physical::is_eav(table) => {
                     SqlValue::from(row.try_get::<i64>("", column).unwrap())
                 }
