@@ -50,10 +50,47 @@ impl Store {
         claim: &JobClaim,
         keys: &[&str],
     ) -> JobResult<Vec<PublicationReceipt>> {
-        if keys.is_empty() || keys.len() > MAX_PAGE as usize {
+        let targets: Vec<_> = keys.iter().map(|&key| (key, None)).collect();
+        self.publish_targets(claim, &targets).await
+    }
+
+    /// The caller verified each file in CAS while holding shared use. Check its exact persisted
+    /// intent and commit the seal and publication in the same reference-fenced transaction.
+    pub async fn publish_sealed_job_targets(
+        &self,
+        claim: &JobClaim,
+        targets: &[TargetSnapshot],
+    ) -> JobResult<Vec<PublicationReceipt>> {
+        let targets: Vec<_> = targets
+            .iter()
+            .map(|target| {
+                (
+                    target.key.as_str(),
+                    target
+                        .intent
+                        .as_ref()
+                        .and_then(|intent| intent.file.as_ref()),
+                )
+            })
+            .collect();
+        self.publish_targets(claim, &targets).await
+    }
+
+    async fn publish_targets(
+        &self,
+        claim: &JobClaim,
+        targets: &[(&str, Option<&ItemFile>)],
+    ) -> JobResult<Vec<PublicationReceipt>> {
+        if targets.is_empty() || targets.len() > MAX_PAGE as usize {
             return Err(JobError::Invalid("invalid publication batch size"));
         }
-        if keys.iter().collect::<std::collections::HashSet<_>>().len() != keys.len() {
+        if targets
+            .iter()
+            .map(|(key, _)| key)
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            != targets.len()
+        {
             return Err(JobError::Invalid("duplicate publication target"));
         }
         let jobs = JobStore::new(self);
@@ -63,28 +100,43 @@ impl Store {
             let request = &claim.snapshot.request;
             ledger::lock_scope(&tx, request).await?;
             let state = publication_state(&tx, &request.space).await?;
-            let mut plans = Vec::with_capacity(keys.len());
-            let mut mutations = Vec::new();
-            for (index, &key) in keys.iter().enumerate() {
-                let plan = plan_target(&tx, request, key, index).await?;
+            let mut plans = Vec::with_capacity(targets.len());
+            let mut creates = Vec::new();
+            let mut updates = Vec::new();
+            let mut links = Vec::new();
+            for (index, &(key, seal)) in targets.iter().enumerate() {
+                let plan = plan_target(&tx, request, key, index, seal).await?;
                 if let Planned::Write(target) = &plan {
-                    mutations.extend_from_slice(&target.mutations);
+                    for mutation in &target.mutations {
+                        match mutation {
+                            ItemMutation::Create { .. } => creates.push(mutation.clone()),
+                            ItemMutation::Link { .. } => links.push(mutation.clone()),
+                            _ => updates.push(mutation.clone()),
+                        }
+                    }
                 }
                 plans.push(plan);
             }
+            let mut mutations = Vec::with_capacity(creates.len() + updates.len() + links.len());
+            mutations.extend(creates);
+            mutations.extend(updates);
+            mutations.extend(links);
             if plans.iter().all(|p| matches!(p, Planned::Existing(_))) {
-                return Ok(plans
-                    .into_iter()
-                    .filter_map(|p| match p {
-                        Planned::Existing(r) => Some(r),
-                        _ => None,
-                    })
-                    .collect());
+                return Ok((
+                    plans
+                        .into_iter()
+                        .filter_map(|p| match p {
+                            Planned::Existing(r) => Some(r),
+                            _ => None,
+                        })
+                        .collect(),
+                    Vec::new(),
+                ));
             }
-            let (command, result) = self
+            let (command, result, committed) = self
                 .publication_mutate(&tx, &request.space, &state.applied_version, mutations)
                 .await?;
-            let mut receipts = Vec::with_capacity(keys.len());
+            let mut receipts = Vec::with_capacity(targets.len());
             let mut files = 0i64;
             let mut bytes = 0i64;
             for plan in plans {
@@ -133,10 +185,14 @@ impl Store {
             }
             jobs.guard_in_transaction(&tx, claim).await?;
             changed(&tx, &request.key).await?;
-            Ok(receipts)
+            Ok((receipts, committed))
         }
         .await;
-        finish(tx, result).await
+        let (receipts, committed) = finish(tx, result).await?;
+        if !committed.is_empty() {
+            self.publish_items(&claim.snapshot.request.space, committed);
+        }
+        Ok(receipts)
     }
 
     async fn commit_publication(
@@ -249,6 +305,7 @@ impl Store {
             item_receipt: mutation.map(|m| m.receipt.clone()),
         };
         target::Entity::update_many()
+            .col_expr(target::Column::Sealed, Expr::val(value.sealed))
             .col_expr(target::Column::ItemId, Expr::val(item_id))
             .col_expr(target::Column::EdgeId, Expr::val(edge_id))
             .col_expr(
@@ -284,7 +341,7 @@ impl Store {
             .ok_or(JobError::NotFound)?;
             let placement = records::placement(raw)?;
             if let Some(receipt) = placement.publication {
-                return Ok(receipt);
+                return Ok((receipt, Vec::new()));
             }
             ledger::lock_scope(&tx, request).await?;
             let target = super::targets::read(&tx, &request.key, key)
@@ -326,7 +383,7 @@ impl Store {
                     &placement.name,
                 )]
             };
-            let (plan, mutation) = self
+            let (plan, mutation, committed) = self
                 .publication_mutate(&tx, &request.space, &state.applied_version, mutations)
                 .await?;
             let edge = old
@@ -371,10 +428,14 @@ impl Store {
                 .await?;
             jobs.guard_in_transaction(&tx, claim).await?;
             changed(&tx, &request.key).await?;
-            Ok(receipt)
+            Ok((receipt, committed))
         }
         .await;
-        finish(tx, result).await
+        let (receipt, committed) = finish(tx, result).await?;
+        if !committed.is_empty() {
+            self.publish_items(&claim.snapshot.request.space, committed);
+        }
+        Ok(receipt)
     }
     async fn publication_mutate(
         &self,
@@ -382,28 +443,33 @@ impl Store {
         space: &ItemSpaceKey,
         version: &[ItemPeerVersion],
         mutations: Vec<ItemMutation>,
-    ) -> JobResult<(Option<FinalPlan>, Option<ItemMutationResult>)> {
+    ) -> JobResult<(
+        Option<FinalPlan>,
+        Option<ItemMutationResult>,
+        Vec<Committed>,
+    )> {
         if mutations.is_empty() {
-            return Ok((None, None));
+            return Ok((None, None, Vec::new()));
         }
         let plan = FinalPlan {
             command_id: uuid::Uuid::now_v7().to_string(),
             expected_version: version.to_vec(),
             mutations,
         };
-        let result = self
-            .item_mutate_in_transaction(
+        let (result, committed) = self
+            .mutate_items(
                 tx,
                 space,
                 &plan.command_id,
                 Some(&plan.expected_version),
                 &plan.mutations,
+                true,
             )
             .await?;
         if !result.receipt.durable || !result.receipt.applied {
             return Err(JobError::Schema);
         }
-        Ok((Some(plan), Some(result)))
+        Ok((Some(plan), Some(result), committed))
     }
 }
 async fn plan_target(
@@ -411,6 +477,7 @@ async fn plan_target(
     request: &SubmitJob,
     key: &str,
     index: usize,
+    seal: Option<&ItemFile>,
 ) -> JobResult<Planned> {
     let item_temp = format!("item-{index}");
     let edge_temp = format!("entry-{index}");
@@ -422,7 +489,7 @@ async fn plan_target(
     .one(tx)
     .await?
     .ok_or(JobError::NotFound)?;
-    let value = records::target(raw.clone())?;
+    let mut value = records::target(raw.clone())?;
     // Read the historical result before consulting today's ledger or space version.
     if let Some(receipt) = value.publication {
         return Ok(Planned::Existing(receipt));
@@ -431,6 +498,12 @@ async fn plan_target(
         .intent
         .as_ref()
         .ok_or(JobError::Invalid("target is not prepared"))?;
+    if let Some(seal) = seal {
+        if intent.file.as_ref() != Some(seal) {
+            return Err(JobError::SourceChanged);
+        }
+        value.sealed = true;
+    }
     if intent.file.is_some() && !value.sealed {
         return Err(JobError::Invalid("file is not sealed"));
     }

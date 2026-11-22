@@ -1,6 +1,6 @@
 use super::{
     apply_timing::{RebuildPhase, RebuildTimer, timed},
-    cache::{Candidate, Candidates},
+    cache::Candidates,
     crdt,
     entities::{operation, shard, shard_checkpoint, shard_tail, space},
     *,
@@ -230,8 +230,33 @@ pub(super) fn manifest(row: &operation::Model) -> ItemResult<ItemManifest> {
     }
     serde_json::from_slice(bytes).map_err(|_| ItemError::Schema)
 }
-pub(super) struct Committed {
-    pub candidate: Candidate,
+pub(crate) struct Committed {
+    pub(super) id: String,
+    pub(super) revision: i64,
+    pub(super) checkpoint_sequence: i64,
+    pub(super) tail_batches: u32,
+    pub(super) tail_bytes: usize,
+    pub(super) snapshot_hash: Vec<u8>,
+    pub(super) encoded_bytes: usize,
+    pub(super) doc: Option<loro::LoroDoc>,
+    pub(super) projected_items: u64,
+    pub(super) projected_edges: u64,
+}
+impl Committed {
+    fn from_candidate(candidate: Candidate, cacheable: bool) -> Self {
+        Self {
+            id: candidate.id,
+            revision: candidate.revision,
+            checkpoint_sequence: candidate.checkpoint_sequence,
+            tail_batches: candidate.tail_batches,
+            tail_bytes: candidate.tail_bytes,
+            snapshot_hash: candidate.snapshot_hash,
+            encoded_bytes: candidate.encoded_bytes,
+            doc: cacheable.then_some(candidate.doc),
+            projected_items: candidate.projected_items,
+            projected_edges: candidate.projected_edges,
+        }
+    }
 }
 pub(super) async fn save_candidates(
     tx: &DatabaseTransaction,
@@ -240,6 +265,7 @@ pub(super) async fn save_candidates(
     manifest: &ItemManifest,
     change_sequence: i64,
     policy: ItemCheckpointPolicy,
+    keep_committed: bool,
 ) -> ItemResult<Vec<Committed>> {
     let created_items: std::collections::BTreeMap<_, _> = candidates
         .values()
@@ -391,7 +417,12 @@ pub(super) async fn save_candidates(
             )?;
             candidate.had_tail_rows = true;
         }
-        result.push(Committed { candidate });
+        if keep_committed || candidate.tail_batches > 0 {
+            let cacheable = keep_committed
+                && candidate.records < candidate.kind.record_limit()
+                && !candidate.allocation_full;
+            result.push(Committed::from_candidate(candidate, cacheable));
+        }
     }
     Ok(result)
 }
@@ -504,28 +535,30 @@ pub(super) async fn applied(
     crate::notify_changed(tx).await.map_err(ItemError::from)
 }
 impl Store {
-    pub(super) fn publish_items(&self, key: &ItemSpaceKey, values: Vec<Committed>) {
+    pub(crate) fn publish_items(&self, key: &ItemSpaceKey, values: Vec<Committed>) {
         let mut cache = self.item_cache.lock().unwrap_or_else(|e| e.into_inner());
         cache.candidate_bytes(
             values.len(),
-            values.iter().map(|v| v.candidate.encoded_bytes).sum(),
+            values.iter().map(|v| v.encoded_bytes).sum(),
         );
         for value in values {
-            cache.projected(
-                value.candidate.projected_items,
-                value.candidate.projected_edges,
-            );
-            cache.insert(
-                key.clone(),
-                value.candidate.id,
-                value.candidate.revision,
-                value.candidate.checkpoint_sequence,
-                value.candidate.tail_batches as i32,
-                value.candidate.tail_bytes as i32,
-                value.candidate.snapshot_hash,
-                value.candidate.encoded_bytes,
-                value.candidate.doc,
-            );
+            cache.projected(value.projected_items, value.projected_edges);
+            if let Some(doc) = value.doc {
+                cache.insert(
+                    key.clone(),
+                    value.id,
+                    value.revision,
+                    value.checkpoint_sequence,
+                    value.tail_batches as i32,
+                    value.tail_bytes as i32,
+                    value.snapshot_hash,
+                    value.encoded_bytes,
+                    doc,
+                );
+            } else {
+                cache.evict(key, &value.id);
+                cache.note_tail_state(key, &value.id, value.revision, value.tail_batches as i32);
+            }
         }
     }
     pub(super) fn record_pending_tx_dirty(&self, key: &ItemSpaceKey, values: &[Committed]) {
@@ -534,9 +567,9 @@ impl Store {
         }
         let mut cache = self.item_cache.lock().unwrap_or_else(|e| e.into_inner());
         for value in values {
-            let dirty_key = (key.clone(), value.candidate.id.clone());
-            if value.candidate.tail_batches > 0 {
-                let revision = value.candidate.revision;
+            let dirty_key = (key.clone(), value.id.clone());
+            if value.tail_batches > 0 {
+                let revision = value.revision;
                 cache
                     .pending_tx_dirty
                     .entry(dirty_key)
@@ -706,7 +739,9 @@ impl Store {
                     if published.len() >= MAX_ITEM_CACHE_DOCS {
                         published.remove(0);
                     }
-                    published.push(Committed { candidate });
+                    let cacheable = candidate.records < candidate.kind.record_limit()
+                        && !candidate.allocation_full;
+                    published.push(Committed::from_candidate(candidate, cacheable));
                 }
             }
             Ok((checkpointed, published))
@@ -799,6 +834,7 @@ impl Store {
         candidates: &mut Candidates,
         kind: ItemShardKind,
         bucket: Option<u8>,
+        take_cached: bool,
         append: (&[usize], impl Fn(&loro::LoroMap, usize) -> ItemResult<()>),
     ) -> ItemResult<(String, usize)> {
         let (estimates, write) = append;
@@ -833,7 +869,8 @@ impl Store {
                 query = query.filter(DocId.is_not_in(excluded));
             }
             if let Some(id) = db!(query.into_tuple::<String>().one(tx))? {
-                self.load_shard(tx, key, peer, candidates, &id).await?;
+                self.load_shard_with(tx, key, peer, candidates, &id, take_cached)
+                    .await?;
                 let accepted = candidates
                     .get_mut(&id)
                     .ok_or(ItemError::Schema)?

@@ -23,8 +23,8 @@ use weft_plugin_sdk::{CancellationToken, HOST_SLOTS, MAX_QUEUED, PLUGIN_SLOTS};
 use weft_storage::{
     Store,
     jobs::{
-        CompletedJobReceipt, JobClaim, JobError, JobKey, JobRecord, JobSnapshot, JobState,
-        JobStore, SubmitJob, validate_lease,
+        ClaimInspection, CompletedJobReceipt, JobClaim, JobError, JobKey, JobRecord, JobSnapshot,
+        JobState, JobStore, SubmitJob, validate_lease,
     },
 };
 
@@ -53,6 +53,8 @@ impl WorkPool {
 struct QueuedRun {
     waiting: OwnedSemaphorePermit,
     running: Arc<Semaphore>,
+    provider: Arc<Semaphore>,
+    ready: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit, ClaimInspection)>,
     observation: file_io::PhaseGuard,
 }
 
@@ -364,7 +366,28 @@ impl IngestRuntime {
         context: ContextInput,
         pool: &WorkPool,
     ) -> Result<RunHandle> {
-        let (record, transfer) = self.inner.jobs.query_with_transfer(key).await?;
+        // Acquire CAS use before opening a job transaction. Only an immediately runnable
+        // job retains its inspection through claim; waiting workers hold no SQL connection.
+        let file_use = self.inner.files.acquire_use().await?;
+        let provider = self.inner.plugin_slots(&plugin);
+        let permits = provider
+            .clone()
+            .try_acquire_owned()
+            .ok()
+            .and_then(|provider| {
+                pool.running
+                    .clone()
+                    .try_acquire_owned()
+                    .ok()
+                    .map(|host| (provider, host))
+            });
+        let (record, transfer, ready) = if let Some((provider, host)) = permits {
+            let (record, transfer, tx) = self.inner.jobs.query_for_claim(key).await?;
+            (record, transfer, Some((provider, host, tx)))
+        } else {
+            let (record, transfer) = self.inner.jobs.query_with_transfer(key).await?;
+            (record, transfer, None)
+        };
         let snapshot = record.into_full()?;
         if snapshot.request.target_node != self.inner.node
             || snapshot.request.plugin_id != plugin.manifest().plugin_id
@@ -372,9 +395,6 @@ impl IngestRuntime {
         {
             return Err(Error::Invalid("job registration or node differs"));
         }
-        // Acquire before admission/spawn, with no admission or SQL lock held. The stop
-        // check below also rejects a close that completed while acquisition was pending.
-        let file_use = self.inner.files.acquire_use().await?;
         let mut admission = self.inner.admission.lock().expect("ingest admission");
         if self.inner.stop.is_cancelled() {
             return Err(Error::Closed);
@@ -429,7 +449,7 @@ impl IngestRuntime {
                             weft_plugin_sdk::ProgressStageState::Reused,
                         );
                         queue.finish(Outcome::Succeeded);
-                        drop(queued);
+                        drop((queued, ready));
                         Ok(snapshot)
                     } else {
                         inner
@@ -442,6 +462,8 @@ impl IngestRuntime {
                                 QueuedRun {
                                     waiting: queued,
                                     running,
+                                    provider,
+                                    ready,
                                     observation: queue,
                                 },
                                 &task_progress,
@@ -863,6 +885,26 @@ impl Inner {
         }
     }
 
+    fn plugin_slots(&self, plugin: &PluginHandle) -> Arc<Semaphore> {
+        let mut admission = self.admission.lock().expect("ingest admission");
+        admission
+            .plugin_slots
+            .retain(|_, slots| slots.strong_count() != 0);
+        let entry = admission
+            .plugin_slots
+            .entry(plugin.manifest().plugin_id.clone())
+            .or_default();
+        entry.upgrade().unwrap_or_else(|| {
+            let limit = plugin
+                .manifest()
+                .max_concurrent_jobs
+                .map_or(PLUGIN_SLOTS, |limit| (limit as usize).min(PLUGIN_SLOTS));
+            let slots = Arc::new(Semaphore::new(limit));
+            *entry = Arc::downgrade(&slots);
+            slots
+        })
+    }
+
     async fn execute(
         self: Arc<Self>,
         key: JobKey,
@@ -872,44 +914,36 @@ impl Inner {
         queued: QueuedRun,
         progress: &ProgressState,
     ) -> Result<JobSnapshot> {
-        let plugin_slots = {
-            let mut admission = self.admission.lock().expect("ingest admission");
-            admission
-                .plugin_slots
-                .retain(|_, slots| slots.strong_count() != 0);
-            let entry = admission
-                .plugin_slots
-                .entry(plugin.manifest().plugin_id.clone())
-                .or_default();
-            entry.upgrade().unwrap_or_else(|| {
-                let limit = plugin
-                    .manifest()
-                    .max_concurrent_jobs
-                    .map_or(PLUGIN_SLOTS, |limit| (limit as usize).min(PLUGIN_SLOTS));
-                let slots = Arc::new(Semaphore::new(limit));
-                *entry = Arc::downgrade(&slots);
-                slots
-            })
-        };
         // A slow provider may queue for its own limit without occupying host capacity.
-        let (_provider, _host) = queued.observation.observe(async {
+        let (_provider, _host, inspection) = queued.observation.observe(async {
             tokio::select! { biased;
                 _ = self.stop.cancelled() => Err(Error::Cancelled),
                 _ = stop.cancelled() => Err(Error::Cancelled),
                 permits = async {
-                    let provider = plugin_slots.acquire_owned().await.map_err(|_| Error::Closed)?;
-                    let host = queued.running.acquire().await.map_err(|_| Error::Closed)?;
-                    Ok((provider, host))
+                    if let Some((provider, host, tx)) = queued.ready {
+                        return Ok((provider, host, Some(tx)));
+                    }
+                    let provider = queued.provider.acquire_owned().await.map_err(|_| Error::Closed)?;
+                    let host = queued.running.acquire_owned().await.map_err(|_| Error::Closed)?;
+                    Ok((provider, host, None))
                 } => permits,
             }
         }).await?;
         drop(queued.waiting);
         let claim = file_io::phase(Phase::Claim, WaitReason::Database)
             .observe(async {
-                let claim = self
-                    .jobs
-                    .claim(&key, &self.node, &self.worker, self.config.lease_ms)
-                    .await?;
+                let claim = match inspection {
+                    Some(tx) => {
+                        self.jobs
+                            .claim_inspected(tx, &self.node, &self.worker, self.config.lease_ms)
+                            .await?
+                    }
+                    None => {
+                        self.jobs
+                            .claim(&key, &self.node, &self.worker, self.config.lease_ms)
+                            .await?
+                    }
+                };
                 file_io::current().claimed(claim.snapshot().attempt);
                 Ok::<_, JobError>(claim)
             })

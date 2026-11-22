@@ -10,19 +10,27 @@ impl Store {
     /// Look up a verified local publication using the indexed content identity.
     /// The caller holds shared CAS use through the physical manifest check and publication.
     pub async fn has_ready_file(&self, hash: &str, size: u64) -> Result<bool, StoreError> {
-        let Ok(size) = i64::try_from(size) else {
-            return Ok(false);
-        };
-        let mut query = Query::select();
-        query
-            .column(Alias::new("item_id"))
-            .from(Alias::new("weft_item_local_file"))
-            .and_where(Expr::col(Alias::new("hash")).eq(hash))
-            .and_where(Expr::col(Alias::new("status")).eq("ready"))
-            .and_where(Expr::col(Alias::new("verified_bytes")).eq(size))
-            .limit(1);
-        Ok(db!(self.connection().query_one(&query))?.is_some())
+        Ok(ready_file(self.connection(), hash, size).await?)
     }
+}
+
+pub(crate) async fn ready_file(
+    connection: &impl ConnectionTrait,
+    hash: &str,
+    size: u64,
+) -> Result<bool, sea_orm::DbErr> {
+    let Ok(size) = i64::try_from(size) else {
+        return Ok(false);
+    };
+    let mut query = Query::select();
+    query
+        .column(Alias::new("item_id"))
+        .from(Alias::new("weft_item_local_file"))
+        .and_where(Expr::col(Alias::new("hash")).eq(hash))
+        .and_where(Expr::col(Alias::new("status")).eq("ready"))
+        .and_where(Expr::col(Alias::new("verified_bytes")).eq(size))
+        .limit(1);
+    Ok(db!(connection.query_one(&query))?.is_some())
 }
 
 /// Exclude transactions establishing or removing file references for exact reclamation.

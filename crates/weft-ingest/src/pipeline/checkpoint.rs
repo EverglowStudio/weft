@@ -5,7 +5,10 @@ use tokio::{
     task::JoinHandle,
     time::{Instant, MissedTickBehavior},
 };
-use weft_storage::jobs::{JobClaim, JobStore, TransferCheckpoint};
+use weft_storage::{
+    items::ItemFile,
+    jobs::{JobClaim, JobStore, TargetSnapshot, TransferCheckpoint},
+};
 
 const INTERVAL: Duration = Duration::from_secs(2);
 const MAX_LAG: usize = 64 * 1024 * 1024;
@@ -16,6 +19,11 @@ enum Event {
         stage: Arc<str>,
         end: u64,
         credit: OwnedSemaphorePermit,
+    },
+    Prepare {
+        target: String,
+        file: ItemFile,
+        reply: oneshot::Sender<Result<(TargetSnapshot, bool)>>,
     },
     Flush(Option<oneshot::Sender<Result<()>>>),
 }
@@ -77,6 +85,19 @@ impl Checkpoints {
         .await
     }
 
+    pub async fn prepare(&self, target: String, file: ItemFile) -> Result<(TargetSnapshot, bool)> {
+        let (reply, receive) = oneshot::channel();
+        self.send(Event::Prepare {
+            target,
+            file,
+            reply,
+        })
+        .await?;
+        receive
+            .await
+            .map_err(|_| Error::Invalid("progress flusher ended"))?
+    }
+
     pub async fn flush(&self) -> Result<()> {
         let (reply, receive) = oneshot::channel();
         self.send(Event::Flush(Some(reply))).await?;
@@ -105,48 +126,91 @@ async fn run(
     let mut pending = BTreeMap::new();
     let mut credits: Option<OwnedSemaphorePermit> = None;
     loop {
-        let (reply, closed) = tokio::select! {
+        let event = tokio::select! {
             biased;
-            _ = interval.tick() => (None, false),
-            event = rx.recv() => match event {
-                Some(Event::Received {target, stage, end, credit}) => {
-                    pending.insert((target, stage), end);
-                    let held = match &mut credits {
-                        Some(held) => { held.merge(credit); held.num_permits() },
-                        None => { let held = credit.num_permits(); credits = Some(credit); held },
-                    };
-                    // Each completed transfer window is also a durable boundary,
-                    // even when a timed flush split its earlier chunks.
-                    if held < MAX_LAG && !end.is_multiple_of(MAX_LAG as u64) { continue; }
-                    (None, false)
+            _ = interval.tick() => Some(Event::Flush(None)),
+            event = rx.recv() => event,
+        };
+        let closed = event.is_none();
+        let event = match event {
+            Some(Event::Received {
+                target,
+                stage,
+                end,
+                credit,
+            }) => {
+                pending.insert((target, stage), end);
+                let held = match &mut credits {
+                    Some(held) => {
+                        held.merge(credit);
+                        held.num_permits()
+                    }
+                    None => {
+                        let held = credit.num_permits();
+                        credits = Some(credit);
+                        held
+                    }
+                };
+                // Every completed transfer window is a durable boundary.
+                if held < MAX_LAG && !end.is_multiple_of(MAX_LAG as u64) {
+                    continue;
                 }
-                Some(Event::Flush(reply)) => (reply, false),
-                None => (None, true),
-            },
-        };
-        let result = if pending.is_empty() {
-            Ok(())
-        } else {
-            let batch = std::mem::take(&mut pending)
-                .into_iter()
-                .map(|((target, stage), bytes)| TransferCheckpoint {
-                    target: target.to_string(),
-                    stage: stage.to_string(),
-                    bytes,
-                })
-                .collect::<Vec<_>>();
-            // Use the start of the write as a conservative database-clock bound.
-            let started = Instant::now();
-            let result = super::sql(jobs.progress_batch(&claim, &batch, Some(lease_ms))).await;
-            if result.is_ok() {
-                renewed.send_replace(started);
+                Event::Flush(None)
             }
-            result.map_err(Error::from)
+            Some(event) => event,
+            None => Event::Flush(None),
         };
-        if let Some(reply) = reply {
-            let _ = reply.send(result.clone());
+        let batch = std::mem::take(&mut pending)
+            .into_iter()
+            .map(|((target, stage), bytes)| TransferCheckpoint {
+                target: target.to_string(),
+                stage: stage.to_string(),
+                bytes,
+            })
+            .collect::<Vec<_>>();
+        // Use the start of the write as a conservative database-clock bound.
+        let started = Instant::now();
+        match event {
+            Event::Prepare {
+                target,
+                file,
+                reply,
+            } => {
+                let prepared =
+                    super::sql(jobs.prepare_with_progress(&claim, &target, file, &batch, lease_ms))
+                        .await;
+                if let Err(error) = prepared {
+                    // Preparation rolled back. Retain received progress on errors just as at a
+                    // failed provider EOF, while the current attempt is still authorized.
+                    let flush = if batch.is_empty() {
+                        Ok(())
+                    } else {
+                        super::sql(jobs.progress_batch(&claim, &batch, Some(lease_ms))).await
+                    };
+                    let error = super::with_cleanup(error.into(), flush.err().map(Error::from));
+                    let _ = reply.send(Err(error.clone()));
+                    return Err(error);
+                }
+                let _ = reply.send(prepared.map_err(Error::from));
+            }
+            Event::Flush(reply) => {
+                let result = if batch.is_empty() {
+                    Ok(())
+                } else {
+                    super::sql(jobs.progress_batch(&claim, &batch, Some(lease_ms)))
+                        .await
+                        .map_err(Error::from)
+                };
+                if let Some(reply) = reply {
+                    let _ = reply.send(result.clone());
+                }
+                result?;
+            }
+            Event::Received { .. } => unreachable!(),
         }
-        result?;
+        if !batch.is_empty() {
+            renewed.send_replace(started);
+        }
         drop(credits.take());
         if closed {
             return Ok(());

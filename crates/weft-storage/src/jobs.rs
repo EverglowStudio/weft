@@ -26,5 +26,5 @@ mod types;
 
 pub use schema::{create_schema, validate_schema};
 #[cfg(not(target_arch = "wasm32"))]
-pub use store::{JobStore, validate_lease};
+pub use store::{ClaimInspection, JobStore, validate_lease};
 pub use types::*;

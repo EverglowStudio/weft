@@ -101,50 +101,57 @@ impl JobStore {
         let tx = self.begin_reference_write().await?;
         let result = async {
             self.guard_in_transaction(&tx, claim).await?;
-            let request = &claim.snapshot.request;
-            lock_scope(&tx, request).await?;
-            let id = (
-                request.key.namespace.clone(),
-                request.key.command_id.clone(),
-                target_key.to_owned(),
-            );
-            let raw = target::Entity::find_by_id(id)
-                .one(&tx)
-                .await?
-                .ok_or(JobError::NotFound)?;
-            let value = records::target(raw.clone())?;
-            if let Some(bytes) = &raw.publication_base {
-                let _: PublicationBase = decode(bytes)?;
-                return Ok(());
-            }
-            if value.intent.is_some() || value.item_id.is_some() {
-                return Err(JobError::Schema);
-            }
-            let base = match object_row(&tx, &reference(request, target_key)).await? {
-                None => PublicationBase::Absent,
-                Some(row) => {
-                    if row.canonical_id != value.source.id {
-                        return Err(JobError::Conflict);
-                    }
-                    let (object, baseline) = records::object(&row)?;
-                    if (object.kind == ItemContentKind::Metadata) != value.source.directory {
-                        return Err(JobError::Conflict);
-                    }
-                    PublicationBase::Existing {
-                        object: Box::new(object),
-                        baseline: Box::new(baseline),
-                    }
-                }
-            };
-            target::Entity::update_many()
-                .col_expr(target::Column::PublicationBase, Expr::val(encode(&base)?))
-                .filter(super::store::target_key(&request.key))
-                .filter(target::Column::TargetKey.eq(target_key))
-                .exec(&tx)
-                .await?;
-            changed(&tx, &request.key).await
+            Self::pin_in_transaction(&tx, claim, target_key).await
         }
         .await;
         finish(tx, result).await
+    }
+    pub(super) async fn pin_in_transaction(
+        tx: &DatabaseTransaction,
+        claim: &JobClaim,
+        target_key: &str,
+    ) -> JobResult<()> {
+        let request = &claim.snapshot.request;
+        lock_scope(tx, request).await?;
+        let id = (
+            request.key.namespace.clone(),
+            request.key.command_id.clone(),
+            target_key.to_owned(),
+        );
+        let raw = target::Entity::find_by_id(id)
+            .one(tx)
+            .await?
+            .ok_or(JobError::NotFound)?;
+        let value = records::target(raw.clone())?;
+        if let Some(bytes) = &raw.publication_base {
+            let _: PublicationBase = decode(bytes)?;
+            return Ok(());
+        }
+        if value.intent.is_some() || value.item_id.is_some() {
+            return Err(JobError::Schema);
+        }
+        let base = match object_row(tx, &reference(request, target_key)).await? {
+            None => PublicationBase::Absent,
+            Some(row) => {
+                if row.canonical_id != value.source.id {
+                    return Err(JobError::Conflict);
+                }
+                let (object, baseline) = records::object(&row)?;
+                if (object.kind == ItemContentKind::Metadata) != value.source.directory {
+                    return Err(JobError::Conflict);
+                }
+                PublicationBase::Existing {
+                    object: Box::new(object),
+                    baseline: Box::new(baseline),
+                }
+            }
+        };
+        target::Entity::update_many()
+            .col_expr(target::Column::PublicationBase, Expr::val(encode(&base)?))
+            .filter(super::store::target_key(&request.key))
+            .filter(target::Column::TargetKey.eq(target_key))
+            .exec(tx)
+            .await?;
+        changed(tx, &request.key).await
     }
 }

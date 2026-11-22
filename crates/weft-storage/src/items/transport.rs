@@ -35,8 +35,8 @@ impl AppliedShards {
         }
         for value in &values {
             self.dirty.insert(
-                value.candidate.id.clone(),
-                (value.candidate.revision, value.candidate.tail_batches),
+                value.id.clone(),
+                (value.revision, value.tail_batches),
             );
         }
         self.latest = values;
@@ -468,7 +468,7 @@ impl Store {
         let mut candidates = Candidates::new();
         for (meta, bytes) in m.parts.iter().zip(parts) {
             match self
-                .load_shard(tx, key, peer, &mut candidates, &meta.doc_id)
+                .load_shard_with(tx, key, peer, &mut candidates, &meta.doc_id, true)
                 .await
             {
                 Ok(()) => {}
@@ -520,6 +520,7 @@ impl Store {
             &m,
             next,
             self.item_checkpoint_policy(),
+            true,
         )
         .await?;
         persistence::applied(tx, row, &mut op, &m).await?;

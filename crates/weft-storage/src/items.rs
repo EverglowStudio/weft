@@ -15,6 +15,7 @@ mod ordering;
 mod organization_types;
 mod path_leaf;
 mod persistence;
+pub(crate) use persistence::Committed;
 pub(crate) mod physical_keys;
 mod projection;
 mod properties;

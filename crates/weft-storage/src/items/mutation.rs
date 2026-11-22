@@ -146,8 +146,15 @@ impl Store {
     ) -> ItemResult<ItemMutationResult> {
         let _timer = Timer::start(Phase::Apply);
         let tx = timed!(TransactionBegin, persistence::begin(self).await)?;
-        let result =
-            Box::pin(self.mutate_items(&tx, key, command_id, expected_version, mutations)).await;
+        let result = Box::pin(self.mutate_items(
+            &tx,
+            key,
+            command_id,
+            expected_version,
+            mutations,
+            true,
+        ))
+        .await;
         self.finish_items(key, tx, result, false).await
     }
     /// The caller owns COMMIT/ROLLBACK and must roll back the entire transaction on
@@ -164,18 +171,26 @@ impl Store {
         mutations: &[ItemMutation],
     ) -> ItemResult<ItemMutationResult> {
         let _timer = Timer::start(Phase::ApplyInTransaction);
-        let (result, committed) =
-            Box::pin(self.mutate_items(tx, key, command_id, expected_version, mutations)).await?;
+        let (result, committed) = Box::pin(self.mutate_items(
+            tx,
+            key,
+            command_id,
+            expected_version,
+            mutations,
+            false,
+        ))
+        .await?;
         self.record_pending_tx_dirty(key, &committed);
         Ok(result)
     }
-    async fn mutate_items(
+    pub(crate) async fn mutate_items(
         &self,
         tx: &DatabaseTransaction,
         key: &ItemSpaceKey,
         command_id: &str,
         expected_version: Option<&[ItemPeerVersion]>,
         mutations: &[ItemMutation],
+        keep_committed: bool,
     ) -> ItemResult<(ItemMutationResult, Vec<Committed>)> {
         crdt::validate_key(key)?;
         if !crdt::valid_id(command_id) || mutations.is_empty() {
@@ -348,6 +363,7 @@ impl Store {
                             &mut candidates,
                             ItemShardKind::Items,
                             None,
+                            keep_committed,
                             (&estimates, |root, count| {
                                 for record in records.iter().take(count) {
                                     let meta =
@@ -603,6 +619,7 @@ impl Store {
                                     &mut candidates,
                                     ItemShardKind::Entries,
                                     Some(bucket),
+                                    keep_committed,
                                     (&estimates, |root, count| {
                                         for record in &pending[..count] {
                                             let meta = crdt::create_entity(
@@ -670,8 +687,15 @@ impl Store {
                     let (doc_id, kind) = proj_ctx
                         .require_local_item_meta(tx, key, &target_id)
                         .await?;
-                    self.load_shard(tx, key, peer, &mut candidates, &doc_id)
-                        .await?;
+                    self.load_shard_with(
+                        tx,
+                        key,
+                        peer,
+                        &mut candidates,
+                        &doc_id,
+                        keep_committed,
+                    )
+                    .await?;
                     let meta =
                         crdt::entity(&candidates[&doc_id].root(), crdt::node_id(&target_id)?)?;
                     match mutation {
@@ -741,8 +765,15 @@ impl Store {
                     .try_get::<String>("", "relation")?;
                     let parent_id = physical_keys::uuid_string(&old.parent_id)?;
                     let child_id = physical_keys::uuid_string(&old.child_id)?;
-                    self.load_shard(tx, key, peer, &mut candidates, &old.doc_id)
-                        .await?;
+                    self.load_shard_with(
+                        tx,
+                        key,
+                        peer,
+                        &mut candidates,
+                        &old.doc_id,
+                        keep_committed,
+                    )
+                    .await?;
                     let meta =
                         crdt::entity(&candidates[&old.doc_id].root(), crdt::edge_id(edge_id)?)?;
                     match mutation {
@@ -944,6 +975,7 @@ impl Store {
             &manifest,
             next,
             self.item_checkpoint_policy(),
+            keep_committed,
         )
         .await?;
         let mut bodies = Vec::new();

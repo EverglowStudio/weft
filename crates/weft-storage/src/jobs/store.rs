@@ -25,6 +25,13 @@ pub struct JobStore {
     budget: Arc<AtomicU32>,
 }
 
+/// The database transaction stays reference-fenced from inspection until a ready worker
+/// claims this exact job. Dropping an unused inspection releases it without taking a claim.
+pub struct ClaimInspection {
+    tx: DatabaseTransaction,
+    key: JobKey,
+}
+
 impl JobStore {
     pub fn new(store: &Store) -> Self {
         Self::with_budget(store, JobBudget::default())
@@ -84,6 +91,25 @@ impl JobStore {
         read_with_transfer(&self.connection, key).await
     }
 
+    pub async fn query_for_claim(
+        &self,
+        key: &JobKey,
+    ) -> JobResult<(JobRecord, JobTransfer, ClaimInspection)> {
+        key.validate()?;
+        let tx = self.begin_reference_write().await?;
+        match read_with_transfer(&tx, key).await {
+            Ok((record, transfer)) => Ok((
+                record,
+                transfer,
+                ClaimInspection {
+                    tx,
+                    key: key.clone(),
+                },
+            )),
+            Err(error) => finish(tx, Err(error)).await,
+        }
+    }
+
     pub async fn query(&self, key: &JobKey) -> JobResult<JobRecord> {
         Self::query_connection(&self.connection, key).await
     }
@@ -121,7 +147,7 @@ impl JobStore {
     }
 
     pub async fn submit(&self, request: SubmitJob) -> JobResult<JobRecord> {
-        let tx = self.begin().await?;
+        let tx = self.begin_reference_write().await?;
         let result = Self::submit_in_transaction(&tx, &request, self.job_budget()).await;
         finish(tx, result).await
     }
@@ -247,19 +273,40 @@ impl JobStore {
         lease_ms: u32,
     ) -> JobResult<JobClaim> {
         key.validate()?;
+        let tx = self.begin_reference_write().await?;
+        self.claim_inspected(
+            ClaimInspection {
+                tx,
+                key: key.clone(),
+            },
+            node,
+            worker,
+            lease_ms,
+        )
+        .await
+    }
+
+    pub async fn claim_inspected(
+        &self,
+        inspected: ClaimInspection,
+        node: &str,
+        worker: &str,
+        lease_ms: u32,
+    ) -> JobResult<JobClaim> {
+        let ClaimInspection { tx, key } = inspected;
+        let key = &key;
         validate_text(node, 256)?;
         validate_text(worker, 256)?;
         validate_lease(lease_ms)?;
         let token = crate::random_secret_hex()
             .map_err(|_| JobError::Invalid("claim randomness unavailable"))?;
-        let tx = self.begin_reference_write().await?;
         let result = async {
             let eligible = Condition::any()
                 .add(C::State.is_in(["pending", "paused", "failed"]))
                 .add(
                     Condition::all()
                         .add(C::State.eq("running"))
-                        .add(Expr::col(C::LeaseUntilMs).lte(now_ms(self.backend()))),
+                        .add(Expr::col(C::LeaseUntilMs).lte(now_ms(tx.get_database_backend()))),
                 );
             let changed = E::update_many()
                 .col_expr(C::State, Expr::val("running"))
@@ -268,7 +315,7 @@ impl JobStore {
                 .col_expr(C::WorkerId, Expr::val(worker))
                 .col_expr(
                     C::LeaseUntilMs,
-                    now_ms(self.backend()).add(i64::from(lease_ms)),
+                    now_ms(tx.get_database_backend()).add(i64::from(lease_ms)),
                 )
                 .col_expr(C::Revision, Expr::col(C::Revision).add(1))
                 .filter(job_key(key))

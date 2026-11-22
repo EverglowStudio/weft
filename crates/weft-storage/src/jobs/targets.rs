@@ -334,9 +334,16 @@ impl JobStore {
                 limit: claim.snapshot.request.max_file_bytes,
             });
         }
-        let tx = super::store::begin_metadata(&self.connection).await?;
+        let tx = if stage.is_some() {
+            self.begin_reference_write().await?
+        } else {
+            super::store::begin_metadata(&self.connection).await?
+        };
         let result = async {
             self.guard_in_transaction(&tx, claim).await?;
+            if stage.is_some() {
+                Self::pin_in_transaction(&tx, claim, key).await?;
+            }
             let job = &claim.snapshot.request.key;
             let previous = read(&tx, job, key).await?;
             same_source(&previous.source, &source)?;
@@ -355,29 +362,39 @@ impl JobStore {
             if update.exec(&tx).await?.rows_affected != 1 {
                 return Err(JobError::Conflict);
             }
-            if !source.directory
-                && previous.source.size.is_none()
-                && let Some(size) = source.size
-            {
-                use job::Column as J;
-                let size = size as i64;
-                let updated = job::Entity::update_many()
-                    .col_expr(J::FilesWithoutSize, Expr::col(J::FilesWithoutSize).sub(1))
-                    .col_expr(J::KnownBytes, Expr::col(J::KnownBytes).add(size))
-                    .filter(job_key(job))
-                    .filter(J::FilesWithoutSize.gt(0))
-                    .filter(J::KnownBytes.lte(i64::MAX - size))
-                    .exec(&tx)
-                    .await?;
-                if updated.rows_affected != 1 {
-                    return Err(JobError::Capacity);
-                }
-            }
+            Self::count_resolved_size(&tx, job, &previous.source, &source).await?;
             changed(&tx, job).await?;
             read(&tx, job, key).await
         }
         .await;
         finish(tx, result).await
+    }
+
+    async fn count_resolved_size(
+        tx: &DatabaseTransaction,
+        job: &JobKey,
+        previous: &SourceTarget,
+        source: &SourceTarget,
+    ) -> JobResult<()> {
+        if !source.directory
+            && previous.size.is_none()
+            && let Some(size) = source.size
+        {
+            use job::Column as J;
+            let size = size as i64;
+            let updated = job::Entity::update_many()
+                .col_expr(J::FilesWithoutSize, Expr::col(J::FilesWithoutSize).sub(1))
+                .col_expr(J::KnownBytes, Expr::col(J::KnownBytes).add(size))
+                .filter(job_key(job))
+                .filter(J::FilesWithoutSize.gt(0))
+                .filter(J::KnownBytes.lte(i64::MAX - size))
+                .exec(tx)
+                .await?;
+            if updated.rows_affected != 1 {
+                return Err(JobError::Capacity);
+            }
+        }
+        Ok(())
     }
 
     /// An unsealed transfer restarts from zero in its new attempt's private
@@ -433,6 +450,22 @@ impl JobStore {
         updates: &[TransferCheckpoint],
         renew_ms: Option<u32>,
     ) -> JobResult<()> {
+        let tx = super::store::begin_metadata(&self.connection).await?;
+        let result = async {
+            self.guard_in_transaction(&tx, claim).await?;
+            self.progress_locked(&tx, claim, updates, renew_ms).await
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    async fn progress_locked(
+        &self,
+        tx: &DatabaseTransaction,
+        claim: &JobClaim,
+        updates: &[TransferCheckpoint],
+        renew_ms: Option<u32>,
+    ) -> JobResult<()> {
         if let Some(ms) = renew_ms {
             validate_lease(ms)?;
         }
@@ -444,62 +477,56 @@ impl JobStore {
         {
             return Err(JobError::Capacity);
         }
-        let tx = super::store::begin_metadata(&self.connection).await?;
-        let result = async {
-            self.guard_in_transaction(&tx, claim).await?;
-            let job = &claim.snapshot.request.key;
-            let mut fresh = 0_i64;
-            let mut retried = 0_i64;
-            for update in updates {
-                let bytes = update.bytes;
-                let previous = read(&tx, job, &update.target).await?;
-                if bytes < previous.staged_bytes {
-                    return Err(JobError::Conflict);
-                }
-                let new = bytes.saturating_sub(previous.high_water_bytes) as i64;
-                fresh = fresh.checked_add(new).ok_or(JobError::Capacity)?;
-                retried = retried
-                    .checked_add((bytes - previous.staged_bytes) as i64 - new)
-                    .ok_or(JobError::Capacity)?;
-                let changed = E::update_many()
-                    .col_expr(
-                        C::HighWaterBytes,
-                        Expr::val(std::cmp::max(bytes, previous.high_water_bytes) as i64),
-                    )
-                    .col_expr(C::StagedBytes, Expr::val(bytes as i64))
-                    .filter(target_key(job))
-                    .filter(C::TargetKey.eq(&update.target))
-                    .filter(C::StageName.eq(&update.stage))
-                    .filter(C::Intent.is_null())
-                    .filter(C::ItemId.is_null())
-                    .exec(&tx)
-                    .await?;
-                if changed.rows_affected != 1 {
-                    return Err(JobError::Conflict);
-                }
+        let job = &claim.snapshot.request.key;
+        let mut fresh = 0_i64;
+        let mut retried = 0_i64;
+        for update in updates {
+            let bytes = update.bytes;
+            let previous = read(tx, job, &update.target).await?;
+            if bytes < previous.staged_bytes {
+                return Err(JobError::Conflict);
             }
-            use job::Column as J;
-            let mut update = job::Entity::update_many()
-                .col_expr(J::BytesDoneTotal, Expr::col(J::BytesDoneTotal).add(fresh))
-                .col_expr(J::BytesRetried, Expr::col(J::BytesRetried).add(retried))
-                .col_expr(J::Revision, Expr::col(J::Revision).add(1))
-                .filter(job_key(job))
-                .filter(J::BytesDoneTotal.lte(i64::MAX - fresh))
-                .filter(J::BytesRetried.lte(i64::MAX - retried));
-            if let Some(ms) = renew_ms {
-                update = update.col_expr(
-                    J::LeaseUntilMs,
-                    super::store::now_ms(self.connection.get_database_backend()).add(i64::from(ms)),
-                );
+            let new = bytes.saturating_sub(previous.high_water_bytes) as i64;
+            fresh = fresh.checked_add(new).ok_or(JobError::Capacity)?;
+            retried = retried
+                .checked_add((bytes - previous.staged_bytes) as i64 - new)
+                .ok_or(JobError::Capacity)?;
+            let changed = E::update_many()
+                .col_expr(
+                    C::HighWaterBytes,
+                    Expr::val(std::cmp::max(bytes, previous.high_water_bytes) as i64),
+                )
+                .col_expr(C::StagedBytes, Expr::val(bytes as i64))
+                .filter(target_key(job))
+                .filter(C::TargetKey.eq(&update.target))
+                .filter(C::StageName.eq(&update.stage))
+                .filter(C::Intent.is_null())
+                .filter(C::ItemId.is_null())
+                .exec(tx)
+                .await?;
+            if changed.rows_affected != 1 {
+                return Err(JobError::Conflict);
             }
-            let updated = update.exec(&tx).await?;
-            if updated.rows_affected != 1 {
-                return Err(JobError::Capacity);
-            }
-            Ok(())
         }
-        .await;
-        finish(tx, result).await
+        use job::Column as J;
+        let mut update = job::Entity::update_many()
+            .col_expr(J::BytesDoneTotal, Expr::col(J::BytesDoneTotal).add(fresh))
+            .col_expr(J::BytesRetried, Expr::col(J::BytesRetried).add(retried))
+            .col_expr(J::Revision, Expr::col(J::Revision).add(1))
+            .filter(job_key(job))
+            .filter(J::BytesDoneTotal.lte(i64::MAX - fresh))
+            .filter(J::BytesRetried.lte(i64::MAX - retried));
+        if let Some(ms) = renew_ms {
+            update = update.col_expr(
+                J::LeaseUntilMs,
+                super::store::now_ms(self.connection.get_database_backend()).add(i64::from(ms)),
+            );
+        }
+        let updated = update.exec(tx).await?;
+        if updated.rows_affected != 1 {
+            return Err(JobError::Capacity);
+        }
+        Ok(())
     }
 
     pub async fn prepare(
@@ -511,65 +538,116 @@ impl JobStore {
         let tx = self.begin_reference_write().await?;
         let result = async {
             self.guard_in_transaction(&tx, claim).await?;
-            let job = &claim.snapshot.request.key;
-            let previous = read(&tx, job, key).await?;
-            let raw = E::find_by_id((
-                job.namespace.clone(),
-                job.command_id.clone(),
-                key.to_owned(),
-            ))
-            .one(&tx)
-            .await?
-            .ok_or(JobError::NotFound)?;
-            let base: super::records::PublicationBase =
-                decode(raw.publication_base.as_deref().ok_or(JobError::Invalid(
-                    "publication must be pinned before download",
-                ))?)?;
-            if let Some(file) = &file {
-                crate::items::validate_publication_file(file)?;
+            Self::prepare_locked(&tx, claim, key, file, false).await
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    async fn prepare_locked(
+        tx: &DatabaseTransaction,
+        claim: &JobClaim,
+        key: &str,
+        file: Option<ItemFile>,
+        verified: bool,
+    ) -> JobResult<TargetSnapshot> {
+        let job = &claim.snapshot.request.key;
+        let raw = E::find_by_id((
+            job.namespace.clone(),
+            job.command_id.clone(),
+            key.to_owned(),
+        ))
+        .one(tx)
+        .await?
+        .ok_or(JobError::NotFound)?;
+        let base: super::records::PublicationBase =
+            decode(raw.publication_base.as_deref().ok_or(JobError::Invalid(
+                "publication must be pinned before download",
+            ))?)?;
+        let mut previous = super::records::target(raw)?;
+        if verified
+            && previous.source.size.is_none()
+            && let Some(file) = &file
+        {
+            if file.size > claim.snapshot.request.max_file_bytes {
+                return Err(JobError::FileSizeLimit {
+                    observed: file.size,
+                    limit: claim.snapshot.request.max_file_bytes,
+                });
             }
-            let intent = PublishIntent {
-                digest: super::records::intent_digest(
-                    &previous.source,
-                    &previous.parent_item_id,
-                    &previous.name,
-                    &base,
-                    &file,
-                )?,
-                file,
+            let mut resolved = previous.source.clone();
+            resolved.size = Some(file.size);
+            Self::count_resolved_size(tx, job, &previous.source, &resolved).await?;
+            previous.source = resolved;
+        }
+        if let Some(file) = &file {
+            crate::items::validate_publication_file(file)?;
+        }
+        let intent = PublishIntent {
+            digest: super::records::intent_digest(
+                &previous.source,
+                &previous.parent_item_id,
+                &previous.name,
+                &base,
+                &file,
+            )?,
+            file,
+        };
+        if let Some(old) = &previous.intent {
+            return if old == &intent {
+                Ok(previous)
+            } else {
+                Err(JobError::Conflict)
             };
-            if let Some(old) = &previous.intent {
-                return if old == &intent {
-                    Ok(previous)
-                } else {
-                    Err(JobError::Conflict)
-                };
+        }
+        match &intent.file {
+            Some(file)
+                if !previous.source.directory
+                    && previous.source.size == Some(file.size)
+                    && previous.staged_bytes == file.size
+                    && previous.stage_name.is_some() => {}
+            None if previous.source.directory => {}
+            _ => {
+                return Err(JobError::Invalid(
+                    "publication requires complete pinned bytes",
+                ));
             }
-            match &intent.file {
-                Some(file)
-                    if !previous.source.directory
-                        && previous.source.size == Some(file.size)
-                        && previous.staged_bytes == file.size
-                        && previous.stage_name.is_some() => {}
-                None if previous.source.directory => {}
-                _ => {
-                    return Err(JobError::Invalid(
-                        "publication requires complete pinned bytes",
-                    ));
-                }
+        }
+        E::update_many()
+            .col_expr(C::Source, Expr::val(encode(&previous.source)?))
+            .col_expr(C::Intent, Expr::val(encode(&intent)?))
+            .col_expr(
+                C::FileHash,
+                Expr::val(intent.file.as_ref().map(|file| file.hash.clone())),
+            )
+            .filter(target_key(job))
+            .filter(C::TargetKey.eq(key))
+            .exec(tx)
+            .await?;
+        changed(tx, job).await?;
+        read(tx, job, key).await
+    }
+
+    /// Persist the job's outstanding high-water marks, verified EOF and CAS intent together.
+    /// The caller retains the CAS use guard until the publication settles.
+    pub async fn prepare_with_progress(
+        &self,
+        claim: &JobClaim,
+        key: &str,
+        file: ItemFile,
+        updates: &[TransferCheckpoint],
+        lease_ms: u32,
+    ) -> JobResult<(TargetSnapshot, bool)> {
+        let tx = self.begin_reference_write().await?;
+        let result = async {
+            self.guard_in_transaction(&tx, claim).await?;
+            if !updates.is_empty() {
+                self.progress_locked(&tx, claim, updates, Some(lease_ms))
+                    .await?;
             }
-            E::update_many()
-                .col_expr(C::Intent, Expr::val(encode(&intent)?))
-                .col_expr(
-                    C::FileHash,
-                    Expr::val(intent.file.as_ref().map(|file| file.hash.clone())),
-                )
-                .filter(target_key(job))
-                .filter(C::TargetKey.eq(key))
-                .exec(&tx)
-                .await?;
-            changed(&tx, job).await?;
-            read(&tx, job, key).await
+            let ready = crate::file_lifecycle::ready_file(&tx, &file.hash, file.size).await?;
+            let target = Self::prepare_locked(&tx, claim, key, Some(file), true).await?;
+            Ok((target, ready))
         }
         .await;
         finish(tx, result).await

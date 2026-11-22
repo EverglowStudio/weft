@@ -50,6 +50,10 @@ pub(crate) async fn run(
         progress.discovered([&root.source]);
         (root.key.clone(), (!root.source.directory).then_some(root))
     };
+    let may_have_placements = claim.snapshot().placements != 0
+        || (first_file.is_none()
+            && (claim.snapshot().root_target.is_none()
+                || claim.transfer().directories_pending > 0));
     let (checkpoints, checkpoint_task) = checkpoint::Checkpoints::start(
         inner.jobs.clone(),
         claim.clone(),
@@ -88,7 +92,7 @@ pub(crate) async fn run(
         (Err(error), flush) => return Err(with_cleanup(error, flush.err())),
         (Ok(()), flush) => flush?,
     }
-    while let Some(placement) = sql(inner.jobs.next_placement(key)).await? {
+    while may_have_placements && let Some(placement) = sql(inner.jobs.next_placement(key)).await? {
         attempt.ensure_current()?;
         progress.target(Some(&placement.target_key));
         progress.phase(ProgressPhase::Publish, ProgressStageState::Running);
@@ -268,9 +272,13 @@ impl Pipeline<'_> {
             let mut batch = Vec::new();
             while let Some(first) = sealed.recv().await {
                 batch.push(first);
-                // A short coalescing window also bounds publication latency for a lone file.
-                let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(5);
+                // Coalesce continuous arrivals up to MAX_PAGE while keeping idle latency <= 5 ms.
+                let max_deadline =
+                    tokio::time::Instant::now() + std::time::Duration::from_millis(50);
                 while batch.len() < MAX_PAGE as usize {
+                    let idle_deadline =
+                        tokio::time::Instant::now() + std::time::Duration::from_millis(5);
+                    let deadline = idle_deadline.min(max_deadline);
                     match tokio::time::timeout_at(deadline, sealed.recv()).await {
                         Ok(Some(next)) => batch.push(next),
                         _ => break,
@@ -362,14 +370,15 @@ impl Pipeline<'_> {
         progress.target(Some(&target.key));
         if target.item_id.is_none() {
             let mut owned = None;
+            let mut ready = None;
             if target.intent.is_none() {
-                sql(inner.jobs.pin_publication(claim, &target.key)).await?;
                 target = if target.source.directory {
+                    sql(inner.jobs.pin_publication(claim, &target.key)).await?;
                     file_io::phase(Phase::Prepare, WaitReason::Database)
                         .observe(inner.jobs.prepare(claim, &target.key, None))
                         .await?
                 } else {
-                    let (downloaded, candidate) = download(
+                    let (downloaded, candidate, in_cas) = download(
                         inner,
                         claim,
                         plugin,
@@ -381,11 +390,12 @@ impl Pipeline<'_> {
                     )
                     .await?;
                     owned = candidate;
+                    ready = Some(in_cas);
                     downloaded
                 };
             }
             if !target.source.directory {
-                seal(inner, claim, &target, disk_stop, owned, progress).await?;
+                seal(inner, &target, disk_stop, owned, ready, progress).await?;
             }
             attempt.ensure_current()?;
             return Ok(Some(target));
@@ -415,14 +425,17 @@ impl Pipeline<'_> {
 
     async fn commit_group(&self, targets: &[TargetSnapshot]) -> Result<()> {
         self.attempt.ensure_current()?;
-        let keys: Vec<_> = targets.iter().map(|target| target.key.as_str()).collect();
         for target in targets {
             self.progress
                 .for_target(&target.key)
                 .phase(ProgressPhase::Publish, ProgressStageState::Running);
         }
         file_io::phase(Phase::Publish, WaitReason::Database)
-            .observe(self.inner.store.publish_job_targets(self.claim, &keys))
+            .observe(
+                self.inner
+                    .store
+                    .publish_sealed_job_targets(self.claim, targets),
+            )
             .await?;
         for target in targets {
             let progress = self.progress.for_target(&target.key);
@@ -534,7 +547,7 @@ async fn download(
     checkpoints: &checkpoint::Checkpoints,
     writer_stop: &CancellationToken,
     previous: &TargetSnapshot,
-) -> Result<(TargetSnapshot, Option<OwnedFile>)> {
+) -> Result<(TargetSnapshot, Option<OwnedFile>, bool)> {
     let (attempt, progress) = observed;
     file_io::phase(Phase::Download, WaitReason::Provider)
         .observe(async {
@@ -661,53 +674,50 @@ async fn download(
                 writer_stop.cancel();
             }
             progress.phase(ProgressPhase::Verify, ProgressStageState::Running);
-            let (verified, persisted) = tokio::join!(writer.finish(), checkpoints.flush());
-            let verified = match (verified, persisted) {
-                (Ok(value), Ok(())) => Ok(value),
-                (Ok(_), Err(error)) => Err(error),
-                (Err(error), flush) => Err(with_cleanup(error, flush.err())),
-            };
-            let verified = match (received, cleanup, verified) {
-                (Ok(()), Ok(()), Ok(value)) => value,
+            let disk = writer.finish().await;
+            let verified = match (received, cleanup, disk) {
+                (Ok(()), Ok(()), Ok(verified)) => Ok(verified),
                 (Err(Error::Invalid("staging worker ended")), cleanup, Err(disk)) => {
-                    return Err(with_cleanup(disk, cleanup.err()));
+                    Err(with_cleanup(disk, cleanup.err()))
                 }
                 (Err(error), cleanup, disk) => {
-                    return Err(with_cleanup(with_cleanup(error, cleanup.err()), disk.err()));
+                    Err(with_cleanup(with_cleanup(error, cleanup.err()), disk.err()))
                 }
-                (Ok(()), Err(error), disk) => return Err(with_cleanup(error, disk.err())),
-                (Ok(()), Ok(()), Err(error)) => return Err(error),
+                (Ok(()), Err(error), disk) => Err(with_cleanup(error, disk.err())),
+                (Ok(()), Ok(()), Err(error)) => Err(error),
+            };
+            let verified = match verified {
+                Ok(verified) => verified,
+                Err(error) => return Err(with_cleanup(error, checkpoints.flush().await.err())),
             };
             progress.phase(ProgressPhase::Verify, ProgressStageState::Finished);
             attempt.ensure_current()?;
             let Verified { hash, size, owned } = verified;
-            if target.source.size.is_none() {
-                let mut source = target.source.clone();
-                source.size = Some(size);
-                sql(inner.jobs.resolved(claim, &target.key, source)).await?;
-                progress.resolved_size(size);
-            }
-            let file = Some(ItemFile {
+            let file = ItemFile {
                 hash,
                 size,
                 media_type: "application/octet-stream".into(),
-            });
-            // This durable intent precedes any CAS sealing. A commit with a lost reply
-            // is recovered from SQL; the raw file is retained on every failure path.
-            let prepared = file_io::phase(Phase::Prepare, WaitReason::Database)
-                .observe(inner.jobs.prepare(claim, &target.key, file))
+            };
+            // Verified EOF, final progress and the immutable intent settle before CAS sealing.
+            // The readiness observation lasts until this same transaction returns its durable result.
+            let readiness = file_io::phase(Phase::CasReady, WaitReason::Database);
+            let (prepared, ready) = file_io::phase(Phase::Prepare, WaitReason::Database)
+                .observe(readiness.observe(checkpoints.prepare(target.key, file)))
                 .await?;
-            Ok((prepared, owned))
+            if target.source.size.is_none() {
+                progress.resolved_size(size);
+            }
+            Ok((prepared, owned, ready))
         })
         .await
 }
 
 async fn seal(
     inner: &Inner,
-    claim: &JobClaim,
     target: &TargetSnapshot,
     stop: &weft_core::CancellationToken,
     owned: Option<OwnedFile>,
+    ready: Option<bool>,
     progress: &ProgressState,
 ) -> Result<()> {
     let file = target
@@ -716,9 +726,14 @@ async fn seal(
         .and_then(|intent| intent.file.as_ref())
         .ok_or(JobError::Schema)?;
     progress.phase(ProgressPhase::Seal, ProgressStageState::Running);
-    let ready = file_io::phase(Phase::CasReady, WaitReason::Database)
-        .observe(inner.store.has_ready_file(&file.hash, file.size))
-        .await?;
+    let ready = match ready {
+        Some(ready) => ready,
+        None => {
+            file_io::phase(Phase::CasReady, WaitReason::Database)
+                .observe(inner.store.has_ready_file(&file.hash, file.size))
+                .await?
+        }
+    };
     let existing =
         if ready {
             // The local Ready fact attests to verified content. Opening the fixed manifest
@@ -776,7 +791,6 @@ async fn seal(
             return Err(Error::SourceChanged);
         }
     }
-    sql(inner.jobs.sealed(claim, &target.key, &file.hash, file.size)).await?;
     progress.phase(
         ProgressPhase::Seal,
         if reused {

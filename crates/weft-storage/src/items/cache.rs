@@ -200,7 +200,7 @@ pub(crate) struct ItemCache {
     pub(super) pending_tx_dirty: BTreeMap<(ItemSpaceKey, String), i64>,
 }
 impl ItemCache {
-    fn get(&mut self, key: &ItemSpaceKey, row: &shard::Model) -> Option<LoroDoc> {
+    fn get(&mut self, key: &ItemSpaceKey, row: &shard::Model, take: bool) -> Option<LoroDoc> {
         let index = self.entries.iter().position(|e| {
             &e.key == key
                 && e.id == row.doc_id
@@ -211,10 +211,34 @@ impl ItemCache {
                 && e.snapshot_hash == row.snapshot_hash
         })?;
         let value = self.entries.remove(index)?;
-        let doc = value.doc.fork();
-        self.entries.push_back(value);
         self.stats.hits += 1;
-        Some(doc)
+        if take {
+            self.update_counts();
+            Some(value.doc)
+        } else {
+            let doc = value.doc.fork();
+            self.entries.push_back(value);
+            Some(doc)
+        }
+    }
+    pub(super) fn evict(&mut self, key: &ItemSpaceKey, id: &str) {
+        self.entries.retain(|e| e.key != *key || e.id != id);
+        self.update_counts();
+    }
+    pub(super) fn note_tail_state(
+        &mut self,
+        key: &ItemSpaceKey,
+        id: &str,
+        revision: i64,
+        tail_batches: i32,
+    ) {
+        let dirty_key = (key.clone(), id.to_owned());
+        if tail_batches > 0 {
+            self.dirty_shards.insert(dirty_key, revision);
+        } else {
+            self.dirty_shards.remove(&dirty_key);
+            self.pending_tx_dirty.remove(&dirty_key);
+        }
     }
     pub(super) fn insert(
         &mut self,
@@ -228,15 +252,10 @@ impl ItemCache {
         estimated_bytes: usize,
         doc: LoroDoc,
     ) {
-        let dirty_key = (key.clone(), id.clone());
-        if tail_batches > 0 {
-            self.dirty_shards.insert(dirty_key, revision);
-        } else {
-            self.dirty_shards.remove(&dirty_key);
-            self.pending_tx_dirty.remove(&dirty_key);
-        }
+        self.note_tail_state(&key, &id, revision, tail_batches);
         self.entries.retain(|e| e.key != key || e.id != id);
         if estimated_bytes > MAX_ITEM_SHARD_BYTES {
+            self.update_counts();
             return;
         }
         while self.entries.len() >= MAX_ITEM_CACHE_DOCS
@@ -258,6 +277,9 @@ impl ItemCache {
             bytes: estimated_bytes,
             doc,
         });
+        self.update_counts();
+    }
+    fn update_counts(&mut self) {
         self.stats.resident_docs = self.entries.len();
         self.stats.resident_encoded_bytes = self.entries.iter().map(|e| e.bytes).sum();
         self.stats.peak_docs = self.stats.peak_docs.max(self.stats.resident_docs);
@@ -307,12 +329,21 @@ pub(super) fn configure_global_budget() {
 const MAX_SHARD_DOC_MEMORY_BYTES: usize = 128 * 1024 * 1024;
 
 /// A document can expand well beyond its compressed snapshot during replay.
-fn configure_shard(doc: &LoroDoc) {
-    doc.set_memory_budget(
-        MemoryBudget::new()
-            .with_max_doc_bytes(MAX_SHARD_DOC_MEMORY_BYTES)
-            .with_max_import_blob_bytes(MAX_ITEM_SHARD_BYTES),
-    );
+fn configure_shard(doc: &LoroDoc, writable: bool) {
+    let budget = MemoryBudget::new()
+        .with_max_doc_bytes(MAX_SHARD_DOC_MEMORY_BYTES)
+        .with_max_import_blob_bytes(MAX_ITEM_SHARD_BYTES);
+    // During sequential writes, a cached block can retain an entire superseded
+    // SSTable through a small borrowed slice. The next transaction already owns
+    // the warm document; only keep decoded blocks for read-only replay.
+    let budget = if writable {
+        budget
+            .with_max_kv_block_cache_bytes(0)
+            .with_watermarks(2 * 1024 * 1024, 1024 * 1024)
+    } else {
+        budget
+    };
+    doc.set_memory_budget(budget);
 }
 
 pub(super) fn fresh(
@@ -325,7 +356,7 @@ pub(super) fn fresh(
 ) -> ItemResult<Candidate> {
     configure_global_budget();
     let doc = LoroDoc::new();
-    configure_shard(&doc);
+    configure_shard(&doc, header);
     doc.set_peer_id(writer(peer, &id))
         .map_err(|_| ItemError::Crdt)?;
     let watch = crdt::Watch::new(&doc, kind);
@@ -512,6 +543,19 @@ impl Store {
         candidates: &mut Candidates,
         id: &str,
     ) -> ItemResult<()> {
+        self.load_shard_with(tx, key, peer, candidates, id, false)
+            .await
+    }
+
+    pub(super) async fn load_shard_with(
+        &self,
+        tx: &DatabaseTransaction,
+        key: &ItemSpaceKey,
+        peer: u64,
+        candidates: &mut Candidates,
+        id: &str,
+        take_cached: bool,
+    ) -> ItemResult<()> {
         if candidates.contains_key(id) {
             return Ok(());
         }
@@ -574,7 +618,7 @@ impl Store {
             .item_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(key, &row);
+            .get(key, &row, take_cached);
         let cache_hit = cached.is_some();
         let doc = if let Some(doc) = cached {
             doc
@@ -630,8 +674,8 @@ impl Store {
                     return Err(ItemError::Schema);
                 }
             }
-            configure_shard(&doc);
-            if doc.memory_stats().total_bytes > MAX_SHARD_DOC_MEMORY_BYTES {
+            configure_shard(&doc, take_cached);
+            if take_cached || doc.memory_stats().total_bytes > MAX_SHARD_DOC_MEMORY_BYTES {
                 doc.try_reclaim_to_budget().map_err(crdt::loro_error)?;
             }
             // A caller may own an uncommitted outer transaction. Never cache SQL reads here.
