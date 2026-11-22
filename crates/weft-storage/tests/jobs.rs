@@ -278,6 +278,117 @@ async fn source_pinning_and_complete_gate_are_durable() {
     store.close().await.unwrap();
 }
 
+async fn discovery_pages(url: &str) {
+    let store = Store::open(url).await.unwrap();
+    let jobs = JobStore::new(&store);
+    let request = request(&store).await;
+    jobs.submit(request.clone()).await.unwrap();
+    let claim = jobs
+        .claim(&request.key, &request.target_node, "page-worker", 60_000)
+        .await
+        .unwrap();
+    let root = jobs
+        .record_root(
+            &claim,
+            SourceTarget {
+                id: request.source.clone(),
+                name: request.name.clone(),
+                version: "v1".into(),
+                size: None,
+                directory: true,
+            },
+        )
+        .await
+        .unwrap();
+    jobs.pin_publication(&claim, &root.key).await.unwrap();
+    jobs.prepare(&claim, &root.key, None).await.unwrap();
+    store.publish_job_target(&claim, &root.key).await.unwrap();
+    let file = |id: &str| SourceTarget {
+        id: id.into(),
+        name: id.into(),
+        version: "v1".into(),
+        size: Some(17),
+        directory: false,
+    };
+    let first = file("one");
+    let second = file("two");
+    let third = file("three");
+    let initial = [second.clone(), first.clone(), second.clone()];
+    let added = jobs
+        .record_page(&claim, &root.key, &[], vec![1], &initial)
+        .await
+        .unwrap();
+    assert_eq!(
+        added.iter().map(|t| &t.source).collect::<Vec<_>>(),
+        [&second, &first]
+    );
+    let before = jobs.query_with_transfer(&request.key).await.unwrap();
+    assert_eq!((before.1.files_known, before.1.known_bytes), (2, 34));
+    for conflict in [
+        SourceTarget {
+            version: "v2".into(),
+            ..first.clone()
+        },
+        SourceTarget {
+            name: "renamed".into(),
+            ..first.clone()
+        },
+        SourceTarget {
+            size: Some(19),
+            ..third.clone()
+        },
+    ] {
+        assert!(matches!(
+            jobs.record_page(&claim, &root.key, &[1], vec![], &[third.clone(), conflict])
+                .await,
+            Err(JobError::SourceChanged)
+        ));
+        assert_eq!(
+            jobs.query_with_transfer(&request.key).await.unwrap(),
+            before
+        );
+        assert_eq!(
+            jobs.target(&request.key, &root.key).await.unwrap().cursor,
+            [1]
+        );
+        assert!(matches!(
+            jobs.target(&request.key, &third.key()).await,
+            Err(JobError::NotFound)
+        ));
+    }
+    let added = jobs
+        .record_page(&claim, &root.key, &[1], vec![], &[first, third.clone()])
+        .await
+        .unwrap();
+    assert_eq!(
+        added.into_iter().map(|t| t.source).collect::<Vec<_>>(),
+        [third]
+    );
+    let (job, transfer) = jobs.query_with_transfer(&request.key).await.unwrap();
+    assert_eq!(job.into_full().unwrap().targets, 4);
+    assert_eq!(
+        (
+            transfer.files_known,
+            transfer.known_bytes,
+            transfer.directories_pending
+        ),
+        (3, 51, 0)
+    );
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_discovery_pages_only_enqueue_new_targets_and_rollback_changed_sources() {
+    discovery_pages("sqlite::memory:").await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL database"]
+async fn postgres_discovery_pages_only_enqueue_new_targets_and_rollback_changed_sources() {
+    discovery_pages(&postgres_url().await).await;
+}
+
 async fn guard_holds_until_transaction_finishes(url: &str) {
     let store = Store::open(url).await.unwrap();
     let other = Store::open(url).await.unwrap();

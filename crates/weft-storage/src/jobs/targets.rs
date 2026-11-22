@@ -10,6 +10,7 @@ use sea_orm::{
     QuerySelect, Set,
     sea_query::{Expr, ExprTrait, OnConflict},
 };
+use std::collections::{BTreeMap, btree_map::Entry};
 use target::{Column as C, Entity as E};
 
 impl JobStore {
@@ -202,14 +203,34 @@ impl JobStore {
                 return Err(JobError::Conflict);
             }
             let parent_id = parent.item_id.ok_or(JobError::Schema)?;
-            let mut discovered = Vec::with_capacity(sources.len());
-            let mut new_placements = 0;
-            for source in sources {
-                let (child, inserted) =
-                    insert(&tx, key, source, Some(&parent_id), &source.name).await?;
-                if inserted {
-                    discovered.push(child.clone());
+            // RETURNING identifies exactly the newly inserted targets. Replayed
+            // targets retain their original source, parent and publication.
+            let keyed = sources.iter().map(|s| (s.key(), s)).collect::<Vec<_>>();
+            let mut candidates = BTreeMap::new();
+            for (id, source) in &keyed {
+                if let Entry::Vacant(slot) = candidates.entry(id) {
+                    slot.insert(new_target(key, id, source, Some(&parent_id), &source.name)?);
                 }
+            }
+            let added = E::insert_many(candidates.into_values())
+                .on_conflict(target_conflict())
+                .exec_with_returning(&tx)
+                .await?;
+            let mut fresh = BTreeMap::new();
+            for row in added {
+                let target = super::records::target(row)?;
+                fresh.insert(target.key.clone(), target);
+            }
+            let mut discovered = Vec::with_capacity(fresh.len());
+            let mut new_placements = 0;
+            for (id, source) in keyed {
+                let child = if let Some(child) = fresh.remove(&id) {
+                    discovered.push(child.clone());
+                    child
+                } else {
+                    read(&tx, key, &id).await?
+                };
+                same_source(&child.source, source)?;
                 if child.parent_item_id.as_ref() == Some(&parent_id) {
                     if child.name != source.name {
                         return Err(JobError::SourceChanged);
@@ -571,12 +592,34 @@ async fn insert(
     parent: Option<&str>,
     name: &str,
 ) -> JobResult<(TargetSnapshot, bool)> {
-    validate_name(name)?;
     let id = source.key();
-    let inserted = E::insert(target::ActiveModel {
+    let inserted = E::insert(new_target(key, &id, source, parent, name)?)
+        .on_conflict(target_conflict())
+        .exec_without_returning(tx)
+        .await?;
+    let value = read(tx, key, &id).await?;
+    same_source(&value.source, source)?;
+    Ok((value, inserted != 0))
+}
+
+fn target_conflict() -> OnConflict {
+    OnConflict::columns([C::Namespace, C::CommandId, C::TargetKey])
+        .do_nothing()
+        .to_owned()
+}
+
+fn new_target(
+    key: &JobKey,
+    id: &str,
+    source: &SourceTarget,
+    parent: Option<&str>,
+    name: &str,
+) -> JobResult<target::ActiveModel> {
+    validate_name(name)?;
+    Ok(target::ActiveModel {
         namespace: Set(key.namespace.clone()),
         command_id: Set(key.command_id.clone()),
-        target_key: Set(id.clone()),
+        target_key: Set(id.to_owned()),
         source: Set(encode(source)?),
         parent_item_id: Set(parent.map(str::to_owned)),
         name: Set(name.to_owned()),
@@ -595,16 +638,6 @@ async fn insert(
         publication_base: Set(None),
         sealed: Set(false),
     })
-    .on_conflict(
-        OnConflict::columns([C::Namespace, C::CommandId, C::TargetKey])
-            .do_nothing()
-            .to_owned(),
-    )
-    .exec_without_returning(tx)
-    .await?;
-    let value = read(tx, key, &id).await?;
-    same_source(&value.source, source)?;
-    Ok((value, inserted != 0))
 }
 
 async fn count_discoveries(
