@@ -6,7 +6,7 @@ use weft_storage::{
     items::*,
     sea_orm::{
         ConnectionTrait,
-        sea_query::{Alias, Expr, ExprTrait, Order, Query},
+        sea_query::{Alias, Cond, Expr, ExprTrait, JoinType, Order, Query},
     },
 };
 
@@ -340,19 +340,27 @@ struct Snapshot {
 }
 
 async fn entry_snapshots(store: &Store, expected: usize) -> BTreeMap<String, Snapshot> {
+    let col = |table: &str, column: &str| Expr::col((Alias::new(table), Alias::new(column)));
     let query = Query::select()
-        .columns([
-            Alias::new("doc_id"),
-            Alias::new("records"),
-            Alias::new("snapshot_bytes"),
-            Alias::new("snapshot_hash"),
-            Alias::new("snapshot"),
-        ])
-        .from(Alias::new("weft_item_shard"))
-        .and_where(Expr::col(Alias::new("app_id")).eq(key().app_id))
-        .and_where(Expr::col(Alias::new("workspace_id")).eq(key().workspace_id))
-        .and_where(Expr::col(Alias::new("kind")).eq("entries"))
-        .order_by(Alias::new("doc_id"), Order::Asc)
+        .column((Alias::new("s"), Alias::new("doc_id")))
+        .column((Alias::new("s"), Alias::new("records")))
+        .column((Alias::new("s"), Alias::new("snapshot_bytes")))
+        .column((Alias::new("s"), Alias::new("snapshot_hash")))
+        .column((Alias::new("c"), Alias::new("snapshot")))
+        .from_as(Alias::new("weft_item_shard"), Alias::new("s"))
+        .join_as(
+            JoinType::InnerJoin,
+            Alias::new("weft_item_shard_checkpoint"),
+            Alias::new("c"),
+            Cond::all()
+                .add(col("c", "app_id").eq(col("s", "app_id")))
+                .add(col("c", "workspace_id").eq(col("s", "workspace_id")))
+                .add(col("c", "doc_id").eq(col("s", "doc_id"))),
+        )
+        .and_where(col("s", "app_id").eq(key().app_id))
+        .and_where(col("s", "workspace_id").eq(key().workspace_id))
+        .and_where(col("s", "kind").eq("entries"))
+        .order_by((Alias::new("s"), Alias::new("doc_id")), Order::Asc)
         .to_owned();
     let snapshots: BTreeMap<_, _> = store
         .connection()
@@ -518,6 +526,7 @@ async fn mixed_end_link_prefixes_cross_byte_shards_and_replay_after_reopen() {
         assert_eq!(result.state.head, batch as u64 + 2);
         assert_eq!(result.state.change_head, batch as u64 + 2);
         assert_eq!(result.state.pending, 0);
+        store.item_checkpoint(&key()).await.unwrap();
         let after = entry_snapshots(&store, (batch + 1) * BATCH_SIZE).await;
         crossed_within_command |= after
             .iter()
@@ -601,6 +610,7 @@ async fn mixed_end_link_prefixes_cross_the_record_limit_without_consuming_reject
             .unwrap();
         ids.extend(result.created_edges);
     }
+    store.item_checkpoint(&key()).await.unwrap();
     let before = entry_snapshots(&store, BEFORE).await;
     assert_eq!(
         before.len(),
@@ -636,6 +646,7 @@ async fn mixed_end_link_prefixes_cross_the_record_limit_without_consuming_reject
     assert_eq!(result.state.edge_count, (BEFORE + ADDED) as u64);
     ids.extend(result.created_edges.clone());
     expected.extend(mutations.clone());
+    store.item_checkpoint(&key()).await.unwrap();
     let after = entry_snapshots(&store, BEFORE + ADDED).await;
     assert_eq!(after.len(), 2);
     let old_id = before.keys().next().unwrap();

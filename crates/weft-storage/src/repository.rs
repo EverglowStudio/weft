@@ -175,7 +175,7 @@ impl Store {
     async fn finish_open(self, result: Result<(), StoreError>) -> Result<Self, StoreError> {
         match result {
             Ok(()) => Ok(self),
-            Err(primary) => Err(match self.close().await {
+            Err(primary) => Err(match self.close_connection().await {
                 Ok(()) => primary,
                 Err(cleanup) => StoreError::Cleanup {
                     primary: Box::new(primary),
@@ -314,7 +314,7 @@ impl Store {
         Ok(crate::Changes::local())
     }
 
-    pub async fn close(self) -> Result<(), StoreError> {
+    async fn close_connection(self) -> Result<(), StoreError> {
         let result = db!(self.connection.close_by_ref()).map_err(StoreError::from);
         drop(self.connection);
         #[cfg(target_arch = "wasm32")]
@@ -332,6 +332,13 @@ impl Store {
         }
         #[cfg(not(target_arch = "wasm32"))]
         result
+    }
+
+    pub async fn close(self) -> Result<(), StoreError> {
+        if let Err(error) = self.flush_dirty_item_checkpoints().await {
+            tracing::warn!(%error, "skipping best-effort item shard checkpoint during store close");
+        }
+        self.close_connection().await
     }
 }
 

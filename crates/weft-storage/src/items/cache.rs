@@ -1,8 +1,8 @@
-//! Only committed shard documents enter this bounded cache. Every hit checks SQL revision and hash.
+//! Only committed shard documents enter this bounded cache. Every hit checks SQL revision, checkpoint, and tail state.
 use super::{
-    apply_timing::{Phase, Timer, timed},
+    apply_timing::{Phase, Timer},
     crdt,
-    entities::shard,
+    entities::{shard, shard_checkpoint},
     *,
 };
 use crate::{Store, repository::db};
@@ -10,7 +10,10 @@ use loro::{
     ContainerTrait, ExportMode, GlobalMemoryBudget, LoroDoc, LoroMap, MemoryBudget,
     MemoryLimitKind, VersionVector,
 };
-use sea_orm::{DatabaseTransaction, EntityTrait, QuerySelect};
+use sea_orm::{
+    ConnectionTrait, DatabaseTransaction, EntityTrait, QuerySelect,
+    sea_query::{Alias, Cond, Expr, ExprTrait, JoinType, Order, Query},
+};
 use std::collections::{BTreeMap, VecDeque};
 
 pub(super) struct Candidate {
@@ -23,7 +26,15 @@ pub(super) struct Candidate {
     pub watch: crdt::Watch,
     pub heads: BTreeMap<String, ItemPeerVersion>,
     pub revision: i64,
+    pub initial_records: usize,
     pub records: usize,
+    pub checkpoint_sequence: i64,
+    pub checkpoint_version: Vec<u8>,
+    pub snapshot_bytes: usize,
+    pub snapshot_hash: Vec<u8>,
+    pub tail_batches: u32,
+    pub tail_bytes: usize,
+    pub had_tail_rows: bool,
     pub encoded_bytes: usize,
     pub allocation_full: bool,
     pub created_items: BTreeMap<String, String>,
@@ -34,25 +45,51 @@ pub(super) struct Candidate {
 }
 pub(super) type Candidates = BTreeMap<String, Candidate>;
 impl Candidate {
-    /// Admit a prefix against the actual encoded shard, without exposing a
-    /// rejected append to the transaction's projection or mutation receipt.
+    #[cfg(test)]
     pub fn append(
         &mut self,
         count: usize,
         write: &impl Fn(&LoroMap, usize) -> ItemResult<()>,
     ) -> ItemResult<usize> {
+        let estimates = vec![0usize; count];
+        self.append_with_estimates(&estimates, write)
+    }
+
+    /// Admit a prefix using record count, estimated byte bounds, and Loro's
+    /// atomic in-place `try_commit` rollback without forking or exporting snapshots.
+    pub fn append_with_estimates(
+        &mut self,
+        estimates: &[usize],
+        write: &impl Fn(&LoroMap, usize) -> ItemResult<()>,
+    ) -> ItemResult<usize> {
         if self.allocation_full {
             return Ok(0);
         }
-        let mut count = count.min(self.kind.record_limit() - self.records);
+        let max_records = estimates
+            .len()
+            .min(self.kind.record_limit().saturating_sub(self.records));
+        let remaining_bytes = MAX_ITEM_SHARD_BYTES.saturating_sub(self.encoded_bytes);
+        let mut count = 0usize;
+        let mut used_bytes = 0usize;
+        for &size in &estimates[..max_records] {
+            if used_bytes.saturating_add(size) > remaining_bytes {
+                if count == 0 && self.records == 0 && self.encoded_bytes == 0 {
+                    count = 1;
+                }
+                break;
+            }
+            used_bytes = used_bytes.saturating_add(size);
+            count += 1;
+        }
+        if count == 0 {
+            self.allocation_full = true;
+            return Ok(0);
+        }
+        self.doc.try_commit().map_err(crdt::loro_error)?;
         while count > 0 {
             let _timer = Timer::start(Phase::ShardAppendTrial);
-            let doc = self.doc.fork();
-            doc.set_peer_id(self.doc.peer_id())
-                .map_err(|_| ItemError::Crdt)?;
-            let watch = crdt::Watch::new(&doc, self.kind);
-            write(&doc.get_map(self.kind.name()), count)?;
-            if let Err(error) = doc.try_commit() {
+            write(&self.root(), count)?;
+            if let Err(error) = self.doc.try_commit() {
                 if error
                     .memory_limit_info()
                     .is_some_and(|limit| limit.kind == MemoryLimitKind::DocBudget)
@@ -62,18 +99,12 @@ impl Candidate {
                 }
                 return Err(crdt::loro_error(error));
             }
-            let bytes = timed!(
-                ShardTrialSnapshotEncode,
-                doc.export(ExportMode::Snapshot)
-                    .map_err(|_| ItemError::Crdt)
-            )?;
-            if bytes.len() <= MAX_ITEM_SHARD_BYTES {
-                self.doc = doc;
-                self.watch = watch;
-                self.encoded_bytes = bytes.len();
-                return Ok(count);
-            }
-            count /= 2;
+            let added = estimates[..count]
+                .iter()
+                .copied()
+                .fold(0usize, usize::saturating_add);
+            self.encoded_bytes = self.encoded_bytes.saturating_add(added);
+            return Ok(count);
         }
         self.allocation_full = true;
         Ok(0)
@@ -153,7 +184,10 @@ struct Resident {
     key: ItemSpaceKey,
     id: String,
     revision: i64,
-    hash: Vec<u8>,
+    checkpoint_sequence: i64,
+    tail_batches: i32,
+    tail_bytes: i32,
+    snapshot_hash: Vec<u8>,
     bytes: usize,
     doc: LoroDoc,
 }
@@ -161,6 +195,9 @@ struct Resident {
 pub(crate) struct ItemCache {
     entries: VecDeque<Resident>,
     pub(super) stats: ItemCacheStats,
+    pub(super) checkpoint_policy: ItemCheckpointPolicy,
+    pub(super) dirty_shards: BTreeMap<(ItemSpaceKey, String), i64>,
+    pub(super) pending_tx_dirty: BTreeMap<(ItemSpaceKey, String), i64>,
 }
 impl ItemCache {
     fn get(&mut self, key: &ItemSpaceKey, row: &shard::Model) -> Option<LoroDoc> {
@@ -168,7 +205,10 @@ impl ItemCache {
             &e.key == key
                 && e.id == row.doc_id
                 && e.revision == row.revision
-                && e.hash == row.snapshot_hash
+                && e.checkpoint_sequence == row.checkpoint_sequence
+                && e.tail_batches == row.tail_batches
+                && e.tail_bytes == row.tail_bytes
+                && e.snapshot_hash == row.snapshot_hash
         })?;
         let value = self.entries.remove(index)?;
         let doc = value.doc.fork();
@@ -181,15 +221,26 @@ impl ItemCache {
         key: ItemSpaceKey,
         id: String,
         revision: i64,
-        bytes: &[u8],
+        checkpoint_sequence: i64,
+        tail_batches: i32,
+        tail_bytes: i32,
+        snapshot_hash: Vec<u8>,
+        estimated_bytes: usize,
         doc: LoroDoc,
     ) {
+        let dirty_key = (key.clone(), id.clone());
+        if tail_batches > 0 {
+            self.dirty_shards.insert(dirty_key, revision);
+        } else {
+            self.dirty_shards.remove(&dirty_key);
+            self.pending_tx_dirty.remove(&dirty_key);
+        }
         self.entries.retain(|e| e.key != key || e.id != id);
-        if bytes.len() > MAX_ITEM_SHARD_BYTES {
+        if estimated_bytes > MAX_ITEM_SHARD_BYTES {
             return;
         }
         while self.entries.len() >= MAX_ITEM_CACHE_DOCS
-            || self.entries.iter().map(|e| e.bytes).sum::<usize>() + bytes.len()
+            || self.entries.iter().map(|e| e.bytes).sum::<usize>() + estimated_bytes
                 > MAX_ITEM_CACHE_BYTES
         {
             if self.entries.pop_front().is_none() {
@@ -200,8 +251,11 @@ impl ItemCache {
             key,
             id,
             revision,
-            hash: blake3::hash(bytes).as_bytes().to_vec(),
-            bytes: bytes.len(),
+            checkpoint_sequence,
+            tail_batches,
+            tail_bytes,
+            snapshot_hash,
+            bytes: estimated_bytes,
             doc,
         });
         self.stats.resident_docs = self.entries.len();
@@ -250,11 +304,13 @@ fn configure_global_budget() {
     });
 }
 
+const MAX_SHARD_DOC_MEMORY_BYTES: usize = 128 * 1024 * 1024;
+
 /// A document can expand well beyond its compressed snapshot during replay.
 fn configure_shard(doc: &LoroDoc) {
     doc.set_memory_budget(
         MemoryBudget::new()
-            .with_max_doc_bytes(128 * 1024 * 1024)
+            .with_max_doc_bytes(MAX_SHARD_DOC_MEMORY_BYTES)
             .with_max_import_blob_bytes(MAX_ITEM_SHARD_BYTES),
     );
 }
@@ -295,7 +351,15 @@ pub(super) fn fresh(
         watch,
         heads: BTreeMap::new(),
         revision: 0,
+        initial_records: 0,
         records: 0,
+        checkpoint_sequence: 0,
+        checkpoint_version: Vec::new(),
+        snapshot_bytes: 0,
+        snapshot_hash: Vec::new(),
+        tail_batches: 0,
+        tail_bytes: 0,
+        had_tail_rows: false,
         encoded_bytes: 0,
         allocation_full: false,
         created_items: BTreeMap::new(),
@@ -305,6 +369,117 @@ pub(super) fn fresh(
         projected_edges: 0,
     })
 }
+
+async fn load_tail_fragments(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+    doc_id: &str,
+    checkpoint_sequence: i64,
+    expected_batches: usize,
+    expected_bytes: usize,
+) -> ItemResult<Vec<Vec<u8>>> {
+    let col = |table: &str, column: &str| Expr::col((Alias::new(table), Alias::new(column)));
+    let query = Query::select()
+        .column((Alias::new("t"), Alias::new("change_sequence")))
+        .column((Alias::new("t"), Alias::new("batch_id")))
+        .column((Alias::new("c"), Alias::new("offset")))
+        .column((Alias::new("c"), Alias::new("total_bytes")))
+        .column((Alias::new("c"), Alias::new("hash")))
+        .column((Alias::new("c"), Alias::new("raw")))
+        .from_as(Alias::new("weft_item_shard_tail"), Alias::new("t"))
+        .join_as(
+            JoinType::InnerJoin,
+            Alias::new("weft_item_fragment_chunk"),
+            Alias::new("c"),
+            Cond::all()
+                .add(col("c", "app_id").eq(col("t", "app_id")))
+                .add(col("c", "workspace_id").eq(col("t", "workspace_id")))
+                .add(col("c", "batch_id").eq(col("t", "batch_id")))
+                .add(col("c", "doc_id").eq(col("t", "doc_id"))),
+        )
+        .and_where(col("t", "app_id").eq(&key.app_id))
+        .and_where(col("t", "workspace_id").eq(&key.workspace_id))
+        .and_where(col("t", "doc_id").eq(doc_id))
+        .and_where(col("t", "change_sequence").gt(checkpoint_sequence))
+        .order_by((Alias::new("t"), Alias::new("change_sequence")), Order::Asc)
+        .order_by((Alias::new("c"), Alias::new("offset")), Order::Asc)
+        .to_owned();
+    let rows = db!(tx.query_all(&query))?;
+    let mut blobs = Vec::with_capacity(expected_batches);
+    let mut total_tail_bytes = 0usize;
+    let mut current: Option<(i64, String, usize, String, Vec<u8>)> = None;
+
+    let finish_batch = |entry: (i64, String, usize, String, Vec<u8>),
+                        blobs: &mut Vec<Vec<u8>>,
+                        total_tail_bytes: &mut usize|
+     -> ItemResult<()> {
+        let (_, _, total_bytes, hash, bytes) = entry;
+        if bytes.len() != total_bytes || blake3::hash(&bytes).to_hex().as_str() != hash {
+            return Err(ItemError::Schema);
+        }
+        crdt::metadata(&bytes).map_err(|_| ItemError::Schema)?;
+        *total_tail_bytes = total_tail_bytes
+            .checked_add(bytes.len())
+            .ok_or(ItemError::Schema)?;
+        blobs.push(bytes);
+        Ok(())
+    };
+
+    for row in rows {
+        let change_sequence: i64 = row.try_get("", "change_sequence").map_err(|_| ItemError::Schema)?;
+        let batch_id: String = row.try_get("", "batch_id").map_err(|_| ItemError::Schema)?;
+        let offset: i32 = row.try_get("", "offset").map_err(|_| ItemError::Schema)?;
+        let total_bytes: i32 = row.try_get("", "total_bytes").map_err(|_| ItemError::Schema)?;
+        let hash: String = row.try_get("", "hash").map_err(|_| ItemError::Schema)?;
+        let raw: Vec<u8> = row.try_get("", "raw").map_err(|_| ItemError::Schema)?;
+        if offset < 0
+            || total_bytes <= 0
+            || total_bytes as usize > MAX_ITEM_SHARD_BYTES
+            || raw.len() > MAX_ITEM_FRAGMENT_CHUNK_BYTES
+        {
+            return Err(ItemError::Schema);
+        }
+        let offset = offset as usize;
+        let total_bytes = total_bytes as usize;
+        let same_batch = current
+            .as_ref()
+            .is_some_and(|(seq, id, _, _, _)| *seq == change_sequence && id == &batch_id);
+        if same_batch {
+            let (_, _, cur_total, cur_hash, buf) = current.as_mut().expect("active batch");
+            if total_bytes != *cur_total
+                || hash != *cur_hash
+                || offset != buf.len()
+                || buf.len().saturating_add(raw.len()) > *cur_total
+            {
+                return Err(ItemError::Schema);
+            }
+            buf.extend_from_slice(&raw);
+        } else {
+            if let Some(prev) = current.take() {
+                finish_batch(prev, &mut blobs, &mut total_tail_bytes)?;
+            }
+            if offset != 0 || raw.len() > total_bytes {
+                return Err(ItemError::Schema);
+            }
+            let buf = if raw.len() == total_bytes {
+                raw
+            } else {
+                let mut assembled = Vec::with_capacity(total_bytes);
+                assembled.extend_from_slice(&raw);
+                assembled
+            };
+            current = Some((change_sequence, batch_id, total_bytes, hash, buf));
+        }
+    }
+    if let Some(last) = current.take() {
+        finish_batch(last, &mut blobs, &mut total_tail_bytes)?;
+    }
+    if blobs.len() != expected_batches || total_tail_bytes != expected_bytes {
+        return Err(ItemError::Schema);
+    }
+    Ok(blobs)
+}
+
 impl Store {
     pub fn item_cache_stats(&self) -> ItemCacheStats {
         self.item_cache
@@ -312,6 +487,22 @@ impl Store {
             .unwrap_or_else(|e| e.into_inner())
             .stats
             .clone()
+    }
+    pub fn item_checkpoint_policy(&self) -> ItemCheckpointPolicy {
+        self.item_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .checkpoint_policy
+    }
+    pub fn set_item_checkpoint_policy(&self, policy: ItemCheckpointPolicy) {
+        let normalized = ItemCheckpointPolicy {
+            max_tail_batches: std::cmp::max(policy.max_tail_batches, 1),
+            max_tail_bytes: std::cmp::max(policy.max_tail_bytes, 1),
+        };
+        self.item_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .checkpoint_policy = normalized;
     }
     pub(super) async fn load_shard(
         &self,
@@ -332,31 +523,36 @@ impl Store {
             elapsed_ns
         )
         .then(web_time::Instant::now);
-        use shard::Column::*;
         let row = db!(shard::Entity::find_by_id((
             key.app_id.clone(),
             key.workspace_id.clone(),
             id.to_owned()
         ))
-        .select_only()
-        .columns([
-            AppId,
-            WorkspaceId,
-            DocId,
-            Kind,
-            AllocationOwner,
-            AllocationBucket,
-            Records,
-            Revision,
-            SnapshotBytes,
-            SnapshotHash,
-            Heads
-        ])
-        .expr_as(sea_orm::sea_query::Expr::value(Vec::<u8>::new()), Snapshot)
         .one(tx))?
         .ok_or(ItemError::NotFound)?;
-        if row.snapshot_bytes <= 0
+        let valid_checkpoint = if row.checkpoint_sequence == 0 {
+            row.snapshot_bytes == 0
+                && row.snapshot_hash.is_empty()
+                && row.checkpoint_version.is_empty()
+                && row.tail_batches > 0
+                && row.tail_bytes > 0
+        } else {
+            row.checkpoint_sequence > 0
+                && row.snapshot_bytes > 0
+                && row.snapshot_bytes as usize <= MAX_ITEM_SHARD_BYTES
+                && row.snapshot_hash.len() == 32
+                && !row.checkpoint_version.is_empty()
+                && row.tail_batches >= 0
+                && row.tail_bytes >= 0
+                && (row.tail_batches == 0) == (row.tail_bytes == 0)
+        };
+        let estimated_bytes = usize::try_from(row.snapshot_bytes)
+            .unwrap_or(0)
+            .saturating_add(usize::try_from(row.tail_bytes).unwrap_or(0).saturating_mul(2));
+        if !valid_checkpoint
             || row.snapshot_bytes as usize > MAX_ITEM_SHARD_BYTES
+            || row.tail_bytes as usize > MAX_ITEM_SHARD_BYTES
+            || estimated_bytes > MAX_ITEM_SHARD_BYTES
             || row.records < 0
             || row.records as usize > MAX_ITEM_SHARD_RECORDS
             || row.revision < 1
@@ -369,7 +565,7 @@ impl Store {
         {
             return Err(ItemError::Schema);
         }
-        if candidates.values().map(|c| c.encoded_bytes).sum::<usize>() + row.snapshot_bytes as usize
+        if candidates.values().map(|c| c.encoded_bytes).sum::<usize>() + estimated_bytes
             > MAX_ITEM_CANDIDATE_BYTES
         {
             return Err(ItemError::Capacity);
@@ -383,26 +579,61 @@ impl Store {
         let doc = if let Some(doc) = cached {
             doc
         } else {
-            let bytes = db!(shard::Entity::find_by_id((
-                key.app_id.clone(),
-                key.workspace_id.clone(),
-                id.to_owned()
-            ))
-            .select_only()
-            .column(Snapshot)
-            .into_tuple::<Vec<u8>>()
-            .one(tx))?
-            .ok_or(ItemError::Schema)?;
-            if bytes.len() != row.snapshot_bytes as usize
-                || blake3::hash(&bytes).as_bytes().as_slice() != row.snapshot_hash
-            {
-                return Err(ItemError::Schema);
-            }
             configure_global_budget();
-            let doc = LoroDoc::from_snapshot_bytes(bytes.into())
-                .map_err(|error| crdt::import_error(error, ItemError::Schema))?;
+            let doc = if row.checkpoint_sequence > 0 {
+                let bytes = db!(shard_checkpoint::Entity::find_by_id((
+                    key.app_id.clone(),
+                    key.workspace_id.clone(),
+                    id.to_owned()
+                ))
+                .select_only()
+                .column(shard_checkpoint::Column::Snapshot)
+                .into_tuple::<Vec<u8>>()
+                .one(tx))?
+                .ok_or(ItemError::Schema)?;
+                if bytes.len() != row.snapshot_bytes as usize
+                    || blake3::hash(&bytes).as_bytes().as_slice() != row.snapshot_hash
+                {
+                    return Err(ItemError::Schema);
+                }
+                let expected_vv = VersionVector::decode(&row.checkpoint_version)
+                    .map_err(|_| ItemError::Schema)?;
+                let doc = LoroDoc::from_snapshot_bytes(bytes.into())
+                    .map_err(|error| crdt::import_error(error, ItemError::Schema))?;
+                if doc.state_vv() != expected_vv {
+                    return Err(ItemError::Schema);
+                }
+                doc
+            } else {
+                LoroDoc::new()
+            };
+            if row.tail_batches > 0 {
+                let blobs = load_tail_fragments(
+                    tx,
+                    key,
+                    id,
+                    row.checkpoint_sequence,
+                    row.tail_batches as usize,
+                    row.tail_bytes as usize,
+                )
+                .await?;
+                // Tails are strictly ordered by causal `change_sequence ASC`; replaying one
+                // verified blob at a time before attaching `max_doc_bytes` uses Loro's
+                // linear `direct_import` fast path instead of detached full-doc checkout.
+                for blob in &blobs {
+                    let status = crdt::import(&doc, std::slice::from_ref(blob), ItemError::Schema)?;
+                    if status.pending.is_some() {
+                        return Err(ItemError::Schema);
+                    }
+                }
+                if doc.oplog_vv() != doc.state_vv() {
+                    return Err(ItemError::Schema);
+                }
+            }
             configure_shard(&doc);
-            doc.try_reclaim_to_budget().map_err(crdt::loro_error)?;
+            if doc.memory_stats().total_bytes > MAX_SHARD_DOC_MEMORY_BYTES {
+                doc.try_reclaim_to_budget().map_err(crdt::loro_error)?;
+            }
             // A caller may own an uncommitted outer transaction. Never cache SQL reads here.
             self.item_cache
                 .lock()
@@ -426,8 +657,16 @@ impl Store {
             doc,
             heads: serde_json::from_slice(&row.heads).map_err(|_| ItemError::Schema)?,
             revision: row.revision,
+            initial_records: row.records as usize,
             records: row.records as usize,
-            encoded_bytes: row.snapshot_bytes as usize,
+            checkpoint_sequence: row.checkpoint_sequence,
+            checkpoint_version: row.checkpoint_version,
+            snapshot_bytes: row.snapshot_bytes as usize,
+            snapshot_hash: row.snapshot_hash,
+            tail_batches: row.tail_batches as u32,
+            tail_bytes: row.tail_bytes as usize,
+            had_tail_rows: row.tail_batches > 0,
+            encoded_bytes: estimated_bytes,
             allocation_full: false,
             created_items: BTreeMap::new(),
             created_edges: BTreeMap::new(),

@@ -85,6 +85,7 @@ pub(super) enum Phase {
     IndexTypeInsert,
     IndexPropertyInsert,
     ShardAppendTrial,
+    #[allow(dead_code)]
     ShardTrialSnapshotEncode,
     ShardSnapshotEncode,
     ShardSnapshotPersist,

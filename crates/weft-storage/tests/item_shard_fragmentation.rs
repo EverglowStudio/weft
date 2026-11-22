@@ -128,6 +128,7 @@ async fn shards(db: &impl ConnectionTrait, key: &ItemSpaceKey) -> BTreeMap<Strin
         Alias::new("allocation_owner"),
         Alias::new("records"),
         Alias::new("snapshot_bytes"),
+        Alias::new("tail_bytes"),
         Alias::new("revision"),
         Alias::new("snapshot_hash"),
         Alias::new("heads"),
@@ -138,10 +139,14 @@ async fn shards(db: &impl ConnectionTrait, key: &ItemSpaceKey) -> BTreeMap<Strin
         .into_iter()
         .map(|row| {
             assert_eq!(row.try_get::<String>("", "kind").unwrap(), "items");
+            let snapshot_bytes =
+                usize::try_from(row.try_get::<i32>("", "snapshot_bytes").unwrap()).unwrap();
+            let tail_bytes =
+                usize::try_from(row.try_get::<i32>("", "tail_bytes").unwrap()).unwrap();
             let shard = Shard {
                 owner: row.try_get("", "allocation_owner").unwrap(),
                 records: usize::try_from(row.try_get::<i32>("", "records").unwrap()).unwrap(),
-                bytes: usize::try_from(row.try_get::<i32>("", "snapshot_bytes").unwrap()).unwrap(),
+                bytes: snapshot_bytes + tail_bytes,
                 revision: row.try_get("", "revision").unwrap(),
                 hash: row.try_get("", "snapshot_hash").unwrap(),
                 heads: row.try_get("", "heads").unwrap(),
@@ -283,6 +288,10 @@ async fn pad(store: &Store, key: &ItemSpaceKey, anchor: &Anchor, index: usize) {
 }
 
 async fn fixture(store: &Store, key: &ItemSpaceKey, page: &[ItemMutation]) -> Vec<Anchor> {
+    store.set_item_checkpoint_policy(ItemCheckpointPolicy {
+        max_tail_batches: 1,
+        max_tail_bytes: 1,
+    });
     let name = "anchor-00";
     let first = store
         .item_mutate(key, name, None, &[create(name, LARGE_PAYLOAD)])
@@ -406,6 +415,7 @@ async fn fixture(store: &Store, key: &ItemSpaceKey, page: &[ItemMutation]) -> Ve
         assert!((SHARD_BYTES - 6 * 1024..=SHARD_BYTES - 5 * 1024).contains(&shard.bytes));
     }
     cache_bounds(store);
+    store.set_item_checkpoint_policy(ItemCheckpointPolicy::default());
     anchors
 }
 
@@ -746,6 +756,7 @@ async fn cold_fragmented_shards_admit_a_complete_small_page_and_preserve_atomici
         "the cold allocation must actually restore shard history"
     );
     cache_bounds(&store);
+    store.item_checkpoint(&key).await.unwrap();
     let committed = checkpoint(&store, &key, &anchors).await;
     assert_eq!(committed.anchors, before.anchors);
 

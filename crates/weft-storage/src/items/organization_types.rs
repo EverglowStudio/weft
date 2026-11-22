@@ -18,6 +18,23 @@ pub const MAX_ITEM_DEPENDENCIES: usize = 512;
 pub const MAX_ITEM_POSITION_BYTES: usize = 256;
 pub const MAX_ITEM_TIE_REPAIR: usize = 128;
 pub const MAX_ITEM_RECOVERY_OPERATIONS: u32 = 128;
+pub const DEFAULT_ITEM_CHECKPOINT_TAIL_BATCHES: u32 = 64;
+pub const DEFAULT_ITEM_CHECKPOINT_TAIL_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ItemCheckpointPolicy {
+    pub max_tail_batches: u32,
+    pub max_tail_bytes: usize,
+}
+
+impl Default for ItemCheckpointPolicy {
+    fn default() -> Self {
+        Self {
+            max_tail_batches: DEFAULT_ITEM_CHECKPOINT_TAIL_BATCHES,
+            max_tail_bytes: DEFAULT_ITEM_CHECKPOINT_TAIL_BYTES,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

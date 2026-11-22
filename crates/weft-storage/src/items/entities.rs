@@ -44,10 +44,51 @@ pub(super) mod shard {
         pub allocation_bucket: Option<i32>,
         pub records: i32,
         pub revision: i64,
+        pub checkpoint_sequence: i64,
+        pub checkpoint_version: Vec<u8>,
         pub snapshot_bytes: i32,
         pub snapshot_hash: Vec<u8>,
+        pub tail_batches: i32,
+        pub tail_bytes: i32,
         pub heads: Vec<u8>,
+    }
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub(super) mod shard_checkpoint {
+    use sea_orm::entity::prelude::*;
+    #[derive(Clone, Debug, PartialEq, Eq, sea_orm_macros::DeriveEntityModel)]
+    #[sea_orm(table_name = "weft_item_shard_checkpoint")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub app_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub workspace_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub doc_id: String,
         pub snapshot: Vec<u8>,
+    }
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub(super) mod shard_tail {
+    use sea_orm::entity::prelude::*;
+    #[derive(Clone, Debug, PartialEq, Eq, sea_orm_macros::DeriveEntityModel)]
+    #[sea_orm(table_name = "weft_item_shard_tail")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub app_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub workspace_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub doc_id: String,
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub change_sequence: i64,
+        pub batch_id: String,
     }
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
     pub enum Relation {}

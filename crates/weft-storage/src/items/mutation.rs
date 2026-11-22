@@ -35,6 +35,60 @@ struct Linking<'a> {
     position: Vec<u8>,
 }
 
+fn estimate_json_bytes(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Null | serde_json::Value::Bool(_) => 16,
+        serde_json::Value::Number(_) => 24,
+        serde_json::Value::String(text) => 64usize.saturating_add(text.len().saturating_mul(2)),
+        serde_json::Value::Array(items) => items.iter().fold(128usize, |acc, item| {
+            acc.saturating_add(estimate_json_bytes(item))
+        }),
+        serde_json::Value::Object(entries) => entries.iter().fold(128usize, |acc, (k, v)| {
+            acc.saturating_add(48)
+                .saturating_add(k.len().saturating_mul(2))
+                .saturating_add(estimate_json_bytes(v))
+        }),
+    }
+}
+
+fn estimate_properties_bytes(properties: &ItemProperties) -> usize {
+    properties.iter().fold(0usize, |acc, (key, value)| {
+        acc.saturating_add(48)
+            .saturating_add(key.len().saturating_mul(2))
+            .saturating_add(estimate_json_bytes(value))
+    })
+}
+
+fn estimate_creation_bytes(record: &Creation<'_>) -> usize {
+    let types_bytes = record.types.iter().fold(0usize, |acc, item_type| {
+        acc.saturating_add(48)
+            .saturating_add(item_type.len().saturating_mul(2))
+    });
+    let file_bytes = record.file.map_or(0usize, |file| {
+        128usize
+            .saturating_add(file.hash.len().saturating_mul(2))
+            .saturating_add(file.media_type.len().saturating_mul(2))
+    });
+    512usize
+        .saturating_add(record.title.len().saturating_mul(2))
+        .saturating_add(types_bytes)
+        .saturating_add(estimate_properties_bytes(record.properties))
+        .saturating_add(file_bytes)
+}
+
+fn estimate_linking_bytes(record: &Linking<'_>) -> usize {
+    let types_bytes = record.types.iter().fold(0usize, |acc, edge_type| {
+        acc.saturating_add(48)
+            .saturating_add(edge_type.len().saturating_mul(2))
+    });
+    512usize
+        .saturating_add(record.relation.len().saturating_mul(2))
+        .saturating_add(record.name.len().saturating_mul(2))
+        .saturating_add(record.position.len().saturating_mul(2))
+        .saturating_add(types_bytes)
+        .saturating_add(estimate_properties_bytes(record.properties))
+}
+
 fn entry_bucket(key: &ItemSpaceKey, parent: &str) -> u8 {
     let mut hash = blake3::Hasher::new_derive_key("weft.item.entry-bucket.v4");
     for field in [&key.app_id[..], &key.workspace_id, parent] {
@@ -115,9 +169,11 @@ impl Store {
         mutations: &[ItemMutation],
     ) -> ItemResult<ItemMutationResult> {
         let _timer = Timer::start(Phase::ApplyInTransaction);
-        self.mutate_items(tx, key, command_id, expected_version, mutations)
-            .await
-            .map(|(result, _)| result)
+        let (result, committed) = self
+            .mutate_items(tx, key, command_id, expected_version, mutations)
+            .await?;
+        self.record_pending_tx_dirty(key, &committed);
+        Ok(result)
     }
     async fn mutate_items(
         &self,
@@ -239,8 +295,8 @@ impl Store {
                             id: uuid::Uuid::new_v4().to_string(),
                         });
                     }
-                    // Consecutive creates have no references to each other. Admit
-                    // an encoded prefix, then project it once in this same tx.
+                    let estimates: Vec<usize> =
+                        records.iter().map(estimate_creation_bytes).collect();
                     let (_, accepted) = self
                         .allocate_shard(
                             tx,
@@ -249,7 +305,7 @@ impl Store {
                             &mut candidates,
                             ItemShardKind::Items,
                             None,
-                            (records.len(), |root, count| {
+                            (&estimates, |root, count| {
                                 for record in records.iter().take(count) {
                                     let meta =
                                         crdt::create_entity(root, crdt::node_id(&record.id)?)?;
@@ -486,6 +542,10 @@ impl Store {
                     for (bucket, group) in buckets {
                         let mut pending = &group[..];
                         while !pending.is_empty() {
+                            let estimates: Vec<usize> = pending
+                                .iter()
+                                .map(|record| estimate_linking_bytes(record))
+                                .collect();
                             let (doc_id, accepted) = self
                                 .allocate_shard(
                                     tx,
@@ -494,7 +554,7 @@ impl Store {
                                     &mut candidates,
                                     ItemShardKind::Entries,
                                     Some(bucket),
-                                    (pending.len(), |root, count| {
+                                    (&estimates, |root, count| {
                                         for record in &pending[..count] {
                                             let meta = crdt::create_entity(
                                                 root,
@@ -811,7 +871,15 @@ impl Store {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .observe(&candidates);
-        let committed = persistence::save_candidates(tx, key, candidates, &manifest).await?;
+        let committed = persistence::save_candidates(
+            tx,
+            key,
+            candidates,
+            &manifest,
+            next,
+            self.item_checkpoint_policy(),
+        )
+        .await?;
         let mut bodies = Vec::new();
         for mutation in mutations {
             if let ItemMutation::Create {

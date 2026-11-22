@@ -7,8 +7,8 @@ use weft_storage::{
     sea_orm::{
         ConnectionTrait, Database,
         sea_query::{
-            Alias, ColumnDef, Expr, ExprTrait, Func, Index, Order, PostgresQueryBuilder, Query,
-            Table,
+            Alias, ColumnDef, Cond, Expr, ExprTrait, Func, Index, JoinType, Order,
+            PostgresQueryBuilder, Query, Table,
         },
     },
 };
@@ -19,7 +19,7 @@ const LARGE_SNAPSHOT: usize = 64 * 1024;
 #[test]
 fn postgres_external_alter_renders_only_the_snapshot_storage_clause() {
     let statement = Table::alter()
-        .table(Alias::new("weft_item_shard"))
+        .table(Alias::new("weft_item_shard_checkpoint"))
         .modify_column(
             ColumnDef::new(Alias::new("snapshot"))
                 .extra("ALTER COLUMN \"snapshot\" SET STORAGE EXTERNAL"),
@@ -27,7 +27,7 @@ fn postgres_external_alter_renders_only_the_snapshot_storage_clause() {
         .to_owned();
     assert_eq!(
         statement.to_string(PostgresQueryBuilder),
-        "ALTER TABLE \"weft_item_shard\" ALTER COLUMN \"snapshot\" SET STORAGE EXTERNAL"
+        "ALTER TABLE \"weft_item_shard_checkpoint\" ALTER COLUMN \"snapshot\" SET STORAGE EXTERNAL"
     );
 }
 
@@ -89,13 +89,24 @@ async fn storage(db: &impl ConnectionTrait, table: &str) -> BTreeMap<String, Str
 }
 
 async fn assert_only_snapshot_external(db: &impl ConnectionTrait) {
-    let columns = storage(db, "weft_item_shard").await;
-    assert_eq!(columns["snapshot"], "e");
-    assert_eq!(columns["heads"], "x");
-    assert_eq!(columns["snapshot_hash"], "x");
+    let checkpoint_columns = storage(db, "weft_item_shard_checkpoint").await;
+    assert_eq!(checkpoint_columns["snapshot"], "e");
     assert_eq!(
-        columns.values().filter(|mode| mode.as_str() == "e").count(),
+        checkpoint_columns
+            .values()
+            .filter(|mode| mode.as_str() == "e")
+            .count(),
         1
+    );
+    let shard_columns = storage(db, "weft_item_shard").await;
+    assert_eq!(shard_columns["heads"], "x");
+    assert_eq!(shard_columns["snapshot_hash"], "x");
+    assert_eq!(
+        shard_columns
+            .values()
+            .filter(|mode| mode.as_str() == "e")
+            .count(),
+        0
     );
     assert_eq!(storage(db, "weft_item_fragment_chunk").await["raw"], "x");
     assert_eq!(storage(db, "weft_item_body_state").await["checkpoint"], "x");
@@ -113,26 +124,34 @@ struct StoredSnapshot {
 }
 
 async fn snapshots(db: &impl ConnectionTrait, key: &ItemSpaceKey) -> Vec<StoredSnapshot> {
+    let col = |table: &str, column: &str| Expr::col((Alias::new(table), Alias::new(column)));
     let query = Query::select()
-        .columns([
-            Alias::new("doc_id"),
-            Alias::new("kind"),
-            Alias::new("snapshot"),
-            Alias::new("snapshot_hash"),
-            Alias::new("snapshot_bytes"),
-        ])
+        .column((Alias::new("s"), Alias::new("doc_id")))
+        .column((Alias::new("s"), Alias::new("kind")))
+        .column((Alias::new("c"), Alias::new("snapshot")))
+        .column((Alias::new("s"), Alias::new("snapshot_hash")))
+        .column((Alias::new("s"), Alias::new("snapshot_bytes")))
         .expr_as(
-            Func::cust(Alias::new("pg_column_size")).arg(Expr::col(Alias::new("snapshot"))),
+            Func::cust(Alias::new("pg_column_size")).arg(col("c", "snapshot")),
             Alias::new("stored_size"),
         )
         .expr_as(
-            Func::cust(Alias::new("pg_column_compression")).arg(Expr::col(Alias::new("snapshot"))),
+            Func::cust(Alias::new("pg_column_compression")).arg(col("c", "snapshot")),
             Alias::new("compression"),
         )
-        .from(Alias::new("weft_item_shard"))
-        .and_where(Expr::col(Alias::new("app_id")).eq(key.app_id.clone()))
-        .and_where(Expr::col(Alias::new("workspace_id")).eq(key.workspace_id.clone()))
-        .order_by(Alias::new("doc_id"), Order::Asc)
+        .from_as(Alias::new("weft_item_shard"), Alias::new("s"))
+        .join_as(
+            JoinType::InnerJoin,
+            Alias::new("weft_item_shard_checkpoint"),
+            Alias::new("c"),
+            Cond::all()
+                .add(col("c", "app_id").eq(col("s", "app_id")))
+                .add(col("c", "workspace_id").eq(col("s", "workspace_id")))
+                .add(col("c", "doc_id").eq(col("s", "doc_id"))),
+        )
+        .and_where(col("s", "app_id").eq(key.app_id.clone()))
+        .and_where(col("s", "workspace_id").eq(key.workspace_id.clone()))
+        .order_by((Alias::new("s"), Alias::new("doc_id")), Order::Asc)
         .to_owned();
     db.query_all(&query)
         .await
@@ -287,6 +306,7 @@ async fn postgres_new_snapshots_external_full_bytes_reopen_and_cold_update() {
         assert_eq!(edge.properties, payload("entry", index));
         assert_eq!(edge.name, name);
     }
+    store.item_checkpoint(&key).await.unwrap();
     let before = snapshots(store.connection(), &key).await;
     assert_large_uncompressed(&before);
     store.close().await.unwrap();
@@ -346,6 +366,7 @@ async fn postgres_new_snapshots_external_full_bytes_reopen_and_cold_update() {
             .name,
         "after-reopen"
     );
+    reopened.item_checkpoint(&key).await.unwrap();
     let after = snapshots(reopened.connection(), &key).await;
     assert_large_uncompressed(&after);
     reopened.close().await.unwrap();
@@ -376,17 +397,18 @@ async fn postgres_current_layout_keeps_storage_and_old_layout_is_rejected() {
         .await
         .unwrap()
         .unwrap();
+    store.item_checkpoint(&key).await.unwrap();
     let before = snapshots(store.connection(), &key).await;
     // Model an existing current-version deployment's physical policy without rewriting rows.
     let extended = Table::alter()
-        .table(Alias::new("weft_item_shard"))
+        .table(Alias::new("weft_item_shard_checkpoint"))
         .modify_column(
             ColumnDef::new(Alias::new("snapshot"))
                 .extra("ALTER COLUMN \"snapshot\" SET STORAGE EXTENDED"),
         )
         .to_owned();
     store.connection().execute(&extended).await.unwrap();
-    let existing_modes = storage(store.connection(), "weft_item_shard").await;
+    let existing_modes = storage(store.connection(), "weft_item_shard_checkpoint").await;
     assert_eq!(existing_modes["snapshot"], "x");
     store.close().await.unwrap();
     for migrate in [false, true] {
@@ -395,7 +417,7 @@ async fn postgres_current_layout_keeps_storage_and_old_layout_is_rejected() {
         }
         let reopened = Store::open_existing(&url).await.unwrap();
         assert_eq!(
-            storage(reopened.connection(), "weft_item_shard").await,
+            storage(reopened.connection(), "weft_item_shard_checkpoint").await,
             existing_modes
         );
         assert_eq!(snapshots(reopened.connection(), &key).await, before);
@@ -424,7 +446,10 @@ async fn postgres_current_layout_keeps_storage_and_old_layout_is_rejected() {
             Store::migrate(&url).await,
             Err(StoreError::Schema)
         ));
-        assert_eq!(storage(&db, "weft_item_shard").await, existing_modes);
+        assert_eq!(
+            storage(&db, "weft_item_shard_checkpoint").await,
+            existing_modes
+        );
         assert_eq!(snapshots(&db, &key).await, before);
         let query = Query::select()
             .column(Alias::new("schema_version"))
@@ -462,7 +487,7 @@ async fn postgres_bootstrap_ddl_failure_rolls_back_new_external_table() {
         Err(StoreError::Database(_))
     ));
     assert_eq!(tables(&db).await, ["s18_schema_blocker"]);
-    assert!(storage(&db, "weft_item_shard").await.is_empty());
+    assert!(storage(&db, "weft_item_shard_checkpoint").await.is_empty());
     db.execute(
         &Table::drop()
             .table(Alias::new("s18_schema_blocker"))

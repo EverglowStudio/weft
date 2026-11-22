@@ -12,10 +12,36 @@ use sea_orm::{
     QueryOrder, QuerySelect, Set, sea_query::Cond,
 };
 use serde::Serialize;
-use std::{collections::BTreeSet, io::Write};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Write,
+};
 
 mod recovery_offsets;
 use recovery_offsets::RecoveryOffsets;
+
+#[derive(Default)]
+struct AppliedShards {
+    dirty: BTreeMap<String, (i64, u32)>,
+    latest: Vec<Committed>,
+}
+impl AppliedShards {
+    fn prepare_attempt(&mut self) {
+        self.latest.clear();
+    }
+    fn record(&mut self, values: Vec<Committed>) {
+        if values.is_empty() {
+            return;
+        }
+        for value in &values {
+            self.dirty.insert(
+                value.candidate.id.clone(),
+                (value.candidate.revision, value.candidate.tail_batches),
+            );
+        }
+        self.latest = values;
+    }
+}
 
 pub(super) fn bounded_json<T: Serialize + ?Sized>(value: &T, max: usize) -> ItemResult<Vec<u8>> {
     struct Bounded {
@@ -489,7 +515,15 @@ impl Store {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .observe(&candidates);
-        let committed = persistence::save_candidates(tx, key, candidates, &m).await?;
+        let committed = persistence::save_candidates(
+            tx,
+            key,
+            candidates,
+            &m,
+            next,
+            self.item_checkpoint_policy(),
+        )
+        .await?;
         persistence::applied(tx, row, &mut op, &m).await?;
         Ok(committed)
     }
@@ -499,6 +533,7 @@ impl Store {
         key: &ItemSpaceKey,
         row: &mut super::entities::space::Model,
         limit: u32,
+        applied: &mut AppliedShards,
     ) -> ItemResult<()> {
         let base = persistence::operations(key)
             .select_only()
@@ -525,7 +560,8 @@ impl Store {
             let operations = db!(persistence::operations(key)
                 .filter(operation::Column::BatchId.is_in(batch.iter().cloned()))
                 .all(tx))?;
-            self.recovery_batch(tx, key, row, batch, operations).await?;
+            self.recovery_batch(tx, key, row, batch, operations, applied)
+                .await?;
         }
         Ok(())
     }
@@ -536,6 +572,7 @@ impl Store {
         row: &mut super::entities::space::Model,
         batch: &[String],
         mut operations: Vec<operation::Model>,
+        applied: &mut AppliedShards,
     ) -> ItemResult<()> {
         let mut prefetched = RecoveryOffsets::new(batch, &operations);
         // Keep the selected order, including wrap. Each attempt reads current
@@ -545,6 +582,8 @@ impl Store {
                 .iter()
                 .position(|op| &op.batch_id == id)
                 .ok_or(ItemError::Schema)?;
+            // No candidate survives the next attempt. SQL is the recovery checkpoint.
+            applied.prepare_attempt();
             let values = self
                 .attempt_item_operation(
                     tx,
@@ -554,8 +593,7 @@ impl Store {
                     Some(&mut prefetched),
                 )
                 .await?;
-            // No candidate survives the next attempt. SQL is the recovery checkpoint.
-            drop(values);
+            applied.record(values);
             row.recover_after = id.clone();
         }
         Ok(())
@@ -568,14 +606,16 @@ impl Store {
         let tx = persistence::begin(self).await?;
         let result = async {
             let mut row = persistence::lock_space(&tx, key).await?;
+            let mut applied = AppliedShards::default();
             if row.pending > 0 {
-                self.recovery_round(&tx, key, &mut row, limit).await?;
+                self.recovery_round(&tx, key, &mut row, limit, &mut applied)
+                    .await?;
                 persistence::save(&tx, &row).await?;
             }
-            Ok((persistence::state(&row)?, vec![]))
+            Ok((persistence::state(&row)?, applied.latest, applied.dirty))
         }
         .await;
-        self.finish_items(key, tx, result, false).await
+        self.finish_items_with_dirty(key, tx, result).await
     }
     pub async fn item_receive_manifest(
         &self,
@@ -586,14 +626,23 @@ impl Store {
         let tx = persistence::begin(self).await?;
         let result = async {
             let mut row = persistence::lock_space(&tx, key).await?;
+            let mut applied = AppliedShards::default();
             let (op, duplicate) = stage_manifest(&tx, key, &mut row, m).await?;
             let committed = self
                 .attempt_item_operation(&tx, key, &mut row, op, None)
                 .await?;
-            drop(committed);
+            applied.record(committed);
             // One targeted attempt plus a bounded fair pass, independent of journal order.
-            self.recovery_round(&tx, key, &mut row, MAX_ITEM_RECOVERY_OPERATIONS)
+            if row.pending > 0 {
+                self.recovery_round(
+                    &tx,
+                    key,
+                    &mut row,
+                    MAX_ITEM_RECOVERY_OPERATIONS,
+                    &mut applied,
+                )
                 .await?;
+            }
             persistence::save(&tx, &row).await?;
             let op = db!(persistence::operations(key)
                 .filter(operation::Column::BatchId.eq(&m.batch_id))
@@ -604,11 +653,12 @@ impl Store {
                     state: persistence::state(&row)?,
                     receipts: vec![persistence::receipt(&op, duplicate)],
                 },
-                vec![],
+                applied.latest,
+                applied.dirty,
             ))
         }
         .await;
-        self.finish_items(key, tx, result, false).await
+        self.finish_items_with_dirty(key, tx, result).await
     }
     pub async fn item_receive_fragment(
         &self,
@@ -620,13 +670,22 @@ impl Store {
         let tx = persistence::begin(self).await?;
         let result = async {
             let mut row = persistence::lock_space(&tx, key).await?;
+            let mut applied = AppliedShards::default();
             let (op, duplicate) = put_chunk(&tx, key, &mut row, c).await?;
             let committed = self
                 .attempt_item_operation(&tx, key, &mut row, op, None)
                 .await?;
-            drop(committed);
-            self.recovery_round(&tx, key, &mut row, MAX_ITEM_RECOVERY_OPERATIONS)
+            applied.record(committed);
+            if row.pending > 0 {
+                self.recovery_round(
+                    &tx,
+                    key,
+                    &mut row,
+                    MAX_ITEM_RECOVERY_OPERATIONS,
+                    &mut applied,
+                )
                 .await?;
+            }
             persistence::save(&tx, &row).await?;
             let op = db!(persistence::operations(key)
                 .filter(operation::Column::BatchId.eq(&c.batch_id))
@@ -646,11 +705,12 @@ impl Store {
                     duplicate,
                     operation,
                 },
-                vec![],
+                applied.latest,
+                applied.dirty,
             ))
         }
         .await;
-        self.finish_items(key, tx, result, false).await
+        self.finish_items_with_dirty(key, tx, result).await
     }
     pub async fn item_manifest(
         &self,

@@ -5,6 +5,8 @@ const SPACE: &str = "weft_item_space";
 const ITEM: &str = "weft_item";
 const EDGE: &str = "weft_item_edge";
 const SHARD: &str = "weft_item_shard";
+const SHARD_CHECKPOINT: &str = "weft_item_shard_checkpoint";
+const SHARD_TAIL: &str = "weft_item_shard_tail";
 const OPERATION: &str = "weft_item_operation";
 const BODY: &str = "weft_item_body_state";
 const LOCAL: &str = "weft_item_local_file";
@@ -72,6 +74,47 @@ async fn references(connection: &impl ConnectionTrait) -> Result<(), StoreError>
     for table in [SHARD, OPERATION] {
         reject(connection, table, missing(SPACE, SPACE_KEY, &[])).await?;
     }
+    reject(
+        connection,
+        SHARD_CHECKPOINT,
+        missing(SHARD, SPACE_KEY, &[("doc_id", "doc_id")]),
+    )
+    .await?;
+    reject(
+        connection,
+        SHARD,
+        col("r", "checkpoint_sequence")
+            .gt(0)
+            .and(missing(SHARD_CHECKPOINT, SPACE_KEY, &[("doc_id", "doc_id")])),
+    )
+    .await?;
+    reject(
+        connection,
+        SHARD_TAIL,
+        missing(SHARD, SPACE_KEY, &[("doc_id", "doc_id")]),
+    )
+    .await?;
+    reject(
+        connection,
+        SHARD_TAIL,
+        Expr::exists(
+            exists(OPERATION, SPACE_KEY, &[("batch_id", "batch_id")])
+                .and_where(col("p", "applied").eq(true))
+                .to_owned(),
+        )
+        .not(),
+    )
+    .await?;
+    reject(
+        connection,
+        SHARD,
+        col("r", "tail_batches").eq(0).and(Expr::exists(exists(
+            SHARD_TAIL,
+            SPACE_KEY,
+            &[("doc_id", "doc_id")],
+        ))),
+    )
+    .await?;
     for table in [ITEM, EDGE] {
         reject(
             connection,

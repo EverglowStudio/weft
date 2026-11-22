@@ -32,6 +32,8 @@ async fn assert_platform_tables_only(store: &Store) {
         "weft_item_path",
         "weft_item_operation",
         "weft_item_shard",
+        "weft_item_shard_checkpoint",
+        "weft_item_shard_tail",
         "weft_item_fragment_chunk",
         "weft_item_body_clock",
         "weft_item",

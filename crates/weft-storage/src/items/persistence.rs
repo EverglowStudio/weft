@@ -2,16 +2,18 @@ use super::{
     apply_timing::{RebuildPhase, RebuildTimer, timed},
     cache::{Candidate, Candidates},
     crdt,
-    entities::{operation, shard, space},
+    entities::{operation, shard, shard_checkpoint, shard_tail, space},
     *,
 };
 use crate::{Store, repository::db};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait,
     IntoActiveModel, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
-    sea_query::OnConflict,
+    sea_query::{Expr, ExprTrait, OnConflict},
 };
 use std::collections::BTreeMap;
+
+const CHECKPOINT_SAFETY_MARGIN_BYTES: usize = 64 * 1024;
 
 pub(super) fn key_of(row: &space::Model) -> ItemSpaceKey {
     ItemSpaceKey {
@@ -165,13 +167,14 @@ pub(super) fn manifest(row: &operation::Model) -> ItemResult<ItemManifest> {
 }
 pub(super) struct Committed {
     pub candidate: Candidate,
-    pub snapshot: Vec<u8>,
 }
 pub(super) async fn save_candidates(
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,
     candidates: Candidates,
     manifest: &ItemManifest,
+    change_sequence: i64,
+    policy: ItemCheckpointPolicy,
 ) -> ItemResult<Vec<Committed>> {
     let created_items: std::collections::BTreeMap<_, _> = candidates
         .values()
@@ -201,61 +204,207 @@ pub(super) async fn save_candidates(
             return Err(ItemError::InvalidBatch);
         }
     }
+    let part_bytes: BTreeMap<&str, usize> = manifest
+        .parts
+        .iter()
+        .map(|part| (part.doc_id.as_str(), part.bytes as usize))
+        .collect();
     let mut result = Vec::new();
     let mut total = 0usize;
     for (_, mut candidate) in candidates {
-        let bytes = candidate.snapshot()?;
-        total += bytes.len();
-        if total > MAX_ITEM_CANDIDATE_BYTES {
-            return Err(ItemError::Capacity);
-        }
+        let update_bytes = *part_bytes
+            .get(candidate.id.as_str())
+            .ok_or(ItemError::Schema)?;
+        let next_tail_batches = candidate
+            .tail_batches
+            .checked_add(1)
+            .ok_or(ItemError::Capacity)?;
+        let next_tail_bytes = candidate
+            .tail_bytes
+            .checked_add(update_bytes)
+            .ok_or(ItemError::Capacity)?;
+        let became_full = (candidate.records >= candidate.kind.record_limit()
+            && (candidate.initial_records < candidate.kind.record_limit()
+                || candidate.checkpoint_sequence == 0))
+            || candidate.allocation_full;
+        let should_checkpoint = next_tail_batches >= policy.max_tail_batches
+            || next_tail_bytes >= policy.max_tail_bytes
+            || became_full
+            || candidate
+                .snapshot_bytes
+                .saturating_add(next_tail_bytes.saturating_mul(2))
+                .saturating_add(CHECKPOINT_SAFETY_MARGIN_BYTES)
+                > MAX_ITEM_SHARD_BYTES;
+
         candidate.advance_heads(manifest);
         candidate.revision = candidate
             .revision
             .checked_add(1)
             .ok_or(ItemError::Capacity)?;
-        candidate.encoded_bytes = bytes.len();
-        let model = shard::Model {
-            app_id: key.app_id.clone(),
-            workspace_id: key.workspace_id.clone(),
-            doc_id: candidate.id.clone(),
-            kind: candidate.kind.name().into(),
-            allocation_owner: candidate.owner.to_string(),
-            allocation_bucket: candidate.kind.bucket_for_id(&candidate.id)?,
-            records: candidate.records as i32,
-            revision: candidate.revision,
-            snapshot_bytes: bytes.len() as i32,
-            snapshot_hash: blake3::hash(&bytes).as_bytes().to_vec(),
-            heads: serde_json::to_vec(&candidate.heads).map_err(|_| ItemError::Crdt)?,
-            snapshot: bytes.clone(),
-        };
-        timed!(
-            ShardSnapshotPersist,
-            db!(shard::Entity::insert(model.into_active_model())
-                .on_conflict(
-                    OnConflict::columns([
-                        shard::Column::AppId,
-                        shard::Column::WorkspaceId,
-                        shard::Column::DocId
-                    ])
-                    .update_columns([
-                        shard::Column::Records,
-                        shard::Column::Revision,
-                        shard::Column::SnapshotBytes,
-                        shard::Column::SnapshotHash,
-                        shard::Column::Heads,
-                        shard::Column::Snapshot
-                    ])
-                    .to_owned()
-                )
-                .exec_without_returning(tx))
-        )?;
-        result.push(Committed {
-            candidate,
-            snapshot: bytes,
-        });
+        if should_checkpoint {
+            let bytes = candidate.snapshot()?;
+            total += bytes.len();
+            if total > MAX_ITEM_CANDIDATE_BYTES {
+                return Err(ItemError::Capacity);
+            }
+            let snapshot_hash = blake3::hash(&bytes).as_bytes().to_vec();
+            let checkpoint_version = candidate.doc.state_vv().encode();
+            candidate.checkpoint_sequence = change_sequence;
+            candidate.checkpoint_version = checkpoint_version;
+            candidate.snapshot_bytes = bytes.len();
+            candidate.snapshot_hash = snapshot_hash;
+            candidate.tail_batches = 0;
+            candidate.tail_bytes = 0;
+            candidate.encoded_bytes = bytes.len();
+            let checkpoint_model = shard_checkpoint::Model {
+                app_id: key.app_id.clone(),
+                workspace_id: key.workspace_id.clone(),
+                doc_id: candidate.id.clone(),
+                snapshot: bytes,
+            };
+            let model = shard::Model {
+                app_id: key.app_id.clone(),
+                workspace_id: key.workspace_id.clone(),
+                doc_id: candidate.id.clone(),
+                kind: candidate.kind.name().into(),
+                allocation_owner: candidate.owner.to_string(),
+                allocation_bucket: candidate.kind.bucket_for_id(&candidate.id)?,
+                records: candidate.records as i32,
+                revision: candidate.revision,
+                checkpoint_sequence: candidate.checkpoint_sequence,
+                checkpoint_version: candidate.checkpoint_version.clone(),
+                snapshot_bytes: candidate.snapshot_bytes as i32,
+                snapshot_hash: candidate.snapshot_hash.clone(),
+                tail_batches: 0,
+                tail_bytes: 0,
+                heads: serde_json::to_vec(&candidate.heads).map_err(|_| ItemError::Crdt)?,
+            };
+            timed!(
+                ShardSnapshotPersist,
+                persist_checkpoint_rows(tx, key, &candidate.id, candidate.had_tail_rows, checkpoint_model, model)
+                    .await
+            )?;
+            candidate.had_tail_rows = false;
+        } else {
+            let estimated = candidate
+                .snapshot_bytes
+                .saturating_add(next_tail_bytes.saturating_mul(2));
+            total += estimated;
+            if total > MAX_ITEM_CANDIDATE_BYTES {
+                return Err(ItemError::Capacity);
+            }
+            candidate.tail_batches = next_tail_batches;
+            candidate.tail_bytes = next_tail_bytes;
+            candidate.encoded_bytes = estimated;
+            let tail_model = shard_tail::Model {
+                app_id: key.app_id.clone(),
+                workspace_id: key.workspace_id.clone(),
+                doc_id: candidate.id.clone(),
+                change_sequence,
+                batch_id: manifest.batch_id.clone(),
+            };
+            let model = shard::Model {
+                app_id: key.app_id.clone(),
+                workspace_id: key.workspace_id.clone(),
+                doc_id: candidate.id.clone(),
+                kind: candidate.kind.name().into(),
+                allocation_owner: candidate.owner.to_string(),
+                allocation_bucket: candidate.kind.bucket_for_id(&candidate.id)?,
+                records: candidate.records as i32,
+                revision: candidate.revision,
+                checkpoint_sequence: candidate.checkpoint_sequence,
+                checkpoint_version: candidate.checkpoint_version.clone(),
+                snapshot_bytes: candidate.snapshot_bytes as i32,
+                snapshot_hash: candidate.snapshot_hash.clone(),
+                tail_batches: candidate.tail_batches as i32,
+                tail_bytes: candidate.tail_bytes as i32,
+                heads: serde_json::to_vec(&candidate.heads).map_err(|_| ItemError::Crdt)?,
+            };
+            timed!(
+                ShardSnapshotPersist,
+                persist_tail_rows(tx, tail_model, model).await
+            )?;
+            candidate.had_tail_rows = true;
+        }
+        result.push(Committed { candidate });
     }
     Ok(result)
+}
+
+async fn persist_checkpoint_rows(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+    doc_id: &str,
+    had_tail_rows: bool,
+    checkpoint_model: shard_checkpoint::Model,
+    model: shard::Model,
+) -> ItemResult<()> {
+    db!(shard_checkpoint::Entity::insert(checkpoint_model.into_active_model())
+        .on_conflict(
+            OnConflict::columns([
+                shard_checkpoint::Column::AppId,
+                shard_checkpoint::Column::WorkspaceId,
+                shard_checkpoint::Column::DocId
+            ])
+            .update_column(shard_checkpoint::Column::Snapshot)
+            .to_owned()
+        )
+        .exec_without_returning(tx))?;
+    if had_tail_rows {
+        db!(shard_tail::Entity::delete_many()
+            .filter(shard_tail::Column::AppId.eq(&key.app_id))
+            .filter(shard_tail::Column::WorkspaceId.eq(&key.workspace_id))
+            .filter(shard_tail::Column::DocId.eq(doc_id))
+            .exec(tx))?;
+    }
+    db!(shard::Entity::insert(model.into_active_model())
+        .on_conflict(
+            OnConflict::columns([
+                shard::Column::AppId,
+                shard::Column::WorkspaceId,
+                shard::Column::DocId
+            ])
+            .update_columns([
+                shard::Column::Records,
+                shard::Column::Revision,
+                shard::Column::CheckpointSequence,
+                shard::Column::CheckpointVersion,
+                shard::Column::SnapshotBytes,
+                shard::Column::SnapshotHash,
+                shard::Column::TailBatches,
+                shard::Column::TailBytes,
+                shard::Column::Heads,
+            ])
+            .to_owned()
+        )
+        .exec_without_returning(tx))?;
+    Ok(())
+}
+
+async fn persist_tail_rows(
+    tx: &DatabaseTransaction,
+    tail_model: shard_tail::Model,
+    model: shard::Model,
+) -> ItemResult<()> {
+    db!(shard_tail::Entity::insert(tail_model.into_active_model()).exec_without_returning(tx))?;
+    db!(shard::Entity::insert(model.into_active_model())
+        .on_conflict(
+            OnConflict::columns([
+                shard::Column::AppId,
+                shard::Column::WorkspaceId,
+                shard::Column::DocId
+            ])
+            .update_columns([
+                shard::Column::Records,
+                shard::Column::Revision,
+                shard::Column::TailBatches,
+                shard::Column::TailBytes,
+                shard::Column::Heads,
+            ])
+            .to_owned()
+        )
+        .exec_without_returning(tx))?;
+    Ok(())
 }
 pub(super) async fn applied(
     tx: &DatabaseTransaction,
@@ -292,7 +441,10 @@ pub(super) async fn applied(
 impl Store {
     pub(super) fn publish_items(&self, key: &ItemSpaceKey, values: Vec<Committed>) {
         let mut cache = self.item_cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache.candidate_bytes(values.len(), values.iter().map(|v| v.snapshot.len()).sum());
+        cache.candidate_bytes(
+            values.len(),
+            values.iter().map(|v| v.candidate.encoded_bytes).sum(),
+        );
         for value in values {
             cache.projected(
                 value.candidate.projected_items,
@@ -302,9 +454,211 @@ impl Store {
                 key.clone(),
                 value.candidate.id,
                 value.candidate.revision,
-                &value.snapshot,
+                value.candidate.checkpoint_sequence,
+                value.candidate.tail_batches as i32,
+                value.candidate.tail_bytes as i32,
+                value.candidate.snapshot_hash,
+                value.candidate.encoded_bytes,
                 value.candidate.doc,
             );
+        }
+    }
+    pub(super) fn record_pending_tx_dirty(&self, key: &ItemSpaceKey, values: &[Committed]) {
+        if values.is_empty() {
+            return;
+        }
+        let mut cache = self.item_cache.lock().unwrap_or_else(|e| e.into_inner());
+        for value in values {
+            let dirty_key = (key.clone(), value.candidate.id.clone());
+            if value.candidate.tail_batches > 0 {
+                cache
+                    .pending_tx_dirty
+                    .insert(dirty_key, value.candidate.revision);
+            } else {
+                cache.dirty_shards.remove(&dirty_key);
+                cache.pending_tx_dirty.remove(&dirty_key);
+            }
+        }
+    }
+    pub(super) fn record_committed_dirty(
+        &self,
+        key: &ItemSpaceKey,
+        updates: BTreeMap<String, (i64, u32)>,
+    ) {
+        if updates.is_empty() {
+            return;
+        }
+        let mut cache = self.item_cache.lock().unwrap_or_else(|e| e.into_inner());
+        for (doc_id, (revision, tail_batches)) in updates {
+            let dirty_key = (key.clone(), doc_id);
+            if tail_batches > 0 {
+                cache.dirty_shards.insert(dirty_key, revision);
+            } else {
+                cache.dirty_shards.remove(&dirty_key);
+                cache.pending_tx_dirty.remove(&dirty_key);
+            }
+        }
+    }
+    pub async fn item_checkpoint(&self, key: &ItemSpaceKey) -> ItemResult<u64> {
+        crdt::validate_key(key)?;
+        self.checkpoint_item_shards_subset(key, None, true).await
+    }
+    pub(crate) async fn flush_dirty_item_checkpoints(&self) -> Result<(), crate::StoreError> {
+        let (dirty, pending) = {
+            let mut cache = self.item_cache.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                std::mem::take(&mut cache.dirty_shards),
+                std::mem::take(&mut cache.pending_tx_dirty),
+            )
+        };
+        if dirty.is_empty() && pending.is_empty() {
+            return Ok(());
+        }
+        let mut by_space: BTreeMap<ItemSpaceKey, BTreeMap<String, (bool, i64)>> = BTreeMap::new();
+        for ((key, doc_id), rev) in pending {
+            by_space
+                .entry(key)
+                .or_default()
+                .insert(doc_id, (true, rev));
+        }
+        for ((key, doc_id), rev) in dirty {
+            by_space
+                .entry(key)
+                .or_default()
+                .insert(doc_id, (false, rev));
+        }
+        for (key, targets) in by_space {
+            self.checkpoint_item_shards_subset(&key, Some(&targets), false)
+                .await
+                .map_err(|error| match error {
+                    ItemError::Database(error) => crate::StoreError::Database(error),
+                    _ => crate::StoreError::Schema,
+                })?;
+        }
+        Ok(())
+    }
+    async fn checkpoint_item_shards_subset(
+        &self,
+        key: &ItemSpaceKey,
+        targets: Option<&BTreeMap<String, (bool, i64)>>,
+        repopulate_cache: bool,
+    ) -> ItemResult<u64> {
+        let tx = begin(self).await?;
+        let result = async {
+            let pk = (key.app_id.clone(), key.workspace_id.clone());
+            let space_query = space::Entity::find_by_id(pk);
+            let space_query = if tx.get_database_backend() == DbBackend::Postgres {
+                space_query.lock_exclusive()
+            } else {
+                space_query
+            };
+            let Some(space_row) = db!(space_query.one(&tx))? else {
+                return Ok((0u64, Vec::new()));
+            };
+            state(&space_row)?;
+            let peer: u64 = space_row.peer_id.parse().map_err(|_| ItemError::Schema)?;
+            let mut query = shards(key)
+                .select_only()
+                .columns([shard::Column::DocId, shard::Column::Revision])
+                .filter(shard::Column::TailBatches.gt(0))
+                .order_by_asc(shard::Column::DocId);
+            if let Some(target_map) = targets {
+                let ids: Vec<String> = target_map.keys().cloned().collect();
+                if ids.is_empty() {
+                    return Ok((0u64, Vec::new()));
+                }
+                query = query.filter(shard::Column::DocId.is_in(ids));
+            }
+            let rows = db!(query.into_tuple::<(String, i64)>().all(&tx))?;
+            let mut doc_ids = Vec::with_capacity(rows.len());
+            for (doc_id, revision) in rows {
+                if let Some(target_map) = targets
+                    && let Some(&(pending_only, min_revision)) = target_map.get(&doc_id)
+                    && pending_only
+                    && revision < min_revision
+                {
+                    continue;
+                }
+                doc_ids.push(doc_id);
+            }
+            if doc_ids.is_empty() {
+                return Ok((0u64, Vec::new()));
+            }
+            let mut published = Vec::new();
+            let mut checkpointed = 0u64;
+            for doc_id in doc_ids {
+                let mut loaded = Candidates::new();
+                self.load_shard(&tx, key, peer, &mut loaded, &doc_id).await?;
+                let mut candidate = loaded.remove(&doc_id).ok_or(ItemError::Schema)?;
+                let bytes = candidate.snapshot()?;
+                let snapshot_hash = blake3::hash(&bytes).as_bytes().to_vec();
+                let checkpoint_version = candidate.doc.state_vv().encode();
+                candidate.checkpoint_sequence = space_row.change_head;
+                candidate.checkpoint_version = checkpoint_version;
+                candidate.snapshot_bytes = bytes.len();
+                candidate.snapshot_hash = snapshot_hash;
+                candidate.tail_batches = 0;
+                candidate.tail_bytes = 0;
+                candidate.encoded_bytes = bytes.len();
+                let checkpoint_model = shard_checkpoint::Model {
+                    app_id: key.app_id.clone(),
+                    workspace_id: key.workspace_id.clone(),
+                    doc_id: candidate.id.clone(),
+                    snapshot: bytes,
+                };
+                let model = shard::Model {
+                    app_id: key.app_id.clone(),
+                    workspace_id: key.workspace_id.clone(),
+                    doc_id: candidate.id.clone(),
+                    kind: candidate.kind.name().into(),
+                    allocation_owner: candidate.owner.to_string(),
+                    allocation_bucket: candidate.kind.bucket_for_id(&candidate.id)?,
+                    records: candidate.records as i32,
+                    revision: candidate.revision,
+                    checkpoint_sequence: candidate.checkpoint_sequence,
+                    checkpoint_version: candidate.checkpoint_version.clone(),
+                    snapshot_bytes: candidate.snapshot_bytes as i32,
+                    snapshot_hash: candidate.snapshot_hash.clone(),
+                    tail_batches: 0,
+                    tail_bytes: 0,
+                    heads: serde_json::to_vec(&candidate.heads).map_err(|_| ItemError::Crdt)?,
+                };
+                timed!(
+                    ShardSnapshotPersist,
+                    persist_checkpoint_rows(&tx, key, &candidate.id, true, checkpoint_model, model)
+                        .await
+                )?;
+                candidate.had_tail_rows = false;
+                checkpointed += 1;
+                if repopulate_cache {
+                    if published.len() >= MAX_ITEM_CACHE_DOCS {
+                        published.remove(0);
+                    }
+                    published.push(Committed { candidate });
+                }
+            }
+            Ok((checkpointed, published))
+        }
+        .await;
+        match result {
+            Ok((0, _)) => {
+                db!(tx.rollback())?;
+                Ok(0)
+            }
+            Ok((count, committed)) => {
+                db!(tx.commit())?;
+                if repopulate_cache {
+                    self.publish_items(key, committed);
+                    let mut cache = self.item_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    cache.dirty_shards.retain(|(k, _), _| k != key);
+                    cache.pending_tx_dirty.retain(|(k, _), _| k != key);
+                }
+                Ok(count)
+            }
+            Err(error) => {
+                db!(tx.rollback())?;
+                Err(error)
+            }
         }
     }
     pub(super) async fn finish_items<T>(
@@ -328,6 +682,25 @@ impl Store {
             }
         }
     }
+    pub(super) async fn finish_items_with_dirty<T>(
+        &self,
+        key: &ItemSpaceKey,
+        tx: DatabaseTransaction,
+        result: ItemResult<(T, Vec<Committed>, BTreeMap<String, (i64, u32)>)>,
+    ) -> ItemResult<T> {
+        match result {
+            Ok((value, candidates, dirty)) => {
+                timed!(TransactionCommit, db!(tx.commit()))?;
+                self.publish_items(key, candidates);
+                self.record_committed_dirty(key, dirty);
+                Ok(value)
+            }
+            Err(e) => {
+                timed!(TransactionRollback, db!(tx.rollback()))?;
+                Err(e)
+            }
+        }
+    }
     pub async fn item_state(&self, key: &ItemSpaceKey) -> ItemResult<ItemSpaceState> {
         self.item_recover(key, MAX_ITEM_RECOVERY_OPERATIONS).await
     }
@@ -339,9 +712,9 @@ impl Store {
         candidates: &mut Candidates,
         kind: ItemShardKind,
         bucket: Option<u8>,
-        append: (usize, impl Fn(&loro::LoroMap, usize) -> ItemResult<()>),
+        append: (&[usize], impl Fn(&loro::LoroMap, usize) -> ItemResult<()>),
     ) -> ItemResult<(String, usize)> {
-        let (count, write) = append;
+        let (estimates, write) = append;
         let prefix = bucket.map(|b| format!("{b:02x}"));
         let excluded = candidates.keys().cloned().collect::<Vec<_>>();
         for candidate in candidates.values_mut().filter(|c| {
@@ -350,7 +723,7 @@ impl Store {
                 && c.records < kind.record_limit()
                 && prefix.as_ref().is_none_or(|p| c.id.starts_with(p))
         }) {
-            let accepted = candidate.append(count, &write)?;
+            let accepted = candidate.append_with_estimates(estimates, &write)?;
             if accepted > 0 {
                 return Ok((candidate.id.clone(), accepted));
             }
@@ -365,7 +738,7 @@ impl Store {
                 .filter(Kind.eq(kind.name()))
                 .filter(AllocationOwner.eq(peer.to_string()))
                 .filter(Records.lt(kind.record_limit() as i32))
-                .order_by_asc(SnapshotBytes);
+                .order_by_asc(Expr::col(SnapshotBytes).add(Expr::col(TailBytes)));
             if let Some(bucket) = bucket {
                 query = query.filter(AllocationBucket.eq(i32::from(bucket)));
             }
@@ -377,7 +750,7 @@ impl Store {
                 let accepted = candidates
                     .get_mut(&id)
                     .ok_or(ItemError::Schema)?
-                    .append(count, &write)?;
+                    .append_with_estimates(estimates, &write)?;
                 if accepted > 0 {
                     return Ok((id, accepted));
                 }
@@ -398,7 +771,7 @@ impl Store {
         let accepted = candidates
             .get_mut(&id)
             .ok_or(ItemError::Schema)?
-            .append(count, &write)?;
+            .append_with_estimates(estimates, &write)?;
         if accepted == 0 {
             return Err(ItemError::Capacity);
         }

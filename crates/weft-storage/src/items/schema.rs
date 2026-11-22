@@ -9,7 +9,7 @@ use sea_orm::{
     },
 };
 
-pub(super) const SCHEMA_VERSION: i32 = 14;
+pub(super) const SCHEMA_VERSION: i32 = 15;
 
 pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
     let mut tables = Query::select();
@@ -59,6 +59,8 @@ pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
     for table in [
         schema.create_table_from_entity(space::Entity),
         schema.create_table_from_entity(shard::Entity),
+        schema.create_table_from_entity(shard_checkpoint::Entity),
+        schema.create_table_from_entity(shard_tail::Entity),
         schema.create_table_from_entity(operation::Entity),
         schema.create_table_from_entity(chunk::Entity),
         item_table,
@@ -73,9 +75,9 @@ pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
     if tx.get_database_backend() == DbBackend::Postgres {
         // New tables only: retain out-of-line TOAST storage without compression.
         let external = Table::alter()
-            .table(shard::Entity)
+            .table(shard_checkpoint::Entity)
             .modify_column(
-                ColumnDef::new(shard::Column::Snapshot)
+                ColumnDef::new(shard_checkpoint::Column::Snapshot)
                     .extra("ALTER COLUMN \"snapshot\" SET STORAGE EXTERNAL"),
             )
             .to_owned();
@@ -348,6 +350,8 @@ pub async fn validate_schema(conn: &impl ConnectionTrait) -> ItemResult<()> {
     check!(
         space,
         shard,
+        shard_checkpoint,
+        shard_tail,
         operation,
         chunk,
         item,

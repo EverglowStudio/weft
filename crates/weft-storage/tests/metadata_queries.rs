@@ -1248,9 +1248,10 @@ async fn dto_only_contract(store: &Store) {
     ));
     let before = store.item_query(&key, &filter, "", 1).await.unwrap();
     // Invalid arbitrary properties/checkpoint payloads expose accidental broad reads.
+    store.item_checkpoint(&key).await.unwrap();
     for (table, column, value) in [
         ("weft_item", "properties", Expr::val("not-json")),
-        ("weft_item_shard", "snapshot", Expr::val(vec![0_u8])),
+        ("weft_item_shard_checkpoint", "snapshot", Expr::val(vec![0_u8])),
     ] {
         let update = Query::update()
             .table(Alias::new(table))

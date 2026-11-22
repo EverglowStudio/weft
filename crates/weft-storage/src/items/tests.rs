@@ -70,7 +70,11 @@ fn cache_eviction_obeys_document_and_encoded_byte_budgets() {
             key.clone(),
             uuid::Uuid::new_v4().to_string(),
             1,
-            &bytes,
+            1,
+            0,
+            0,
+            blake3::hash(&bytes).as_bytes().to_vec(),
+            bytes.len(),
             doc,
         );
     }

@@ -6,7 +6,7 @@ use weft_storage::{
     items::*,
     sea_orm::{
         ConnectionTrait,
-        sea_query::{Alias, Expr, ExprTrait, Order, Query},
+        sea_query::{Alias, Cond, Expr, ExprTrait, JoinType, Order, Query},
     },
 };
 
@@ -71,19 +71,27 @@ struct ShardSnapshot {
 }
 
 async fn snapshots(store: &Store, key: &ItemSpaceKey, expected_items: usize) -> Vec<ShardSnapshot> {
+    let col = |table: &str, column: &str| Expr::col((Alias::new(table), Alias::new(column)));
     let query = Query::select()
-        .columns([
-            Alias::new("doc_id"),
-            Alias::new("kind"),
-            Alias::new("records"),
-            Alias::new("snapshot_bytes"),
-            Alias::new("snapshot_hash"),
-            Alias::new("snapshot"),
-        ])
-        .from(Alias::new("weft_item_shard"))
-        .and_where(Expr::col(Alias::new("app_id")).eq(key.app_id.clone()))
-        .and_where(Expr::col(Alias::new("workspace_id")).eq(key.workspace_id.clone()))
-        .order_by(Alias::new("doc_id"), Order::Asc)
+        .column((Alias::new("s"), Alias::new("doc_id")))
+        .column((Alias::new("s"), Alias::new("kind")))
+        .column((Alias::new("s"), Alias::new("records")))
+        .column((Alias::new("s"), Alias::new("snapshot_bytes")))
+        .column((Alias::new("s"), Alias::new("snapshot_hash")))
+        .column((Alias::new("c"), Alias::new("snapshot")))
+        .from_as(Alias::new("weft_item_shard"), Alias::new("s"))
+        .join_as(
+            JoinType::InnerJoin,
+            Alias::new("weft_item_shard_checkpoint"),
+            Alias::new("c"),
+            Cond::all()
+                .add(col("c", "app_id").eq(col("s", "app_id")))
+                .add(col("c", "workspace_id").eq(col("s", "workspace_id")))
+                .add(col("c", "doc_id").eq(col("s", "doc_id"))),
+        )
+        .and_where(col("s", "app_id").eq(key.app_id.clone()))
+        .and_where(col("s", "workspace_id").eq(key.workspace_id.clone()))
+        .order_by((Alias::new("s"), Alias::new("doc_id")), Order::Asc)
         .to_owned();
     let shards: Vec<_> = store
         .connection()
@@ -251,6 +259,7 @@ async fn sqlite_item_shards_roll_by_bytes_before_record_limit_across_reopen() {
         committed.push(result);
 
         if committed.len().is_multiple_of(REOPEN_EVERY) {
+            store.item_checkpoint(&key).await.unwrap();
             let before = snapshots(&store, &key, committed.len() * BATCH_SIZE).await;
             if committed.len() >= 8 {
                 assert!(

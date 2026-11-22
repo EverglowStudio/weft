@@ -78,9 +78,10 @@ async fn selected_rows_keep_missing_duplicate_extra_and_wrap_order() {
     );
     let tx = persistence::begin(&store).await.unwrap();
     let mut row = persistence::lock_space(&tx, &key).await.unwrap();
+    let mut applied = AppliedShards::default();
     assert_eq!(
         store
-            .recovery_batch(&tx, &key, &mut row, &ids, rows.clone())
+            .recovery_batch(&tx, &key, &mut row, &ids, rows.clone(), &mut applied)
             .await,
         Err(ItemError::Schema)
     );
@@ -92,7 +93,7 @@ async fn selected_rows_keep_missing_duplicate_extra_and_wrap_order() {
     let mut complete = rows;
     complete.push(operation(&manifests[1]));
     store
-        .recovery_batch(&tx, &key, &mut row, &ids, complete)
+        .recovery_batch(&tx, &key, &mut row, &ids, complete, &mut applied)
         .await
         .unwrap();
     assert_eq!(row.recover_after, ids[3]);
@@ -115,7 +116,8 @@ async fn selected_rows_keep_missing_duplicate_extra_and_wrap_order() {
                     operation(&manifests[2]),
                     operation(&manifests[0]),
                     moved_duplicate,
-                ]
+                ],
+                &mut applied,
             )
             .await,
         Err(ItemError::Schema)
@@ -307,9 +309,17 @@ async fn no_offsets_sql_before_manifest_error_or_durable_prefix_short_circuit() 
             .to_owned()
     ))
     .unwrap();
+    let mut applied = AppliedShards::default();
     assert_eq!(
         store
-            .recovery_batch(&tx, &key, &mut row, &ids, vec![bad, operation(&second)])
+            .recovery_batch(
+                &tx,
+                &key,
+                &mut row,
+                &ids,
+                vec![bad, operation(&second)],
+                &mut applied,
+            )
             .await,
         Err(ItemError::Schema)
     );
@@ -320,7 +330,14 @@ async fn no_offsets_sql_before_manifest_error_or_durable_prefix_short_circuit() 
     let mut absent = operation(&second);
     absent.manifest = None;
     store
-        .recovery_batch(&tx, &key, &mut row, &ids, vec![durable, absent])
+        .recovery_batch(
+            &tx,
+            &key,
+            &mut row,
+            &ids,
+            vec![durable, absent],
+            &mut applied,
+        )
         .await
         .unwrap();
     assert_eq!(row.recover_after, second.batch_id);
