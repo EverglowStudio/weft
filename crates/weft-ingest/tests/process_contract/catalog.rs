@@ -202,17 +202,15 @@ async fn durable_catalog_cardinality() {
     let database = std::env::var("WEFT_RSS_TEST_DATABASE_URL").ok();
     let (h, plugin, request, _, _) = setup(files, 0, database.as_deref()).await;
     let elapsed = persist_catalog(&h, &plugin, &request, files).await;
-    let job = h
+    let (job, transfer) = h
         .runtime
         .jobs()
-        .query(&request.key)
+        .query_with_transfer(&request.key)
         .await
-        .unwrap()
-        .into_full()
         .unwrap();
-    assert_eq!(job.targets, files + 1);
-    assert_eq!(job.transfer.files_known, files);
-    assert_eq!(job.transfer.directories_pending, 0);
+    assert_eq!(job.into_full().unwrap().targets, files + 1);
+    assert_eq!(transfer.files_known, files);
+    assert_eq!(transfer.directories_pending, 0);
     println!("DURABLE_CATALOG entries={files} seconds={elapsed:.4}");
     h.close(false).await;
 }

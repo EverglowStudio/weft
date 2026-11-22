@@ -562,18 +562,17 @@ async fn reopen_after_partial_window_requires_explicit_attempt_and_restarts_from
         ),
         "{error:?}"
     );
-    let paused = h
+    let (paused, transfer) = h
         .runtime
         .jobs()
-        .query(&request.key)
+        .query_with_transfer(&request.key)
         .await
-        .unwrap()
-        .into_full()
         .unwrap();
+    let paused = paused.into_full().unwrap();
     assert_eq!((paused.state, paused.attempt), (JobState::Paused, 1));
-    let high_water = paused.transfer.bytes_done_total;
+    let high_water = transfer.bytes_done_total;
     assert!((WINDOW_BYTES..=2 * WINDOW_BYTES).contains(&high_water));
-    assert_eq!(paused.transfer.bytes_retried, 0);
+    assert_eq!(transfer.bytes_retried, 0);
     assert_ranges(&h, &[(0, WINDOW_BYTES), (WINDOW_BYTES, WINDOW_BYTES)], 2);
     assert_unpublished(&h, &request).await;
     assert_drained(interrupted.observation_run_id(), 2, false);
@@ -658,14 +657,14 @@ async fn reopen_after_partial_window_requires_explicit_attempt_and_restarts_from
         2 * WINDOW_BYTES + WINDOW_TAIL
     );
     assert_eq!(final_progress.bytes_retried, high_water);
-    assert_eq!(
-        final_progress.bytes_retried,
-        complete.transfer.bytes_retried
-    );
-    assert_eq!(
-        final_progress.bytes_done_total,
-        complete.transfer.bytes_done_total
-    );
+    let (_, saved) = h
+        .runtime
+        .jobs()
+        .query_with_transfer(&request.key)
+        .await
+        .unwrap();
+    assert_eq!(final_progress.bytes_retried, saved.bytes_retried);
+    assert_eq!(final_progress.bytes_done_total, saved.bytes_done_total);
     assert_eq!(final_progress.percent, Some(100));
     assert_eq!(
         (

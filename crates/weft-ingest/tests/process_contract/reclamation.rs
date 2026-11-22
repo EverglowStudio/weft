@@ -75,15 +75,13 @@ async fn concurrent_reclamation(url: Option<&str>) {
     let checkpoints = async {
         for (request, _) in &jobs {
             loop {
-                let row = h
+                let (_, transfer) = h
                     .runtime
                     .jobs()
-                    .query(&request.key)
+                    .query_with_transfer(&request.key)
                     .await
-                    .unwrap()
-                    .into_full()
                     .unwrap();
-                if row.transfer.bytes_done_total >= 4096 {
+                if transfer.bytes_done_total >= 4096 {
                     break;
                 }
                 tokio::task::yield_now().await;

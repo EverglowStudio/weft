@@ -236,12 +236,12 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap();
-                    let record = jobs.query(&request.key).await.unwrap().into_full().unwrap();
-                    assert_eq!(record.transfer.bytes_done_total, (FRAMES * BYTES) as u64);
+                    let (record, transfer) = jobs.query_with_transfer(&request.key).await.unwrap();
+                    assert_eq!(transfer.bytes_done_total, (FRAMES * BYTES) as u64);
                     drop(credit);
                     drop(checkpoints);
                     worker.await.unwrap().unwrap();
-                    let progress_commits = record.revision - before;
+                    let progress_commits = record.into_full().unwrap().revision - before;
                     assert_eq!(progress_commits, 1);
                     // A heartbeat extends the lease without changing the content revision.
                     progress_commits + 1

@@ -190,13 +190,11 @@ async fn five_files_with_an_unannounced_length_keep_byte_and_retry_totals() {
     assert!(original.percent.is_none_or(|p| p <= 99));
     gate.write_u8(1).await.unwrap();
     assert!(first.wait().await.is_err());
-    let persisted = h
+    let (_, persisted) = h
         .runtime
         .jobs()
-        .query(&request.key)
+        .query_with_transfer(&request.key)
         .await
-        .unwrap()
-        .into_full()
         .unwrap();
     let retry = h
         .runtime
@@ -209,9 +207,7 @@ async fn five_files_with_an_unannounced_length_keep_byte_and_retry_totals() {
     while let Some(update) = updates.message().await {
         assert!(update.bytes_done_total >= last);
         if update.attempt == Some(2) {
-            assert!(
-                update.restored && update.bytes_done_total >= persisted.transfer.bytes_done_total
-            );
+            assert!(update.restored && update.bytes_done_total >= persisted.bytes_done_total);
         }
         if !matches!(update.outcome, ProgressOutcome::Succeeded) {
             assert!(update.percent.is_none_or(|p| p <= 99));
@@ -230,7 +226,13 @@ async fn five_files_with_an_unannounced_length_keep_byte_and_retry_totals() {
         (5, 5, true)
     );
     assert!(done.bytes_retried >= weft_plugin_sdk::MAX_CHUNK_BYTES as u64);
-    assert_eq!(record.transfer.bytes_retried, done.bytes_retried);
+    let (_, saved) = h
+        .runtime
+        .jobs()
+        .query_with_transfer(&request.key)
+        .await
+        .unwrap();
+    assert_eq!(saved.bytes_retried, done.bytes_retried);
     assert_eq!(record.published_bytes, done.bytes_done_total);
     println!(
         "MIXED files={} bytes={} retried={} projections={samples}",

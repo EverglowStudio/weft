@@ -227,26 +227,18 @@ impl ProgressState {
             snapshot.sequence = snapshot.sequence.saturating_add(1);
         });
     }
-    pub fn queued(&self, job: &JobSnapshot) {
+    pub fn queued(&self, job: &JobSnapshot, transfer: &JobTransfer) {
         self.update(|snapshot| {
             snapshot.durable_state = Some(job.state);
-            snapshot.apply_transfer(
-                &job.transfer,
-                job.published_files,
-                job.root_target.is_some(),
-            );
+            snapshot.apply_transfer(transfer, job.published_files, job.root_target.is_some());
             snapshot.restored = job.attempt != 0;
         });
     }
-    pub fn claimed(&self, job: &JobSnapshot) {
+    pub fn claimed(&self, job: &JobSnapshot, transfer: &JobTransfer) {
         self.update(|s| {
             s.attempt = Some(job.attempt);
             s.durable_state = Some(JobState::Running);
-            s.apply_transfer(
-                &job.transfer,
-                job.published_files,
-                job.root_target.is_some(),
-            );
+            s.apply_transfer(transfer, job.published_files, job.root_target.is_some());
             s.restored = job.attempt > 1;
         });
     }

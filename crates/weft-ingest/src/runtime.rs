@@ -314,7 +314,8 @@ impl IngestRuntime {
         plugin: PluginHandle,
         context: ContextInput,
     ) -> Result<RunHandle> {
-        let snapshot = self.inner.jobs.query(key).await?.into_full()?;
+        let (record, transfer) = self.inner.jobs.query_with_transfer(key).await?;
+        let snapshot = record.into_full()?;
         if snapshot.request.target_node != self.inner.node
             || snapshot.request.plugin_id != plugin.manifest().plugin_id
             || snapshot.request.artifact != plugin.manifest().artifact
@@ -354,7 +355,7 @@ impl IngestRuntime {
         let task_key = key.clone();
         let task_stop = stop.clone();
         let progress = ProgressState::new(key.clone(), self.inner.node.clone(), true);
-        progress.queued(&snapshot);
+        progress.queued(&snapshot, &transfer);
         progress.phase(
             weft_plugin_sdk::ProgressPhase::Queued,
             weft_plugin_sdk::ProgressStageState::Running,
@@ -833,7 +834,7 @@ impl Inner {
                 Ok::<_, JobError>(claim)
             })
             .await?;
-        progress.claimed(claim.snapshot());
+        progress.claimed(claim.snapshot(), claim.transfer());
         let observation = Observation::begin(Operation::JobAttempt);
         let result = file_io::phase(Phase::Execute, WaitReason::None)
             .observe(self.run_claim(&claim, &plugin, context, &stop, progress))

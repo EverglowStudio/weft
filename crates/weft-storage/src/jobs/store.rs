@@ -57,14 +57,11 @@ impl JobStore {
         begin(&self.connection).await
     }
 
-    /// Read retained transfer counters, including for a compacted command.
-    pub async fn transfer(&self, key: &JobKey) -> JobResult<JobTransfer> {
+    /// Read a command and its retained transfer counters at the same revision,
+    /// including after target details have been compacted.
+    pub async fn query_with_transfer(&self, key: &JobKey) -> JobResult<(JobRecord, JobTransfer)> {
         key.validate()?;
-        let row = E::find_by_id((key.namespace.clone(), key.command_id.clone()))
-            .one(&self.connection)
-            .await?
-            .ok_or(JobError::NotFound)?;
-        super::records::transfer(&row)
+        read_with_transfer(&self.connection, key).await
     }
 
     pub async fn query(&self, key: &JobKey) -> JobResult<JobRecord> {
@@ -238,8 +235,12 @@ impl JobStore {
             if changed.rows_affected != 1 {
                 return Err(JobError::LeaseLost);
             }
-            let snapshot = read_full(&tx, key).await?;
-            Ok(JobClaim { snapshot, token })
+            let (record, transfer) = read_with_transfer(&tx, key).await?;
+            Ok(JobClaim {
+                snapshot: record.into_full()?,
+                transfer,
+                token,
+            })
         }
         .await;
         finish(tx, result).await
@@ -500,11 +501,30 @@ pub(super) async fn read(
     connection: &impl ConnectionTrait,
     key: &JobKey,
 ) -> JobResult<Option<JobRecord>> {
-    E::find_by_id((key.namespace.clone(), key.command_id.clone()))
-        .one(connection)
+    read_row(connection, key)
         .await?
         .map(super::records::record)
         .transpose()
+}
+
+async fn read_with_transfer(
+    connection: &impl ConnectionTrait,
+    key: &JobKey,
+) -> JobResult<(JobRecord, JobTransfer)> {
+    let row = read_row(connection, key).await?.ok_or(JobError::NotFound)?;
+    let transfer = super::records::transfer(&row)?;
+    Ok((super::records::record(row)?, transfer))
+}
+
+async fn read_row(
+    connection: &impl ConnectionTrait,
+    key: &JobKey,
+) -> JobResult<Option<job::Model>> {
+    Ok(
+        E::find_by_id((key.namespace.clone(), key.command_id.clone()))
+            .one(connection)
+            .await?,
+    )
 }
 
 pub fn validate_lease(value: u32) -> JobResult<()> {

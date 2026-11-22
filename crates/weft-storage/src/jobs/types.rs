@@ -164,7 +164,6 @@ pub struct JobSnapshot {
     pub placements: u64,
     pub published_files: u64,
     pub published_bytes: u64,
-    pub transfer: JobTransfer,
     pub failure: Option<JobFailure>,
 }
 
@@ -191,6 +190,7 @@ pub struct JobTransfer {
 #[derive(Clone)]
 pub struct JobClaim {
     pub(super) snapshot: JobSnapshot,
+    pub(super) transfer: JobTransfer,
     pub(super) token: String,
 }
 
@@ -198,6 +198,10 @@ pub struct JobClaim {
 impl JobClaim {
     pub fn snapshot(&self) -> &JobSnapshot {
         &self.snapshot
+    }
+
+    pub fn transfer(&self) -> &JobTransfer {
+        &self.transfer
     }
 }
 

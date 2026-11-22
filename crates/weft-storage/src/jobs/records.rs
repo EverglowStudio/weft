@@ -159,7 +159,6 @@ pub(super) fn full(row: job::Model) -> JobResult<JobSnapshot> {
     {
         return Err(JobError::Schema);
     }
-    let transfer = transfer(&row)?;
     Ok(JobSnapshot {
         request,
         request_digest: row.request_digest,
@@ -173,11 +172,11 @@ pub(super) fn full(row: job::Model) -> JobResult<JobSnapshot> {
         placements: row.placements as u64,
         published_files: row.published_files as u64,
         published_bytes: row.published_bytes as u64,
-        transfer,
         failure,
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn transfer(row: &job::Model) -> JobResult<JobTransfer> {
     Ok(JobTransfer {
         bytes_done_total: u64::try_from(row.bytes_done_total).map_err(|_| JobError::Schema)?,
