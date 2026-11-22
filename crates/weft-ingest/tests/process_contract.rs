@@ -1,6 +1,8 @@
 #![cfg(unix)]
 #[path = "process_contract/catalog.rs"]
 mod catalog;
+#[path = "process_contract/checkpoint_crash.rs"]
+mod checkpoint_crash;
 #[path = "process_contract/context_preparation.rs"]
 mod context_preparation;
 #[path = "support/events.rs"]
@@ -1368,6 +1370,9 @@ async fn runtime_bounds_active_and_waiting_jobs_and_close_drains_abandoned_handl
 #[ignore = "abrupt-stop subprocess, launched only by its recovery contract"]
 fn ingest_worker_child() {
     let root = std::path::PathBuf::from(std::env::var_os("INGEST_WORKER_ROOT").unwrap());
+    let single_file = std::env::var("INGEST_SINGLE_FILE_BYTES")
+        .ok()
+        .map(|bytes| bytes.parse::<u64>().unwrap());
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -1403,7 +1408,7 @@ fn ingest_worker_child() {
                 Config {
                     lease_ms: 1_000,
                     call_timeout: WAIT,
-                    max_staging_bytes: SIZE * 4,
+                    max_staging_bytes: single_file.unwrap_or(SIZE * 2) * 2,
                 },
             )
             .await
@@ -1423,9 +1428,14 @@ fn ingest_worker_child() {
                     workspace_id: "abrupt-stop".into(),
                 },
                 parent_item_id: None,
-                source: "root".into(),
+                source: if single_file.is_some() {
+                    "file-0"
+                } else {
+                    "root"
+                }
+                .into(),
                 name: "root".into(),
-                max_file_bytes: SIZE * 2,
+                max_file_bytes: single_file.unwrap_or(SIZE * 2),
             };
             runtime
                 .submit(request.clone())

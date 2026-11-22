@@ -11,6 +11,7 @@ async fn setup(
     files: u64,
     page_delay_ms: u64,
     database: Option<&str>,
+    cancel_gate: bool,
 ) -> (
     Harness,
     PluginHandle,
@@ -26,6 +27,19 @@ async fn setup(
     let mut exe = Executable::new(
         std::env::var_os("WEFT_PROTOCOL_FIXTURE_BIN").expect("WEFT_PROTOCOL_FIXTURE_BIN"),
     );
+    if cancel_gate {
+        exe.env.extend([
+            ("WEFT_FIXTURE_PAUSE_CURSOR".into(), "100".into()),
+            (
+                "WEFT_FIXTURE_PAUSE_SOCKET".into(),
+                signal.clone().into_os_string(),
+            ),
+            (
+                "WEFT_FIXTURE_FRAME_GATE".into(),
+                h.root.path().join("frames.sock").into_os_string(),
+            ),
+        ]);
+    }
     exe.env.extend([
         (
             "WEFT_FIXTURE_RECORDS".into(),
@@ -66,7 +80,7 @@ async fn setup(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "uses the separately built protocol fixture and publishes 1000 real files"]
 async fn pipelined_configurable_catalog() {
-    let (h, plugin, request, marker, received) = setup(FILES, 500, None).await;
+    let (h, plugin, request, marker, received) = setup(FILES, 500, None, false).await;
     let started = Instant::now();
     let run = h
         .runtime
@@ -200,7 +214,7 @@ async fn durable_catalog_cardinality() {
         .parse::<u64>()
         .unwrap();
     let database = std::env::var("WEFT_RSS_TEST_DATABASE_URL").ok();
-    let (h, plugin, request, _, _) = setup(files, 0, database.as_deref()).await;
+    let (h, plugin, request, _, _) = setup(files, 0, database.as_deref(), false).await;
     let elapsed = persist_catalog(&h, &plugin, &request, files).await;
     let (job, transfer) = h
         .runtime
@@ -218,7 +232,7 @@ async fn durable_catalog_cardinality() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "separately times discovery and durable replay of the full synthetic catalog"]
 async fn isolated_discovery_and_download_times() {
-    let (h, plugin, request, marker, _signal) = setup(FILES, 500, None).await;
+    let (h, plugin, request, marker, _signal) = setup(FILES, 500, None, false).await;
     let discovery_s = persist_catalog(&h, &plugin, &request, FILES).await;
     let download = Instant::now();
     let run = h
@@ -236,6 +250,93 @@ async fn isolated_discovery_and_download_times() {
     );
     println!(
         "ISOLATED_CATALOG discovery_s={discovery_s:.3} downloads_s={download_s:.3} files={FILES}"
+    );
+    h.close(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "exercises cancellation with a live paginated provider and an active file stream"]
+async fn cancelling_a_page_keeps_published_files_and_drains_blocked_reads() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use weft_core::diagnostics::file_io;
+    let (h, plugin, request, marker, signal) = setup(200, 0, None, true).await;
+    let frames = tokio::net::UnixListener::bind(h.root.path().join("frames.sock")).unwrap();
+    let run = h.runtime.start(&request.key, plugin, vec![]).await.unwrap();
+    let observation = run.observation_run_id();
+    let paused = async {
+        let mut message = [0; 8];
+        while signal.recv(&mut message).await.unwrap() != 8 {}
+        assert_eq!(u64::from_le_bytes(message), 100);
+    };
+    let blocked = async {
+        for _ in 0..4 {
+            let (mut frame, _) = frames.accept().await.unwrap();
+            assert_eq!(frame.read_u64().await.unwrap(), 1024);
+            frame.write_u8(1).await.unwrap();
+        }
+        let (mut frame, _) = frames.accept().await.unwrap();
+        assert_eq!(frame.read_u64().await.unwrap(), 1024);
+        frame
+    };
+    let (_, mut frame) = tokio::time::timeout(WAIT, async { tokio::join!(paused, blocked) })
+        .await
+        .unwrap();
+    let jobs = h.runtime.jobs();
+    let before = jobs
+        .targets(&request.key, "", 128)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|target| !target.source.directory && target.item_id.is_some())
+        .collect::<Vec<_>>();
+    assert!(!before.is_empty());
+    let cancelled = tokio::time::timeout(WAIT, h.runtime.cancel_and_wait(&request.key))
+        .await
+        .unwrap()
+        .unwrap()
+        .into_full()
+        .unwrap();
+    assert_eq!(cancelled.state, weft_ingest::JobState::Cancelled);
+    assert!(cancelled.published_files >= before.len() as u64);
+    for original in &before {
+        let target = jobs.target(&request.key, &original.key).await.unwrap();
+        assert_eq!(target.item_id, original.item_id);
+        assert_eq!(target.publication, original.publication);
+        let file = target.publication.unwrap().object.file.unwrap();
+        assert_eq!(
+            tokio::fs::read(h.files.ready_path(&file.hash).await.unwrap())
+                .await
+                .unwrap()
+                .len() as u64,
+            file.size
+        );
+    }
+    assert_eq!(
+        tokio::time::timeout(WAIT, frame.read(&mut [0; 1]))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    let events = std::fs::read_to_string(marker).unwrap();
+    let opened = events.lines().filter(|line| *line == "read").count();
+    let closed = events
+        .lines()
+        .filter(|line| *line == "read-dropped")
+        .count();
+    assert_eq!(opened, closed);
+    let finished = file_io::snapshot()
+        .completed
+        .into_iter()
+        .find(|run| run.run_id == observation)
+        .unwrap();
+    assert!(finished.drained && finished.active.is_empty());
+    println!(
+        "CANCELLED_CATALOG retained={} published={} streams={} dropped={}",
+        before.len(),
+        cancelled.published_files,
+        opened,
+        closed
     );
     h.close(false).await;
 }

@@ -1,0 +1,152 @@
+use super::support::{WAIT, WINDOW_BYTES};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use weft_core::{files::FileStore, managed_files::ManagedFiles};
+use weft_ingest::{Config, IngestRuntime, JobKey, JobState};
+use weft_plugin_host::{Endpoint, Executable, Host, Registration};
+use weft_storage::Store;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "kills a real worker during a 96 MiB transfer across two read windows"]
+async fn persisted_job_progress_survives_sigkill_within_one_window() {
+    const KILL_AT: u64 = 80 << 20;
+    const SIZE: u64 = 96 << 20;
+    const CHUNK: u64 = weft_plugin_sdk::MAX_CHUNK_BYTES as u64;
+    let dir = tempfile::Builder::new()
+        .prefix("s1-crash-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = dir.path();
+    let provider_socket = root.join("provider.sock");
+    let gate_socket = root.join("frames.sock");
+    let listener = tokio::net::UnixListener::bind(&gate_socket).unwrap();
+    let binary = std::env::var_os("WEFT_PROTOCOL_FIXTURE_BIN").unwrap();
+    let mut provider = tokio::process::Command::new(&binary)
+        .env(
+            "WEFT_PLUGIN_PROTOCOL_VERSION",
+            weft_plugin_sdk::PROTOCOL_VERSION.to_string(),
+        )
+        .env("WEFT_PLUGIN_SOCKET", &provider_socket)
+        .env("WEFT_FIXTURE_FILE_BYTES", SIZE.to_string())
+        .env("WEFT_FIXTURE_FRAME_GATE", &gate_socket)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut worker = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "ingest_worker_child", "--ignored", "--nocapture"])
+        .env("INGEST_WORKER_ROOT", root)
+        .env("INGEST_CATALOG_SOCKET", &provider_socket)
+        .env("INGEST_SINGLE_FILE_BYTES", SIZE.to_string())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    tokio::time::timeout(WAIT * 3, async {
+        let mut sent = 0;
+        for boundary in [WINDOW_BYTES, KILL_AT] {
+            let (mut gate, _) = listener.accept().await.unwrap();
+            while sent < boundary {
+                sent += CHUNK;
+                assert_eq!(gate.read_u64().await.unwrap(), sent);
+                gate.write_u8(1).await.unwrap();
+            }
+            if sent == KILL_AT {
+                // The next frame cannot be released. Wait for the accepted
+                // frame to reach the actual recovery inode before killing.
+                assert_eq!(gate.read_u64().await.unwrap(), KILL_AT + CHUNK);
+                let stage = std::fs::read_dir(root.join("staging"))
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .find(|p| p.extension().is_some_and(|x| x == "part"))
+                    .unwrap();
+                while stage.metadata().unwrap().len() < KILL_AT {
+                    tokio::task::yield_now().await;
+                }
+                worker.kill().await.unwrap();
+                assert_eq!(stage.metadata().unwrap().len(), KILL_AT);
+            }
+        }
+    })
+    .await
+    .unwrap();
+    provider.kill().await.unwrap();
+
+    let store = Arc::new(
+        Store::open(&format!("sqlite:{}", root.join("state.db").display()))
+            .await
+            .unwrap(),
+    );
+    let files = Arc::new(ManagedFiles::new(
+        FileStore::open(root.join("cas")).unwrap(),
+    ));
+    let runtime = IngestRuntime::open(
+        store.clone(),
+        files.clone(),
+        root.join("staging"),
+        Config {
+            lease_ms: 3_000,
+            call_timeout: WAIT,
+            max_staging_bytes: SIZE * 2,
+        },
+    )
+    .await
+    .unwrap();
+    let key = JobKey {
+        namespace: "abrupt-stop".into(),
+        command_id: "one".into(),
+    };
+    let (record, before) = runtime.jobs().query_with_transfer(&key).await.unwrap();
+    let job = record.into_full().unwrap();
+    assert_eq!(
+        (job.state, job.attempt, before.bytes_retried),
+        (JobState::Running, 1, 0)
+    );
+    let lag = KILL_AT.checked_sub(before.bytes_done_total).unwrap();
+    assert!(lag <= WINDOW_BYTES);
+    let expires =
+        UNIX_EPOCH + Duration::from_millis(job.lease_until_ms.unwrap().try_into().unwrap());
+    let host = Host::new();
+    let mut exe = Executable::new(binary);
+    exe.env
+        .insert("WEFT_FIXTURE_FILE_BYTES".into(), SIZE.to_string().into());
+    let plugin = host
+        .register(Registration {
+            plugin_id: "fixture".into(),
+            artifact: "fixture-v1".into(),
+            endpoint: Endpoint::Executable(exe),
+            startup_timeout: WAIT,
+            shutdown_timeout: WAIT,
+        })
+        .await
+        .unwrap();
+    if let Ok(remaining) = (expires + Duration::from_millis(1)).duration_since(SystemTime::now()) {
+        tokio::time::sleep(remaining).await;
+    }
+    let resumed = runtime.start(&key, plugin, vec![]).await.unwrap();
+    let progress = resumed.progress();
+    assert!(progress.latest().restored);
+    assert!(progress.latest().bytes_done_total >= before.bytes_done_total);
+    let done = resumed.wait().await.unwrap();
+    assert_eq!(
+        (done.attempt, done.published_files, done.published_bytes),
+        (2, 1, SIZE)
+    );
+    let last = progress.latest();
+    assert_eq!(
+        (last.bytes_done_total, last.bytes_retried, last.percent),
+        (SIZE, before.bytes_done_total, Some(100))
+    );
+    println!(
+        "SIGKILL written={KILL_AT} persisted={} error={lag} restored_total={} retried={}",
+        before.bytes_done_total, last.bytes_done_total, last.bytes_retried
+    );
+    runtime.close().await.unwrap();
+    host.close().await.unwrap();
+    files.close().await.unwrap();
+    drop(runtime);
+    drop(files);
+    Arc::try_unwrap(store).ok().unwrap().close().await.unwrap();
+}
