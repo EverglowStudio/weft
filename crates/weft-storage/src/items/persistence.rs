@@ -471,12 +471,12 @@ impl Store {
         for value in values {
             let dirty_key = (key.clone(), value.candidate.id.clone());
             if value.candidate.tail_batches > 0 {
+                let revision = value.candidate.revision;
                 cache
                     .pending_tx_dirty
-                    .insert(dirty_key, value.candidate.revision);
-            } else {
-                cache.dirty_shards.remove(&dirty_key);
-                cache.pending_tx_dirty.remove(&dirty_key);
+                    .entry(dirty_key)
+                    .and_modify(|min| *min = std::cmp::min(*min, revision))
+                    .or_insert(revision);
             }
         }
     }

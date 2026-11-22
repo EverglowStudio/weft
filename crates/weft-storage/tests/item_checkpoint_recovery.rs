@@ -4,9 +4,9 @@ mod item_support;
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, path::Path, process::Command};
 use weft_storage::{
-    Store,
+    Store, lock_file_lifecycle,
     items::*,
-    sea_orm::{ConnectionTrait, DbBackend, Statement},
+    sea_orm::{ConnectionTrait, DbBackend, Statement, TransactionTrait},
 };
 
 fn space_key(workspace: &str) -> ItemSpaceKey {
@@ -240,7 +240,16 @@ async fn conditional_checkpoint_triggers_sync_close_and_corruption_rejection() {
     for batch in page.entries.iter().rev() {
         item_support::transfer(&reopened, &ooo, &key, &batch.manifest).await;
     }
-    let ooo_state = ooo.item_recover(&key, MAX_ITEM_RECOVERY_OPERATIONS).await.unwrap();
+    let mut ooo_state = ooo.item_state(&key).await.unwrap();
+    for _ in 0..=page.entries.len() {
+        if ooo_state.pending == 0 {
+            break;
+        }
+        ooo_state = ooo
+            .item_recover(&key, MAX_ITEM_RECOVERY_OPERATIONS)
+            .await
+            .unwrap();
+    }
     assert_eq!(ooo_state.pending, 0);
     assert!(shard_tail_summary(&ooo, &key).await.0 > 0);
     ooo.close().await.unwrap();
@@ -713,4 +722,134 @@ async fn random_mixed_1000_batches_with_20_hard_kills_preserves_vv_state_and_pro
     assert_eq!(shard_tail_summary(&verify, &key).await.0, 0);
     Store::check_offline(verify.connection()).await.unwrap();
     verify.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn external_tx_checkpoint_rollback_still_flushes_committed_tails_on_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = space_key("external-tx-checkpoint-rollback");
+
+    // Control vs rollback at the default 64-batch checkpoint threshold:
+    // batch 1..=63 commit, batch 64 runs in a caller-owned tx triggering checkpoint (tail=0)
+    // and then rolls back. Clean writer close must flush the 63 committed tail batches to 0,
+    // while a separate read-only close must leave live tails intact.
+    for (name, rollback_64th, via_external_tx) in [
+        ("control-63-commit", false, false),
+        ("rollback-64-checkpoint-after-item-mutate", true, false),
+        ("rollback-64-checkpoint-after-external-tx", true, true),
+    ] {
+        let db_path = dir.path().join(format!("{name}.sqlite3"));
+        let url = sqlite_url(&db_path);
+        let store = Store::open(&url).await.unwrap();
+        let created = store
+            .item_mutate(
+                &key,
+                "batch-1",
+                None,
+                &[ItemMutation::Create {
+                    temp_id: "note".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![],
+                    title: "title-1".into(),
+                    properties: ItemProperties::new(),
+                    file: None,
+                }],
+            )
+            .await
+            .unwrap();
+        let note = created.created_items["note"].clone();
+        for index in 2..=63u32 {
+            let cmd = format!("batch-{index}");
+            let mutation = [ItemMutation::SetTitle {
+                item: ItemRef::Id(note.clone()),
+                title: format!("title-{index}"),
+            }];
+            if via_external_tx {
+                let tx = store.connection().begin().await.unwrap();
+                lock_file_lifecycle(&tx).await.unwrap();
+                store
+                    .item_mutate_in_transaction(&tx, &key, &cmd, None, &mutation)
+                    .await
+                    .unwrap();
+                tx.commit().await.unwrap();
+            } else {
+                store
+                    .item_mutate(&key, &cmd, None, &mutation)
+                    .await
+                    .unwrap();
+            }
+        }
+        let (committed_tail_before, _, _, _) = shard_tail_summary(&store, &key).await;
+        assert_eq!(committed_tail_before, 63, "{name}");
+
+        // Verify a read-only Store opening and closing before the writer closes leaves
+        // all 63 live tail batches untouched.
+        let reader = Store::open_existing(&url).await.unwrap();
+        assert_eq!(reader.item_state(&key).await.unwrap().head, 63);
+        assert_eq!(shard_tail_summary(&reader, &key).await.0, 63, "{name}");
+        reader.close().await.unwrap();
+        assert_eq!(shard_tail_summary(&store, &key).await.0, 63, "{name}");
+
+        if rollback_64th {
+            let tx = store.connection().begin().await.unwrap();
+            lock_file_lifecycle(&tx).await.unwrap();
+            store
+                .item_mutate_in_transaction(
+                    &tx,
+                    &key,
+                    "batch-64",
+                    None,
+                    &[ItemMutation::SetTitle {
+                        item: ItemRef::Id(note.clone()),
+                        title: "title-64".into(),
+                    }],
+                )
+                .await
+                .unwrap();
+            let in_tx_tail: i64 = tx
+                .query_one_raw(Statement::from_string(
+                    DbBackend::Sqlite,
+                    "SELECT COALESCE(SUM(tail_batches), 0) FROM weft_item_shard",
+                ))
+                .await
+                .unwrap()
+                .unwrap()
+                .try_get_by_index(0)
+                .unwrap();
+            assert_eq!(in_tx_tail, 0, "{name}: 64th batch must trigger checkpoint in tx");
+            tx.rollback().await.unwrap();
+            assert_eq!(shard_tail_summary(&store, &key).await.0, 63, "{name}");
+        }
+
+        store.close().await.unwrap();
+
+        let reopened = Store::open_existing(&url).await.unwrap();
+        let (tail_after_close, tail_bytes_after_close, checkpointed_shards, total_shards) =
+            shard_tail_summary(&reopened, &key).await;
+        assert_eq!(tail_after_close, 0, "{name}: writer close must flush committed tails");
+        assert_eq!(tail_bytes_after_close, 0, "{name}");
+        assert_eq!(checkpointed_shards, total_shards, "{name}");
+        assert_eq!(total_shards, 1, "{name}");
+        assert_eq!(
+            query_i64(&reopened, "SELECT COUNT(*) FROM weft_item_shard_tail").await,
+            0,
+            "{name}: tail rows must be pruned after writer close"
+        );
+        let state = reopened.item_state(&key).await.unwrap();
+        assert_eq!(state.head, 63, "{name}");
+        assert_eq!(state.change_head, 63, "{name}");
+        assert_eq!(
+            reopened
+                .item_get(&key, &note)
+                .await
+                .unwrap()
+                .unwrap()
+                .summary
+                .title,
+            "title-63",
+            "{name}"
+        );
+        Store::check_offline(reopened.connection()).await.unwrap();
+        reopened.close().await.unwrap();
+    }
 }
