@@ -10,6 +10,7 @@ const FILES: u64 = 1000;
 async fn setup(
     files: u64,
     page_delay_ms: u64,
+    database: Option<&str>,
 ) -> (
     Harness,
     PluginHandle,
@@ -18,7 +19,7 @@ async fn setup(
     tokio::net::UnixDatagram,
 ) {
     use weft_plugin_host::{Endpoint, Executable, Registration};
-    let h = Harness::open("normal", WAIT, SIZE * 4).await;
+    let h = Harness::database("normal", WAIT, SIZE * 4, database).await;
     let marker = h.root.path().join("catalog.events");
     let signal = h.root.path().join("read.sock");
     let received = tokio::net::UnixDatagram::bind(&signal).unwrap();
@@ -65,7 +66,7 @@ async fn setup(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "uses the separately built protocol fixture and publishes 1000 real files"]
 async fn pipelined_configurable_catalog() {
-    let (h, plugin, request, marker, received) = setup(FILES, 500).await;
+    let (h, plugin, request, marker, received) = setup(FILES, 500, None).await;
     let started = Instant::now();
     let run = h
         .runtime
@@ -198,7 +199,8 @@ async fn durable_catalog_cardinality() {
         .unwrap()
         .parse::<u64>()
         .unwrap();
-    let (h, plugin, request, _, _) = setup(files, 0).await;
+    let database = std::env::var("WEFT_RSS_TEST_DATABASE_URL").ok();
+    let (h, plugin, request, _, _) = setup(files, 0, database.as_deref()).await;
     let elapsed = persist_catalog(&h, &plugin, &request, files).await;
     let job = h
         .runtime
@@ -218,7 +220,7 @@ async fn durable_catalog_cardinality() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "separately times discovery and durable replay of the full synthetic catalog"]
 async fn isolated_discovery_and_download_times() {
-    let (h, plugin, request, marker, _signal) = setup(FILES, 500).await;
+    let (h, plugin, request, marker, _signal) = setup(FILES, 500, None).await;
     let discovery_s = persist_catalog(&h, &plugin, &request, FILES).await;
     let download = Instant::now();
     let run = h
