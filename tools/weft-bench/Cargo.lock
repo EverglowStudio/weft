@@ -3892,12 +3892,14 @@ name = "weft-bench"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "libsqlite3-sys",
  "loro",
  "md-5",
  "sea-orm",
  "serde",
  "serde_json",
  "sha2",
+ "sqlx",
  "tempfile",
  "tokio",
  "tracing",
