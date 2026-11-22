@@ -366,9 +366,15 @@ async fn cancelling_a_page_keeps_published_files_and_drains_blocked_reads() {
         assert_eq!(frame.read_u64().await.unwrap(), 1024);
         frame
     };
-    let (_, mut frame) = tokio::time::timeout(WAIT, async { tokio::join!(paused, blocked) })
-        .await
-        .unwrap();
+    let mut progress = run.progress();
+    let published = async {
+        // A later Read can open while the preceding sealed files are still committing.
+        while progress.message().await.unwrap().targets_done == 0 {}
+    };
+    let (_, mut frame, ()) =
+        tokio::time::timeout(WAIT, async { tokio::join!(paused, blocked, published) })
+            .await
+            .unwrap();
     let jobs = h.runtime.jobs();
     let before = jobs
         .targets(&request.key, "", 128)

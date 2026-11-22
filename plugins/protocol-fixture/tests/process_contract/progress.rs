@@ -64,6 +64,11 @@ async fn owned_process_reports_before_resolve_and_read_future_return() {
         drop(receiver);
         original.cancel(); // with_progress retained this exact cancellation lineage.
         assert!(matches!(task.await.unwrap(), Err(Error::Cancelled)));
+        if mode == "progress-read-future" {
+            let lines = events(&marker);
+            assert!(lines.iter().any(|line| line == "read-dropped"));
+            assert!(lines.iter().any(|line| line == "read-cancelled"));
+        }
         host.close().await.unwrap();
         assert_reaped(&marker);
     }

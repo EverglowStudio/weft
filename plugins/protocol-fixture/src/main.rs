@@ -221,6 +221,10 @@ impl Plugin for Fixture {
         Ok(())
     }
     async fn read(&self, call: Call, request: ReadRequest) -> Result<PluginStream, ConnectError> {
+        let lifetime = ReadLifetime {
+            fixture: self.clone(),
+            cancelled: call.cancelled.clone(),
+        };
         self.mark("read");
         if let Some(socket) = &self.first_read_socket
             && self.first_read.set(()).is_ok()
@@ -256,7 +260,8 @@ impl Plugin for Fixture {
         }
         let fixture = self.clone();
         let stream: PluginStream = Box::pin(async_stream::try_stream! {
-            let _lifetime = ReadLifetime { fixture: fixture.clone(), cancelled: call.cancelled.clone() };
+            // The admitted Read also owns its marker before the stream's first poll.
+            let _lifetime = lifetime;
             let mut gate = match &fixture.frame_gate {
                 Some(path) => Some(tokio::net::UnixStream::connect(path).await.map_err(|_| ConnectError::internal("fixture frame gate unavailable"))?),
                 None => None,
