@@ -44,9 +44,9 @@ pub(super) const REBUILD_INDEX_NAMES: [&str; 5] = [
 ];
 const BINARY_PROPERTY_COLUMNS: [&str; 4] = ["entry_id", "value_key", "value_hash", "value_data"];
 const VALUE_PREFIX_BYTES: usize = 64;
-// Each statement stays below SQLite's traditional 999 bound parameters:
-// 80 * 5 type columns or 80 * 10 property columns. Buffers never span projections.
-const INSERT_ROWS: usize = 80;
+// Each 500-row statement stays well below SQLite's 32,766 and PostgreSQL's 65,535
+// bound parameter limits (500 * 10 = 5,000 max params). Buffers never span transactions.
+const INSERT_ROWS: usize = 500;
 
 pub(super) async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
     auxiliary::create_schema(tx).await?;
@@ -246,6 +246,7 @@ pub(super) struct Batch<'a> {
     key: &'a ItemSpaceKey,
     next: i64,
     space_id: i64,
+    has_retainers: bool,
     dictionary: physical_keys::Dictionary<'a>,
     types: Vec<[Expr; TYPE_COLUMNS.len()]>,
     properties: Vec<[Expr; PROPERTY_COLUMNS.len()]>,
@@ -259,11 +260,22 @@ impl<'a> Batch<'a> {
         key: &'a ItemSpaceKey,
         next: i64,
     ) -> ItemResult<Self> {
-        Self::with_policy(
+        let has_retainers = retained_inputs::has_active_retainers(tx, key).await?;
+        Self::new_with_retainers(tx, key, next, has_retainers).await
+    }
+
+    pub(super) async fn new_with_retainers(
+        tx: &'a DatabaseTransaction,
+        key: &'a ItemSpaceKey,
+        next: i64,
+        has_retainers: bool,
+    ) -> ItemResult<Self> {
+        Self::with_policy_retainers(
             tx,
             key,
             next,
             super::graph_schema::value_indexes(tx, key).await?,
+            has_retainers,
         )
         .await
     }
@@ -274,9 +286,21 @@ impl<'a> Batch<'a> {
         next: i64,
         indexed: BTreeSet<String>,
     ) -> ItemResult<Self> {
+        let has_retainers = retained_inputs::has_active_retainers(tx, key).await?;
+        Self::with_policy_retainers(tx, key, next, indexed, has_retainers).await
+    }
+
+    pub(super) async fn with_policy_retainers(
+        tx: &'a DatabaseTransaction,
+        key: &'a ItemSpaceKey,
+        next: i64,
+        indexed: BTreeSet<String>,
+        has_retainers: bool,
+    ) -> ItemResult<Self> {
         let space_id = physical_keys::ensure_space(tx, key).await?;
         Ok(Self {
             space_id,
+            has_retainers,
             dictionary: physical_keys::Dictionary::new(tx, space_id),
             tx,
             key,
@@ -347,7 +371,9 @@ impl<'a> Batch<'a> {
         let owner = Cond::all()
             .add(Expr::col(Alias::new("owner_kind")).eq(owner.kind().as_i64()))
             .add(Expr::col(Alias::new("owner_key")).eq(owner.key()));
-        retained_inputs::capture(self.tx, self.key, table, owner.clone(), self.next).await?;
+        if self.has_retainers {
+            retained_inputs::capture(self.tx, self.key, table, owner.clone(), self.next).await?;
+        }
         let delete = Query::delete()
             .from_table(Alias::new(table.name()))
             .and_where(Expr::col(Alias::new("space_id")).eq(self.space_id))

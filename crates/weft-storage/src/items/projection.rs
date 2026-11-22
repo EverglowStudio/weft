@@ -1,7 +1,7 @@
 //! Incremental projection of native graph events. No whole-space graph or adjacency rewrite.
 use super::{
     apply_timing::{Phase, Timer, timed},
-    cache::Candidate,
+    cache::{Candidate, Candidates},
     crdt,
     entities::{edge, item, local_file, space},
     physical_keys::OwnerKey,
@@ -10,15 +10,626 @@ use super::{
 };
 use crate::repository::db;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect, Set,
-    sea_query::{Cond, OnConflict},
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait,
+    QueryFilter, QuerySelect, Set,
+    sea_query::{Alias, Cond, Expr, ExprTrait, Func, OnConflict, Query},
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 mod rebuild_reads;
 use rebuild_reads::{EdgeOwner, READ_ROWS, RebuildReadChunk};
 
 const MAX_REBUILD_ENDPOINTS: usize = 4096;
+const BULK_INSERT_ROWS: usize = 500;
+const BATCH_IN_LIMIT: usize = 4096;
+
+const ITEM_COLUMNS_SQLITE: [&str; 17] = [
+    "local_id",
+    "space_id",
+    "item_id",
+    "doc_id",
+    "created_by",
+    "kind",
+    "types",
+    "alive",
+    "file_hash",
+    "file_size",
+    "media_type",
+    "projected_bytes",
+    "valid_from",
+    "title",
+    "title_sort",
+    "properties",
+    "body_ref",
+];
+
+const ITEM_COLUMNS_PG: [&str; 16] = [
+    "space_id",
+    "item_id",
+    "doc_id",
+    "created_by",
+    "kind",
+    "types",
+    "alive",
+    "file_hash",
+    "file_size",
+    "media_type",
+    "projected_bytes",
+    "valid_from",
+    "title",
+    "title_sort",
+    "properties",
+    "body_ref",
+];
+
+const EDGE_COLUMNS_SQLITE: [&str; 15] = [
+    "local_id",
+    "space_id",
+    "edge_id",
+    "doc_id",
+    "created_by",
+    "parent_id",
+    "child_id",
+    "relation_id",
+    "types",
+    "position",
+    "alive",
+    "projected_bytes",
+    "valid_from",
+    "name",
+    "properties",
+];
+
+const EDGE_COLUMNS_PG: [&str; 14] = [
+    "space_id",
+    "edge_id",
+    "doc_id",
+    "created_by",
+    "parent_id",
+    "child_id",
+    "relation_id",
+    "types",
+    "position",
+    "alive",
+    "projected_bytes",
+    "valid_from",
+    "name",
+    "properties",
+];
+
+/// Transaction-scoped projection state shared across all shard candidates in one apply.
+pub(super) struct ProjectionContext {
+    space_id: Option<i64>,
+    has_retainers: bool,
+    known_present_items: HashSet<uuid::Uuid>,
+    local_item_alive: HashMap<uuid::Uuid, Option<bool>>,
+    local_unprojected_items: HashSet<uuid::Uuid>,
+    local_unprojected_edges: HashSet<uuid::Uuid>,
+    next_item_local_id: Option<i64>,
+    next_edge_local_id: Option<i64>,
+}
+
+impl ProjectionContext {
+    pub(super) async fn new(
+        tx: &DatabaseTransaction,
+        key: &ItemSpaceKey,
+    ) -> ItemResult<Self> {
+        let has_retainers = retained_inputs::has_active_retainers(tx, key).await?;
+        Ok(Self {
+            space_id: None,
+            has_retainers,
+            known_present_items: HashSet::new(),
+            local_item_alive: HashMap::new(),
+            local_unprojected_items: HashSet::new(),
+            local_unprojected_edges: HashSet::new(),
+            next_item_local_id: None,
+            next_edge_local_id: None,
+        })
+    }
+
+    async fn ensure_space(
+        &mut self,
+        tx: &DatabaseTransaction,
+        key: &ItemSpaceKey,
+    ) -> ItemResult<i64> {
+        if let Some(space_id) = self.space_id {
+            return Ok(space_id);
+        }
+        let space_id = physical_keys::ensure_space(tx, key).await?;
+        self.space_id = Some(space_id);
+        Ok(space_id)
+    }
+
+    async fn find_space(
+        &mut self,
+        tx: &DatabaseTransaction,
+        key: &ItemSpaceKey,
+    ) -> ItemResult<Option<i64>> {
+        if let Some(space_id) = self.space_id {
+            return Ok(Some(space_id));
+        }
+        let space_id = physical_keys::find_space(tx, key).await?;
+        self.space_id = space_id;
+        Ok(space_id)
+    }
+
+    pub(super) fn note_local_created_item(&mut self, id: uuid::Uuid) {
+        self.local_unprojected_items.insert(id);
+        self.known_present_items.insert(id);
+        self.local_item_alive.insert(id, Some(true));
+    }
+
+    pub(super) fn note_local_item_alive(&mut self, id: uuid::Uuid, alive: bool) {
+        self.known_present_items.insert(id);
+        self.local_item_alive.insert(id, Some(alive));
+    }
+
+    pub(super) fn note_local_created_edge(&mut self, id: uuid::Uuid) {
+        self.local_unprojected_edges.insert(id);
+    }
+
+    pub(super) async fn prefetch_local_endpoints(
+        &mut self,
+        tx: &DatabaseTransaction,
+        key: &ItemSpaceKey,
+        ids: &[uuid::Uuid],
+    ) -> ItemResult<()> {
+        let mut missing: Vec<uuid::Uuid> = Vec::new();
+        let mut seen = HashSet::new();
+        for &id in ids {
+            if !self.local_item_alive.contains_key(&id) && seen.insert(id) {
+                missing.push(id);
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let Some(space_id) = self.find_space(tx, key).await? else {
+            for id in missing {
+                self.local_item_alive.insert(id, None);
+            }
+            return Ok(());
+        };
+        for chunk in missing.chunks(BATCH_IN_LIMIT) {
+            for &id in chunk {
+                self.local_item_alive.insert(id, None);
+            }
+            let rows = timed!(
+                EndpointRead,
+                db!(item::Entity::find()
+                    .filter(item::Column::SpaceId.eq(space_id))
+                    .filter(
+                        item::Column::ItemId
+                            .is_in(chunk.iter().map(|id| id.as_bytes().to_vec()))
+                    )
+                    .select_only()
+                    .column(item::Column::ItemId)
+                    .column(item::Column::Alive)
+                    .into_tuple::<(Vec<u8>, bool)>()
+                    .all(tx))
+            )?;
+            for (bytes, alive) in rows {
+                let id = uuid::Uuid::from_slice(&bytes).map_err(|_| ItemError::Schema)?;
+                self.known_present_items.insert(id);
+                self.local_item_alive.insert(id, Some(alive));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn require_local_alive_endpoint(
+        &mut self,
+        tx: &DatabaseTransaction,
+        key: &ItemSpaceKey,
+        id: &str,
+    ) -> ItemResult<()> {
+        let uuid = crdt::node_id(id)?;
+        if !self.local_item_alive.contains_key(&uuid) {
+            self.prefetch_local_endpoints(tx, key, &[uuid]).await?;
+        }
+        match self.local_item_alive.get(&uuid).copied().flatten() {
+            Some(true) => Ok(()),
+            Some(false) | None => Err(ItemError::NotFound),
+        }
+    }
+
+    async fn prefetch_present_endpoints(
+        &mut self,
+        tx: &DatabaseTransaction,
+        space_id: i64,
+        ids: &[uuid::Uuid],
+    ) -> ItemResult<()> {
+        let mut missing: Vec<uuid::Uuid> = Vec::new();
+        let mut seen = HashSet::new();
+        for &id in ids {
+            if !self.known_present_items.contains(&id) && seen.insert(id) {
+                missing.push(id);
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        for chunk in missing.chunks(BATCH_IN_LIMIT) {
+            let rows = timed!(
+                EndpointRead,
+                db!(item::Entity::find()
+                    .filter(item::Column::SpaceId.eq(space_id))
+                    .filter(
+                        item::Column::ItemId
+                            .is_in(chunk.iter().map(|id| id.as_bytes().to_vec()))
+                    )
+                    .select_only()
+                    .column(item::Column::ItemId)
+                    .into_tuple::<Vec<u8>>()
+                    .all(tx))
+            )?;
+            for bytes in rows {
+                let id = uuid::Uuid::from_slice(&bytes).map_err(|_| ItemError::Schema)?;
+                self.known_present_items.insert(id);
+            }
+        }
+        Ok(())
+    }
+
+    async fn next_item_local_id(&mut self, tx: &DatabaseTransaction) -> ItemResult<i64> {
+        if self.next_item_local_id.is_none() {
+            self.next_item_local_id = Some(max_local_id(tx, "weft_item").await? + 1);
+        }
+        let next = self.next_item_local_id.ok_or(ItemError::Schema)?;
+        self.next_item_local_id = Some(next.checked_add(1).ok_or(ItemError::Capacity)?);
+        Ok(next)
+    }
+
+    async fn next_edge_local_id(&mut self, tx: &DatabaseTransaction) -> ItemResult<i64> {
+        if self.next_edge_local_id.is_none() {
+            self.next_edge_local_id = Some(max_local_id(tx, "weft_item_edge").await? + 1);
+        }
+        let next = self.next_edge_local_id.ok_or(ItemError::Schema)?;
+        self.next_edge_local_id = Some(next.checked_add(1).ok_or(ItemError::Capacity)?);
+        Ok(next)
+    }
+}
+
+async fn max_local_id(tx: &DatabaseTransaction, table: &str) -> ItemResult<i64> {
+    let query = Query::select()
+        .expr_as(
+            Func::coalesce([
+                Expr::from(Func::max(Expr::col(Alias::new("local_id")))),
+                Expr::val(0_i64),
+            ]),
+            Alias::new("max_id"),
+        )
+        .from(Alias::new(table))
+        .to_owned();
+    let row = db!(tx.query_one(&query))?.ok_or(ItemError::Schema)?;
+    Ok(row.try_get::<i64>("", "max_id")?)
+}
+
+struct PendingNewItem {
+    item_id: [u8; 16],
+    public_id: String,
+    doc_id: String,
+    created_by: String,
+    kind: &'static str,
+    types_json: String,
+    types: Vec<String>,
+    alive: bool,
+    file: Option<ItemFile>,
+    projected_bytes: i64,
+    title: String,
+    title_sort: Vec<u8>,
+    properties_json: String,
+    properties: ItemProperties,
+    body_ref: Option<String>,
+}
+
+struct PendingNewEdge {
+    edge_id: [u8; 16],
+    doc_id: String,
+    created_by: String,
+    parent_id: [u8; 16],
+    child_id: [u8; 16],
+    relation_id: i64,
+    types_json: String,
+    types: Vec<String>,
+    position: Vec<u8>,
+    alive: bool,
+    projected_bytes: i64,
+    name: String,
+    properties_json: String,
+    properties: ItemProperties,
+}
+
+async fn flush_new_items(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+    space_id: i64,
+    next: i64,
+    ctx: &mut ProjectionContext,
+    indexes: &mut super::graph_index::Batch<'_>,
+    pending: &mut Vec<PendingNewItem>,
+) -> ItemResult<()> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let batch = std::mem::take(pending);
+    let backend = tx.get_database_backend();
+    let local_ids = if backend == DbBackend::Sqlite {
+        let mut insert = Query::insert();
+        insert
+            .into_table(Alias::new("weft_item"))
+            .columns(ITEM_COLUMNS_SQLITE.map(Alias::new));
+        let mut ids = Vec::with_capacity(batch.len());
+        for item in &batch {
+            let local_id = ctx.next_item_local_id(tx).await?;
+            ids.push(local_id);
+            let file = item.file.as_ref();
+            insert
+                .values([
+                    local_id.into(),
+                    space_id.into(),
+                    item.item_id.to_vec().into(),
+                    item.doc_id.clone().into(),
+                    item.created_by.clone().into(),
+                    item.kind.into(),
+                    item.types_json.clone().into(),
+                    item.alive.into(),
+                    file.map(|f| f.hash.clone()).into(),
+                    file.map(|f| f.size as i64).into(),
+                    file.map(|f| f.media_type.clone()).into(),
+                    item.projected_bytes.into(),
+                    next.into(),
+                    item.title.clone().into(),
+                    item.title_sort.clone().into(),
+                    item.properties_json.clone().into(),
+                    item.body_ref.clone().into(),
+                ])
+                .map_err(|_| ItemError::Schema)?;
+        }
+        timed!(OwnerWrite, db!(tx.execute(&insert)))?;
+        ids
+    } else {
+        let mut insert = Query::insert();
+        insert
+            .into_table(Alias::new("weft_item"))
+            .columns(ITEM_COLUMNS_PG.map(Alias::new));
+        for item in &batch {
+            let file = item.file.as_ref();
+            insert
+                .values([
+                    space_id.into(),
+                    item.item_id.to_vec().into(),
+                    item.doc_id.clone().into(),
+                    item.created_by.clone().into(),
+                    item.kind.into(),
+                    item.types_json.clone().into(),
+                    item.alive.into(),
+                    file.map(|f| f.hash.clone()).into(),
+                    file.map(|f| f.size as i64).into(),
+                    file.map(|f| f.media_type.clone()).into(),
+                    item.projected_bytes.into(),
+                    next.into(),
+                    item.title.clone().into(),
+                    item.title_sort.clone().into(),
+                    item.properties_json.clone().into(),
+                    item.body_ref.clone().into(),
+                ])
+                .map_err(|_| ItemError::Schema)?;
+        }
+        insert.returning_col(Alias::new("local_id"));
+        let rows = timed!(OwnerWrite, db!(tx.query_all(&insert)))?;
+        if rows.len() != batch.len() {
+            return Err(ItemError::Schema);
+        }
+        let mut ids = Vec::with_capacity(rows.len());
+        for row in rows {
+            let local_id = row.try_get::<i64>("", "local_id")?;
+            if local_id <= 0 {
+                return Err(ItemError::Schema);
+            }
+            ids.push(local_id);
+        }
+        ids
+    };
+    let mut file_items: HashMap<&str, &ItemFile> = HashMap::new();
+    for (item, local_id) in batch.iter().zip(local_ids) {
+        indexes
+            .project(OwnerKey::Item(local_id), false, &item.types, &item.properties)
+            .await?;
+        if let Some(ref file) = item.file {
+            file_items.insert(item.public_id.as_str(), file);
+        }
+    }
+    if !file_items.is_empty() {
+        let locals = db!(local_file::Entity::find()
+            .filter(local_file::Column::AppId.eq(&key.app_id))
+            .filter(local_file::Column::WorkspaceId.eq(&key.workspace_id))
+            .filter(
+                local_file::Column::ItemId
+                    .is_in(file_items.keys().map(|id| (*id).to_owned()))
+            )
+            .all(tx))?;
+        for local in locals {
+            if let Some(file) = file_items.get(local.item_id.as_str())
+                && local.hash != file.hash
+            {
+                let mut active: local_file::ActiveModel = local.into();
+                active.hash = Set(file.hash.clone());
+                active.status = Set("missing".into());
+                active.verified_bytes = Set(0);
+                db!(active.update(tx))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn flush_new_edges(
+    tx: &DatabaseTransaction,
+    space_id: i64,
+    next: i64,
+    ctx: &mut ProjectionContext,
+    indexes: &mut super::graph_index::Batch<'_>,
+    pending: &mut Vec<PendingNewEdge>,
+) -> ItemResult<()> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let batch = std::mem::take(pending);
+    let backend = tx.get_database_backend();
+    let local_ids = if backend == DbBackend::Sqlite {
+        let mut insert = Query::insert();
+        insert
+            .into_table(Alias::new("weft_item_edge"))
+            .columns(EDGE_COLUMNS_SQLITE.map(Alias::new));
+        let mut ids = Vec::with_capacity(batch.len());
+        for edge in &batch {
+            let local_id = ctx.next_edge_local_id(tx).await?;
+            ids.push(local_id);
+            insert
+                .values([
+                    local_id.into(),
+                    space_id.into(),
+                    edge.edge_id.to_vec().into(),
+                    edge.doc_id.clone().into(),
+                    edge.created_by.clone().into(),
+                    edge.parent_id.to_vec().into(),
+                    edge.child_id.to_vec().into(),
+                    edge.relation_id.into(),
+                    edge.types_json.clone().into(),
+                    edge.position.clone().into(),
+                    edge.alive.into(),
+                    edge.projected_bytes.into(),
+                    next.into(),
+                    edge.name.clone().into(),
+                    edge.properties_json.clone().into(),
+                ])
+                .map_err(|_| ItemError::Schema)?;
+        }
+        timed!(OwnerWrite, db!(tx.execute(&insert)))?;
+        ids
+    } else {
+        let mut insert = Query::insert();
+        insert
+            .into_table(Alias::new("weft_item_edge"))
+            .columns(EDGE_COLUMNS_PG.map(Alias::new));
+        for edge in &batch {
+            insert
+                .values([
+                    space_id.into(),
+                    edge.edge_id.to_vec().into(),
+                    edge.doc_id.clone().into(),
+                    edge.created_by.clone().into(),
+                    edge.parent_id.to_vec().into(),
+                    edge.child_id.to_vec().into(),
+                    edge.relation_id.into(),
+                    edge.types_json.clone().into(),
+                    edge.position.clone().into(),
+                    edge.alive.into(),
+                    edge.projected_bytes.into(),
+                    next.into(),
+                    edge.name.clone().into(),
+                    edge.properties_json.clone().into(),
+                ])
+                .map_err(|_| ItemError::Schema)?;
+        }
+        insert.returning_col(Alias::new("local_id"));
+        let rows = timed!(OwnerWrite, db!(tx.query_all(&insert)))?;
+        if rows.len() != batch.len() {
+            return Err(ItemError::Schema);
+        }
+        let mut ids = Vec::with_capacity(rows.len());
+        for row in rows {
+            let local_id = row.try_get::<i64>("", "local_id")?;
+            if local_id <= 0 {
+                return Err(ItemError::Schema);
+            }
+            ids.push(local_id);
+        }
+        ids
+    };
+    for (edge, local_id) in batch.iter().zip(local_ids) {
+        indexes
+            .project(OwnerKey::Edge(local_id), false, &edge.types, &edge.properties)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn batch_load_items(
+    tx: &DatabaseTransaction,
+    space_id: i64,
+    ids: &[uuid::Uuid],
+) -> ItemResult<HashMap<[u8; 16], item::Model>> {
+    let mut out = HashMap::new();
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    for chunk in ids.chunks(BATCH_IN_LIMIT) {
+        let rows = timed!(
+            OwnerRead,
+            db!(item::Entity::find()
+                .filter(item::Column::SpaceId.eq(space_id))
+                .filter(
+                    item::Column::ItemId
+                        .is_in(chunk.iter().map(|id| id.as_bytes().to_vec()))
+                )
+                .all(tx))
+        )?;
+        for row in rows {
+            let key: [u8; 16] = row
+                .item_id
+                .as_slice()
+                .try_into()
+                .map_err(|_| ItemError::Schema)?;
+            out.insert(key, row);
+        }
+    }
+    Ok(out)
+}
+
+async fn batch_load_edges(
+    tx: &DatabaseTransaction,
+    space_id: i64,
+    ids: &[uuid::Uuid],
+) -> ItemResult<HashMap<[u8; 16], EdgeOwner>> {
+    let mut out = HashMap::new();
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    for chunk in ids.chunks(BATCH_IN_LIMIT) {
+        let rows = timed!(
+            OwnerRead,
+            db!(edge::Entity::find()
+                .filter(edge::Column::SpaceId.eq(space_id))
+                .filter(
+                    edge::Column::EdgeId
+                        .is_in(chunk.iter().map(|id| id.as_bytes().to_vec()))
+                )
+                .select_only()
+                .column(edge::Column::LocalId)
+                .column(edge::Column::EdgeId)
+                .column(edge::Column::DocId)
+                .column(edge::Column::CreatedBy)
+                .column(edge::Column::RelationId)
+                .column(edge::Column::ChildId)
+                .column(edge::Column::ParentId)
+                .column(edge::Column::Alive)
+                .column(edge::Column::ProjectedBytes)
+                .into_model::<EdgeOwner>()
+                .all(tx))
+        )?;
+        for row in rows {
+            let key: [u8; 16] = row
+                .edge_id
+                .as_slice()
+                .try_into()
+                .map_err(|_| ItemError::Schema)?;
+            out.insert(key, row);
+        }
+    }
+    Ok(out)
+}
 
 /// Positive canonical Item identities for one locked, single-space rebuild.
 /// The caller completes every Items shard before projecting Entries, which do
@@ -68,14 +679,462 @@ impl RebuildEndpoints {
     }
 }
 
-pub(super) async fn project(
+pub(super) async fn project_one(
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,
     row: &mut space::Model,
     candidate: &mut Candidate,
     next: i64,
+    ctx: &mut ProjectionContext,
 ) -> ItemResult<()> {
-    project_inner(tx, key, row, candidate, next, false, None).await
+    candidate.doc.try_commit().map_err(crdt::loro_error)?;
+    candidate.validate_header()?;
+    let dirty = candidate.watch.take()?;
+    if dirty.is_empty() {
+        return Ok(());
+    }
+    match candidate.kind {
+        ItemShardKind::Items => {
+            Box::pin(project_items_batch(
+                tx,
+                key,
+                row,
+                &mut [(candidate, dirty)],
+                next,
+                ctx,
+            ))
+            .await
+        }
+        ItemShardKind::Entries => {
+            Box::pin(project_entries_batch(
+                tx,
+                key,
+                row,
+                &mut [(candidate, dirty)],
+                next,
+                ctx,
+            ))
+            .await
+        }
+    }
+}
+
+/// Project all dirty shard candidates in one apply transaction: Items first,
+/// then Entries, sharing batched OwnerRead, EndpointRead (<= 1 SELECT/batch),
+/// 500-row multi-value INSERTs, and active-retainer bypass.
+pub(super) async fn project_candidates(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+    row: &mut space::Model,
+    candidates: &mut Candidates,
+    next: i64,
+    ctx: &mut ProjectionContext,
+) -> ItemResult<()> {
+    {
+        let mut items: Vec<(&mut Candidate, BTreeSet<uuid::Uuid>)> = Vec::new();
+        for candidate in candidates.values_mut().filter(|c| c.kind == ItemShardKind::Items) {
+            candidate.doc.try_commit().map_err(crdt::loro_error)?;
+            candidate.validate_header()?;
+            let dirty = candidate.watch.take()?;
+            if !dirty.is_empty() {
+                items.push((candidate, dirty));
+            }
+        }
+        if !items.is_empty() {
+            Box::pin(project_items_batch(tx, key, row, &mut items, next, ctx)).await?;
+        }
+    }
+    {
+        let mut entries: Vec<(&mut Candidate, BTreeSet<uuid::Uuid>)> = Vec::new();
+        for candidate in candidates
+            .values_mut()
+            .filter(|c| c.kind == ItemShardKind::Entries)
+        {
+            candidate.doc.try_commit().map_err(crdt::loro_error)?;
+            candidate.validate_header()?;
+            let dirty = candidate.watch.take()?;
+            if !dirty.is_empty() {
+                entries.push((candidate, dirty));
+            }
+        }
+        if !entries.is_empty() {
+            Box::pin(project_entries_batch(tx, key, row, &mut entries, next, ctx)).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn project_items_batch(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+    row: &mut space::Model,
+    batch_candidates: &mut [(&mut Candidate, BTreeSet<uuid::Uuid>)],
+    next: i64,
+    ctx: &mut ProjectionContext,
+) -> ItemResult<()> {
+    let space_id = ctx.ensure_space(tx, key).await?;
+    let mut indexes =
+        super::graph_index::Batch::new_with_retainers(tx, key, next, ctx.has_retainers).await?;
+    let mut to_load = Vec::new();
+    let mut seen_load = HashSet::new();
+    for (_, dirty) in batch_candidates.iter() {
+        for &id in dirty {
+            if !ctx.local_unprojected_items.contains(&id) && seen_load.insert(id) {
+                to_load.push(id);
+            }
+        }
+    }
+    let mut existing = batch_load_items(tx, space_id, &to_load).await?;
+    let mut seen_new = HashSet::<[u8; 16]>::new();
+    let mut pending_new = Vec::<PendingNewItem>::with_capacity(BULK_INSERT_ROWS);
+
+    for (candidate, dirty) in batch_candidates.iter_mut() {
+        let root = candidate.root();
+        let owner = super::cache::writer(candidate.owner, &candidate.id);
+        for &id in dirty.iter() {
+            let _timer = Timer::start(Phase::OwnerProjection);
+            let meta = crdt::entity(&root, id)?;
+            let (value, batch) = crdt::read_item(&meta, id)?;
+            let created_by = batch.to_string();
+            let pk_bytes = *id.as_bytes();
+            let was_local_new = ctx.local_unprojected_items.remove(&id);
+            let old = if was_local_new {
+                None
+            } else {
+                existing.remove(&pk_bytes)
+            };
+            if let Some(old) = &old
+                && (old.doc_id != candidate.id
+                    || old.created_by != created_by
+                    || old.kind != crdt::kind_name(value.summary.kind)
+                    || old.body_ref != value.body_ref)
+            {
+                return Err(ItemError::Conflict);
+            }
+            crdt::verify_entity_owner(&root, id, &meta, owner)?;
+            if old.is_none() {
+                if !seen_new.insert(pk_bytes) {
+                    return Err(ItemError::Conflict);
+                }
+                candidate
+                    .created_items
+                    .insert(value.summary.id.clone(), created_by.clone());
+                candidate.records += 1;
+                row.item_records += 1;
+            }
+            row.item_count += i64::from(value.summary.alive)
+                - i64::from(old.as_ref().is_some_and(|v| v.alive));
+            super::graph_schema::project_item(
+                tx,
+                key,
+                &meta,
+                &value,
+                old.as_ref(),
+                &mut candidate.changes,
+                next,
+                ctx.has_retainers,
+            )
+            .await?;
+            let types_json =
+                serde_json::to_string(&value.summary.types).map_err(|_| ItemError::Schema)?;
+            let properties_json = crdt::properties_json(&value.properties, MAX_ITEM_SHARD_BYTES)?;
+            let file = value.summary.file.as_ref();
+            let size = (properties_json.len()
+                + types_json.len()
+                + value.summary.title.len()
+                + 256
+                + file.map_or(0, |f| f.media_type.len() + f.hash.len())) as i64;
+            row.projection_bytes += size - old.as_ref().map_or(0, |v| v.projected_bytes);
+            ctx.known_present_items.insert(id);
+            if let Some(old_row) = old {
+                if ctx.has_retainers {
+                    retained_inputs::capture(
+                        tx,
+                        key,
+                        QueryTable::Item,
+                        Cond::all().add(item::Column::ItemId.eq(pk_bytes.to_vec())),
+                        next,
+                    )
+                    .await?;
+                }
+                let update = Query::update()
+                    .table(Alias::new("weft_item"))
+                    .values([
+                        (Alias::new("title"), value.summary.title.clone().into()),
+                        (
+                            Alias::new("title_sort"),
+                            value.summary.title.as_bytes().to_vec().into(),
+                        ),
+                        (Alias::new("types"), types_json.into()),
+                        (Alias::new("properties"), properties_json.into()),
+                        (Alias::new("alive"), value.summary.alive.into()),
+                        (
+                            Alias::new("file_hash"),
+                            file.map(|f| f.hash.clone()).into(),
+                        ),
+                        (
+                            Alias::new("file_size"),
+                            file.map(|f| f.size as i64).into(),
+                        ),
+                        (
+                            Alias::new("media_type"),
+                            file.map(|f| f.media_type.clone()).into(),
+                        ),
+                        (Alias::new("projected_bytes"), size.into()),
+                        (Alias::new("valid_from"), next.into()),
+                    ])
+                    .and_where(Expr::col(Alias::new("local_id")).eq(old_row.local_id))
+                    .to_owned();
+                let res = timed!(OwnerWrite, db!(tx.execute(&update)))?;
+                if res.rows_affected() != 1 {
+                    return Err(ItemError::Schema);
+                }
+                indexes
+                    .project(
+                        OwnerKey::Item(old_row.local_id),
+                        true,
+                        &value.summary.types,
+                        &value.properties,
+                    )
+                    .await?;
+                if let Some(file) = file
+                    && let Some(local) = db!(local_file::Entity::find_by_id((
+                        key.app_id.clone(),
+                        key.workspace_id.clone(),
+                        value.summary.id.clone()
+                    ))
+                    .one(tx))?
+                    && (local.hash != file.hash || old_row.file_size != Some(file.size as i64))
+                {
+                    let mut active: local_file::ActiveModel = local.into();
+                    active.hash = Set(file.hash.clone());
+                    active.status = Set("missing".into());
+                    active.verified_bytes = Set(0);
+                    db!(active.update(tx))?;
+                }
+            } else {
+                let title_sort = value.summary.title.as_bytes().to_vec();
+                pending_new.push(PendingNewItem {
+                    item_id: pk_bytes,
+                    public_id: value.summary.id,
+                    doc_id: candidate.id.clone(),
+                    created_by,
+                    kind: crdt::kind_name(value.summary.kind),
+                    types_json,
+                    types: value.summary.types,
+                    alive: value.summary.alive,
+                    file: value.summary.file,
+                    projected_bytes: size,
+                    title: value.summary.title,
+                    title_sort,
+                    properties_json,
+                    properties: value.properties,
+                    body_ref: value.body_ref,
+                });
+                if pending_new.len() >= BULK_INSERT_ROWS {
+                    flush_new_items(tx, key, space_id, next, ctx, &mut indexes, &mut pending_new)
+                        .await?;
+                }
+            }
+            candidate.projected_items += 1;
+        }
+        if candidate.records > candidate.kind.record_limit() {
+            return Err(ItemError::Capacity);
+        }
+    }
+    flush_new_items(tx, key, space_id, next, ctx, &mut indexes, &mut pending_new).await?;
+    indexes.flush().await
+}
+
+async fn project_entries_batch(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+    row: &mut space::Model,
+    batch_candidates: &mut [(&mut Candidate, BTreeSet<uuid::Uuid>)],
+    next: i64,
+    ctx: &mut ProjectionContext,
+) -> ItemResult<()> {
+    let space_id = ctx.ensure_space(tx, key).await?;
+    let mut indexes =
+        super::graph_index::Batch::new_with_retainers(tx, key, next, ctx.has_retainers).await?;
+    let mut to_load = Vec::new();
+    let mut seen_load = HashSet::new();
+    let mut candidate_endpoints = Vec::new();
+    for (candidate, dirty) in batch_candidates.iter() {
+        let root = candidate.root();
+        for &id in dirty {
+            if !ctx.local_unprojected_edges.contains(&id) && seen_load.insert(id) {
+                to_load.push(id);
+            }
+            // Best-effort read-only prefetch of endpoints across the entire batch so
+            // validation errors still surface at their exact original edge order below.
+            if let Ok(meta) = crdt::entity(&root, id)
+                && let Ok(header) = crdt::edge_header(&meta)
+            {
+                candidate_endpoints.push(header.child);
+                if let Ok(placement) = crdt::placement(&meta, header.initial_placement)
+                    && let Ok(parent_uuid) = crdt::node_id(&placement.parent_id)
+                {
+                    candidate_endpoints.push(parent_uuid);
+                }
+            }
+        }
+    }
+    let mut existing = batch_load_edges(tx, space_id, &to_load).await?;
+    ctx.prefetch_present_endpoints(tx, space_id, &candidate_endpoints)
+        .await?;
+
+    let mut seen_new = HashSet::<[u8; 16]>::new();
+    let mut pending_new = Vec::<PendingNewEdge>::with_capacity(BULK_INSERT_ROWS);
+
+    for (candidate, dirty) in batch_candidates.iter_mut() {
+        let root = candidate.root();
+        let owner = super::cache::writer(candidate.owner, &candidate.id);
+        for &id in dirty.iter() {
+            let _timer = Timer::start(Phase::OwnerProjection);
+            let public_id = id.to_string();
+            let meta = crdt::entity(&root, id)?;
+            let types = crdt::entity_types(
+                &meta,
+                &[crdt::HEADER, crdt::NAME, crdt::PLACEMENT, crdt::DELETES],
+            )?;
+            let header = crdt::edge_header(&meta)?;
+            let created_by = header.created_by.to_string();
+            let child_uuid = header.child;
+            let placement = crdt::placement(&meta, header.initial_placement)?;
+            let alive = crdt::alive(&meta)?;
+            let relation = header.relation;
+            if crdt::identifier(&relation)? != relation {
+                return Err(ItemError::InvalidBatch);
+            }
+            let name = crdt::current_name(&meta, header.initial_name)?;
+            if crdt::edge_name(&relation, &name)? != name {
+                return Err(ItemError::InvalidBatch);
+            }
+            let property_values = crdt::read_properties(&meta)?;
+            let properties_json = crdt::properties_json(&property_values, MAX_ITEM_SHARD_BYTES)?;
+            let relation_id = indexes.name_id(&relation).await?;
+            let pk_bytes = *id.as_bytes();
+            let child_id_bytes = *child_uuid.as_bytes();
+            let parent_uuid = crdt::node_id(&placement.parent_id)?;
+            let parent_id_bytes = *parent_uuid.as_bytes();
+            let was_local_new = ctx.local_unprojected_edges.remove(&id);
+            let old = if was_local_new {
+                None
+            } else {
+                existing.remove(&pk_bytes)
+            };
+            if let Some(old) = &old
+                && (old.doc_id != candidate.id
+                    || old.created_by != created_by
+                    || old.relation_id != relation_id
+                    || old.child_id.as_slice() != child_id_bytes.as_slice())
+            {
+                return Err(ItemError::Conflict);
+            }
+            crdt::verify_entity_owner(&root, id, &meta, owner)?;
+            if old.is_none() {
+                if !seen_new.insert(pk_bytes) {
+                    return Err(ItemError::Conflict);
+                }
+                candidate
+                    .created_edges
+                    .insert(public_id.clone(), created_by.clone());
+                candidate.records += 1;
+                row.edge_records += 1;
+            }
+            if !ctx.known_present_items.contains(&parent_uuid)
+                || !ctx.known_present_items.contains(&child_uuid)
+            {
+                return Err(ItemError::InvalidBatch);
+            }
+            candidate.changes.edges.insert(public_id);
+            candidate
+                .changes
+                .relation_sources
+                .insert((relation.clone(), placement.parent_id.clone()));
+            if let Some(old) = &old {
+                candidate.changes.relation_sources.insert((
+                    relation.clone(),
+                    physical_keys::uuid_string(&old.parent_id)?,
+                ));
+            }
+            let types_json = serde_json::to_string(&types).map_err(|_| ItemError::Schema)?;
+            row.edge_count += i64::from(alive) - i64::from(old.as_ref().is_some_and(|v| v.alive));
+            let size = (properties_json.len()
+                + types_json.len()
+                + relation.len()
+                + name.len()
+                + placement.position.len()
+                + 384) as i64;
+            row.projection_bytes += size - old.as_ref().map_or(0, |v| v.projected_bytes);
+            if let Some(old_row) = old {
+                if ctx.has_retainers {
+                    retained_inputs::capture(
+                        tx,
+                        key,
+                        QueryTable::Edge,
+                        Cond::all().add(edge::Column::EdgeId.eq(pk_bytes.to_vec())),
+                        next,
+                    )
+                    .await?;
+                }
+                let update = Query::update()
+                    .table(Alias::new("weft_item_edge"))
+                    .values([
+                        (Alias::new("parent_id"), parent_id_bytes.to_vec().into()),
+                        (Alias::new("name"), name.into()),
+                        (Alias::new("types"), types_json.into()),
+                        (Alias::new("position"), placement.position.into()),
+                        (Alias::new("alive"), alive.into()),
+                        (Alias::new("properties"), properties_json.into()),
+                        (Alias::new("projected_bytes"), size.into()),
+                        (Alias::new("valid_from"), next.into()),
+                    ])
+                    .and_where(Expr::col(Alias::new("local_id")).eq(old_row.local_id))
+                    .to_owned();
+                let res = timed!(OwnerWrite, db!(tx.execute(&update)))?;
+                if res.rows_affected() != 1 {
+                    return Err(ItemError::Schema);
+                }
+                indexes
+                    .project(
+                        OwnerKey::Edge(old_row.local_id),
+                        true,
+                        &types,
+                        &property_values,
+                    )
+                    .await?;
+            } else {
+                pending_new.push(PendingNewEdge {
+                    edge_id: pk_bytes,
+                    doc_id: candidate.id.clone(),
+                    created_by,
+                    parent_id: parent_id_bytes,
+                    child_id: child_id_bytes,
+                    relation_id,
+                    types_json,
+                    types,
+                    position: placement.position,
+                    alive,
+                    projected_bytes: size,
+                    name,
+                    properties_json,
+                    properties: property_values,
+                });
+                if pending_new.len() >= BULK_INSERT_ROWS {
+                    flush_new_edges(tx, space_id, next, ctx, &mut indexes, &mut pending_new)
+                        .await?;
+                }
+            }
+            candidate.projected_edges += 1;
+        }
+        if candidate.records > candidate.kind.record_limit() {
+            return Err(ItemError::Capacity);
+        }
+    }
+    flush_new_edges(tx, space_id, next, ctx, &mut indexes, &mut pending_new).await?;
+    indexes.flush().await
 }
 
 #[allow(dead_code)]
@@ -159,6 +1218,7 @@ async fn project_inner(
                     old.as_ref(),
                     &mut candidate.changes,
                     next,
+                    false,
                 )
                 .await?;
                 let types =

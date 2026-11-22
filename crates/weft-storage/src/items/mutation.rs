@@ -131,14 +131,10 @@ async fn flush(
     row: &mut space::Model,
     candidates: &mut Candidates,
     next: i64,
+    ctx: &mut projection::ProjectionContext,
 ) -> ItemResult<()> {
     // Canonical items first: a cross-shard Entry may point to an Item from this same batch.
-    for kind in [ItemShardKind::Items, ItemShardKind::Entries] {
-        for candidate in candidates.values_mut().filter(|c| c.kind == kind) {
-            projection::project(tx, key, row, candidate, next).await?;
-        }
-    }
-    Ok(())
+    projection::project_candidates(tx, key, row, candidates, next, ctx).await
 }
 impl Store {
     pub async fn item_mutate(
@@ -150,8 +146,7 @@ impl Store {
     ) -> ItemResult<ItemMutationResult> {
         let _timer = Timer::start(Phase::Apply);
         let tx = timed!(TransactionBegin, persistence::begin(self).await)?;
-        let result = self
-            .mutate_items(&tx, key, command_id, expected_version, mutations)
+        let result = Box::pin(self.mutate_items(&tx, key, command_id, expected_version, mutations))
             .await;
         self.finish_items(key, tx, result, false).await
     }
@@ -169,9 +164,8 @@ impl Store {
         mutations: &[ItemMutation],
     ) -> ItemResult<ItemMutationResult> {
         let _timer = Timer::start(Phase::ApplyInTransaction);
-        let (result, committed) = self
-            .mutate_items(tx, key, command_id, expected_version, mutations)
-            .await?;
+        let (result, committed) =
+            Box::pin(self.mutate_items(tx, key, command_id, expected_version, mutations)).await?;
         self.record_pending_tx_dirty(key, &committed);
         Ok(result)
     }
@@ -239,10 +233,39 @@ impl Store {
         let next = row.change_head.checked_add(1).ok_or(ItemError::Capacity)?;
         let base_version = crdt::decode_version(&row.applied_version)?;
         let peer = row.peer_id.parse().map_err(|_| ItemError::Schema)?;
-        let batch_id = uuid::Uuid::new_v4().to_string();
+        let batch_id = uuid::Uuid::now_v7().to_string();
         let mut candidates = Candidates::new();
         let mut created_items = BTreeMap::new();
         let mut created_edges = BTreeMap::new();
+        let mut proj_ctx = projection::ProjectionContext::new(tx, key).await?;
+        {
+            let mut prefetch = Vec::new();
+            for mutation in mutations {
+                match mutation {
+                    ItemMutation::Link { parent, child, .. } => {
+                        if let ItemRef::Id(id) = parent
+                            && let Ok(uuid) = crdt::node_id(id)
+                        {
+                            prefetch.push(uuid);
+                        }
+                        if let ItemRef::Id(id) = child
+                            && let Ok(uuid) = crdt::node_id(id)
+                        {
+                            prefetch.push(uuid);
+                        }
+                    }
+                    ItemMutation::MoveEdge { parent, .. } => {
+                        if let ItemRef::Id(id) = parent
+                            && let Ok(uuid) = crdt::node_id(id)
+                        {
+                            prefetch.push(uuid);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            proj_ctx.prefetch_local_endpoints(tx, key, &prefetch).await?;
+        }
         let mut append: BTreeMap<(String, String), VecDeque<Vec<u8>>> = BTreeMap::new();
         let mut append_counts = BTreeMap::<(String, String), usize>::new();
         let mut skip = 0;
@@ -292,7 +315,7 @@ impl Store {
                             title,
                             properties,
                             file: file.as_ref(),
-                            id: uuid::Uuid::new_v4().to_string(),
+                            id: uuid::Uuid::now_v7().to_string(),
                         });
                     }
                     let estimates: Vec<usize> =
@@ -332,6 +355,9 @@ impl Store {
                         )
                         .await?;
                     for record in records.into_iter().take(accepted) {
+                        if let Ok(uuid) = crdt::node_id(&record.id) {
+                            proj_ctx.note_local_created_item(uuid);
+                        }
                         created_items.insert(record.temp_id.to_owned(), record.id);
                     }
                     skip = accepted - 1;
@@ -351,15 +377,16 @@ impl Store {
                     }
                     let parent = resolve(parent, &created_items)?.to_owned();
                     let child = resolve(child, &created_items)?.to_owned();
-                    let p = timed!(EndpointRead, item_row(tx, key, &parent).await)?;
-                    let c = timed!(EndpointRead, item_row(tx, key, &child).await)?;
-                    if !p.alive || !c.alive {
-                        return Err(ItemError::NotFound);
-                    }
+                    proj_ctx
+                        .require_local_alive_endpoint(tx, key, &parent)
+                        .await?;
+                    proj_ctx
+                        .require_local_alive_endpoint(tx, key, &child)
+                        .await?;
                     let relation = crdt::identifier(relation)?;
                     let types = crdt::normalize_types(types)?;
                     let append_key = (parent.clone(), relation.clone());
-                    let public_id = uuid::Uuid::new_v4().to_string();
+                    let public_id = uuid::Uuid::now_v7().to_string();
                     let position = if matches!(order, ItemOrderTarget::End) {
                         if append_counts.is_empty() {
                             // Count each ordering view once per consecutive End run.
@@ -468,19 +495,21 @@ impl Store {
                             };
                             // End links cannot change any endpoint's liveness.
                             if next_parent != parent {
-                                match timed!(EndpointRead, item_row(tx, key, next_parent).await) {
-                                    Ok(p) if p.alive => {}
-                                    Ok(_) | Err(ItemError::NotFound) => break,
+                                match proj_ctx
+                                    .require_local_alive_endpoint(tx, key, next_parent)
+                                    .await
+                                {
+                                    Ok(()) => {}
+                                    Err(ItemError::NotFound) => break,
                                     Err(error) => return Err(error),
                                 }
                             }
-                            let c = match timed!(EndpointRead, item_row(tx, key, child).await) {
-                                Ok(c) => c,
+                            match proj_ctx.require_local_alive_endpoint(tx, key, child).await {
+                                Ok(()) => {}
                                 Err(ItemError::NotFound) => break,
                                 Err(error) => return Err(error),
                             };
-                            if !c.alive
-                                || crdt::edge_name(&next_relation, name).is_err()
+                            if crdt::edge_name(&next_relation, name).is_err()
                                 || crdt::properties_json(properties, MAX_ITEM_PROPERTIES_BYTES)
                                     .is_err()
                             {
@@ -524,14 +553,14 @@ impl Store {
                                 types: next_types,
                                 name,
                                 properties,
-                                id: uuid::Uuid::new_v4().to_string(),
+                                id: uuid::Uuid::now_v7().to_string(),
                                 position,
                             });
                         }
                     }
                     // Order repair may have changed an existing candidate. Drain
                     // its projection before the append's isolated encoding trial.
-                    flush(tx, key, &mut row, &mut candidates, next).await?;
+                    flush(tx, key, &mut row, &mut candidates, next, &mut proj_ctx).await?;
                     let mut buckets = BTreeMap::<u8, Vec<&Linking<'_>>>::new();
                     for record in &records {
                         buckets
@@ -578,14 +607,20 @@ impl Store {
                                     }),
                                 )
                                 .await?;
+                            for record in &pending[..accepted] {
+                                if let Ok(uuid) = crdt::edge_id(&record.id) {
+                                    proj_ctx.note_local_created_edge(uuid);
+                                }
+                            }
                             pending = &pending[accepted..];
                             if !pending.is_empty() {
-                                projection::project(
+                                projection::project_one(
                                     tx,
                                     key,
                                     &mut row,
                                     candidates.get_mut(&doc_id).ok_or(ItemError::Schema)?,
                                     next,
+                                    &mut proj_ctx,
                                 )
                                 .await?;
                             }
@@ -646,9 +681,15 @@ impl Store {
                         }
                         ItemMutation::Delete { .. } => {
                             crdt::delete(&meta)?;
+                            if let Ok(uuid) = crdt::node_id(resolve(r, &created_items)?) {
+                                proj_ctx.note_local_item_alive(uuid, false);
+                            }
                         }
                         ItemMutation::Restore { .. } => {
                             crdt::restore(&meta)?;
+                            if let Ok(uuid) = crdt::node_id(resolve(r, &created_items)?) {
+                                proj_ctx.note_local_item_alive(uuid, true);
+                            }
                         }
                         _ => unreachable!(),
                     }
@@ -710,9 +751,9 @@ impl Store {
                                 return Err(ItemError::NotFound);
                             }
                             let parent = resolve(parent, &created_items)?.to_owned();
-                            if !timed!(EndpointRead, item_row(tx, key, &parent).await)?.alive {
-                                return Err(ItemError::NotFound);
-                            }
+                            proj_ctx
+                                .require_local_alive_endpoint(tx, key, &parent)
+                                .await?;
                             let position = self
                                 .order_position(
                                     tx,
@@ -733,12 +774,15 @@ impl Store {
                             )?;
                         }
                         ItemMutation::ReorderEdge { order, .. } => {
-                            if !old.alive
-                                || !timed!(EndpointRead, item_row(tx, key, &parent_id).await)?.alive
-                                || !timed!(EndpointRead, item_row(tx, key, &child_id).await)?.alive
-                            {
+                            if !old.alive {
                                 return Err(ItemError::NotFound);
                             }
+                            proj_ctx
+                                .require_local_alive_endpoint(tx, key, &parent_id)
+                                .await?;
+                            proj_ctx
+                                .require_local_alive_endpoint(tx, key, &child_id)
+                                .await?;
                             if matches!(
                                 order,
                                 ItemOrderTarget::Before { edge_id: anchor }
@@ -771,7 +815,7 @@ impl Store {
                     }
                 }
             }
-            flush(tx, key, &mut row, &mut candidates, next).await?;
+            flush(tx, key, &mut row, &mut candidates, next, &mut proj_ctx).await?;
         }
         timed!(
             SchemaReconcile,

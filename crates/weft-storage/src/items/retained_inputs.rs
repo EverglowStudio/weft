@@ -122,12 +122,21 @@ pub(super) async fn require_unretained(
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,
 ) -> ItemResult<()> {
-    let mut query = owners(key);
-    query.expr(Expr::val(1)).limit(1);
-    if db!(tx.query_one(&query))?.is_some() {
+    if has_active_retainers(tx, key).await? {
         return Err(ItemError::Conflict);
     }
     Ok(())
+}
+
+/// Fast per-transaction presence check so writes with zero active retainers
+/// bypass `retained_inputs::capture` completely.
+pub(super) async fn has_active_retainers(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+) -> ItemResult<bool> {
+    let mut query = owners(key);
+    query.expr(Expr::val(1)).limit(1);
+    Ok(db!(tx.query_one(&query))?.is_some())
 }
 
 async fn insert_owner(

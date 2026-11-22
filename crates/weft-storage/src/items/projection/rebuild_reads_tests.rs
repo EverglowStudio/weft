@@ -394,7 +394,8 @@ async fn attempt(
         )
         .await
     } else {
-        project(&tx, &fixture.key, &mut row, &mut candidate, next).await
+        let mut ctx = ProjectionContext::new(&tx, &fixture.key).await.unwrap();
+        project_one(&tx, &fixture.key, &mut row, &mut candidate, next, &mut ctx).await
     };
     let loads = endpoints
         .reads

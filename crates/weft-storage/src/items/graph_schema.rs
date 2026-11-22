@@ -259,6 +259,7 @@ pub(super) async fn project_item(
     old: Option<&item::Model>,
     changes: &mut Changes,
     next: i64,
+    has_retainers: bool,
 ) -> ItemResult<()> {
     let id = &value.summary.id;
     changes.items.insert(id.clone());
@@ -321,7 +322,7 @@ pub(super) async fn project_item(
     let enable = additive::only_enables_index(existing.as_ref(), &model, &registration.name)
         .then(|| id.clone());
     changes.record_definition((model.kind.clone(), registration.name.clone()), enable);
-    if existing.is_some() {
+    if existing.is_some() && has_retainers {
         retained_inputs::capture(
             tx,
             key,

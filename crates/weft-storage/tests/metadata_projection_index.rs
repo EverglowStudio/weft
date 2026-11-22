@@ -698,3 +698,261 @@ async fn later_mutation_failure_rolls_back_batched_projection() {
     assert_index_rows(&store, &key, &[("item", id)], [0, 0, 0]).await;
     store.close().await.unwrap();
 }
+
+#[derive(Default)]
+struct PhaseCounts {
+    counts: std::sync::Mutex<std::collections::BTreeMap<String, usize>>,
+}
+
+struct PhaseVisitor<'a>(&'a std::sync::Mutex<std::collections::BTreeMap<String, usize>>);
+
+impl tracing::field::Visit for PhaseVisitor<'_> {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "phase" {
+            *self
+                .0
+                .lock()
+                .unwrap()
+                .entry(value.to_owned())
+                .or_default() += 1;
+        }
+    }
+
+    fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+}
+
+impl tracing::Subscriber for PhaseCounts {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target() == "weft_storage::items::apply_timing"
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        event.record(&mut PhaseVisitor(&self.counts));
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+async fn table_count(store: &Store, table: &str) -> i64 {
+    let query = Query::select()
+        .expr_as(Func::count(Expr::val(1)), Alias::new("c"))
+        .from(Alias::new(table))
+        .to_owned();
+    store
+        .connection()
+        .query_one(&query)
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get::<i64>("", "c")
+        .unwrap()
+}
+
+async fn stage3_batch_projection_contract(source_url: &str) {
+    use std::sync::Arc;
+    use tracing::instrument::WithSubscriber;
+
+    let key = ItemSpaceKey {
+        app_id: "stage3-batch-projection".into(),
+        workspace_id: format!("ws-{}", uuid::Uuid::new_v4()),
+    };
+    let source = if source_url == "sqlite::memory:" {
+        Store::open(source_url).await.unwrap()
+    } else {
+        Store::migrate(source_url).await.unwrap();
+        Store::open_existing(source_url).await.unwrap()
+    };
+    let peer = Store::open("sqlite::memory:").await.unwrap();
+
+    let seed = source
+        .item_mutate(
+            &key,
+            "seed",
+            None,
+            &[
+                item_support::indexed_property("tag"),
+                metadata_item("parent", vec!["test:folder".into()], ItemProperties::new()),
+            ],
+        )
+        .await
+        .unwrap();
+    let parent_id = seed.created_items["parent"].clone();
+    item_support::forward(&source, &peer, &key).await;
+
+    // 512 new items (> 500 BULK_INSERT_ROWS) + 512 new edges to an existing parent.
+    let mut batch = Vec::with_capacity(1024);
+    for index in 0..512 {
+        batch.push(metadata_item(
+            &format!("item-{index}"),
+            vec!["test:node".into()],
+            ItemProperties::from([("tag".into(), json!(format!("v-{index}")))]),
+        ));
+    }
+    for index in 0..512 {
+        batch.push(ItemMutation::Link {
+            temp_id: format!("edge-{index}"),
+            parent: ItemRef::Id(parent_id.clone()),
+            child: ItemRef::Temp(format!("item-{index}")),
+            relation: "contains".into(),
+            types: vec!["test:link".into()],
+            name: format!("e-{index}"),
+            properties: ItemProperties::from([("tag".into(), json!(format!("e-{index}")))]),
+            order: ItemOrderTarget::End,
+        });
+    }
+
+    let local_counts = Arc::new(PhaseCounts::default());
+    let applied = source
+        .item_mutate(&key, "batch-512", None, &batch)
+        .with_subscriber(local_counts.clone())
+        .await
+        .unwrap();
+    assert_eq!(applied.created_items.len(), 512);
+    assert_eq!(applied.created_edges.len(), 512);
+    {
+        let counts = local_counts.counts.lock().unwrap();
+        let endpoint_reads = counts.get("endpoint_read").copied().unwrap_or(0);
+        let owner_reads = counts.get("owner_read").copied().unwrap_or(0);
+        let owner_writes = counts.get("owner_write").copied().unwrap_or(0);
+        assert!(
+            endpoint_reads <= 1,
+            "expected <= 1 EndpointRead SELECT for 520-edge local batch, got {endpoint_reads}"
+        );
+        assert_eq!(
+            owner_reads, 0,
+            "expected 0 OwnerRead SELECTs for newly created local items/edges, got {owner_reads}"
+        );
+        assert!(
+            owner_writes <= 4,
+            "expected <= 4 multi-value OwnerWrite INSERTs for 520 items + 520 edges, got {owner_writes}"
+        );
+    }
+
+    let sync_counts = Arc::new(PhaseCounts::default());
+    item_support::forward(&source, &peer, &key)
+        .with_subscriber(sync_counts.clone())
+        .await;
+    {
+        let counts = sync_counts.counts.lock().unwrap();
+        let endpoint_reads = counts.get("endpoint_read").copied().unwrap_or(0);
+        assert!(
+            endpoint_reads <= 1,
+            "expected <= 1 EndpointRead SELECT for 520-edge sync receive, got {endpoint_reads}"
+        );
+    }
+
+    // active_retainers == 0 bypasses all *_history writes on update.
+    let first_item = applied.created_items["item-0"].clone();
+    let first_edge = applied.created_edges["edge-0"].clone();
+    source
+        .item_mutate(
+            &key,
+            "edit-unretained",
+            None,
+            &[
+                ItemMutation::SetProperty {
+                    item: ItemRef::Id(first_item.clone()),
+                    key: "tag".into(),
+                    value: Some(json!("updated-unretained")),
+                },
+                ItemMutation::SetEdgeName {
+                    edge_id: first_edge.clone(),
+                    name: "updated-edge-unretained".into(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    for history_table in [
+        "weft_item_history",
+        "weft_item_edge_history",
+        "weft_item_type_history",
+        "weft_item_property_history",
+        "weft_item_presence_history",
+    ] {
+        assert_eq!(
+            table_count(&source, history_table).await,
+            0,
+            "expected zero before-image rows in {history_table} with no active retainer"
+        );
+    }
+
+    // active_retainers > 0 still captures exact before-images on update.
+    let retained = source.item_retain_current(&key, "retainer-1").await.unwrap();
+    source
+        .item_mutate(
+            &key,
+            "edit-retained",
+            None,
+            &[
+                ItemMutation::SetProperty {
+                    item: ItemRef::Id(first_item.clone()),
+                    key: "tag".into(),
+                    value: Some(json!("updated-retained")),
+                },
+                ItemMutation::SetEdgeName {
+                    edge_id: first_edge.clone(),
+                    name: "updated-edge-retained".into(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    assert!(table_count(&source, "weft_item_history").await > 0);
+    assert!(table_count(&source, "weft_item_edge_history").await > 0);
+    assert!(table_count(&source, "weft_item_property_history").await > 0);
+    source.item_release_retained(&retained).await.unwrap();
+    source.item_prune_retained(&key, 128).await.unwrap();
+
+    // Live batched projection matches from_genesis full rebuild on every table count and state.
+    let live_state = source.item_state(&key).await.unwrap();
+    let mut live_counts = Vec::new();
+    for table in [
+        "weft_item",
+        "weft_item_edge",
+        "weft_item_type",
+        "weft_item_property",
+        "weft_item_presence",
+    ] {
+        live_counts.push((table, table_count(&source, table).await));
+    }
+    source.item_rebuild_from_genesis(&key).await.unwrap();
+    assert_eq!(source.item_state(&key).await.unwrap(), live_state);
+    for (table, expected) in live_counts {
+        assert_eq!(
+            table_count(&source, table).await,
+            expected,
+            "table {table} row count mismatch after item_rebuild_from_genesis"
+        );
+    }
+    assert_eq!(
+        source.item_get(&key, &first_item).await.unwrap().unwrap().properties["tag"],
+        json!("updated-retained")
+    );
+
+    source.close().await.unwrap();
+    peer.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn stage3_batch_projection_endpoint_budget_retainer_bypass_and_genesis_parity() {
+    stage3_batch_projection_contract("sqlite::memory:").await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "requires a fresh empty isolated WEFT_TEST_DATABASE_URL PostgreSQL database"]
+async fn postgres_stage3_batch_projection_endpoint_budget_retainer_bypass_and_genesis_parity() {
+    let url = std::env::var("WEFT_TEST_DATABASE_URL").expect("isolated PostgreSQL fixture");
+    assert!(url.starts_with("postgres://") || url.starts_with("postgresql://"));
+    stage3_batch_projection_contract(&url).await;
+}
