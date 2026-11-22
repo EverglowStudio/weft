@@ -371,6 +371,8 @@ pub enum ItemError {
     SchemaViolation,
     #[error("metadata property has no enabled value index")]
     PropertyNotIndexed { property: String },
+    #[error("item space projections require rebuild")]
+    RebuildRequired,
     #[error("CRDT operation failed")]
     Crdt,
     #[error("database operation failed")]

@@ -52,6 +52,7 @@ fn item_rpc_mapping_preserves_classification_and_local_database_causes() {
             },
             ErrorCode::FailedPrecondition,
         ),
+        (ItemError::RebuildRequired, ErrorCode::FailedPrecondition),
         (
             ItemError::from(DbErr::Query(RuntimeErr::Internal(SECRET.into()))),
             ErrorCode::Unavailable,

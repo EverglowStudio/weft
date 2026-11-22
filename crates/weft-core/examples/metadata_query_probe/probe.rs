@@ -341,6 +341,7 @@ fn item_error(error: ItemError) -> &'static str {
         ItemError::Schema => "schema",
         ItemError::SchemaViolation => "schema_violation",
         ItemError::PropertyNotIndexed { .. } => "property_not_indexed",
+        ItemError::RebuildRequired => "rebuild_required",
         ItemError::Crdt => "crdt",
         ItemError::Database(_) => "database",
     }

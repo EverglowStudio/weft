@@ -1072,6 +1072,7 @@ mod tests {
             warmup: 0,
             page_size: 2,
             rebuild: false,
+            from_genesis: false,
             sync_target: None,
             apply_timing: false,
             full_traversal: false,
@@ -1083,6 +1084,7 @@ mod tests {
             build_report: None,
             transfer_report: None,
             transfer_report_sha256: None,
+            baseline_report: None,
         };
         let mut fixture = Fixture::open(&options).unwrap();
         let mut map = File::create(options.root.join("identities.bin")).unwrap();

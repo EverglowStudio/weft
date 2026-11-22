@@ -30,6 +30,115 @@ struct Endpoint {
     types: String,
 }
 
+pub(in crate::items) struct EndpointView<'a> {
+    pub alive: bool,
+    pub types: &'a [String],
+}
+
+pub(in crate::items) trait EndpointLookup {
+    fn lookup_endpoint(&self, id: &str) -> Option<EndpointView<'_>>;
+}
+
+pub(in crate::items) fn compute_owner_issues(
+    owner_id: &str,
+    alive: bool,
+    types: &[String],
+    properties: &ItemProperties,
+    relation: Option<(&str, &str, &str)>,
+    endpoints: &impl EndpointLookup,
+    reg: &Registry,
+) -> ItemResult<Vec<(Vec<u8>, String)>> {
+    let mut issues = Issues::new();
+    if !alive {
+        return Ok(Vec::new());
+    }
+    if relation.is_none() {
+        issues.extend(
+            reg.definition_issues
+                .get(owner_id)
+                .into_iter()
+                .flatten()
+                .cloned(),
+        );
+    }
+    for type_id in types {
+        if let Some(selected) = reg.types.get(type_id) {
+            ready(selected, &mut issues);
+        }
+    }
+    for (name, value) in properties {
+        if name == SCHEMA_DEFINITION_PROPERTY {
+            continue;
+        }
+        let Some(selected) = reg.properties.get(name) else {
+            continue;
+        };
+        let Some(Rule::Property(rule)) = ready(selected, &mut issues) else {
+            continue;
+        };
+        let Some(values) = members(rule, value) else {
+            issues.insert((selected.id.clone(), ItemSchemaIssueCode::Cardinality));
+            continue;
+        };
+        for value in values {
+            let valid = match rule.value_type {
+                ItemSchemaValueType::Any => true,
+                ItemSchemaValueType::Null => value.is_null(),
+                ItemSchemaValueType::Bool => value.is_boolean(),
+                ItemSchemaValueType::Integer => value.as_i64().is_some(),
+                ItemSchemaValueType::Unsigned => value.as_u64().is_some(),
+                ItemSchemaValueType::Float => value.is_f64(),
+                ItemSchemaValueType::String => value.is_string(),
+                ItemSchemaValueType::Object => value.is_object(),
+                ItemSchemaValueType::Array => value.is_array(),
+                ItemSchemaValueType::Ref => {
+                    value.as_str().is_some_and(|s| crdt::node_id(s).is_ok())
+                }
+            };
+            if !valid {
+                issues.insert((selected.id.clone(), ItemSchemaIssueCode::ValueType));
+                continue;
+            }
+            if rule.value_type == ItemSchemaValueType::Ref {
+                let id = value.as_str().ok_or(ItemError::Schema)?;
+                match endpoints.lookup_endpoint(id) {
+                    Some(row) if row.alive => {
+                        if !rule.ref_types.iter().all(|r| row.types.contains(r)) {
+                            issues
+                                .insert((selected.id.clone(), ItemSchemaIssueCode::ReferenceTypes));
+                        }
+                    }
+                    _ => {
+                        issues.insert((selected.id.clone(), ItemSchemaIssueCode::MissingReference));
+                    }
+                }
+            }
+        }
+    }
+    if let Some((relation_name, source_id, target_id)) = relation {
+        if let Some(selected) = reg.relations.get(relation_name) {
+            let source = endpoints.lookup_endpoint(source_id).ok_or(ItemError::Schema)?;
+            let target = endpoints.lookup_endpoint(target_id).ok_or(ItemError::Schema)?;
+            if source.alive && target.alive {
+                if let Some(Rule::Relation(rule)) = ready(selected, &mut issues) {
+                    for (item, required, code) in [
+                        (&source, &rule.source_types, ItemSchemaIssueCode::SourceTypes),
+                        (&target, &rule.target_types, ItemSchemaIssueCode::TargetTypes),
+                    ] {
+                        if !required.iter().all(|r| item.types.contains(r)) {
+                            issues.insert((selected.id.clone(), code));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    issues
+        .into_iter()
+        .map(|(schema, code)| Ok((physical_keys::uuid_bytes(&schema)?, code_text(code)?)))
+        .collect()
+}
+
 type Endpoints = BTreeMap<String, Endpoint>;
 type Issues = BTreeSet<(String, ItemSchemaIssueCode)>;
 

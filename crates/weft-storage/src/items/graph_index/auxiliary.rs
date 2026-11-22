@@ -2,14 +2,14 @@
 use super::*;
 use std::collections::BTreeMap;
 
-const PRESENCE: [&str; 5] = [
+pub(in crate::items) const PRESENCE: [&str; 5] = [
     "space_id",
     "owner_kind",
     "owner_key",
     "property_id",
     "valid_from",
 ];
-const REFERENCES: [&str; 6] = [
+pub(in crate::items) const REFERENCES: [&str; 6] = [
     "space_id",
     "owner_kind",
     "owner_key",
@@ -17,13 +17,18 @@ const REFERENCES: [&str; 6] = [
     "target_id",
     "valid_from",
 ];
-const TIMES: [&str; 6] = [
+pub(in crate::items) const TIMES: [&str; 6] = [
     "space_id",
     "owner_kind",
     "owner_key",
     "path_id",
     "time_key",
     "valid_from",
+];
+pub(super) const REBUILD_INDEX_NAMES: [&str; 3] = [
+    "weft_item_presence_lookup",
+    "weft_item_reference_lookup",
+    "weft_item_time_order",
 ];
 const TABLES: [(&str, &[&str]); 3] = [
     ("weft_item_presence", &PRESENCE),
@@ -73,6 +78,10 @@ pub(super) async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
         create.primary_key(&mut primary);
         db!(tx.execute(&create))?;
     }
+    create_rebuild_indexes(tx).await
+}
+
+pub(super) async fn create_rebuild_indexes(tx: &DatabaseTransaction) -> ItemResult<()> {
     for (name, table, columns) in [
         (
             "weft_item_presence_lookup",
@@ -180,7 +189,7 @@ pub(super) async fn clear(
 
 /// These candidate references deliberately do not depend on an active Ref definition.
 /// Only a top-level string or a direct array member can be a Ref One/Many value.
-pub(super) fn references(value: &serde_json::Value) -> BTreeSet<&str> {
+pub(in crate::items) fn references(value: &serde_json::Value) -> BTreeSet<&str> {
     let values = match value {
         serde_json::Value::Array(values) => values.as_slice(),
         value => std::slice::from_ref(value),

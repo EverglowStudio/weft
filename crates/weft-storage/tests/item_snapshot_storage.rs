@@ -432,7 +432,7 @@ async fn postgres_current_layout_keeps_storage_and_old_layout_is_rejected() {
         reopened.close().await.unwrap();
     }
     let db = Database::connect(&url).await.unwrap();
-    for version in [1, 7, 10] {
+    for version in [1, 7, 10, 15] {
         let old = Query::update()
             .table(Alias::new("weft_item_space"))
             .value(Alias::new("schema_version"), version)

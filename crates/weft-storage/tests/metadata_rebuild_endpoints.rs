@@ -131,6 +131,12 @@ async fn assert_rebuild_matches_live(store: &Store, key: &ItemSpaceKey, ids: &[S
         assert_eq!(store.item_get(key, id).await.unwrap(), items[i]);
         assert_eq!(children(store, key, id).await, visible[i]);
     }
+    assert_eq!(store.item_rebuild_from_genesis(key).await.unwrap(), state);
+    assert_eq!(edge_facts(store, key).await, edges);
+    for (i, id) in ids.iter().enumerate() {
+        assert_eq!(store.item_get(key, id).await.unwrap(), items[i]);
+        assert_eq!(children(store, key, id).await, visible[i]);
+    }
 }
 
 async fn contract(store: &Store) {

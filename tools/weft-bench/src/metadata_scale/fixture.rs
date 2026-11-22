@@ -1009,6 +1009,7 @@ mod tests {
             warmup: 0,
             page_size: 2,
             rebuild: false,
+            from_genesis: false,
             sync_target: None,
             apply_timing: false,
             full_traversal: false,
@@ -1020,6 +1021,7 @@ mod tests {
             build_report: None,
             transfer_report: None,
             transfer_report_sha256: None,
+            baseline_report: None,
         };
         assert!(
             matches!(Fixture::open(&options), Err(error) if error.to_string().contains("old fixture format rejected"))

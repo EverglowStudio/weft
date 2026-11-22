@@ -78,8 +78,7 @@ pub(super) async fn project(
     project_inner(tx, key, row, candidate, next, false, None).await
 }
 
-/// Project canonical owners, definitions and dependencies into a cleared space.
-/// The unretained rebuild caller must populate values once the registry is final.
+#[allow(dead_code)]
 pub(super) async fn project_for_rebuild(
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,

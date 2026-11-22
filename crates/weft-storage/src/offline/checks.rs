@@ -50,6 +50,7 @@ pub(super) async fn check(
     // A historical worker_id survives pause/complete and is not an active lease.
     for (table, condition) in [
         (SPACE, col("r", "pending").ne(0)),
+        (SPACE, col("r", "rebuild_required").eq(true)),
         (BODY, col("r", "pending").ne(0)),
         (
             OPERATION,

@@ -43,6 +43,7 @@ pub(super) struct Options {
     warmup: usize,
     page_size: u32,
     rebuild: bool,
+    from_genesis: bool,
     sync_target: Option<PathBuf>,
     apply_timing: bool,
     full_traversal: bool,
@@ -59,7 +60,7 @@ pub(super) struct Options {
 
 impl Options {
     fn parse() -> Result<Option<Self>> {
-        let usage = "metadata_scale seed|shard-metrics|stage3-metrics|grow|view-input|view-probe|probe|reopen|audit|plan|sample --data-root 新目录 [--count 1000000] [--seed metadata-graph-v2] [--batch-size 512] [--samples 3] [--warmup 1] [--page-size 128] [--rebuild] [--sync-target 新目录] [--apply-timing] [--full-traversal] [--case query_name] [grow: --target-edges T --seed-report PATH --build-report PATH [--max-batches K] [--resume-from PATH]] [view-input: --max-batches K --resume-from PATH] [view-probe: --resume-from PATH]\n批次按实际 mutation 数（2..1024）与完整命令 4MiB 先到者截断。默认完整遍历代表查询；--full-traversal 遍历全部场景，百万随机续页可能重复扫描所有候选，请显式评估成本。重开前须先运行 probe 或 audit 生成独立 oracle 回执。";
+        let usage = "metadata_scale seed|shard-metrics|stage3-metrics|grow|view-input|view-probe|probe|reopen|audit|plan|sample --data-root 新目录 [--count 1000000] [--seed metadata-graph-v2] [--batch-size 512] [--samples 3] [--warmup 1] [--page-size 128] [--rebuild] [--from-genesis] [--sync-target 新目录] [--apply-timing] [--full-traversal] [--case query_name] [grow: --target-edges T --seed-report PATH --build-report PATH [--max-batches K] [--resume-from PATH]] [view-input: --max-batches K --resume-from PATH] [view-probe: --resume-from PATH]\n批次按实际 mutation 数（2..1024）与完整命令 4MiB 先到者截断。默认完整遍历代表查询；--full-traversal 遍历全部场景，百万随机续页可能重复扫描所有候选，请显式评估成本。重开前须先运行 probe 或 audit 生成独立 oracle 回执。";
         let mut args = std::env::args().skip(1);
         let phase = args.next().ok_or(usage)?;
         if matches!(phase.as_str(), "--help" | "-h") {
@@ -96,6 +97,7 @@ impl Options {
             warmup: 1,
             page_size: 128,
             rebuild: false,
+            from_genesis: false,
             sync_target: None,
             apply_timing: false,
             full_traversal: false,
@@ -114,6 +116,10 @@ impl Options {
             require(seen.insert(flag.clone()), "duplicate option")?;
             if flag == "--rebuild" {
                 result.rebuild = true;
+                continue;
+            }
+            if flag == "--from-genesis" {
+                result.from_genesis = true;
                 continue;
             }
             if flag == "--apply-timing" {
@@ -170,6 +176,10 @@ impl Options {
         require(
             result.phase == "audit" || (!result.rebuild && result.sync_target.is_none()),
             "rebuild/sync-target require audit",
+        )?;
+        require(
+            !result.from_genesis || (result.phase == "audit" && result.rebuild),
+            "--from-genesis requires audit --rebuild",
         )?;
         require(
             match result.phase.as_str() {

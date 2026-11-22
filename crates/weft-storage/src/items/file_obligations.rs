@@ -73,6 +73,7 @@ impl Store {
         {
             return Err(ItemError::InvalidPage);
         }
+        super::persistence::require_all_ready(tx).await?;
         let bound = u64::from(limit) + 1;
         let query = Query::select()
             .column((Alias::new("i"), Asterisk))

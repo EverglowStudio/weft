@@ -377,6 +377,7 @@ pub(super) async fn run() -> Result<()> {
         warmup: if formal { 5 } else { 0 },
         page_size: 128,
         rebuild: invocation.post_step == Some(post_grow::Step::Rebuild),
+        from_genesis: false,
         sync_target: post_grow::sync_target(&invocation)?,
         apply_timing: true,
         full_traversal: false,

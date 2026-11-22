@@ -304,6 +304,7 @@ fn fixture_options(root: PathBuf) -> Options {
         warmup: 0,
         page_size: 128,
         rebuild: false,
+        from_genesis: false,
         sync_target: None,
         apply_timing: false,
         full_traversal: false,
@@ -315,6 +316,7 @@ fn fixture_options(root: PathBuf) -> Options {
         build_report: None,
         transfer_report: None,
         transfer_report_sha256: None,
+        baseline_report: None,
     }
 }
 

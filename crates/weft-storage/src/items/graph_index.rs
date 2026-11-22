@@ -14,16 +14,16 @@ use sea_orm::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-mod auxiliary;
+pub(super) mod auxiliary;
 
-const TYPE_COLUMNS: [&str; 5] = [
+pub(super) const TYPE_COLUMNS: [&str; 5] = [
     "space_id",
     "owner_kind",
     "owner_key",
     "type_id",
     "valid_from",
 ];
-const PROPERTY_COLUMNS: [&str; 10] = [
+pub(super) const PROPERTY_COLUMNS: [&str; 10] = [
     "space_id",
     "owner_kind",
     "owner_key",
@@ -34,6 +34,13 @@ const PROPERTY_COLUMNS: [&str; 10] = [
     "value_hash",
     "value_data",
     "valid_from",
+];
+pub(super) const REBUILD_INDEX_NAMES: [&str; 5] = [
+    "weft_item_type_lookup",
+    "weft_item_property_lookup",
+    auxiliary::REBUILD_INDEX_NAMES[0],
+    auxiliary::REBUILD_INDEX_NAMES[1],
+    auxiliary::REBUILD_INDEX_NAMES[2],
 ];
 const BINARY_PROPERTY_COLUMNS: [&str; 4] = ["entry_id", "value_key", "value_hash", "value_data"];
 const VALUE_PREFIX_BYTES: usize = 64;
@@ -84,6 +91,10 @@ pub(super) async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
         create.primary_key(&mut primary);
         db!(tx.execute(&create))?;
     }
+    create_type_property_indexes(tx).await
+}
+
+async fn create_type_property_indexes(tx: &DatabaseTransaction) -> ItemResult<()> {
     for (name, table, columns) in [
         (
             "weft_item_type_lookup",
@@ -112,6 +123,46 @@ pub(super) async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
     }
     // Both primary keys begin with (space, owner kind, owner key), covering owner deletion.
     Ok(())
+}
+
+pub(super) async fn create_rebuild_indexes(tx: &DatabaseTransaction) -> ItemResult<()> {
+    auxiliary::create_rebuild_indexes(tx).await?;
+    create_type_property_indexes(tx).await
+}
+
+pub(super) struct EncodedPropertyRow {
+    pub path: String,
+    pub entry_id: Vec<u8>,
+    pub value_kind: String,
+    pub value_key: Vec<u8>,
+    pub value_hash: Vec<u8>,
+    pub value_data: Vec<u8>,
+}
+
+pub(super) fn encode_indexed_values(
+    properties: &ItemProperties,
+    indexed: &BTreeSet<String>,
+) -> ItemResult<(Vec<EncodedPropertyRow>, BTreeMap<String, i64>)> {
+    let mut rows = BTreeSet::new();
+    let mut times = BTreeMap::new();
+    for (name, value) in properties {
+        if indexed.contains(name) {
+            collect(&mut vec![name.clone()], value, &mut rows, &mut times)?;
+        }
+    }
+    let mut encoded = Vec::with_capacity(rows.len());
+    for (path, kind, value) in rows {
+        let entry = serde_json::to_vec(&(&path, &kind, &value)).map_err(|_| ItemError::Schema)?;
+        encoded.push(EncodedPropertyRow {
+            path,
+            entry_id: value_hash_bytes(&entry),
+            value_kind: kind,
+            value_key: key_prefix(&value).to_vec(),
+            value_hash: value_hash(&value),
+            value_data: value.into_bytes(),
+        });
+    }
+    Ok((encoded, times))
 }
 
 pub(super) async fn validate_schema(conn: &impl ConnectionTrait) -> ItemResult<()> {

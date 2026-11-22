@@ -339,6 +339,7 @@ async fn offsets(
         .filter(|v| !known.contains(&(*v as i32)))
         .collect())
 }
+#[cfg(test)]
 pub(super) async fn assemble(
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,

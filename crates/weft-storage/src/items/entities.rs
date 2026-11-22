@@ -22,6 +22,8 @@ pub(super) mod space {
         pub edge_records: i64,
         pub item_count: i64,
         pub edge_count: i64,
+        #[sea_orm(default_value = false)]
+        pub rebuild_required: bool,
     }
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
     pub enum Relation {}

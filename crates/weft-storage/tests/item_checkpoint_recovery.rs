@@ -712,10 +712,14 @@ async fn random_mixed_1000_batches_with_20_hard_kills_preserves_vv_state_and_pro
     assert_eq!(pre_rebuild_state.head, 1001);
     assert_eq!(pre_rebuild_state.change_head, 1001);
     let pre_rebuild_digest = projection_digest(&verify, &key).await;
-    let rebuilt_state = verify.item_rebuild(&key).await.unwrap();
-    assert_eq!(rebuilt_state, pre_rebuild_state);
-    let post_rebuild_digest = projection_digest(&verify, &key).await;
-    assert_eq!(post_rebuild_digest, pre_rebuild_digest);
+    let genesis_state = verify.item_rebuild_from_genesis(&key).await.unwrap();
+    assert_eq!(genesis_state, pre_rebuild_state);
+    let genesis_digest = projection_digest(&verify, &key).await;
+    assert_eq!(genesis_digest, pre_rebuild_digest);
+    let checkpoint_state = verify.item_rebuild(&key).await.unwrap();
+    assert_eq!(checkpoint_state, pre_rebuild_state);
+    let checkpoint_digest = projection_digest(&verify, &key).await;
+    assert_eq!(checkpoint_digest, pre_rebuild_digest);
 
     // Explicit checkpoint + close must flush remaining live tails cleanly.
     verify.item_checkpoint(&key).await.unwrap();
@@ -852,4 +856,123 @@ async fn external_tx_checkpoint_rollback_still_flushes_committed_tails_on_close(
         Store::check_offline(reopened.connection()).await.unwrap();
         reopened.close().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn rebuild_sigkill_child_worker() {
+    let Ok(db) = std::env::var("WEFT_REBUILD_SIGKILL_DB") else {
+        return;
+    };
+    let key = space_key("rebuild-sigkill");
+    let store = Store::open_existing(&format!("sqlite://{db}")).await.unwrap();
+    let _ = store.item_rebuild(&key).await;
+}
+
+#[tokio::test]
+async fn rebuild_sigkill_mid_tx2_persists_rebuild_required_and_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("rebuild_sigkill.sqlite");
+    let key = space_key("rebuild-sigkill");
+    let url = sqlite_url(&db_path);
+
+    let store = Store::open(&url).await.unwrap();
+    let mut first_id = String::new();
+    for batch in 0..8usize {
+        let mut mutations = Vec::with_capacity(512);
+        for offset in 0..512usize {
+            let idx = batch * 512 + offset;
+            mutations.push(create_item(
+                &format!("i{idx}"),
+                &format!("Item {idx:04}"),
+                json!({"batch": batch, "idx": idx, "tags": ["sigkill", "rebuild"]}),
+            ));
+        }
+        let res = store
+            .item_mutate(&key, &format!("seed-{batch}"), None, &mutations)
+            .await
+            .unwrap();
+        if batch == 0 {
+            first_id = res.created_items["i0"].clone();
+        }
+    }
+    let expected_state = store.item_state(&key).await.unwrap();
+    assert_eq!(expected_state.item_count, 4096);
+    store.close().await.unwrap();
+
+    let observer = Store::open_existing(&format!("sqlite://{}", db_path.display()))
+        .await
+        .unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let mut child = Command::new(exe)
+        .arg("--exact")
+        .arg("rebuild_sigkill_child_worker")
+        .arg("--nocapture")
+        .env("WEFT_REBUILD_SIGKILL_DB", db_path.to_str().unwrap())
+        .spawn()
+        .unwrap();
+
+    let mut killed = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
+        if observer.item_rebuild_required(&key).await.unwrap() {
+            let _ = child.kill();
+            killed = true;
+            break;
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("child finished rebuild before parent observed rebuild_required: {status}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let status = child.wait().unwrap();
+    observer.close().await.unwrap();
+    assert!(killed, "parent did not observe rebuild_required within deadline");
+    assert!(
+        !status.success(),
+        "SIGKILL child unexpectedly exited cleanly: {status}"
+    );
+
+    let reopened = Store::open_existing(&format!("sqlite://{}", db_path.display()))
+        .await
+        .unwrap();
+    assert!(reopened.item_rebuild_required(&key).await.unwrap());
+    assert!(Store::check_offline(reopened.connection()).await.is_err());
+    assert_eq!(
+        reopened.item_state(&key).await,
+        Err(ItemError::RebuildRequired)
+    );
+    assert_eq!(
+        reopened.item_get(&key, &first_id).await,
+        Err(ItemError::RebuildRequired)
+    );
+    assert_eq!(
+        reopened
+            .item_mutate(
+                &key,
+                "post-crash-blocked",
+                None,
+                &[create_item("blocked", "Blocked", json!({}))],
+            )
+            .await,
+        Err(ItemError::RebuildRequired)
+    );
+
+    let recovered = reopened.item_rebuild(&key).await.unwrap();
+    assert_eq!(recovered, expected_state);
+    assert!(!reopened.item_rebuild_required(&key).await.unwrap());
+    Store::check_offline(reopened.connection()).await.unwrap();
+    assert_eq!(
+        reopened
+            .item_get(&key, &first_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .summary
+            .title,
+        "Item 0000"
+    );
+    let genesis = reopened.item_rebuild_from_genesis(&key).await.unwrap();
+    assert_eq!(genesis, expected_state);
+    Store::check_offline(reopened.connection()).await.unwrap();
+    reopened.close().await.unwrap();
 }

@@ -1,7 +1,12 @@
 use super::{Options, Result, database_url, fixture::*, millis, probe, require};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs::File, path::Path, time::Instant};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs::File,
+    path::Path,
+    time::Instant,
+};
 use weft_storage::{
     Store,
     items::*,
@@ -91,6 +96,467 @@ async fn count_rows(store: &Store, query: &SelectStatement) -> Result<u64> {
         .try_get("", "n")?;
     require(count >= 0, "negative projection count")?;
     Ok(count as u64)
+}
+
+fn hash_bytes(hasher: &mut blake3::Hasher, value: &[u8]) {
+    hasher.update(&(value.len() as u64).to_le_bytes());
+    hasher.update(value);
+}
+
+fn hash_str(hasher: &mut blake3::Hasher, value: &str) {
+    hash_bytes(hasher, value.as_bytes());
+}
+
+fn hash_opt_str(hasher: &mut blake3::Hasher, value: Option<&str>) {
+    match value {
+        Some(text) => {
+            hasher.update(&[1]);
+            hash_str(hasher, text);
+        }
+        None => {
+            hasher.update(&[0]);
+        }
+    }
+}
+
+fn hash_opt_i64(hasher: &mut blake3::Hasher, value: Option<i64>) {
+    match value {
+        Some(number) => {
+            hasher.update(&[1]);
+            hasher.update(&number.to_le_bytes());
+        }
+        None => {
+            hasher.update(&[0]);
+        }
+    }
+}
+
+fn finalize_table_digest(
+    overall: &mut blake3::Hasher,
+    tables: &mut BTreeMap<String, String>,
+    name: &str,
+    mut row_hashes: Vec<[u8; 32]>,
+) {
+    row_hashes.sort_unstable();
+    let mut table_hasher = blake3::Hasher::new();
+    hash_str(&mut table_hasher, name);
+    table_hasher.update(&(row_hashes.len() as u64).to_le_bytes());
+    hash_str(overall, name);
+    overall.update(&(row_hashes.len() as u64).to_le_bytes());
+    for row_hash in &row_hashes {
+        table_hasher.update(row_hash);
+        overall.update(row_hash);
+    }
+    tables.insert(name.to_owned(), table_hasher.finalize().to_hex().to_string());
+}
+
+fn resolve_owner<'a>(
+    owner_kind: i64,
+    owner_key: i64,
+    items: &'a HashMap<i64, Vec<u8>>,
+    edges: &'a HashMap<i64, Vec<u8>>,
+) -> Result<&'a [u8]> {
+    match owner_kind {
+        0 => items
+            .get(&owner_key)
+            .map(Vec::as_slice)
+            .ok_or_else(|| "dangling item owner_key in projection digest".into()),
+        1 => edges
+            .get(&owner_key)
+            .map(Vec::as_slice)
+            .ok_or_else(|| "dangling edge owner_key in projection digest".into()),
+        _ => Err("invalid owner_kind in projection digest".into()),
+    }
+}
+
+async fn projection_digest(store: &Store) -> Result<Value> {
+    let mut names = HashMap::new();
+    let name_query = Query::select()
+        .columns([Alias::new("name_id"), Alias::new("name")])
+        .from(Alias::new("weft_item_name"))
+        .and_where(Expr::col(Alias::new("space_id")).eq(space_id()))
+        .to_owned();
+    for row in store.connection().query_all(&name_query).await? {
+        let id: i64 = row.try_get("", "name_id")?;
+        let name: String = row.try_get("", "name")?;
+        names.insert(id, name);
+    }
+
+    let mut paths = HashMap::new();
+    let path_query = Query::select()
+        .columns([Alias::new("path_id"), Alias::new("path")])
+        .from(Alias::new("weft_item_path"))
+        .and_where(Expr::col(Alias::new("space_id")).eq(space_id()))
+        .to_owned();
+    for row in store.connection().query_all(&path_query).await? {
+        let id: i64 = row.try_get("", "path_id")?;
+        let path: String = row.try_get("", "path")?;
+        paths.insert(id, path);
+    }
+
+    let mut overall = blake3::Hasher::new();
+    let mut tables = BTreeMap::new();
+
+    let mut item_uuids = HashMap::new();
+    let item_query = Query::select()
+        .columns([
+            Alias::new("local_id"),
+            Alias::new("item_id"),
+            Alias::new("doc_id"),
+            Alias::new("created_by"),
+            Alias::new("kind"),
+            Alias::new("types"),
+            Alias::new("alive"),
+            Alias::new("file_hash"),
+            Alias::new("file_size"),
+            Alias::new("media_type"),
+            Alias::new("projected_bytes"),
+            Alias::new("title"),
+            Alias::new("title_sort"),
+            Alias::new("properties"),
+            Alias::new("body_ref"),
+        ])
+        .from(Alias::new("weft_item"))
+        .and_where(Expr::col(Alias::new("space_id")).eq(space_id()))
+        .to_owned();
+    let mut item_hashes = Vec::new();
+    for row in store.connection().query_all(&item_query).await? {
+        let local_id: i64 = row.try_get("", "local_id")?;
+        let item_id: Vec<u8> = row.try_get("", "item_id")?;
+        let doc_id: String = row.try_get("", "doc_id")?;
+        let created_by: String = row.try_get("", "created_by")?;
+        let kind: String = row.try_get("", "kind")?;
+        let types: String = row.try_get("", "types")?;
+        let alive: bool = row.try_get("", "alive")?;
+        let file_hash: Option<String> = row.try_get("", "file_hash")?;
+        let file_size: Option<i64> = row.try_get("", "file_size")?;
+        let media_type: Option<String> = row.try_get("", "media_type")?;
+        let projected_bytes: i64 = row.try_get("", "projected_bytes")?;
+        let title: String = row.try_get("", "title")?;
+        let title_sort: Vec<u8> = row.try_get("", "title_sort")?;
+        let properties: String = row.try_get("", "properties")?;
+        let body_ref: Option<String> = row.try_get("", "body_ref")?;
+        let mut hasher = blake3::Hasher::new();
+        hash_str(&mut hasher, "weft_item");
+        hash_bytes(&mut hasher, &item_id);
+        hash_str(&mut hasher, &doc_id);
+        hash_str(&mut hasher, &created_by);
+        hash_str(&mut hasher, &kind);
+        hash_str(&mut hasher, &types);
+        hasher.update(&[u8::from(alive)]);
+        hash_opt_str(&mut hasher, file_hash.as_deref());
+        hash_opt_i64(&mut hasher, file_size);
+        hash_opt_str(&mut hasher, media_type.as_deref());
+        hasher.update(&projected_bytes.to_le_bytes());
+        hash_str(&mut hasher, &title);
+        hash_bytes(&mut hasher, &title_sort);
+        hash_str(&mut hasher, &properties);
+        hash_opt_str(&mut hasher, body_ref.as_deref());
+        item_hashes.push(*hasher.finalize().as_bytes());
+        item_uuids.insert(local_id, item_id);
+    }
+    finalize_table_digest(&mut overall, &mut tables, "weft_item", item_hashes);
+
+    let mut edge_uuids = HashMap::new();
+    let edge_query = Query::select()
+        .columns([
+            Alias::new("local_id"),
+            Alias::new("edge_id"),
+            Alias::new("doc_id"),
+            Alias::new("created_by"),
+            Alias::new("parent_id"),
+            Alias::new("child_id"),
+            Alias::new("relation_id"),
+            Alias::new("types"),
+            Alias::new("position"),
+            Alias::new("alive"),
+            Alias::new("projected_bytes"),
+            Alias::new("name"),
+            Alias::new("properties"),
+        ])
+        .from(Alias::new("weft_item_edge"))
+        .and_where(Expr::col(Alias::new("space_id")).eq(space_id()))
+        .to_owned();
+    let mut edge_hashes = Vec::new();
+    for row in store.connection().query_all(&edge_query).await? {
+        let local_id: i64 = row.try_get("", "local_id")?;
+        let edge_id: Vec<u8> = row.try_get("", "edge_id")?;
+        let doc_id: String = row.try_get("", "doc_id")?;
+        let created_by: String = row.try_get("", "created_by")?;
+        let parent_id: Vec<u8> = row.try_get("", "parent_id")?;
+        let child_id: Vec<u8> = row.try_get("", "child_id")?;
+        let relation_id: i64 = row.try_get("", "relation_id")?;
+        let relation = names
+            .get(&relation_id)
+            .ok_or("dangling relation_id in projection digest")?;
+        let types: String = row.try_get("", "types")?;
+        let position: Vec<u8> = row.try_get("", "position")?;
+        let alive: bool = row.try_get("", "alive")?;
+        let projected_bytes: i64 = row.try_get("", "projected_bytes")?;
+        let name: String = row.try_get("", "name")?;
+        let properties: String = row.try_get("", "properties")?;
+        let mut hasher = blake3::Hasher::new();
+        hash_str(&mut hasher, "weft_item_edge");
+        hash_bytes(&mut hasher, &edge_id);
+        hash_str(&mut hasher, &doc_id);
+        hash_str(&mut hasher, &created_by);
+        hash_bytes(&mut hasher, &parent_id);
+        hash_bytes(&mut hasher, &child_id);
+        hash_str(&mut hasher, relation);
+        hash_str(&mut hasher, &types);
+        hash_bytes(&mut hasher, &position);
+        hasher.update(&[u8::from(alive)]);
+        hasher.update(&projected_bytes.to_le_bytes());
+        hash_str(&mut hasher, &name);
+        hash_str(&mut hasher, &properties);
+        edge_hashes.push(*hasher.finalize().as_bytes());
+        edge_uuids.insert(local_id, edge_id);
+    }
+    finalize_table_digest(&mut overall, &mut tables, "weft_item_edge", edge_hashes);
+
+    let type_query = Query::select()
+        .columns([
+            Alias::new("owner_kind"),
+            Alias::new("owner_key"),
+            Alias::new("type_id"),
+        ])
+        .from(Alias::new("weft_item_type"))
+        .and_where(Expr::col(Alias::new("space_id")).eq(space_id()))
+        .to_owned();
+    let mut type_hashes = Vec::new();
+    for row in store.connection().query_all(&type_query).await? {
+        let owner_kind: i64 = row.try_get("", "owner_kind")?;
+        let owner_key: i64 = row.try_get("", "owner_key")?;
+        let type_id: i64 = row.try_get("", "type_id")?;
+        let owner_uuid = resolve_owner(owner_kind, owner_key, &item_uuids, &edge_uuids)?;
+        let type_name = names
+            .get(&type_id)
+            .ok_or("dangling type_id in projection digest")?;
+        let mut hasher = blake3::Hasher::new();
+        hash_str(&mut hasher, "weft_item_type");
+        hasher.update(&owner_kind.to_le_bytes());
+        hash_bytes(&mut hasher, owner_uuid);
+        hash_str(&mut hasher, type_name);
+        type_hashes.push(*hasher.finalize().as_bytes());
+    }
+    finalize_table_digest(&mut overall, &mut tables, "weft_item_type", type_hashes);
+
+    let property_query = Query::select()
+        .columns([
+            Alias::new("owner_kind"),
+            Alias::new("owner_key"),
+            Alias::new("entry_id"),
+            Alias::new("path_id"),
+            Alias::new("value_kind"),
+            Alias::new("value_key"),
+            Alias::new("value_hash"),
+            Alias::new("value_data"),
+        ])
+        .from(Alias::new("weft_item_property"))
+        .and_where(Expr::col(Alias::new("space_id")).eq(space_id()))
+        .to_owned();
+    let mut property_hashes = Vec::new();
+    for row in store.connection().query_all(&property_query).await? {
+        let owner_kind: i64 = row.try_get("", "owner_kind")?;
+        let owner_key: i64 = row.try_get("", "owner_key")?;
+        let entry_id: Vec<u8> = row.try_get("", "entry_id")?;
+        let path_id: i64 = row.try_get("", "path_id")?;
+        let value_kind: String = row.try_get("", "value_kind")?;
+        let value_key: Vec<u8> = row.try_get("", "value_key")?;
+        let value_hash: Vec<u8> = row.try_get("", "value_hash")?;
+        let value_data: Vec<u8> = row.try_get("", "value_data")?;
+        let owner_uuid = resolve_owner(owner_kind, owner_key, &item_uuids, &edge_uuids)?;
+        let path_text = paths
+            .get(&path_id)
+            .ok_or("dangling path_id in projection digest")?;
+        let mut hasher = blake3::Hasher::new();
+        hash_str(&mut hasher, "weft_item_property");
+        hasher.update(&owner_kind.to_le_bytes());
+        hash_bytes(&mut hasher, owner_uuid);
+        hash_bytes(&mut hasher, &entry_id);
+        hash_str(&mut hasher, path_text);
+        hash_str(&mut hasher, &value_kind);
+        hash_bytes(&mut hasher, &value_key);
+        hash_bytes(&mut hasher, &value_hash);
+        hash_bytes(&mut hasher, &value_data);
+        property_hashes.push(*hasher.finalize().as_bytes());
+    }
+    finalize_table_digest(
+        &mut overall,
+        &mut tables,
+        "weft_item_property",
+        property_hashes,
+    );
+
+    let presence_query = Query::select()
+        .columns([
+            Alias::new("owner_kind"),
+            Alias::new("owner_key"),
+            Alias::new("property_id"),
+        ])
+        .from(Alias::new("weft_item_presence"))
+        .and_where(Expr::col(Alias::new("space_id")).eq(space_id()))
+        .to_owned();
+    let mut presence_hashes = Vec::new();
+    for row in store.connection().query_all(&presence_query).await? {
+        let owner_kind: i64 = row.try_get("", "owner_kind")?;
+        let owner_key: i64 = row.try_get("", "owner_key")?;
+        let property_id: i64 = row.try_get("", "property_id")?;
+        let owner_uuid = resolve_owner(owner_kind, owner_key, &item_uuids, &edge_uuids)?;
+        let property_name = names
+            .get(&property_id)
+            .ok_or("dangling presence property_id in projection digest")?;
+        let mut hasher = blake3::Hasher::new();
+        hash_str(&mut hasher, "weft_item_presence");
+        hasher.update(&owner_kind.to_le_bytes());
+        hash_bytes(&mut hasher, owner_uuid);
+        hash_str(&mut hasher, property_name);
+        presence_hashes.push(*hasher.finalize().as_bytes());
+    }
+    finalize_table_digest(
+        &mut overall,
+        &mut tables,
+        "weft_item_presence",
+        presence_hashes,
+    );
+
+    let reference_query = Query::select()
+        .columns([
+            Alias::new("owner_kind"),
+            Alias::new("owner_key"),
+            Alias::new("property_id"),
+            Alias::new("target_id"),
+        ])
+        .from(Alias::new("weft_item_reference"))
+        .and_where(Expr::col(Alias::new("space_id")).eq(space_id()))
+        .to_owned();
+    let mut reference_hashes = Vec::new();
+    for row in store.connection().query_all(&reference_query).await? {
+        let owner_kind: i64 = row.try_get("", "owner_kind")?;
+        let owner_key: i64 = row.try_get("", "owner_key")?;
+        let property_id: i64 = row.try_get("", "property_id")?;
+        let target_id: Vec<u8> = row.try_get("", "target_id")?;
+        let owner_uuid = resolve_owner(owner_kind, owner_key, &item_uuids, &edge_uuids)?;
+        let property_name = names
+            .get(&property_id)
+            .ok_or("dangling reference property_id in projection digest")?;
+        let mut hasher = blake3::Hasher::new();
+        hash_str(&mut hasher, "weft_item_reference");
+        hasher.update(&owner_kind.to_le_bytes());
+        hash_bytes(&mut hasher, owner_uuid);
+        hash_str(&mut hasher, property_name);
+        hash_bytes(&mut hasher, &target_id);
+        reference_hashes.push(*hasher.finalize().as_bytes());
+    }
+    finalize_table_digest(
+        &mut overall,
+        &mut tables,
+        "weft_item_reference",
+        reference_hashes,
+    );
+
+    let time_query = Query::select()
+        .columns([
+            Alias::new("owner_kind"),
+            Alias::new("owner_key"),
+            Alias::new("path_id"),
+            Alias::new("time_key"),
+        ])
+        .from(Alias::new("weft_item_time"))
+        .and_where(Expr::col(Alias::new("space_id")).eq(space_id()))
+        .to_owned();
+    let mut time_hashes = Vec::new();
+    for row in store.connection().query_all(&time_query).await? {
+        let owner_kind: i64 = row.try_get("", "owner_kind")?;
+        let owner_key: i64 = row.try_get("", "owner_key")?;
+        let path_id: i64 = row.try_get("", "path_id")?;
+        let time_key: i64 = row.try_get("", "time_key")?;
+        let owner_uuid = resolve_owner(owner_kind, owner_key, &item_uuids, &edge_uuids)?;
+        let path_text = paths
+            .get(&path_id)
+            .ok_or("dangling time path_id in projection digest")?;
+        let mut hasher = blake3::Hasher::new();
+        hash_str(&mut hasher, "weft_item_time");
+        hasher.update(&owner_kind.to_le_bytes());
+        hash_bytes(&mut hasher, owner_uuid);
+        hash_str(&mut hasher, path_text);
+        hasher.update(&time_key.to_le_bytes());
+        time_hashes.push(*hasher.finalize().as_bytes());
+    }
+    finalize_table_digest(&mut overall, &mut tables, "weft_item_time", time_hashes);
+
+    let definition_query = Query::select()
+        .columns([
+            Alias::new("item_id"),
+            Alias::new("kind"),
+            Alias::new("name_id"),
+            Alias::new("active"),
+            Alias::new("definition"),
+        ])
+        .from(Alias::new("weft_item_definition"))
+        .and_where(Expr::col(Alias::new("space_id")).eq(space_id()))
+        .to_owned();
+    let mut definition_hashes = Vec::new();
+    for row in store.connection().query_all(&definition_query).await? {
+        let item_id: Vec<u8> = row.try_get("", "item_id")?;
+        let kind: String = row.try_get("", "kind")?;
+        let name_id: i64 = row.try_get("", "name_id")?;
+        let active: bool = row.try_get("", "active")?;
+        let definition: String = row.try_get("", "definition")?;
+        let name = names
+            .get(&name_id)
+            .ok_or("dangling definition name_id in projection digest")?;
+        let mut hasher = blake3::Hasher::new();
+        hash_str(&mut hasher, "weft_item_definition");
+        hash_bytes(&mut hasher, &item_id);
+        hash_str(&mut hasher, &kind);
+        hash_str(&mut hasher, name);
+        hasher.update(&[u8::from(active)]);
+        hash_str(&mut hasher, &definition);
+        definition_hashes.push(*hasher.finalize().as_bytes());
+    }
+    finalize_table_digest(
+        &mut overall,
+        &mut tables,
+        "weft_item_definition",
+        definition_hashes,
+    );
+
+    let issue_query = Query::select()
+        .columns([
+            Alias::new("owner_kind"),
+            Alias::new("owner_id"),
+            Alias::new("schema_id"),
+            Alias::new("code"),
+        ])
+        .from(Alias::new("weft_item_schema_issue"))
+        .and_where(Expr::col(Alias::new("space_id")).eq(space_id()))
+        .to_owned();
+    let mut issue_hashes = Vec::new();
+    for row in store.connection().query_all(&issue_query).await? {
+        let owner_kind: String = row.try_get("", "owner_kind")?;
+        let owner_id: Vec<u8> = row.try_get("", "owner_id")?;
+        let schema_id: Vec<u8> = row.try_get("", "schema_id")?;
+        let code: String = row.try_get("", "code")?;
+        let mut hasher = blake3::Hasher::new();
+        hash_str(&mut hasher, "weft_item_schema_issue");
+        hash_str(&mut hasher, &owner_kind);
+        hash_bytes(&mut hasher, &owner_id);
+        hash_bytes(&mut hasher, &schema_id);
+        hash_str(&mut hasher, &code);
+        issue_hashes.push(*hasher.finalize().as_bytes());
+    }
+    finalize_table_digest(
+        &mut overall,
+        &mut tables,
+        "weft_item_schema_issue",
+        issue_hashes,
+    );
+
+    Ok(json!({
+        "overall": overall.finalize().to_hex().to_string(),
+        "tables": tables,
+    }))
 }
 
 async fn selective_properties(store: &Store, fixture: &Fixture) -> Result<Value> {
@@ -747,8 +1213,13 @@ pub(super) async fn run(store: &Store, fixture: &mut Fixture, options: &Options)
     let counts = projection_counts(store, fixture).await?;
     let query_plans = plans(store, fixture, options.page_size).await?;
     let rebuild = if options.rebuild {
+        let before_digest = projection_digest(store).await?;
         let started = Instant::now();
-        let rebuilt = store.item_rebuild(&space()).await?;
+        let rebuilt = if options.from_genesis {
+            store.item_rebuild_from_genesis(&space()).await?
+        } else {
+            store.item_rebuild(&space()).await?
+        };
         let duration = millis(started);
         require(
             rebuilt.item_count == before.item_count
@@ -766,8 +1237,16 @@ pub(super) async fn run(store: &Store, fixture: &mut Fixture, options: &Options)
             probe::traversal(store, fixture, options.page_size, options.full_traversal).await?;
         let after_counts = projection_counts(store, fixture).await?;
         require(counts == after_counts, "raw rebuild changed index counts")?;
-        json!({"status": "passed", "duration_ms": duration, "complete_query_audit": checked,
+        let after_digest = projection_digest(store).await?;
+        require(
+            before_digest == after_digest,
+            "raw rebuild changed projection digest",
+        )?;
+        json!({"status": "passed",
+            "mode": if options.from_genesis { "from_genesis" } else { "checkpoint" },
+            "duration_ms": duration, "complete_query_audit": checked,
             "projection_counts": after_counts, "index_counts_equal": true,
+            "projection_digest": after_digest, "projection_digest_equal": true,
             "preparation_edit": preparation_edit, "indexed_edits_before": indexed_before,
             "indexed_edits_after": indexed_after})
     } else {

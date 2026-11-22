@@ -492,9 +492,6 @@ mod tests {
                 "index_type_insert",
                 "index_property_insert",
                 "shard_append_trial",
-                "shard_trial_snapshot_encode",
-                "shard_snapshot_encode",
-                "shard_snapshot_persist",
                 "schema_reconcile",
                 "transaction_begin",
                 "transaction_commit",
@@ -559,6 +556,10 @@ mod tests {
                 phase(&repeated, "shard_snapshot_persist")
             );
             assert_eq!(store.item_state(&key).await.unwrap(), created.state);
+            assert!(store.item_checkpoint(&key).await.unwrap() > 0);
+            let checkpointed = collector.snapshot();
+            assert!(phase(&checkpointed, "shard_snapshot_encode").count > 0);
+            assert!(phase(&checkpointed, "shard_snapshot_persist").count > 0);
             store.close().await.unwrap();
         }
         .with_subscriber(collector.subscriber())

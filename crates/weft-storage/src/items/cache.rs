@@ -293,7 +293,7 @@ pub(super) fn writer(peer: u64, doc_id: &str) -> u64 {
             .expect("fixed hash prefix"),
     )
 }
-fn configure_global_budget() {
+pub(super) fn configure_global_budget() {
     static GLOBAL: std::sync::Once = std::sync::Once::new();
     GLOBAL.call_once(|| {
         loro::set_global_memory_budget(

@@ -62,9 +62,10 @@ pub(super) async fn begin(store: &Store) -> ItemResult<DatabaseTransaction> {
     }
     Ok(tx)
 }
-pub(super) async fn lock_space(
+async fn lock_space_inner(
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,
+    allow_rebuild_required: bool,
 ) -> ItemResult<space::Model> {
     let pk = (key.app_id.clone(), key.workspace_id.clone());
     let query = space::Entity::find_by_id(pk.clone());
@@ -74,7 +75,11 @@ pub(super) async fn lock_space(
         query
     };
     if let Some(row) = db!(query.one(tx))? {
-        state(&row)?;
+        if allow_rebuild_required {
+            state_for_rebuild(&row)?;
+        } else {
+            state(&row)?;
+        }
         return Ok(row);
     }
     db!(space::Entity::insert(space::ActiveModel {
@@ -94,6 +99,7 @@ pub(super) async fn lock_space(
         edge_records: Set(0),
         item_count: Set(0),
         edge_count: Set(0),
+        rebuild_required: Set(false),
     })
     .on_conflict(
         OnConflict::columns([space::Column::AppId, space::Column::WorkspaceId])
@@ -108,10 +114,26 @@ pub(super) async fn lock_space(
         query
     };
     let row = db!(query.one(tx))?.ok_or(ItemError::Schema)?;
-    state(&row)?;
+    if allow_rebuild_required {
+        state_for_rebuild(&row)?;
+    } else {
+        state(&row)?;
+    }
     Ok(row)
 }
-pub(super) fn state(row: &space::Model) -> ItemResult<ItemSpaceState> {
+pub(super) async fn lock_space(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+) -> ItemResult<space::Model> {
+    lock_space_inner(tx, key, false).await
+}
+pub(super) async fn lock_space_for_rebuild(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+) -> ItemResult<space::Model> {
+    lock_space_inner(tx, key, true).await
+}
+pub(super) fn state_for_rebuild(row: &space::Model) -> ItemResult<ItemSpaceState> {
     if row.schema_version != super::schema::SCHEMA_VERSION
         || crdt::node_id(&row.epoch).is_err()
         || row.head < 0
@@ -141,8 +163,51 @@ pub(super) fn state(row: &space::Model) -> ItemResult<ItemSpaceState> {
         edge_count: row.edge_count as u64,
     })
 }
+pub(super) fn state(row: &space::Model) -> ItemResult<ItemSpaceState> {
+    let result = state_for_rebuild(row)?;
+    if row.rebuild_required {
+        return Err(ItemError::RebuildRequired);
+    }
+    Ok(result)
+}
+pub(super) async fn require_ready(
+    conn: &impl ConnectionTrait,
+    key: &ItemSpaceKey,
+) -> ItemResult<()> {
+    let row =
+        db!(space::Entity::find_by_id((key.app_id.clone(), key.workspace_id.clone())).one(conn))?;
+    if let Some(row) = row {
+        state(&row)?;
+    }
+    Ok(())
+}
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(super) async fn require_all_ready(conn: &impl ConnectionTrait) -> ItemResult<()> {
+    let dirty = db!(space::Entity::find()
+        .select_only()
+        .column(space::Column::AppId)
+        .filter(space::Column::RebuildRequired.eq(true))
+        .limit(1)
+        .into_tuple::<String>()
+        .one(conn))?;
+    if dirty.is_some() {
+        return Err(ItemError::RebuildRequired);
+    }
+    Ok(())
+}
 pub(super) async fn save(tx: &DatabaseTransaction, row: &space::Model) -> ItemResult<()> {
     state(row)?;
+    db!(
+        space::Entity::update(row.clone().into_active_model().reset_all())
+            .exec_without_returning(tx)
+    )?;
+    Ok(())
+}
+pub(super) async fn save_for_rebuild(
+    tx: &DatabaseTransaction,
+    row: &space::Model,
+) -> ItemResult<()> {
+    state_for_rebuild(row)?;
     db!(
         space::Entity::update(row.clone().into_active_model().reset_all())
             .exec_without_returning(tx)
@@ -555,7 +620,14 @@ impl Store {
             let Some(space_row) = db!(space_query.one(&tx))? else {
                 return Ok((0u64, Vec::new()));
             };
-            state(&space_row)?;
+            if targets.is_some() {
+                state_for_rebuild(&space_row)?;
+                if space_row.rebuild_required {
+                    return Ok((0u64, Vec::new()));
+                }
+            } else {
+                state(&space_row)?;
+            }
             let peer: u64 = space_row.peer_id.parse().map_err(|_| ItemError::Schema)?;
             let mut query = shards(key)
                 .select_only()
@@ -703,6 +775,21 @@ impl Store {
     }
     pub async fn item_state(&self, key: &ItemSpaceKey) -> ItemResult<ItemSpaceState> {
         self.item_recover(key, MAX_ITEM_RECOVERY_OPERATIONS).await
+    }
+    pub async fn item_rebuild_required(&self, key: &ItemSpaceKey) -> ItemResult<bool> {
+        crdt::validate_key(key)?;
+        let row = db!(space::Entity::find_by_id((
+            key.app_id.clone(),
+            key.workspace_id.clone()
+        ))
+        .one(&self.connection))?;
+        match row {
+            Some(row) => {
+                state_for_rebuild(&row)?;
+                Ok(row.rebuild_required)
+            }
+            None => Ok(false),
+        }
     }
     pub(super) async fn allocate_shard(
         &self,

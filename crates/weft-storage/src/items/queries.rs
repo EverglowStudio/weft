@@ -677,6 +677,7 @@ impl Store {
             "edge_records",
             "item_count",
             "edge_count",
+            "rebuild_required",
         ] {
             query.expr_as(
                 col("weft_item_space", column),

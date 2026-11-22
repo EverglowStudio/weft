@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod additive;
 mod validation;
+pub(super) use validation::{EndpointLookup, EndpointView, compute_owner_issues};
 use validation::{IssueMode, owner_query, owner_rows, owner_table, validate_ids, validate_page};
 
 const MAX_DEFINITIONS: usize = 1024;
@@ -90,6 +91,8 @@ struct Registration {
     name: String,
 }
 
+pub(super) const REBUILD_INDEX_NAMES: [&str; 1] = ["weft_item_definition_name"];
+
 pub(super) async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
     let schema = Schema::new(tx.get_database_backend());
     let mut definitions = schema.create_table_from_entity(definition::Entity);
@@ -107,6 +110,10 @@ pub(super) async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
     for table in [definitions, issues] {
         db!(tx.execute(&table))?;
     }
+    create_rebuild_indexes(tx).await
+}
+
+pub(super) async fn create_rebuild_indexes(tx: &DatabaseTransaction) -> ItemResult<()> {
     db!(tx.execute(
         &Index::create()
             .name("weft_item_definition_name")
@@ -202,6 +209,46 @@ pub(super) fn initialize(
     )
     .map_err(|_| ItemError::Crdt)?;
     Ok(())
+}
+
+pub(super) struct DecodedDefinition {
+    pub item_id: Vec<u8>,
+    pub kind: String,
+    pub name: String,
+    pub active: bool,
+    pub definition: String,
+}
+
+pub(super) fn extract_definition(
+    meta: &LoroMap,
+    value: &Item,
+) -> ItemResult<Option<DecodedDefinition>> {
+    let raw = crdt::scalar_string(meta, crdt::SCHEMA_REGISTRATION)?;
+    let kind = schema_kind(&value.summary.types)?;
+    if raw.is_none() && kind.is_none() {
+        return Ok(None);
+    }
+    let registration: Registration = serde_json::from_str(&raw.ok_or(ItemError::SchemaViolation)?)
+        .map_err(|_| ItemError::Schema)?;
+    if value.summary.kind != ItemContentKind::Metadata
+        || kind != Some(registration.kind.as_str())
+        || crdt::identifier(&registration.name)? != registration.name
+        || (registration.kind == "property" && registration.name == SCHEMA_DEFINITION_PROPERTY)
+    {
+        return Err(ItemError::SchemaViolation);
+    }
+    let body = value
+        .properties
+        .get(SCHEMA_DEFINITION_PROPERTY)
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    Ok(Some(DecodedDefinition {
+        item_id: physical_keys::uuid_bytes(&value.summary.id)?,
+        kind: registration.kind,
+        name: registration.name,
+        active: value.summary.alive,
+        definition: serde_json::to_string(&body).map_err(|_| ItemError::Schema)?,
+    }))
 }
 
 pub(super) async fn project_item(
@@ -308,11 +355,35 @@ struct Selected {
     active: bool,
     rule: Option<Rule>,
 }
-struct Registry {
+pub(super) struct Registry {
     types: BTreeMap<String, Selected>,
     properties: BTreeMap<String, Selected>,
     relations: BTreeMap<String, Selected>,
     definition_issues: BTreeMap<String, BTreeSet<(String, ItemSchemaIssueCode)>>,
+}
+impl Registry {
+    pub(super) fn is_empty(&self) -> bool {
+        self.types.is_empty() && self.properties.is_empty() && self.relations.is_empty()
+    }
+
+    pub(super) fn cardinality_one_schema(&self, relation: &str) -> Option<&str> {
+        let selected = self.relations.get(relation)?;
+        (selected.active
+            && matches!(
+                &selected.rule,
+                Some(Rule::Relation(rule)) if rule.cardinality == ItemSchemaCardinality::One
+            ))
+        .then_some(selected.id.as_str())
+    }
+}
+pub(super) async fn load_registry(
+    conn: &impl ConnectionTrait,
+    key: &ItemSpaceKey,
+) -> ItemResult<Registry> {
+    registry(conn, key).await
+}
+pub(super) fn cardinality_code_text() -> ItemResult<String> {
+    code_text(ItemSchemaIssueCode::Cardinality)
 }
 struct RegisteredDefinition {
     item_id: String,
@@ -440,7 +511,7 @@ fn registry_rows(rows: Vec<RegisteredDefinition>) -> ItemResult<Registry> {
     Ok(result)
 }
 
-fn indexed_properties(reg: &Registry) -> BTreeSet<String> {
+pub(super) fn indexed_properties(reg: &Registry) -> BTreeSet<String> {
     reg.properties
         .iter()
         .filter_map(|(name, selected)| {
@@ -985,6 +1056,7 @@ pub(super) async fn reconcile<'a>(
 /// Populate values and revalidate every owner after an unretained full rebuild.
 /// The caller must have cleared Property/Time and issues in this transaction,
 /// and projected all canonical owners and definitions without value indexes.
+#[allow(dead_code)]
 pub(super) async fn rebuild_cleared(
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,
@@ -1050,6 +1122,7 @@ impl Store {
         if limit == 0 || limit > MAX_ITEM_PAGE || after.len() > 2048 {
             return Err(ItemError::InvalidPage);
         }
+        persistence::require_ready(&self.connection, key).await?;
         let mut query = issue::Entity::find().filter(
             issue::Column::SpaceId
                 .into_expr()

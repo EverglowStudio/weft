@@ -626,6 +626,7 @@ mod tests {
                 warmup: 0,
                 page_size: 128,
                 rebuild: true,
+                from_genesis: false,
                 sync_target: Some(directory.path().join("replica")),
                 apply_timing: false,
                 full_traversal: false,
@@ -637,6 +638,7 @@ mod tests {
                 build_report: None,
                 transfer_report: None,
                 transfer_report_sha256: None,
+                baseline_report: None,
             };
             let mut fixture = Fixture::open(&options)?;
             let store = Store::open(&database_url(&options.root)).await?;

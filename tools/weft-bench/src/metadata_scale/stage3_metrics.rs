@@ -1432,15 +1432,25 @@ async fn measure_crash_1000(base_store: &Store, scratch: &Path) -> Result<Value>
     offline_check_passes += 1;
     let pre_state = verify.item_state(&key).await?;
     let pre_digest = crash_projection_digest(&verify, &key).await?;
-    let rebuilt_state = verify.item_rebuild(&key).await?;
-    let post_digest = crash_projection_digest(&verify, &key).await?;
+    let genesis_state = verify.item_rebuild_from_genesis(&key).await?;
+    let genesis_digest = crash_projection_digest(&verify, &key).await?;
     require(
-        rebuilt_state == pre_state,
-        "post-crash-1000 item_rebuild state mismatch",
+        genesis_state == pre_state,
+        "post-crash-1000 item_rebuild_from_genesis state mismatch",
     )?;
     require(
-        post_digest == pre_digest,
-        "post-crash-1000 item_rebuild projection digest mismatch",
+        genesis_digest == pre_digest,
+        "post-crash-1000 item_rebuild_from_genesis projection digest mismatch",
+    )?;
+    let checkpoint_rebuilt_state = verify.item_rebuild(&key).await?;
+    let checkpoint_rebuilt_digest = crash_projection_digest(&verify, &key).await?;
+    require(
+        checkpoint_rebuilt_state == pre_state,
+        "post-crash-1000 checkpoint item_rebuild state mismatch",
+    )?;
+    require(
+        checkpoint_rebuilt_digest == pre_digest,
+        "post-crash-1000 checkpoint item_rebuild projection digest mismatch",
     )?;
     let final_checkpointed = verify.item_checkpoint(&key).await?;
     Store::check_offline(verify.connection()).await?;
@@ -1459,6 +1469,11 @@ async fn measure_crash_1000(base_store: &Store, scratch: &Path) -> Result<Value>
         "final_head": pre_state.head,
         "final_item_count": pre_state.item_count,
         "final_edge_count": pre_state.edge_count,
+        "reference_mode": "from_genesis",
+        "from_genesis_state_vv_match": true,
+        "from_genesis_projection_digest_match": true,
+        "checkpoint_rebuild_state_vv_match": true,
+        "checkpoint_rebuild_projection_digest_match": true,
         "state_vv_match": true,
         "projection_digest": pre_digest,
         "projection_digest_match": true,

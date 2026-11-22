@@ -12,6 +12,7 @@ impl Store {
         limit: u32,
     ) -> ItemResult<ItemList> {
         validate_page(space, limit)?;
+        persistence::require_ready(&self.connection, space).await?;
         let parent = match anchor {
             ItemChildrenAnchor::Root { item_id } => {
                 crdt::node_id(item_id)?;

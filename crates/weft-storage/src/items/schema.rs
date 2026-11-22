@@ -9,7 +9,125 @@ use sea_orm::{
     },
 };
 
-pub(super) const SCHEMA_VERSION: i32 = 15;
+pub(super) const SCHEMA_VERSION: i32 = 16;
+
+const REBUILD_STANDARD_INDEXES: &[(&str, &str, &[&str], bool)] = &[
+    (
+        "weft_item_natural",
+        "weft_item",
+        &["space_id", "item_id"],
+        true,
+    ),
+    (
+        "weft_item_edge_natural",
+        "weft_item_edge",
+        &["space_id", "edge_id"],
+        true,
+    ),
+    (
+        "weft_item_title",
+        "weft_item",
+        &["space_id", "alive", "title_sort", "item_id"],
+        false,
+    ),
+    (
+        "weft_item_visible",
+        "weft_item",
+        &["space_id", "alive", "item_id"],
+        false,
+    ),
+    (
+        "weft_item_children",
+        "weft_item_edge",
+        &[
+            "space_id",
+            "parent_id",
+            "relation_id",
+            "alive",
+            "position",
+            "edge_id",
+            "child_id",
+        ],
+        false,
+    ),
+    (
+        "weft_item_parents",
+        "weft_item_edge",
+        &[
+            "space_id",
+            "child_id",
+            "relation_id",
+            "alive",
+            "edge_id",
+            "parent_id",
+        ],
+        false,
+    ),
+    (
+        "weft_item_relation",
+        "weft_item_edge",
+        &["space_id", "relation_id", "edge_id"],
+        false,
+    ),
+    (
+        "weft_item_relation_children",
+        "weft_item_edge",
+        &[
+            "space_id",
+            "relation_id",
+            "alive",
+            "parent_id",
+            "child_id",
+            "edge_id",
+        ],
+        false,
+    ),
+    (
+        "weft_item_hash_obligation",
+        "weft_item",
+        &["file_hash", "space_id", "item_id"],
+        false,
+    ),
+];
+
+const REBUILD_PROPERTY_ACCELERATORS: [(&str, &str); 2] = [
+    ("weft_item_property", "path_leaf"),
+    ("weft_item_property", "value_prefix"),
+];
+
+async fn create_standard_indexes(
+    tx: &DatabaseTransaction,
+    indexes: &[(&str, &str, &[&str], bool)],
+) -> ItemResult<()> {
+    for &(name, table, columns, unique) in indexes {
+        let mut index = Index::create();
+        index.name(name).table(Alias::new(table));
+        for column in columns {
+            index.col(Alias::new(*column));
+        }
+        if unique {
+            index.unique();
+        }
+        db!(tx.execute(&index))?;
+    }
+    Ok(())
+}
+
+async fn create_property_item_owner_path_index(tx: &DatabaseTransaction) -> ItemResult<()> {
+    let property_owner = Index::create()
+        .name("weft_item_property_item_owner_path")
+        .table(Alias::new("weft_item_property"))
+        .col(Alias::new("space_id"))
+        .col(Alias::new("owner_key"))
+        .col(Alias::new("path_id"))
+        .col(Alias::new("value_kind"))
+        .and_where(
+            Expr::col(Alias::new("owner_kind")).eq(super::physical_keys::OwnerKind::Item.as_i64()),
+        )
+        .to_owned();
+    db!(tx.execute(&property_owner))?;
+    Ok(())
+}
 
 pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
     let mut tables = Query::select();
@@ -83,41 +201,43 @@ pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
             .to_owned();
         db!(tx.execute(&external))?;
     }
-    for (name, table, columns, unique) in [
+    create_standard_indexes(
+        tx,
+        &[
         (
             "weft_item_sequence",
             "weft_item_operation",
-            vec!["app_id", "workspace_id", "sequence"],
+            &["app_id", "workspace_id", "sequence"],
             true,
         ),
         (
             "weft_item_change",
             "weft_item_operation",
-            vec!["app_id", "workspace_id", "change_sequence"],
+            &["app_id", "workspace_id", "change_sequence"],
             true,
         ),
         (
             "weft_item_command",
             "weft_item_operation",
-            vec!["app_id", "workspace_id", "command_id"],
+            &["app_id", "workspace_id", "command_id"],
             true,
         ),
         (
             "weft_item_writer",
             "weft_item_operation",
-            vec!["app_id", "workspace_id", "writer", "counter"],
+            &["app_id", "workspace_id", "writer", "counter"],
             true,
         ),
         (
             "weft_item_pending",
             "weft_item_operation",
-            vec!["app_id", "workspace_id", "applied", "batch_id"],
+            &["app_id", "workspace_id", "applied", "batch_id"],
             false,
         ),
         (
             "weft_item_allocate",
             "weft_item_shard",
-            vec![
+            &[
                 "app_id",
                 "workspace_id",
                 "kind",
@@ -129,115 +249,39 @@ pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
             false,
         ),
         (
-            "weft_item_natural",
-            "weft_item",
-            vec!["space_id", "item_id"],
-            true,
-        ),
-        (
-            "weft_item_edge_natural",
-            "weft_item_edge",
-            vec!["space_id", "edge_id"],
-            true,
-        ),
-        (
-            "weft_item_title",
-            "weft_item",
-            vec!["space_id", "alive", "title_sort", "item_id"],
-            false,
-        ),
-        (
-            "weft_item_visible",
-            "weft_item",
-            vec!["space_id", "alive", "item_id"],
-            false,
-        ),
-        (
-            "weft_item_children",
-            "weft_item_edge",
-            vec![
-                "space_id",
-                "parent_id",
-                "relation_id",
-                "alive",
-                "position",
-                "edge_id",
-                "child_id",
-            ],
-            false,
-        ),
-        (
-            "weft_item_parents",
-            "weft_item_edge",
-            vec![
-                "space_id",
-                "child_id",
-                "relation_id",
-                "alive",
-                "edge_id",
-                "parent_id",
-            ],
-            false,
-        ),
-        (
-            "weft_item_relation",
-            "weft_item_edge",
-            vec!["space_id", "relation_id", "edge_id"],
-            false,
-        ),
-        (
-            "weft_item_relation_children",
-            "weft_item_edge",
-            vec![
-                "space_id",
-                "relation_id",
-                "alive",
-                "parent_id",
-                "child_id",
-                "edge_id",
-            ],
-            false,
-        ),
-        (
             "weft_item_fragment_doc",
             "weft_item_fragment_chunk",
-            vec!["app_id", "workspace_id", "doc_id", "batch_id", "offset"],
-            false,
-        ),
-        (
-            "weft_item_hash_obligation",
-            "weft_item",
-            vec!["file_hash", "space_id", "item_id"],
+            &["app_id", "workspace_id", "doc_id", "batch_id", "offset"],
             false,
         ),
         (
             "weft_item_local_hash_obligation",
             "weft_item_local_file",
-            vec!["hash", "app_id", "workspace_id", "item_id"],
+            &["hash", "app_id", "workspace_id", "item_id"],
             false,
         ),
         (
             "weft_item_selected",
             "weft_item_local_file",
-            vec!["selected", "app_id", "workspace_id"],
+            &["selected", "app_id", "workspace_id"],
             false,
         ),
         (
             "weft_item_body_batch",
             "weft_item_body_update",
-            vec!["app_id", "workspace_id", "item_id", "batch_id"],
+            &["app_id", "workspace_id", "item_id", "batch_id"],
             true,
         ),
         (
             "weft_item_body_command",
             "weft_item_body_update",
-            vec!["app_id", "workspace_id", "item_id", "command_id"],
+            &["app_id", "workspace_id", "item_id", "command_id"],
             true,
         ),
         (
             "weft_item_body_tail",
             "weft_item_body_update",
-            vec![
+            &[
                 "app_id",
                 "workspace_id",
                 "item_id",
@@ -249,42 +293,59 @@ pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
         (
             "weft_item_body_selected",
             "weft_item_body_state",
-            vec!["app_id", "workspace_id", "selected", "item_id"],
+            &["app_id", "workspace_id", "selected", "item_id"],
             false,
         ),
         (
             "weft_item_body_changes",
             "weft_item_body_state",
-            vec!["app_id", "workspace_id", "change_position"],
+            &["app_id", "workspace_id", "change_position"],
             false,
         ),
-    ] {
-        let mut index = Index::create();
-        index.name(name).table(Alias::new(table));
-        for column in columns {
-            index.col(Alias::new(column));
-        }
-        if unique {
-            index.unique();
-        }
-        db!(tx.execute(&index))?;
-    }
+        ],
+    )
+    .await?;
+    create_standard_indexes(tx, REBUILD_STANDARD_INDEXES).await?;
     super::graph_index::create_schema(tx).await?;
-    let property_owner = Index::create()
-        .name("weft_item_property_item_owner_path")
-        .table(Alias::new("weft_item_property"))
-        .col(Alias::new("space_id"))
-        .col(Alias::new("owner_key"))
-        .col(Alias::new("path_id"))
-        .col(Alias::new("value_kind"))
-        .and_where(
-            Expr::col(Alias::new("owner_kind")).eq(super::physical_keys::OwnerKind::Item.as_i64()),
-        )
-        .to_owned();
-    db!(tx.execute(&property_owner))?;
+    create_property_item_owner_path_index(tx).await?;
     super::graph_schema::create_schema(tx).await?;
     super::retained_inputs::create_schema(tx).await?;
     create_query_accelerators(tx).await
+}
+
+pub(super) async fn drop_rebuild_indexes(tx: &DatabaseTransaction) -> ItemResult<()> {
+    for &(name, _, _, _) in REBUILD_STANDARD_INDEXES {
+        db!(tx.execute(&Index::drop().if_exists().name(name).to_owned()))?;
+    }
+    db!(tx.execute(
+        &Index::drop()
+            .if_exists()
+            .name("weft_item_property_item_owner_path")
+            .to_owned()
+    ))?;
+    for (table, suffix) in REBUILD_PROPERTY_ACCELERATORS {
+        let name = format!("{table}_{suffix}");
+        db!(tx.execute(&Index::drop().if_exists().name(name).to_owned()))?;
+    }
+    for name in super::graph_index::REBUILD_INDEX_NAMES {
+        db!(tx.execute(&Index::drop().if_exists().name(name).to_owned()))?;
+    }
+    for name in super::graph_schema::REBUILD_INDEX_NAMES {
+        db!(tx.execute(&Index::drop().if_exists().name(name).to_owned()))?;
+    }
+    Ok(())
+}
+
+pub(super) async fn recreate_rebuild_indexes(tx: &DatabaseTransaction) -> ItemResult<()> {
+    create_standard_indexes(tx, REBUILD_STANDARD_INDEXES).await?;
+    super::graph_index::create_rebuild_indexes(tx).await?;
+    create_property_item_owner_path_index(tx).await?;
+    super::graph_schema::create_rebuild_indexes(tx).await?;
+    let backend = tx.get_database_backend();
+    for (table, suffix) in REBUILD_PROPERTY_ACCELERATORS {
+        db!(tx.execute_raw(query_accelerator_index(backend, table, suffix)))?;
+    }
+    Ok(())
 }
 
 /// Optional indexes over the validated owner layout. No new tables or persisted
@@ -296,6 +357,41 @@ async fn create_query_accelerators(tx: &DatabaseTransaction) -> ItemResult<()> {
     Ok(())
 }
 
+fn query_accelerator_index(backend: DbBackend, table: &str, suffix: &str) -> sea_orm::Statement {
+    let mut index = Index::create();
+    index
+        .if_not_exists()
+        .name(format!("{table}_{suffix}"))
+        .table(Alias::new(table))
+        .col(Alias::new("space_id"))
+        .col(Alias::new("path_id"))
+        .col(Alias::new("value_kind"));
+    if suffix == "path_leaf" {
+        index.col(super::path_leaf::index_key(
+            backend,
+            Expr::col(Alias::new("value_data")),
+        ));
+    } else {
+        index.col(Alias::new("value_key"));
+    }
+    let index = index
+        .col(Alias::new("owner_kind"))
+        .col(Alias::new("owner_key"))
+        .to_owned();
+    if backend == DbBackend::Sqlite && suffix == "path_leaf" {
+        // SeaQuery 1.0.2's SQLite IndexBuilder panics on expression columns.
+        // Its PostgreSQL index renderer supports them, and this restricted
+        // CREATE INDEX syntax is identical on SQLite. The expression above
+        // still uses SQLite functions and only literal scalar constants.
+        sea_orm::Statement::from_string(
+            backend,
+            index.to_string(sea_orm::sea_query::PostgresQueryBuilder),
+        )
+    } else {
+        backend.build(&index)
+    }
+}
+
 fn query_accelerator_indexes(backend: DbBackend) -> [sea_orm::Statement; 4] {
     [
         ("weft_item_property", "path_leaf"),
@@ -303,40 +399,7 @@ fn query_accelerator_indexes(backend: DbBackend) -> [sea_orm::Statement; 4] {
         ("weft_item_property", "value_prefix"),
         ("weft_item_property_history", "value_prefix"),
     ]
-    .map(|(table, suffix)| {
-        let mut index = Index::create();
-        index
-            .if_not_exists()
-            .name(format!("{table}_{suffix}"))
-            .table(Alias::new(table))
-            .col(Alias::new("space_id"))
-            .col(Alias::new("path_id"))
-            .col(Alias::new("value_kind"));
-        if suffix == "path_leaf" {
-            index.col(super::path_leaf::index_key(
-                backend,
-                Expr::col(Alias::new("value_data")),
-            ));
-        } else {
-            index.col(Alias::new("value_key"));
-        }
-        let index = index
-            .col(Alias::new("owner_kind"))
-            .col(Alias::new("owner_key"))
-            .to_owned();
-        if backend == DbBackend::Sqlite && suffix == "path_leaf" {
-            // SeaQuery 1.0.2's SQLite IndexBuilder panics on expression columns.
-            // Its PostgreSQL index renderer supports them, and this restricted
-            // CREATE INDEX syntax is identical on SQLite. The expression above
-            // still uses SQLite functions and only literal scalar constants.
-            sea_orm::Statement::from_string(
-                backend,
-                index.to_string(sea_orm::sea_query::PostgresQueryBuilder),
-            )
-        } else {
-            backend.build(&index)
-        }
-    })
+    .map(|(table, suffix)| query_accelerator_index(backend, table, suffix))
 }
 
 pub async fn validate_schema(conn: &impl ConnectionTrait) -> ItemResult<()> {
@@ -548,5 +611,47 @@ mod owner_layout_tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn rebuild_index_drop_and_recreate_preserves_sqlite_schema_identically() {
+        let store = crate::Store::open("sqlite::memory:").await.unwrap();
+        let tx = super::super::persistence::begin(&store).await.unwrap();
+        let fetch = || {
+            Query::select()
+                .columns([Alias::new("name"), Alias::new("sql")])
+                .from(Alias::new("sqlite_schema"))
+                .and_where(Expr::col(Alias::new("type")).eq("index"))
+                .and_where(Expr::col(Alias::new("sql")).is_not_null())
+                .order_by(Alias::new("name"), sea_orm::sea_query::Order::Asc)
+                .to_owned()
+        };
+        let before: Vec<(String, String)> = tx
+            .query_all(&fetch())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.try_get("", "name").unwrap(), r.try_get("", "sql").unwrap()))
+            .collect();
+        drop_rebuild_indexes(&tx).await.unwrap();
+        let dropped: Vec<(String, String)> = tx
+            .query_all(&fetch())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.try_get("", "name").unwrap(), r.try_get("", "sql").unwrap()))
+            .collect();
+        assert_eq!(before.len() - dropped.len(), 18);
+        recreate_rebuild_indexes(&tx).await.unwrap();
+        let after: Vec<(String, String)> = tx
+            .query_all(&fetch())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.try_get("", "name").unwrap(), r.try_get("", "sql").unwrap()))
+            .collect();
+        assert_eq!(before, after);
+        tx.rollback().await.unwrap();
+        store.close().await.unwrap();
     }
 }
