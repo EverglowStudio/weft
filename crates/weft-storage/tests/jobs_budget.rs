@@ -11,7 +11,7 @@ use weft_storage::{
 };
 
 async fn request(store: &Store) -> SubmitJob {
-    let scope = uuid::Uuid::new_v4().to_string();
+    let scope = uuid::Uuid::now_v7().to_string();
     SubmitJob {
         key: JobKey {
             namespace: "jobs-budget".into(),

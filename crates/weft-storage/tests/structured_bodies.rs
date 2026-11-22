@@ -39,7 +39,7 @@ fn root(key: &ItemBodyKey) -> String {
 async fn create(store: &Store, kind: ItemContentKind) -> ItemBodyKey {
     let space = ItemSpaceKey {
         app_id: "structured".into(),
-        workspace_id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
     };
     let result = store
         .item_mutate(

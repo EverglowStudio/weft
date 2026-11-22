@@ -86,7 +86,7 @@ async fn lock_space_inner(
         app_id: Set(key.app_id.clone()),
         workspace_id: Set(key.workspace_id.clone()),
         schema_version: Set(super::schema::SCHEMA_VERSION),
-        epoch: Set(uuid::Uuid::new_v4().to_string()),
+        epoch: Set(uuid::Uuid::now_v7().to_string()),
         peer_id: Set(loro::LoroDoc::new().peer_id().to_string()),
         head: Set(0),
         change_head: Set(0),
@@ -802,13 +802,13 @@ impl Store {
         append: (&[usize], impl Fn(&loro::LoroMap, usize) -> ItemResult<()>),
     ) -> ItemResult<(String, usize)> {
         let (estimates, write) = append;
-        let prefix = bucket.map(|b| format!("{b:02x}"));
+        let suffix = bucket.map(|b| format!("{b:02x}"));
         let excluded = candidates.keys().cloned().collect::<Vec<_>>();
         for candidate in candidates.values_mut().filter(|c| {
             c.kind == kind
                 && c.owner == peer
                 && c.records < kind.record_limit()
-                && prefix.as_ref().is_none_or(|p| c.id.starts_with(p))
+                && suffix.as_ref().is_none_or(|s| c.id.ends_with(s))
         }) {
             let accepted = candidate.append_with_estimates(estimates, &write)?;
             if accepted > 0 {
@@ -844,11 +844,11 @@ impl Store {
                 candidates.remove(&id);
             }
         }
-        // A bucket occupies the first byte of an otherwise random v4 shard UUID.
-        // Readers and MoveEdge continue to address the original immutable doc_id.
-        let mut bytes = uuid::Uuid::new_v4().into_bytes();
+        // Store the Entries allocation bucket in the final rand_b byte (bytes[15])
+        // so the RFC 9562 section 5.7 UUIDv7 timestamp, version, and variant bits stay intact.
+        let mut bytes = uuid::Uuid::now_v7().into_bytes();
         if let Some(bucket) = bucket {
-            bytes[0] = bucket;
+            bytes[15] = bucket;
         }
         let id = uuid::Uuid::from_bytes(bytes).to_string();
         candidates.insert(

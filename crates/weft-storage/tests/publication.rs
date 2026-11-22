@@ -11,11 +11,11 @@ use weft_storage::{
 };
 
 async fn request(store: &Store) -> SubmitJob {
-    let scope = uuid::Uuid::new_v4().to_string();
+    let scope = uuid::Uuid::now_v7().to_string();
     SubmitJob {
         key: JobKey {
             namespace: "generic-publication".into(),
-            command_id: uuid::Uuid::new_v4().to_string(),
+            command_id: uuid::Uuid::now_v7().to_string(),
         },
         publication_scope: scope.clone(),
         target_node: store.identity().await.unwrap(),
@@ -34,7 +34,7 @@ async fn request(store: &Store) -> SubmitJob {
 }
 fn next(request: &SubmitJob) -> SubmitJob {
     let mut r = request.clone();
-    r.key.command_id = uuid::Uuid::new_v4().to_string();
+    r.key.command_id = uuid::Uuid::now_v7().to_string();
     r
 }
 fn file(bytes: &[u8]) -> ItemFile {
@@ -70,7 +70,7 @@ async fn prepare(
         .await
         .unwrap();
     jobs.pin_publication(&claim, &target.key).await.unwrap();
-    let stage = format!("{}.part", uuid::Uuid::new_v4());
+    let stage = format!("{}.part", uuid::Uuid::now_v7());
     jobs.start_staging(&claim, &target.key, &stage)
         .await
         .unwrap();
@@ -88,7 +88,7 @@ async fn prepare(
 }
 async fn mutate(store: &Store, space: &ItemSpaceKey, mutation: ItemMutation) -> ItemMutationResult {
     store
-        .item_mutate(space, &uuid::Uuid::new_v4().to_string(), None, &[mutation])
+        .item_mutate(space, &uuid::Uuid::now_v7().to_string(), None, &[mutation])
         .await
         .unwrap()
 }
@@ -470,7 +470,7 @@ async fn foreign_node_and_malformed_claim_reject_recovery_admission() {
     let store = Store::open("sqlite::memory:").await.unwrap();
     let jobs = JobStore::new(&store);
     let mut r = request(&store).await;
-    r.target_node = format!("owner-{}", uuid::Uuid::new_v4());
+    r.target_node = format!("owner-{}", uuid::Uuid::now_v7());
     jobs.submit(r.clone()).await.unwrap();
     jobs.claim(&r.key, &r.target_node, "foreign", 60_000)
         .await

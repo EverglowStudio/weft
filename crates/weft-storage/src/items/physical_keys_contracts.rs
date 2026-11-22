@@ -9,7 +9,7 @@ use sea_orm::sea_query::{InsertStatement, JoinType, Order};
 fn fresh_key() -> ItemSpaceKey {
     ItemSpaceKey {
         app_id: "physical-key-contract".into(),
-        workspace_id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
     }
 }
 
@@ -184,7 +184,7 @@ async fn contract(store: &Store) {
         )
     );
     let other = ItemSpaceKey {
-        workspace_id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
         ..key.clone()
     };
     persistence::lock_space(&tx, &other).await.unwrap();

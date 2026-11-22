@@ -119,7 +119,7 @@ func replyFailure(_ error: Error) -> MountError {
 
 enum NativeProcessIdentity {
     // Shared by probe/load and every volume in this actual extension process.
-    private static let nonce = UUID().uuidString.lowercased()
+    private static let nonce = makeUUIDv7().uuidString.lowercased()
     static let current: Result<ExtensionProcess, Error> = Result {
         var info = proc_bsdinfo()
         let expected = Int32(MemoryLayout<proc_bsdinfo>.stride)
@@ -129,6 +129,31 @@ enum NativeProcessIdentity {
         return ExtensionProcess(pid: UInt32(getpid()),
                                 startIdentity: "\(info.pbi_start_tvsec):\(info.pbi_start_tvusec)",
                                 launchNonce: nonce)
+    }
+
+    private static func makeUUIDv7() -> UUID {
+        var rng = SystemRandomNumberGenerator()
+        let randA = rng.next()
+        let randB = rng.next()
+        let unixMs = UInt64(max(0, Date().timeIntervalSince1970 * 1000.0))
+        return UUID(uuid: (
+            UInt8((unixMs >> 40) & 0xff),
+            UInt8((unixMs >> 32) & 0xff),
+            UInt8((unixMs >> 24) & 0xff),
+            UInt8((unixMs >> 16) & 0xff),
+            UInt8((unixMs >> 8) & 0xff),
+            UInt8(unixMs & 0xff),
+            0x70 | UInt8(randA & 0x0f),
+            UInt8((randA >> 8) & 0xff),
+            0x80 | UInt8(randB & 0x3f),
+            UInt8((randB >> 8) & 0xff),
+            UInt8((randB >> 16) & 0xff),
+            UInt8((randB >> 24) & 0xff),
+            UInt8((randB >> 32) & 0xff),
+            UInt8((randB >> 40) & 0xff),
+            UInt8((randB >> 48) & 0xff),
+            UInt8((randB >> 56) & 0xff)
+        ))
     }
 }
 

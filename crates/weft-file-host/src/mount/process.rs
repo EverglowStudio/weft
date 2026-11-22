@@ -269,7 +269,7 @@ mod tests {
         let identity = ExtensionProcess {
             pid: child.id(),
             start_identity: macos::start_identity(child.id()).unwrap(),
-            launch_nonce: uuid::Uuid::new_v4().to_string(),
+            launch_nonce: uuid::Uuid::now_v7().to_string(),
         };
         let watch = ProcessWatch::register(&identity).unwrap();
         let wrong = ExtensionProcess {

@@ -81,7 +81,7 @@ fn private_scope() -> AccountPrivateScope {
             app_id: "trove".into(),
             workspace_id: "accounts".into(),
         },
-        account_id: uuid::Uuid::new_v4().to_string(),
+        account_id: uuid::Uuid::now_v7().to_string(),
     }
 }
 fn account() -> AccountBinding {
@@ -130,7 +130,7 @@ async fn write(
                     tx,
                     &PrivateWrite {
                         key,
-                        command_id: uuid::Uuid::new_v4().to_string(),
+                        command_id: uuid::Uuid::now_v7().to_string(),
                         expected_revision: revision,
                         intent,
                     },
@@ -198,7 +198,7 @@ async fn binding(
         .await
         .unwrap();
     let mut binding = PrivatePairBinding {
-        binding_id: uuid::Uuid::new_v4().to_string(),
+        binding_id: uuid::Uuid::now_v7().to_string(),
         pair_space: space(),
         pairing_id: "private".into(),
         scope: scope.clone(),
@@ -375,7 +375,7 @@ async fn library_bearer_never_grants_private_methods() {
         ] {
             assert_eq!(error.code, ErrorCode::PermissionDenied);
         }
-        let capability = format!("{}:{}", uuid::Uuid::new_v4(), "a".repeat(64));
+        let capability = format!("{}:{}", uuid::Uuid::now_v7(), "a".repeat(64));
         let service = pb::ItemServiceClient::new(
             transport.clone(),
             config
@@ -794,7 +794,7 @@ async fn capability_is_exactly_scoped_and_nas_token_never_reaches_another_node()
     };
     service.private_page(request.clone()).await.unwrap();
     let mut wrong_scope = request.clone();
-    wrong_scope.scope.as_option_mut().unwrap().account_id = uuid::Uuid::new_v4().to_string();
+    wrong_scope.scope.as_option_mut().unwrap().account_id = uuid::Uuid::now_v7().to_string();
     let mut wrong_provider = request.clone();
     wrong_provider.binding.as_option_mut().unwrap().provider = "another-provider".into();
     let mut wrong_account = request.clone();

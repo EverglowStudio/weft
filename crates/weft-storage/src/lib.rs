@@ -24,3 +24,15 @@ pub use database_error::{DatabaseBackend, DatabaseCategory, DatabaseCode, Databa
 pub use file_lifecycle::lock_file_lifecycle;
 pub use offline::{OfflineCheck, OfflineFileCursor, OfflineReadyFile, OfflineReadyPage};
 pub use repository::{Store, StoreError};
+
+fn random_secret_hex() -> Result<String, getrandom::Error> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut bytes = [0_u8; 32];
+    getrandom::getrandom(&mut bytes)?;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[usize::from(byte >> 4)] as char);
+        out.push(HEX[usize::from(byte & 0x0f)] as char);
+    }
+    Ok(out)
+}

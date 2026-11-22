@@ -35,7 +35,7 @@ fn wire_key(key: &ItemBodyKey) -> pb::BodyKey {
     }
 }
 async fn message(client: &Client) -> ItemBodyKey {
-    let space = support::space(&uuid::Uuid::new_v4().to_string());
+    let space = support::space(&uuid::Uuid::now_v7().to_string());
     let result = client
         .item_apply(ApplyItems {
             space: space.clone(),

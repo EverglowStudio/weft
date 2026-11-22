@@ -105,7 +105,7 @@ async fn incoming_creator_first_related_preserves_missing_and_uuid_ties_at_both_
         .map(|(parent, edge)| (&made.created_items[parent], &made.created_edges[edge]));
     choices.sort_unstable(); // target UUID first, terminal edge UUID second
     let retained = store
-        .item_retain_current(&key, &uuid::Uuid::new_v4().to_string())
+        .item_retain_current(&key, &uuid::Uuid::now_v7().to_string())
         .await
         .unwrap();
     let change = store
@@ -235,7 +235,7 @@ async fn incoming_creator_first_related_seeks_child_edges_before_target_uuid() {
 async fn retained_first_related_seeks_both_edge_arms_by_child() {
     let (store, key, made, request) = fixture().await;
     let retained = store
-        .item_retain_current(&key, &uuid::Uuid::new_v4().to_string())
+        .item_retain_current(&key, &uuid::Uuid::now_v7().to_string())
         .await
         .unwrap();
     let change = store

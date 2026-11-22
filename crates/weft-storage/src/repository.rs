@@ -267,7 +267,7 @@ impl Store {
         db!(metadata::Entity::insert(metadata::ActiveModel {
             id: Set(METADATA_ID),
             schema_version: Set(SCHEMA_VERSION),
-            owner_id: Set(format!("owner-{}", uuid::Uuid::new_v4())),
+            owner_id: Set(format!("owner-{}", uuid::Uuid::now_v7())),
         })
         .on_conflict(
             OnConflict::column(metadata::Column::Id)

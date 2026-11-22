@@ -55,7 +55,7 @@ fn edits() -> Vec<ItemPropertyMutation> {
 async fn seed(store: &Store) -> Fixture {
     let space = ItemSpaceKey {
         app_id: "property-reads".into(),
-        workspace_id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
     };
     let properties = json!({"profile": {"null": null, "0": "literal-key", "rows": [{"score": 1}], "label": "same owner"}});
     let made = store
@@ -266,7 +266,7 @@ async fn visibility_and_version_contract(store: &Store) {
         request.expected
     );
     let mut wrong_epoch = request.clone();
-    wrong_epoch.expected.epoch = uuid::Uuid::new_v4().to_string();
+    wrong_epoch.expected.epoch = uuid::Uuid::now_v7().to_string();
     assert_eq!(
         store.item_properties(&fixture.space, &wrong_epoch).await,
         Err(ItemError::StaleVersion)
@@ -274,10 +274,10 @@ async fn visibility_and_version_contract(store: &Store) {
 
     for owner in [
         ItemPropertyOwner::Item {
-            id: uuid::Uuid::new_v4().to_string(),
+            id: uuid::Uuid::now_v7().to_string(),
         },
         ItemPropertyOwner::Edge {
-            id: uuid::Uuid::new_v4().to_string(),
+            id: uuid::Uuid::now_v7().to_string(),
         },
     ] {
         let mut missing = request.clone();
@@ -363,7 +363,7 @@ async fn visibility_and_version_contract(store: &Store) {
 async fn budget_contract(store: &Store) {
     let untouched = ItemSpaceKey {
         app_id: "property-reads".into(),
-        workspace_id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
     };
     let empty = ItemPropertyReadRequest {
         owners: vec![],
@@ -510,7 +510,7 @@ async fn budget_contract(store: &Store) {
 
 #[test]
 fn strict_request_objects_reject_unknown_fields() {
-    let request = json!({"owners": [{"kind": "item", "id": uuid::Uuid::new_v4().to_string()}], "paths": [["raw"]], "expected": {"epoch": uuid::Uuid::new_v4().to_string(), "change_head": 0}});
+    let request = json!({"owners": [{"kind": "item", "id": uuid::Uuid::now_v7().to_string()}], "paths": [["raw"]], "expected": {"epoch": uuid::Uuid::now_v7().to_string(), "change_head": 0}});
     for pointer in ["", "/owners/0", "/expected"] {
         let mut invalid = request.clone();
         invalid

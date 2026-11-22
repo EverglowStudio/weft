@@ -1129,7 +1129,7 @@ mod file_lifecycle_contract {
         tx.execute(
             Query::update()
                 .table(Alias::new("weft_metadata"))
-                .value(Alias::new("owner_id"), uuid::Uuid::new_v4().to_string())
+                .value(Alias::new("owner_id"), uuid::Uuid::now_v7().to_string())
                 .and_where(Expr::col(Alias::new("id")).eq(1)),
         )
         .await

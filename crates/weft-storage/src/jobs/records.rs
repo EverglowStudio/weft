@@ -148,10 +148,7 @@ pub(super) fn full(row: job::Model) -> JobResult<JobSnapshot> {
     }
     if (state == JobState::Running) != row.claim_token.is_some()
         || (state == JobState::Running) != row.lease_until_ms.is_some()
-        || row
-            .claim_token
-            .as_ref()
-            .is_some_and(|v| validate_uuid(v).is_err())
+        || row.claim_token.as_ref().is_some_and(|v| !valid_digest(v))
         || (state == JobState::Running && row.worker_id.is_none())
     {
         return Err(JobError::Schema);

@@ -11,7 +11,7 @@ fn key() -> ItemSpaceKey {
 fn document_budget_admits_a_smaller_prefix() {
     let mut candidate = fresh(
         &key(),
-        uuid::Uuid::new_v4().to_string(),
+        uuid::Uuid::now_v7().to_string(),
         ItemShardKind::Items,
         1,
         1,
@@ -19,8 +19,8 @@ fn document_budget_admits_a_smaller_prefix() {
     )
     .unwrap();
     candidate.doc.try_commit().unwrap();
-    let first = uuid::Uuid::new_v4();
-    let second = uuid::Uuid::new_v4();
+    let first = uuid::Uuid::now_v7();
+    let second = uuid::Uuid::now_v7();
     let limit = candidate.doc.memory_stats().total_bytes + 8192;
     candidate
         .doc
@@ -117,7 +117,7 @@ fn global_budget_aborts_append() {
     }
     let mut candidate = fresh(
         &key(),
-        uuid::Uuid::new_v4().to_string(),
+        uuid::Uuid::now_v7().to_string(),
         ItemShardKind::Items,
         1,
         1,
@@ -127,7 +127,7 @@ fn global_budget_aborts_append() {
     candidate.doc.try_commit().unwrap();
     let result = candidate.append(1, &|root, _| {
         loro::set_global_memory_budget(GlobalMemoryBudget::new().with_max_heap_bytes(1));
-        crdt::create_entity(root, uuid::Uuid::new_v4())?;
+        crdt::create_entity(root, uuid::Uuid::now_v7())?;
         Ok(())
     });
     assert_eq!(result, Err(ItemError::Capacity));

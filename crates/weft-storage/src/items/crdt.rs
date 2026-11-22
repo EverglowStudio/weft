@@ -421,7 +421,7 @@ pub(super) fn alive(meta: &LoroMap) -> ItemResult<bool> {
 pub(super) fn delete(meta: &LoroMap) -> ItemResult<()> {
     meta.ensure_mergeable_map(DELETES)
         .map_err(loro_error)?
-        .insert(&uuid::Uuid::new_v4().to_string(), true)
+        .insert(&uuid::Uuid::now_v7().to_string(), true)
         .map_err(loro_error)
 }
 pub(super) fn restore(meta: &LoroMap) -> ItemResult<()> {
@@ -744,7 +744,7 @@ impl ItemShardKind {
     pub(super) fn bucket_for_id(self, id: &str) -> ItemResult<Option<i32>> {
         match self {
             Self::Items => Ok(None),
-            Self::Entries => Ok(Some(i32::from(node_id(id)?.as_bytes()[0]))),
+            Self::Entries => Ok(Some(i32::from(node_id(id)?.as_bytes()[15]))),
         }
     }
     pub(super) fn name(self) -> &'static str {

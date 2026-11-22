@@ -51,7 +51,7 @@ async fn contract(url: &str) {
     let store = Store::open(url).await.unwrap();
     let key = ItemSpaceKey {
         app_id: "page-cache-boundary".into(),
-        workspace_id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
     };
     store
         .item_mutate(

@@ -371,7 +371,7 @@ impl Harness {
     }
 
     pub async fn request(&self, source: &str) -> SubmitJob {
-        let identity = uuid::Uuid::new_v4().to_string();
+        let identity = uuid::Uuid::now_v7().to_string();
         SubmitJob {
             key: JobKey {
                 namespace: "aster-import-contract".into(),

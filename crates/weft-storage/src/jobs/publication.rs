@@ -400,7 +400,7 @@ impl Store {
             return Ok((None, None));
         }
         let plan = FinalPlan {
-            command_id: uuid::Uuid::new_v4().to_string(),
+            command_id: uuid::Uuid::now_v7().to_string(),
             expected_version: version.to_vec(),
             mutations,
         };

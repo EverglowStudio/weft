@@ -643,7 +643,7 @@ async fn later_mutation_failure_rolls_back_batched_projection() {
     // The missing owner is resolved only after the valid create/link prefix
     // has projected full batches and tails inside this same transaction.
     mutations.push(ItemMutation::Delete {
-        item: ItemRef::Id(uuid::Uuid::new_v4().to_string()),
+        item: ItemRef::Id(uuid::Uuid::now_v7().to_string()),
     });
     assert_eq!(
         store.item_mutate(&key, "attempt", None, &mutations).await,
@@ -758,7 +758,7 @@ async fn stage3_batch_projection_contract(source_url: &str) {
 
     let key = ItemSpaceKey {
         app_id: "stage3-batch-projection".into(),
-        workspace_id: format!("ws-{}", uuid::Uuid::new_v4()),
+        workspace_id: format!("ws-{}", uuid::Uuid::now_v7()),
     };
     let source = if source_url == "sqlite::memory:" {
         Store::open(source_url).await.unwrap()
@@ -1301,7 +1301,7 @@ async fn snapshot_nine_tables(store: &Store, key: &ItemSpaceKey) -> NineTableSna
 async fn stage3_partial_projection_contract(source_url: &str) {
     let key = ItemSpaceKey {
         app_id: "stage3-partial-projection".into(),
-        workspace_id: format!("ws-{}", uuid::Uuid::new_v4()),
+        workspace_id: format!("ws-{}", uuid::Uuid::now_v7()),
     };
     let source = if source_url == "sqlite::memory:" {
         Store::open(source_url).await.unwrap()

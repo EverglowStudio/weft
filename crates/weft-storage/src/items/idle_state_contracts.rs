@@ -6,7 +6,7 @@ use sea_orm::{ActiveModelTrait, ConnectionTrait, EntityTrait, IntoActiveModel, s
 fn key() -> ItemSpaceKey {
     ItemSpaceKey {
         app_id: "idle-state-contract".into(),
-        workspace_id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
     }
 }
 

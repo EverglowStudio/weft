@@ -40,7 +40,7 @@ impl Journal {
         let journal = Self {
             store,
             root_id,
-            epoch: uuid::Uuid::new_v4().to_string(),
+            epoch: uuid::Uuid::now_v7().to_string(),
             limits,
             #[cfg(test)]
             faults: Default::default(),

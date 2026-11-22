@@ -56,7 +56,7 @@ async fn accepted_task_is_busy_before_worker_poll_and_after_observer_drop() {
     probe(&f).unwrap(); // A live Writeback/WriteHandle is not a global CAS pin.
     let task = handle
         .truncate(
-            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::now_v7().to_string(),
             2,
             CancellationToken::new(),
             acquire(&f.files).await.unwrap(),
@@ -191,7 +191,7 @@ async fn blocking_join_sql_rollback_poison_reply_and_close_keep_the_original_use
     let recover_use = skipped_use.clone();
     let skipped = handle
         .truncate(
-            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::now_v7().to_string(),
             1,
             CancellationToken::new(),
             skipped_use,
@@ -237,7 +237,7 @@ async fn real_sql_wait_and_dropped_write_observer_remain_busy_until_drain() {
         })
         .await
         .unwrap();
-    let operation = uuid::Uuid::new_v4().to_string();
+    let operation = uuid::Uuid::now_v7().to_string();
     drop(
         handle
             .write_at(
@@ -424,7 +424,7 @@ async fn one_outer_arc_spans_mutation_snapshot_cancel_and_normal_cleanup() {
     assert!(Arc::ptr_eq(&outer, &first_use));
     let first = handle
         .write_at(
-            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::now_v7().to_string(),
             0,
             Bytes::from_static(b"next"),
             CancellationToken::new(),
@@ -458,7 +458,7 @@ async fn one_outer_arc_spans_mutation_snapshot_cancel_and_normal_cleanup() {
     stop.cancel();
     assert!(matches!(
         handle
-            .close(uuid::Uuid::new_v4().to_string(), stop, outer.clone())
+            .close(uuid::Uuid::now_v7().to_string(), stop, outer.clone())
             .unwrap()
             .wait()
             .await,
@@ -490,7 +490,7 @@ async fn last_job_keeps_the_same_fd_after_outer_and_all_observers_drop() {
     let weak = Arc::downgrade(&outer);
     let mutation = handle
         .truncate(
-            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::now_v7().to_string(),
             2,
             CancellationToken::new(),
             outer.clone(),

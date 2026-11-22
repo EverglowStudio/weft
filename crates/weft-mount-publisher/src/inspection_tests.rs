@@ -87,7 +87,7 @@ impl InspectionFixture {
             entry: self.entry.clone(),
             size: DATA.len() as u64,
             write_revision: Some(InspectWriteRevision {
-                session_id: Uuid::new_v4().to_string(),
+                session_id: Uuid::now_v7().to_string(),
                 durable_revision: 2,
             }),
         }
@@ -198,9 +198,9 @@ async fn active_file_oracle_keeps_exact_identity_and_stable_size_or_missing_fail
             3 => wrong.entry.parent = OccurrenceId(99),
             4 => wrong.entry.name = "another".into(),
             5 => wrong.entry.kind = EntryKind::Directory,
-            6 => wrong.entry.canonical_item_id = Uuid::new_v4().to_string(),
+            6 => wrong.entry.canonical_item_id = Uuid::now_v7().to_string(),
             7 => wrong.entry.present = false,
-            8 => wrong.entry.entry_id = Some(Uuid::new_v4().to_string()),
+            8 => wrong.entry.entry_id = Some(Uuid::now_v7().to_string()),
             _ => wrong.entry.link_target = Some("..".into()),
         }
         executor.inspector = Some(fixed(wrong));
@@ -313,7 +313,7 @@ async fn changed_write_revision_session_or_sealed_entry_requires_fresh_inspectio
         "same-size writes still require retry"
     );
     let mut reopened = before.clone();
-    reopened.write_revision.as_mut().unwrap().session_id = Uuid::new_v4().to_string();
+    reopened.write_revision.as_mut().unwrap().session_id = Uuid::now_v7().to_string();
     assert!(
         !executor
             .inspect_file(fixture.entry.clone(), &samples(before.clone(), reopened))
@@ -372,14 +372,14 @@ fn renaming_inspector(
                                 .rename(
                                     store,
                                     &RenameEntry {
-                                        operation_id: Uuid::new_v4().to_string(),
+                                        operation_id: Uuid::now_v7().to_string(),
                                         mount_id: mount,
                                         source: EntryStamp {
                                             occurrence_id: occurrence,
                                             revision: entry.revision,
                                         },
                                         destination_parent: OccurrenceId::ROOT,
-                                        name: Uuid::new_v4().to_string(),
+                                        name: Uuid::now_v7().to_string(),
                                         replace: None,
                                     },
                                 )

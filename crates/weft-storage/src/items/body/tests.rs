@@ -12,7 +12,7 @@ pub(super) async fn document(store: &Store, name: &str) -> ItemBodyKey {
     let result = store
         .item_mutate(
             &space,
-            &uuid::Uuid::new_v4().to_string(),
+            &uuid::Uuid::now_v7().to_string(),
             None,
             &[ItemMutation::Create {
                 temp_id: "doc".into(),
@@ -53,7 +53,7 @@ fn command_and_raw_digests_bind_scope_schema_fields_and_optional_version() {
             app_id: "a".into(),
             workspace_id: "b".into(),
         },
-        item_id: uuid::Uuid::new_v4().to_string(),
+        item_id: uuid::Uuid::now_v7().to_string(),
     };
     let empty = crdt::encode_version(&[]).unwrap();
     let digest = command_digest(&key, "cmd", None, "你好é");
@@ -75,7 +75,7 @@ fn command_and_raw_digests_bind_scope_schema_fields_and_optional_version() {
             ..key.clone()
         },
         ItemBodyKey {
-            item_id: uuid::Uuid::new_v4().to_string(),
+            item_id: uuid::Uuid::now_v7().to_string(),
             ..key.clone()
         },
     ] {
@@ -557,7 +557,7 @@ async fn duplicate_raw_operations_and_pending_peers_keep_capacity_across_checkpo
     );
     assert_eq!(store.item_body_get(&key).await.unwrap(), before);
     let pending_key = ItemBodyKey {
-        item_id: uuid::Uuid::new_v4().to_string(),
+        item_id: uuid::Uuid::now_v7().to_string(),
         space: key.space.clone(),
     };
     for peer in 0..MAX_ITEM_BODY_PEERS {
@@ -648,7 +648,7 @@ async fn postgres_existing_bodies_do_not_lock_space_metadata_or_other_body() {
     Store::migrate(&url).await.unwrap();
     let a = Store::open(&url).await.unwrap();
     let b = Store::open(&url).await.unwrap();
-    let workspace = uuid::Uuid::new_v4().to_string();
+    let workspace = uuid::Uuid::now_v7().to_string();
     let key = document(&a, &workspace).await;
     let other = document(&a, &workspace).await;
     let held = a.connection.begin().await.unwrap();
@@ -701,7 +701,7 @@ async fn postgres_existing_bodies_do_not_lock_space_metadata_or_other_body() {
         // Neither creating that row nor rebuilding it needs the lifecycle fence.
         let detached = ItemBodyKey {
             space: other.space.clone(),
-            item_id: uuid::Uuid::new_v4().to_string(),
+            item_id: uuid::Uuid::now_v7().to_string(),
         };
         let source = LoroDoc::new();
         let text = source

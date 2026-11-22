@@ -13,7 +13,7 @@ use weft_storage::{
 pub fn space(label: &str) -> ItemSpaceKey {
     ItemSpaceKey {
         app_id: "retained-input-contract".into(),
-        workspace_id: format!("{label}-{}", uuid::Uuid::new_v4()),
+        workspace_id: format!("{label}-{}", uuid::Uuid::now_v7()),
     }
 }
 

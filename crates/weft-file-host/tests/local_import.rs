@@ -54,7 +54,7 @@ fn submit(host: &FileHost, target: &weft_plugin_sdk::Target) -> SubmitJob {
     SubmitJob {
         key: JobKey {
             namespace: namespace.into(),
-            command_id: uuid::Uuid::new_v4().to_string(),
+            command_id: uuid::Uuid::now_v7().to_string(),
         },
         publication_scope,
         target_node,
@@ -264,7 +264,7 @@ async fn real_provider_pending_reopens_without_implicit_start_and_withdraw_is_te
         .unwrap();
     assert_eq!(completed.state, JobState::Completed);
     let mut cancelled_request = request;
-    cancelled_request.key.command_id = uuid::Uuid::new_v4().to_string();
+    cancelled_request.key.command_id = uuid::Uuid::now_v7().to_string();
     host.ingest()
         .submit(cancelled_request.clone())
         .await

@@ -433,7 +433,7 @@ async fn http_missing_fields_invalid_inputs_and_storage_failures_keep_typed_code
         client
             .item_children_window(ChildrenWindow {
                 anchor: ItemChildrenAnchor::Root {
-                    item_id: uuid::Uuid::new_v4().to_string()
+                    item_id: uuid::Uuid::now_v7().to_string()
                 },
                 ..window(&seeded, "first")
             })

@@ -150,8 +150,8 @@ async fn guarded_move_unmounted_round_survives_observer_drop_close_and_reopen() 
 #[test]
 fn reverse_classification_preserves_both_exact_native_incarnations() {
     let ticket = CallbackTicket {
-        session_id: Uuid::new_v4().to_string(),
-        operation_id: Uuid::new_v4().to_string(),
+        session_id: Uuid::now_v7().to_string(),
+        operation_id: Uuid::now_v7().to_string(),
         step: 1,
         direction: Direction::Revert,
     };
@@ -220,7 +220,7 @@ async fn setup() -> (
     publisher
         .0
         .gate
-        .session(Some(Uuid::new_v4().to_string()))
+        .session(Some(Uuid::now_v7().to_string()))
         .unwrap();
     let actual = PublicationCallback::Create {
         parent: stage.temporary.parent,
@@ -394,8 +394,8 @@ async fn generation_request(
                 catalog
                     .prepare_generation(&weft_mount_catalog::FrozenGeneration {
                         mount_id: mount,
-                        boundary_id: Uuid::new_v4().to_string(),
-                        generation_id: Uuid::new_v4().to_string(),
+                        boundary_id: Uuid::now_v7().to_string(),
+                        generation_id: Uuid::now_v7().to_string(),
                         parent: OccurrenceId::ROOT,
                         name: name.into(),
                         nodes: Vec::new(),
@@ -407,7 +407,7 @@ async fn generation_request(
         .await
         .unwrap();
     weft_mount_catalog::GenerationSwitch {
-        operation_id: Uuid::new_v4().to_string(),
+        operation_id: Uuid::now_v7().to_string(),
         next,
         expected: None,
     }
@@ -460,7 +460,7 @@ async fn real_generation_mkdir_without_a_callback_cannot_install_or_settle() {
     publisher
         .0
         .gate
-        .session(Some(Uuid::new_v4().to_string()))
+        .session(Some(Uuid::now_v7().to_string()))
         .unwrap();
 
     // The ordinary filesystem executes the mkdir, but supplies no callback.
@@ -532,7 +532,7 @@ async fn directory_discovery_resamples_local_unlink_without_hiding_mismatch_or_s
                             .unlink(
                                 store,
                                 &weft_mount_catalog::UnlinkEntry {
-                                    operation_id: Uuid::new_v4().to_string(),
+                                    operation_id: Uuid::now_v7().to_string(),
                                     mount_id: mount,
                                     expected,
                                 },
@@ -633,7 +633,7 @@ async fn discovery_sql_failure_replays_the_unrealized_candidate_before_cursor_ad
         state.planner = Some(planner);
         state.pending.done = true;
         let gate = Gate::new();
-        gate.session(Some(Uuid::new_v4().to_string())).unwrap();
+        gate.session(Some(Uuid::now_v7().to_string())).unwrap();
         rename_entry_table(&fixture, "weft_mount_entry", "held_mount_entry").await;
         let error = round(&mut state, &repository, &gate).await.unwrap_err();
         assert!(matches!(error, Error::Catalog(CatalogError::Database(_))));

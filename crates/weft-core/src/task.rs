@@ -228,7 +228,7 @@ mod tests {
                     .unwrap();
                 None
             },
-            || Some(uuid::Uuid::new_v4()),
+            || Some(uuid::Uuid::now_v7()),
         );
         let (a, b) = tokio::join!(task.wait(), task.close());
         assert!(a.is_some());

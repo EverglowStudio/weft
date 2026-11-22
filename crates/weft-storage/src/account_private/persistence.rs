@@ -89,7 +89,7 @@ pub async fn private_ensure_scope_in(
         account_id: Set(scope.account_id.clone()),
         provider: Set(binding.provider.clone()),
         remote_id: Set(binding.remote_id.clone()),
-        epoch: Set(uuid::Uuid::new_v4().to_string()),
+        epoch: Set(uuid::Uuid::now_v7().to_string()),
         writer: Set(loro::LoroDoc::new().peer_id().to_string()),
         head: Set(0),
         initialized: Set(initialization == ScopeInitialization::Original),

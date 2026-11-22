@@ -17,7 +17,7 @@ use weft_storage::{
 fn space() -> ItemSpaceKey {
     ItemSpaceKey {
         app_id: "selective-index-contract".into(),
-        workspace_id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
     }
 }
 fn create(name: &str, types: &[&str], properties: Value) -> ItemMutation {
@@ -1019,8 +1019,8 @@ async fn sqlite_old_empty_layout_and_old_raw_are_rejected_without_repair() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(manifest.schema_version, 4);
-    manifest.schema_version = 3;
+    assert_eq!(manifest.schema_version, 5);
+    manifest.schema_version = 4;
     assert_eq!(
         target.item_receive_manifest(&key, &manifest).await,
         Err(ItemError::InvalidBatch)

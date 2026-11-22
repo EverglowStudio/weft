@@ -375,7 +375,7 @@ async fn postgres_external_body_commit_wakes_changes() {
     let url = std::env::var("WEFT_TEST_DATABASE_URL").expect("isolated PostgreSQL fixture");
     Owner::migrate(&url).await.unwrap();
     let owner = Owner::open(&url).await.unwrap();
-    let key = seed(&owner, &uuid::Uuid::new_v4().to_string()).await;
+    let key = seed(&owner, &uuid::Uuid::now_v7().to_string()).await;
     let writer = Store::open(&url).await.unwrap();
     let mut changes = owner.changes();
     changes.borrow_and_update().as_ref().unwrap();

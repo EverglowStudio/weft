@@ -573,7 +573,7 @@ async fn probe(options: &Options, input: &Input, report: &mut Value) {
                 let acquired = store
                     .item_retain_current(
                         &input.expected.key,
-                        &format!("selection-probe-{}", uuid::Uuid::new_v4()),
+                        &format!("selection-probe-{}", uuid::Uuid::now_v7()),
                     )
                     .await;
                 deadline += started.elapsed();

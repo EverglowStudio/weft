@@ -570,7 +570,7 @@ async fn force_collisions(store: &Store, f: &Fixture) {
 pub async fn hash_collisions(store: &Store, label: &str) -> Fixture {
     let key = ItemSpaceKey {
         app_id: "source-hash-collision".into(),
-        workspace_id: format!("{label}-{}", uuid::Uuid::new_v4()),
+        workspace_id: format!("{label}-{}", uuid::Uuid::now_v7()),
     };
     let made = store
         .item_mutate(

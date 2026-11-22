@@ -922,7 +922,7 @@ impl Actor {
         {
             return Err(RouteError::Cancelled);
         }
-        let lease_id = uuid::Uuid::new_v4().to_string();
+        let lease_id = uuid::Uuid::now_v7().to_string();
         let (endpoint, generation) = if node_id == "direct" {
             (
                 RouteEndpoint::Direct,

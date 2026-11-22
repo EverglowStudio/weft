@@ -98,7 +98,7 @@ async fn direct_lock_and_settlement(url: &str) {
         let held = begin(&first).await;
         lock_file_lifecycle(&held).await.unwrap();
         assert_eq!(metadata(&held).await, original);
-        let next_owner = uuid::Uuid::new_v4().to_string();
+        let next_owner = uuid::Uuid::now_v7().to_string();
         update_owner(&held, &next_owner).await;
         let competing = async {
             let tx = begin(&second).await;
@@ -211,7 +211,7 @@ async fn row_count_and_database_failures_roll_back(url: &str) {
 fn space() -> ItemSpaceKey {
     ItemSpaceKey {
         app_id: "file-lifecycle-contract".into(),
-        workspace_id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
     }
 }
 
@@ -326,7 +326,7 @@ async fn begin_wiring_and_borrowed_rollback(url: &str) {
             &[
                 create(),
                 ItemMutation::SetTitle {
-                    item: ItemRef::Id(uuid::Uuid::new_v4().to_string()),
+                    item: ItemRef::Id(uuid::Uuid::now_v7().to_string()),
                     title: "missing".into(),
                 },
             ],

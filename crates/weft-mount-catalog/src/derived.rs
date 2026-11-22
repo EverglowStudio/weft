@@ -222,7 +222,7 @@ impl CatalogStore {
                     return Err(CatalogError::Conflict);
                 }
             }
-            let id = uuid::Uuid::new_v4().to_string();
+            let id = uuid::Uuid::now_v7().to_string();
             let input =
                 Store::item_retain_current_in_transaction(&tx, &sql::space(&config), &id).await?;
             let row = derived::Model {

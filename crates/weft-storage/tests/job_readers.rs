@@ -44,11 +44,11 @@ async fn read_only(file: &Path) -> DatabaseConnection {
 }
 
 async fn request(store: &Store) -> SubmitJob {
-    let scope = uuid::Uuid::new_v4().to_string();
+    let scope = uuid::Uuid::now_v7().to_string();
     SubmitJob {
         key: JobKey {
             namespace: "borrowed-publication".into(),
-            command_id: uuid::Uuid::new_v4().to_string(),
+            command_id: uuid::Uuid::now_v7().to_string(),
         },
         publication_scope: scope.clone(),
         target_node: store.identity().await.unwrap(),
@@ -113,7 +113,7 @@ async fn read_only_full_historical_target_and_compacted_receipt_leave_files_unch
     let first = request(&store).await;
     let (first_job, first_target) = complete(&store, &first, "v1").await;
     let mut second = first.clone();
-    second.key.command_id = uuid::Uuid::new_v4().to_string();
+    second.key.command_id = uuid::Uuid::now_v7().to_string();
     let (_, second_target) = complete(&store, &second, "v2").await;
     let original = first_target.publication.as_ref().unwrap();
     let updated = second_target.publication.as_ref().unwrap();
@@ -169,7 +169,7 @@ async fn read_only_full_historical_target_and_compacted_receipt_leave_files_unch
     );
     tx.rollback().await.unwrap();
     let missing = JobKey {
-        command_id: uuid::Uuid::new_v4().to_string(),
+        command_id: uuid::Uuid::now_v7().to_string(),
         ..first.key.clone()
     };
     assert!(matches!(

@@ -38,8 +38,8 @@ fn nested_property_events_mark_only_the_owning_item() {
     let doc = LoroDoc::new();
     for kind in [ItemShardKind::Items, ItemShardKind::Entries] {
         let root = doc.get_map(kind.name());
-        let id = uuid::Uuid::new_v4();
-        let other = uuid::Uuid::new_v4();
+        let id = uuid::Uuid::now_v7();
+        let other = uuid::Uuid::now_v7();
         let entity = crdt::create_entity(&root, id).unwrap();
         let unrelated = crdt::create_entity(&root, other).unwrap();
         crdt::write_types(&unrelated, &[]).unwrap();
@@ -99,7 +99,7 @@ fn cache_eviction_obeys_document_and_encoded_byte_budgets() {
         let bytes = doc.export(loro::ExportMode::Snapshot).unwrap();
         cache.insert(
             key.clone(),
-            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::now_v7().to_string(),
             1,
             1,
             0,
@@ -120,7 +120,7 @@ fn owner_and_field_identity_checks_keep_compact_births_and_delete_history() {
     let doc = LoroDoc::new();
     let owner = doc.peer_id();
     let root = doc.get_map("items");
-    let uuid = uuid::Uuid::new_v4();
+    let uuid = uuid::Uuid::now_v7();
     let meta = crdt::create_entity(&root, uuid).unwrap();
     assert!(meta.id().is_mergeable());
     assert_eq!(
@@ -208,8 +208,8 @@ fn owner_and_field_identity_checks_keep_compact_births_and_delete_history() {
 #[test]
 fn compact_edge_birth_keeps_name_and_placement_edits_independent() {
     let a = LoroDoc::new();
-    let id = uuid::Uuid::new_v4();
-    let parent = uuid::Uuid::new_v4().to_string();
+    let id = uuid::Uuid::now_v7();
+    let parent = uuid::Uuid::now_v7().to_string();
     let original = crdt::Placement {
         parent_id: parent.clone(),
         position: vec![0x80],
@@ -222,7 +222,7 @@ fn compact_edge_birth_keeps_name_and_placement_edits_independent() {
     let other = crdt::entity(&b.get_map("entries"), id).unwrap();
     assert!(meta.get(crdt::NAME).is_none() && meta.get(crdt::PLACEMENT).is_none());
     let moved = crdt::Placement {
-        parent_id: uuid::Uuid::new_v4().to_string(),
+        parent_id: uuid::Uuid::now_v7().to_string(),
         position: [&[7_u8; MAX_ITEM_POSITION_BYTES - 1][..], &[0x80]].concat(),
     };
     crdt::rename(&meta, "").unwrap();

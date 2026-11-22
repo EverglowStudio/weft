@@ -161,7 +161,7 @@ async fn postgres_filename_queries_use_literal_values_and_retained_native_indexe
 async fn filename_contract(store: &Store) {
     let key = ItemSpaceKey {
         app_id: "filename-query".into(),
-        workspace_id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
     };
     let long_a = format!("{}a", "x".repeat(3500));
     let long_b = format!("{}b", "x".repeat(3500));
@@ -217,7 +217,7 @@ async fn filename_contract(store: &Store) {
     // fence. A matching File in another space must never enter this owner set.
     let other_key = ItemSpaceKey {
         app_id: key.app_id.clone(),
-        workspace_id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
     };
     store
         .item_mutate(

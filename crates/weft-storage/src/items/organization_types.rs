@@ -3,7 +3,7 @@ use super::{ItemBatchReceipt, ItemPeerVersion, ItemSpaceKey, ItemSpaceState, Ite
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const ITEM_ORGANIZATION_SCHEMA_VERSION: u32 = 4;
+pub const ITEM_ORGANIZATION_SCHEMA_VERSION: u32 = 5;
 pub const MAX_ITEM_SHARD_RECORDS: usize = 4096;
 /// Wire bound on fragment descriptors. Write admission uses encoded Updates and memory.
 pub const MAX_ITEM_MANIFEST_PARTS: usize = 128;

@@ -9,7 +9,7 @@ use std::time::Duration;
 use weft_core::{ErrorCode, client::Client, items::*, service::Owner};
 
 async fn contract(client: &Client, text: &str, title: &str, retries: usize) -> TestCaseResult {
-    let space = support::space(&uuid::Uuid::new_v4().to_string());
+    let space = support::space(&uuid::Uuid::now_v7().to_string());
     let key = support::create_document(client, &space, "create").await;
     let initial = client.item_body_get(key.clone()).await.unwrap();
     prop_assert_eq!(initial.state.head, 1);

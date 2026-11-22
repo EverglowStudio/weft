@@ -582,18 +582,18 @@ async fn bounds_ids_and_scope_errors_are_distinct_from_invisible_anchors() {
     }
     for absent in [
         ItemChildrenAnchor::Root {
-            item_id: uuid::Uuid::new_v4().to_string(),
+            item_id: uuid::Uuid::now_v7().to_string(),
         },
         ItemChildrenAnchor::Entry {
             parent_id: seeded.created_items["p"].clone(),
-            entry_id: uuid::Uuid::new_v4().to_string(),
+            entry_id: uuid::Uuid::now_v7().to_string(),
         },
         ItemChildrenAnchor::Entry {
             parent_id: seeded.created_items["q"].clone(),
             entry_id: seeded.created_edges["pa"].clone(),
         },
         ItemChildrenAnchor::Entry {
-            parent_id: uuid::Uuid::new_v4().to_string(),
+            parent_id: uuid::Uuid::now_v7().to_string(),
             entry_id: seeded.created_edges["pa"].clone(),
         },
     ] {
@@ -676,7 +676,7 @@ async fn projection_and_closed_pool_errors_keep_their_original_types() {
     for anchor in [
         target,
         ItemChildrenAnchor::Root {
-            item_id: uuid::Uuid::new_v4().to_string(),
+            item_id: uuid::Uuid::now_v7().to_string(),
         },
     ] {
         assert!(matches!(

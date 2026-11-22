@@ -23,7 +23,7 @@ const MAX_WITNESS_BYTES: u64 = (MAX_ITEM_COMMAND_BYTES * 3) as u64;
 
 fn invocation_id() -> &'static str {
     static ID: OnceLock<String> = OnceLock::new();
-    ID.get_or_init(|| uuid::Uuid::new_v4().to_string())
+    ID.get_or_init(|| uuid::Uuid::now_v7().to_string())
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -665,7 +665,7 @@ pub(super) async fn input(
             "unexpected receipt tail before a new input command",
         )?;
     }
-    progress.attempt_id = uuid::Uuid::new_v4().to_string();
+    progress.attempt_id = uuid::Uuid::now_v7().to_string();
     progress.invocation_id = invocation_id().into();
     progress.closed = false;
     progress.successful = false;
@@ -828,10 +828,10 @@ impl Edits {
                 .as_ref()
                 .map(|c| c.invocation.input_anchor.clone()),
             attempt_id: fixture.successor.as_ref().map_or_else(
-                || uuid::Uuid::new_v4().to_string(),
+                || uuid::Uuid::now_v7().to_string(),
                 |c| c.invocation.input.attempt_id.clone(),
             ),
-            close_id: uuid::Uuid::new_v4().to_string(),
+            close_id: uuid::Uuid::now_v7().to_string(),
             invocation_id: invocation_id().into(),
             initial_state: state.clone(),
             state,
@@ -898,7 +898,7 @@ impl Edits {
     }
 
     pub fn begin_recovery(&mut self, fixture: &Fixture) -> Result<()> {
-        self.close_id = uuid::Uuid::new_v4().to_string();
+        self.close_id = uuid::Uuid::now_v7().to_string();
         self.invocation_id = invocation_id().into();
         self.closed = false;
         self.successful = false;

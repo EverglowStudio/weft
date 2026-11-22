@@ -341,7 +341,7 @@ impl Inner {
             // No snapshots gate, catalog tx or Owner closure spans this wait.
             self.publisher
                 .publish_generation(GenerationSwitch {
-                    operation_id: uuid::Uuid::new_v4().to_string(),
+                    operation_id: uuid::Uuid::now_v7().to_string(),
                     next,
                     expected: Some(previous.stamp()),
                 })?

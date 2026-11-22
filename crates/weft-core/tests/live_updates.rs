@@ -13,7 +13,7 @@ async fn independent_owners_push_commits_without_periodic_reads() {
     let two = Owner::open(&url).await.unwrap();
     let writer = Client::direct(one.clone());
     let reader = Client::direct(two.clone());
-    let space = support::space(&uuid::Uuid::new_v4().to_string());
+    let space = support::space(&uuid::Uuid::now_v7().to_string());
     let key = support::create_document(&writer, &space, "live-updates").await;
     let mut updates = reader.item_body_watch(key.clone());
     let initial = updates.next().await.unwrap().unwrap();
@@ -24,7 +24,7 @@ async fn independent_owners_push_commits_without_periodic_reads() {
         let added = writer
             .item_body_edit(EditItemBody {
                 key: key.clone(),
-                command_id: uuid::Uuid::new_v4().to_string(),
+                command_id: uuid::Uuid::now_v7().to_string(),
                 expected_version: Some(current.state.applied_version.clone()),
                 text: step.to_string(),
             })

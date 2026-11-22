@@ -14,7 +14,7 @@ use weft_storage::items::{ItemContentKind, ItemMutation, ItemSpaceKey};
 mod derived;
 
 fn id() -> String {
-    uuid::Uuid::new_v4().to_string()
+    uuid::Uuid::now_v7().to_string()
 }
 fn config(root: &Path) -> Config {
     Config {
@@ -646,6 +646,50 @@ mod macos {
             .unwrap();
         assert_eq!(current.bytes, b"real dirty bytes");
         assert_ne!(current.hash, empty.hash);
+
+        let resize_id = uuid::Uuid::now_v7();
+        let resize = wire::SetAttributesRequest {
+            target: target.clone(),
+            operation_id: resize_id.to_string(),
+            update: wire::AttributeUpdate {
+                size: Some(4),
+                ..Default::default()
+            },
+        };
+        assert_eq!(
+            f.mount
+                .set_attributes(resize.clone())
+                .await
+                .unwrap()
+                .attributes
+                .size,
+            4
+        );
+        assert_eq!(
+            f.mount
+                .set_attributes(resize)
+                .await
+                .unwrap()
+                .attributes
+                .size,
+            4
+        );
+        let sessions = f.host.writeback_page(String::new(), 16).await.unwrap();
+        assert_eq!(
+            sessions.entries.len(),
+            2,
+            "resize replay reuses its session"
+        );
+        let implicit = sessions
+            .entries
+            .iter()
+            .find(|session| session.request.session_id != write.handle_id)
+            .unwrap();
+        let implicit_id = uuid::Uuid::parse_str(&implicit.request.session_id).unwrap();
+        assert_ne!(implicit_id, resize_id);
+        assert_eq!(implicit_id.get_version(), Some(uuid::Version::SortRand));
+        assert_eq!(implicit_id.get_timestamp(), resize_id.get_timestamp());
+
         let ordinary = f
             .mount
             .capture_callback(wire::CaptureCallbackRequest {

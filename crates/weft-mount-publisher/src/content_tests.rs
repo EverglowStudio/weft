@@ -42,7 +42,7 @@ impl Files {
         let state = repository.state().await.unwrap();
         repository
             .prepare(PublicationIntent {
-                operation_id: uuid::Uuid::new_v4().to_string(),
+                operation_id: uuid::Uuid::now_v7().to_string(),
                 mount_id: self.sql.config.mount_id.clone(),
                 cursor: CatalogCursor {
                     epoch: state.epoch,
@@ -77,11 +77,11 @@ impl Files {
         };
         let request = FileCommit {
             space: self.sql.config.space.clone(),
-            operation_id: uuid::Uuid::new_v4().to_string(),
+            operation_id: uuid::Uuid::now_v7().to_string(),
             canonical_item_id: self.old[0].canonical_item_id.clone(),
             expected_file: self.old[0].file.clone().unwrap(),
             new_file: file.clone(),
-            dirty_session_id: uuid::Uuid::new_v4().to_string(),
+            dirty_session_id: uuid::Uuid::now_v7().to_string(),
             durable_revision: 3,
         };
         self.sql
@@ -511,7 +511,7 @@ async fn executor_creates_new_temporary_but_missing_native_callback_cannot_insta
     let gate = Gate::new();
     // Direct component binding is intentionally an ordinary directory. There
     // is no native callback, so the owned real Create must report ReplyLost.
-    gate.session(Some(uuid::Uuid::new_v4().to_string()))
+    gate.session(Some(uuid::Uuid::now_v7().to_string()))
         .unwrap();
     let executor = Executor {
         repository: repository.clone(),

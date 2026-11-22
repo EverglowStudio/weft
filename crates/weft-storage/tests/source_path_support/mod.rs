@@ -124,7 +124,7 @@ pub fn deep_components() -> Vec<String> {
 pub async fn seed(store: &Store, label: &str) -> Fixture {
     let key = ItemSpaceKey {
         app_id: "source-path-contract".into(),
-        workspace_id: format!("{label}-{}", uuid::Uuid::new_v4()),
+        workspace_id: format!("{label}-{}", uuid::Uuid::now_v7()),
     };
     let mut mutations = vec![
         index("relative_path", ItemSchemaValueType::String),

@@ -772,7 +772,7 @@ async fn later_invalid_or_missing_mixed_links_roll_back_the_entire_prefix_and_re
         (
             graph_link(
                 "missing-parent",
-                &uuid::Uuid::new_v4().to_string(),
+                &uuid::Uuid::now_v7().to_string(),
                 c,
                 AUTHORED,
                 &[],
@@ -792,7 +792,7 @@ async fn later_invalid_or_missing_mixed_links_roll_back_the_entire_prefix_and_re
             link(
                 "missing",
                 p,
-                &uuid::Uuid::new_v4().to_string(),
+                &uuid::Uuid::now_v7().to_string(),
                 ItemOrderTarget::End,
             ),
             ItemError::NotFound,
@@ -805,7 +805,7 @@ async fn later_invalid_or_missing_mixed_links_roll_back_the_entire_prefix_and_re
         mutations.push(link(
             "unreached",
             p,
-            &uuid::Uuid::new_v4().to_string(),
+            &uuid::Uuid::now_v7().to_string(),
             ItemOrderTarget::End,
         ));
         for _ in 0..2 {

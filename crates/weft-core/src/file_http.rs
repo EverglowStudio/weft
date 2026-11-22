@@ -86,13 +86,9 @@ impl FileHttp {
             .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
             .and_then(|time| u64::try_from(time.as_millis()).ok())
             .ok_or(FileError::Invalid("read ticket clock unavailable"))?;
-        // Two independent UUID v4 values provide 244 bits of entropy using the existing UUID/getrandom dependencies.
         let token = loop {
-            let token = format!(
-                "{}{}",
-                uuid::Uuid::new_v4().simple(),
-                uuid::Uuid::new_v4().simple()
-            );
+            let token = crate::random_secret_hex()
+                .map_err(|_| FileError::Invalid("read ticket randomness unavailable"))?;
             if !tickets.contains_key(&token) {
                 break token;
             }

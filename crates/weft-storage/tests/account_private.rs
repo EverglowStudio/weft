@@ -489,7 +489,7 @@ fn candidate_capacity_and_equivocation_are_explicit_not_lossy() {
 
 fn receipt_from_page(page: &PrivatePage) -> PrivateReceiveReceipt {
     PrivateReceiveReceipt {
-        receiver_epoch: uuid::Uuid::new_v4().to_string(),
+        receiver_epoch: uuid::Uuid::now_v7().to_string(),
         through: page.through.clone(),
         acknowledgements: page
             .entries
@@ -680,7 +680,7 @@ async fn malformed_pages_and_capacity_never_advance_a_partial_projection() {
     tx.commit().await.unwrap();
     let tx = begin(&b).await;
     let mut replacement = original.clone();
-    let new_epoch = uuid::Uuid::new_v4().to_string();
+    let new_epoch = uuid::Uuid::now_v7().to_string();
     replacement.head.epoch = new_epoch.clone();
     replacement.through.epoch = new_epoch.clone();
     replacement.reset = true;

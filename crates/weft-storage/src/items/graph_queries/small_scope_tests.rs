@@ -336,7 +336,7 @@ async fn mandatory_ids_drive_before_type_snapshot_and_rating() {
 async fn mandatory_ids_intersect_and_preserve_pages_and_retained_filters() {
     let (store, key, made) = gallery_ids_fixture().await;
     let ids = &made.created_items;
-    let unknown = uuid::Uuid::new_v4().to_string();
+    let unknown = uuid::Uuid::now_v7().to_string();
     let mut query = gallery_ids_query(
         ids.values().cloned().chain([unknown.clone()]).collect(),
         &ids["target"],
@@ -1053,7 +1053,7 @@ async fn small_scope_pages_keep_uuid_ties_same_edge_and_retained_membership() {
     // an empty complete scope, for both current and retained inputs.
     for empty_root in [
         made.created_items["target"].clone(),
-        uuid::Uuid::new_v4().to_string(),
+        uuid::Uuid::now_v7().to_string(),
     ] {
         let query = descendants(&empty_root, "work", ItemSortDirection::Asc);
         for read_point in [ItemReadPoint::Current, point.clone()] {
@@ -1153,7 +1153,7 @@ async fn shuffle_relation_overflow_contract(store: &Store) {
 
     let key = ItemSpaceKey {
         app_id: "shuffle-relation-overflow".into(),
-        workspace_id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
     };
     let mut mutations = Vec::new();
     for name in ["left", "right", "rating"] {

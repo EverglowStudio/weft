@@ -193,7 +193,7 @@ fn assert_large_uncompressed(rows: &[StoredSnapshot]) {
 fn key() -> ItemSpaceKey {
     ItemSpaceKey {
         app_id: "snapshot-storage-contract".into(),
-        workspace_id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
     }
 }
 
@@ -432,7 +432,7 @@ async fn postgres_current_layout_keeps_storage_and_old_layout_is_rejected() {
         reopened.close().await.unwrap();
     }
     let db = Database::connect(&url).await.unwrap();
-    for version in [1, 7, 10, 15] {
+    for version in [1, 7, 10, 15, 16] {
         let old = Query::update()
             .table(Alias::new("weft_item_space"))
             .value(Alias::new("schema_version"), version)

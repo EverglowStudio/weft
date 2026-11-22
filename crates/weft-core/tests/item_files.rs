@@ -297,7 +297,7 @@ impl Source {
     }
 
     async fn add_blob(&self, bytes: &[u8]) -> Manifest {
-        let source = self.directory.path().join(uuid::Uuid::new_v4().to_string());
+        let source = self.directory.path().join(uuid::Uuid::now_v7().to_string());
         fs::write(&source, bytes).unwrap();
         let store = self.files.store.clone();
         tokio::task::spawn_blocking(move || store.import_file(source))
@@ -338,7 +338,7 @@ async fn create_file(owner: &Owner, file: ItemFile) -> String {
     let result = owner
         .item_apply(ApplyItems {
             space: space(),
-            command_id: uuid::Uuid::new_v4().to_string(),
+            command_id: uuid::Uuid::now_v7().to_string(),
             expected_version: None,
             mutations: vec![ItemMutation::Create {
                 temp_id: "file".into(),
@@ -358,7 +358,7 @@ async fn set_file(owner: &Owner, id: &str, file: ItemFile) {
     owner
         .item_apply(ApplyItems {
             space: space(),
-            command_id: uuid::Uuid::new_v4().to_string(),
+            command_id: uuid::Uuid::now_v7().to_string(),
             expected_version: None,
             mutations: vec![ItemMutation::SetFile {
                 item: ItemRef::Id(id.into()),

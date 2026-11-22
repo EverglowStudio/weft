@@ -140,7 +140,7 @@ fn finite_float_bits_and_negative_zero_survive_register_updates_and_sync() {
 fn concurrent_first_creation_merges_same_key_maps_at_every_level() {
     let a = doc(1);
     let b = doc(2);
-    let id = uuid::Uuid::new_v4();
+    let id = uuid::Uuid::now_v7();
     let meta_a = crdt::create_entity(&a.get_map("items"), id).unwrap();
     sync(&a, &b);
     let meta_b = crdt::entity(&b.get_map("items"), id).unwrap();

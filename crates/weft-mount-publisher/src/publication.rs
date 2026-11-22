@@ -154,7 +154,7 @@ impl Publication {
                     let prepared = executor
                         .repository
                         .prepare(PublicationIntent {
-                            operation_id: Uuid::new_v4().to_string(),
+                            operation_id: Uuid::now_v7().to_string(),
                             mount_id: executor.repository.config.mount_id.clone(),
                             cursor: CatalogCursor {
                                 epoch: state.epoch,
@@ -361,7 +361,7 @@ async fn successor_after_reconcile(
         let current = repository.entry(source.occurrence_id).await?;
         let graph = repository.state().await?;
         let candidate = PublicationIntent {
-            operation_id: Uuid::new_v4().to_string(),
+            operation_id: Uuid::now_v7().to_string(),
             mount_id: original.mount_id.clone(),
             cursor: CatalogCursor {
                 epoch: graph.epoch,
@@ -493,7 +493,7 @@ pub(crate) async fn replacement(
     };
     let state = repository.state().await?;
     Ok(PublicationIntent {
-        operation_id: Uuid::new_v4().to_string(),
+        operation_id: Uuid::now_v7().to_string(),
         mount_id: repository.config.mount_id.clone(),
         cursor: CatalogCursor {
             epoch: state.epoch,

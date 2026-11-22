@@ -27,7 +27,7 @@ tempfile = "3"
 tokio = { version = "1", features = ["sync", "macros", "rt", "rt-multi-thread", "time", "io-util", "fs", "process"] }
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v7"] }
 weft-core = { path = "../../crates/weft-core" }
 weft-storage = { path = "../../crates/weft-storage" }
 

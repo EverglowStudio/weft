@@ -12,7 +12,7 @@ use weft_storage::{
 };
 
 async fn request(store: &Store, command: &str) -> SubmitJob {
-    let scope = uuid::Uuid::new_v4().to_string();
+    let scope = uuid::Uuid::now_v7().to_string();
     SubmitJob {
         key: JobKey {
             namespace: "offline-compaction".into(),
@@ -496,7 +496,7 @@ async fn malformed_original_proofs_and_foreign_compaction_reject_before_local_wr
         .await
         .unwrap();
 
-    let foreign = format!("owner-{}", uuid::Uuid::new_v4());
+    let foreign = format!("owner-{}", uuid::Uuid::now_v7());
     connection
         .execute(
             Query::update()
@@ -527,7 +527,7 @@ async fn malformed_original_proofs_and_foreign_compaction_reject_before_local_wr
 }
 
 async fn final_quota_failure(store: &Store) {
-    let r = request(store, &uuid::Uuid::new_v4().to_string()).await;
+    let r = request(store, &uuid::Uuid::now_v7().to_string()).await;
     let terminal = complete(store, &r).await;
     let connection = store.connection();
     let before = accepted(connection).await;

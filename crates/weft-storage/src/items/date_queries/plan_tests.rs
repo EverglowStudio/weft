@@ -1050,7 +1050,7 @@ mod unit_unknown {
     async fn contract(store: &Store, civil: bool) {
         let key = ItemSpaceKey {
             app_id: "unit-unknown-parity".into(),
-            workspace_id: uuid::Uuid::new_v4().to_string(),
+            workspace_id: uuid::Uuid::now_v7().to_string(),
         };
         let request = request(civil);
         // Admission remains mandatory even for the specialized Unknown predicate.
@@ -1545,7 +1545,7 @@ mod unit_unknown {
     async fn bounded_known_contract(store: &Store) {
         let key = ItemSpaceKey {
             app_id: "unit-known-bounded".into(),
-            workspace_id: uuid::Uuid::new_v4().to_string(),
+            workspace_id: uuid::Uuid::now_v7().to_string(),
         };
         store
             .item_mutate(

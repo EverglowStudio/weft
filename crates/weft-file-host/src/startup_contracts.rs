@@ -83,7 +83,7 @@ async fn checked_initialize_and_reopen_run_before_owner_and_attach_the_same_cas(
             let root = temporary.path().join("library");
             let cas = external.then(|| temporary.path().join("selected-cas"));
             for initialize in [true, false] {
-                let identity = format!("owner-{}", uuid::Uuid::new_v4());
+                let identity = format!("owner-{}", uuid::Uuid::now_v7());
                 let (tx, rx) = oneshot::channel();
                 let check = identity_check(identity.clone(), tx);
                 let host = if initialize {

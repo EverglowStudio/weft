@@ -865,7 +865,7 @@ fn raw_composition_budgets_and_canonical_json() {
     assert!(q.normalized().is_ok());
     q = scoped(and(vec![or(vec![]); 256]));
     assert_eq!(q.normalized(), Err(ItemError::InvalidPage));
-    q = scoped(ids(&vec![uuid::Uuid::new_v4().to_string(); 129]));
+    q = scoped(ids(&vec![uuid::Uuid::now_v7().to_string(); 129]));
     assert_eq!(q.normalized(), Err(ItemError::InvalidPage));
     q = scoped(typed("work"));
     q.order = vec![

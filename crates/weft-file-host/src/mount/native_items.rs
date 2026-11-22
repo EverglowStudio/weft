@@ -50,7 +50,7 @@ impl NativeItems {
         let count = self.references.entry(key).or_default();
         *count = count.checked_add(1).ok_or(Error::Capacity)?;
         self.session.get_or_insert_with(|| session.clone());
-        let token = Uuid::new_v4();
+        let token = Uuid::now_v7();
         self.tokens.insert(token, key);
         Ok(token.to_string())
     }

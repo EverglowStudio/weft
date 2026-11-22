@@ -193,7 +193,7 @@ pub(super) async fn qualification_fixture(
 ) -> (Fixture, ItemSourceChildrenRequest) {
     let key = ItemSpaceKey {
         app_id: "source-path-qualification".into(),
-        workspace_id: format!("{label}-{}", uuid::Uuid::new_v4()),
+        workspace_id: format!("{label}-{}", uuid::Uuid::now_v7()),
     };
     let mut mutations = vec![
         create("selection-root", "collection", json!({})),
@@ -660,7 +660,7 @@ async fn projected_dated_units(store: &Store, f: &Fixture, base: &ItemSourceChil
 async fn namespace_anchor_paging(store: &Store) {
     let key = ItemSpaceKey {
         app_id: "source-namespace-anchor".into(),
-        workspace_id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
     };
     let mut mutations = vec![
         index("relative_path", ItemSchemaValueType::String),
@@ -784,7 +784,7 @@ async fn namespace_anchor_paging(store: &Store) {
 async fn directory_anchor_fallback(store: &Store) {
     let key = ItemSpaceKey {
         app_id: "source-directory-anchor".into(),
-        workspace_id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
     };
     let mut mutations = vec![
         index("relative_path", ItemSchemaValueType::String),

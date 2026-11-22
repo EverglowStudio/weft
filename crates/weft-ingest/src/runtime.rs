@@ -202,7 +202,7 @@ impl IngestRuntime {
                 config,
                 completion,
                 node,
-                worker: uuid::Uuid::new_v4().to_string(),
+                worker: uuid::Uuid::now_v7().to_string(),
                 stop: CancellationToken::new(),
                 slots: Arc::new(Semaphore::new(HOST_SLOTS)),
                 queue: Arc::new(Semaphore::new(MAX_QUEUED)),

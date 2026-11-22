@@ -14,7 +14,7 @@ serde_json = "1"
 thiserror.workspace = true
 tokio.workspace = true
 unicode-normalization = "0.1"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v7"] }
 blake3 = "1"
 
 [dev-dependencies]

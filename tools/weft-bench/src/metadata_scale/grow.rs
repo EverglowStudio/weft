@@ -1274,7 +1274,7 @@ pub(super) async fn run(store: &Store, fixture: &mut Fixture, options: &Options)
             last: None,
             pending: None,
             complete: false,
-            attempt_id: uuid::Uuid::new_v4().to_string(),
+            attempt_id: uuid::Uuid::now_v7().to_string(),
             normal_closed: false,
             resume_from: resume.clone(),
         };
@@ -1287,7 +1287,7 @@ pub(super) async fn run(store: &Store, fixture: &mut Fixture, options: &Options)
         || resume.is_some()
     {
         let mut next = fixture.growth.as_ref().unwrap().clone();
-        next.attempt_id = uuid::Uuid::new_v4().to_string();
+        next.attempt_id = uuid::Uuid::now_v7().to_string();
         next.normal_closed = false;
         next.resume_from = resume.clone();
         fixture.growth_attempt_id = Some(next.attempt_id.clone());
@@ -1516,7 +1516,7 @@ mod tests {
             last: None,
             pending: None,
             complete: false,
-            attempt_id: uuid::Uuid::new_v4().to_string(),
+            attempt_id: uuid::Uuid::now_v7().to_string(),
             normal_closed: false,
             resume_from: None,
         })
@@ -1649,7 +1649,7 @@ mod tests {
                 persist(&mut fixture, next.clone())?;
                 next.previous_sha256 = fixture.growth_disk_sha256.clone();
                 next.revision += 1;
-                next.attempt_id = uuid::Uuid::new_v4().to_string();
+                next.attempt_id = uuid::Uuid::now_v7().to_string();
                 assert_ne!(next.attempt_id, fixture.growth.as_ref().unwrap().attempt_id);
             }
             let next_bytes = serde_json::to_vec(&next)?;

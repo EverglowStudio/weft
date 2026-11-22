@@ -72,7 +72,7 @@ fn ack(receipt: &RelayReceipt) -> AcknowledgeRelay {
 }
 
 async fn http_contract(database: &str) {
-    let target = target(&uuid::Uuid::new_v4().to_string());
+    let target = target(&uuid::Uuid::now_v7().to_string());
     let node = Node::open(database).await;
     let value = envelope(&target, "accepted", &[0, 255, 0, 42]);
     let receipt = node.client.relay_submit(value.clone()).await.unwrap();

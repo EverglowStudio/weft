@@ -7,6 +7,8 @@ import json
 import os
 import re
 import subprocess
+import time
+import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -16,6 +18,14 @@ EXT_ID = APP_ID + ".fs"
 EXT = Path("Contents/Extensions/WeftP04Gate.appex")
 OWNER = "weft-p04-fskit-gate-v1"
 FRAME = 4 * 1024 * 1024
+
+
+def uuidv7_hex() -> str:
+    unix_ms = time.time_ns() // 1_000_000
+    raw = bytearray(unix_ms.to_bytes(6, "big") + os.urandom(10))
+    raw[6] = (raw[6] & 0x0F) | 0x70
+    raw[8] = (raw[8] & 0x3F) | 0x80
+    return uuid.UUID(bytes=bytes(raw)).hex
 
 
 def atomic_json(path: Path, value):
@@ -133,7 +143,6 @@ class Run:
         return c["nodes"][str(node)]
 
     def plan(self, path, data=b"", kind="upsert", source=None):
-        import uuid
         dest = Path(path)
         parent = self.node(str(dest.parent) if str(dest.parent) != "." else "")["id"]
         source = Path(source or path)
@@ -143,7 +152,7 @@ class Run:
         except StopIteration:
             old = None
         content = self.call("stage", bytes=list(data)) if kind == "upsert" else {"hash": "", "size": 0}
-        plan = dict(id=uuid.uuid4().hex, kind=kind, parent=parent, name=dest.name,
+        plan = dict(id=uuidv7_hex(), kind=kind, parent=parent, name=dest.name,
                     source_parent=source_parent, source_name=source.name,
                     expected_id=None if old is None else old["id"],
                     expected_version=None if old is None else old["version"], **content)

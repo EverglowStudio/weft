@@ -90,7 +90,7 @@ impl Disk {
             }
             let owner = Owner {
                 format: FORMAT,
-                root_id: uuid::Uuid::new_v4().to_string(),
+                root_id: uuid::Uuid::now_v7().to_string(),
                 node: node.to_owned(),
             };
             let mut file = OpenOptions::new()

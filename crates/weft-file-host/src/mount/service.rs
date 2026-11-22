@@ -189,7 +189,7 @@ impl Inner {
                 .await??;
         let session = wire::MountSession {
             mount_id: request.mount_id,
-            session_id: uuid::Uuid::new_v4().to_string(),
+            session_id: uuid::Uuid::now_v7().to_string(),
         };
         {
             let mut admission = self.admission.lock().expect("mount admission");
@@ -290,7 +290,7 @@ impl Inner {
         let root = self.root.clone();
         let files = self.files.clone();
         tokio::task::spawn_blocking(move || {
-            let source = root.join(format!("empty-{}", uuid::Uuid::new_v4()));
+            let source = root.join(format!("empty-{}", uuid::Uuid::now_v7()));
             let file = OpenOptions::new()
                 .write(true)
                 .create_new(true)

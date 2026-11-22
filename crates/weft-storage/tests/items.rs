@@ -624,8 +624,8 @@ async fn failed_sql_and_invalid_batches_do_not_publish_or_poison_cache() {
         s.item_receive_fragment(
             &k,
             &ItemFragmentChunk {
-                batch_id: uuid::Uuid::new_v4().to_string(),
-                doc_id: uuid::Uuid::new_v4().to_string(),
+                batch_id: uuid::Uuid::now_v7().to_string(),
+                doc_id: uuid::Uuid::now_v7().to_string(),
                 offset: 1,
                 total_bytes: 12,
                 hash: "a".repeat(64),
@@ -885,7 +885,7 @@ async fn postgres_shared_space_invalidates_other_owner_cache() {
     let b = Store::open(&url).await.unwrap();
     let k = ItemSpaceKey {
         app_id: "items-test".into(),
-        workspace_id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
     };
     let seed = a
         .item_mutate(&k, "seed", None, &[create("d", ItemContentKind::Text)])
@@ -966,7 +966,7 @@ async fn postgres_item_and_local_file_changes_notify_other_owner_after_commit() 
     let mut changes = reader.changes().await.unwrap();
     let k = ItemSpaceKey {
         app_id: "items-notify".into(),
-        workspace_id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
     };
     let mutation = [create("file", ItemContentKind::File)];
     let result = writer

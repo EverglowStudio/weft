@@ -83,7 +83,7 @@ async fn assert_source(
 async fn contract(store: &Store) {
     let key = ItemSpaceKey {
         app_id: "retained-equal-version".into(),
-        workspace_id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
     };
     let create = |name: &str, kind: &str, properties| ItemMutation::Create {
         temp_id: name.into(),
@@ -175,11 +175,11 @@ async fn contract(store: &Store) {
         .unwrap();
     store.item_release_retained(&released).await.unwrap();
     let mut wrong_database = input.clone();
-    wrong_database.database_id = format!("owner-{}", uuid::Uuid::new_v4());
+    wrong_database.database_id = format!("owner-{}", uuid::Uuid::now_v7());
     let mut wrong_epoch = input.clone();
-    wrong_epoch.version.epoch = uuid::Uuid::new_v4().to_string();
+    wrong_epoch.version.epoch = uuid::Uuid::now_v7().to_string();
     let mut absent_owner = input.clone();
-    absent_owner.retention_id = uuid::Uuid::new_v4().to_string();
+    absent_owner.retention_id = uuid::Uuid::now_v7().to_string();
     let tx = store.item_query_snapshot().await.unwrap();
     assert_eq!(
         super::retained_inputs::current_version(&tx, &key)

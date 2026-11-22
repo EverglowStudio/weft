@@ -210,7 +210,7 @@ async fn download(
                     .await?;
                 progress.phase(ProgressPhase::Cleanup, ProgressStageState::Finished);
             }
-            let name = format!("{}.part", uuid::Uuid::new_v4());
+            let name = format!("{}.part", uuid::Uuid::now_v7());
             // Persist the staging identity first. A crash can leave a missing scratch
             // file, but cannot create an unidentifiable file outside the durable job.
             sql(inner.jobs.start_staging(claim, &target.key, &name)).await?;

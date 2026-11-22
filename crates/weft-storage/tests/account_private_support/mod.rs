@@ -16,7 +16,7 @@ pub fn scope() -> AccountPrivateScope {
             app_id: "trove".into(),
             workspace_id: "accounts".into(),
         },
-        account_id: uuid::Uuid::new_v4().to_string(),
+        account_id: uuid::Uuid::now_v7().to_string(),
     }
 }
 
@@ -37,7 +37,7 @@ pub fn key(scope: &AccountPrivateScope) -> PrivateKey {
 pub fn command(key: &PrivateKey, revision: u64, intent: PrivateIntent) -> PrivateWrite {
     PrivateWrite {
         key: key.clone(),
-        command_id: uuid::Uuid::new_v4().to_string(),
+        command_id: uuid::Uuid::now_v7().to_string(),
         expected_revision: revision,
         intent,
     }
@@ -146,7 +146,7 @@ pub async fn pair(
         app_id: "library".into(),
         workspace_id: "original-pair".into(),
     };
-    let pairing_id = uuid::Uuid::new_v4().to_string();
+    let pairing_id = uuid::Uuid::now_v7().to_string();
     store
         .pairing_save(PairingRecord {
             id: pairing_id.clone(),
@@ -161,7 +161,7 @@ pub async fn pair(
         .await
         .unwrap();
     let mut result = PrivatePairBinding {
-        binding_id: uuid::Uuid::new_v4().to_string(),
+        binding_id: uuid::Uuid::now_v7().to_string(),
         pair_space,
         pairing_id,
         scope: scope.clone(),

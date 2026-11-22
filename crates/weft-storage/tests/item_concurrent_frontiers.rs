@@ -368,7 +368,7 @@ fn forged_batch(
     bytes: Vec<u8>,
     command_id: &str,
 ) -> Batch {
-    let batch_id = uuid::Uuid::new_v4().to_string();
+    let batch_id = uuid::Uuid::now_v7().to_string();
     let meta = ItemFragmentMeta {
         bytes: bytes.len() as u32,
         hash: blake3::hash(&bytes).to_hex().to_string(),
@@ -528,7 +528,7 @@ async fn tampered_entity_containers_and_delete_sets_are_rejected_on_receive() {
                 meta.insert("h", "ghost").unwrap();
                 doc.commit();
                 let mut json = doc.export_json_updates(&before, &doc.oplog_vv()).unwrap();
-                let ghost_key = URL_SAFE_NO_PAD.encode(uuid::Uuid::new_v4().as_bytes());
+                let ghost_key = URL_SAFE_NO_PAD.encode(uuid::Uuid::now_v7().as_bytes());
                 json.changes[0].ops[0].container =
                     ContainerID::new_mergeable(&root.id(), &ghost_key, ContainerType::Map);
                 let carrier = LoroDoc::new();
@@ -544,10 +544,10 @@ async fn tampered_entity_containers_and_delete_sets_are_rejected_on_receive() {
             50_005,
             ItemError::InvalidBatch,
             build_tamper(50_005, &|_, root| {
-                let forged_key = URL_SAFE_NO_PAD.encode(uuid::Uuid::new_v4().as_bytes());
+                let forged_key = URL_SAFE_NO_PAD.encode(uuid::Uuid::now_v7().as_bytes());
                 let forged = root.ensure_mergeable_map(&forged_key).unwrap();
                 let mut header = vec![0u8];
-                header.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
+                header.extend_from_slice(uuid::Uuid::now_v7().as_bytes());
                 forged
                     .insert("i", loro::LoroValue::Binary(header.into()))
                     .unwrap();

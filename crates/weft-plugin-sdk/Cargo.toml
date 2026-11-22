@@ -27,7 +27,7 @@ tokio-socks = { version = "=0.5.3", optional = true }
 connectrpc = { workspace = true, features = ["client", "server"] }
 futures.workspace = true
 async-stream = "0.3"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v7"] }
 hyper = { version = "1", features = ["http2", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
 

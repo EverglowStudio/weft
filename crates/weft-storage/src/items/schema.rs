@@ -9,7 +9,7 @@ use sea_orm::{
     },
 };
 
-pub(super) const SCHEMA_VERSION: i32 = 16;
+pub(super) const SCHEMA_VERSION: i32 = 17;
 
 const REBUILD_STANDARD_INDEXES: &[(&str, &str, &[&str], bool)] = &[
     (

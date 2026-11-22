@@ -13,13 +13,12 @@ import signal
 import subprocess
 import sys
 import time
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
 import signing
 from common import (APP_ID, ARTIFACTS, EXT, EXT_ID, OWNER, ROOT, Run,
-                    atomic_json, command, digest, load_json)
+                    atomic_json, command, digest, load_json, uuidv7_hex)
 
 LSREGISTER = Path("/System/Library/Frameworks/CoreServices.framework/Versions/Current/Frameworks/LaunchServices.framework/Versions/Current/Support/lsregister")
 
@@ -28,7 +27,7 @@ def initialize(_):
     ARTIFACTS.mkdir(exist_ok=True, mode=0o700)
     if ARTIFACTS.is_symlink():
         raise RuntimeError("Artifact directory must not be a symlink")
-    identity = uuid.uuid4().hex
+    identity = uuidv7_hex()
     current = ARTIFACTS / "current.json"
     with current.open("x") as out:
         json.dump({"run": identity}, out)
@@ -234,7 +233,7 @@ def start(_):
         if load_json(ready_path)["run"] != run.run:
             raise RuntimeError("Foreign ready marker")
         ready_path.unlink()
-    launch = dict(run=run.run, launch_id=uuid.uuid4().hex, state="starting")
+    launch = dict(run=run.run, launch_id=uuidv7_hex(), state="starting")
     # Persist uncertainty BEFORE spawning. If this write fails, no child exists.
     # A missing process receipt after an interrupted spawn is never proof of exit.
     atomic_json(run.evidence / "backend-launch.json", launch)

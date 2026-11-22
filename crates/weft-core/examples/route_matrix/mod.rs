@@ -357,8 +357,7 @@ async fn matrix(
 ) -> Result<()> {
     let http = http::Http::new(budget.clone())?;
     let mut key = [0; 32];
-    key[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-    key[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    getrandom::getrandom(&mut key).map_err(|_| "random")?;
     let (a, ai) = acquire(runtime, directory, &plan.node_id, "lease-a", processes).await?;
     // The optional observation uses A's existing lease, Http and Budget. Keep the
     // resulting expectation only in this invocation; all three checks still run.

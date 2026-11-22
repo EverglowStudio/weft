@@ -133,7 +133,7 @@ impl MountBridge {
             if item.kind != EntryKind::Directory {
                 return Err(cookie_error());
             }
-            let id = uuid::Uuid::new_v4().to_string();
+            let id = uuid::Uuid::now_v7().to_string();
             {
                 let mut state = lock(&inner.state);
                 if state.directory_callbacks.len() >= MAX_DIRECTORY_LEASES {

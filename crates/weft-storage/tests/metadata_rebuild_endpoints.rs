@@ -142,7 +142,7 @@ async fn assert_rebuild_matches_live(store: &Store, key: &ItemSpaceKey, ids: &[S
 async fn contract(store: &Store) {
     let key = ItemSpaceKey {
         app_id: "rebuild-endpoint-contract".into(),
-        workspace_id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
     };
     let local_items = mutate(
         store,

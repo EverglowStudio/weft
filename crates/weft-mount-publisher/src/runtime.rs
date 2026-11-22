@@ -154,7 +154,7 @@ impl Publisher {
                 let native = native::blocking(move || Native::open(&path, root.file_id)).await?;
                 let session = MountedSession {
                     mount_id: repository.config.mount_id.clone(),
-                    session_id: Uuid::new_v4().to_string(),
+                    session_id: Uuid::now_v7().to_string(),
                 };
                 gate.session(Some(session.session_id.clone()))?;
                 state.restart();

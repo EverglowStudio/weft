@@ -113,7 +113,7 @@ pub async fn first_related_and_digest(store: &Store) {
         store.item_first_related(&key, &exact).await,
         Err(ItemError::InvalidPage)
     ));
-    exact.unit_ids = vec![uuid::Uuid::new_v4().to_string()];
+    exact.unit_ids = vec![uuid::Uuid::now_v7().to_string()];
     assert!(matches!(
         store.item_first_related(&key, &exact).await,
         Err(ItemError::NotFound)

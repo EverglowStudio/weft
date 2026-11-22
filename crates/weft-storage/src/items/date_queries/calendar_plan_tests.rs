@@ -2674,7 +2674,7 @@ mod ordered_unknown_members {
     async fn stale_retained_unknown_page_uses_general_fallback() {
         let (store, key, made) = fixture().await;
         let retained = store
-            .item_retain_current(&key, &uuid::Uuid::new_v4().to_string())
+            .item_retain_current(&key, &uuid::Uuid::now_v7().to_string())
             .await
             .unwrap();
         let changed = store

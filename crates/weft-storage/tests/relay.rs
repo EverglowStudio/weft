@@ -37,7 +37,7 @@ fn sqlite(directory: &tempfile::TempDir) -> String {
 }
 
 async fn persistence_contract(url: &str) {
-    let namespace = uuid::Uuid::new_v4().to_string();
+    let namespace = uuid::Uuid::now_v7().to_string();
     let target = target(&namespace);
     let value = envelope(&target, "accepted", &[0, 255, 0, 3]);
     let store = Store::open(url).await.unwrap();
@@ -174,7 +174,7 @@ async fn persistence_contract(url: &str) {
 }
 
 async fn paging_contract(url: &str) {
-    let target = target(&uuid::Uuid::new_v4().to_string());
+    let target = target(&uuid::Uuid::now_v7().to_string());
     let store = Store::open(url).await.unwrap();
     let mut receipts = Vec::new();
     for index in 0..5 {
@@ -361,7 +361,7 @@ async fn relay_subprocess_worker() {
 
 async fn process_contract(url: &str) {
     let store = Store::open(url).await.unwrap();
-    let namespace = uuid::Uuid::new_v4().to_string();
+    let namespace = uuid::Uuid::now_v7().to_string();
     let directory = tempfile::tempdir().unwrap();
     let mut workers = Vec::new();
     for index in 0..4 {

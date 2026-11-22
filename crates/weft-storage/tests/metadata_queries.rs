@@ -19,7 +19,7 @@ use weft_storage::{
 fn space(name: &str) -> ItemSpaceKey {
     ItemSpaceKey {
         app_id: "metadata-query-test".into(),
-        workspace_id: format!("{name}-{}", uuid::Uuid::new_v4()),
+        workspace_id: format!("{name}-{}", uuid::Uuid::now_v7()),
     }
 }
 
@@ -1470,7 +1470,7 @@ async fn query_input_limits(store: &Store) {
     let key = space("query-limits");
     let null = property(&["value"], ItemPropertyOperator::Eq, ItemScalar::Null);
     let mut max = query(ItemQueryScope::Children {
-        parent: uuid::Uuid::new_v4().to_string(),
+        parent: uuid::Uuid::now_v7().to_string(),
         relation: "test:bounded".into(),
     });
     query_filter(&mut max).properties = vec![null.clone(); 64];

@@ -79,7 +79,8 @@ impl Session {
         exit_ref: &str,
     ) -> Result<()> {
         let operation = async {
-            let nonce = *uuid::Uuid::new_v4().as_bytes();
+            let mut nonce = [0_u8; 16];
+            getrandom::getrandom(&mut nonce).map_err(|_| "random")?;
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_err(|_| "clock")?;

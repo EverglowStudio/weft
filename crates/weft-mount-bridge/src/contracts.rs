@@ -18,7 +18,7 @@ mod incarnations;
 
 const TOKEN: &str = "mount-contract-token-0123456789abcdef";
 fn id() -> String {
-    uuid::Uuid::new_v4().to_string()
+    uuid::Uuid::now_v7().to_string()
 }
 fn snapshot(file_id: u64, occurrence_id: u64, sequence: u64) -> Snapshot {
     Snapshot {

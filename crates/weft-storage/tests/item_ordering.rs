@@ -175,7 +175,7 @@ async fn local_order_is_per_edge_atomic_and_persistent() {
         (
             "missing",
             ItemOrderTarget::After {
-                edge_id: uuid::Uuid::new_v4().to_string(),
+                edge_id: uuid::Uuid::now_v7().to_string(),
             },
             ItemError::NotFound,
         ),
@@ -450,7 +450,7 @@ async fn self_anchor_noops_keep_durable_identity_without_journal_versions() {
 
     // A local no-op receipt is not a replicated dependency fact.
     let mut dependent = manifest;
-    dependent.batch_id = uuid::Uuid::new_v4().to_string();
+    dependent.batch_id = uuid::Uuid::now_v7().to_string();
     dependent.command_id = "depends-on-local-noop".into();
     dependent.writer = ItemPeerVersion {
         peer_id: state.peer_id ^ 1,
@@ -537,7 +537,7 @@ async fn placement_fixture(
     }
     doc.commit();
     let bytes = doc.export(ExportMode::updates(&before)).unwrap();
-    let batch_id = uuid::Uuid::new_v4().to_string();
+    let batch_id = uuid::Uuid::now_v7().to_string();
     let meta = ItemFragmentMeta {
         bytes: bytes.len() as u32,
         hash: blake3::hash(&bytes).to_hex().to_string(),

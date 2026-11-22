@@ -297,7 +297,7 @@ async fn identity_root_admission_and_paging(store: &Store) {
     assert_year_pages(store, &key, &current, undated, &[DateGroupKey::Unknown]).await;
     root.direction = ItemSortDirection::Desc;
     let retained = store
-        .item_retain_current(&key, &uuid::Uuid::new_v4().to_string())
+        .item_retain_current(&key, &uuid::Uuid::now_v7().to_string())
         .await
         .unwrap();
     for point in [current.clone(), ItemReadPoint::Retained(retained.clone())] {
@@ -602,7 +602,7 @@ pub async fn projected_fallback_and_retained(store: &Store) {
     }
 
     let retained = store
-        .item_retain_current(&key, &uuid::Uuid::new_v4().to_string())
+        .item_retain_current(&key, &uuid::Uuid::now_v7().to_string())
         .await
         .unwrap();
     let point = ItemReadPoint::Retained(retained.clone());

@@ -4,7 +4,7 @@ import Foundation
 /// Immutable submission fields cross to MainActor. Mutable completion fields are
 /// accessed only under the registry condition. A slot never contains a C buffer.
 final class MPVReadSlot: @unchecked Sendable {
-    let id = UUID()
+    let id = makeUUIDv7()
     let cookie: MPVStreamCookie
     let epoch: UInt64
     let offset: UInt64
@@ -66,7 +66,7 @@ final class MPVStreamRegistry: NSObject, WFTMPVStreamProvider, @unchecked Sendab
             condition.unlock()
             return prepared.token
         }
-        let token = "weft-media://\(UUID().uuidString)"
+        let token = "weft-media://\(makeSecretTokenHex())"
         prepared = (token, generation)
         let retired = Array(cookies.values)
         condition.unlock()
@@ -296,7 +296,7 @@ final class MPVStreamRegistry: NSObject, WFTMPVStreamProvider, @unchecked Sendab
 }
 
 final class MPVStreamCookie: NSObject, WFTMPVStream, @unchecked Sendable {
-    let id = UUID()
+    let id = makeUUIDv7()
     let generation: UInt64
     let flag = WFTMPVCancelFlag()
     private let registry: MPVStreamRegistry
@@ -317,6 +317,36 @@ final class MPVStreamCookie: NSObject, WFTMPVStream, @unchecked Sendable {
     func streamSize() -> Int64 { Int64(registry.size) }
     func cancel() { if flag.cancel() { registry.wakeCancellation() } }
     func close() { registry.closed(self) }
+}
+
+private func makeUUIDv7() -> UUID {
+    var rng = SystemRandomNumberGenerator()
+    let randA = rng.next()
+    let randB = rng.next()
+    let unixMs = UInt64(max(0, Date().timeIntervalSince1970 * 1000.0))
+    return UUID(uuid: (
+        UInt8((unixMs >> 40) & 0xff),
+        UInt8((unixMs >> 32) & 0xff),
+        UInt8((unixMs >> 24) & 0xff),
+        UInt8((unixMs >> 16) & 0xff),
+        UInt8((unixMs >> 8) & 0xff),
+        UInt8(unixMs & 0xff),
+        0x70 | UInt8(randA & 0x0f),
+        UInt8((randA >> 8) & 0xff),
+        0x80 | UInt8(randB & 0x3f),
+        UInt8((randB >> 8) & 0xff),
+        UInt8((randB >> 16) & 0xff),
+        UInt8((randB >> 24) & 0xff),
+        UInt8((randB >> 32) & 0xff),
+        UInt8((randB >> 40) & 0xff),
+        UInt8((randB >> 48) & 0xff),
+        UInt8((randB >> 56) & 0xff)
+    ))
+}
+
+private func makeSecretTokenHex() -> String {
+    var rng = SystemRandomNumberGenerator()
+    return (0..<4).map { _ in String(format: "%016llx", rng.next()) }.joined()
 }
 
 /// This is the only adapter that invokes the existing MainActor Rust bridge.

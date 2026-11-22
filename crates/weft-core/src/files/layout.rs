@@ -71,7 +71,7 @@ impl FileStore {
     pub(super) fn staging(&self, kind: &str) -> FileResult<StagedFile> {
         let directory = self.root.join("staging");
         ensure_directory(&directory)?;
-        let path = directory.join(format!("{kind}-{}.tmp", uuid::Uuid::new_v4()));
+        let path = directory.join(format!("{kind}-{}.tmp", uuid::Uuid::now_v7()));
         let file = OpenOptions::new()
             .read(true)
             .write(true)

@@ -80,7 +80,7 @@ impl Node {
 fn key() -> ItemSpaceKey {
     ItemSpaceKey {
         app_id: "trove".into(),
-        workspace_id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
     }
 }
 fn create(temp: &str, kind: ItemContentKind, title: &str) -> ItemMutation {

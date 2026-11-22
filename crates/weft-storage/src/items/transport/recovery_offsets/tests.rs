@@ -3,7 +3,7 @@ use super::*;
 fn key() -> ItemSpaceKey {
     ItemSpaceKey {
         app_id: "offsets-contract".into(),
-        workspace_id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
     }
 }
 
@@ -20,7 +20,7 @@ fn manifest(key: &ItemSpaceKey, index: usize, count: usize) -> ItemManifest {
         dependencies: vec![],
         parts: (0..count)
             .map(|_| ItemFragmentMeta {
-                doc_id: uuid::Uuid::new_v4().to_string(),
+                doc_id: uuid::Uuid::now_v7().to_string(),
                 kind: ItemShardKind::Items,
                 allocation_owner: 99,
                 bytes: MAX_ITEM_SHARD_BYTES as u32,

@@ -8,7 +8,7 @@ use sea_orm::{
 fn key() -> ItemSpaceKey {
     ItemSpaceKey {
         app_id: "p10-contract".into(),
-        workspace_id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
     }
 }
 fn create(n: &str) -> ItemMutation {
@@ -44,7 +44,7 @@ fn blocked(key: &ItemSpaceKey, i: usize) -> ItemManifest {
         base_version: vec![],
         dependencies: vec![],
         parts: vec![ItemFragmentMeta {
-            doc_id: uuid::Uuid::new_v4().to_string(),
+            doc_id: uuid::Uuid::now_v7().to_string(),
             kind: ItemShardKind::Items,
             allocation_owner: 99,
             bytes: 1,
@@ -118,13 +118,13 @@ async fn pages_use_actual_manifest_json_and_pending_json_budgets() {
                 counter: i32::MAX as u32,
             })
             .collect();
-        m.dependencies = (0..512).map(|_| uuid::Uuid::new_v4().to_string()).collect();
+        m.dependencies = (0..512).map(|_| uuid::Uuid::now_v7().to_string()).collect();
         // Large but legal identity maps exercise manifest paging without allocating Loro state.
         if i < 8 {
             for j in 0..1024 {
                 m.created_items.insert(
                     format!("{}-{j:04}", "\u{1}".repeat(120)),
-                    uuid::Uuid::new_v4().to_string(),
+                    uuid::Uuid::now_v7().to_string(),
                 );
             }
         }
@@ -473,7 +473,7 @@ async fn recovery_prefetch_later_error_rolls_back_the_entire_transaction() {
     // operation has satisfied its version/dependency and updated the same shard.
     invalid
         .created_items
-        .insert("missing".into(), uuid::Uuid::new_v4().to_string());
+        .insert("missing".into(), uuid::Uuid::now_v7().to_string());
     let bytes = transport::bounded_json(&invalid, MAX_ITEM_MANIFEST_BYTES).unwrap();
     op.manifest_bytes = bytes.len() as i32;
     op.manifest = Some(bytes);

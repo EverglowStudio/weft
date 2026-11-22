@@ -94,7 +94,7 @@ async fn rollback_contract(target: &Store, corrupt_raw: bool) {
         let mut invalid = persistence::manifest(&second).unwrap();
         invalid
             .created_items
-            .insert("missing".into(), uuid::Uuid::new_v4().to_string());
+            .insert("missing".into(), uuid::Uuid::now_v7().to_string());
         let payload = transport::bounded_json(&invalid, MAX_ITEM_MANIFEST_BYTES).unwrap();
         second.manifest_bytes = payload.len() as i32;
         second.manifest = Some(payload);

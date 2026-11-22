@@ -11,7 +11,7 @@ use weft_storage::{Store, items::*};
 fn space() -> ItemSpaceKey {
     ItemSpaceKey {
         app_id: "metadata-schema".into(),
-        workspace_id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
     }
 }
 fn create(temp: &str, types: &[&str], properties: Value) -> ItemMutation {
@@ -121,7 +121,7 @@ async fn local_contract(store: &Store, key: &ItemSpaceKey) {
             vec![set(
                 work,
                 "owner",
-                json!([uuid::Uuid::new_v4().to_string()]),
+                json!([uuid::Uuid::now_v7().to_string()]),
             )],
         ),
         (

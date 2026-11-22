@@ -38,11 +38,11 @@ async fn facts(store: &Store, hash: &str) -> JobFileObligations {
     value
 }
 async fn new_request(store: &Store) -> SubmitJob {
-    let id = uuid::Uuid::new_v4().to_string();
+    let id = uuid::Uuid::now_v7().to_string();
     SubmitJob {
         key: JobKey {
             namespace: format!("obligation-{id}"),
-            command_id: uuid::Uuid::new_v4().to_string(),
+            command_id: uuid::Uuid::now_v7().to_string(),
         },
         publication_scope: id.clone(),
         target_node: store.identity().await.unwrap(),
@@ -61,7 +61,7 @@ async fn new_request(store: &Store) -> SubmitJob {
 }
 fn next(r: &SubmitJob) -> SubmitJob {
     let mut next = r.clone();
-    next.key.command_id = uuid::Uuid::new_v4().to_string();
+    next.key.command_id = uuid::Uuid::now_v7().to_string();
     next
 }
 fn file(c: char, size: u64) -> ItemFile {
@@ -97,7 +97,7 @@ async fn prepare(
         .await
         .unwrap();
     jobs.pin_publication(&claim, &target.key).await.unwrap();
-    let stage = format!("{}.part", uuid::Uuid::new_v4());
+    let stage = format!("{}.part", uuid::Uuid::now_v7());
     jobs.start_staging(&claim, &target.key, &stage)
         .await
         .unwrap();
@@ -114,7 +114,7 @@ async fn prepare(
 }
 async fn mutate(store: &Store, space: &ItemSpaceKey, mutation: ItemMutation) -> ItemMutationResult {
     store
-        .item_mutate(space, &uuid::Uuid::new_v4().to_string(), None, &[mutation])
+        .item_mutate(space, &uuid::Uuid::now_v7().to_string(), None, &[mutation])
         .await
         .unwrap()
 }

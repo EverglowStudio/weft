@@ -33,7 +33,7 @@ async fn edge_rows(store: &Store, key: &ItemSpaceKey) -> Vec<edge::Model> {
 async fn seed(store: &Store) -> Fixture {
     let key = ItemSpaceKey {
         app_id: "rebuild-read-batch".into(),
-        workspace_id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
     };
     let made = store
         .item_mutate(
@@ -289,7 +289,7 @@ fn changed(fixture: &Fixture, faults: &[Fault], other_shard: bool) -> (String, V
                 crdt::set_edge_header(
                     &meta,
                     header.child,
-                    Uuid::new_v4(),
+                    Uuid::now_v7(),
                     &header.relation,
                     &header.initial_placement,
                     &header.initial_name,
@@ -302,7 +302,7 @@ fn changed(fixture: &Fixture, faults: &[Fault], other_shard: bool) -> (String, V
                     let header = crdt::edge_header(&meta).unwrap();
                     crdt::set_edge_header(
                         &meta,
-                        Uuid::new_v4(),
+                        Uuid::now_v7(),
                         header.created_by,
                         &header.relation,
                         &header.initial_placement,
@@ -325,7 +325,7 @@ fn changed(fixture: &Fixture, faults: &[Fault], other_shard: bool) -> (String, V
     // Different shard identity must still read and reject the committed owner.
     // No persisted rows or transport receipts are rewritten by this fixture.
     let doc_id = if other_shard {
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = uuid::Uuid::now_v7().to_string();
         doc.get_map("shard").insert("id", id.as_str()).unwrap();
         id
     } else {

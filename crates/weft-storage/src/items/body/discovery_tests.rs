@@ -38,7 +38,7 @@ async fn create(
 fn space() -> ItemSpaceKey {
     ItemSpaceKey {
         app_id: "platform".into(),
-        workspace_id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
     }
 }
 
@@ -61,7 +61,7 @@ async fn committed_heads_coalesce_page_reset_and_reopen_without_projection_or_lo
     assert!(!remaining.has_more);
     let ids = [
         keys[1].item_id.clone(),
-        uuid::Uuid::new_v4().to_string(),
+        uuid::Uuid::now_v7().to_string(),
         keys[0].item_id.clone(),
     ];
     let states = store.item_body_states(&space, &ids).await.unwrap();

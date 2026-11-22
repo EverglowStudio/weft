@@ -342,7 +342,7 @@ impl Planner {
             })
             .map(|entry| entry.stamp());
         Ok(Tick::Publish(PublicationIntent {
-            operation_id: Uuid::new_v4().to_string(),
+            operation_id: Uuid::now_v7().to_string(),
             mount_id: repository.config.mount_id.clone(),
             cursor: self.target.clone(),
             change: put_change(entry.as_ref(), desired, replace),
@@ -351,7 +351,7 @@ impl Planner {
 
     pub(crate) fn remove(&self, repository: &Repository, entry: &Entry) -> PublicationIntent {
         PublicationIntent {
-            operation_id: Uuid::new_v4().to_string(),
+            operation_id: Uuid::now_v7().to_string(),
             mount_id: repository.config.mount_id.clone(),
             cursor: self.target.clone(),
             change: PublicationChange::Remove {

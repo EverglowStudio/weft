@@ -14,7 +14,7 @@ async fn committed_notify_rollback_and_listener_gap_resync() {
     let store = Store::open(&url).await.unwrap();
     let space = ItemSpaceKey {
         app_id: "platform".into(),
-        workspace_id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
     };
     let made = store
         .item_mutate(
@@ -61,7 +61,7 @@ async fn committed_notify_rollback_and_listener_gap_resync() {
             .is_err()
     );
 
-    let id = uuid::Uuid::new_v4().to_string();
+    let id = uuid::Uuid::now_v7().to_string();
     let receipt = store
         .item_body_edit(&key, &id, Some(&initial.state.applied_version), "one")
         .await
@@ -116,7 +116,7 @@ async fn committed_notify_rollback_and_listener_gap_resync() {
     let missed = store
         .item_body_edit(
             &key,
-            &uuid::Uuid::new_v4().to_string(),
+            &uuid::Uuid::now_v7().to_string(),
             Some(&receipt.snapshot.state.applied_version),
             "missed",
         )
@@ -136,7 +136,7 @@ async fn committed_notify_rollback_and_listener_gap_resync() {
     let next = store
         .item_body_edit(
             &key,
-            &uuid::Uuid::new_v4().to_string(),
+            &uuid::Uuid::now_v7().to_string(),
             Some(&missed.snapshot.state.applied_version),
             "next",
         )

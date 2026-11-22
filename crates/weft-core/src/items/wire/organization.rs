@@ -667,7 +667,7 @@ mod tests {
                 app_id: "platform".into(),
                 workspace_id: "noop".into(),
             },
-            epoch: uuid::Uuid::new_v4().to_string(),
+            epoch: uuid::Uuid::now_v7().to_string(),
             peer_id: 7,
             head: 1,
             change_head: 1,
@@ -679,7 +679,7 @@ mod tests {
             item_count: 3,
             edge_count: 1,
         };
-        let batch_id = uuid::Uuid::new_v4().to_string();
+        let batch_id = uuid::Uuid::now_v7().to_string();
         for duplicate in [false, true] {
             let result = ItemMutationResult {
                 state: state.clone(),
@@ -719,8 +719,8 @@ mod tests {
     #[test]
     fn chunk_alignment_remainder_and_eight_megabyte_ceiling_are_explicit() {
         let mut chunk = ItemFragmentChunk {
-            batch_id: uuid::Uuid::new_v4().to_string(),
-            doc_id: uuid::Uuid::new_v4().to_string(),
+            batch_id: uuid::Uuid::now_v7().to_string(),
+            doc_id: uuid::Uuid::now_v7().to_string(),
             offset: (MAX_ITEM_SHARD_BYTES - MAX_ITEM_FRAGMENT_CHUNK_BYTES) as u32,
             total_bytes: MAX_ITEM_SHARD_BYTES as u32,
             hash: "a".repeat(64),

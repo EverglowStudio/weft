@@ -178,12 +178,8 @@ pub async fn private_issue_grant_in(
         return Err(PrivateError::Capacity);
     }
     member(tx, &scope, &request.peer_id, &request.resources).await?;
-    let id = uuid::Uuid::new_v4().to_string();
-    let token = format!(
-        "{}{}",
-        uuid::Uuid::new_v4().simple(),
-        uuid::Uuid::new_v4().simple()
-    );
+    let id = uuid::Uuid::now_v7().to_string();
+    let token = crate::random_secret_hex().map_err(|_| PrivateError::Invalid)?;
     db!(grant::Entity::insert(grant::ActiveModel {
         id: Set(id.clone()),
         scope_id: Set(scope.id.clone()),

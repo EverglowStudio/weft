@@ -7,7 +7,7 @@ use weft_storage::{Store, items::*};
 pub fn key(label: &str) -> ItemSpaceKey {
     ItemSpaceKey {
         app_id: "date-query-contract".into(),
-        workspace_id: format!("{label}-{}", uuid::Uuid::new_v4()),
+        workspace_id: format!("{label}-{}", uuid::Uuid::now_v7()),
     }
 }
 pub fn create(name: &str, kind: &str, properties: Value) -> ItemMutation {

@@ -47,7 +47,7 @@ async fn fixture() -> Fixture {
     let applied = owner
         .item_apply(ApplyItems {
             space: space.clone(),
-            command_id: uuid::Uuid::new_v4().to_string(),
+            command_id: uuid::Uuid::now_v7().to_string(),
             expected_version: None,
             mutations: vec![ItemMutation::Create {
                 types: vec!["weft:file".into()],
@@ -271,7 +271,7 @@ async fn replacement_and_verification_failure_never_publish_stale_ready_or_leak_
     f.owner
         .item_apply(ApplyItems {
             space: f.request.space.clone(),
-            command_id: uuid::Uuid::new_v4().to_string(),
+            command_id: uuid::Uuid::now_v7().to_string(),
             expected_version: None,
             mutations: vec![ItemMutation::SetFile {
                 item: ItemRef::Id(f.request.item_id.clone()),

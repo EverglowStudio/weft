@@ -261,7 +261,7 @@ pub(super) async fn member(
         file_id,
         native_incarnation,
         parent: sql::number(parent.0)?,
-        entry_id: Some(uuid::Uuid::new_v4().to_string()),
+        entry_id: Some(uuid::Uuid::now_v7().to_string()),
         bound_entry_id: None,
         canonical_item_id: canonical,
         name: value.name.clone(),

@@ -156,7 +156,7 @@ impl Harness {
             config,
             space: ItemSpaceKey {
                 app_id: "media-image-request-contract".into(),
-                workspace_id: uuid::Uuid::new_v4().to_string(),
+                workspace_id: uuid::Uuid::now_v7().to_string(),
             },
             tools,
         }

@@ -169,7 +169,7 @@ async fn insert_owner(
         database_id: identity(tx).await?,
         space: key.clone(),
         version,
-        retention_id: uuid::Uuid::new_v4().to_string(),
+        retention_id: uuid::Uuid::now_v7().to_string(),
     };
     let insert = Query::insert()
         .into_table(Alias::new(OWNERS))

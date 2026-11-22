@@ -101,7 +101,7 @@ async fn append_command(
         return append(
             tx,
             row,
-            &uuid::Uuid::new_v4().to_string(),
+            &uuid::Uuid::now_v7().to_string(),
             &raw,
             Some((command_id, digest)),
         )
@@ -147,7 +147,7 @@ async fn append_command(
         let batch = append(
             tx,
             row,
-            &uuid::Uuid::new_v4().to_string(),
+            &uuid::Uuid::now_v7().to_string(),
             &piece,
             last.then_some((command_id, digest)),
         )
@@ -526,7 +526,7 @@ pub(super) async fn initialize(tx: &DatabaseTransaction, key: &ItemBodyKey) -> I
     let raw = doc
         .export(ExportMode::all_updates())
         .map_err(|_| ItemError::Crdt)?;
-    append(tx, &mut row, &uuid::Uuid::new_v4().to_string(), &raw, None).await?;
+    append(tx, &mut row, &uuid::Uuid::now_v7().to_string(), &raw, None).await?;
     row.selected = false;
     finalize(tx, &mut row, &doc, false).await?;
     Ok(())

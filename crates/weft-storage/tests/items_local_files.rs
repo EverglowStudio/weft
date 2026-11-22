@@ -9,7 +9,7 @@ async fn stores(url: &str) -> (Store, Store, ItemSpaceKey, String, ItemFile) {
     let chooser = Store::open(url).await.unwrap();
     let key = ItemSpaceKey {
         app_id: "file-facts-test".into(),
-        workspace_id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
     };
     let file = ItemFile {
         hash: "a".repeat(64),

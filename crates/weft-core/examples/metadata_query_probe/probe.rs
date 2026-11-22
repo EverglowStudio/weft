@@ -612,7 +612,7 @@ async fn probe(options: &Options, requests: &Requests, report: &mut Value) {
                     store
                         .item_retain_current(
                             &requests.space,
-                            &format!("query-probe-{}", uuid::Uuid::new_v4()),
+                            &format!("query-probe-{}", uuid::Uuid::now_v7()),
                         )
                         .await
                         .map_err(item_error)?,

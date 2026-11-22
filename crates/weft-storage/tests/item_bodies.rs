@@ -16,7 +16,7 @@ use weft_storage::{
 fn space() -> ItemSpaceKey {
     ItemSpaceKey {
         app_id: "bodies".into(),
-        workspace_id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
     }
 }
 fn create(temp: &str) -> ItemMutation {
@@ -42,7 +42,7 @@ async fn document(store: &Store, space: &ItemSpaceKey, command: &str) -> ItemBod
 fn detached_key() -> ItemBodyKey {
     ItemBodyKey {
         space: space(),
-        item_id: uuid::Uuid::new_v4().to_string(),
+        item_id: uuid::Uuid::now_v7().to_string(),
     }
 }
 fn root(key: &ItemBodyKey) -> String {

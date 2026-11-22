@@ -240,7 +240,7 @@ pub struct Server<P> {
 impl<P: Plugin> Server<P> {
     pub fn new(plugin: P) -> Result<Self, ConnectError> {
         let mut manifest = plugin.manifest();
-        manifest.instance_id = uuid::Uuid::new_v4().to_string();
+        manifest.instance_id = uuid::Uuid::now_v7().to_string();
         check_manifest(&manifest)?;
         let instance_id = manifest.instance_id.clone();
         Ok(Self {

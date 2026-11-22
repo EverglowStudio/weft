@@ -18,7 +18,7 @@ pub(in crate::items) async fn publish(
     db!(body_clock::Entity::insert(body_clock::ActiveModel {
         app_id: Set(space.app_id.clone()),
         workspace_id: Set(space.workspace_id.clone()),
-        epoch: Set(uuid::Uuid::new_v4().to_string()),
+        epoch: Set(uuid::Uuid::now_v7().to_string()),
         position: Set(0),
     })
     .on_conflict(

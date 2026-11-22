@@ -28,5 +28,5 @@ nix = { version = "0.31", features = ["resource"] }
 [target.'cfg(unix)'.dev-dependencies]
 tempfile = "3"
 sha2 = "0.10"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v7"] }
 tokio = { workspace = true, features = ["process"] }

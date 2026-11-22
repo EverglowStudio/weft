@@ -302,7 +302,7 @@ impl FileHost {
         if context.len() > 8192 {
             return Err(Error::Invalid("local context exceeds 8 KiB"));
         }
-        let attempt = Attempt::new(uuid::Uuid::new_v4().to_string(), 1)?;
+        let attempt = Attempt::new(uuid::Uuid::now_v7().to_string(), 1)?;
         let response = plugin
             .resolve(
                 &attempt,

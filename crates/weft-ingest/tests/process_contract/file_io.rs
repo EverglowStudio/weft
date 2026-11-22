@@ -237,7 +237,7 @@ async fn prepared_raw_scratch_after_reopen_is_reverified_without_a_live_owned_ca
 
     let mut h = Harness::open("normal", WAIT, SIZE * 4).await;
     let request = h.request("a").await;
-    let name = format!("{}.part", uuid::Uuid::new_v4());
+    let name = format!("{}.part", uuid::Uuid::now_v7());
     let raw = h.root.path().join("staging").join(&name);
     let hash;
     {

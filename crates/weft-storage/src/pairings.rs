@@ -682,7 +682,7 @@ mod tests {
 
     async fn persistence_and_namespace(url: &str) {
         let mut value = record();
-        value.workspace_id = uuid::Uuid::new_v4().to_string();
+        value.workspace_id = uuid::Uuid::now_v7().to_string();
         let store = Store::open(url).await.unwrap();
         let state = store.pairing_save(value.clone()).await.unwrap();
         assert!(!format!("{state:?}").contains(&value.bearer_token));
@@ -800,7 +800,7 @@ mod tests {
             "capacity fixture must start empty"
         );
         let mut value = record();
-        value.workspace_id = uuid::Uuid::new_v4().to_string();
+        value.workspace_id = uuid::Uuid::now_v7().to_string();
         // Disabled pairings also consume capacity, and all namespaces share the limit.
         value.enabled = false;
         for index in 0..MAX_PAIRINGS - 1 {

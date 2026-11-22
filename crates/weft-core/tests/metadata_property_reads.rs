@@ -292,7 +292,7 @@ async fn properties_real_owner_direct_protobuf_json_and_close() {
     assert_eq!(node.page(&request).await.version, request.request.expected);
     let mut missing = request.clone();
     missing.request.owners.push(ItemPropertyOwner::Item {
-        id: uuid::Uuid::new_v4().to_string(),
+        id: uuid::Uuid::now_v7().to_string(),
     });
     node.failure(&missing, ErrorCode::NotFound).await;
 

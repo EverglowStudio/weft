@@ -425,11 +425,11 @@ mod tests {
         }
     }
 
-    fn link(parent: &str, child: &str) -> ItemMutation {
+    fn link(temp_id: &str, parent: ItemRef, child: ItemRef) -> ItemMutation {
         ItemMutation::Link {
-            temp_id: "edge".into(),
-            parent: ItemRef::Temp(parent.into()),
-            child: ItemRef::Temp(child.into()),
+            temp_id: temp_id.into(),
+            parent,
+            child,
             relation: "timing:relation".into(),
             types: vec!["timing:assertion".into()],
             name: String::new(),
@@ -470,7 +470,12 @@ mod tests {
                 definition,
                 create("parent"),
                 create("child"),
-                link("parent", "child"),
+                create("other-child"),
+                link(
+                    "edge",
+                    ItemRef::Temp("parent".into()),
+                    ItemRef::Temp("child".into()),
+                ),
             ];
             let created = store
                 .item_mutate(&key, "create", None, &mutations)
@@ -479,14 +484,12 @@ mod tests {
             assert!(
                 created.receipt.durable && created.receipt.applied && !created.receipt.duplicate
             );
-            assert_eq!(created.state.item_count, 3);
+            assert_eq!(created.state.item_count, 4);
             assert_eq!(created.state.edge_count, 1);
             let first = collector.snapshot();
             for name in [
                 "apply",
-                "endpoint_read",
                 "owner_projection",
-                "owner_read",
                 "owner_write",
                 "index_maintenance",
                 "index_type_insert",
@@ -501,6 +504,7 @@ mod tests {
                 assert!(summary.total_ns >= summary.max_ns, "invalid {name} totals");
             }
             assert_eq!(phase(&first, "apply").count, 1);
+            assert_eq!(phase(&first, "endpoint_read").count, 0);
             assert_eq!(phase(&first, "apply_in_transaction").count, 0);
             assert_eq!(phase(&first, "transaction_rollback").count, 0);
 
@@ -523,39 +527,74 @@ mod tests {
                 }
             }
 
-            // The first mutation projects an owner, then the unresolved Link fails.
-            // Those projection attempts remain observable even though SQL rolls back.
+            let existing = |temp: &str| ItemRef::Id(created.created_items[temp].clone());
+            let linked = store
+                .item_mutate(
+                    &key,
+                    "link-existing",
+                    None,
+                    &[
+                        link("edge-2", existing("parent"), existing("other-child")),
+                        link("edge-3", existing("child"), existing("other-child")),
+                        ItemMutation::SetTitle {
+                            item: existing("parent"),
+                            title: "Updated parent".into(),
+                        },
+                    ],
+                )
+                .await
+                .unwrap();
+            assert!(linked.receipt.durable && linked.receipt.applied && !linked.receipt.duplicate);
+            assert_eq!(linked.state.edge_count, 3);
+            let after_link = collector.snapshot();
+            assert_eq!(phase(&after_link, "endpoint_read").count, 1);
+            assert!(phase(&after_link, "owner_read").count > phase(&repeated, "owner_read").count);
+
+            // The first Link flushes the new owner before the unresolved Link fails.
+            // That projection attempt remains observable even though SQL rolls back.
             assert_eq!(
                 store
                     .item_mutate(
                         &key,
                         "failure",
                         None,
-                        &[create("rolled-back"), link("rolled-back", "missing")]
+                        &[
+                            create("rolled-back"),
+                            link(
+                                "edge",
+                                existing("parent"),
+                                ItemRef::Temp("rolled-back".into()),
+                            ),
+                            link(
+                                "invalid-edge",
+                                ItemRef::Temp("rolled-back".into()),
+                                ItemRef::Temp("missing".into()),
+                            ),
+                        ]
                     )
                     .await,
                 Err(ItemError::InvalidMutation),
             );
             let failed = collector.snapshot();
-            assert_eq!(phase(&failed, "apply").count, 3);
+            assert_eq!(phase(&failed, "apply").count, 4);
             assert_eq!(phase(&failed, "transaction_rollback").count, 1);
             assert_eq!(
                 phase(&failed, "transaction_commit"),
-                phase(&repeated, "transaction_commit")
+                phase(&after_link, "transaction_commit")
             );
             assert!(
                 phase(&failed, "owner_projection").count
-                    > phase(&repeated, "owner_projection").count
+                    > phase(&after_link, "owner_projection").count
             );
             assert!(
                 phase(&failed, "index_maintenance").count
-                    > phase(&repeated, "index_maintenance").count
+                    > phase(&after_link, "index_maintenance").count
             );
             assert_eq!(
                 phase(&failed, "shard_snapshot_persist"),
-                phase(&repeated, "shard_snapshot_persist")
+                phase(&after_link, "shard_snapshot_persist")
             );
-            assert_eq!(store.item_state(&key).await.unwrap(), created.state);
+            assert_eq!(store.item_state(&key).await.unwrap(), linked.state);
             assert!(store.item_checkpoint(&key).await.unwrap() > 0);
             let checkpointed = collector.snapshot();
             assert!(phase(&checkpointed, "shard_snapshot_encode").count > 0);

@@ -23,7 +23,7 @@ use weft_storage::{Store, items::*};
 fn space(name: &str) -> ItemSpaceKey {
     ItemSpaceKey {
         app_id: "metadata-query-index".into(),
-        workspace_id: format!("{name}-{}", uuid::Uuid::new_v4()),
+        workspace_id: format!("{name}-{}", uuid::Uuid::now_v7()),
     }
 }
 
@@ -222,7 +222,7 @@ async fn reachable_contract(store: &Store) {
         include_self: false,
     });
     assert_set(store, &key, &incoming, vec![ids["c"].clone()]).await;
-    let missing = reachable(&uuid::Uuid::new_v4().to_string(), ItemQueryDepth::All, true);
+    let missing = reachable(&uuid::Uuid::now_v7().to_string(), ItemQueryDepth::All, true);
     assert_set(store, &key, &missing, vec![]).await;
     assert_set(
         store,
@@ -475,7 +475,7 @@ async fn relation_contract(store: &Store) {
             if mode == Any { vec![] } else { all.clone() },
         )
         .await;
-        for target in [ids["deleted"].clone(), uuid::Uuid::new_v4().to_string()] {
+        for target in [ids["deleted"].clone(), uuid::Uuid::now_v7().to_string()] {
             query_relation(&mut q, 0).targets = vec![target];
             assert_set(
                 store,
@@ -763,8 +763,8 @@ async fn cursor_and_admission_contract(store: &Store) {
         eq(&["rating"], ItemScalar::Unsigned(1)),
         eq(&["rating"], ItemScalar::Integer(1)),
     ];
-    let target1 = uuid::Uuid::new_v4().to_string();
-    let target2 = uuid::Uuid::new_v4().to_string();
+    let target1 = uuid::Uuid::now_v7().to_string();
+    let target2 = uuid::Uuid::now_v7().to_string();
     let mut evidence = clause(
         "tagged",
         Outgoing,
@@ -818,7 +818,7 @@ async fn cursor_and_admission_contract(store: &Store) {
     let mut value = q.clone();
     query_relation(&mut value, 0)
         .targets
-        .push(uuid::Uuid::new_v4().to_string());
+        .push(uuid::Uuid::now_v7().to_string());
     changed.push(value);
     let mut value = q.clone();
     relation_edge_filter(query_relation(&mut value, 0)).properties[0].value =
@@ -1051,7 +1051,7 @@ async fn cursor_and_admission_contract(store: &Store) {
     let mut evidence = clause(
         "tagged",
         Outgoing,
-        (0..128).map(|_| uuid::Uuid::new_v4().to_string()).collect(),
+        (0..128).map(|_| uuid::Uuid::now_v7().to_string()).collect(),
         ItemRelationMatch::All,
     );
     relation_edge_filter(&mut evidence).properties = (64..128)
@@ -1171,7 +1171,7 @@ async fn unindexed_contract(store: &Store) {
     }
     query_set_relations(&mut q, vec![]);
     q.scope = ItemQueryScope::Children {
-        parent: uuid::Uuid::new_v4().to_string(),
+        parent: uuid::Uuid::now_v7().to_string(),
         relation: "tagged".into(),
     };
     query_edge_filter(&mut q).properties = vec![eq(&["missing"], ItemScalar::Null)];

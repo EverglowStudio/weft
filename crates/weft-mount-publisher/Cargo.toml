@@ -15,7 +15,7 @@ tracing.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 thiserror.workspace = true
 serde.workspace = true
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v7"] }
 rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]

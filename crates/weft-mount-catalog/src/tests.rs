@@ -24,7 +24,7 @@ const OLD: &[u8] = b"original immutable file bytes";
 const NEW: &[u8] = b"replacement: a different immutable file with a different length";
 
 fn id() -> String {
-    uuid::Uuid::new_v4().to_string()
+    uuid::Uuid::now_v7().to_string()
 }
 fn reference(id: &str) -> ItemRef {
     ItemRef::Id(id.to_owned())

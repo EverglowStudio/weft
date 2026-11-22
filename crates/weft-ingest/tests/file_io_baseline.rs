@@ -105,7 +105,7 @@ async fn local_import_new_object_baseline() {
     let request = SubmitJob {
         key: JobKey {
             namespace: "p21-baseline".into(),
-            command_id: uuid::Uuid::new_v4().to_string(),
+            command_id: uuid::Uuid::now_v7().to_string(),
         },
         publication_scope: "p21-baseline".into(),
         target_node: store.identity().await.unwrap(),

@@ -101,7 +101,7 @@ async fn postgres_children_window_reanchors_live_identities_across_pools() {
     let reader = Store::open(&url).await.unwrap();
     let space = ItemSpaceKey {
         app_id: "children-window-pg".into(),
-        workspace_id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
     };
     let mut mutations: Vec<_> = ["p", "q", "a", "b", "c"].into_iter().map(create).collect();
     for (name, child) in [("pa", "a"), ("pb", "b"), ("alias", "a"), ("pc", "c")] {
@@ -320,7 +320,7 @@ async fn postgres_children_window_reanchors_live_identities_across_pools() {
             ..space.clone()
         },
         ItemSpaceKey {
-            workspace_id: uuid::Uuid::new_v4().to_string(),
+            workspace_id: uuid::Uuid::now_v7().to_string(),
             ..space.clone()
         },
     ] {
@@ -328,11 +328,11 @@ async fn postgres_children_window_reanchors_live_identities_across_pools() {
         missing(&reader, &other, &root(p)).await;
         missing(&reader, &other, &entry(p, pa)).await;
     }
-    missing(&reader, &space, &root(&uuid::Uuid::new_v4().to_string())).await;
+    missing(&reader, &space, &root(&uuid::Uuid::now_v7().to_string())).await;
     missing(
         &reader,
         &space,
-        &entry(p, &uuid::Uuid::new_v4().to_string()),
+        &entry(p, &uuid::Uuid::now_v7().to_string()),
     )
     .await;
     missing(&reader, &space, &entry(q, pb)).await;

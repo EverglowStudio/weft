@@ -29,7 +29,7 @@ impl Prepared {
             FileStore::open(root.path().join("cas")).unwrap(),
         ));
         let jobs = JobStore::new(&store);
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = uuid::Uuid::now_v7().to_string();
         let request = SubmitJob {
             key: JobKey {
                 namespace: "publication".into(),
@@ -68,7 +68,7 @@ impl Prepared {
         };
         let target = jobs.record_root(&claim, source).await.unwrap();
         jobs.pin_publication(&claim, &target.key).await.unwrap();
-        let name = format!("{}.part", uuid::Uuid::new_v4());
+        let name = format!("{}.part", uuid::Uuid::now_v7());
         jobs.start_staging(&claim, &target.key, &name)
             .await
             .unwrap();
@@ -318,7 +318,7 @@ async fn failed_ready_postwrite_rolls_back_item_and_command_receipt() {
     p.seal().await;
     let request = p.claim.snapshot().request.clone();
     let file = p.target.intent.as_ref().unwrap().file.clone().unwrap();
-    let command_id = uuid::Uuid::new_v4().to_string();
+    let command_id = uuid::Uuid::now_v7().to_string();
     let mutations = vec![ItemMutation::Create {
         types: vec!["weft:file".into()],
         temp_id: "item".into(),

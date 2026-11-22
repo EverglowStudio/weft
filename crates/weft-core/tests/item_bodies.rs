@@ -20,7 +20,7 @@ const TOKEN: &str = "test-only-item-body-token-0123456789abcdef";
 const WAIT: Duration = Duration::from_secs(12);
 type States<T> = BoxStream<'static, Result<T, ConnectError>>;
 fn scope() -> ItemSpaceKey {
-    support::space(&uuid::Uuid::new_v4().to_string())
+    support::space(&uuid::Uuid::now_v7().to_string())
 }
 struct Node {
     owner: Arc<Owner>,

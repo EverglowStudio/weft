@@ -731,7 +731,7 @@ mod tests {
                 app_id: "platform".into(),
                 workspace_id: "organization".into(),
             },
-            epoch: uuid::Uuid::new_v4().to_string(),
+            epoch: uuid::Uuid::now_v7().to_string(),
             peer_id: 7,
             head: 1,
             change_head: 0,
@@ -745,7 +745,7 @@ mod tests {
     #[test]
     fn acknowledgments_distinguish_manifest_block_durability_and_application() {
         let target = state();
-        let batch_id = uuid::Uuid::new_v4().to_string();
+        let batch_id = uuid::Uuid::now_v7().to_string();
         let receipt = ItemBatchReceipt {
             durable: false,
             applied: false,
@@ -768,11 +768,11 @@ mod tests {
         wrong.receipts[0].sequence = 0;
         assert!(manifest_ack(&target, &batch_id, &wrong).is_err());
         let mut wrong = ack;
-        wrong.state.epoch = uuid::Uuid::new_v4().to_string();
+        wrong.state.epoch = uuid::Uuid::now_v7().to_string();
         assert!(manifest_ack(&target, &batch_id, &wrong).is_err());
         let chunk = ItemFragmentChunk {
             batch_id: batch_id.clone(),
-            doc_id: uuid::Uuid::new_v4().to_string(),
+            doc_id: uuid::Uuid::now_v7().to_string(),
             offset: 0,
             total_bytes: 1,
             hash: "a".repeat(64),
@@ -802,15 +802,15 @@ mod tests {
         let mut cursor = Cursor::default();
         cursor.bind(&source, &target).unwrap();
         cursor.through = source.head;
-        cursor.pending_after = uuid::Uuid::new_v4().to_string();
-        target.epoch = uuid::Uuid::new_v4().to_string();
+        cursor.pending_after = uuid::Uuid::now_v7().to_string();
+        target.epoch = uuid::Uuid::now_v7().to_string();
         target.head = 0;
         cursor.bind(&source, &target).unwrap();
         assert_eq!(cursor.through, 0);
         assert!(cursor.pending_after.is_empty());
         cursor.through = 1;
         let mut new_source = source.clone();
-        new_source.epoch = uuid::Uuid::new_v4().to_string();
+        new_source.epoch = uuid::Uuid::now_v7().to_string();
         new_source.head = 0;
         cursor.bind(&new_source, &target).unwrap();
         assert_eq!(cursor.through, 0);
@@ -821,9 +821,9 @@ mod tests {
     #[test]
     fn page_identity_continuity_and_chunk_metadata_are_checked() {
         let source = state();
-        let batch_id = uuid::Uuid::new_v4().to_string();
+        let batch_id = uuid::Uuid::now_v7().to_string();
         let part = ItemFragmentMeta {
-            doc_id: uuid::Uuid::new_v4().to_string(),
+            doc_id: uuid::Uuid::now_v7().to_string(),
             kind: ItemShardKind::Items,
             allocation_owner: source.peer_id,
             bytes: 1,

@@ -32,7 +32,7 @@ pub async fn old_input_support_reads(store: &Store) {
         .await
         .unwrap();
     let retained = store
-        .item_retain_current(&key, &uuid::Uuid::new_v4().to_string())
+        .item_retain_current(&key, &uuid::Uuid::now_v7().to_string())
         .await
         .unwrap();
     let point = ItemReadPoint::Retained(retained.clone());

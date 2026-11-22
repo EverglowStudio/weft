@@ -286,7 +286,7 @@ mod tests {
         let staging = Staging::open(root.path().to_owned(), 1024, files.clone())
             .await
             .unwrap();
-        let name = format!("{}.part", uuid::Uuid::new_v4());
+        let name = format!("{}.part", uuid::Uuid::now_v7());
         // A deterministic real filesystem failure without exhausting the host
         // disk or relying on permission denial when the test runs as root.
         std::fs::create_dir(staging.path(&name).unwrap()).unwrap();

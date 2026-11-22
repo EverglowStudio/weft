@@ -5,7 +5,7 @@ use crate::Store;
 fn key() -> ItemSpaceKey {
     ItemSpaceKey {
         app_id: "rebuild-endpoint-cache".into(),
-        workspace_id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
     }
 }
 
@@ -57,7 +57,7 @@ async fn contract(store: &Store) {
     persistence::lock_space(&tx, &key).await.unwrap();
     let space_id = physical_keys::ensure_space(&tx, &key).await.unwrap();
     let mut endpoints = RebuildEndpoints::default();
-    let missing = uuid::Uuid::new_v4().to_string();
+    let missing = uuid::Uuid::now_v7().to_string();
     for _ in 0..2 {
         assert_eq!(
             endpoints.require(&tx, space_id, &missing).await,
@@ -105,7 +105,7 @@ async fn contract(store: &Store) {
 
     // A fresh rebuild context in another space cannot accept these identities.
     let other = ItemSpaceKey {
-        workspace_id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
         ..key
     };
     let tx = persistence::begin(store).await.unwrap();

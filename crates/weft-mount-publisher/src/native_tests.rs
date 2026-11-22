@@ -98,7 +98,7 @@ fn real_reproject_changes_inode_and_keeps_old_directory_and_file_descriptors() {
     top.create("back", EntryKind::CycleLink, Some("../.."))
         .unwrap();
     let first = top.observe("back").unwrap().unwrap();
-    let operation = uuid::Uuid::new_v4().to_string();
+    let operation = uuid::Uuid::now_v7().to_string();
     let new = temporary_name(&operation, TemporarySlot::New).unwrap();
     let old = temporary_name(&operation, TemporarySlot::Old).unwrap();
     top.create(&new, EntryKind::Directory, None).unwrap();
@@ -144,7 +144,7 @@ fn real_reproject_changes_inode_and_keeps_old_directory_and_file_descriptors() {
         1
     );
 
-    let operation = uuid::Uuid::new_v4().to_string();
+    let operation = uuid::Uuid::now_v7().to_string();
     let new = temporary_name(&operation, TemporarySlot::New).unwrap();
     let old = temporary_name(&operation, TemporarySlot::Old).unwrap();
     top.create(&new, EntryKind::CycleLink, Some(".")).unwrap();
@@ -187,7 +187,7 @@ fn real_reproject_changes_inode_and_keeps_old_directory_and_file_descriptors() {
     );
 
     // A target-only change also creates a new symlink; rename cannot change it.
-    let operation = uuid::Uuid::new_v4().to_string();
+    let operation = uuid::Uuid::now_v7().to_string();
     let new = temporary_name(&operation, TemporarySlot::New).unwrap();
     let old = temporary_name(&operation, TemporarySlot::Old).unwrap();
     top.create(&new, EntryKind::CycleLink, Some("..")).unwrap();
@@ -213,7 +213,7 @@ fn reproject_before_install_reverts_real_namespace_without_changing_identity() {
     let top = root(temporary.path()).directory(&[]).unwrap();
     top.create("source", EntryKind::Directory, None).unwrap();
     let source = top.observe("source").unwrap().unwrap();
-    let operation = uuid::Uuid::new_v4().to_string();
+    let operation = uuid::Uuid::now_v7().to_string();
     let new = temporary_name(&operation, TemporarySlot::New).unwrap();
     let old = temporary_name(&operation, TemporarySlot::Old).unwrap();
     top.create(&new, EntryKind::CycleLink, Some(".")).unwrap();
@@ -262,7 +262,7 @@ fn generation_refresh_parks_a_nonempty_public_only_at_an_absent_name_and_preserv
     let temporary = tempfile::tempdir().unwrap();
     let native = root(temporary.path());
     let top = native.directory(&[]).unwrap();
-    let slot = || temporary_name(&uuid::Uuid::new_v4().to_string(), TemporarySlot::Single).unwrap();
+    let slot = || temporary_name(&uuid::Uuid::now_v7().to_string(), TemporarySlot::Single).unwrap();
 
     let first = slot();
     top.create(&first, EntryKind::Directory, None).unwrap();
@@ -315,7 +315,7 @@ fn generation_refresh_parks_a_nonempty_public_only_at_an_absent_name_and_preserv
 fn a_generation_selector_cannot_create_or_remove_a_native_entry() {
     let temporary = tempfile::tempdir().unwrap();
     let top = root(temporary.path()).directory(&[]).unwrap();
-    let target = format!(".weft-publish-generation-{}", uuid::Uuid::new_v4());
+    let target = format!(".weft-publish-generation-{}", uuid::Uuid::now_v7());
     top.create(&target, EntryKind::Directory, None).unwrap();
     assert!(matches!(
         top.create("current", EntryKind::GenerationLink, Some(&target)),

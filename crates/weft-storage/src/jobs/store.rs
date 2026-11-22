@@ -191,7 +191,8 @@ impl JobStore {
         validate_text(node, 256)?;
         validate_text(worker, 256)?;
         validate_lease(lease_ms)?;
-        let token = uuid::Uuid::new_v4().to_string();
+        let token = crate::random_secret_hex()
+            .map_err(|_| JobError::Invalid("claim randomness unavailable"))?;
         let tx = self.begin().await?;
         let result = async {
             let eligible = Condition::any()

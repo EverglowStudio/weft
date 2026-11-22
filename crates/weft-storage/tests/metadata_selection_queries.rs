@@ -97,7 +97,7 @@ async fn sqlite_selection_reopen_admission_and_raw_limits() {
     ));
     let mut repeated = members(scope("work"), 1);
     repeated.scope.unit_predicate = ItemPredicate::Ids {
-        ids: vec![uuid::Uuid::new_v4().to_string(); 129],
+        ids: vec![uuid::Uuid::now_v7().to_string(); 129],
     };
     assert!(matches!(
         store.item_selection_members(&key, &repeated).await,

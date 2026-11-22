@@ -514,11 +514,13 @@ impl Inner {
         {
             writer
         } else {
-            snapshot::uuid(&operation)?;
-            let mut id = *uuid::Uuid::parse_str(&operation)
-                .map_err(|_| Error::Invalid("UUID"))?
-                .as_bytes();
-            id[0] ^= 0x80;
+            let operation_id = snapshot::uuid(&operation)?;
+            if operation_id.get_version() != Some(uuid::Version::SortRand) {
+                return Err(Error::Invalid("UUIDv7 resize operation"));
+            }
+            // Keep the implicit session stable across retries and preserve the creation time.
+            let mut id = operation_id.into_bytes();
+            id[15] ^= 0x80;
             let session_id = uuid::Uuid::from_bytes(id).to_string();
             temporary = true;
             match self

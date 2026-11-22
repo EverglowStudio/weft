@@ -97,7 +97,7 @@ pub(super) async fn content_dependency(
         }
         let state = repository.state().await?;
         let intent = PublicationIntent {
-            operation_id: Uuid::new_v4().to_string(),
+            operation_id: Uuid::now_v7().to_string(),
             mount_id: repository.config.mount_id.clone(),
             cursor: CatalogCursor {
                 epoch: state.epoch,

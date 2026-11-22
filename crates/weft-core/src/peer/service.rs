@@ -25,7 +25,7 @@ impl PeerService {
                 app_id: scope.app_id,
                 workspace_id: scope.workspace_id,
                 node_id: owner.identity().to_owned(),
-                service_generation: uuid::Uuid::new_v4().to_string(),
+                service_generation: uuid::Uuid::now_v7().to_string(),
                 ..Default::default()
             },
             owner,

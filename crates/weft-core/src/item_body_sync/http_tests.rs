@@ -143,7 +143,7 @@ impl Node {
 fn space() -> ItemSpaceKey {
     ItemSpaceKey {
         app_id: "platform".into(),
-        workspace_id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
     }
 }
 async fn create(owner: &Owner, space: &ItemSpaceKey, count: usize) -> Vec<ItemBodyKey> {

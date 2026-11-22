@@ -37,7 +37,7 @@ pub async fn tokens_and_pruning(store: &Store) {
     invalid.version.change_head = u64::MAX;
     malformed.push(invalid);
     let mut invalid = input.clone();
-    invalid.database_id = uuid::Uuid::new_v4().to_string();
+    invalid.database_id = uuid::Uuid::now_v7().to_string();
     malformed.push(invalid);
     // A valid owner ID is not permission to substitute another historical head.
     let mut invalid = input.clone();
@@ -65,7 +65,7 @@ pub async fn tokens_and_pruning(store: &Store) {
         Err(ItemError::InvalidVersion)
     );
     let mut stale_epoch = input.clone();
-    stale_epoch.version.epoch = uuid::Uuid::new_v4().to_string();
+    stale_epoch.version.epoch = uuid::Uuid::now_v7().to_string();
     assert_eq!(
         store
             .item_get_at(&key, &ItemReadPoint::Retained(stale_epoch), id)
@@ -73,7 +73,7 @@ pub async fn tokens_and_pruning(store: &Store) {
         Err(ItemError::StaleVersion)
     );
     let mut invented_owner = input.clone();
-    invented_owner.retention_id = uuid::Uuid::new_v4().to_string();
+    invented_owner.retention_id = uuid::Uuid::now_v7().to_string();
     assert_eq!(
         store
             .item_retain_existing(&invented_owner, "invented")

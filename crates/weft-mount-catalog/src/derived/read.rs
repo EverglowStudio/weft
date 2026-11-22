@@ -248,11 +248,11 @@ mod tests {
     #[test]
     fn derived_cursor_and_key_use_their_own_bounded_envelopes() {
         let cursor = Cursor {
-            mount: uuid::Uuid::new_v4().to_string(),
+            mount: uuid::Uuid::now_v7().to_string(),
             parent: OccurrenceId(7),
-            generation: uuid::Uuid::new_v4().to_string(),
+            generation: uuid::Uuid::now_v7().to_string(),
             activation: "123".into(),
-            retention: uuid::Uuid::new_v4().to_string(),
+            retention: uuid::Uuid::now_v7().to_string(),
             plan: "f".repeat(64),
             after: "\0".repeat(MAX_DERIVED_CURSOR_BYTES),
         };

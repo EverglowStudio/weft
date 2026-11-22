@@ -9,7 +9,7 @@ use weft_writeback::{OpenWrite, Phase, Source, WriteHandle};
 mod external_cas;
 
 fn id() -> String {
-    uuid::Uuid::new_v4().to_string()
+    uuid::Uuid::now_v7().to_string()
 }
 fn config(root: PathBuf) -> Config {
     Config {

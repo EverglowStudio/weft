@@ -35,8 +35,9 @@ async fn source_applied_prefix_is_required_even_when_target_is_at_the_next_count
 async fn fresh_manifest_ack_that_is_already_durable_does_not_reread_orphan_blocks() {
     for dependency_missing in [false, true] {
         let mut rig = Rig::open("sqlite::memory:").await;
-        let dependency = operation(&rig.key, 20, 200, 1, &[1]).await;
         let mut current = operation(&rig.key, 10, 100, 1, &[1]).await;
+        let dependency = operation(&rig.key, 20, 200, 1, &[1]).await;
+        assert!(current.id() < dependency.id());
         if dependency_missing {
             current.manifest.dependencies.push(dependency.id().into());
         }
@@ -94,8 +95,8 @@ async fn empty_zero_applied_round_and_replaced_epoch_still_sweep_and_recover() {
 #[tokio::test]
 async fn inverse_uuid_chain_sends_each_committed_block_before_the_next_manifest() {
     let mut rig = Rig::open("sqlite::memory:").await;
-    let first = operation(&rig.key, 20, 100, 1, &[1]).await;
     let mut second = operation(&rig.key, 10, 100, 2, &[1]).await;
+    let first = operation(&rig.key, 20, 100, 1, &[1]).await;
     second.manifest.dependencies.push(first.id().into());
     assert!(second.id() < first.id());
     seed(&rig.source, &[&first, &second]).await;
@@ -139,9 +140,10 @@ async fn inverse_uuid_chain_sends_each_committed_block_before_the_next_manifest(
 #[tokio::test]
 async fn incomplete_forwarder_does_not_wait_for_its_first_writer_gap() {
     let mut rig = Rig::open("sqlite::memory:").await;
-    let first = operation(&rig.key, 30, 100, 1, &[1]).await;
     let second = operation(&rig.key, 10, 100, 2, &[1]).await;
     let other = operation(&rig.key, 20, 200, 1, &[1]).await;
+    let first = operation(&rig.key, 30, 100, 1, &[1]).await;
+    assert!(second.id() < other.id() && other.id() < first.id());
     let ack = second.receive(&rig.source.item_access()).await;
     assert!(ack.operation.as_ref().unwrap().durable);
     assert!(!ack.operation.unwrap().applied);
@@ -189,12 +191,13 @@ async fn incomplete_forwarder_does_not_wait_for_its_first_writer_gap() {
 async fn complete_source_still_respects_target_prefix_and_other_writer_base() {
     for cross_writer in [false, true] {
         let mut rig = Rig::open("sqlite::memory:").await;
-        let prior = operation(&rig.key, 30, 100, 1, &[1]).await;
         let mut next = if cross_writer {
             operation(&rig.key, 10, 200, 1, &[1]).await
         } else {
             operation(&rig.key, 10, 100, 2, &[1]).await
         };
+        let prior = operation(&rig.key, 30, 100, 1, &[1]).await;
+        assert!(next.id() < prior.id());
         if cross_writer {
             next.manifest.base_version = vec![ItemPeerVersion {
                 peer_id: 100,
@@ -226,8 +229,9 @@ async fn complete_source_still_respects_target_prefix_and_other_writer_base() {
 #[tokio::test]
 async fn explicit_dependency_keeps_a_durable_early_operation_unapplied() {
     let mut rig = Rig::open("sqlite::memory:").await;
-    let dependency = operation(&rig.key, 30, 200, 1, &[1]).await;
     let mut current = operation(&rig.key, 10, 100, 1, &[1]).await;
+    let dependency = operation(&rig.key, 30, 200, 1, &[1]).await;
+    assert!(current.id() < dependency.id());
     current.manifest.dependencies.push(dependency.id().into());
     let ack = current.receive(&rig.source.item_access()).await;
     assert!(!ack.operation.unwrap().applied);
@@ -257,8 +261,9 @@ async fn old_pending_retains_the_original_sweep_and_unavailable_read_slot() {
     let mut rig = Rig::open("sqlite::memory:").await;
     let old = operation(&rig.key, 1, 300, 1, &[1]).await;
     old.stage(&rig.target.item_access()).await;
-    let first = operation(&rig.key, 20, 100, 1, &[1]).await;
     let second = operation(&rig.key, 10, 100, 2, &[1]).await;
+    let first = operation(&rig.key, 20, 100, 1, &[1]).await;
+    assert!(old.id() < second.id() && second.id() < first.id());
     seed(&rig.source, &[&first, &second]).await;
     let (_, state) = rig.step().await.unwrap();
     assert!(

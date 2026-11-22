@@ -10,7 +10,7 @@ use std::{collections::BTreeMap, sync::atomic::Ordering};
 use weft_core::{ErrorCode, client::Client, items::*, proto::weft::items::v1 as pb};
 
 fn space() -> ItemSpaceKey {
-    support::space(&uuid::Uuid::new_v4().to_string())
+    support::space(&uuid::Uuid::now_v7().to_string())
 }
 fn create(temp: &str, kind: ItemContentKind) -> ItemMutation {
     ItemMutation::Create {

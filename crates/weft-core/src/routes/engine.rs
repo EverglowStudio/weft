@@ -113,8 +113,8 @@ impl EngineSource {
                 controller,
                 mode,
             } => {
-                let secret = uuid::Uuid::new_v4().to_string();
-                let directory = directory.join(format!("fixture-{}", uuid::Uuid::new_v4()));
+                let secret = crate::random_secret_hex().map_err(|_| RouteError::Engine)?;
+                let directory = directory.join(format!("fixture-{}", uuid::Uuid::now_v7()));
                 let bytes = config::generate(catalog, *controller, &secret)?;
                 std::fs::create_dir(&directory).map_err(|_| RouteError::Engine)?;
                 std::fs::write(directory.join("config.yaml"), bytes)
@@ -157,15 +157,11 @@ impl Engine {
         if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             return Err(RouteError::Artifact);
         }
-        let secret = format!(
-            "{}{}",
-            uuid::Uuid::new_v4().simple(),
-            uuid::Uuid::new_v4().simple()
-        );
+        let secret = crate::random_secret_hex().map_err(|_| RouteError::Engine)?;
         let bytes = config::generate(catalog, options.controller, &secret)?;
         let directory = options
             .directory
-            .join(format!("generation-{}", uuid::Uuid::new_v4()));
+            .join(format!("generation-{}", uuid::Uuid::now_v7()));
         let archive = options.artifact.archive.clone();
         let target = directory.clone();
         let executable = tokio::task::spawn_blocking(move || {

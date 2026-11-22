@@ -275,7 +275,7 @@ impl Operation {
 fn key() -> ItemSpaceKey {
     ItemSpaceKey {
         app_id: "s18-causal".into(),
-        workspace_id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
     }
 }
 
@@ -304,13 +304,21 @@ async fn operation(
     assert_eq!(sizes.len(), 1);
     let wanted = sizes[0];
     assert!((1..=8).contains(&wanted));
-    let bucket = match rank {
-        1 => 0,
-        10 => 1,
-        20 => 2,
-        30 => 3,
-        _ => panic!("fixture UUID rank"),
-    };
+    let _ = rank;
+    let last_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    loop {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        if now_ms > last_ms {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
     let mut payload = if wanted == 1 { 0 } else { wanted * 300 * 1024 };
     for attempt in 0..128u64 {
         let generator = Owner::open("sqlite::memory:").await.unwrap();
@@ -341,7 +349,7 @@ async fn operation(
         let result = generator
             .item_apply(ApplyItems {
                 space: key.clone(),
-                command_id: uuid::Uuid::new_v4().to_string(),
+                command_id: uuid::Uuid::now_v7().to_string(),
                 expected_version: None,
                 mutations,
             })
@@ -359,12 +367,7 @@ async fn operation(
         assert_eq!(manifest.parts.len(), 1);
         let bytes = manifest.parts[0].bytes as usize;
         let block_count = bytes.div_ceil(MAX_ITEM_FRAGMENT_CHUNK_BYTES);
-        let matches_rank = uuid::Uuid::parse_str(&manifest.batch_id)
-            .unwrap()
-            .as_bytes()[0]
-            / 64
-            == bucket;
-        if block_count == wanted && matches_rank {
+        if block_count == wanted {
             let mut blocks = Vec::new();
             for part in &manifest.parts {
                 for offset in (0..part.bytes).step_by(MAX_ITEM_FRAGMENT_CHUNK_BYTES) {

@@ -37,7 +37,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 const G0: &[u8] = b"immutable synthetic generation zero bytes";
 const G1: &[u8] = b"immutable synthetic generation one replacement bytes";
 fn id() -> String {
-    uuid::Uuid::new_v4().to_string()
+    uuid::Uuid::now_v7().to_string()
 }
 fn now() -> u64 {
     SystemTime::now()
@@ -167,8 +167,8 @@ impl Native {
             let address = listener.local_addr()?;
             let token = format!(
                 "{}{}",
-                uuid::Uuid::new_v4().simple(),
-                uuid::Uuid::new_v4().simple()
+                uuid::Uuid::now_v7().simple(),
+                uuid::Uuid::now_v7().simple()
             );
             let expected = format!("Bearer {token}");
             let authorizer: wire::rpc::Authorizer = Arc::new(move |context| {

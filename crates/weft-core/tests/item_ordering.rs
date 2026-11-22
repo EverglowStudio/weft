@@ -102,7 +102,7 @@ async fn close_client(client: &Client) -> bool {
 fn space() -> ItemSpaceKey {
     ItemSpaceKey {
         app_id: "trove".into(),
-        workspace_id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
     }
 }
 

@@ -4,7 +4,7 @@ use weft_storage::{Store, items::*};
 fn key() -> ItemSpaceKey {
     ItemSpaceKey {
         app_id: "p10-shards".into(),
-        workspace_id: uuid::Uuid::new_v4().to_string(),
+        workspace_id: uuid::Uuid::now_v7().to_string(),
     }
 }
 fn create(n: &str) -> ItemMutation {
@@ -261,7 +261,7 @@ async fn fragments_bind_space_and_created_identity_mapping() {
     let mut changed = m.clone();
     changed
         .created_items
-        .insert("p".into(), uuid::Uuid::new_v4().to_string());
+        .insert("p".into(), uuid::Uuid::now_v7().to_string());
     b.item_receive_manifest(&key, &changed).await.unwrap();
     let part = &m.parts[0];
     let chunk = a
@@ -351,6 +351,34 @@ async fn historical_shards_and_initial_parent_buckets_preserve_batch_atomicity()
         .await
         .unwrap();
     let sibling_manifest = manifest(&store, &key, &siblings).await;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    for id in seed
+        .created_items
+        .values()
+        .chain(siblings.created_edges.values())
+        .chain(seed_manifest.parts.iter().map(|part| &part.doc_id))
+        .chain(sibling_manifest.parts.iter().map(|part| &part.doc_id))
+    {
+        let parsed = uuid::Uuid::parse_str(id).unwrap();
+        assert_eq!(parsed.get_version(), Some(uuid::Version::SortRand));
+        let (secs, nanos) = parsed.get_timestamp().unwrap().to_unix();
+        let ts_ms = secs * 1_000 + u64::from(nanos) / 1_000_000;
+        assert!(
+            now_ms.abs_diff(ts_ms) <= 60_000,
+            "UUIDv7 timestamp corrupted for {id}: ts_ms={ts_ms} now_ms={now_ms}"
+        );
+    }
+    for part in &sibling_manifest.parts {
+        let parsed = uuid::Uuid::parse_str(&part.doc_id).unwrap();
+        assert!(
+            parsed.as_bytes()[15] < 32,
+            "Entries shard bucket must occupy bytes[15] in 0..32: {}",
+            part.doc_id
+        );
+    }
     let mut sibling_shards: BTreeSet<_> = sibling_manifest
         .parts
         .iter()
@@ -857,4 +885,34 @@ async fn abrupt_exit_discards_uncommitted_shards_and_rebuilds_the_committed_vers
         page
     );
     reopened.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn alternating_creates_and_links_reuse_in_transaction_bucket_shard() {
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    let key = key();
+    let mut operations = vec![create("root")];
+    for index in 0..130 {
+        let name = format!("child-{index}");
+        operations.push(create(&name));
+        operations.push(link(&name, "root", &name));
+    }
+    let result = store
+        .item_mutate(&key, "alternating-batch", None, &operations)
+        .await
+        .unwrap();
+    let batch = manifest(&store, &key, &result).await;
+    let entry_shards: Vec<_> = batch
+        .parts
+        .iter()
+        .filter(|part| part.kind == ItemShardKind::Entries)
+        .collect();
+    assert_eq!(entry_shards.len(), 1);
+    let shard_id = uuid::Uuid::parse_str(&entry_shards[0].doc_id).unwrap();
+    assert_eq!(shard_id.get_version(), Some(uuid::Version::SortRand));
+    assert!(
+        shard_id.as_bytes()[15] < 32,
+        "Entries shard bucket must occupy bytes[15] in 0..32: {shard_id}"
+    );
+    assert_eq!(store.item_rebuild(&key).await.unwrap(), result.state);
 }

@@ -34,6 +34,20 @@ pub mod task;
 pub mod transport;
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
 compile_error!("weft requires non-atomics single-realm WASM");
+
+#[cfg(not(target_arch = "wasm32"))]
+fn random_secret_hex() -> Result<String, getrandom::Error> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut bytes = [0_u8; 32];
+    getrandom::getrandom(&mut bytes)?;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[usize::from(byte >> 4)] as char);
+        out.push(HEX[usize::from(byte & 0x0f)] as char);
+    }
+    Ok(out)
+}
+
 pub fn sleep(duration: std::time::Duration) -> futures::future::BoxFuture<'static, ()> {
     #[cfg(not(target_arch = "wasm32"))]
     {

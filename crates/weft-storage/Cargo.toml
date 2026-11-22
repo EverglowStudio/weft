@@ -29,7 +29,8 @@ serde.workspace = true
 serde_json = { version = "1", features = ["float_roundtrip"] }
 # The derive API must match both native and sync runtimes in consumer workspaces.
 sea-orm-macros = { version = "=2.0.2", default-features = false }
-uuid = { version = "1", features = ["v4", "v7", "js"] }
+uuid = { version = "1", features = ["v7", "js"] }
+getrandom = { version = "0.2", features = ["js"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # Keep the raw handle's SQLite ABI aligned with SQLx when updating either dependency.

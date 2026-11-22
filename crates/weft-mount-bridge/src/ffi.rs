@@ -253,7 +253,7 @@ fn task_error() -> MountError {
     )
 }
 fn uuid() -> String {
-    uuid::Uuid::new_v4().to_string()
+    uuid::Uuid::now_v7().to_string()
 }
 
 struct Work {

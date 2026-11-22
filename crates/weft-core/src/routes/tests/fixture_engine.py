@@ -11,6 +11,15 @@ import threading
 import time
 import uuid
 
+
+def uuidv7() -> str:
+    unix_ms = time.time_ns() // 1_000_000
+    raw = bytearray(unix_ms.to_bytes(6, "big") + os.urandom(10))
+    raw[6] = (raw[6] & 0x0F) | 0x70
+    raw[8] = (raw[8] & 0x3F) | 0x80
+    return str(uuid.UUID(bytes=bytes(raw)))
+
+
 directory = pathlib.Path(sys.argv[sys.argv.index("-d") + 1])
 config = json.loads((directory / "config.yaml").read_text())
 mode_file = directory / "fixture-mode"
@@ -74,7 +83,7 @@ def client(sock, listener):
             (directory / "handshake-started").write_text("pending")
             while not (directory / "finish-handshake").exists():
                 time.sleep(0.01)
-        identity = str(uuid.uuid4())
+        identity = uuidv7()
         with lock:
             connections[identity] = (sock, listener)
         sock.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x01")
