@@ -1,4 +1,6 @@
 #![cfg(unix)]
+#[path = "process_contract/catalog.rs"]
+mod catalog;
 #[path = "process_contract/context_preparation.rs"]
 mod context_preparation;
 #[path = "support/events.rs"]
@@ -206,6 +208,7 @@ async fn dropped_completion_observers_still_join_notification_after_commit() {
 async fn partial_publication_and_notification_errors_survive_repeated_close() {
     use std::sync::{Arc, atomic::Ordering};
     let mut h = Harness::open("partial-failure", WAIT, SIZE * 4).await;
+    let failure_gate = tokio::net::UnixListener::bind(h.marker.with_extension("failure")).unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
     install_completion(
@@ -229,6 +232,27 @@ async fn partial_publication_and_notification_errors_survive_repeated_close() {
         .await
         .unwrap();
     let progress = run.progress();
+    let mut updates = run.progress();
+    tokio::time::timeout(WAIT, async {
+        use tokio::io::AsyncWriteExt;
+        let (mut socket, _) = failure_gate.accept().await.unwrap();
+        while h
+            .runtime
+            .jobs()
+            .query(&request.key)
+            .await
+            .unwrap()
+            .into_full()
+            .unwrap()
+            .published_files
+            == 0
+        {
+            updates.message().await.unwrap();
+        }
+        socket.write_u8(1).await.unwrap();
+    })
+    .await
+    .unwrap();
     let failure = tokio::time::timeout(WAIT, run.wait())
         .await
         .unwrap()
@@ -1131,10 +1155,95 @@ async fn authentication_and_staging_capacity_are_queryable_without_context() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_blocked_provider_leaves_global_slots_for_other_providers() {
+    use std::sync::Arc;
+    use tokio::sync::Semaphore;
+    use weft_ingest::ContextPreparation;
+    let h = Harness::open("normal", WAIT, SIZE * 10).await;
+    let healthy = register(&h.host, "second-provider", &h.root.path().join("healthy")).await;
+    let entered = Arc::new(Semaphore::new(0));
+    let prepare: ContextPreparation = {
+        let entered = entered.clone();
+        Arc::new(move |_, stop| {
+            let entered = entered.clone();
+            Box::pin(async move {
+                entered.add_permits(1);
+                stop.cancelled().await;
+                Err(weft_core::ConnectError::canceled("stopped"))
+            })
+        })
+    };
+    let mut keys = Vec::new();
+    for _ in 0..weft_plugin_sdk::HOST_SLOTS {
+        let request = h.request("a").await;
+        h.runtime.submit(request.clone()).await.unwrap();
+        h.runtime
+            .start_with_context(&request.key, h.plugin.clone(), prepare.clone())
+            .await
+            .unwrap();
+        keys.push(request.key);
+    }
+    tokio::time::timeout(WAIT, entered.acquire_many(2))
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    let mut b = h.request("a").await;
+    b.plugin_id.clone_from(&healthy.manifest().plugin_id);
+    h.runtime.submit(b.clone()).await.unwrap();
+    let started = std::time::Instant::now();
+    let run = h.runtime.start(&b.key, healthy, Vec::new()).await.unwrap();
+    let mut progress = run.progress();
+    let admitted = tokio::time::timeout(Duration::from_secs(1), async {
+        while let Some(sample) = progress.message().await {
+            if sample.attempt.is_some() {
+                return true;
+            }
+        }
+        false
+    })
+    .await;
+    let admission_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let mut running = 0;
+    for key in &keys {
+        running +=
+            usize::from(h.runtime.jobs().query(key).await.unwrap().state() == JobState::Running);
+    }
+    eprintln!("PROVIDER_ADMISSION healthy_ms={admission_ms:.3} blocked_running={running}");
+    // Withdraw queued attempts first so released permits cannot start another one.
+    for key in keys.iter().rev() {
+        let before = h
+            .runtime
+            .jobs()
+            .query(key)
+            .await
+            .unwrap()
+            .into_full()
+            .unwrap()
+            .attempt;
+        let cancelled = h
+            .runtime
+            .cancel_and_wait(key)
+            .await
+            .unwrap()
+            .into_full()
+            .unwrap();
+        assert_eq!(
+            (cancelled.state, cancelled.attempt),
+            (JobState::Cancelled, before)
+        );
+    }
+    run.wait().await.unwrap();
+    h.close(false).await;
+    assert_eq!(admitted.ok(), Some(true));
+    assert_eq!(running, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runtime_bounds_active_and_waiting_jobs_and_close_drains_abandoned_handles() {
     let h = Harness::open("stall", WAIT, SIZE * 10).await;
     let mut running = Vec::new();
-    for _ in 0..weft_plugin_sdk::HOST_SLOTS {
+    for _ in 0..weft_plugin_sdk::PLUGIN_SLOTS {
         let request = h.request("a").await;
         h.runtime
             .submit(request.clone())
@@ -1150,29 +1259,14 @@ async fn runtime_bounds_active_and_waiting_jobs_and_close_drains_abandoned_handl
         );
         running.push(request.key);
     }
-    tokio::time::timeout(WAIT, async {
-        loop {
-            let mut all_running = true;
-            for key in &running {
-                all_running &= h
-                    .runtime
-                    .jobs()
-                    .query(key)
-                    .await
-                    .unwrap()
-                    .into_full()
-                    .unwrap()
-                    .state
-                    == JobState::Running;
-            }
-            if all_running {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+    for key in &running {
+        let mut progress = h.runtime.watch_progress(key).unwrap();
+        tokio::time::timeout(WAIT, async {
+            while progress.message().await.unwrap().attempt.is_none() {}
+        })
+        .await
+        .unwrap();
+    }
     let mut queued = Vec::new();
     for _ in 0..weft_plugin_sdk::MAX_QUEUED {
         let request = h.request("a").await;
@@ -1251,7 +1345,19 @@ fn ingest_worker_child() {
                 weft_core::files::FileStore::open(root.join("cas")).unwrap(),
             ));
             let host = weft_plugin_host::Host::new();
-            let plugin = register(&host, "stall", &root.join("events")).await;
+            let plugin = match std::env::var_os("INGEST_CATALOG_SOCKET") {
+                Some(socket) => host
+                    .register(weft_plugin_host::Registration {
+                        plugin_id: "fixture".into(),
+                        artifact: "fixture-v1".into(),
+                        endpoint: weft_plugin_host::Endpoint::DevelopmentSocket(socket.into()),
+                        startup_timeout: WAIT,
+                        shutdown_timeout: WAIT,
+                    })
+                    .await
+                    .unwrap(),
+                None => register(&host, "crash-frontier", &root.join("events")).await,
+            };
             let runtime = IngestRuntime::open(
                 store.clone(),
                 files,
@@ -1272,8 +1378,8 @@ fn ingest_worker_child() {
                 publication_scope: "test-scope".into(),
                 expected_root: None,
                 target_node: store.identity().await.unwrap(),
-                plugin_id: "ingest-fixture".into(),
-                artifact: "v1".into(),
+                plugin_id: plugin.manifest().plugin_id.clone(),
+                artifact: plugin.manifest().artifact.clone(),
                 space: weft_storage::items::ItemSpaceKey {
                     app_id: "aster".into(),
                     workspace_id: "abrupt-stop".into(),

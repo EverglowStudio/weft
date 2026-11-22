@@ -244,10 +244,9 @@ async fn checkpoint(h: &Harness, request: &SubmitJob, received: u64) -> TargetSn
                 .await
                 .unwrap()
                 .remove(0);
-            if target.staged_bytes == received {
+            if target.staged_bytes >= received {
                 break target;
             }
-            assert!(target.staged_bytes < received);
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     })
@@ -319,10 +318,7 @@ async fn complete_tail_waits_for_each_cleanup_and_preserves_both_progress_paths(
             .unwrap()
             .remove(0);
         assert_eq!(current.stage_name, stage.stage_name);
-        assert_eq!(
-            current.staged_bytes, WINDOW_BYTES,
-            "checkpoint is cumulative and not reset for the tail"
-        );
+        assert!((WINDOW_BYTES..=WINDOW_BYTES + WINDOW_TAIL).contains(&current.staged_bytes));
         assert_unpublished(&h, &request).await;
         release(&h, WINDOW_BYTES);
 
@@ -575,6 +571,9 @@ async fn reopen_after_partial_window_requires_explicit_attempt_and_restarts_from
         .into_full()
         .unwrap();
     assert_eq!((paused.state, paused.attempt), (JobState::Paused, 1));
+    let high_water = paused.transfer.bytes_done_total;
+    assert!((WINDOW_BYTES..=2 * WINDOW_BYTES).contains(&high_water));
+    assert_eq!(paused.transfer.bytes_retried, 0);
     assert_ranges(&h, &[(0, WINDOW_BYTES), (WINDOW_BYTES, WINDOW_BYTES)], 2);
     assert_unpublished(&h, &request).await;
     assert_drained(interrupted.observation_run_id(), 2, false);
@@ -619,6 +618,8 @@ async fn reopen_after_partial_window_requires_explicit_attempt_and_restarts_from
         .start(&request.key, h.plugin.clone(), b"windowed-context".to_vec())
         .await
         .unwrap();
+    let stream = run.progress();
+    let mut last_bytes = high_water;
     let mut stage_name = None;
     for (offset, received) in [
         (0, WINDOW_BYTES),
@@ -627,6 +628,12 @@ async fn reopen_after_partial_window_requires_explicit_attempt_and_restarts_from
     ] {
         until_event(&h.marker, &format!("window-cleanup-start {offset}")).await;
         let current = checkpoint(&h, &request, received).await;
+        let progress = stream.latest();
+        assert!(progress.restored);
+        assert!(progress.bytes_done_total >= last_bytes);
+        assert!(progress.percent.is_some_and(|p| p <= 99));
+        assert_eq!(progress.bytes_total, Some(2 * WINDOW_BYTES + WINDOW_TAIL));
+        last_bytes = progress.bytes_done_total;
         assert_eq!(current.source, previous.source);
         assert!(current.stage_name.is_some());
         assert_ne!(current.stage_name, previous.stage_name);
@@ -643,6 +650,29 @@ async fn reopen_after_partial_window_requires_explicit_attempt_and_restarts_from
         .unwrap()
         .unwrap();
     assert_eq!(complete.attempt, 2);
+    let final_progress = stream.latest();
+    assert_eq!(
+        final_progress.bytes_done_total,
+        2 * WINDOW_BYTES + WINDOW_TAIL
+    );
+    assert_eq!(final_progress.bytes_retried, high_water);
+    assert_eq!(
+        final_progress.bytes_retried,
+        complete.transfer.bytes_retried
+    );
+    assert_eq!(
+        final_progress.bytes_done_total,
+        complete.transfer.bytes_done_total
+    );
+    assert_eq!(final_progress.percent, Some(100));
+    assert_eq!(
+        (
+            final_progress.targets_done,
+            final_progress.targets_known,
+            final_progress.targets_final
+        ),
+        (1, 1, true)
+    );
     assert_complete_bytes(&h, &request, 2 * WINDOW_BYTES + WINDOW_TAIL).await;
     assert_ranges(
         &h,

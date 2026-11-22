@@ -14,6 +14,15 @@ struct Fixture {
     mode: String,
     marker: Option<PathBuf>,
     plugin_id: String,
+    records: u64,
+    page_size: u64,
+    page_delay: std::time::Duration,
+    pause_page: Option<(u64, PathBuf)>,
+    file_size: u64,
+    chunk_bytes: usize,
+    frame_gate: Option<PathBuf>,
+    first_read: std::sync::Arc<std::sync::OnceLock<()>>,
+    first_read_socket: Option<PathBuf>,
 }
 struct ReadLifetime {
     fixture: Fixture,
@@ -43,12 +52,12 @@ impl Fixture {
         }
     }
 }
-fn target(index: u64) -> Target {
+fn target(index: u64, size: u64) -> Target {
     Target {
         id: format!("file-{index}"),
         display_name: format!("File {index}"),
         version: "synthetic-v1".into(),
-        size: Some(SIZE),
+        size: Some(size),
         ..Default::default()
     }
 }
@@ -82,16 +91,36 @@ impl Plugin for Fixture {
                     .map_err(|_| ConnectError::invalid_argument("invalid fixture cursor"))?,
             )
         };
-        if start > RECORDS {
+        if start > self.records {
             return Err(ConnectError::invalid_argument(
                 "fixture cursor exceeds catalog",
             ));
         }
-        let end = (start + u64::from(request.page_size)).min(RECORDS);
+        if let Some((cursor, signal)) = &self.pause_page
+            && *cursor == start
+        {
+            tokio::net::UnixDatagram::unbound()
+                .map_err(|_| ConnectError::internal("fixture could not open page signal"))?
+                .send_to(&start.to_le_bytes(), signal)
+                .await
+                .map_err(|_| ConnectError::internal("fixture could not signal paused page"))?;
+            call.cancelled.cancelled().await;
+            return Err(ConnectError::canceled("paused discovery cancelled"));
+        }
+        if !self.page_delay.is_zero() {
+            tokio::select! {
+                _ = call.cancelled.cancelled() => return Err(ConnectError::canceled("discovery cancelled")),
+                _ = tokio::time::sleep(self.page_delay) => {}
+            }
+        }
+        let end = (start + u64::from(request.page_size).min(self.page_size)).min(self.records);
+        self.mark(&format!("page:{start}:{end}"));
         Ok(DiscoverResponse {
             invocation: Some(call.invocation).into(),
-            targets: (start..end).map(target).collect(),
-            next_cursor: if end < RECORDS {
+            targets: (start..end)
+                .map(|index| target(index, self.file_size))
+                .collect(),
+            next_cursor: if end < self.records {
                 end.to_le_bytes().to_vec()
             } else {
                 Vec::new()
@@ -123,15 +152,29 @@ impl Plugin for Fixture {
             self.mark("progress-resolve");
             std::future::pending::<()>().await;
         }
+        if request.target == "root" {
+            return Ok(ResolveResponse {
+                invocation: Some(call.invocation).into(),
+                target: Some(Target {
+                    id: "root".into(),
+                    display_name: "Fixture catalog".into(),
+                    directory: true,
+                    version: "synthetic-v1".into(),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            });
+        }
         let index = request
             .target
             .strip_prefix("file-")
             .and_then(|value| value.parse::<u64>().ok())
-            .filter(|value| *value < RECORDS)
+            .filter(|value| *value < self.records)
             .ok_or_else(|| ConnectError::not_found("fixture target not found"))?;
         Ok(ResolveResponse {
             invocation: Some(call.invocation).into(),
-            target: Some(target(index)).into(),
+            target: Some(target(index, self.file_size)).into(),
             ..Default::default()
         })
     }
@@ -146,6 +189,13 @@ impl Plugin for Fixture {
     }
     async fn read(&self, call: Call, request: ReadRequest) -> Result<PluginStream, ConnectError> {
         self.mark("read");
+        if let Some(socket) = &self.first_read_socket
+            && self.first_read.set(()).is_ok()
+        {
+            std::os::unix::net::UnixDatagram::unbound()
+                .and_then(|signal| signal.send_to(b"read", socket))
+                .map_err(|_| ConnectError::internal("fixture could not signal first Read"))?;
+        }
         if self.mode == "progress-read-future" {
             let stage = call.progress.begin(
                 ProgressPhase::Probe,
@@ -164,7 +214,7 @@ impl Plugin for Fixture {
             call.progress.begin(
                 ProgressPhase::SourceDownload,
                 ProgressUnit::Bytes,
-                request.length.or(Some(SIZE - request.offset)),
+                request.length.or(Some(self.file_size - request.offset)),
                 ProgressTotalKind::Exact,
             )?;
         }
@@ -174,8 +224,12 @@ impl Plugin for Fixture {
         let fixture = self.clone();
         let stream: PluginStream = Box::pin(async_stream::try_stream! {
             let _lifetime = ReadLifetime { fixture: fixture.clone(), cancelled: call.cancelled.clone() };
+            let mut gate = match &fixture.frame_gate {
+                Some(path) => Some(tokio::net::UnixStream::connect(path).await.map_err(|_| ConnectError::internal("fixture frame gate unavailable"))?),
+                None => None,
+            };
             let mut offset = request.offset;
-            let end = request.length.map(|length| offset + length).unwrap_or(SIZE);
+            let end = request.length.map(|length| offset + length).unwrap_or(fixture.file_size);
             let mut sequence = 1;
             while offset < end {
                 if fixture.mode == "truncated" && sequence == 2 { return; }
@@ -185,12 +239,17 @@ impl Plugin for Fixture {
                 let size = match fixture.mode.as_str() {
                     "oversize" => MAX_CHUNK_BYTES + 1,
                     "huge" => MAX_CONTROL_BYTES + 1,
-                    _ => (end - offset).min(MAX_CHUNK_BYTES as u64) as usize,
+                    _ => (end - offset).min(fixture.chunk_bytes as u64) as usize,
                 };
                 let data = (offset..offset + size as u64).map(|value| (value % 251) as u8).collect();
                 let mut invocation = call.invocation.clone();
                 if fixture.mode == "stale" { invocation.attempt += 1; }
                 fixture.mark(&format!("frame:{sequence}"));
+                if let Some(gate) = &mut gate {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    gate.write_u64(offset + size as u64).await.map_err(|_| ConnectError::internal("fixture frame notification failed"))?;
+                    gate.read_u8().await.map_err(|_| ConnectError::internal("fixture frame release failed"))?;
+                }
                 if fixture.mode == "progress-reporter" {
                     call.progress.report(Progress { completed: offset + size as u64 - request.offset, ..call.progress.latest().expect("started stage") })?;
                 }
@@ -206,6 +265,18 @@ impl Plugin for Fixture {
     }
 }
 
+fn setting(name: &str, default: u64, max: u64) -> std::io::Result<u64> {
+    match std::env::var(name) {
+        Ok(value) => value
+            .parse::<u64>()
+            .ok()
+            .filter(|value| *value <= max)
+            .ok_or_else(|| std::io::Error::other(format!("invalid fixture value for {name}"))),
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(error) => Err(std::io::Error::other(error)),
+    }
+}
+
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::var("WEFT_PLUGIN_PROTOCOL_VERSION")?.parse::<u32>()? != PROTOCOL_VERSION {
@@ -217,7 +288,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         mode: std::env::var("WEFT_FIXTURE_MODE").unwrap_or_default(),
         marker: std::env::var_os("WEFT_FIXTURE_MARKER").map(PathBuf::from),
         plugin_id: std::env::var("WEFT_FIXTURE_ID").unwrap_or_else(|_| "fixture".into()),
+        records: setting("WEFT_FIXTURE_RECORDS", RECORDS, 1_000_000)?,
+        page_size: setting(
+            "WEFT_FIXTURE_PAGE_SIZE",
+            MAX_PAGE_RECORDS as u64,
+            MAX_PAGE_RECORDS as u64,
+        )?,
+        page_delay: std::time::Duration::from_millis(setting(
+            "WEFT_FIXTURE_PAGE_DELAY_MS",
+            0,
+            60_000,
+        )?),
+        pause_page: match std::env::var_os("WEFT_FIXTURE_PAUSE_SOCKET") {
+            Some(signal) => Some((
+                std::env::var("WEFT_FIXTURE_PAUSE_CURSOR")?.parse()?,
+                signal.into(),
+            )),
+            None => None,
+        },
+        file_size: setting("WEFT_FIXTURE_FILE_BYTES", SIZE, 1 << 40)?,
+        chunk_bytes: setting(
+            "WEFT_FIXTURE_CHUNK_BYTES",
+            MAX_CHUNK_BYTES as u64,
+            MAX_CHUNK_BYTES as u64,
+        )? as usize,
+        frame_gate: std::env::var_os("WEFT_FIXTURE_FRAME_GATE").map(PathBuf::from),
+        first_read: Default::default(),
+        first_read_socket: std::env::var_os("WEFT_FIXTURE_FIRST_READ_SOCKET").map(PathBuf::from),
     };
+    if fixture.page_size == 0 || fixture.chunk_bytes == 0 {
+        return Err(std::io::Error::other("fixture page and chunk size must be positive").into());
+    }
     fixture.mark(&format!("pid:{}", std::process::id()));
     fixture.mark(&format!("socket:{}", socket.display()));
     if fixture.mode == "startup-stall" {

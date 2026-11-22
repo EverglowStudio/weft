@@ -72,17 +72,34 @@ impl JobStore {
             .collect()
     }
 
-    /// Indexed work queries load one bounded record, never the whole catalog.
-    pub async fn next_target(&self, key: &JobKey) -> JobResult<Option<TargetSnapshot>> {
-        let pending = E::find()
+    /// Replay unfinished files at startup in bounded keyset pages. Discovery runs
+    /// after this scan and enqueues only the files its transactions insert.
+    pub async fn pending_files(
+        &self,
+        key: &JobKey,
+        after: &str,
+        limit: u32,
+    ) -> JobResult<Vec<TargetSnapshot>> {
+        key.validate()?;
+        if limit == 0 || limit > MAX_PAGE || after.len() > 64 {
+            return Err(JobError::Invalid("invalid target page"));
+        }
+        E::find()
             .filter(target_key(key))
             .filter(C::ItemId.is_null())
+            .filter(C::Directory.eq(false))
+            .filter(C::TargetKey.gt(after))
             .order_by_asc(C::TargetKey)
-            .one(&self.connection)
-            .await?;
-        if let Some(row) = pending {
-            return Ok(Some(super::records::target(row)?));
-        }
+            .limit(u64::from(limit))
+            .all(&self.connection)
+            .await?
+            .into_iter()
+            .map(super::records::target)
+            .collect()
+    }
+
+    pub async fn next_directory(&self, key: &JobKey) -> JobResult<Option<TargetSnapshot>> {
+        key.validate()?;
         E::find()
             .filter(target_key(key))
             .filter(C::Directory.eq(true))
@@ -108,7 +125,10 @@ impl JobStore {
                 root.id != source.id
                     || root.version != source.version
                     || root.directory != source.directory
-                    || root.size != source.size
+                    || root
+                        .size
+                        .zip(source.size)
+                        .is_some_and(|(pinned, announced)| pinned != announced)
             }) {
                 return Err(JobError::SourceChanged);
             }
@@ -126,7 +146,7 @@ impl JobStore {
             {
                 return Err(JobError::SourceChanged);
             }
-            let target = insert(
+            let (target, inserted) = insert(
                 &tx,
                 &request.key,
                 &source,
@@ -139,7 +159,12 @@ impl JobStore {
                 .filter(job_key(&request.key))
                 .exec(&tx)
                 .await?;
-            changed(&tx, &request.key).await?;
+            let additions = if inserted {
+                std::slice::from_ref(&target)
+            } else {
+                &[]
+            };
+            count_discoveries(&tx, &request.key, additions, 0, false).await?;
             Ok(target)
         }
         .await;
@@ -155,7 +180,7 @@ impl JobStore {
         cursor: &[u8],
         next: Vec<u8>,
         sources: &[SourceTarget],
-    ) -> JobResult<()> {
+    ) -> JobResult<Vec<TargetSnapshot>> {
         if sources.len() > MAX_PAGE as usize
             || next.len() > MAX_CONTROL_BYTES
             || (!next.is_empty() && next == cursor)
@@ -177,8 +202,14 @@ impl JobStore {
                 return Err(JobError::Conflict);
             }
             let parent_id = parent.item_id.ok_or(JobError::Schema)?;
+            let mut discovered = Vec::with_capacity(sources.len());
+            let mut new_placements = 0;
             for source in sources {
-                let child = insert(&tx, key, source, Some(&parent_id), &source.name).await?;
+                let (child, inserted) =
+                    insert(&tx, key, source, Some(&parent_id), &source.name).await?;
+                if inserted {
+                    discovered.push(child.clone());
+                }
                 if child.parent_item_id.as_ref() == Some(&parent_id) {
                     if child.name != source.name {
                         return Err(JobError::SourceChanged);
@@ -207,20 +238,7 @@ impl JobStore {
                 )
                 .exec_without_returning(&tx)
                 .await?;
-                if inserted != 0 {
-                    let counted = job::Entity::update_many()
-                        .col_expr(
-                            job::Column::Placements,
-                            Expr::col(job::Column::Placements).add(1),
-                        )
-                        .filter(job_key(key))
-                        .filter(job::Column::Placements.lt(MAX_TARGETS as i64))
-                        .exec(&tx)
-                        .await?;
-                    if counted.rows_affected != 1 {
-                        return Err(JobError::Capacity);
-                    }
-                }
+                new_placements += inserted;
                 let row = placement::Entity::find_by_id((
                     key.namespace.clone(),
                     key.command_id.clone(),
@@ -234,14 +252,16 @@ impl JobStore {
                     return Err(JobError::SourceChanged);
                 }
             }
+            let finished = next.is_empty();
             E::update_many()
-                .col_expr(C::Enumerated, Expr::val(next.is_empty()))
+                .col_expr(C::Enumerated, Expr::val(finished))
                 .col_expr(C::Cursor, Expr::val(next))
                 .filter(target_key(key))
                 .filter(C::TargetKey.eq(directory))
                 .exec(&tx)
                 .await?;
-            changed(&tx, key).await
+            count_discoveries(&tx, key, &discovered, new_placements, finished).await?;
+            Ok(discovered)
         }
         .await;
         finish(tx, result).await
@@ -256,8 +276,8 @@ impl JobStore {
         source: SourceTarget,
     ) -> JobResult<TargetSnapshot> {
         source.validate()?;
-        if !source.directory && (source.version.is_empty() || source.size.is_none()) {
-            return Err(JobError::Invalid("resolved file requires version and size"));
+        if !source.directory && source.version.is_empty() {
+            return Err(JobError::Invalid("resolved file requires a version"));
         }
         if let Some(observed) = source.size
             && observed > claim.snapshot.request.max_file_bytes
@@ -267,7 +287,7 @@ impl JobStore {
                 limit: claim.snapshot.request.max_file_bytes,
             });
         }
-        let tx = self.begin().await?;
+        let tx = super::store::begin_metadata(&self.connection).await?;
         let result = async {
             self.guard_in_transaction(&tx, claim).await?;
             let job = &claim.snapshot.request.key;
@@ -279,6 +299,24 @@ impl JobStore {
                 .filter(C::TargetKey.eq(key))
                 .exec(&tx)
                 .await?;
+            if !source.directory
+                && previous.source.size.is_none()
+                && let Some(size) = source.size
+            {
+                use job::Column as J;
+                let size = size as i64;
+                let updated = job::Entity::update_many()
+                    .col_expr(J::FilesWithoutSize, Expr::col(J::FilesWithoutSize).sub(1))
+                    .col_expr(J::KnownBytes, Expr::col(J::KnownBytes).add(size))
+                    .filter(job_key(job))
+                    .filter(J::FilesWithoutSize.gt(0))
+                    .filter(J::KnownBytes.lte(i64::MAX - size))
+                    .exec(&tx)
+                    .await?;
+                if updated.rows_affected != 1 {
+                    return Err(JobError::Capacity);
+                }
+            }
             changed(&tx, job).await?;
             read(&tx, job, key).await
         }
@@ -297,7 +335,7 @@ impl JobStore {
         {
             return Err(JobError::Invalid("invalid staging file name"));
         }
-        let tx = self.begin().await?;
+        let tx = super::store::begin_metadata(&self.connection).await?;
         let result = async {
             self.guard_in_transaction(&tx, claim).await?;
             let changed_row = E::update_many()
@@ -326,26 +364,79 @@ impl JobStore {
         stage: &str,
         bytes: u64,
     ) -> JobResult<()> {
-        if bytes > claim.snapshot.request.max_file_bytes {
+        self.progress_batch(
+            claim,
+            &[TransferCheckpoint {
+                target: key.into(),
+                stage: stage.into(),
+                bytes,
+            }],
+        )
+        .await
+    }
+
+    /// Settle the latest byte positions for several targets under one job lock and commit.
+    pub async fn progress_batch(
+        &self,
+        claim: &JobClaim,
+        updates: &[TransferCheckpoint],
+    ) -> JobResult<()> {
+        if updates.is_empty()
+            || updates.len() > MAX_PAGE as usize
+            || updates
+                .iter()
+                .any(|update| update.bytes > claim.snapshot.request.max_file_bytes)
+        {
             return Err(JobError::Capacity);
         }
-        let tx = self.begin().await?;
+        let tx = super::store::begin_metadata(&self.connection).await?;
         let result = async {
             self.guard_in_transaction(&tx, claim).await?;
-            let changed_row = E::update_many()
-                .col_expr(C::StagedBytes, Expr::val(bytes as i64))
-                .filter(target_key(&claim.snapshot.request.key))
-                .filter(C::TargetKey.eq(key))
-                .filter(C::StageName.eq(stage))
-                .filter(C::StagedBytes.lte(bytes as i64))
-                .filter(C::Intent.is_null())
-                .filter(C::ItemId.is_null())
+            let job = &claim.snapshot.request.key;
+            let mut fresh = 0_i64;
+            let mut retried = 0_i64;
+            for update in updates {
+                let bytes = update.bytes;
+                let previous = read(&tx, job, &update.target).await?;
+                if bytes < previous.staged_bytes {
+                    return Err(JobError::Conflict);
+                }
+                let new = bytes.saturating_sub(previous.high_water_bytes) as i64;
+                fresh = fresh.checked_add(new).ok_or(JobError::Capacity)?;
+                retried = retried
+                    .checked_add((bytes - previous.staged_bytes) as i64 - new)
+                    .ok_or(JobError::Capacity)?;
+                let changed = E::update_many()
+                    .col_expr(
+                        C::HighWaterBytes,
+                        Expr::val(std::cmp::max(bytes, previous.high_water_bytes) as i64),
+                    )
+                    .col_expr(C::StagedBytes, Expr::val(bytes as i64))
+                    .filter(target_key(job))
+                    .filter(C::TargetKey.eq(&update.target))
+                    .filter(C::StageName.eq(&update.stage))
+                    .filter(C::Intent.is_null())
+                    .filter(C::ItemId.is_null())
+                    .exec(&tx)
+                    .await?;
+                if changed.rows_affected != 1 {
+                    return Err(JobError::Conflict);
+                }
+            }
+            use job::Column as J;
+            let updated = job::Entity::update_many()
+                .col_expr(J::BytesDoneTotal, Expr::col(J::BytesDoneTotal).add(fresh))
+                .col_expr(J::BytesRetried, Expr::col(J::BytesRetried).add(retried))
+                .col_expr(J::Revision, Expr::col(J::Revision).add(1))
+                .filter(job_key(job))
+                .filter(J::BytesDoneTotal.lte(i64::MAX - fresh))
+                .filter(J::BytesRetried.lte(i64::MAX - retried))
                 .exec(&tx)
                 .await?;
-            if changed_row.rows_affected != 1 {
-                return Err(JobError::Conflict);
+            if updated.rows_affected != 1 {
+                return Err(JobError::Capacity);
             }
-            changed(&tx, &claim.snapshot.request.key).await
+            Ok(())
         }
         .await;
         finish(tx, result).await
@@ -479,7 +570,7 @@ async fn insert(
     source: &SourceTarget,
     parent: Option<&str>,
     name: &str,
-) -> JobResult<TargetSnapshot> {
+) -> JobResult<(TargetSnapshot, bool)> {
     validate_name(name)?;
     let id = source.key();
     let inserted = E::insert(target::ActiveModel {
@@ -496,6 +587,7 @@ async fn insert(
         edge_id: Set(None),
         stage_name: Set(None),
         staged_bytes: Set(0),
+        high_water_bytes: Set(0),
         intent: Set(None),
         file_hash: Set(None),
         publication: Set(None),
@@ -510,20 +602,63 @@ async fn insert(
     )
     .exec_without_returning(tx)
     .await?;
-    if inserted != 0 {
-        let count = job::Entity::update_many()
-            .col_expr(job::Column::Targets, Expr::col(job::Column::Targets).add(1))
-            .filter(job_key(key))
-            .filter(job::Column::Targets.lt(MAX_TARGETS as i64))
-            .exec(tx)
-            .await?;
-        if count.rows_affected != 1 {
-            return Err(JobError::Capacity);
-        }
-    }
     let value = read(tx, key, &id).await?;
     same_source(&value.source, source)?;
-    Ok(value)
+    Ok((value, inserted != 0))
+}
+
+async fn count_discoveries(
+    tx: &DatabaseTransaction,
+    key: &JobKey,
+    entries: &[TargetSnapshot],
+    placements: u64,
+    finished_directory: bool,
+) -> JobResult<()> {
+    use job::Column as J;
+    let targets = entries.len() as i64;
+    let files = entries.iter().filter(|target| !target.source.directory);
+    let mut known_bytes = 0_i64;
+    let mut files_known = 0_i64;
+    let mut unknown_sizes = 0_i64;
+    for file in files {
+        files_known += 1;
+        match file.source.size {
+            Some(size) => {
+                known_bytes = known_bytes
+                    .checked_add(size as i64)
+                    .ok_or(JobError::Capacity)?
+            }
+            None => unknown_sizes += 1,
+        }
+    }
+    let directories = targets - files_known - i64::from(finished_directory);
+    let updated = job::Entity::update_many()
+        .col_expr(J::Targets, Expr::col(J::Targets).add(targets))
+        .col_expr(
+            J::Placements,
+            Expr::col(J::Placements).add(placements as i64),
+        )
+        .col_expr(J::KnownBytes, Expr::col(J::KnownBytes).add(known_bytes))
+        .col_expr(J::FilesKnown, Expr::col(J::FilesKnown).add(files_known))
+        .col_expr(
+            J::FilesWithoutSize,
+            Expr::col(J::FilesWithoutSize).add(unknown_sizes),
+        )
+        .col_expr(
+            J::DirectoriesPending,
+            Expr::col(J::DirectoriesPending).add(directories),
+        )
+        .col_expr(J::Revision, Expr::col(J::Revision).add(1))
+        .filter(job_key(key))
+        .filter(J::Targets.lte(MAX_TARGETS as i64 - targets))
+        .filter(J::Placements.lte((MAX_TARGETS - placements) as i64))
+        .filter(J::KnownBytes.lte(i64::MAX - known_bytes))
+        .exec(tx)
+        .await?;
+    if updated.rows_affected != 1 {
+        return Err(JobError::Capacity);
+    }
+    Ok(())
 }
 
 fn same_source(previous: &SourceTarget, next: &SourceTarget) -> JobResult<()> {

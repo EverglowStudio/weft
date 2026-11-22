@@ -58,6 +58,28 @@ async fn assert_unresolved(h: &Harness, request: &SubmitJob) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_directory_targets_use_the_same_prepared_job_identity() {
+    let h = Harness::open("bound-context", WAIT, SIZE * 4).await;
+    let request = h.request("root").await;
+    h.runtime.submit(request.clone()).await.unwrap();
+    let prepare: ContextPreparation = Arc::new(|attempt, _| {
+        Box::pin(async move {
+            let invocation = attempt.invocation();
+            Ok(format!("{}:{}", invocation.request_id, invocation.attempt).into_bytes())
+        })
+    });
+    let run = h
+        .runtime
+        .start_with_context(&request.key, h.plugin.clone(), prepare)
+        .await
+        .unwrap();
+    let result = run.wait().await.unwrap();
+    assert_eq!(result.published_files, 2);
+    assert_eq!(run.progress().latest().bytes_done_total, 2 * SIZE);
+    h.close(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reopened_claim_prepares_exact_route_attempt_keeps_heartbeat_and_skips_completed() {
     let mut h = Harness::open("bound-context", WAIT, SIZE * 4).await;
     let request = h.request("a").await;

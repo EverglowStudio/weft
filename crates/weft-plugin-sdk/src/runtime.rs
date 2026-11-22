@@ -101,6 +101,7 @@ struct Credit {
     consumed: u64,
 }
 struct Active {
+    operation: Option<String>,
     cancelled: CancellationToken,
     finished: CancellationToken,
     credit: Mutex<Credit>,
@@ -140,7 +141,7 @@ impl State {
     fn close(&self) {
         let mut calls = self.calls.lock().expect("plugin calls lock");
         self.stop.cancel();
-        retire(&mut calls.active, |_| true);
+        retire(&mut calls.active, |_, _| true);
         // Admission creates its tracker token under this same lock. Waiting
         // cannot miss a started call whose provider has not dropped yet.
         self.tracker.close();
@@ -386,9 +387,10 @@ impl<P: Plugin> PluginService for Server<P> {
     }
     async fn open(
         &self,
-        _: RequestContext,
+        context: RequestContext,
         request: ServiceRequest<'_, Invocation>,
     ) -> ServiceResult<Invocation> {
+        let operation = operation(&context)?;
         let mut invocation = request.to_owned_message();
         check_invocation(&invocation)?;
         if invocation.instance_id != self.state.instance_id {
@@ -407,9 +409,12 @@ impl<P: Plugin> PluginService for Server<P> {
                     return Err(ConnectError::unavailable("plugin is closing"));
                 }
                 let active = &mut calls.active;
-                let duplicate = active
-                    .keys()
-                    .any(|key| key.0 == invocation.request_id && key.1 >= invocation.attempt);
+                let duplicate = active.iter().any(|(key, active)| {
+                    key.0 == invocation.request_id
+                        && (key.1 > invocation.attempt
+                            || (key.1 == invocation.attempt
+                                && active.operation.as_deref() == operation))
+                });
                 let pending = if duplicate {
                     // A duplicate must not revoke a live call. Once that call
                     // is retiring, wait for real cleanup before the refusal.
@@ -425,7 +430,9 @@ impl<P: Plugin> PluginService for Server<P> {
                     }
                     pending
                 } else {
-                    retire(active, |key| key.0 == invocation.request_id)
+                    retire(active, |key, _| {
+                        key.0 == invocation.request_id && key.1 < invocation.attempt
+                    })
                 };
                 if pending.is_empty() {
                     if active.len() >= PLUGIN_SLOTS {
@@ -449,6 +456,7 @@ impl<P: Plugin> PluginService for Server<P> {
                             invocation.lease_id,
                         ),
                         Arc::new(Active {
+                            operation: operation.map(str::to_owned),
                             cancelled: self.state.stop.child_token(),
                             finished: CancellationToken::new(),
                             credit: Mutex::new(Credit::default()),
@@ -704,9 +712,10 @@ impl<P: Plugin> PluginService for Server<P> {
     }
     async fn cancel(
         &self,
-        _: RequestContext,
+        context: RequestContext,
         request: ServiceRequest<'_, Invocation>,
     ) -> ServiceResult<Empty> {
+        let operation = operation(&context)?;
         let invocation = request.to_owned_message();
         check_invocation(&invocation)?;
         if invocation.instance_id != self.state.instance_id {
@@ -714,10 +723,14 @@ impl<P: Plugin> PluginService for Server<P> {
         }
         let pending = {
             let mut calls = self.state.calls.lock().expect("plugin calls lock");
-            retire(&mut calls.active, |key| {
+            retire(&mut calls.active, |key, active| {
                 key.0 == invocation.request_id
                     && key.1 == invocation.attempt
-                    && (invocation.lease_id == 0 || key.2 == invocation.lease_id)
+                    && if invocation.lease_id == 0 {
+                        active.operation.as_deref() == operation
+                    } else {
+                        key.2 == invocation.lease_id
+                    }
             })
         };
         for previous in pending {
@@ -738,13 +751,26 @@ impl<P: Plugin> PluginService for Server<P> {
     }
 }
 
+fn operation(context: &RequestContext) -> Result<Option<&str>, ConnectError> {
+    let Some(value) = context.headers().get(OPERATION_HEADER) else {
+        return Ok(None);
+    };
+    let value = value
+        .to_str()
+        .map_err(|_| ConnectError::invalid_argument("invalid operation ID"))?;
+    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(ConnectError::invalid_argument("invalid operation ID"));
+    }
+    Ok(Some(value))
+}
+
 fn retire(
     active: &mut HashMap<Key, Arc<Active>>,
-    matches: impl Fn(&Key) -> bool,
+    matches: impl Fn(&Key, &Active) -> bool,
 ) -> Vec<Arc<Active>> {
     let mut pending = Vec::new();
     active.retain(|key, entry| {
-        if !matches(key) {
+        if !matches(key, entry) {
             return true;
         }
         entry.cancelled.cancel();

@@ -1,6 +1,6 @@
 //! Owner-scoped native CAS work, independent of the database actor.
 //!
-//! One queued operation runs at a time, with at most sixteen queued operations. Filesystem work
+//! Shared reads have a separate bounded queue so writers cannot delay new reader admission. I/O
 //! runs on blocking workers; downloads retain the existing Transfer protocol and writer lock.
 //! Exclusive stream writers, like readers, are handed to a caller-owned blocking worker;
 //! only their stopped candidates enter this runtime's publication queue.
@@ -25,7 +25,10 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::{
+    sync::{mpsc, oneshot, watch},
+    task::JoinSet,
+};
 use uniffi_core::async_runtime::{CancellationToken, TaskError};
 
 pub const MANAGED_FILE_QUEUE_CAPACITY: usize = 16;
@@ -50,6 +53,7 @@ pub type ManagedFileResult<T> = Result<T, ManagedFileError>;
 pub struct ManagedFiles {
     // Admission and begin_close share this short lock, so no request is accepted after close starts.
     tx: Mutex<mpsc::Sender<Command>>,
+    reads: mpsc::Sender<Command>,
     stop: CancellationToken,
     done: Shared<BoxFuture<'static, Result<(), TaskError>>>,
     writer_store: FileStore,
@@ -59,10 +63,12 @@ impl ManagedFiles {
     /// Attach an already-open store. Opening FileStore itself belongs on a native blocking worker.
     pub fn new(store: FileStore) -> Self {
         let (tx, rx) = mpsc::channel(MANAGED_FILE_QUEUE_CAPACITY);
+        let (reads, read_rx) = mpsc::channel(MANAGED_FILE_QUEUE_CAPACITY);
         let stop = CancellationToken::new();
-        let task = crate::spawn(run(store.clone(), rx, stop.clone()));
+        let task = crate::spawn(run(store.clone(), rx, read_rx, stop.clone()));
         Self {
             tx: Mutex::new(tx),
+            reads,
             stop,
             // Shared preserves the join even when a close caller drops its future; the worker runs
             // independently and subsequent close calls receive the same terminal result.
@@ -278,7 +284,12 @@ impl ManagedFiles {
             if self.stop.is_cancelled() {
                 return Err(ManagedFileError::Closed);
             }
-            tx.try_send(command)
+            match command {
+                Command::AcquireUse { .. }
+                | Command::OpenReader { .. }
+                | Command::ReadyPath { .. } => self.reads.try_send(command),
+                _ => tx.try_send(command),
+            }
         };
         result.map_err(|error| match error {
             mpsc::error::TrySendError::Full(_) => ManagedFileError::Capacity,
@@ -428,140 +439,38 @@ impl Command {
 
 async fn run(
     store: FileStore,
-    mut rx: mpsc::Receiver<Command>,
+    writes: mpsc::Receiver<Command>,
+    reads: mpsc::Receiver<Command>,
     stop: CancellationToken,
 ) -> Result<(), TaskError> {
-    let mut result = Ok(());
+    let (writers, readers) = tokio::join!(
+        run_queue(store.clone(), writes, stop.clone(), 1),
+        run_queue(store, reads, stop, 4),
+    );
+    writers.and(readers)
+}
+
+async fn run_queue(
+    store: FileStore,
+    mut rx: mpsc::Receiver<Command>,
+    stop: CancellationToken,
+    concurrency: usize,
+) -> Result<(), TaskError> {
+    let mut workers = JoinSet::new();
+    let mut failure = None;
     loop {
-        let command = tokio::select! { biased;
+        tokio::select! { biased;
             _ = stop.cancelled() => break,
-            command = rx.recv() => match command {
-                Some(command) => command,
-                None => break,
-            },
-        };
-        let failure = match command {
-            Command::RecoverExact {
-                expected,
-                stop: external,
-                reply,
-            } => {
-                blocking(
-                    store.clone(),
-                    &stop,
-                    external,
-                    reply,
-                    Context::default().phase(Phase::CasReady, WaitReason::BlockingIo),
-                    move |store, stop| store.try_recover_exact(&expected, &stop),
-                )
-                .await
+            Some(joined) = workers.join_next(), if !workers.is_empty() => {
+                if let Some(error) = task_failure(joined) {
+                    failure = Some(error);
+                    break;
+                }
             }
-            Command::ReleaseExact { manifest, reply } => {
-                blocking(
-                    store.clone(),
-                    &stop,
-                    CancellationToken::new(),
-                    reply,
-                    Context::default().phase(Phase::CasReady, WaitReason::BlockingIo),
-                    move |store, _stop| store.try_release_exact(&manifest),
-                )
-                .await
+            command = rx.recv(), if workers.len() < concurrency => {
+                let Some(command) = command else { break };
+                workers.spawn(execute(store.clone(), command, stop.clone()));
             }
-            Command::AcquireUse { reply } => {
-                blocking(
-                    store.clone(),
-                    &stop,
-                    CancellationToken::new(),
-                    reply,
-                    Context::default().phase(Phase::CasReady, WaitReason::BlockingIo),
-                    move |store, _stop| store.acquire_use(),
-                )
-                .await
-            }
-            Command::SealOwned {
-                owned,
-                stop: external,
-                reply,
-                observation,
-            } => {
-                let context = observation.context();
-                observation.finish(Outcome::Succeeded);
-                blocking(
-                    store.clone(),
-                    &stop,
-                    external,
-                    reply,
-                    context.phase(Phase::CasImport, WaitReason::BlockingIo),
-                    move |store, stop| store.seal_owned_stream_cancellable(*owned, &stop),
-                )
-                .await
-            }
-            Command::Import {
-                file_use,
-                source,
-                stop: external,
-                reply,
-                observation,
-            } => {
-                let context = observation.context();
-                observation.finish(Outcome::Succeeded);
-                blocking(
-                    store.clone(),
-                    &stop,
-                    external,
-                    reply,
-                    context.phase(Phase::CasImport, WaitReason::BlockingIo),
-                    move |store, stop| {
-                        let _file_use = file_use;
-                        store.import_file_cancellable(source, &stop)
-                    },
-                )
-                .await
-            }
-            Command::ReadyPath {
-                file_use,
-                hash,
-                reply,
-                observation,
-            } => {
-                let context = observation.context();
-                observation.finish(Outcome::Succeeded);
-                blocking(
-                    store.clone(),
-                    &stop,
-                    CancellationToken::new(),
-                    reply,
-                    context.phase(Phase::CasReady, WaitReason::BlockingIo),
-                    move |store, stop| {
-                        let _file_use = file_use;
-                        store.ready_path_cancellable(&hash, &stop)
-                    },
-                )
-                .await
-            }
-            Command::OpenReader {
-                file_use,
-                hash,
-                reply,
-            } => {
-                blocking(
-                    store.clone(),
-                    &stop,
-                    CancellationToken::new(),
-                    reply,
-                    Context::default().phase(Phase::CasReady, WaitReason::BlockingIo),
-                    move |store, _stop| {
-                        let _file_use = file_use;
-                        store.open_reader(&hash)
-                    },
-                )
-                .await
-            }
-            Command::Download(download) => download.run(store.clone(), &stop).await,
-        };
-        if let Some(error) = failure {
-            result = Err(error);
-            break;
         }
     }
     stop.cancel();
@@ -569,7 +478,142 @@ async fn run(
     while let Some(command) = rx.recv().await {
         command.cancel();
     }
-    result
+    while let Some(joined) = workers.join_next().await {
+        if let Some(error) = task_failure(joined) {
+            failure.get_or_insert(error);
+        }
+    }
+    failure.map_or(Ok(()), Err)
+}
+
+fn task_failure(joined: Result<Option<TaskError>, tokio::task::JoinError>) -> Option<TaskError> {
+    match joined {
+        Ok(failure) => failure,
+        Err(error) if error.is_panic() => Some(TaskError::Panicked),
+        Err(_) => Some(TaskError::ExecutorStopped),
+    }
+}
+
+async fn execute(store: FileStore, command: Command, stop: CancellationToken) -> Option<TaskError> {
+    match command {
+        Command::RecoverExact {
+            expected,
+            stop: external,
+            reply,
+        } => {
+            blocking(
+                store.clone(),
+                &stop,
+                external,
+                reply,
+                Context::default().phase(Phase::CasReady, WaitReason::BlockingIo),
+                move |store, stop| store.try_recover_exact(&expected, &stop),
+            )
+            .await
+        }
+        Command::ReleaseExact { manifest, reply } => {
+            blocking(
+                store.clone(),
+                &stop,
+                CancellationToken::new(),
+                reply,
+                Context::default().phase(Phase::CasReady, WaitReason::BlockingIo),
+                move |store, _stop| store.try_release_exact(&manifest),
+            )
+            .await
+        }
+        Command::AcquireUse { reply } => {
+            blocking(
+                store.clone(),
+                &stop,
+                CancellationToken::new(),
+                reply,
+                Context::default().phase(Phase::CasReady, WaitReason::BlockingIo),
+                move |store, _stop| store.acquire_use(),
+            )
+            .await
+        }
+        Command::SealOwned {
+            owned,
+            stop: external,
+            reply,
+            observation,
+        } => {
+            let context = observation.context();
+            observation.finish(Outcome::Succeeded);
+            blocking(
+                store.clone(),
+                &stop,
+                external,
+                reply,
+                context.phase(Phase::CasImport, WaitReason::BlockingIo),
+                move |store, stop| store.seal_owned_stream_cancellable(*owned, &stop),
+            )
+            .await
+        }
+        Command::Import {
+            file_use,
+            source,
+            stop: external,
+            reply,
+            observation,
+        } => {
+            let context = observation.context();
+            observation.finish(Outcome::Succeeded);
+            blocking(
+                store.clone(),
+                &stop,
+                external,
+                reply,
+                context.phase(Phase::CasImport, WaitReason::BlockingIo),
+                move |store, stop| {
+                    let _file_use = file_use;
+                    store.import_file_cancellable(source, &stop)
+                },
+            )
+            .await
+        }
+        Command::ReadyPath {
+            file_use,
+            hash,
+            reply,
+            observation,
+        } => {
+            let context = observation.context();
+            observation.finish(Outcome::Succeeded);
+            blocking(
+                store.clone(),
+                &stop,
+                CancellationToken::new(),
+                reply,
+                context.phase(Phase::CasReady, WaitReason::BlockingIo),
+                move |store, stop| {
+                    let _file_use = file_use;
+                    store.ready_path_cancellable(&hash, &stop)
+                },
+            )
+            .await
+        }
+        Command::OpenReader {
+            file_use,
+            hash,
+            reply,
+        } => {
+            blocking(
+                store.clone(),
+                &stop,
+                CancellationToken::new(),
+                reply,
+                Context::default().phase(Phase::CasReady, WaitReason::BlockingIo),
+                move |store, _stop| {
+                    let _file_use = file_use;
+                    store.open_reader(&hash)
+                },
+            )
+            .await
+        }
+        Command::Download(download) => download.run(store.clone(), &stop).await,
+    }
 }
 
 async fn blocking<T: Send + 'static>(

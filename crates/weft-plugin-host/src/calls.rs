@@ -112,7 +112,7 @@ impl Runtime {
                 attempt.ensure_current()?;
                 opened = true;
                 let admitted = match client
-                    .open_with_options(invocation.clone(), options(deadline))
+                    .open_with_options(invocation.clone(), attempt.admission_options(options(deadline)))
                     .await
                 {
                     Ok(response) => response.into_owned(),
@@ -231,7 +231,9 @@ impl Runtime {
                 control_deadline,
                 client.cancel_with_options(
                     invocation.clone(),
-                    CallOptions::default().with_timeout(CONTROL_TIMEOUT),
+                    // The outer deadline owns this local timeout. An explicit
+                    // deadline response from the plugin retains its remote origin.
+                    attempt.admission_options(CallOptions::default()),
                 ),
             )
             .await

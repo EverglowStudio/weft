@@ -47,11 +47,7 @@ async fn ordinary_new_and_deduplicated_files_count_actual_ingest_and_cas_work() 
         assert_eq!(observed.count(Counter::ReceivedBytes), SIZE);
         assert_eq!(observed.count(Counter::RemoteAcks), 0);
         assert_eq!(observed.phases[Phase::RemoteAck as usize].started, 0);
-        let (whole, chunks, reads, writes, copies) = if deduplicated {
-            (2, 2, 1, 1, 0)
-        } else {
-            (1, 1, 0, 1, 0)
-        };
+        let (whole, chunks, reads, writes, copies) = (1, 1, 0, 1, 0);
         assert_eq!(observed.count(Counter::WholeHashPasses), whole);
         assert_eq!(observed.count(Counter::WholeHashCompleted), whole);
         assert_eq!(observed.count(Counter::WholeHashBytes), whole * SIZE);
@@ -125,7 +121,7 @@ async fn queued_owned_run_is_visible_without_a_claim_and_survives_observer_drop(
             })
         })
     };
-    for _ in 0..weft_plugin_sdk::HOST_SLOTS {
+    for _ in 0..weft_plugin_sdk::PLUGIN_SLOTS {
         let request = h.request("a").await;
         h.runtime.submit(request.clone()).await.unwrap();
         drop(

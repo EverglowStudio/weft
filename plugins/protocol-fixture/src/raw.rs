@@ -177,10 +177,12 @@ impl PluginService for Raw {
     ) -> ServiceResult<DiscoverResponse> {
         let mut request = request.to_owned_message();
         let call = self.call(&request.invocation);
-        if self.fixture.mode == "page" {
-            request.page_size = 129;
+        let mut fixture = self.fixture.clone();
+        if fixture.mode == "page" {
+            request.page_size += 1;
+            fixture.page_size = u64::from(request.page_size);
         }
-        Ok(Response::new(self.fixture.discover(call, request).await?))
+        Ok(Response::new(fixture.discover(call, request).await?))
     }
     async fn resolve(
         &self,

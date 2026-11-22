@@ -9,6 +9,9 @@ pub use connectrpc::{ConnectError, ErrorCode, ErrorDetail};
 pub use proto::weft::plugin::v1::*;
 
 pub const PROTOCOL_VERSION: u32 = 2;
+/// Host-only Connect metadata on Open and on Cancel when an Open reply is lost.
+/// It distinguishes sibling operations before the SDK has assigned a lease ID.
+pub const OPERATION_HEADER: &str = "weft-plugin-operation";
 pub const MAX_PROGRESS_BYTES: usize = 4096;
 pub const MAX_PROGRESS_STAGES: u64 = 256;
 pub const PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);

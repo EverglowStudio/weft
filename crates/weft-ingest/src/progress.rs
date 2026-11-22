@@ -1,12 +1,13 @@
-use crate::{Error, JobKey, JobRecord, JobState, Result};
+use crate::{Error, JobKey, JobRecord, JobSnapshot, JobState, Result};
 use std::{future::Future, sync::Arc};
 use tokio::sync::watch;
 use weft_plugin_host::{
     Attempt, ProgressAvailability, ProgressReceiver, ProgressSink, ProgressUpdate,
 };
 use weft_plugin_sdk::{
-    PROGRESS_INTERVAL, Progress, ProgressPhase, ProgressStageState, ProgressTotalKind, ProgressUnit,
+    Progress, ProgressPhase, ProgressStageState, ProgressTotalKind, ProgressUnit,
 };
+use weft_storage::jobs::{JobTransfer, SourceTarget};
 
 /// Result of the original `weft-ingest` owner, including its completion observer. Outer
 /// route/media owners must still await their own close before product success.
@@ -41,8 +42,53 @@ pub struct ProgressSnapshot {
     pub provider: Option<ProgressUpdate>,
     pub received_bytes: u64,
     pub received_total: Option<u64>,
+    pub bytes_done_total: u64,
+    pub bytes_retried: u64,
+    pub bytes_total: Option<u64>,
+    pub total_kind: ProgressTotalKind,
+    pub targets_done: u64,
+    pub targets_known: u64,
+    pub targets_final: bool,
+    pub restored: bool,
+    /// Whole-job percentage, available when a nonzero denominator is known.
+    pub percent: Option<u8>,
     pub durable_state: Option<JobState>,
+    files_without_size: u64,
+    known_bytes: u64,
     pub outcome: ProgressOutcome,
+}
+
+impl ProgressSnapshot {
+    fn apply_transfer(&mut self, transfer: &JobTransfer, published: u64, has_root: bool) {
+        self.bytes_done_total = transfer.bytes_done_total;
+        self.bytes_retried = transfer.bytes_retried;
+        self.targets_known = transfer.files_known;
+        self.targets_done = published;
+        self.known_bytes = transfer.known_bytes;
+        self.files_without_size = transfer.files_without_size;
+        self.targets_final = has_root && transfer.directories_pending == 0;
+    }
+
+    /// Reconstruct durable counters without claiming the job or inventing a live provider stage.
+    pub fn restored(record: &JobRecord, node: String, transfer: &JobTransfer) -> Self {
+        let progress = ProgressState::new(record.key().clone(), node, false);
+        progress.update(|s| {
+            let (published, has_root) = match record {
+                JobRecord::Full(job) => (job.published_files, job.root_target.is_some()),
+                JobRecord::Compacting(job) | JobRecord::Compacted(job) => {
+                    (job.published_files, true)
+                }
+            };
+            s.durable_state = Some(record.state());
+            s.restored = has_root;
+            s.apply_transfer(transfer, published, has_root);
+        });
+        let mut snapshot = progress.latest();
+        if record.state() == JobState::Completed {
+            snapshot.percent = Some(100);
+        }
+        snapshot
+    }
 }
 
 /// A coalescing reader of one admitted run. Drop never cancels the run. A new
@@ -51,7 +97,6 @@ pub struct ProgressStream {
     latest: watch::Receiver<ProgressSnapshot>,
     initial: bool,
     terminal: bool,
-    next: tokio::time::Instant,
 }
 impl ProgressStream {
     pub fn latest(&self) -> ProgressSnapshot {
@@ -63,69 +108,158 @@ impl ProgressStream {
         }
         if !self.initial {
             self.latest.changed().await.ok()?;
-            tokio::time::sleep_until(self.next).await;
         }
         self.initial = false;
         let value = self.latest.borrow_and_update().clone();
         self.terminal = value.outcome.terminal();
-        self.next = tokio::time::Instant::now() + PROGRESS_INTERVAL;
         Some(value)
     }
 }
 
 #[derive(Clone)]
-pub(crate) struct ProgressState(Arc<watch::Sender<ProgressSnapshot>>);
+pub(crate) struct ProgressState {
+    latest: Arc<watch::Sender<ProgressSnapshot>>,
+    target: Option<Arc<str>>,
+}
 impl ProgressState {
     pub fn new(job: JobKey, node: String, running: bool) -> Self {
-        Self(Arc::new(
-            watch::channel(ProgressSnapshot {
-                job,
-                execution_node_id: node,
-                attempt: None,
-                target_key: None,
-                sequence: 0,
-                stage: None,
-                provider: None,
-                received_bytes: 0,
-                received_total: None,
-                durable_state: None,
-                outcome: if running {
-                    ProgressOutcome::Running
-                } else {
-                    ProgressOutcome::Unobserved
-                },
-            })
-            .0,
-        ))
+        Self {
+            target: None,
+            latest: Arc::new(
+                watch::channel(ProgressSnapshot {
+                    job,
+                    execution_node_id: node,
+                    attempt: None,
+                    target_key: None,
+                    sequence: 0,
+                    stage: None,
+                    provider: None,
+                    received_bytes: 0,
+                    received_total: None,
+                    bytes_done_total: 0,
+                    bytes_retried: 0,
+                    bytes_total: None,
+                    total_kind: ProgressTotalKind::Unknown,
+                    targets_done: 0,
+                    targets_known: 0,
+                    targets_final: false,
+                    restored: false,
+                    percent: None,
+                    files_without_size: 0,
+                    known_bytes: 0,
+                    durable_state: None,
+                    outcome: if running {
+                        ProgressOutcome::Running
+                    } else {
+                        ProgressOutcome::Unobserved
+                    },
+                })
+                .0,
+            ),
+        }
     }
     pub fn latest(&self) -> ProgressSnapshot {
-        self.0.borrow().clone()
+        self.latest.borrow().clone()
     }
     pub fn control(&self) -> Self {
         let mut snapshot = self.latest();
         snapshot.outcome = ProgressOutcome::Draining;
         snapshot.sequence = snapshot.sequence.saturating_add(1);
-        Self(Arc::new(watch::channel(snapshot).0))
+        Self {
+            latest: Arc::new(watch::channel(snapshot).0),
+            target: None,
+        }
     }
     pub fn subscribe(&self) -> ProgressStream {
         ProgressStream {
-            latest: self.0.subscribe(),
+            latest: self.latest.subscribe(),
             initial: true,
             terminal: false,
-            next: tokio::time::Instant::now(),
         }
     }
+    pub fn for_target(&self, key: &str) -> Self {
+        Self {
+            latest: self.latest.clone(),
+            target: Some(Arc::from(key)),
+        }
+    }
+
+    fn select_target(&self, s: &mut ProgressSnapshot) {
+        if let Some(key) = self.target.as_deref()
+            && s.target_key.as_deref() != Some(key)
+        {
+            s.target_key = Some(key.into());
+            s.stage = None;
+            s.provider = None;
+            s.received_bytes = 0;
+            s.received_total = None;
+        }
+    }
+
     fn update(&self, update: impl FnOnce(&mut ProgressSnapshot)) {
-        self.0.send_modify(|snapshot| {
+        self.latest.send_modify(|snapshot| {
+            self.select_target(snapshot);
             update(snapshot);
+            snapshot.total_kind = if snapshot.targets_final && snapshot.files_without_size == 0 {
+                ProgressTotalKind::Exact
+            } else if snapshot.known_bytes != 0 {
+                ProgressTotalKind::Estimated
+            } else {
+                ProgressTotalKind::Unknown
+            };
+            snapshot.bytes_total = (snapshot.total_kind != ProgressTotalKind::Unknown)
+                .then_some(snapshot.known_bytes.max(snapshot.bytes_done_total));
+            snapshot.percent = if matches!(snapshot.outcome, ProgressOutcome::Succeeded)
+                && snapshot.durable_state == Some(JobState::Completed)
+            {
+                Some(100)
+            } else {
+                snapshot
+                    .bytes_total
+                    .filter(|bytes| *bytes != 0)
+                    .map(|bytes| {
+                        (u128::from(snapshot.bytes_done_total) * 100 / u128::from(bytes)).min(99)
+                            as u8
+                    })
+            };
             snapshot.sequence = snapshot.sequence.saturating_add(1);
         });
     }
-    pub fn claimed(&self, attempt: u64) {
+    pub fn claimed(&self, job: &JobSnapshot) {
         self.update(|s| {
-            s.attempt = Some(attempt);
+            s.attempt = Some(job.attempt);
             s.durable_state = Some(JobState::Running);
+            s.apply_transfer(
+                &job.transfer,
+                job.published_files,
+                job.root_target.is_some(),
+            );
+            s.restored = job.attempt > 1;
         });
+    }
+    pub fn discovered<'a>(&self, targets: impl IntoIterator<Item = &'a SourceTarget>) {
+        self.update(|s| {
+            for file in targets.into_iter().filter(|target| !target.directory) {
+                s.targets_known += 1;
+                if let Some(size) = file.size {
+                    s.known_bytes += size;
+                } else {
+                    s.files_without_size += 1;
+                }
+            }
+        });
+    }
+    pub fn resolved_size(&self, known: u64) {
+        self.update(|s| {
+            s.files_without_size -= 1;
+            s.known_bytes += known;
+        });
+    }
+    pub fn discovered_all(&self) {
+        self.update(|s| s.targets_final = true);
+    }
+    pub fn target_done(&self) {
+        self.update(|s| s.targets_done += 1);
     }
     pub fn durable(&self, state: JobState) {
         self.update(|s| s.durable_state = Some(state));
@@ -190,10 +324,13 @@ impl ProgressState {
             });
         });
     }
-    pub fn transfer(&self, completed: u64, total: u64) {
+    pub fn transfer(&self, start: u64, completed: u64, total: Option<u64>, high_water: u64) {
         self.update(|s| {
+            let fresh = completed.saturating_sub(start.max(high_water));
+            s.bytes_done_total += fresh;
+            s.bytes_retried += completed - start - fresh;
             s.received_bytes = completed;
-            s.received_total = Some(total);
+            s.received_total = total;
             // Keep the provider's current processing stage through its whole
             // invocation. Writer admission is a separate receipt, not another
             // source download. It never flips the display on each data chunk.
@@ -209,7 +346,7 @@ impl ProgressState {
                     if Some(stage) != provider_stage
                         && stage.phase == ProgressPhase::Transfer
                         && stage.unit == ProgressUnit::Bytes
-                        && stage.total == Some(total) =>
+                        && stage.total == total =>
                 {
                     stage.stage_instance
                 }
@@ -222,8 +359,13 @@ impl ProgressState {
                 phase: ProgressPhase::Transfer.into(),
                 unit: ProgressUnit::Bytes.into(),
                 completed,
-                total: Some(total),
-                total_kind: ProgressTotalKind::Exact.into(),
+                total,
+                total_kind: if total.is_some() {
+                    ProgressTotalKind::Exact
+                } else {
+                    ProgressTotalKind::Unknown
+                }
+                .into(),
                 stage_state: ProgressStageState::Running.into(),
                 ..Default::default()
             });
@@ -235,12 +377,12 @@ impl ProgressState {
         (attempt.with_progress(sink), receiver)
     }
     fn provider(&self, update: ProgressUpdate) {
-        self.0.send_if_modified(|s| {
+        self.latest.send_if_modified(|s| {
             let Some(invocation) = &update.invocation else {
                 return false;
             };
             if s.attempt != Some(invocation.attempt)
-                || s.job.request_id().ok().as_ref() != Some(&invocation.request_id)
+                || s.job.request_id().ok().as_deref() != Some(invocation.request_id.as_str())
             {
                 return false;
             }
@@ -249,6 +391,7 @@ impl ProgressState {
             {
                 return false;
             }
+            self.select_target(s);
             if matches!(update.availability, ProgressAvailability::Unavailable(_)) {
                 s.stage = None;
             } else if let Some(value) = &update.progress {
@@ -290,7 +433,7 @@ mod tests {
         };
         let request_id = job.request_id().unwrap();
         let progress = ProgressState::new(job, "execution-node".into(), true);
-        progress.claimed(1);
+        progress.update(|projection| projection.attempt = Some(1));
         progress.provider(ProgressUpdate {
             invocation: Some(Invocation {
                 request_id,

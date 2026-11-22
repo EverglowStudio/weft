@@ -1,0 +1,367 @@
+use super::support::*;
+use std::{ffi::OsString, time::Instant};
+use weft_ingest::SubmitJob;
+use weft_plugin_host::{Attempt, PluginHandle};
+use weft_plugin_sdk::{DiscoverRequest, ResolveRequest, Target};
+use weft_storage::jobs::SourceTarget;
+
+const FILES: u64 = 1000;
+
+async fn setup() -> (
+    Harness,
+    PluginHandle,
+    SubmitJob,
+    std::path::PathBuf,
+    tokio::net::UnixDatagram,
+) {
+    use weft_plugin_host::{Endpoint, Executable, Registration};
+    let h = Harness::open("normal", WAIT, SIZE * 4).await;
+    let marker = h.root.path().join("catalog.events");
+    let signal = h.root.path().join("read.sock");
+    let received = tokio::net::UnixDatagram::bind(&signal).unwrap();
+    let mut exe = Executable::new(
+        std::env::var_os("WEFT_PROTOCOL_FIXTURE_BIN").expect("WEFT_PROTOCOL_FIXTURE_BIN"),
+    );
+    exe.env.extend([
+        (
+            "WEFT_FIXTURE_RECORDS".into(),
+            OsString::from(FILES.to_string()),
+        ),
+        ("WEFT_FIXTURE_PAGE_SIZE".into(), "100".into()),
+        ("WEFT_FIXTURE_PAGE_DELAY_MS".into(), "500".into()),
+        ("WEFT_FIXTURE_FILE_BYTES".into(), "1024".into()),
+        ("WEFT_FIXTURE_MARKER".into(), marker.as_os_str().to_owned()),
+        (
+            "WEFT_FIXTURE_FIRST_READ_SOCKET".into(),
+            signal.into_os_string(),
+        ),
+    ]);
+    let plugin = h
+        .host
+        .register(Registration {
+            plugin_id: "fixture".into(),
+            artifact: "fixture-v1".into(),
+            endpoint: Endpoint::Executable(exe),
+            startup_timeout: WAIT,
+            shutdown_timeout: WAIT,
+        })
+        .await
+        .unwrap();
+    let mut request = h.request("root").await;
+    request.plugin_id = plugin.manifest().plugin_id.clone();
+    request.artifact = plugin.manifest().artifact.clone();
+    h.runtime.submit(request.clone()).await.unwrap();
+    (h, plugin, request, marker, received)
+}
+
+/// Run against the separate F-plugin binary so both discovery and bytes cross
+/// real process boundaries. Its first Read is signalled by a Unix datagram.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "uses the separately built protocol fixture and publishes 1000 real files"]
+async fn pipelined_configurable_catalog() {
+    let (h, plugin, request, marker, received) = setup().await;
+    let started = Instant::now();
+    let run = h
+        .runtime
+        .start(&request.key, plugin, Vec::new())
+        .await
+        .unwrap();
+    let mut payload = [0; 4];
+    tokio::time::timeout(WAIT, received.recv(&mut payload))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&payload, b"read");
+    let first_ms = started.elapsed().as_secs_f64() * 1000.0;
+    println!("CATALOG first_read_ms={first_ms:.3}");
+    let completed = run.wait().await.unwrap();
+    let total_s = started.elapsed().as_secs_f64();
+    let events = std::fs::read_to_string(marker).unwrap();
+    let page2 = events
+        .lines()
+        .position(|event| event == "page:100:200")
+        .unwrap();
+    let first = events.lines().position(|event| event == "read").unwrap();
+    let pages = events
+        .lines()
+        .filter(|event| event.starts_with("page:"))
+        .count();
+    println!(
+        "CATALOG first_read_ms={first_ms:.3} before_page2={} pages={pages} files={} wall_s={total_s:.3}",
+        first < page2,
+        completed.published_files
+    );
+    assert!(first_ms <= 2000.0 && first < page2);
+    assert_eq!(pages, 10);
+    assert_eq!(completed.targets, FILES + 1);
+    assert_eq!(completed.published_files, FILES);
+    assert_eq!(completed.published_bytes, FILES * 1024);
+    h.close(false).await;
+}
+
+fn source(target: &Target) -> SourceTarget {
+    SourceTarget {
+        id: target.id.clone(),
+        name: target.display_name.clone(),
+        version: target.version.clone(),
+        size: target.size,
+        directory: target.directory,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "separately times discovery and durable replay of the full synthetic catalog"]
+async fn isolated_discovery_and_download_times() {
+    let (h, plugin, request, marker, _signal) = setup().await;
+    let jobs = h.runtime.jobs();
+    let claim = jobs
+        .claim(&request.key, &request.target_node, "catalog-clock", 60_000)
+        .await
+        .unwrap();
+    let attempt =
+        Attempt::new(request.key.request_id().unwrap(), claim.snapshot().attempt).unwrap();
+    let discovery = Instant::now();
+    let resolved = plugin
+        .resolve(
+            &attempt,
+            ResolveRequest {
+                target: "root".into(),
+                ..Default::default()
+            },
+            WAIT,
+        )
+        .await
+        .unwrap();
+    let root = jobs
+        .record_root(&claim, source(&resolved.target))
+        .await
+        .unwrap();
+    jobs.pin_publication(&claim, &root.key).await.unwrap();
+    jobs.prepare(&claim, &root.key, None).await.unwrap();
+    h.store.publish_job_target(&claim, &root.key).await.unwrap();
+    let mut cursor = Vec::new();
+    let mut count = 0;
+    loop {
+        let page = plugin
+            .discover(
+                &attempt,
+                DiscoverRequest {
+                    target: root.source.id.clone(),
+                    cursor: cursor.clone(),
+                    page_size: 100,
+                    ..Default::default()
+                },
+                WAIT,
+            )
+            .await
+            .unwrap();
+        let entries = page.targets.iter().map(source).collect::<Vec<_>>();
+        let inserted = jobs
+            .record_page(
+                &claim,
+                &root.key,
+                &cursor,
+                page.next_cursor.clone(),
+                &entries,
+            )
+            .await
+            .unwrap();
+        count += inserted.len();
+        cursor = page.next_cursor;
+        if cursor.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(count, FILES as usize);
+    let discovery_s = discovery.elapsed().as_secs_f64();
+    jobs.pause(&claim).await.unwrap();
+    let download = Instant::now();
+    let run = h
+        .runtime
+        .start(&request.key, plugin, Vec::new())
+        .await
+        .unwrap();
+    let record = run.wait().await.unwrap();
+    let download_s = download.elapsed().as_secs_f64();
+    assert_eq!(record.published_files, FILES);
+    let events = std::fs::read_to_string(marker).unwrap();
+    assert_eq!(
+        events.lines().filter(|e| e.starts_with("page:")).count(),
+        10
+    );
+    println!(
+        "ISOLATED_CATALOG discovery_s={discovery_s:.3} downloads_s={download_s:.3} files={FILES}"
+    );
+    h.close(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "kills an ingest worker after five durable pages and publishes 1000 real files on restart"]
+async fn killed_at_page_five_recovers_unique_publications() {
+    use std::{
+        collections::HashSet,
+        sync::Arc,
+        time::{Duration, SystemTime, UNIX_EPOCH},
+    };
+    use weft_core::{files::FileStore, managed_files::ManagedFiles};
+    use weft_ingest::{Config, IngestRuntime, JobKey, JobState};
+    use weft_plugin_host::{Endpoint, Executable, Host, Registration};
+    use weft_storage::Store;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let socket = root.join("provider.sock");
+    let paused = root.join("page.sock");
+    let signal = tokio::net::UnixDatagram::bind(&paused).unwrap();
+    let binary = std::env::var_os("WEFT_PROTOCOL_FIXTURE_BIN").unwrap();
+    let settings = [
+        ("WEFT_FIXTURE_RECORDS", "1000"),
+        ("WEFT_FIXTURE_PAGE_SIZE", "100"),
+        ("WEFT_FIXTURE_FILE_BYTES", "1024"),
+    ];
+    let mut provider = tokio::process::Command::new(&binary)
+        .envs(settings)
+        .env(
+            "WEFT_PLUGIN_PROTOCOL_VERSION",
+            weft_plugin_sdk::PROTOCOL_VERSION.to_string(),
+        )
+        .env("WEFT_PLUGIN_SOCKET", &socket)
+        .env("WEFT_FIXTURE_PAUSE_SOCKET", &paused)
+        .env("WEFT_FIXTURE_PAUSE_CURSOR", "500")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut worker = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "ingest_worker_child", "--ignored", "--nocapture"])
+        .env("INGEST_WORKER_ROOT", root)
+        .env("INGEST_CATALOG_SOCKET", &socket)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut cursor = [0; 8];
+    // Page six cannot return. The producer has already committed page five
+    // and its cursor, independently of how many download workers have finished.
+    tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(180), signal.recv(&mut cursor)) => {
+            assert_eq!(result.unwrap().unwrap(), cursor.len());
+        }
+        result = worker.wait() => panic!("worker exited before checkpoint: {result:?}"),
+        result = provider.wait() => panic!("provider exited before checkpoint: {result:?}"),
+    }
+    assert_eq!(u64::from_le_bytes(cursor), 500);
+    worker.kill().await.unwrap();
+    provider.kill().await.unwrap();
+    let store = Arc::new(
+        Store::open(&format!("sqlite:{}", root.join("state.db").display()))
+            .await
+            .unwrap(),
+    );
+    let files = Arc::new(ManagedFiles::new(
+        FileStore::open(root.join("cas")).unwrap(),
+    ));
+    let runtime = IngestRuntime::open(
+        store.clone(),
+        files.clone(),
+        root.join("staging"),
+        Config {
+            lease_ms: 3_000,
+            call_timeout: WAIT,
+            max_staging_bytes: SIZE * 4,
+        },
+    )
+    .await
+    .unwrap();
+    let key = JobKey {
+        namespace: "abrupt-stop".into(),
+        command_id: "one".into(),
+    };
+    let jobs = runtime.jobs();
+    let before = jobs.query(&key).await.unwrap().into_full().unwrap();
+    assert_eq!(
+        (before.state, before.attempt, before.targets),
+        (JobState::Running, 1, 501)
+    );
+    let root_key = before.root_target.as_ref().unwrap();
+    assert_eq!(jobs.target(&key, root_key).await.unwrap().cursor, cursor);
+    let marker = root.join("restart.events");
+    let mut exe = Executable::new(binary);
+    exe.env
+        .extend(settings.map(|(name, value)| (name.into(), value.into())));
+    exe.env
+        .insert("WEFT_FIXTURE_MARKER".into(), marker.as_os_str().to_owned());
+    let host = Host::new();
+    let plugin = host
+        .register(Registration {
+            plugin_id: "fixture".into(),
+            artifact: "fixture-v1".into(),
+            endpoint: Endpoint::Executable(exe),
+            startup_timeout: WAIT,
+            shutdown_timeout: WAIT,
+        })
+        .await
+        .unwrap();
+    let expires =
+        UNIX_EPOCH + Duration::from_millis(before.lease_until_ms.unwrap().try_into().unwrap());
+    if let Ok(remaining) = (expires + Duration::from_millis(1)).duration_since(SystemTime::now()) {
+        tokio::time::sleep(remaining).await;
+    }
+    let completed = runtime
+        .start(&key, plugin, Vec::new())
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            completed.attempt,
+            completed.targets,
+            completed.published_files
+        ),
+        (2, 1001, 1000)
+    );
+    let pages = std::fs::read_to_string(marker)
+        .unwrap()
+        .lines()
+        .filter(|event| event.starts_with("page:"))
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        pages,
+        (500..1000)
+            .step_by(100)
+            .map(|i| format!("page:{i}:{}", i + 100))
+            .collect::<Vec<_>>()
+    );
+    let mut target_ids = HashSet::new();
+    let mut item_ids = HashSet::new();
+    let mut after = String::new();
+    loop {
+        let page = jobs.targets(&key, &after, 128).await.unwrap();
+        let Some(last) = page.last() else { break };
+        after.clone_from(&last.key);
+        for target in page.into_iter().filter(|t| !t.source.directory) {
+            assert!(target.publication.is_some());
+            assert!(target_ids.insert(target.source.id));
+            assert!(item_ids.insert(target.item_id.unwrap()));
+        }
+    }
+    assert_eq!(
+        target_ids,
+        (0..FILES).map(|i| format!("file-{i}")).collect()
+    );
+    assert_eq!(item_ids.len(), FILES as usize);
+    println!(
+        "CATALOG_RECOVERY cursor=500 first_run_files={} restart_pages={} targets={} unique_items={}",
+        before.published_files,
+        pages.len(),
+        target_ids.len(),
+        item_ids.len()
+    );
+    runtime.close().await.unwrap();
+    host.close().await.unwrap();
+    files.close().await.unwrap();
+    drop(runtime);
+    drop(files);
+    Arc::try_unwrap(store).ok().unwrap().close().await.unwrap();
+}

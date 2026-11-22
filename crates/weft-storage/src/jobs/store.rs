@@ -57,6 +57,16 @@ impl JobStore {
         begin(&self.connection).await
     }
 
+    /// Read retained transfer counters, including for a compacted command.
+    pub async fn transfer(&self, key: &JobKey) -> JobResult<JobTransfer> {
+        key.validate()?;
+        let row = E::find_by_id((key.namespace.clone(), key.command_id.clone()))
+            .one(&self.connection)
+            .await?
+            .ok_or(JobError::NotFound)?;
+        super::records::transfer(&row)
+    }
+
     pub async fn query(&self, key: &JobKey) -> JobResult<JobRecord> {
         Self::query_connection(&self.connection, key).await
     }
@@ -148,6 +158,12 @@ impl JobStore {
                 placements: Set(0),
                 published_files: Set(0),
                 published_bytes: Set(0),
+                bytes_done_total: Set(0),
+                bytes_retried: Set(0),
+                known_bytes: Set(0),
+                files_known: Set(0),
+                files_without_size: Set(0),
+                directories_pending: Set(0),
                 failure: Set(None),
             })
             .on_conflict(
@@ -231,7 +247,7 @@ impl JobStore {
 
     pub async fn heartbeat(&self, claim: &JobClaim, lease_ms: u32) -> JobResult<JobSnapshot> {
         validate_lease(lease_ms)?;
-        let tx = self.begin().await?;
+        let tx = begin_metadata(&self.connection).await?;
         let result = async {
             self.guard_in_transaction(&tx, claim).await?;
             E::update_many()
@@ -249,9 +265,9 @@ impl JobStore {
     }
 
     /// The write both validates and locks the claim until this transaction
-    /// commits. Begin with JobStore::begin, or acquire lock_file_lifecycle on
-    /// the caller's fresh transaction before any SQL domain locks. Acquire this
-    /// claim guard before Item space/body locks. Never replace it
+    /// commits. Transactions changing file obligations first take the file lifecycle
+    /// fence. Lease extensions and transfer counters only need this job row lock.
+    /// Acquire this claim guard before Item space/body locks. Never replace it
     /// with a query performed on another connection or in another transaction.
     pub async fn guard_in_transaction(
         &self,
@@ -403,16 +419,7 @@ impl JobStore {
 }
 
 pub(super) async fn begin(connection: &DatabaseConnection) -> JobResult<DatabaseTransaction> {
-    let backend = connection.get_database_backend();
-    let tx = connection
-        .begin_with_options(sea_orm::TransactionOptions {
-            isolation_level: (backend == DbBackend::Postgres)
-                .then_some(sea_orm::IsolationLevel::ReadCommitted),
-            sqlite_transaction_mode: (backend == DbBackend::Sqlite)
-                .then_some(sea_orm::SqliteTransactionMode::Immediate),
-            ..Default::default()
-        })
-        .await?;
+    let tx = begin_metadata(connection).await?;
     // The database-wide fence precedes quota, claim and publication-scope locks.
     if let Err(error) = crate::file_lifecycle::lock(&tx).await {
         let primary = match error {
@@ -423,6 +430,21 @@ pub(super) async fn begin(connection: &DatabaseConnection) -> JobResult<Database
         return finish(tx, Err(primary)).await;
     }
     Ok(tx)
+}
+
+pub(super) async fn begin_metadata(
+    connection: &DatabaseConnection,
+) -> JobResult<DatabaseTransaction> {
+    let backend = connection.get_database_backend();
+    Ok(connection
+        .begin_with_options(sea_orm::TransactionOptions {
+            isolation_level: (backend == DbBackend::Postgres)
+                .then_some(sea_orm::IsolationLevel::ReadCommitted),
+            sqlite_transaction_mode: (backend == DbBackend::Sqlite)
+                .then_some(sea_orm::SqliteTransactionMode::Immediate),
+            ..Default::default()
+        })
+        .await?)
 }
 
 pub(super) fn job_key(key: &JobKey) -> Condition {

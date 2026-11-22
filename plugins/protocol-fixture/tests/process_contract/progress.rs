@@ -409,7 +409,7 @@ async fn failed_cancel_with_unfinished_observe_reaps_before_long_business_deadli
                 matches!(cleanup.as_ref(), Error::Rpc(error) if error.code == ErrorCode::Unavailable)
             );
         } else {
-            assert!(matches!(cleanup.as_ref(), Error::Timeout));
+            assert!(matches!(cleanup.as_ref(), Error::Timeout), "{error:?}");
         }
         assert!(matches!(
             receiver.latest().availability,
@@ -474,7 +474,7 @@ async fn sdk_stuck_finish_releases_host_tracker_for_original_shutdown_and_reap()
             assert!(matches!(cause.as_ref(), Error::Cancelled));
         }
         assert!(matches!(observation.as_ref(), Error::Timeout));
-        assert!(matches!(cleanup.as_ref(), Error::Timeout));
+        assert!(matches!(cleanup.as_ref(), Error::Timeout), "{error:?}");
         assert!(matches!(
             receiver.latest().availability,
             ProgressAvailability::Unavailable(Error::Timeout)

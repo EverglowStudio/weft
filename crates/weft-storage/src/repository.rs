@@ -90,7 +90,7 @@ impl Store {
         options.sqlx_logging(false);
         #[cfg(not(target_arch = "wasm32"))]
         options
-            .max_connections(if sqlite { 1 } else { 8 })
+            .max_connections(if sqlite { 1 } else { 16 })
             .min_connections(1)
             .connect_timeout(Duration::from_secs(5))
             .acquire_timeout(Duration::from_secs(5));

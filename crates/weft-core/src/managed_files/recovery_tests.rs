@@ -71,17 +71,19 @@ async fn intact(cas: &Cas) {
 // The existing queue/run loop is used verbatim. Only its first receive is gated.
 fn paused_queue(store: FileStore) -> (ManagedFiles, oneshot::Sender<()>) {
     let (tx, rx) = mpsc::channel(MANAGED_FILE_QUEUE_CAPACITY);
+    let (reads, read_rx) = mpsc::channel(MANAGED_FILE_QUEUE_CAPACITY);
     let stop = CancellationToken::new();
     let (start, started) = oneshot::channel();
     let worker_store = store.clone();
     let worker_stop = stop.clone();
     let task = crate::spawn(async move {
         started.await.map_err(|_| TaskError::ExecutorStopped)?;
-        run(worker_store, rx, worker_stop).await
+        run(worker_store, rx, read_rx, worker_stop).await
     });
     (
         ManagedFiles {
             tx: Mutex::new(tx),
+            reads,
             stop,
             done: async move { task.wait().await? }.boxed().shared(),
             writer_store: store,

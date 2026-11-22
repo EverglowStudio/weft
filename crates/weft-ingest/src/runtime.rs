@@ -9,7 +9,7 @@ use futures::{
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -19,7 +19,7 @@ use weft_core::{
     managed_files::ManagedFiles,
 };
 use weft_plugin_host::{Attempt, PluginHandle};
-use weft_plugin_sdk::{CancellationToken, HOST_SLOTS, MAX_QUEUED};
+use weft_plugin_sdk::{CancellationToken, HOST_SLOTS, MAX_QUEUED, PLUGIN_SLOTS};
 use weft_storage::{
     Store,
     jobs::{
@@ -108,6 +108,7 @@ pub(crate) struct Inner {
 
 #[derive(Default)]
 struct Admission {
+    plugin_slots: HashMap<String, Weak<Semaphore>>,
     active: HashMap<JobKey, Active>,
     submissions: Vec<Completion>,
 }
@@ -794,15 +795,33 @@ impl Inner {
         progress: &ProgressState,
     ) -> Result<JobSnapshot> {
         let (queued, queue) = admission;
-        let _slot = queue
-            .observe(async {
-                tokio::select! { biased;
-                    _ = self.stop.cancelled() => Err(Error::Cancelled),
-                    _ = stop.cancelled() => Err(Error::Cancelled),
-                    slot = self.slots.acquire() => slot.map_err(|_| Error::Closed),
-                }
+        let plugin_slots = {
+            let mut admission = self.admission.lock().expect("ingest admission");
+            admission
+                .plugin_slots
+                .retain(|_, slots| slots.strong_count() != 0);
+            let entry = admission
+                .plugin_slots
+                .entry(plugin.manifest().plugin_id.clone())
+                .or_default();
+            entry.upgrade().unwrap_or_else(|| {
+                let slots = Arc::new(Semaphore::new(PLUGIN_SLOTS));
+                *entry = Arc::downgrade(&slots);
+                slots
             })
-            .await?;
+        };
+        // A slow provider may queue for its own limit without occupying host capacity.
+        let (_provider, _host) = queue.observe(async {
+            tokio::select! { biased;
+                _ = self.stop.cancelled() => Err(Error::Cancelled),
+                _ = stop.cancelled() => Err(Error::Cancelled),
+                permits = async {
+                    let provider = plugin_slots.acquire_owned().await.map_err(|_| Error::Closed)?;
+                    let host = self.slots.acquire().await.map_err(|_| Error::Closed)?;
+                    Ok((provider, host))
+                } => permits,
+            }
+        }).await?;
         drop(queued);
         let claim = file_io::phase(Phase::Claim, WaitReason::Database)
             .observe(async {
@@ -814,7 +833,7 @@ impl Inner {
                 Ok::<_, JobError>(claim)
             })
             .await?;
-        progress.claimed(claim.snapshot().attempt);
+        progress.claimed(claim.snapshot());
         let observation = Observation::begin(Operation::JobAttempt);
         let result = file_io::phase(Phase::Execute, WaitReason::None)
             .observe(self.run_claim(&claim, &plugin, context, &stop, progress))

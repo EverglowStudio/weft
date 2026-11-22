@@ -347,3 +347,57 @@ async fn postgres_expired_and_withdrawn_claims_cannot_write_frontier_or_results(
 async fn postgres_claim_lock_serializes_withdrawal_through_outer_rollback() {
     guard_holds_until_transaction_finishes(&postgres_url().await).await;
 }
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "requires an isolated WEFT_TEST_DATABASE_URL PostgreSQL fixture"]
+async fn postgres_heartbeat_and_progress_commit_during_file_lifecycle_fence() {
+    use std::time::{Duration, Instant};
+    let url = std::env::var("WEFT_TEST_DATABASE_URL").expect("isolated PostgreSQL fixture");
+    Store::migrate(&url).await.unwrap();
+    let store = Store::open(&url).await.unwrap();
+    let request = request(&store).await;
+    let jobs = JobStore::new(&store);
+    jobs.submit(request.clone()).await.unwrap();
+    let claim = jobs
+        .claim(&request.key, &request.target_node, "worker", 20_000)
+        .await
+        .unwrap();
+    let target = jobs
+        .record_root(
+            &claim,
+            SourceTarget {
+                id: "root".into(),
+                name: "file".into(),
+                version: "1".into(),
+                size: Some(10),
+                directory: false,
+            },
+        )
+        .await
+        .unwrap();
+    jobs.pin_publication(&claim, &target.key).await.unwrap();
+    jobs.start_staging(&claim, &target.key, "data.part")
+        .await
+        .unwrap();
+    let fence = jobs.begin().await.unwrap();
+    let started = Instant::now();
+    let writes = tokio::time::timeout(Duration::from_secs(1), async {
+        jobs.heartbeat(&claim, 20_000).await.unwrap();
+        jobs.progress(&claim, &target.key, "data.part", 7)
+            .await
+            .unwrap();
+    })
+    .await;
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    fence.rollback().await.unwrap();
+    let target = jobs.target(&request.key, &target.key).await.unwrap();
+    drop(jobs);
+    store.close().await.unwrap();
+    println!(
+        "METADATA_FENCE heartbeat_and_progress_ms={elapsed_ms:.3} staged_bytes={}",
+        target.staged_bytes
+    );
+    assert!(writes.is_ok());
+    assert_eq!(target.staged_bytes, 7);
+}

@@ -147,7 +147,7 @@ fn target(id: &str) -> Target {
         display_name: id.into(),
         version: "v1".into(),
         directory,
-        size: (!directory).then_some(match id {
+        size: (!directory && id != "unannounced").then_some(match id {
             "window-empty" => 0,
             "window-exact" => WINDOW_BYTES,
             "window-tail" => WINDOW_BYTES + WINDOW_TAIL,
@@ -167,7 +167,7 @@ impl Plugin for Fixture {
     fn manifest(&self) -> Manifest {
         Manifest {
             protocol_version: PROTOCOL_VERSION,
-            plugin_id: "ingest-fixture".into(),
+            plugin_id: fixture_plugin_id(&self.mode).into(),
             artifact: "v1".into(),
             capabilities: vec!["discover".into(), "resolve".into(), "read".into()],
             ..Default::default()
@@ -219,7 +219,16 @@ impl Plugin for Fixture {
         request: DiscoverRequest,
     ) -> Result<DiscoverResponse, ConnectError> {
         assert!(request.page_size <= MAX_PAGE_RECORDS as u32);
+        if self.mode == "crash-frontier" && request.target == "root" && !request.cursor.is_empty() {
+            call.cancelled.cancelled().await;
+            return Err(ConnectError::canceled(
+                "discovery stopped at the persisted frontier",
+            ));
+        }
         let (ids, next) = match (request.target.as_str(), request.cursor.as_slice()) {
+            ("root", []) if self.mode == "mixed-sizes" => {
+                (vec!["a", "unannounced", "b", "c", "d"], Vec::new())
+            }
             ("root", []) => (vec!["a", "sub"], vec![1]),
             ("root", [1]) => (vec!["a", "b"], Vec::new()),
             ("sub", []) => (vec!["a"], Vec::new()),
@@ -273,6 +282,11 @@ impl Plugin for Fixture {
             return self.read_window(call, request).await;
         }
         if self.mode == "partial-failure" && request.target.id == "b" {
+            use tokio::io::AsyncReadExt;
+            let mut socket = tokio::net::UnixStream::connect(self.marker.with_extension("failure"))
+                .await
+                .unwrap();
+            socket.read_u8().await.unwrap();
             return Err(ConnectError::data_loss("second file failed"));
         }
         if self.mode == "crash" {
@@ -310,10 +324,16 @@ impl Plugin for Fixture {
                         }).into(), ..Default::default() };
                     sequence += 1;
                 }
-                if matches!(mode.as_str(), "stall" | "progress-transfer" | "progress-read-frame") {
+                if matches!(mode.as_str(), "stall" | "crash-frontier" | "progress-transfer" | "progress-read-frame") {
                     mark(&marker, "stalled");
                     call.cancelled.cancelled().await;
                     Err(ConnectError::canceled("fixture cancelled"))?;
+                }
+                if mode == "mixed-sizes" && request.target.id == "unannounced" && call.invocation.attempt == 1 {
+                    use tokio::io::AsyncReadExt;
+                    let mut socket = tokio::net::UnixStream::connect(marker.with_extension("first-attempt")).await.unwrap();
+                    socket.read_u8().await.unwrap();
+                    Err(ConnectError::unavailable("controlled read interruption"))?;
                 }
                 if mode == "truncated" { return; }
             }
@@ -412,6 +432,13 @@ impl Harness {
     }
 }
 
+fn fixture_plugin_id(mode: &str) -> &'static str {
+    match mode {
+        "second-provider" => "second-provider",
+        _ => "ingest-fixture",
+    }
+}
+
 pub async fn register(host: &Host, mode: &str, marker: &Path) -> PluginHandle {
     let mut executable = Executable::new(std::env::current_exe().unwrap());
     executable.args = ["--exact", "plugin_child", "--ignored", "--nocapture"]
@@ -430,7 +457,7 @@ pub async fn register(host: &Host, mode: &str, marker: &Path) -> PluginHandle {
         marker.with_extension("pid").into_os_string(),
     );
     host.register(Registration {
-        plugin_id: "ingest-fixture".into(),
+        plugin_id: fixture_plugin_id(mode).into(),
         artifact: "v1".into(),
         endpoint: Endpoint::Executable(executable),
         startup_timeout: Duration::from_secs(5),

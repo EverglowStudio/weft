@@ -28,6 +28,12 @@ pub(super) mod job {
         pub placements: i64,
         pub published_files: i64,
         pub published_bytes: i64,
+        pub bytes_done_total: i64,
+        pub bytes_retried: i64,
+        pub known_bytes: i64,
+        pub files_known: i64,
+        pub files_without_size: i64,
+        pub directories_pending: i64,
         pub failure: Option<Vec<u8>>,
     }
 
@@ -58,6 +64,7 @@ pub(super) mod target {
         pub edge_id: Option<String>,
         pub stage_name: Option<String>,
         pub staged_bytes: i64,
+        pub high_water_bytes: i64,
         pub publication: Option<Vec<u8>>,
         pub final_plan: Option<Vec<u8>>,
         pub intent: Option<Vec<u8>>,

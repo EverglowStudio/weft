@@ -1,9 +1,32 @@
 //! Transaction-level exclusion for file references in this database.
 
-use crate::{StoreError, entities::metadata, repository::db};
-use sea_orm::{ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, sea_query::Expr};
+use crate::{Store, StoreError, entities::metadata, repository::db};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter,
+    sea_query::{Alias, Expr, ExprTrait, Query},
+};
 
-/// Serialize participating metadata writers on the existing platform identity row.
+impl Store {
+    /// Look up a verified local publication using the indexed content identity.
+    /// The caller holds shared CAS use through the physical manifest check and publication.
+    pub async fn has_ready_file(&self, hash: &str, size: u64) -> Result<bool, StoreError> {
+        let Ok(size) = i64::try_from(size) else {
+            return Ok(false);
+        };
+        let mut query = Query::select();
+        query
+            .column(Alias::new("item_id"))
+            .from(Alias::new("weft_item_local_file"))
+            .and_where(Expr::col(Alias::new("hash")).eq(hash))
+            .and_where(Expr::col(Alias::new("status")).eq("ready"))
+            .and_where(Expr::col(Alias::new("verified_bytes")).eq(size))
+            .limit(1);
+        Ok(db!(self.connection().query_one(&query))?.is_some())
+    }
+}
+
+/// Serialize transactions changing file references or their visibility to garbage collection.
+/// Lease heartbeats, staging receipts and progress counters keep their job row locks only.
 ///
 /// Call immediately after starting the outer transaction, before any job,
 /// publication-scope, Item-space, management or dirty-root SQL lock. Borrowed

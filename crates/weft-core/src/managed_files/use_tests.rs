@@ -88,17 +88,19 @@ async fn intact(cas: &Cas) {
 // and cancellation-before-dequeue deterministic, without mocking filesystem or lock calls.
 fn paused_queue(store: FileStore) -> (ManagedFiles, oneshot::Sender<()>) {
     let (tx, rx) = mpsc::channel(MANAGED_FILE_QUEUE_CAPACITY);
+    let (reads, read_rx) = mpsc::channel(MANAGED_FILE_QUEUE_CAPACITY);
     let stop = CancellationToken::new();
     let (start, started) = oneshot::channel();
     let worker_store = store.clone();
     let worker_stop = stop.clone();
     let task = crate::spawn(async move {
         started.await.map_err(|_| TaskError::ExecutorStopped)?;
-        run(worker_store, rx, worker_stop).await
+        run(worker_store, rx, read_rx, worker_stop).await
     });
     (
         ManagedFiles {
             tx: Mutex::new(tx),
+            reads,
             stop,
             done: async move { task.wait().await? }.boxed().shared(),
             writer_store: store,
@@ -512,4 +514,65 @@ async fn owned_candidate_keeps_original_guard_through_queued_close_and_cleanup()
         .await
         .unwrap();
     intact(&cas).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "256 MiB per distinct source; run on an isolated local CAS"]
+async fn concurrent_import_and_shared_use_measurement() {
+    use futures::future::join_all;
+    use std::{io::Write, time::Instant};
+
+    const BYTES: u64 = 256 * 1024 * 1024;
+    let directory = tempfile::tempdir().unwrap();
+    let sources: Vec<_> = (0..4)
+        .map(|tag| {
+            let path = directory.path().join(format!("source-{tag}"));
+            let mut file = fs::File::create(&path).unwrap();
+            file.set_len(BYTES).unwrap();
+            file.write_all(&[tag]).unwrap();
+            file.sync_all().unwrap();
+            path
+        })
+        .collect();
+    let store = FileStore::open(directory.path().join("cas")).unwrap();
+    let files = ManagedFiles::new(store);
+    let sequential = Instant::now();
+    for source in &sources[..2] {
+        assert_eq!(files.import_file(source).await.unwrap().size, BYTES);
+    }
+    let sequential_s = sequential.elapsed().as_secs_f64();
+    let concurrent = Instant::now();
+    let mut latency_ms = Vec::new();
+    let observer = async {
+        // The unique staging entry establishes actual import work has started.
+        let staging = directory.path().join("cas/staging");
+        while fs::read_dir(&staging).unwrap().next().is_none() {
+            tokio::task::yield_now().await;
+        }
+        for _ in 0..2 {
+            latency_ms.extend(
+                join_all((0..12).map(|_| async {
+                    let started = Instant::now();
+                    drop(files.acquire_use().await.unwrap());
+                    started.elapsed().as_secs_f64() * 1e3
+                }))
+                .await,
+            );
+        }
+    };
+    let (a, b, _) = tokio::join!(
+        files.import_file(&sources[2]),
+        files.import_file(&sources[3]),
+        observer
+    );
+    assert_ne!(a.unwrap().hash, b.unwrap().hash);
+    let concurrent_s = concurrent.elapsed().as_secs_f64();
+    files.close().await.unwrap();
+    latency_ms.sort_by(f64::total_cmp);
+    println!(
+        "CAS_IMPORT bytes={BYTES} sequential_s={sequential_s:.4} concurrent_s={concurrent_s:.4} ratio={:.4} samples={} p95_ms={:.4}",
+        concurrent_s / sequential_s,
+        latency_ms.len(),
+        latency_ms[(latency_ms.len() * 95).div_ceil(100) - 1]
+    );
 }

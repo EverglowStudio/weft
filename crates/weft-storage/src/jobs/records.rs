@@ -50,6 +50,12 @@ pub(super) fn record(row: job::Model) -> JobResult<JobRecord> {
         || row.published_files < 0
         || row.published_files > row.targets
         || row.published_bytes < 0
+        || row.bytes_done_total < 0
+        || row.bytes_retried < 0
+        || row.known_bytes < 0
+        || !(row.published_files..=row.targets).contains(&row.files_known)
+        || !(0..=row.files_known).contains(&row.files_without_size)
+        || !(0..=row.targets - row.files_known).contains(&row.directories_pending)
     {
         return Err(JobError::Schema);
     }
@@ -153,6 +159,7 @@ pub(super) fn full(row: job::Model) -> JobResult<JobSnapshot> {
     {
         return Err(JobError::Schema);
     }
+    let transfer = transfer(&row)?;
     Ok(JobSnapshot {
         request,
         request_digest: row.request_digest,
@@ -166,7 +173,20 @@ pub(super) fn full(row: job::Model) -> JobResult<JobSnapshot> {
         placements: row.placements as u64,
         published_files: row.published_files as u64,
         published_bytes: row.published_bytes as u64,
+        transfer,
         failure,
+    })
+}
+
+pub(super) fn transfer(row: &job::Model) -> JobResult<JobTransfer> {
+    Ok(JobTransfer {
+        bytes_done_total: u64::try_from(row.bytes_done_total).map_err(|_| JobError::Schema)?,
+        bytes_retried: u64::try_from(row.bytes_retried).map_err(|_| JobError::Schema)?,
+        known_bytes: u64::try_from(row.known_bytes).map_err(|_| JobError::Schema)?,
+        files_known: u64::try_from(row.files_known).map_err(|_| JobError::Schema)?,
+        files_without_size: u64::try_from(row.files_without_size).map_err(|_| JobError::Schema)?,
+        directories_pending: u64::try_from(row.directories_pending)
+            .map_err(|_| JobError::Schema)?,
     })
 }
 
@@ -232,6 +252,7 @@ fn target_checked(row: target::Model) -> JobResult<TargetSnapshot> {
     if source.key() != row.target_key
         || source.directory != row.directory
         || row.staged_bytes < 0
+        || row.high_water_bytes < row.staged_bytes
         || row.cursor.len() > MAX_CONTROL_BYTES
     {
         return Err(JobError::Schema);
@@ -386,6 +407,7 @@ fn target_checked(row: target::Model) -> JobResult<TargetSnapshot> {
         edge_id: row.edge_id,
         stage_name: row.stage_name,
         staged_bytes: row.staged_bytes as u64,
+        high_water_bytes: row.high_water_bytes as u64,
         intent,
         sealed: row.sealed,
         publication,

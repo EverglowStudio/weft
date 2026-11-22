@@ -1,5 +1,9 @@
+mod checkpoint;
+
 use crate::{Error, Result, disk::Verified, progress::ProgressState, runtime::Inner};
+use futures::stream::{FuturesUnordered, StreamExt};
 use std::sync::Arc;
+use tokio::sync::mpsc;
 use weft_core::diagnostics::file_io::{self, Counter, Phase, WaitReason};
 use weft_core::files::OwnedFile;
 use weft_plugin_host::{Attempt, PluginHandle};
@@ -15,6 +19,7 @@ use weft_storage::{
 // Each Read keeps the existing per-call deadline, including provider work and
 // backpressure. Windowing bounds a call without limiting the whole-file duration.
 const READ_WINDOW_BYTES: u64 = 64 * 1024 * 1024;
+const TARGET_CONCURRENCY: usize = 4;
 
 pub(crate) async fn run(
     inner: &Arc<Inner>,
@@ -27,7 +32,9 @@ pub(crate) async fn run(
 ) -> Result<()> {
     let (attempt, progress) = observed;
     let key = &claim.snapshot().request.key;
-    if claim.snapshot().root_target.is_none() {
+    let root = if let Some(root) = &claim.snapshot().root_target {
+        root.clone()
+    } else {
         progress.target(None);
         let target = resolve(
             inner,
@@ -38,9 +45,194 @@ pub(crate) async fn run(
             progress,
         )
         .await?;
-        sql(inner.jobs.record_root(claim, source(&target))).await?;
+        let root = sql(inner.jobs.record_root(claim, source(&target))).await?;
+        progress.discovered([&root.source]);
+        root.key
+    };
+    let (checkpoints, checkpoint_task) =
+        checkpoint::Checkpoints::start(inner.jobs.clone(), claim.clone());
+    let pipeline = Pipeline {
+        checkpoints: &checkpoints,
+        inner,
+        claim,
+        plugin,
+        context,
+        attempt,
+        progress,
+        disk_stop,
+        writer_stop,
+        root,
+    };
+    let (files, receive) = mpsc::channel(256);
+    let discovery = async {
+        let result = pipeline.discover(files).await;
+        if result.is_err() {
+            pipeline.cancel();
+        }
+        result
+    };
+    let (discovered, downloaded) = tokio::join!(discovery, pipeline.downloads(receive));
+    drop(checkpoints);
+    let flushed = checkpoint_task.await?;
+    let work = match (discovered, downloaded) {
+        (Err(discovery), Err(download)) if discovery.interrupted() => Err(download),
+        (Err(discovery), download) => Err(with_cleanup(discovery, download.err())),
+        (_, result) => result,
+    };
+    match (work, flushed) {
+        (Err(error), flush) => return Err(with_cleanup(error, flush.err())),
+        (Ok(()), flush) => flush?,
     }
-    while let Some(mut target) = sql(inner.jobs.next_target(key)).await? {
+    while let Some(placement) = sql(inner.jobs.next_placement(key)).await? {
+        attempt.ensure_current()?;
+        progress.target(Some(&placement.target_key));
+        progress.phase(ProgressPhase::Publish, ProgressStageState::Running);
+        file_io::phase(Phase::Publish, WaitReason::Database)
+            .observe(inner.store.publish_job_placement(
+                claim,
+                &placement.parent_item_id,
+                &placement.target_key,
+            ))
+            .await?;
+        progress.phase(ProgressPhase::Publish, ProgressStageState::Finished);
+    }
+    Ok(())
+}
+
+struct Pipeline<'a> {
+    checkpoints: &'a checkpoint::Checkpoints,
+    inner: &'a Inner,
+    claim: &'a JobClaim,
+    plugin: &'a PluginHandle,
+    context: &'a [u8],
+    attempt: &'a Attempt,
+    progress: &'a ProgressState,
+    disk_stop: &'a weft_core::CancellationToken,
+    writer_stop: &'a CancellationToken,
+    root: String,
+}
+
+impl Pipeline<'_> {
+    fn cancel(&self) {
+        self.attempt.cancel();
+        self.disk_stop.cancel();
+        self.writer_stop.cancel();
+    }
+
+    async fn discover(&self, files: mpsc::Sender<TargetSnapshot>) -> Result<()> {
+        let key = &self.claim.snapshot().request.key;
+        let mut after = String::new();
+        loop {
+            let page = sql(self.inner.jobs.pending_files(key, &after, MAX_PAGE)).await?;
+            let Some(last) = page.last() else { break };
+            after.clone_from(&last.key);
+            for target in page {
+                self.attempt.ensure_current()?;
+                files.send(target).await.map_err(|_| Error::Cancelled)?;
+            }
+        }
+        while let Some(directory) = sql(self.inner.jobs.next_directory(key)).await? {
+            self.attempt.ensure_current()?;
+            let progress = self.progress.for_target(&directory.key);
+            if directory.item_id.is_none() {
+                self.publish(directory.clone()).await?;
+            }
+            // Only this task appends to the queue. Await capacity before asking
+            // the provider for another batch, including pages containing only directories.
+            drop(files.reserve().await.map_err(|_| Error::Cancelled)?);
+            progress.phase(ProgressPhase::Discover, ProgressStageState::Running);
+            let (attempt, receiver) = progress.provider_attempt(self.attempt);
+            let page = file_io::phase(Phase::Discover, WaitReason::Provider)
+                .observe(progress.observe(
+                    receiver,
+                    self.plugin.discover(
+                        &attempt,
+                        DiscoverRequest {
+                            target: directory.source.id.clone(),
+                            cursor: directory.cursor.clone(),
+                            page_size: MAX_PAGE,
+                            context: self.context.to_vec(),
+                            ..Default::default()
+                        },
+                        self.inner.config.call_timeout,
+                    ),
+                ))
+                .await?;
+            progress.phase(ProgressPhase::Discover, ProgressStageState::Finished);
+            let entries = page.targets.iter().map(source).collect::<Vec<_>>();
+            let inserted = sql(self.inner.jobs.record_page(
+                self.claim,
+                &directory.key,
+                &directory.cursor,
+                page.next_cursor,
+                &entries,
+            ))
+            .await?;
+            progress.discovered(inserted.iter().map(|target| &target.source));
+            for target in inserted
+                .into_iter()
+                .filter(|target| !target.source.directory)
+            {
+                files.send(target).await.map_err(|_| Error::Cancelled)?;
+            }
+        }
+        self.progress.discovered_all();
+        Ok(())
+    }
+
+    async fn downloads(&self, mut files: mpsc::Receiver<TargetSnapshot>) -> Result<()> {
+        let mut active = FuturesUnordered::new();
+        let mut open = true;
+        let mut failure = None;
+        while open || !active.is_empty() {
+            tokio::select! {
+                target = files.recv(), if open && active.len() < TARGET_CONCURRENCY => {
+                    if let Some(target) = target {
+                        active.push(self.publish(target));
+                    } else {
+                        open = false;
+                    }
+                }
+                Some(result) = active.next(), if !active.is_empty() => {
+                    if let Err(error) = result {
+                        if failure.is_none() {
+                            files.close();
+                            open = false;
+                            self.cancel();
+                        }
+                        failure = Some(match failure.take() {
+                            None => error,
+                            Some(previous) => with_cleanup(previous, Some(error)),
+                        });
+                    }
+                }
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    async fn publish(&self, mut target: TargetSnapshot) -> Result<()> {
+        let Self {
+            inner,
+            claim,
+            plugin,
+            context,
+            progress,
+            disk_stop,
+            writer_stop,
+            ..
+        } = self;
+        let branch;
+        let attempt = if target.source.directory || target.key == self.root {
+            self.attempt
+        } else {
+            branch = self.attempt.child(&target.key)?;
+            &branch
+        };
+        let scoped = progress.for_target(&target.key);
+        let progress = &scoped;
+        let observed = (attempt, progress);
+        let key = &claim.snapshot().request.key;
         attempt.ensure_current()?;
         progress.target(Some(&target.key));
         if target.item_id.is_none() {
@@ -58,11 +250,12 @@ pub(crate) async fn run(
                         plugin,
                         context,
                         observed,
+                        self.checkpoints,
                         writer_stop,
                         &target,
                     )
                     .await?;
-                    owned = Some(candidate);
+                    owned = candidate;
                     downloaded
                 };
             }
@@ -75,6 +268,9 @@ pub(crate) async fn run(
             file_io::phase(Phase::Publish, WaitReason::Database)
                 .observe(inner.store.publish_job_target(claim, &target.key))
                 .await?;
+            if !target.source.directory {
+                progress.target_done();
+            }
             progress.phase(ProgressPhase::Publish, ProgressStageState::Finished);
             if let Some(name) = &target.stage_name {
                 progress.phase(ProgressPhase::Cleanup, ProgressStageState::Running);
@@ -83,54 +279,9 @@ pub(crate) async fn run(
                     .await?;
                 progress.phase(ProgressPhase::Cleanup, ProgressStageState::Finished);
             }
-            target = sql(inner.jobs.target(key, &target.key)).await?;
         }
-        if target.source.directory && !target.enumerated {
-            attempt.ensure_current()?;
-            progress.phase(ProgressPhase::Discover, ProgressStageState::Running);
-            let (provider_attempt, receiver) = progress.provider_attempt(attempt);
-            let page = file_io::phase(Phase::Discover, WaitReason::Provider)
-                .observe(progress.observe(
-                    receiver,
-                    plugin.discover(
-                        &provider_attempt,
-                        DiscoverRequest {
-                            target: target.source.id.clone(),
-                            cursor: target.cursor.clone(),
-                            page_size: MAX_PAGE,
-                            context: context.to_vec(),
-                            ..Default::default()
-                        },
-                        inner.config.call_timeout,
-                    ),
-                ))
-                .await?;
-            progress.phase(ProgressPhase::Discover, ProgressStageState::Finished);
-            let entries: Vec<_> = page.targets.iter().map(source).collect();
-            sql(inner.jobs.record_page(
-                claim,
-                &target.key,
-                &target.cursor,
-                page.next_cursor,
-                &entries,
-            ))
-            .await?;
-        }
+        Ok(())
     }
-    while let Some(placement) = sql(inner.jobs.next_placement(key)).await? {
-        attempt.ensure_current()?;
-        progress.target(Some(&placement.target_key));
-        progress.phase(ProgressPhase::Publish, ProgressStageState::Running);
-        file_io::phase(Phase::Publish, WaitReason::Database)
-            .observe(inner.store.publish_job_placement(
-                claim,
-                &placement.parent_item_id,
-                &placement.target_key,
-            ))
-            .await?;
-        progress.phase(ProgressPhase::Publish, ProgressStageState::Finished);
-    }
-    Ok(())
 }
 
 async fn resolve(
@@ -187,9 +338,10 @@ async fn download(
     plugin: &PluginHandle,
     context: &[u8],
     observed: (&Attempt, &ProgressState),
+    checkpoints: &checkpoint::Checkpoints,
     writer_stop: &CancellationToken,
     previous: &TargetSnapshot,
-) -> Result<(TargetSnapshot, OwnedFile)> {
+) -> Result<(TargetSnapshot, Option<OwnedFile>)> {
     let (attempt, progress) = observed;
     file_io::phase(Phase::Download, WaitReason::Provider)
         .observe(async {
@@ -202,7 +354,10 @@ async fn download(
                 progress,
             )
             .await?;
-            let target = sql(inner.jobs.resolved(claim, &previous.key, source(&resolved))).await?;
+            let mut pinned = source(&resolved);
+            // Resolution may omit a length already committed by discovery or an earlier EOF.
+            pinned.size = pinned.size.or(previous.source.size);
+            let target = sql(inner.jobs.resolved(claim, &previous.key, pinned)).await?;
             if let Some(name) = &target.stage_name {
                 progress.phase(ProgressPhase::Cleanup, ProgressStageState::Running);
                 file_io::phase(Phase::Cleanup, WaitReason::BlockingIo)
@@ -214,19 +369,25 @@ async fn download(
             // Persist the staging identity first. A crash can leave a missing scratch
             // file, but cannot create an unidentifiable file outside the durable job.
             sql(inner.jobs.start_staging(claim, &target.key, &name)).await?;
-            let size = resolved
-                .size
-                .ok_or(Error::Invalid("resolved file has no size"))?;
+            let size = target.source.size;
+            if previous.source.size.is_none()
+                && let Some(size) = size
+            {
+                progress.resolved_size(size);
+            }
             let writer = inner.staging.writer(&name, size, writer_stop.clone())?;
-            progress.transfer(0, size);
+            progress.transfer(0, 0, size, target.high_water_bytes);
             let mut bytes = 0_u64;
-            let mut checkpoint = 0_u64;
+            let checkpoint_target: Arc<str> = Arc::from(target.key.as_str());
+            let checkpoint_stage: Arc<str> = Arc::from(name.as_str());
             let (received, cleanup) = loop {
                 if let Err(error) = attempt.ensure_current() {
                     break (Err(error.into()), Ok(()));
                 }
-                let length = (size - bytes).min(READ_WINDOW_BYTES);
-                let end = bytes + length;
+                let length = resolved
+                    .size
+                    .map(|size| (size - bytes).min(READ_WINDOW_BYTES));
+                let end = length.map(|length| bytes + length).or(size);
                 let (provider_attempt, receiver) = progress.provider_attempt(attempt);
                 let mut stream = match plugin.read(
                     &provider_attempt,
@@ -234,7 +395,7 @@ async fn download(
                         // The resolved identity and full size remain pinned across calls.
                         target: Some(resolved.clone()).into(),
                         offset: bytes,
-                        length: Some(length),
+                        length,
                         context: context.to_vec(),
                         ..Default::default()
                     },
@@ -256,22 +417,31 @@ async fn download(
                                 bytes = bytes
                                     .checked_add(frame.data.len() as u64)
                                     .ok_or(Error::SourceChanged)?;
-                                if bytes > end {
+                                if bytes > claim.snapshot().request.max_file_bytes {
+                                    return Err(JobError::FileSizeLimit {
+                                        observed: bytes,
+                                        limit: claim.snapshot().request.max_file_bytes,
+                                    }
+                                    .into());
+                                }
+                                if end.is_some_and(|end| bytes > end) {
                                     return Err(Error::SourceChanged);
                                 }
+                                let credit = checkpoints.reserve(frame.data.len()).await?;
                                 writer.write(frame.data).await?;
-                                progress.transfer(bytes, size);
-                                if bytes - checkpoint >= weft_core::files::CHECKPOINT_BYTES {
-                                    // Received progress is cumulative across windows, not
-                                    // durable availability. The final writer still syncs.
-                                    sql(inner.jobs.progress(claim, &target.key, &name, bytes))
-                                        .await?;
-                                    checkpoint = bytes;
-                                }
+                                checkpoints
+                                    .received(&checkpoint_target, &checkpoint_stage, bytes, credit)
+                                    .await?;
+                                progress.transfer(
+                                    frame.offset,
+                                    bytes,
+                                    size,
+                                    target.high_water_bytes,
+                                );
                             }
                             complete = frame.complete;
                         }
-                        if !complete || bytes != end {
+                        if !complete || end.is_some_and(|end| bytes != end) {
                             return Err(Error::SourceChanged);
                         }
                         Ok(())
@@ -287,7 +457,8 @@ async fn download(
                     .await
                     .map_err(Error::from);
                 // The loop also performs one zero-length Read for an empty file.
-                if received.is_err() || cleanup.is_err() || bytes == size {
+                if received.is_err() || cleanup.is_err() || length.is_none() || Some(bytes) == size
+                {
                     break (received, cleanup);
                 }
             };
@@ -295,7 +466,12 @@ async fn download(
                 writer_stop.cancel();
             }
             progress.phase(ProgressPhase::Verify, ProgressStageState::Running);
-            let verified = writer.finish().await;
+            let (verified, persisted) = tokio::join!(writer.finish(), checkpoints.flush());
+            let verified = match (verified, persisted) {
+                (Ok(value), Ok(())) => Ok(value),
+                (Ok(_), Err(error)) => Err(error),
+                (Err(error), flush) => Err(with_cleanup(error, flush.err())),
+            };
             let verified = match (received, cleanup, verified) {
                 (Ok(()), Ok(()), Ok(value)) => value,
                 (Err(Error::Invalid("staging worker ended")), cleanup, Err(disk)) => {
@@ -310,7 +486,12 @@ async fn download(
             progress.phase(ProgressPhase::Verify, ProgressStageState::Finished);
             attempt.ensure_current()?;
             let Verified { hash, size, owned } = verified;
-            sql(inner.jobs.progress(claim, &target.key, &name, size)).await?;
+            if target.source.size.is_none() {
+                let mut source = target.source.clone();
+                source.size = Some(size);
+                sql(inner.jobs.resolved(claim, &target.key, source)).await?;
+                progress.resolved_size(size);
+            }
             let file = Some(ItemFile {
                 hash,
                 size,
@@ -340,47 +521,65 @@ async fn seal(
         .and_then(|intent| intent.file.as_ref())
         .ok_or(JobError::Schema)?;
     progress.phase(ProgressPhase::Seal, ProgressStageState::Running);
-    let mut reused = false;
-    match inner.files.ready_path(&file.hash).await {
-        Ok(path) => {
-            let size =
-                tokio::task::spawn_blocking(move || std::fs::metadata(path).map(|meta| meta.len()))
-                    .await??;
-            if size != file.size {
-                return Err(Error::SourceChanged);
-            }
-            file_io::record(Counter::DedupHits, 1);
-            reused = true;
-        }
-        Err(weft_core::managed_files::ManagedFileError::File(weft_core::files::FileError::Io(
-            error,
-        ))) if error.kind() == std::io::ErrorKind::NotFound => {
-            // The `weft-core` CAS future is not dropped on cancellation: its supplied token
-            // interrupts scans, and awaiting it joins the actual blocking work.
-            let manifest = if let Some(owned) = owned {
-                if owned.manifest().hash != file.hash || owned.manifest().size != file.size {
-                    return Err(Error::SourceChanged);
-                }
+    let ready = file_io::phase(Phase::CasReady, WaitReason::Database)
+        .observe(inner.store.has_ready_file(&file.hash, file.size))
+        .await?;
+    let existing =
+        if ready {
+            // The local Ready fact attests to verified content. Opening the fixed manifest
+            // also checks that the immutable blob is present and has its declared size.
+            Some(
                 inner
                     .files
-                    .seal_owned_stream_cancellable(owned, stop.clone())
-                    .await?
-            } else {
-                // After restart there is no live ownership capability. Reverify
-                // the durable raw scratch with the original mutable-source import.
-                let path = inner
-                    .staging
-                    .path(target.stage_name.as_deref().ok_or(JobError::Schema)?)?;
-                inner
-                    .files
-                    .import_file_cancellable(path, stop.clone())
-                    .await?
-            };
-            if manifest.hash != file.hash || manifest.size != file.size {
+                    .open_reader(&file.hash)
+                    .await
+                    .map(|reader| reader.manifest().size),
+            )
+        } else if owned.is_none() {
+            // A crash may leave published bytes before SQL recorded Ready. An unproven
+            // object still needs full verification when no live candidate is available.
+            Some(match inner.files.ready_path(&file.hash).await {
+                Ok(path) => Ok(tokio::task::spawn_blocking(move || {
+                    std::fs::metadata(path).map(|m| m.len())
+                })
+                .await??),
+                Err(error) => Err(error),
+            })
+        } else {
+            None
+        };
+    let reused = match existing {
+        Some(Ok(size)) if size == file.size => true,
+        Some(Ok(_)) => return Err(Error::SourceChanged),
+        Some(Err(weft_core::managed_files::ManagedFileError::File(
+            weft_core::files::FileError::Io(error),
+        ))) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Some(Err(error)) => return Err(error.into()),
+        None => false,
+    };
+    if reused {
+        file_io::record(Counter::DedupHits, 1);
+    } else {
+        let manifest = if let Some(owned) = owned {
+            if owned.manifest().hash != file.hash || owned.manifest().size != file.size {
                 return Err(Error::SourceChanged);
             }
+            inner
+                .files
+                .seal_owned_stream_cancellable(owned, stop.clone())
+                .await?
+        } else {
+            let path = inner
+                .staging
+                .path(target.stage_name.as_deref().ok_or(JobError::Schema)?)?;
+            inner
+                .files
+                .import_file_cancellable(path, stop.clone())
+                .await?
+        };
+        if manifest.hash != file.hash || manifest.size != file.size {
+            return Err(Error::SourceChanged);
         }
-        Err(error) => return Err(error.into()),
     }
     sql(inner.jobs.sealed(claim, &target.key, &file.hash, file.size)).await?;
     progress.phase(

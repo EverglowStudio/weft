@@ -78,10 +78,8 @@ impl SubmitJob {
         validate_name(&self.name)?;
         if let Some(root) = &self.expected_root {
             root.validate()?;
-            if !root.directory && (root.version.is_empty() || root.size.is_none()) {
-                return Err(JobError::Invalid(
-                    "expected file root requires a version and size",
-                ));
+            if !root.directory && root.version.is_empty() {
+                return Err(JobError::Invalid("expected file root requires a version"));
             }
         }
         if let Some(parent) = &self.parent_item_id {
@@ -166,7 +164,26 @@ pub struct JobSnapshot {
     pub placements: u64,
     pub published_files: u64,
     pub published_bytes: u64,
+    pub transfer: JobTransfer,
     pub failure: Option<JobFailure>,
+}
+
+/// One absolute writer receipt for a specific target and staged file.
+pub struct TransferCheckpoint {
+    pub target: String,
+    pub stage: String,
+    pub bytes: u64,
+}
+
+/// Durable byte and discovery counters for the whole job.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobTransfer {
+    pub bytes_done_total: u64,
+    pub bytes_retried: u64,
+    pub known_bytes: u64,
+    pub files_known: u64,
+    pub files_without_size: u64,
+    pub directories_pending: u64,
 }
 
 /// The private random token is not exposed through snapshots or Debug output.
@@ -230,6 +247,8 @@ pub struct TargetSnapshot {
     pub edge_id: Option<String>,
     pub stage_name: Option<String>,
     pub staged_bytes: u64,
+    /// Maximum byte position durably reached across all attempts.
+    pub high_water_bytes: u64,
     pub intent: Option<PublishIntent>,
     pub sealed: bool,
     pub publication: Option<PublicationReceipt>,

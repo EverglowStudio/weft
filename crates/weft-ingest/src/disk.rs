@@ -2,7 +2,7 @@ use crate::{Error, Result};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io,
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -34,7 +34,7 @@ pub(crate) struct Writer {
 pub(crate) struct Verified {
     pub hash: String,
     pub size: u64,
-    pub owned: OwnedFile,
+    pub owned: Option<OwnedFile>,
 }
 
 impl Staging {
@@ -150,33 +150,53 @@ impl Staging {
         Ok(())
     }
 
+    fn reserve(&self, name: &str, bytes: u64, initial: bool) -> Result<()> {
+        let mut reservations = self.reservations.lock().expect("staging reservations");
+        let previous = reservations.get(name).copied();
+        if initial != previous.is_none() || (initial && reservations.len() == MAX_STAGE_FILES) {
+            return Err(Error::Capacity);
+        }
+        let old = previous.unwrap_or(0);
+        let growth = bytes.checked_sub(old).ok_or(Error::Capacity)?;
+        let total = reservations
+            .values()
+            .try_fold(growth, |sum, size| sum.checked_add(*size));
+        if total.is_none_or(|sum| sum > self.limit) {
+            return Err(Error::Capacity);
+        }
+        reservations.insert(name.into(), bytes);
+        Ok(())
+    }
+
     pub fn writer(
         self: &Arc<Self>,
         name: &str,
-        size: u64,
+        size: Option<u64>,
         stop: CancellationToken,
     ) -> Result<Writer> {
         let path = self.path(name)?;
-        {
-            let mut reservations = self.reservations.lock().expect("staging reservations");
-            let used = reservations
-                .values()
-                .try_fold(0_u64, |sum, value| sum.checked_add(*value))
-                .ok_or(Error::Capacity)?;
-            if reservations.contains_key(name)
-                || reservations.len() == MAX_STAGE_FILES
-                || used.checked_add(size).is_none_or(|sum| sum > self.limit)
-            {
-                return Err(Error::Capacity);
-            }
-            reservations.insert(name.to_owned(), size);
-        }
-        let files = self.files.clone();
+        self.reserve(name, size.unwrap_or(0), true)?;
+        let staging = self.clone();
+        let name = name.to_owned();
         let (send, mut receive) = mpsc::channel::<Vec<u8>>(1);
         let observation = file_io::phase(Phase::StageWrite, WaitReason::BlockingIo);
         let done = tokio::task::spawn_blocking(move || {
             observation.observe_sync(|| {
-                let mut file = files.create_owned_file(path, size).map_err(staging_error)?;
+                let mut file = match size {
+                    Some(size) => Output::Known(
+                        staging
+                            .files
+                            .create_owned_file(&path, size)
+                            .map_err(staging_error)?,
+                    ),
+                    None => Output::Streaming {
+                        file: OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&path)?,
+                        hash: blake3::Hasher::new(),
+                    },
+                };
                 let disk_stop = weft_core::CancellationToken::new();
                 let mut written = 0_u64;
                 file_io::current().waiting(WaitReason::WriterInput);
@@ -185,38 +205,63 @@ impl Staging {
                     if stop.is_cancelled() {
                         return Err(Error::Cancelled);
                     }
+                    let end = written
+                        .checked_add(bytes.len() as u64)
+                        .ok_or(Error::SourceChanged)?;
                     if bytes.len() > weft_plugin_sdk::MAX_CHUNK_BYTES
-                        || written
-                            .checked_add(bytes.len() as u64)
-                            .is_none_or(|end| end > size)
+                        || size.is_some_and(|size| end > size)
                     {
                         return Err(Error::SourceChanged);
                     }
-                    file.write(&bytes, &disk_stop)
-                        .map_err(|error| staging_error(error.into()))?;
-                    written += bytes.len() as u64;
+                    match &mut file {
+                        Output::Known(file) => file
+                            .write(&bytes, &disk_stop)
+                            .map_err(|error| staging_error(error.into()))?,
+                        Output::Streaming { file, hash } => {
+                            staging.reserve(&name, end, false)?;
+                            file.write_all(&bytes)?;
+                            hash.update(&bytes);
+                        }
+                    }
+                    written = end;
                     file_io::current().waiting(WaitReason::WriterInput);
                 }
                 if stop.is_cancelled() {
                     return Err(Error::Cancelled);
                 }
-                if written != size {
+                if size.is_some_and(|size| written != size) {
                     return Err(Error::SourceChanged);
                 }
                 file_io::current().waiting(WaitReason::BlockingIo);
-                let owned = file
-                    .finish(&disk_stop)
-                    .map_err(|error| staging_error(error.into()))?;
-                let verified = Verified {
-                    hash: owned.manifest().hash.clone(),
+                let (hash, owned) = match file {
+                    Output::Known(file) => {
+                        let owned = file
+                            .finish(&disk_stop)
+                            .map_err(|error| staging_error(error.into()))?;
+                        (owned.manifest().hash.clone(), Some(owned))
+                    }
+                    Output::Streaming { file, hash } => {
+                        file.sync_all()?;
+                        File::open(&staging.root)?.sync_all()?;
+                        (hash.finalize().to_hex().to_string(), None)
+                    }
+                };
+                Ok(Verified {
+                    hash,
                     size: written,
                     owned,
-                };
-                Ok(verified)
+                })
             })
         });
         Ok(Writer { send, done })
     }
+}
+
+// An unannounced length streams to durable scratch. Its EOF establishes the
+// size and digest for the SQL intent before the ordinary CAS import seals it.
+enum Output {
+    Known(weft_core::files::OwnedFileWriter),
+    Streaming { file: File, hash: blake3::Hasher },
 }
 
 fn staging_error(error: ManagedFileError) -> Error {
@@ -290,7 +335,9 @@ mod tests {
         // A deterministic real filesystem failure without exhausting the host
         // disk or relying on permission denial when the test runs as root.
         std::fs::create_dir(staging.path(&name).unwrap()).unwrap();
-        let writer = staging.writer(&name, 8, CancellationToken::new()).unwrap();
+        let writer = staging
+            .writer(&name, Some(8), CancellationToken::new())
+            .unwrap();
         assert!(matches!(writer.finish().await, Err(Error::Io(_))));
         std::fs::remove_dir(staging.path(&name).unwrap()).unwrap();
         staging.remove(&name).await.unwrap();

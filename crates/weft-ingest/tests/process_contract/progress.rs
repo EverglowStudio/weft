@@ -140,3 +140,101 @@ async fn both_read_progress_paths_keep_writer_receipts_separate_and_drop_does_no
         h.close(false).await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn five_files_with_an_unannounced_length_keep_byte_and_retry_totals() {
+    use tokio::io::AsyncWriteExt;
+    let h = Harness::open("mixed-sizes", WAIT, SIZE * 6).await;
+    let request = h.request("root").await;
+    let gate = tokio::net::UnixListener::bind(h.marker.with_extension("first-attempt")).unwrap();
+    h.runtime.submit(request.clone()).await.unwrap();
+    let first = h
+        .runtime
+        .start(&request.key, h.plugin.clone(), Vec::new())
+        .await
+        .unwrap();
+    let (mut gate, _) = tokio::time::timeout(WAIT, gate.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let unknown = weft_storage::jobs::SourceTarget {
+        id: "unannounced".into(),
+        name: "unannounced".into(),
+        version: "v1".into(),
+        size: None,
+        directory: false,
+    }
+    .key();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if h.runtime
+                .jobs()
+                .target(&request.key, &unknown)
+                .await
+                .unwrap()
+                .staged_bytes
+                > 0
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let original = first.progress().latest();
+    assert_ne!(
+        original.total_kind,
+        weft_plugin_sdk::ProgressTotalKind::Exact
+    );
+    assert!(original.percent.is_none_or(|p| p <= 99));
+    gate.write_u8(1).await.unwrap();
+    assert!(first.wait().await.is_err());
+    let persisted = h
+        .runtime
+        .jobs()
+        .query(&request.key)
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
+    let retry = h
+        .runtime
+        .start(&request.key, h.plugin.clone(), Vec::new())
+        .await
+        .unwrap();
+    let mut updates = retry.progress();
+    let mut last = 0;
+    let mut samples = 0;
+    while let Some(update) = updates.message().await {
+        assert!(update.bytes_done_total >= last);
+        if update.attempt == Some(2) {
+            assert!(
+                update.restored && update.bytes_done_total >= persisted.transfer.bytes_done_total
+            );
+        }
+        if !matches!(update.outcome, ProgressOutcome::Succeeded) {
+            assert!(update.percent.is_none_or(|p| p <= 99));
+        }
+        last = update.bytes_done_total;
+        samples += 1;
+    }
+    let record = retry.wait().await.unwrap();
+    let done = updates.latest();
+    assert_eq!(done.percent, Some(100));
+    assert_eq!(done.bytes_done_total, 5 * SIZE);
+    assert_eq!(done.bytes_total, Some(5 * SIZE));
+    assert_eq!(done.total_kind, weft_plugin_sdk::ProgressTotalKind::Exact);
+    assert_eq!(
+        (done.targets_done, done.targets_known, done.targets_final),
+        (5, 5, true)
+    );
+    assert!(done.bytes_retried >= weft_plugin_sdk::MAX_CHUNK_BYTES as u64);
+    assert_eq!(record.transfer.bytes_retried, done.bytes_retried);
+    assert_eq!(record.published_bytes, done.bytes_done_total);
+    println!(
+        "MIXED files={} bytes={} retried={} projections={samples}",
+        done.targets_done, done.bytes_done_total, done.bytes_retried
+    );
+    h.close(true).await;
+}

@@ -15,5 +15,10 @@ pub async fn until_event(path: &Path, event: &str) {
         }
     })
     .await
-    .expect("provider event deadline");
+    .unwrap_or_else(|_| {
+        panic!(
+            "provider event deadline waiting for {event:?} in {}",
+            path.display()
+        )
+    });
 }

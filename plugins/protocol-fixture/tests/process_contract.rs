@@ -917,12 +917,10 @@ async fn host_rejects_untrusted_wire_frames_and_pages_before_delivery() {
         let (plugin, marker) = start(&host, dir.path(), mode, "fixture").await;
         let attempt = Attempt::new("invalid-output", 1).unwrap();
         if mode == "wire-page" {
-            assert!(matches!(
-                plugin
-                    .discover(&attempt, discover(Vec::new()), CALL_TIMEOUT)
-                    .await,
-                Err(Error::Protocol(_))
-            ));
+            let result = plugin
+                .discover(&attempt, discover(Vec::new()), CALL_TIMEOUT)
+                .await;
+            assert!(matches!(result, Err(Error::Protocol(_))), "{result:?}");
         } else {
             let mut stream = plugin.read(&attempt, read_request(), CALL_TIMEOUT).unwrap();
             assert!(

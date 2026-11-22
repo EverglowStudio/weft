@@ -13,6 +13,7 @@ struct Current {
 #[derive(Clone)]
 pub struct Attempt {
     request_id: Arc<str>,
+    operation: Option<Arc<str>>,
     number: u64,
     current: Arc<Mutex<Current>>,
     pub(crate) cancelled: CancellationToken,
@@ -29,6 +30,7 @@ impl Attempt {
         let cancelled = CancellationToken::new();
         Ok(Self {
             request_id: request_id.into(),
+            operation: None,
             number,
             current: Arc::new(Mutex::new(Current {
                 number,
@@ -55,12 +57,37 @@ impl Attempt {
         };
         Ok(Self {
             request_id: self.request_id.clone(),
+            operation: self.operation.clone(),
             number,
             current: self.current.clone(),
             cancelled,
             progress: self.progress.clone(),
         })
     }
+    /// Admit sibling target operations under the original job request and attempt.
+    /// The provider still sees the request ID bound to its prepared context.
+    pub fn child(&self, target_key: &str) -> Result<Self, Error> {
+        if target_key.len() != 64 || !target_key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(Error::Invalid("invalid operation ID"));
+        }
+        self.ensure_current()?;
+        Ok(Self {
+            operation: Some(Arc::from(target_key)),
+            progress: ProgressSink::channel().0,
+            ..self.clone()
+        })
+    }
+
+    pub(crate) fn admission_options(
+        &self,
+        options: connectrpc::client::CallOptions,
+    ) -> connectrpc::client::CallOptions {
+        match &self.operation {
+            Some(id) => options.with_header(weft_plugin_sdk::OPERATION_HEADER, id.as_ref()),
+            None => options,
+        }
+    }
+
     /// Attach a bounded observer while retaining this exact current/cancel lineage.
     pub fn with_progress(&self, sink: ProgressSink) -> Self {
         Self {
