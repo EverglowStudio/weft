@@ -24,7 +24,8 @@ optional parent Item UUID, provider source ID, optional `expected_root`, entry n
 A prior inspection uses `Some(SourceTarget)` to bind canonical identity, kind,
 version and size into the command digest. Root Resolve must match before accepting
 a target. Display name is not a version invariant. File roots require a nonempty
-version and known size. An existing command cannot change its expected root.
+version. A provider can leave the size unknown until EOF. An existing command
+cannot change its expected root.
 Generic resolution can explicitly use None.
 Repeating the exact request returns its existing state; changing any field under
 the same key conflicts. Admission registers an owned SQL task under the same gate
@@ -129,9 +130,13 @@ Target proofs are historical: read `TargetSnapshot.publication`, source and inte
 under the original JobKey. `publication_object` reports the current ledger and
 must not replace a historical proof. Lost SQL acknowledgement reads the original
 result before constructing any new command or looking at a newer space version.
-Files commit independently; failed/cancelled directory jobs can retain earlier
-published results. Directory discovery remains bounded, deduplicated by source ID
-and cursor-atomic, with extra parents pointing to the same Item.
+Files commit independently. Cancelling a directory import preserves earlier
+publications. For each directory, the producer persists a bounded Discover
+page and its next cursor in one transaction. It enqueues the newly inserted
+targets in provider order. Additional parents point to the same Item. A restart
+first replays unfinished files in key order and then resumes directory cursors.
+The download queue holds 256 targets. A full queue makes the producer wait
+before requesting another page. Up to four targets can be active within one job.
 
 ## Byte path, recovery and bounds
 
@@ -139,13 +144,17 @@ Read frames stream through the existing host/SDK validator into a one-frame disk
 queue. A dedicated blocking worker uses Core's exclusive `OwnedFileWriter` to
 compute the whole hash and fixed 256 KiB chunk table as bytes are written. It
 enforces the pinned size, stops writing and syncs the scratch file, directory
-and manifest before returning an opaque candidate. Progress checkpoints mean
-received bytes; they are not Ready facts. Both the complete frame **and clean
-Connect EOF** are required before preparing a publication intent. SDK ACK is
-only backpressure credit, never a persistence acknowledgement.
+and manifest before returning an opaque candidate. For an unknown size, the
+writer reserves staging space as frames arrive, hashes the stream and syncs its
+scratch file at EOF. The regular CAS import verifies that candidate.
+One worker combines writer checkpoints across the job and flushes every two
+seconds, at 64 MiB of outstanding bytes, and when a transfer window ends.
+It releases outstanding byte credit after the database commits.
+Preparing a publication intent requires both the complete frame and clean
+Connect EOF. SDK ACK grants backpressure credit.
 
 The immutable content intent contains the full ItemFile and a digest of the
-source/ledger pin/placement/content. It is persisted before calling CAS CAS sealing.
+source/ledger pin/placement/content. It is persisted before calling CAS sealing.
 The final Item command is formed later, inside the final SQL transaction.
 For a live owned candidate, sealing publishes its private CAS inode with
 the existing manifest-first, no-clobber and directory-fsync protocol, without a
@@ -158,11 +167,11 @@ the raw name or releasing its reservation. This also handles abrupt-process
 leftovers; cleanup IO failures retain the original raw reservation for retry.
 An independently configured staging device receives a concurrently written raw
 recovery mirror; both actual writes are counted, with no repeated hash pass.
-Neither path accepts a caller-supplied hash as a trusted candidate. On recovery, an
-existing CAS object is fully reverified with `ready_path`; otherwise the prepared
-scratch file is imported and checked against the original hash/size. No missing,
-partial or corrupt bytes can produce Ready. A sealed CAS object without an Item
-is an allowed unreferenced object, not a successful import.
+An indexed local Ready fact allows reuse after opening the physical manifest
+and checking the blob length. Recovery fully verifies an existing object with
+`ready_path` when Ready evidence is unavailable. If the object is absent,
+the prepared scratch file is imported and checked against its pinned hash and size.
+A sealed CAS object may remain unreferenced until SQL publication.
 
 Recovery is explicit:
 
@@ -170,13 +179,15 @@ Recovery is explicit:
 | --- | --- |
 | Before the complete frame/EOF, file sync or intent commit | Remove the previous unprepared scratch file and restart that file from offset zero. Saved progress is diagnostic, not a claim of byte-range resume. |
 | Intent committed, CAS absent | Recover the fixed intent and its synced scratch file; verify/import to CAS. Missing scratch fails visibly. |
-| CAS sealed, SQL not committed | Reverify CAS and publish against the original ledger pin in one guarded transaction. |
+| CAS sealed, SQL not committed | Use matching local Ready evidence or verify the complete physical object. Publish against the original ledger pin in one guarded transaction. |
 | SQL committed, acknowledgement lost | Read the exact historical result and return its original UUIDs/receipt without another mutation or count. |
 | Old response buffered after cancellation/takeover | The SQL guard rejects its old token/attempt even if all bytes and CAS checks succeeded. |
 
-The runtime admits at most 8 active jobs and 128 waiters. Plugin SDK/host independently keeps
-its 8 host slots, 2 slots per plugin, 128 queued calls and cumulative eight-frame
-credit. Raw data frames are at most 256 KiB. Discovery and durable query pages
+The runtime acquires a permit for the provider before a global permit. It admits
+at most two active jobs per provider, eight globally, and 128 waiters. Plugin
+SDK/host independently keeps its 8 host slots, 2 slots per plugin, 128 queued
+calls and cumulative eight-frame credit. Raw data frames are at most 256 KiB.
+Discovery and durable query pages
 contain at most 128 entries and bounded control records (1 MiB). Each Item
 publication is a small existing command, not a whole directory transaction.
 Full/Compacting retention defaults to 4,096 jobs. A trusted host may select a
@@ -232,11 +243,9 @@ provider/Owner. Await Store.close, then run the ordinary complete offline Check.
 The precheck does not prove exclusion or validate unreferenced CAS. Ordinary
 check_offline continues to reject every active claim and performs no recovery.
 
-The layout is root5/items6/body2/jobs2. Unsupported jobs layouts are rejected;
-there is no migration or compatibility fallback. This source-only work has not
-been built or tested. Direct SQL/CAS/process contracts and isolated PostgreSQL
-contracts are supplied for the central queue; platform builds do not substitute
-for those runs. Root dependencies, lockfiles and consumers are integrated centrally.
+Jobs layout 4 stores each target's greatest committed byte offset and aggregates
+the discovery and transfer counters on the job row. Startup validates this
+layout. Compaction retains the counters alongside the completion receipt.
 
 File I/O observation first froze bounded observations and sampled the original business path.
 The subsequent owned-stream source candidate preserves that observation API and
@@ -262,12 +271,14 @@ permanent job cancellation operation. Real cleanup failures remain errors.
 `IngestRuntime::progress(&JobKey)` synchronously returns a `ProgressSnapshot`;
 `watch_progress(&JobKey)` and `RunHandle::progress()` return a read-only
 `ProgressStream`. `latest()` reads the current value; `message().await` returns
-an initial snapshot and coalesces subsequent updates to at most 4 Hz, then ends
+an initial snapshot, coalesces updates to the latest watch value, and ends
 after the terminal owned outcome. Readers never hold admission or cancellation
 rights. Each reader is attached to that admitted run; a replacement start or
 control operation requires a fresh runtime lookup. There is no historical
-cache or subscription to future runs. After reap/reopen the result is
-Unobserved and durable `jobs().query` remains available separately.
+cache or subscription to future runs. After reap or reopen, use
+`jobs().query_with_transfer` to read the job and counters at one revision.
+The SQL projection can restore counters before an explicitly resumed attempt
+obtains an admission permit.
 
 The projection lives on the original Active/RunHandle, within the existing
 8-running/128-queued admission. It identifies the real JobKey, Store node,
@@ -275,10 +286,16 @@ optional durable claim attempt and current stored target key. Initial root
 Resolve has no target key. No context, provider metadata, URL, private claim
 token or completed-target history is retained. Provider snapshots keep the
 complete invocation and observation availability; a fresh bounded Host sink is
-attached for each sequential provider call and polled in the original pipeline
+attached for each provider operation and polled in the original pipeline
 future. No second start, claim, owner or monitor task is created.
 
-`received_bytes/received_total` count the actual staging writer's accepted bytes.
+`bytes_done_total` sums each file's greatest received offset once.
+`bytes_retried` records bytes read again while recovering an earlier attempt.
+`targets_done` counts published files, `targets_known` counts discovered files,
+and `targets_final` becomes true after all directories finish enumeration.
+`total_kind` identifies an exact, estimated or unknown byte total. A calculable
+percentage is capped at 99 until success and reaches 100 upon completion.
+`received_bytes/received_total` describe the current target's staging writer.
 They are separate from SourceDownload and are never added to it. A provider
 processing stage remains selected through its invocation while writer receipts
 continue updating separately, avoiding a stage change on every chunk. Actual
@@ -294,4 +311,4 @@ RoutePermit or media-worker close must still succeed before a product can
 announce success. Cancel/pause/close keep the original drain and both typed
 failure branches. Controlled UDS/process/storage source contracts cover root
 identity, both Read reporting paths, reader loss, reopen, commit-before-drain,
-and completion/dual errors. They await centralized execution.
+and completion/dual errors.
