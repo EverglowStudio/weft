@@ -805,7 +805,7 @@ async fn four_postgres_transfers() {
                 })
                 .await
                 .unwrap();
-            let id = uuid::Uuid::new_v4().to_string();
+            let id = uuid::Uuid::now_v7().to_string();
             let request = SubmitJob {
                 key: JobKey {
                     namespace: "transfer-throughput".into(),

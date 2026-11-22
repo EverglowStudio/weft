@@ -225,14 +225,29 @@ async fn inspection_waiting_behind_last_close_reads_the_sealed_version() {
         .await
         .unwrap();
 
-    // Tokio's FIFO gate orders the actual close before the waiting sample. The
-    // sample must wait through CAS sealing and the catalog/`weft-writeback` SQL publication.
-    let gate = fixture.mount.inner.snapshots.lock().await;
+    // Hold a real Immediate transaction so last-writer close owns the snapshot
+    // gate while waiting on catalog/`weft-writeback` SQL publication; the
+    // waiting sample must wait behind that gate through sealing and publication.
+    let transaction = fixture.mount.inner.catalog.begin().await.unwrap();
     let mut close = Box::pin(fixture.mount.inner.close_handle(writer));
-    assert!(futures::poll!(&mut close).is_pending());
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        futures::future::poll_fn(|cx| {
+            if let Poll::Ready(result) = close.as_mut().poll(cx) {
+                panic!("close completed before transaction release: {result:?}");
+            }
+            if fixture.mount.inner.snapshots.try_lock().is_err() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }),
+    )
+    .await
+    .expect("close did not acquire the snapshot gate");
     let mut sample = Box::pin(fixture.mount.inner.inspect_snapshot(occurrence));
     assert!(futures::poll!(&mut sample).is_pending());
-    drop(gate);
+    transaction.rollback().await.unwrap();
     let (closed, sampled) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(close, sample)
     })

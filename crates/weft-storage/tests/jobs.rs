@@ -550,3 +550,57 @@ async fn postgres_heartbeat_and_progress_commit_during_file_lifecycle_fence() {
     assert!(writes.is_ok());
     assert_eq!(target.staged_bytes, 7);
 }
+
+#[tokio::test]
+async fn job_schema_requires_current_version_6() {
+    use weft_storage::{StoreError, sea_orm::Database};
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("jobs-schema.db").display());
+    let store = Store::open(&url).await.unwrap();
+    store.close().await.unwrap();
+
+    let conn = Database::connect(&url).await.unwrap();
+    let version: i32 = conn
+        .query_one(
+            Query::select()
+                .column(Alias::new("schema_version"))
+                .from(Alias::new("weft_ingest_quota"))
+                .and_where(Expr::col(Alias::new("id")).eq(1)),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "schema_version")
+        .unwrap();
+    assert_eq!(version, 6);
+
+    for old_version in [3, 4, 5, 7] {
+        conn.execute(
+            Query::update()
+                .table(Alias::new("weft_ingest_quota"))
+                .value(Alias::new("schema_version"), old_version)
+                .and_where(Expr::col(Alias::new("id")).eq(1)),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(Store::open(&url).await, Err(StoreError::Schema)));
+        assert!(matches!(
+            Store::migrate(&url).await,
+            Err(StoreError::Schema)
+        ));
+        let stored: i32 = conn
+            .query_one(
+                Query::select()
+                    .column(Alias::new("schema_version"))
+                    .from(Alias::new("weft_ingest_quota"))
+                    .and_where(Expr::col(Alias::new("id")).eq(1)),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "schema_version")
+            .unwrap();
+        assert_eq!(stored, old_version);
+    }
+    conn.close().await.unwrap();
+}

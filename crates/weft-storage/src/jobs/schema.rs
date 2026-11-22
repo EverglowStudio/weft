@@ -8,7 +8,7 @@ use sea_orm::{
     sea_query::{Alias, Expr, ExprTrait, Func, Index, OnConflict, Query},
 };
 
-const SCHEMA_VERSION: i32 = 5;
+const SCHEMA_VERSION: i32 = 6;
 
 /// Initialize only within the platform's empty-database bootstrap transaction.
 pub async fn create_schema(connection: &impl ConnectionTrait) -> Result<(), StoreError> {

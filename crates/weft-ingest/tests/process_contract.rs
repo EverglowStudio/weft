@@ -958,7 +958,7 @@ async fn close_joins_each_admitted_command_when_a_batch_contains_a_conflict() {
     let first = h.request("a").await;
     let second = h.request("b").await;
     let mut conflict = first.clone();
-    conflict.key.command_id = uuid::Uuid::new_v4().to_string();
+    conflict.key.command_id = uuid::Uuid::now_v7().to_string();
     conflict.plugin_id = "conflicting-provider".into();
     let held = h.runtime.jobs().begin().await.unwrap();
     let mut a = Box::pin(h.runtime.submit(first.clone()));

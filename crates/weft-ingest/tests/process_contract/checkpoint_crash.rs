@@ -33,7 +33,7 @@ async fn verify_sigkill(database_url: Option<String>) {
     let url = database_url.unwrap_or_else(|| format!("sqlite:{}", root.join("state.db").display()));
     let key = JobKey {
         namespace: "abrupt-stop".into(),
-        command_id: uuid::Uuid::new_v4().to_string(),
+        command_id: uuid::Uuid::now_v7().to_string(),
     };
     let provider_socket = root.join("provider.sock");
     let gate_socket = root.join("frames.sock");

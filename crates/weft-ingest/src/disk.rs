@@ -70,7 +70,7 @@ impl Staging {
                 uuid::Uuid::from_slice(&fs::read(&identity)?)
                     .map_err(|_| Error::Invalid("invalid staging worker identity"))?
             } else {
-                let id = uuid::Uuid::new_v4();
+                let id = uuid::Uuid::now_v7();
                 let staging = root.join("owner-id.tmp");
                 regular_or_missing(&staging)?;
                 let mut file = OpenOptions::new()

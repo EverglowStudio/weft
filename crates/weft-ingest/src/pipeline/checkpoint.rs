@@ -237,7 +237,7 @@ mod tests {
         let node = store.identity().await.unwrap();
         let mut prepared = Vec::new();
         for _ in 0..JOBS {
-            let id = uuid::Uuid::new_v4().to_string();
+            let id = uuid::Uuid::now_v7().to_string();
             let request = SubmitJob {
                 key: JobKey {
                     namespace: "flush-contract".into(),
