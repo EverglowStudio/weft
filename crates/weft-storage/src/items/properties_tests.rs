@@ -654,7 +654,7 @@ fn invalid_paths_kinds_keys_and_ranges_are_rejected() {
 }
 
 #[test]
-fn exact_json_byte_budget_applies_to_initialization_edits_and_remote_reads() {
+fn exact_json_byte_budget_applies_to_local_writes_and_allows_concurrent_growth() {
     let a = doc(1);
     let meta = a.get_map("meta");
     let full = properties(json!({"x": "a".repeat(MAX_ITEM_PROPERTIES_BYTES - 8)}));
@@ -668,12 +668,23 @@ fn exact_json_byte_budget_applies_to_initialization_edits_and_remote_reads() {
         set(&meta, "another", Some(&json!(null))),
         Err(ItemError::Capacity)
     );
-    // A caller discards rejected candidates; this test deliberately projects it
-    // to verify that incoming oversized state is also rejected.
-    assert_eq!(read(&meta), Err(ItemError::Capacity));
-    let b = doc(2);
-    sync(&a, &b);
-    assert_eq!(read(&b.get_map("meta")), Err(ItemError::Capacity));
+    let (a, b) = pair(json!({}));
+    let large = Value::String("a".repeat(9000));
+    set(&a.get_map("meta"), "a", Some(&large)).unwrap();
+    set(&b.get_map("meta"), "b", Some(&large)).unwrap();
+    let merged = converge(&a, &b);
+    assert_eq!(merged, properties(json!({"a": large, "b": large})));
+    let smaller = Value::String("a".repeat(8999));
+    set(&a.get_map("meta"), "a", Some(&smaller)).unwrap();
+    edit(
+        &b.get_map("meta"),
+        &[ItemPropertyMutation::MapDelete {
+            path: vec![],
+            key: "b".into(),
+        }],
+    )
+    .unwrap();
+    assert_eq!(converge(&a, &b), properties(json!({"a": smaller})));
     let fresh = doc(3);
     let meta = fresh.get_map("meta");
     assert_eq!(
@@ -696,15 +707,11 @@ fn exact_json_byte_budget_applies_to_initialization_edits_and_remote_reads() {
         ),
         Err(ItemError::Capacity)
     );
-    let oversized = meta
-        .ensure_mergeable_map(crdt::PROPERTIES)
-        .unwrap()
-        .ensure_mergeable_text("text")
-        .unwrap();
-    oversized
-        .insert(0, &"a".repeat(MAX_ITEM_PROPERTIES_BYTES + 1))
-        .unwrap();
-    assert_eq!(read(&meta), Err(ItemError::Capacity));
+    let mut budget = Budget(8);
+    assert_eq!(
+        read_bounded(&a.get_map("meta"), &mut budget),
+        Err(ItemError::Capacity)
+    );
 }
 
 #[test]

@@ -2,8 +2,9 @@ use super::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use fractional_index::FractionalIndex;
 use loro::{
-    Container, ContainerTrait, EncodedBlobMode, ImportBlobOutcome, ImportStatus, Index, LoroDoc,
-    LoroError, LoroMap, LoroValue, Subscription, ValueOrContainer, VersionVector, event::Diff,
+    Container, ContainerID, ContainerTrait, ContainerType, EncodedBlobMode, ImportBlobOutcome,
+    ImportStatus, Index, LoroDoc, LoroError, LoroMap, LoroValue, Subscription, ValueOrContainer,
+    VersionVector, event::Diff,
 };
 use std::{
     collections::BTreeSet,
@@ -25,7 +26,7 @@ pub(super) fn entity_key(id: uuid::Uuid) -> String {
     URL_SAFE_NO_PAD.encode(id.as_bytes())
 }
 
-fn decode_entity_key(key: &str) -> ItemResult<uuid::Uuid> {
+pub(super) fn decode_entity_key(key: &str) -> ItemResult<uuid::Uuid> {
     let mut bytes = [0; 16];
     if key.len() != 22 || URL_SAFE_NO_PAD.decode_slice(key, &mut bytes) != Ok(16) {
         return Err(ItemError::Schema);
@@ -146,12 +147,12 @@ pub(super) fn validate_file(file: &ItemFile) -> ItemResult<()> {
     }
     Ok(())
 }
-pub(super) fn properties_json(properties: &ItemProperties) -> ItemResult<String> {
+pub(super) fn properties_json(properties: &ItemProperties, limit: usize) -> ItemResult<String> {
     if properties.keys().any(|key| !valid_id(key)) {
         return Err(ItemError::InvalidMutation);
     }
     let json = serde_json::to_string(properties).map_err(|_| ItemError::InvalidMutation)?;
-    if json.len() > MAX_ITEM_PROPERTIES_BYTES {
+    if json.len() > limit {
         return Err(ItemError::Capacity);
     }
     Ok(json)
@@ -262,7 +263,7 @@ impl Watch {
     }
 }
 
-pub(super) fn optional_map(map: &LoroMap, key: &str) -> ItemResult<Option<LoroMap>> {
+fn optional_map(map: &LoroMap, key: &str) -> ItemResult<Option<LoroMap>> {
     match map.get(key) {
         None => Ok(None),
         Some(ValueOrContainer::Container(Container::Map(child))) => Ok(Some(child)),
@@ -273,6 +274,35 @@ pub(super) fn entity(root: &LoroMap, id: uuid::Uuid) -> ItemResult<LoroMap> {
     optional_map(root, &entity_key(id))?.ok_or(ItemError::InvalidBatch)
 }
 
+pub(super) fn birth_counter(
+    root: &LoroMap,
+    id: uuid::Uuid,
+    meta: &LoroMap,
+    owner: u64,
+    previous: Option<i64>,
+) -> ItemResult<i64> {
+    let key = entity_key(id);
+    let ContainerID::Normal {
+        peer,
+        counter,
+        container_type: ContainerType::Map,
+    } = meta.id()
+    else {
+        return Err(ItemError::InvalidBatch);
+    };
+    if peer != owner
+        || root.get_last_editor(&key) != Some(owner)
+        || meta.get_last_editor(HEADER) != Some(owner)
+    {
+        return Err(ItemError::InvalidBatch);
+    }
+    let counter = i64::from(counter);
+    if previous.is_some_and(|old| old != counter) {
+        return Err(ItemError::Conflict);
+    }
+    Ok(counter)
+}
+
 // Only the allocation owner creates each public UUID. Its initial maps share
 // the birth change; replicas creating an absent field later need a shared ID.
 pub(super) fn create_entity(root: &LoroMap, id: uuid::Uuid) -> ItemResult<LoroMap> {
@@ -280,15 +310,34 @@ pub(super) fn create_entity(root: &LoroMap, id: uuid::Uuid) -> ItemResult<LoroMa
         .map_err(loro_error)
 }
 
+pub(super) fn mergeable_map(meta: &LoroMap, key: &str) -> ItemResult<Option<LoroMap>> {
+    let child = optional_map(meta, key)?;
+    if let Some(child) = &child
+        && child.id() != ContainerID::new_mergeable(&meta.id(), key, ContainerType::Map)
+    {
+        return Err(ItemError::Schema);
+    }
+    Ok(child)
+}
+
 pub(super) fn ensure_map(meta: &LoroMap, key: &str) -> ItemResult<LoroMap> {
-    match optional_map(meta, key)? {
+    match mergeable_map(meta, key)? {
         Some(map) => Ok(map),
         None => meta.ensure_mergeable_map(key).map_err(loro_error),
     }
 }
 
+pub(super) fn delete_tags(meta: &LoroMap, has_tag_ops: bool) -> ItemResult<Option<LoroMap>> {
+    let tags = mergeable_map(meta, DELETES)?;
+    // Restore clears observed tags and keeps the parent register attached.
+    if tags.is_none() && (has_tag_ops || meta.get_last_editor(DELETES).is_some()) {
+        return Err(ItemError::Schema);
+    }
+    Ok(tags)
+}
+
 pub(super) fn alive(meta: &LoroMap) -> ItemResult<bool> {
-    let Some(tags) = optional_map(meta, DELETES)? else {
+    let Some(tags) = delete_tags(meta, false)? else {
         return Ok(true);
     };
     for key in tags.keys() {
@@ -309,7 +358,7 @@ pub(super) fn delete(meta: &LoroMap) -> ItemResult<()> {
         .map_err(loro_error)
 }
 pub(super) fn restore(meta: &LoroMap) -> ItemResult<()> {
-    if let Some(tags) = optional_map(meta, DELETES)? {
+    if let Some(tags) = delete_tags(meta, false)? {
         // Clear observed keys, retaining the shared map identity for unseen concurrent deletes.
         tags.clear().map_err(loro_error)?;
     }
@@ -336,6 +385,8 @@ pub(super) struct EdgeHeader {
     pub child: uuid::Uuid,
     pub created_by: uuid::Uuid,
     pub relation: String,
+    pub initial_placement: Placement,
+    pub initial_name: String,
 }
 
 pub(super) fn set_edge_header(
@@ -343,11 +394,26 @@ pub(super) fn set_edge_header(
     child: uuid::Uuid,
     batch: uuid::Uuid,
     relation: &str,
+    initial: &Placement,
+    name: &str,
 ) -> ItemResult<()> {
-    let mut bytes = Vec::with_capacity(32 + relation.len());
+    // The built-in directory relation has discriminator zero. A fractional
+    // position always ends in 0x80, so only its variable prefix is stored.
+    let relation = if relation == DIRECTORY_RELATION {
+        ""
+    } else {
+        relation
+    };
+    let position = initial.prefix()?;
+    let mut bytes = Vec::with_capacity(50 + relation.len() + position.len() + name.len());
     bytes.extend_from_slice(child.as_bytes());
     bytes.extend_from_slice(batch.as_bytes());
+    bytes.push(u8::try_from(relation.len()).map_err(|_| ItemError::InvalidMutation)?);
     bytes.extend_from_slice(relation.as_bytes());
+    bytes.extend_from_slice(node_id(&initial.parent_id)?.as_bytes());
+    bytes.push(u8::try_from(position.len()).map_err(|_| ItemError::Capacity)?);
+    bytes.extend_from_slice(position);
+    bytes.extend_from_slice(name.as_bytes());
     meta.insert(HEADER, LoroValue::Binary(bytes.into()))
         .map_err(loro_error)
 }
@@ -357,13 +423,56 @@ pub(super) fn edge_header(meta: &LoroMap) -> ItemResult<EdgeHeader> {
         return Err(ItemError::InvalidBatch);
     };
     let (child, rest) = bytes.split_at_checked(16).ok_or(ItemError::InvalidBatch)?;
-    let (batch, relation) = rest.split_at_checked(16).ok_or(ItemError::InvalidBatch)?;
-    let relation = std::str::from_utf8(relation).map_err(|_| ItemError::InvalidBatch)?;
+    let (batch, rest) = rest.split_at_checked(16).ok_or(ItemError::InvalidBatch)?;
+    let (len, rest) = rest.split_first().ok_or(ItemError::InvalidBatch)?;
+    let (relation, rest) = rest
+        .split_at_checked(usize::from(*len))
+        .ok_or(ItemError::InvalidBatch)?;
+    let relation = if relation.is_empty() {
+        DIRECTORY_RELATION
+    } else {
+        std::str::from_utf8(relation).map_err(|_| ItemError::InvalidBatch)?
+    };
+    let (parent, rest) = rest.split_at_checked(16).ok_or(ItemError::InvalidBatch)?;
+    let (len, rest) = rest.split_first().ok_or(ItemError::InvalidBatch)?;
+    let (position, name) = rest
+        .split_at_checked(usize::from(*len))
+        .ok_or(ItemError::InvalidBatch)?;
+    let mut position = position.to_vec();
+    position.push(0x80);
+    let initial_name = std::str::from_utf8(name)
+        .map_err(|_| ItemError::InvalidBatch)?
+        .to_owned();
+    if edge_name(relation, &initial_name)? != initial_name {
+        return Err(ItemError::InvalidBatch);
+    }
     Ok(EdgeHeader {
         child: uuid::Uuid::from_slice(child).map_err(|_| ItemError::InvalidBatch)?,
         created_by: uuid::Uuid::from_slice(batch).map_err(|_| ItemError::InvalidBatch)?,
         relation: relation.to_owned(),
+        initial_placement: Placement {
+            parent_id: uuid::Uuid::from_slice(parent)
+                .map_err(|_| ItemError::InvalidBatch)?
+                .to_string(),
+            position,
+        },
+        initial_name,
     })
+}
+
+pub(super) fn current_name(meta: &LoroMap, initial: String) -> ItemResult<String> {
+    match scalar_string(meta, NAME)? {
+        Some(name) => Ok(name),
+        None if meta.get_last_editor(NAME).is_none() => Ok(initial),
+        None => Err(ItemError::InvalidBatch),
+    }
+}
+
+pub(super) fn rename(meta: &LoroMap, name: &str) -> ItemResult<()> {
+    if meta.get(NAME).is_none() && edge_header(meta)?.initial_name == name {
+        return Ok(());
+    }
+    meta.insert(NAME, name).map_err(loro_error)
 }
 
 pub(super) fn set_string(meta: &LoroMap, key: &str, value: &str) -> ItemResult<()> {
@@ -417,13 +526,18 @@ pub(super) fn identifier(value: &str) -> ItemResult<String> {
     Ok(value)
 }
 pub(super) fn normalize_types(values: &[String]) -> ItemResult<Vec<String>> {
+    let types = canonical_types(values)?;
+    if types.len() > MAX_ITEM_TYPES {
+        return Err(ItemError::Capacity);
+    }
+    Ok(types)
+}
+
+pub(super) fn canonical_types(values: &[String]) -> ItemResult<Vec<String>> {
     let types = values
         .iter()
         .map(|v| identifier(v))
         .collect::<ItemResult<BTreeSet<_>>>()?;
-    if types.len() > 64 {
-        return Err(ItemError::Capacity);
-    }
     Ok(types.into_iter().collect())
 }
 // A type is a set member with a single boolean value. Each prefixed key is an
@@ -437,12 +551,19 @@ pub(super) fn write_types(meta: &LoroMap, values: &[String]) -> ItemResult<()> {
 }
 pub(super) fn edit_type(meta: &LoroMap, value: &str, add: bool) -> ItemResult<()> {
     let key = format!("{TYPE_PREFIX}{}", identifier(value)?);
-    if add {
+    if add && meta.get(&key).is_none() {
+        if meta
+            .keys()
+            .filter(|key| key.starts_with(TYPE_PREFIX))
+            .count()
+            >= MAX_ITEM_TYPES
+        {
+            return Err(ItemError::Capacity);
+        }
         meta.insert(&key, true).map_err(loro_error)?;
-    } else if meta.get(&key).is_some() {
+    } else if !add && meta.get(&key).is_some() {
         meta.delete(&key).map_err(loro_error)?;
     }
-    // Projection validates the type count before this command commits.
     Ok(())
 }
 pub(super) fn entity_types(meta: &LoroMap, fields: &[&str]) -> ItemResult<Vec<String>> {
@@ -461,9 +582,6 @@ pub(super) fn entity_types(meta: &LoroMap, fields: &[&str]) -> ItemResult<Vec<St
         } else if !fields.contains(&key.as_str()) {
             return Err(ItemError::Schema);
         }
-    }
-    if types.len() > 64 {
-        return Err(ItemError::Capacity);
     }
     types.sort_unstable();
     Ok(types)
@@ -582,46 +700,69 @@ impl ItemShardKind {
         }
     }
 }
+#[derive(PartialEq, Eq)]
 pub(super) struct Placement {
     pub parent_id: String,
     pub position: Vec<u8>,
 }
-pub(super) fn set_placement(meta: &LoroMap, p: &Placement) -> ItemResult<()> {
-    let parent = node_id(&p.parent_id)?;
-    if p.position.is_empty() || p.position.len() > MAX_ITEM_POSITION_BYTES {
-        return Err(ItemError::Capacity);
+
+impl Placement {
+    fn prefix(&self) -> ItemResult<&[u8]> {
+        if self.position.is_empty() || self.position.len() > MAX_ITEM_POSITION_BYTES {
+            return Err(ItemError::Capacity);
+        }
+        self.position
+            .strip_suffix(&[0x80])
+            .ok_or(ItemError::InvalidMutation)
     }
-    if p.position.last() != Some(&0x80) {
-        return Err(ItemError::InvalidMutation);
+
+    fn encode(&self, bytes: &mut Vec<u8>) -> ItemResult<()> {
+        let parent = node_id(&self.parent_id)?;
+        self.prefix()?;
+        bytes.extend_from_slice(parent.as_bytes());
+        bytes.extend_from_slice(&self.position);
+        Ok(())
     }
-    let mut bytes = Vec::with_capacity(16 + p.position.len());
-    bytes.extend_from_slice(parent.as_bytes());
-    bytes.extend_from_slice(&p.position);
+
+    fn decode(bytes: &[u8]) -> ItemResult<Self> {
+        let (parent, position) = bytes.split_at_checked(16).ok_or(ItemError::InvalidBatch)?;
+        let parent = uuid::Uuid::from_slice(parent).map_err(|_| ItemError::InvalidBatch)?;
+        if position.is_empty() || position.len() > MAX_ITEM_POSITION_BYTES {
+            return Err(ItemError::Capacity);
+        }
+        if position.last() != Some(&0x80) {
+            return Err(ItemError::InvalidBatch);
+        }
+        Ok(Self {
+            parent_id: parent.to_string(),
+            position: position.to_vec(),
+        })
+    }
+}
+
+pub(super) fn set_placement(meta: &LoroMap, value: &Placement) -> ItemResult<()> {
+    // An equal first placement is a no-op. Subsequent moves always keep their
+    // own LWW register, including a move back to the original parent/position.
+    if meta.get(PLACEMENT).is_none() && edge_header(meta)?.initial_placement == *value {
+        return Ok(());
+    }
+    let mut bytes = Vec::with_capacity(16 + value.position.len());
+    value.encode(&mut bytes)?;
     meta.insert(PLACEMENT, LoroValue::Binary(bytes.into()))
         .map_err(loro_error)
 }
-pub(super) fn placement(meta: &LoroMap) -> ItemResult<Placement> {
-    let Some(ValueOrContainer::Value(LoroValue::Binary(bytes))) = meta.get(PLACEMENT) else {
-        return Err(ItemError::InvalidBatch);
-    };
-    let (parent, position) = bytes.split_at_checked(16).ok_or(ItemError::InvalidBatch)?;
-    let parent = uuid::Uuid::from_slice(parent).map_err(|_| ItemError::InvalidBatch)?;
-    if position.is_empty() || position.len() > MAX_ITEM_POSITION_BYTES {
-        return Err(ItemError::Capacity);
+
+pub(super) fn placement(meta: &LoroMap, initial: Placement) -> ItemResult<Placement> {
+    match meta.get(PLACEMENT) {
+        None if meta.get_last_editor(PLACEMENT).is_none() => Ok(initial),
+        Some(ValueOrContainer::Value(LoroValue::Binary(bytes))) => Placement::decode(&bytes),
+        _ => Err(ItemError::InvalidBatch),
     }
-    if position.last() != Some(&0x80) {
-        return Err(ItemError::InvalidBatch);
-    }
-    Ok(Placement {
-        parent_id: parent.to_string(),
-        position: position.to_vec(),
-    })
 }
 pub(super) fn prefix(version: &[ItemPeerVersion], peer: u64) -> u32 {
     version
-        .iter()
-        .find(|v| v.peer_id == peer)
-        .map_or(0, |v| v.counter)
+        .binary_search_by_key(&peer, |v| v.peer_id)
+        .map_or(0, |i| version[i].counter)
 }
 pub(super) fn dominates(local: &[ItemPeerVersion], required: &[ItemPeerVersion]) -> bool {
     required

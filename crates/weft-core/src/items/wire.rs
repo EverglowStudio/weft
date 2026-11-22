@@ -73,13 +73,13 @@ fn malformed() -> ConnectError {
 fn json<T: Serialize>(value: &T) -> Result<String, ConnectError> {
     let encoded = serde_json::to_string(value)
         .map_err(|_| ConnectError::invalid_argument("invalid Item JSON"))?;
-    if encoded.len() > MAX_ITEM_PROPERTIES_BYTES {
+    if encoded.len() > MAX_ITEM_PAGE_BYTES {
         return Err(error(ItemError::Capacity));
     }
     Ok(encoded)
 }
 fn parse<T: DeserializeOwned>(value: &str) -> Result<T, ConnectError> {
-    if value.len() > MAX_ITEM_PROPERTIES_BYTES {
+    if value.len() > MAX_ITEM_PAGE_BYTES {
         return Err(error(ItemError::Capacity));
     }
     serde_json::from_str(value).map_err(|_| ConnectError::invalid_argument("invalid Item JSON"))

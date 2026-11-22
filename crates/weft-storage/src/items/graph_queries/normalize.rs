@@ -26,7 +26,7 @@ fn path(path: &[String]) -> ItemResult<()> {
 }
 
 fn filter(filter: &mut ItemFilter) -> ItemResult<()> {
-    filter.types = crdt::normalize_types(&filter.types).map_err(|_| ItemError::InvalidPage)?;
+    filter.types = crdt::canonical_types(&filter.types).map_err(|_| ItemError::InvalidPage)?;
     for property in &mut filter.properties {
         path(&property.path)?;
         graph_index::scalar_key(&property.value)?;
@@ -216,10 +216,7 @@ fn predicate(value: &mut ItemPredicate, has_edge: bool) -> ItemResult<()> {
             prefix,
         } => {
             path(value_path)?;
-            if value.len() > MAX_ITEM_PROPERTIES_BYTES
-                || value.contains(['\0', '/'])
-                || (*prefix && value.is_empty())
-            {
+            if value.contains(['\0', '/']) || (*prefix && value.is_empty()) {
                 return Err(ItemError::InvalidPage);
             }
         }

@@ -6,9 +6,12 @@ use super::{
     *,
 };
 use crate::{Store, repository::db};
-use loro::{ExportMode, GlobalMemoryBudget, LoroDoc, LoroMap, MemoryBudget, VersionVector};
+use loro::{
+    ContainerTrait, ExportMode, GlobalMemoryBudget, LoroDoc, LoroMap, MemoryBudget,
+    MemoryLimitKind, VersionVector,
+};
 use sea_orm::{DatabaseTransaction, EntityTrait, QuerySelect};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 pub(super) struct Candidate {
     pub key: ItemSpaceKey,
@@ -18,7 +21,7 @@ pub(super) struct Candidate {
     pub doc: LoroDoc,
     pub base: VersionVector,
     pub watch: crdt::Watch,
-    pub heads: BTreeSet<String>,
+    pub heads: BTreeMap<String, ItemPeerVersion>,
     pub revision: i64,
     pub records: usize,
     pub encoded_bytes: usize,
@@ -49,7 +52,16 @@ impl Candidate {
                 .map_err(|_| ItemError::Crdt)?;
             let watch = crdt::Watch::new(&doc, self.kind);
             write(&doc.get_map(self.kind.name()), count)?;
-            doc.try_commit().map_err(crdt::loro_error)?;
+            if let Err(error) = doc.try_commit() {
+                if error
+                    .memory_limit_info()
+                    .is_some_and(|limit| limit.kind == MemoryLimitKind::DocBudget)
+                {
+                    count /= 2;
+                    continue;
+                }
+                return Err(crdt::loro_error(error));
+            }
             let bytes = timed!(
                 ShardTrialSnapshotEncode,
                 doc.export(ExportMode::Snapshot)
@@ -65,6 +77,43 @@ impl Candidate {
         }
         self.allocation_full = true;
         Ok(0)
+    }
+
+    pub fn advance_heads(&mut self, manifest: &ItemManifest) {
+        for id in &manifest.dependencies {
+            self.heads.remove(id);
+        }
+        self.heads.retain(|_, writer| {
+            crdt::prefix(&manifest.base_version, writer.peer_id) < writer.counter
+        });
+        self.heads
+            .insert(manifest.batch_id.clone(), manifest.writer.clone());
+    }
+
+    pub fn import(&self, blobs: &[Vec<u8>], invalid: ItemError) -> ItemResult<loro::ImportStatus> {
+        let status = crdt::import(&self.doc, blobs, invalid)?;
+        // Hidden child edits may not emit a visible map event. Inspect only the
+        // imported op ranges and never resolve a missing delete-set container.
+        let root = self.root();
+        let root_id = root.id();
+        for (&peer, &(start, end)) in status.success.iter() {
+            let ids = self
+                .doc
+                .try_get_changed_containers_in(loro::ID::new(peer, start), (end - start) as usize)
+                .map_err(crdt::loro_error)?;
+            for id in ids {
+                if let Some((parent, key, loro::ContainerType::Map)) = id.parse_mergeable()
+                    && key == crdt::DELETES
+                    && let Some(path) = self.doc.get_path_to_container(&parent)
+                    && let [(parent_root, _), (_, loro::Index::Key(entity))] = path.as_slice()
+                    && *parent_root == root_id
+                {
+                    let meta = crdt::entity(&root, crdt::decode_entity_key(entity)?)?;
+                    crdt::delete_tags(&meta, true)?;
+                }
+            }
+        }
+        Ok(status)
     }
 
     pub fn root(&self) -> LoroMap {
@@ -247,7 +296,7 @@ pub(super) fn fresh(
         base: VersionVector::default(),
         doc,
         watch,
-        heads: BTreeSet::new(),
+        heads: BTreeMap::new(),
         revision: 0,
         records: 0,
         encoded_bytes: 0,
@@ -389,3 +438,7 @@ impl Store {
         Ok(())
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "cache_tests.rs"]
+mod budget_tests;

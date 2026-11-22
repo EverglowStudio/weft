@@ -152,7 +152,7 @@ impl Store {
                         loop {
                             let mut query = Query::select();
                             query
-                                .column((Alias::new("o"), Alias::new("sequence")))
+                                .column((Alias::new("o"), Alias::new("change_sequence")))
                                 .column((Alias::new("o"), Alias::new("batch_id")))
                                 .from_as(Alias::new("weft_item_operation"), Alias::new("o"))
                                 .join_as(
@@ -168,9 +168,12 @@ impl Store {
                                 .and_where(col("o", "workspace_id").eq(&key.workspace_id))
                                 .and_where(col("c", "doc_id").eq(&id))
                                 .and_where(col("o", "applied").eq(true))
-                                .and_where(col("o", "sequence").gt(sequence))
+                                .and_where(col("o", "change_sequence").gt(sequence))
                                 .distinct()
-                                .order_by((Alias::new("o"), Alias::new("sequence")), Order::Asc)
+                                .order_by(
+                                    (Alias::new("o"), Alias::new("change_sequence")),
+                                    Order::Asc,
+                                )
                                 .limit(MAX_ITEM_PAGE as u64);
                             let batches = replay
                                 .check(details.start(raw_read).finish(db!(tx.query_all(&query))))?;
@@ -181,8 +184,8 @@ impl Store {
                             let mut blob_bytes = 0;
                             for batch in batches {
                                 let mut raw = details.start(raw_read);
-                                sequence =
-                                    replay.check(raw.check(batch.try_get("", "sequence")))?;
+                                sequence = replay
+                                    .check(raw.check(batch.try_get("", "change_sequence")))?;
                                 let batch_id: String =
                                     replay.check(raw.check(batch.try_get("", "batch_id")))?;
                                 let op =
@@ -194,6 +197,7 @@ impl Store {
                                 let op = replay.check(raw.check(op.ok_or(ItemError::Schema)))?;
                                 let mut manifest =
                                     replay.check(raw.check(persistence::manifest(&op)))?;
+                                candidate.advance_heads(&manifest);
                                 manifest.parts.retain(|p| p.doc_id == id);
                                 let parts = replay.check(
                                     raw.check(transport::assemble(&tx, key, &manifest).await),
@@ -202,9 +206,11 @@ impl Store {
                                     replay.check(raw.finish(parts.ok_or(ItemError::Schema)))?;
                                 for bytes in parts {
                                     if blob_bytes + bytes.len() > MAX_ITEM_ASSEMBLY_BYTES {
-                                        replay.check(details.start(import).finish(
-                                            crdt::import(&candidate.doc, &blobs, ItemError::Schema),
-                                        ))?;
+                                        replay.check(
+                                            details.start(import).finish(
+                                                candidate.import(&blobs, ItemError::Schema),
+                                            ),
+                                        )?;
                                         blobs.clear();
                                         blob_bytes = 0;
                                     }
@@ -212,14 +218,15 @@ impl Store {
                                     blobs.push(bytes);
                                 }
                             }
-                            replay.check(details.start(import).finish(crdt::import(
-                                &candidate.doc,
-                                &blobs,
-                                ItemError::Schema,
-                            )))?;
+                            replay.check(
+                                details
+                                    .start(import)
+                                    .finish(candidate.import(&blobs, ItemError::Schema)),
+                            )?;
                         }
                         if candidate.doc.state_vv() != checkpoint.doc.state_vv()
                             || candidate.doc.oplog_vv() != candidate.doc.state_vv()
+                            || candidate.heads != checkpoint.heads
                         {
                             return replay.check(Err(ItemError::Schema));
                         }

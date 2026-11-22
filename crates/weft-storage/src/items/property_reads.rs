@@ -91,7 +91,7 @@ async fn read_owners(
 
 fn properties(row: &QueryResult) -> ItemResult<Value> {
     let raw: String = row.try_get("", "properties")?;
-    if raw.len() > MAX_ITEM_PROPERTIES_BYTES {
+    if raw.len() > MAX_ITEM_SHARD_BYTES {
         return Err(ItemError::Schema);
     }
     let value: Value = serde_json::from_str(&raw).map_err(|_| ItemError::Schema)?;

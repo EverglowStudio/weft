@@ -374,7 +374,7 @@ impl Store {
                     // records: a prefix's Capacity error must still take precedence.
                     if matches!(order, ItemOrderTarget::End)
                         && crdt::edge_name(&relation, name).is_ok()
-                        && crdt::properties_json(properties).is_ok()
+                        && crdt::properties_json(properties, MAX_ITEM_PROPERTIES_BYTES).is_ok()
                     {
                         let mut names = BTreeSet::from([temp_id]);
                         let mut used = BTreeMap::from([(append_key, 1usize)]);
@@ -425,7 +425,8 @@ impl Store {
                             };
                             if !c.alive
                                 || crdt::edge_name(&next_relation, name).is_err()
-                                || crdt::properties_json(properties).is_err()
+                                || crdt::properties_json(properties, MAX_ITEM_PROPERTIES_BYTES)
+                                    .is_err()
                             {
                                 break;
                             }
@@ -504,21 +505,14 @@ impl Store {
                                                 crdt::node_id(&record.child)?,
                                                 crdt::node_id(&batch_id)?,
                                                 &record.relation,
-                                            )?;
-                                            crdt::set_string(
-                                                &meta,
-                                                crdt::NAME,
-                                                &crdt::edge_name(&record.relation, record.name)?,
-                                            )?;
-                                            crdt::write_types(&meta, &record.types)?;
-                                            crdt::write_properties(&meta, record.properties)?;
-                                            crdt::set_placement(
-                                                &meta,
                                                 &crdt::Placement {
                                                     parent_id: record.parent.clone(),
                                                     position: record.position.clone(),
                                                 },
+                                                &crdt::edge_name(&record.relation, record.name)?,
                                             )?;
+                                            crdt::write_types(&meta, &record.types)?;
+                                            crdt::write_properties(&meta, record.properties)?;
                                         }
                                         Ok(())
                                     }),
@@ -634,11 +628,7 @@ impl Store {
                         crdt::entity(&candidates[&old.doc_id].root(), crdt::edge_id(edge_id)?)?;
                     match mutation {
                         ItemMutation::SetEdgeName { name, .. } => {
-                            crdt::set_string(
-                                &meta,
-                                crdt::NAME,
-                                &crdt::edge_name(&relation, name)?,
-                            )?;
+                            crdt::rename(&meta, &crdt::edge_name(&relation, name)?)?;
                         }
                         ItemMutation::EditEdgeProperties { mutations, .. } => {
                             properties::edit(&meta, mutations)?;
@@ -774,7 +764,7 @@ impl Store {
                 counter,
             },
             base_version,
-            dependencies: persistence::dependencies(&candidates)?,
+            dependencies: persistence::dependencies(&candidates),
             parts: vec![],
             command_id: command_id.into(),
             command_digest: digest,

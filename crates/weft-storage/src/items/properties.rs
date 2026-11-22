@@ -264,22 +264,32 @@ fn read_value(value: ValueOrContainer, depth: usize, budget: &mut Budget) -> Ite
 
 #[cfg(test)]
 fn root(meta: &LoroMap) -> ItemResult<LoroMap> {
-    crdt::optional_map(meta, crdt::PROPERTIES)?.ok_or(ItemError::Schema)
+    crdt::mergeable_map(meta, crdt::PROPERTIES)?.ok_or(ItemError::Schema)
 }
 
 pub(super) fn read(meta: &LoroMap) -> ItemResult<ItemProperties> {
-    let Some(map) = crdt::optional_map(meta, crdt::PROPERTIES)? else {
+    read_bounded(meta, &mut Budget(MAX_ITEM_SHARD_BYTES))
+}
+
+fn read_bounded(meta: &LoroMap, budget: &mut Budget) -> ItemResult<ItemProperties> {
+    let Some(map) = crdt::mergeable_map(meta, crdt::PROPERTIES)? else {
+        budget.collection(0)?;
         return Ok(ItemProperties::new());
     };
-    let Value::Object(values) = read_value(
-        ValueOrContainer::Container(Container::Map(map)),
-        0,
-        &mut Budget::default(),
-    )?
+    let Value::Object(values) =
+        read_value(ValueOrContainer::Container(Container::Map(map)), 0, budget)?
     else {
         return Err(ItemError::Schema);
     };
     Ok(values.into_iter().collect())
+}
+
+fn write_limit(meta: &LoroMap, limit: usize) -> ItemResult<usize> {
+    let mut budget = Budget(limit);
+    read_bounded(meta, &mut budget)?;
+    // Concurrent writes may already exceed local admission. A local edit can
+    // recover that state one deletion or size reduction at a time.
+    Ok((limit - budget.0).max(MAX_ITEM_PROPERTIES_BYTES))
 }
 
 // A value assignment deliberately replaces a scalar/Atomic or regular child.
@@ -299,11 +309,11 @@ fn replace_map<'a>(
     values: impl Iterator<Item = (&'a str, &'a Value)>,
 ) -> ItemResult<()> {
     // Also bound materialization when reactivating previously hidden state.
-    if map.len() > MAX_ITEM_PROPERTIES_BYTES {
+    if map.len() > MAX_ITEM_SHARD_BYTES {
         return Err(ItemError::Capacity);
     }
     let mut removed = BTreeSet::new();
-    let mut keys = Budget::default();
+    let mut keys = Budget(MAX_ITEM_SHARD_BYTES);
     for key in map.keys() {
         keys.key(&key)?;
         removed.insert(key.to_string());
@@ -319,7 +329,7 @@ fn replace_map<'a>(
 }
 
 fn replace_list(list: &LoroList, values: &[Value]) -> ItemResult<()> {
-    if list.len() > MAX_ITEM_PROPERTIES_BYTES {
+    if list.len() > MAX_ITEM_SHARD_BYTES {
         return Err(ItemError::Capacity);
     }
     list.clear().map_err(|_| ItemError::Crdt)?;
@@ -330,7 +340,7 @@ fn replace_list(list: &LoroList, values: &[Value]) -> ItemResult<()> {
 }
 
 fn replace_text(text: &LoroText, value: &str) -> ItemResult<()> {
-    if text.len_utf8() > MAX_ITEM_PROPERTIES_BYTES {
+    if text.len_utf8() > MAX_ITEM_SHARD_BYTES {
         return Err(ItemError::Capacity);
     }
     if text.len_unicode() != 0 {
@@ -422,30 +432,27 @@ pub(super) fn write(meta: &LoroMap, values: &ItemProperties) -> ItemResult<()> {
     if values.is_empty() && meta.get(crdt::PROPERTIES).is_none() {
         return Ok(());
     }
-    let mut budget = Budget::default();
+    let limit = write_limit(meta, MAX_ITEM_SHARD_BYTES)?;
+    let mut budget = Budget(limit);
     budget.collection(values.len())?;
     for (key, value) in values {
         validate_key(key)?;
         budget.key(key)?;
         validate_json(value, 1, &mut budget)?;
     }
-    let map = match crdt::optional_map(meta, crdt::PROPERTIES)? {
-        Some(map) => map,
-        None => meta
-            .insert_container(crdt::PROPERTIES, LoroMap::new())
-            .map_err(crdt::loro_error)?,
-    };
+    let map = crdt::ensure_map(meta, crdt::PROPERTIES)?;
     replace_map(
         &map,
         values.iter().map(|(key, value)| (key.as_str(), value)),
     )?;
-    read(meta).map(|_| ())
+    write_limit(meta, limit).map(|_| ())
 }
 
 pub(super) fn set(meta: &LoroMap, key: &str, value: Option<&Value>) -> ItemResult<()> {
     validate_key(key)?;
+    let limit = write_limit(meta, MAX_ITEM_SHARD_BYTES)?;
     if let Some(value) = value {
-        let mut budget = Budget::default();
+        let mut budget = Budget(limit);
         budget.collection(1)?;
         budget.key(key)?;
         validate_json(value, 1, &mut budget)?;
@@ -458,17 +465,17 @@ pub(super) fn set(meta: &LoroMap, key: &str, value: Option<&Value>) -> ItemResul
         Some(value) => map_json(&map, key, value)?,
         None => map.delete(key).map_err(|_| ItemError::Crdt)?,
     }
-    read(meta).map(|_| ())
+    write_limit(meta, limit).map(|_| ())
 }
 
-fn validate_mutations(mutations: &[ItemPropertyMutation]) -> ItemResult<()> {
+fn validate_mutations(mutations: &[ItemPropertyMutation], limit: usize) -> ItemResult<()> {
     if mutations.is_empty() {
         return Err(ItemError::InvalidMutation);
     }
     if mutations.len() > MAX_ITEM_MUTATIONS {
         return Err(ItemError::Capacity);
     }
-    let mut budget = Budget::default();
+    let mut budget = Budget(limit);
     for mutation in mutations {
         let path = match mutation {
             ItemPropertyMutation::MapSet { path, key, value } => {
@@ -539,9 +546,10 @@ fn range(index: u32, len: u32, size: usize) -> ItemResult<()> {
 }
 
 pub(super) fn edit(meta: &LoroMap, mutations: &[ItemPropertyMutation]) -> ItemResult<()> {
-    validate_mutations(mutations)?;
+    let mut limit = write_limit(meta, MAX_ITEM_SHARD_BYTES)?;
+    validate_mutations(mutations, limit)?;
     for mutation in mutations {
-        let root = match crdt::optional_map(meta, crdt::PROPERTIES)? {
+        let root = match crdt::mergeable_map(meta, crdt::PROPERTIES)? {
             Some(map) => map,
             None => match mutation {
                 ItemPropertyMutation::MapSet { path, .. } if path.is_empty() => meta
@@ -610,8 +618,7 @@ pub(super) fn edit(meta: &LoroMap, mutations: &[ItemPropertyMutation]) -> ItemRe
                 }
             }
         }
-        // Limits apply to each sequential candidate, including remote projection.
-        read(meta)?;
+        limit = write_limit(meta, limit)?;
     }
     Ok(())
 }

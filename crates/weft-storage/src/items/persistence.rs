@@ -11,7 +11,7 @@ use sea_orm::{
     IntoActiveModel, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
     sea_query::OnConflict,
 };
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 pub(super) fn key_of(row: &space::Model) -> ItemSpaceKey {
     ItemSpaceKey {
@@ -209,13 +209,7 @@ pub(super) async fn save_candidates(
         if total > MAX_ITEM_CANDIDATE_BYTES {
             return Err(ItemError::Capacity);
         }
-        for dep in &manifest.dependencies {
-            candidate.heads.remove(dep);
-        }
-        candidate.heads.insert(manifest.batch_id.clone());
-        if candidate.heads.len() > MAX_ITEM_SHARD_HEADS {
-            return Err(ItemError::Capacity);
-        }
+        candidate.advance_heads(manifest);
         candidate.revision = candidate
             .revision
             .checked_add(1)
@@ -415,13 +409,18 @@ impl Store {
         Ok((id, accepted))
     }
 }
-pub(super) fn dependencies(candidates: &Candidates) -> ItemResult<Vec<String>> {
-    let deps: BTreeSet<_> = candidates
-        .values()
-        .flat_map(|c| c.heads.iter().cloned())
-        .collect();
-    if deps.len() > MAX_ITEM_DEPENDENCIES {
-        return Err(ItemError::Capacity);
+pub(super) fn dependencies(candidates: &Candidates) -> Vec<String> {
+    // One writer's later batch includes its entire preceding logical prefix.
+    // The base vector preserves all predecessors even when explicit hints fill.
+    let mut newest = BTreeMap::new();
+    for (id, writer) in candidates.values().flat_map(|c| &c.heads) {
+        let head = newest.entry(writer.peer_id).or_insert((writer.counter, id));
+        if writer.counter > head.0 {
+            *head = (writer.counter, id);
+        }
     }
-    Ok(deps.into_iter().collect())
+    let mut ids: Vec<_> = newest.into_values().map(|(_, id)| id.clone()).collect();
+    ids.sort_unstable();
+    ids.truncate(MAX_ITEM_DEPENDENCIES);
+    ids
 }

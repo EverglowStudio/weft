@@ -15,7 +15,6 @@ pub const MAX_ITEM_MANIFEST_BYTES: usize = 1024 * 1024;
 pub const MAX_ITEM_COMMAND_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_ITEM_FRAGMENT_CHUNK_BYTES: usize = 256 * 1024;
 pub const MAX_ITEM_DEPENDENCIES: usize = 512;
-pub const MAX_ITEM_SHARD_HEADS: usize = 64;
 pub const MAX_ITEM_POSITION_BYTES: usize = 256;
 pub const MAX_ITEM_TIE_REPAIR: usize = 128;
 pub const MAX_ITEM_RECOVERY_OPERATIONS: u32 = 128;

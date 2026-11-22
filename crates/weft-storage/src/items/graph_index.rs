@@ -255,8 +255,8 @@ impl<'a> Batch<'a> {
         if owner.key() <= 0 {
             return Err(ItemError::Schema);
         }
-        let types = crdt::normalize_types(types)?;
-        crdt::properties_json(properties)?;
+        let types = crdt::canonical_types(types)?;
+        crdt::properties_json(properties, super::MAX_ITEM_SHARD_BYTES)?;
         if replace_existing {
             for table in [
                 QueryTable::Type,

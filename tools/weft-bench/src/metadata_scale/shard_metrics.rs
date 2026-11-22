@@ -10,7 +10,7 @@ use sea_orm::{
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Instant};
-use weft_storage::{Store, items::DIRECTORY_RELATION};
+use weft_storage::Store;
 
 fn col(table: &str, name: &str) -> Expr {
     Expr::col((Alias::new(table), Alias::new(name)))
@@ -28,8 +28,23 @@ fn containers(map: &LoroMap) -> usize {
 }
 
 fn plain(map: &LoroMap) -> bool {
-    matches!(map.get("i"), Some(ValueOrContainer::Value(LoroValue::Binary(header))) if header.get(32..) == Some(DIRECTORY_RELATION.as_bytes()))
-        && matches!(map.get("n"), Some(ValueOrContainer::Value(LoroValue::String(s))) if s.starts_with("directory-"))
+    let Some(ValueOrContainer::Value(LoroValue::Binary(header))) = map.get("i") else {
+        return false;
+    };
+    // Directory birth records carry a zero relation discriminator followed by
+    // their parent UUID, length-prefixed position and initial entry name.
+    let directory_name = header.get(32) == Some(&0)
+        && match map.get("n") {
+            Some(ValueOrContainer::Value(LoroValue::String(name))) => {
+                name.starts_with("directory-")
+            }
+            None => header
+                .get(49)
+                .and_then(|len| header.get(50 + usize::from(*len)..))
+                .is_some_and(|name| name.starts_with(b"directory-")),
+            _ => false,
+        };
+    directory_name
         && !map.keys().any(|key| key.starts_with('t'))
         && ["p", "d"].iter().all(|key| match map.get(key) {
             None => true,

@@ -464,7 +464,7 @@ impl Store {
             if c.kind != meta.kind || c.owner != meta.allocation_owner {
                 return Err(ItemError::Conflict);
             }
-            let status = crdt::import(&c.doc, &[bytes], ItemError::InvalidBatch)?;
+            let status = c.import(&[bytes], ItemError::InvalidBatch)?;
             if status.pending.is_some() {
                 return Ok(vec![]);
             }

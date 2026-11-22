@@ -286,8 +286,15 @@ fn changed(fixture: &Fixture, faults: &[Fault], other_shard: bool) -> (String, V
             Fault::ForeignCreator(at) => {
                 let meta = crdt::entity(&root, fixture.ids[at]).unwrap();
                 let header = crdt::edge_header(&meta).unwrap();
-                crdt::set_edge_header(&meta, header.child, Uuid::new_v4(), &header.relation)
-                    .unwrap();
+                crdt::set_edge_header(
+                    &meta,
+                    header.child,
+                    Uuid::new_v4(),
+                    &header.relation,
+                    &header.initial_placement,
+                    &header.initial_name,
+                )
+                .unwrap();
             }
             Fault::Missing(at) | Fault::InvalidUuid(at) => {
                 let meta = crdt::entity(&root, fixture.ids[at]).unwrap();
@@ -298,6 +305,8 @@ fn changed(fixture: &Fixture, faults: &[Fault], other_shard: bool) -> (String, V
                         Uuid::new_v4(),
                         header.created_by,
                         &header.relation,
+                        &header.initial_placement,
+                        &header.initial_name,
                     )
                     .unwrap();
                 } else {

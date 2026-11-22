@@ -74,7 +74,7 @@ pub(crate) async fn publication_edge(
     .try_get("", "relation")?;
     let properties: ItemProperties =
         serde_json::from_str(&row.properties).map_err(|_| ItemError::Schema)?;
-    crdt::properties_json(&properties)?;
+    crdt::properties_json(&properties, MAX_ITEM_SHARD_BYTES)?;
     Ok(Some(ItemEdge {
         id: physical_keys::uuid_string(&row.edge_id)?,
         parent: parent_id,

@@ -107,6 +107,7 @@ async fn project_inner(
         return Ok(());
     }
     let root = candidate.root();
+    let owner = super::cache::writer(candidate.owner, &candidate.id);
     let space_id = physical_keys::ensure_space(tx, key).await?;
     // Only canonical rows and schema registrations are read inside this loop.
     // Generic index users (including schema reconciliation) run after we return.
@@ -133,20 +134,22 @@ async fn project_inner(
                         .filter(item::Column::ItemId.eq(pk.1.clone()))
                         .one(tx))
                 )?;
-                if let Some(old) = &old {
-                    if old.doc_id != candidate.id
+                if let Some(old) = &old
+                    && (old.doc_id != candidate.id
                         || old.created_by != created_by
                         || old.kind != crdt::kind_name(value.summary.kind)
-                        || old.body_ref != value.body_ref
-                    {
-                        return Err(ItemError::Conflict);
-                    }
-                } else {
-                    if meta.get_last_editor(crdt::HEADER)
-                        != Some(super::cache::writer(candidate.owner, &candidate.id))
-                    {
-                        return Err(ItemError::InvalidBatch);
-                    }
+                        || old.body_ref != value.body_ref)
+                {
+                    return Err(ItemError::Conflict);
+                }
+                let container_counter = crdt::birth_counter(
+                    &root,
+                    id,
+                    &meta,
+                    owner,
+                    old.as_ref().map(|o| o.container_counter),
+                )?;
+                if old.is_none() {
                     candidate
                         .created_items
                         .insert(value.summary.id.clone(), created_by.clone());
@@ -167,7 +170,7 @@ async fn project_inner(
                 .await?;
                 let types =
                     serde_json::to_string(&value.summary.types).map_err(|_| ItemError::Schema)?;
-                let properties = crdt::properties_json(&value.properties)?;
+                let properties = crdt::properties_json(&value.properties, MAX_ITEM_SHARD_BYTES)?;
                 let file = value.summary.file.as_ref();
                 if old.is_some() {
                     retained_inputs::capture(
@@ -190,6 +193,7 @@ async fn project_inner(
                     space_id: Set(space_id),
                     item_id: Set(pk.1.clone()),
                     doc_id: Set(candidate.id.clone()),
+                    container_counter: Set(container_counter),
                     created_by: Set(created_by),
                     kind: Set(crdt::kind_name(value.summary.kind).into()),
                     types: Set(types),
@@ -284,18 +288,18 @@ async fn project_inner(
                 let header = crdt::edge_header(&meta)?;
                 let created_by = header.created_by.to_string();
                 let child_id = header.child.to_string();
-                let placement = crdt::placement(&meta)?;
+                let placement = crdt::placement(&meta, header.initial_placement)?;
                 let alive = crdt::alive(&meta)?;
                 let relation = header.relation;
                 if crdt::identifier(&relation)? != relation {
                     return Err(ItemError::InvalidBatch);
                 }
-                let name = crdt::scalar_string(&meta, crdt::NAME)?.unwrap_or_default();
+                let name = crdt::current_name(&meta, header.initial_name)?;
                 if crdt::edge_name(&relation, &name)? != name {
                     return Err(ItemError::InvalidBatch);
                 }
                 let property_values = crdt::read_properties(&meta)?;
-                let properties = crdt::properties_json(&property_values)?;
+                let properties = crdt::properties_json(&property_values, MAX_ITEM_SHARD_BYTES)?;
                 let relation_id = indexes.name_id(&relation).await?;
                 let edge_id = physical_keys::uuid_bytes(&public_id)?;
                 let child_id_bytes = physical_keys::uuid_bytes(&child_id)?;
@@ -316,19 +320,22 @@ async fn project_inner(
                     )?
                     .map(EdgeOwner::from)
                 };
-                if let Some(old) = &old {
-                    if old.doc_id != candidate.id
+                if let Some(old) = &old
+                    && (old.doc_id != candidate.id
                         || old.created_by != created_by
                         || old.relation_id != relation_id
-                        || old.child_id != child_id_bytes
-                    {
-                        return Err(ItemError::Conflict);
-                    }
-                } else {
-                    let owner = super::cache::writer(candidate.owner, &candidate.id);
-                    if meta.get_last_editor(crdt::HEADER) != Some(owner) {
-                        return Err(ItemError::InvalidBatch);
-                    }
+                        || old.child_id != child_id_bytes)
+                {
+                    return Err(ItemError::Conflict);
+                }
+                let container_counter = crdt::birth_counter(
+                    &root,
+                    id,
+                    &meta,
+                    owner,
+                    old.as_ref().map(|o| o.container_counter),
+                )?;
+                if old.is_none() {
                     candidate
                         .created_edges
                         .insert(public_id.clone(), created_by.clone());
@@ -389,6 +396,7 @@ async fn project_inner(
                     space_id: Set(space_id),
                     edge_id: Set(edge_id.clone()),
                     doc_id: Set(candidate.id.clone()),
+                    container_counter: Set(container_counter),
                     created_by: Set(created_by.clone()),
                     parent_id: Set(physical_keys::uuid_bytes(&placement.parent_id)?),
                     child_id: Set(child_id_bytes.clone()),
@@ -435,6 +443,7 @@ async fn project_inner(
                         local_id,
                         edge_id,
                         doc_id: candidate.id.clone(),
+                        container_counter,
                         created_by,
                         relation_id,
                         child_id: child_id_bytes,

@@ -129,6 +129,122 @@ async fn changes(
         .unwrap()
 }
 
+async fn deliver(from: &Client, to: &Client, key: &ItemSpaceKey, batch: &str) {
+    let m = manifest(from, key, batch).await;
+    for fragment in chunks(from, &m).await {
+        receive(to, key, fragment).await;
+    }
+    let ack = to
+        .item_receive_manifest(ReceiveItemManifest {
+            space: key.clone(),
+            manifest: m,
+        })
+        .await
+        .unwrap();
+    assert!(ack.receipts[0].applied);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_types_and_properties_converge_over_connect_and_rebuild() {
+    let source = Node::open("sqlite::memory:").await;
+    let target = Node::open("sqlite::memory:").await;
+    let left = source.client();
+    let right = target.client();
+    let key = space();
+    let types: Vec<_> = (1..=63).map(|i| format!("type-{i:02}")).collect();
+    let initial = ItemMutation::Create {
+        temp_id: "item".into(),
+        kind: ItemContentKind::Metadata,
+        title: "shared".into(),
+        types,
+        properties: Default::default(),
+        file: None,
+    };
+    let seed = left
+        .item_apply(command(&key, "seed", vec![initial]))
+        .await
+        .unwrap();
+    deliver(&left, &right, &key, &seed.receipt.batch_id).await;
+    let item_id = seed.created_items["item"].clone();
+    let item = ItemRef::Id(item_id.clone());
+    let add = |type_id: &str| ItemMutation::AddType {
+        item: item.clone(),
+        type_id: type_id.into(),
+    };
+    let set = |key: &str, size: usize| ItemMutation::SetProperty {
+        item: item.clone(),
+        key: key.into(),
+        value: Some("x".repeat(size).into()),
+    };
+    let a = left
+        .item_apply(command(&key, "a", vec![add("type-64"), set("a", 9000)]))
+        .await
+        .unwrap();
+    let b = right
+        .item_apply(command(&key, "b", vec![add("type-65"), set("b", 9000)]))
+        .await
+        .unwrap();
+    deliver(&left, &right, &key, &a.receipt.batch_id).await;
+    deliver(&right, &left, &key, &b.receipt.batch_id).await;
+    let read = GetItem {
+        space: key.clone(),
+        item_id,
+    };
+    let expected: Vec<_> = (1..=65).map(|i| format!("type-{i:02}")).collect();
+    let properties = BTreeMap::from([
+        ("a".into(), "x".repeat(9000).into()),
+        ("b".into(), "x".repeat(9000).into()),
+    ]);
+    for client in [&left, &right] {
+        let merged = client.item_get(read.clone()).await.unwrap();
+        assert_eq!(merged.summary.types, expected);
+        assert_eq!(merged.properties, properties);
+        assert_eq!(client.item_rebuild(key.clone()).await.unwrap().pending, 0);
+        assert_eq!(client.item_get(read.clone()).await.unwrap(), merged);
+        for (command_id, grow) in [
+            ("grow-types", add("type-66")),
+            ("grow-property", set("a", 9001)),
+        ] {
+            let error = client
+                .item_apply(command(&key, command_id, vec![grow]))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::ResourceExhausted);
+        }
+    }
+    let shrink = left
+        .item_apply(command(
+            &key,
+            "shrink",
+            vec![
+                ItemMutation::RemoveType {
+                    item: item.clone(),
+                    type_id: "type-01".into(),
+                },
+                set("a", 8999),
+                ItemMutation::SetProperty {
+                    item: item.clone(),
+                    key: "b".into(),
+                    value: None,
+                },
+            ],
+        ))
+        .await
+        .unwrap();
+    deliver(&left, &right, &key, &shrink.receipt.batch_id).await;
+    let remaining = left.item_get(read.clone()).await.unwrap();
+    assert_eq!(remaining.summary.types, expected[1..]);
+    assert_eq!(
+        remaining.properties,
+        BTreeMap::from([("a".into(), "x".repeat(8999).into())])
+    );
+    assert_eq!(right.item_get(read).await.unwrap(), remaining);
+    left.close().await;
+    right.close().await;
+    source.close().await;
+    target.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reordered_fragments_dependencies_reopen_and_atomic_applied_journal() {
     let directory = tempfile::tempdir().unwrap();

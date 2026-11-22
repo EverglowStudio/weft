@@ -495,7 +495,7 @@ pub(super) fn edge_value(row: &QueryResult) -> ItemResult<ItemEdge> {
     let properties: ItemProperties =
         serde_json::from_str(&row.try_get::<String>("", "edge_properties")?)
             .map_err(|_| ItemError::Schema)?;
-    crdt::properties_json(&properties)?;
+    crdt::properties_json(&properties, MAX_ITEM_SHARD_BYTES)?;
     let relation: String = row.try_get("", "edge_relation")?;
     if crdt::identifier(&relation).map_err(|_| ItemError::Schema)? != relation {
         return Err(ItemError::Schema);
@@ -518,7 +518,7 @@ pub(super) fn edge_value(row: &QueryResult) -> ItemResult<ItemEdge> {
 
 fn projected_types(json: &str) -> ItemResult<Vec<String>> {
     let values: Vec<String> = serde_json::from_str(json).map_err(|_| ItemError::Schema)?;
-    if crdt::normalize_types(&values).map_err(|_| ItemError::Schema)? != values {
+    if crdt::canonical_types(&values).map_err(|_| ItemError::Schema)? != values {
         return Err(ItemError::Schema);
     }
     Ok(values)
@@ -645,6 +645,7 @@ impl Store {
             "item_id",
             "doc_id",
             "created_by",
+            "container_counter",
             "kind",
             "types",
             "title",
@@ -1192,7 +1193,7 @@ pub(super) fn item_value(row: item::Model) -> ItemResult<Item> {
     }
     let properties: ItemProperties =
         serde_json::from_str(&row.properties).map_err(|_| ItemError::Schema)?;
-    crdt::properties_json(&properties)?;
+    crdt::properties_json(&properties, MAX_ITEM_SHARD_BYTES)?;
     Ok(Item {
         summary: ItemSummary {
             id: item_id,

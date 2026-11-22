@@ -14,6 +14,7 @@ pub(super) struct EdgeOwner {
     pub(super) edge_id: Vec<u8>,
     pub(super) doc_id: String,
     pub(super) created_by: String,
+    pub(super) container_counter: i64,
     pub(super) relation_id: i64,
     pub(super) child_id: Vec<u8>,
     pub(super) parent_id: Vec<u8>,
@@ -29,6 +30,7 @@ impl From<edge::Model> for EdgeOwner {
     fn from(row: edge::Model) -> Self {
         Self {
             local_id: row.local_id,
+            container_counter: row.container_counter,
             edge_id: row.edge_id,
             doc_id: row.doc_id,
             created_by: row.created_by,
@@ -46,6 +48,7 @@ impl EdgeOwner {
     pub(super) fn from_model(row: &edge::Model) -> Self {
         Self {
             local_id: row.local_id,
+            container_counter: row.container_counter,
             edge_id: row.edge_id.clone(),
             doc_id: row.doc_id.clone(),
             created_by: row.created_by.clone(),
@@ -74,14 +77,14 @@ impl RebuildReadChunk {
         for id in ids.take(READ_ROWS) {
             owners.insert(id.as_bytes().to_vec(), None);
             // Collect bounded lookup hints. Validation stays in projection order.
-            if let Ok(meta) = crdt::entity(root, id) {
-                if let Ok(parent) = crdt::placement(&meta) {
-                    if let Ok(parent) = crdt::node_id(&parent.parent_id) {
-                        endpoints.insert(parent, false);
-                    }
-                }
-                if let Ok(header) = crdt::edge_header(&meta) {
-                    endpoints.insert(header.child, false);
+            if let Ok(meta) = crdt::entity(root, id)
+                && let Ok(header) = crdt::edge_header(&meta)
+            {
+                endpoints.insert(header.child, false);
+                if let Ok(parent) = crdt::placement(&meta, header.initial_placement)
+                    && let Ok(parent) = crdt::node_id(&parent.parent_id)
+                {
+                    endpoints.insert(parent, false);
                 }
             }
         }
@@ -111,6 +114,7 @@ impl RebuildReadChunk {
                             EdgeId,
                             DocId,
                             CreatedBy,
+                            ContainerCounter,
                             RelationId,
                             ChildId,
                             ParentId,
