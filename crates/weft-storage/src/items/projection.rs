@@ -122,9 +122,9 @@ async fn project_inner(
         ItemShardKind::Items => {
             for id in dirty {
                 let _timer = Timer::start(Phase::OwnerProjection);
-                let meta = crdt::entity(&root, &id.to_string())?;
-                let value = crdt::read_item(&meta, id)?;
-                let created_by = crdt::get_uuid(&meta, "created_by")?.to_string();
+                let meta = crdt::entity(&root, id)?;
+                let (value, batch) = crdt::read_item(&meta, id)?;
+                let created_by = batch.to_string();
                 let pk = (space_id, physical_keys::uuid_bytes(&value.summary.id)?);
                 let old = timed!(
                     OwnerRead,
@@ -142,7 +142,7 @@ async fn project_inner(
                         return Err(ItemError::Conflict);
                     }
                 } else {
-                    if meta.get_last_editor("created_by")
+                    if meta.get_last_editor(crdt::HEADER)
                         != Some(super::cache::writer(candidate.owner, &candidate.id))
                     {
                         return Err(ItemError::InvalidBatch);
@@ -270,30 +270,27 @@ async fn project_inner(
                 }
                 let _timer = Timer::start(Phase::OwnerProjection);
                 let public_id = id.to_string();
-                let meta = crdt::entity(&root, &public_id)?;
-                crdt::check_keys(
+                let meta = crdt::entity(&root, id)?;
+                let types = crdt::entity_types(
                     &meta,
                     &[
-                        "child_id",
-                        "created_by",
-                        "name",
-                        "relation",
-                        "types",
-                        "placement",
-                        "properties",
-                        "deletes",
+                        crdt::HEADER,
+                        crdt::NAME,
+                        crdt::PLACEMENT,
+                        crdt::PROPERTIES,
+                        crdt::DELETES,
                     ],
                 )?;
-                let created_by = crdt::get_uuid(&meta, "created_by")?.to_string();
-                let child_id = crdt::get_uuid(&meta, "child_id")?.to_string();
+                let header = crdt::edge_header(&meta)?;
+                let created_by = header.created_by.to_string();
+                let child_id = header.child.to_string();
                 let placement = crdt::placement(&meta)?;
                 let alive = crdt::alive(&meta)?;
-                let relation = crdt::text(&meta, "relation")?;
+                let relation = header.relation;
                 if crdt::identifier(&relation)? != relation {
                     return Err(ItemError::InvalidBatch);
                 }
-                let types = crdt::read_types(&meta)?;
-                let name = crdt::text(&meta, "name")?;
+                let name = crdt::scalar_string(&meta, crdt::NAME)?.unwrap_or_default();
                 if crdt::edge_name(&relation, &name)? != name {
                     return Err(ItemError::InvalidBatch);
                 }
@@ -329,7 +326,7 @@ async fn project_inner(
                     }
                 } else {
                     let owner = super::cache::writer(candidate.owner, &candidate.id);
-                    if meta.get_last_editor("created_by") != Some(owner) {
+                    if meta.get_last_editor(crdt::HEADER) != Some(owner) {
                         return Err(ItemError::InvalidBatch);
                     }
                     candidate

@@ -171,11 +171,11 @@ async fn snapshot_current_tables(
     for (table, columns) in [
         (
             "weft_item",
-            "space_id local_id item_id doc_id native_id created_by kind types alive file_hash file_size media_type projected_bytes valid_from title title_sort properties body_ref",
+            "space_id local_id item_id doc_id created_by kind types alive file_hash file_size media_type projected_bytes valid_from title title_sort properties body_ref",
         ),
         (
             "weft_item_edge",
-            "space_id local_id edge_id doc_id native_id anchor_id reference_id created_by parent_id child_id relation_id types position alive projected_bytes valid_from name properties",
+            "space_id local_id edge_id doc_id created_by parent_id child_id relation_id types position alive projected_bytes valid_from name properties",
         ),
         (
             "weft_item_type",
@@ -1019,8 +1019,8 @@ async fn sqlite_old_empty_layout_and_old_raw_are_rejected_without_repair() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(manifest.schema_version, 3);
-    manifest.schema_version = 2;
+    assert_eq!(manifest.schema_version, 4);
+    manifest.schema_version = 3;
     assert_eq!(
         target.item_receive_manifest(&key, &manifest).await,
         Err(ItemError::InvalidBatch)

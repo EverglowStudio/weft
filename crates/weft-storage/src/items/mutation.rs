@@ -251,16 +251,14 @@ impl Store {
                             None,
                             (records.len(), |root, count| {
                                 for record in records.iter().take(count) {
-                                    let meta = root
-                                        .ensure_mergeable_map(&record.id)
-                                        .map_err(crdt::loro_error)?;
-                                    crdt::put_uuid(&meta, "created_by", crdt::node_id(&batch_id)?)?;
-                                    for (k, v) in [
-                                        ("kind", crdt::kind_name(record.kind)),
-                                        ("title", record.title),
-                                    ] {
-                                        meta.insert(k, v).map_err(|_| ItemError::Crdt)?;
-                                    }
+                                    let meta =
+                                        crdt::create_entity(root, crdt::node_id(&record.id)?)?;
+                                    crdt::set_item_header(
+                                        &meta,
+                                        record.kind,
+                                        crdt::node_id(&batch_id)?,
+                                    )?;
+                                    crdt::set_string(&meta, crdt::TITLE, record.title)?;
                                     crdt::write_types(&meta, &record.types)?;
                                     graph_schema::initialize(
                                         &meta,
@@ -497,26 +495,21 @@ impl Store {
                                     Some(bucket),
                                     (pending.len(), |root, count| {
                                         for record in &pending[..count] {
-                                            let meta = root
-                                                .ensure_mergeable_map(&record.id)
-                                                .map_err(crdt::loro_error)?;
-                                            crdt::put_uuid(
-                                                &meta,
-                                                "created_by",
-                                                crdt::node_id(&batch_id)?,
+                                            let meta = crdt::create_entity(
+                                                root,
+                                                crdt::edge_id(&record.id)?,
                                             )?;
-                                            crdt::put_uuid(
+                                            crdt::set_edge_header(
                                                 &meta,
-                                                "child_id",
                                                 crdt::node_id(&record.child)?,
+                                                crdt::node_id(&batch_id)?,
+                                                &record.relation,
                                             )?;
-                                            meta.insert("relation", record.relation.as_str())
-                                                .map_err(crdt::loro_error)?;
-                                            meta.insert(
-                                                "name",
-                                                crdt::edge_name(&record.relation, record.name)?,
-                                            )
-                                            .map_err(crdt::loro_error)?;
+                                            crdt::set_string(
+                                                &meta,
+                                                crdt::NAME,
+                                                &crdt::edge_name(&record.relation, record.name)?,
+                                            )?;
                                             crdt::write_types(&meta, &record.types)?;
                                             crdt::write_properties(&meta, record.properties)?;
                                             crdt::set_placement(
@@ -572,13 +565,12 @@ impl Store {
                         .await?;
                     let meta = crdt::entity(
                         &candidates[&item.doc_id].root(),
-                        resolve(r, &created_items)?,
+                        crdt::node_id(resolve(r, &created_items)?)?,
                     )?;
                     match mutation {
                         ItemMutation::SetTitle { title, .. } => {
                             crdt::validate_text(title, MAX_ITEM_TITLE_BYTES)?;
-                            meta.insert("title", title.as_str())
-                                .map_err(|_| ItemError::Crdt)?;
+                            crdt::set_string(&meta, crdt::TITLE, title)?;
                         }
                         ItemMutation::SetProperty { key, value, .. } => {
                             properties::set(&meta, key, value.as_ref())?;
@@ -638,11 +630,15 @@ impl Store {
                     let child_id = physical_keys::uuid_string(&old.child_id)?;
                     self.load_shard(tx, key, peer, &mut candidates, &old.doc_id)
                         .await?;
-                    let meta = crdt::entity(&candidates[&old.doc_id].root(), edge_id)?;
+                    let meta =
+                        crdt::entity(&candidates[&old.doc_id].root(), crdt::edge_id(edge_id)?)?;
                     match mutation {
                         ItemMutation::SetEdgeName { name, .. } => {
-                            meta.insert("name", crdt::edge_name(&relation, name)?)
-                                .map_err(|_| ItemError::Crdt)?;
+                            crdt::set_string(
+                                &meta,
+                                crdt::NAME,
+                                &crdt::edge_name(&relation, name)?,
+                            )?;
                         }
                         ItemMutation::EditEdgeProperties { mutations, .. } => {
                             properties::edit(&meta, mutations)?;

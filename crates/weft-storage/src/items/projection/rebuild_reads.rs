@@ -74,14 +74,14 @@ impl RebuildReadChunk {
         for id in ids.take(READ_ROWS) {
             owners.insert(id.as_bytes().to_vec(), None);
             // Collect bounded lookup hints. Validation stays in projection order.
-            if let Ok(meta) = crdt::entity(root, &id.to_string()) {
+            if let Ok(meta) = crdt::entity(root, id) {
                 if let Ok(parent) = crdt::placement(&meta) {
                     if let Ok(parent) = crdt::node_id(&parent.parent_id) {
                         endpoints.insert(parent, false);
                     }
                 }
-                if let Ok(child) = crdt::get_uuid(&meta, "child_id") {
-                    endpoints.insert(child, false);
+                if let Ok(header) = crdt::edge_header(&meta) {
+                    endpoints.insert(header.child, false);
                 }
             }
         }

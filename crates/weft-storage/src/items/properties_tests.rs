@@ -140,26 +140,32 @@ fn finite_float_bits_and_negative_zero_survive_register_updates_and_sync() {
 fn concurrent_first_creation_merges_same_key_maps_at_every_level() {
     let a = doc(1);
     let b = doc(2);
-    write(
-        &a.get_map("meta"),
-        &properties(json!({"profile": {"prefs": {"theme": "dark"}}})),
+    let id = uuid::Uuid::new_v4();
+    let meta_a = crdt::create_entity(&a.get_map("items"), id).unwrap();
+    sync(&a, &b);
+    let meta_b = crdt::entity(&b.get_map("items"), id).unwrap();
+    set(
+        &meta_a,
+        "profile",
+        Some(&json!({"prefs": {"theme": "dark"}})),
     )
     .unwrap();
-    write(
-        &b.get_map("meta"),
-        &properties(json!({"profile": {"prefs": {"language": "en"}}})),
+    set(
+        &meta_b,
+        "profile",
+        Some(&json!({"prefs": {"language": "en"}})),
     )
     .unwrap();
     for location in [vec![], path(&["profile"]), path(&["profile", "prefs"])] {
-        let left = container(&a.get_map("meta"), &location);
-        let right = container(&b.get_map("meta"), &location);
+        let left = container(&meta_a, &location);
+        let right = container(&meta_b, &location);
         assert_eq!(left.id(), right.id());
         assert!(left.id().is_mergeable());
     }
-    assert_eq!(
-        converge(&a, &b),
-        properties(json!({"profile": {"prefs": {"theme": "dark", "language": "en"}}}))
-    );
+    sync(&a, &b);
+    let expected = properties(json!({"profile": {"prefs": {"theme": "dark", "language": "en"}}}));
+    assert_eq!(read(&meta_a).unwrap(), expected);
+    assert_eq!(read(&meta_b).unwrap(), expected);
 }
 
 #[test]
@@ -677,7 +683,7 @@ fn exact_json_byte_budget_applies_to_initialization_edits_and_remote_reads() {
         ),
         Err(ItemError::Capacity)
     );
-    assert!(meta.get("properties").is_none());
+    assert!(meta.get(crdt::PROPERTIES).is_none());
     write(&meta, &properties(json!({}))).unwrap();
     assert_eq!(
         edit(
@@ -691,7 +697,7 @@ fn exact_json_byte_budget_applies_to_initialization_edits_and_remote_reads() {
         Err(ItemError::Capacity)
     );
     let oversized = meta
-        .ensure_mergeable_map("properties")
+        .ensure_mergeable_map(crdt::PROPERTIES)
         .unwrap()
         .ensure_mergeable_text("text")
         .unwrap();
@@ -756,10 +762,10 @@ fn projection_rejects_invalid_roots_and_malformed_number_registers() {
     let a = doc(1);
     let meta = a.get_map("meta");
     assert_eq!(read(&meta).unwrap(), ItemProperties::new());
-    meta.insert("properties", "invalid").unwrap();
+    meta.insert(crdt::PROPERTIES, "invalid").unwrap();
     assert_eq!(read(&meta), Err(ItemError::Schema));
-    meta.delete("properties").unwrap();
-    meta.ensure_mergeable_map("properties").unwrap();
+    meta.delete(crdt::PROPERTIES).unwrap();
+    meta.ensure_mergeable_map(crdt::PROPERTIES).unwrap();
     for bytes in [vec![], vec![b'u'; 8], vec![b'x'; 9], {
         let mut bytes = vec![b'f'];
         bytes.extend_from_slice(&f64::INFINITY.to_bits().to_be_bytes());

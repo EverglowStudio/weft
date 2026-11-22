@@ -285,7 +285,7 @@ pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
     create_query_accelerators(tx).await
 }
 
-/// Optional indexes over the validated v13 layout. No new tables or persisted
+/// Optional indexes over the validated v14 layout. No new tables or persisted
 /// projections: fresh databases and existing valid layouts receive the same DDL.
 async fn create_query_accelerators(tx: &DatabaseTransaction) -> ItemResult<()> {
     for index in query_accelerator_indexes(tx.get_database_backend()) {
@@ -415,7 +415,7 @@ mod owner_layout_tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test]
-    async fn accelerators_are_added_to_valid_v13_only() {
+    async fn accelerators_are_added_to_valid_v14_only() {
         use sea_orm::TransactionTrait;
         let store = crate::Store::open("sqlite::memory:").await.unwrap();
         let tx = store.connection.begin().await.unwrap();

@@ -262,21 +262,17 @@ fn read_value(value: ValueOrContainer, depth: usize, budget: &mut Budget) -> Ite
     })
 }
 
+#[cfg(test)]
 fn root(meta: &LoroMap) -> ItemResult<LoroMap> {
-    match meta.get("properties") {
-        Some(ValueOrContainer::Container(Container::Map(map))) if map.id().is_mergeable() => {
-            Ok(map)
-        }
-        _ => Err(ItemError::Schema),
-    }
+    crdt::optional_map(meta, crdt::PROPERTIES)?.ok_or(ItemError::Schema)
 }
 
 pub(super) fn read(meta: &LoroMap) -> ItemResult<ItemProperties> {
-    if meta.get("properties").is_none() {
+    let Some(map) = crdt::optional_map(meta, crdt::PROPERTIES)? else {
         return Ok(ItemProperties::new());
-    }
+    };
     let Value::Object(values) = read_value(
-        ValueOrContainer::Container(Container::Map(root(meta)?)),
+        ValueOrContainer::Container(Container::Map(map)),
         0,
         &mut Budget::default(),
     )?
@@ -423,7 +419,7 @@ fn list_value(list: &LoroList, index: usize, value: &ItemPropertyValue) -> ItemR
 }
 
 pub(super) fn write(meta: &LoroMap, values: &ItemProperties) -> ItemResult<()> {
-    if values.is_empty() && meta.get("properties").is_none() {
+    if values.is_empty() && meta.get(crdt::PROPERTIES).is_none() {
         return Ok(());
     }
     let mut budget = Budget::default();
@@ -433,9 +429,12 @@ pub(super) fn write(meta: &LoroMap, values: &ItemProperties) -> ItemResult<()> {
         budget.key(key)?;
         validate_json(value, 1, &mut budget)?;
     }
-    let map = meta
-        .ensure_mergeable_map("properties")
-        .map_err(|_| ItemError::Crdt)?;
+    let map = match crdt::optional_map(meta, crdt::PROPERTIES)? {
+        Some(map) => map,
+        None => meta
+            .insert_container(crdt::PROPERTIES, LoroMap::new())
+            .map_err(crdt::loro_error)?,
+    };
     replace_map(
         &map,
         values.iter().map(|(key, value)| (key.as_str(), value)),
@@ -451,12 +450,10 @@ pub(super) fn set(meta: &LoroMap, key: &str, value: Option<&Value>) -> ItemResul
         budget.key(key)?;
         validate_json(value, 1, &mut budget)?;
     }
-    if value.is_none() && meta.get("properties").is_none() {
+    if value.is_none() && meta.get(crdt::PROPERTIES).is_none() {
         return Ok(());
     }
-    let map = meta
-        .ensure_mergeable_map("properties")
-        .map_err(crdt::loro_error)?;
+    let map = crdt::ensure_map(meta, crdt::PROPERTIES)?;
     match value {
         Some(value) => map_json(&map, key, value)?,
         None => map.delete(key).map_err(|_| ItemError::Crdt)?,
@@ -544,11 +541,11 @@ fn range(index: u32, len: u32, size: usize) -> ItemResult<()> {
 pub(super) fn edit(meta: &LoroMap, mutations: &[ItemPropertyMutation]) -> ItemResult<()> {
     validate_mutations(mutations)?;
     for mutation in mutations {
-        let root = match crdt::optional_map(meta, "properties")? {
+        let root = match crdt::optional_map(meta, crdt::PROPERTIES)? {
             Some(map) => map,
             None => match mutation {
                 ItemPropertyMutation::MapSet { path, .. } if path.is_empty() => meta
-                    .ensure_mergeable_map("properties")
+                    .ensure_mergeable_map(crdt::PROPERTIES)
                     .map_err(crdt::loro_error)?,
                 ItemPropertyMutation::MapDelete { path, .. } if path.is_empty() => continue,
                 _ => return Err(ItemError::InvalidMutation),

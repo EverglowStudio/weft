@@ -6,4 +6,4 @@
 	url = https://github.com/EverglowStudio/connect-rust.git
 [submodule "loro"]
 	path = loro
-	url = https://github.com/EverglowStudio/loro.git
+	url = https://github.com/loro-dev/loro.git

@@ -1,4 +1,5 @@
 use super::*;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use fractional_index::FractionalIndex;
 use loro::{
     Container, ContainerTrait, EncodedBlobMode, ImportBlobOutcome, ImportStatus, Index, LoroDoc,
@@ -8,6 +9,29 @@ use std::{
     collections::BTreeSet,
     sync::{Arc, Mutex},
 };
+
+// Organization v4 entity map keys. The root keys encode the public UUID bytes.
+pub(super) const HEADER: &str = "i";
+pub(super) const NAME: &str = "n";
+pub(super) const PLACEMENT: &str = "l";
+pub(super) const TITLE: &str = "h";
+pub(super) const FILE: &str = "f";
+pub(super) const SCHEMA_REGISTRATION: &str = "s";
+pub(super) const TYPE_PREFIX: &str = "t";
+pub(super) const PROPERTIES: &str = "p";
+pub(super) const DELETES: &str = "d";
+
+pub(super) fn entity_key(id: uuid::Uuid) -> String {
+    URL_SAFE_NO_PAD.encode(id.as_bytes())
+}
+
+fn decode_entity_key(key: &str) -> ItemResult<uuid::Uuid> {
+    let mut bytes = [0; 16];
+    if key.len() != 22 || URL_SAFE_NO_PAD.decode_slice(key, &mut bytes) != Ok(16) {
+        return Err(ItemError::Schema);
+    }
+    Ok(uuid::Uuid::from_bytes(bytes))
+}
 
 pub(super) fn valid_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 128 && !s.contains('\0')
@@ -186,7 +210,7 @@ struct Dirty {
 }
 impl Dirty {
     fn mark(&mut self, key: &str) {
-        match node_id(key) {
+        match decode_entity_key(key) {
             Ok(id) => {
                 self.ids.insert(id);
             }
@@ -241,17 +265,30 @@ impl Watch {
 pub(super) fn optional_map(map: &LoroMap, key: &str) -> ItemResult<Option<LoroMap>> {
     match map.get(key) {
         None => Ok(None),
-        Some(ValueOrContainer::Container(Container::Map(child))) if child.id().is_mergeable() => {
-            Ok(Some(child))
-        }
+        Some(ValueOrContainer::Container(Container::Map(child))) => Ok(Some(child)),
         _ => Err(ItemError::Schema),
     }
 }
-pub(super) fn entity(root: &LoroMap, key: &str) -> ItemResult<LoroMap> {
-    optional_map(root, key)?.ok_or(ItemError::InvalidBatch)
+pub(super) fn entity(root: &LoroMap, id: uuid::Uuid) -> ItemResult<LoroMap> {
+    optional_map(root, &entity_key(id))?.ok_or(ItemError::InvalidBatch)
 }
+
+// Only the allocation owner creates each public UUID. Its initial maps share
+// the birth change; replicas creating an absent field later need a shared ID.
+pub(super) fn create_entity(root: &LoroMap, id: uuid::Uuid) -> ItemResult<LoroMap> {
+    root.insert_container(&entity_key(id), LoroMap::new())
+        .map_err(loro_error)
+}
+
+pub(super) fn ensure_map(meta: &LoroMap, key: &str) -> ItemResult<LoroMap> {
+    match optional_map(meta, key)? {
+        Some(map) => Ok(map),
+        None => meta.ensure_mergeable_map(key).map_err(loro_error),
+    }
+}
+
 pub(super) fn alive(meta: &LoroMap) -> ItemResult<bool> {
-    let Some(tags) = optional_map(meta, "deletes")? else {
+    let Some(tags) = optional_map(meta, DELETES)? else {
         return Ok(true);
     };
     for key in tags.keys() {
@@ -266,27 +303,78 @@ pub(super) fn alive(meta: &LoroMap) -> ItemResult<bool> {
     Ok(tags.is_empty())
 }
 pub(super) fn delete(meta: &LoroMap) -> ItemResult<()> {
-    meta.ensure_mergeable_map("deletes")
+    meta.ensure_mergeable_map(DELETES)
         .map_err(loro_error)?
         .insert(&uuid::Uuid::new_v4().to_string(), true)
         .map_err(loro_error)
 }
 pub(super) fn restore(meta: &LoroMap) -> ItemResult<()> {
-    if let Some(tags) = optional_map(meta, "deletes")? {
+    if let Some(tags) = optional_map(meta, DELETES)? {
         // Clear observed keys, retaining the shared map identity for unseen concurrent deletes.
         tags.clear().map_err(loro_error)?;
     }
     Ok(())
 }
-pub(super) fn put_uuid(map: &LoroMap, key: &str, id: uuid::Uuid) -> ItemResult<()> {
-    map.insert(key, LoroValue::Binary(id.as_bytes().to_vec().into()))
+pub(super) fn set_item_header(
+    meta: &LoroMap,
+    kind: ItemContentKind,
+    batch: uuid::Uuid,
+) -> ItemResult<()> {
+    let mut bytes = [0; 17];
+    bytes[0] = match kind {
+        ItemContentKind::Metadata => 0,
+        ItemContentKind::Text => 1,
+        ItemContentKind::Structured => 2,
+        ItemContentKind::File => 3,
+    };
+    bytes[1..].copy_from_slice(batch.as_bytes());
+    meta.insert(HEADER, LoroValue::Binary(bytes.to_vec().into()))
         .map_err(loro_error)
 }
-pub(super) fn get_uuid(map: &LoroMap, key: &str) -> ItemResult<uuid::Uuid> {
-    let Some(ValueOrContainer::Value(LoroValue::Binary(value))) = map.get(key) else {
+
+pub(super) struct EdgeHeader {
+    pub child: uuid::Uuid,
+    pub created_by: uuid::Uuid,
+    pub relation: String,
+}
+
+pub(super) fn set_edge_header(
+    meta: &LoroMap,
+    child: uuid::Uuid,
+    batch: uuid::Uuid,
+    relation: &str,
+) -> ItemResult<()> {
+    let mut bytes = Vec::with_capacity(32 + relation.len());
+    bytes.extend_from_slice(child.as_bytes());
+    bytes.extend_from_slice(batch.as_bytes());
+    bytes.extend_from_slice(relation.as_bytes());
+    meta.insert(HEADER, LoroValue::Binary(bytes.into()))
+        .map_err(loro_error)
+}
+
+pub(super) fn edge_header(meta: &LoroMap) -> ItemResult<EdgeHeader> {
+    let Some(ValueOrContainer::Value(LoroValue::Binary(bytes))) = meta.get(HEADER) else {
         return Err(ItemError::InvalidBatch);
     };
-    uuid::Uuid::from_slice(&value).map_err(|_| ItemError::InvalidBatch)
+    let (child, rest) = bytes.split_at_checked(16).ok_or(ItemError::InvalidBatch)?;
+    let (batch, relation) = rest.split_at_checked(16).ok_or(ItemError::InvalidBatch)?;
+    let relation = std::str::from_utf8(relation).map_err(|_| ItemError::InvalidBatch)?;
+    Ok(EdgeHeader {
+        child: uuid::Uuid::from_slice(child).map_err(|_| ItemError::InvalidBatch)?,
+        created_by: uuid::Uuid::from_slice(batch).map_err(|_| ItemError::InvalidBatch)?,
+        relation: relation.to_owned(),
+    })
+}
+
+pub(super) fn set_string(meta: &LoroMap, key: &str, value: &str) -> ItemResult<()> {
+    if value.is_empty() {
+        if meta.get(key).is_none() {
+            return Ok(());
+        }
+        meta.delete(key).map_err(loro_error)
+    } else {
+        meta.insert(key, value).map_err(loro_error)
+    }
 }
 
 pub(super) fn kind_name(kind: ItemContentKind) -> &'static str {
@@ -338,46 +426,47 @@ pub(super) fn normalize_types(values: &[String]) -> ItemResult<Vec<String>> {
     }
     Ok(types.into_iter().collect())
 }
+// A type is a set member with a single boolean value. Each prefixed key is an
+// independent LWW register, including when two replicas first add different types.
 pub(super) fn write_types(meta: &LoroMap, values: &[String]) -> ItemResult<()> {
-    if values.is_empty() {
-        return Ok(());
-    }
-    let types = meta
-        .ensure_mergeable_map("types")
-        .map_err(|_| ItemError::Crdt)?;
-    for value in normalize_types(values)? {
-        types.insert(&value, true).map_err(|_| ItemError::Crdt)?;
+    for value in values {
+        meta.insert(&format!("{TYPE_PREFIX}{value}"), true)
+            .map_err(loro_error)?;
     }
     Ok(())
 }
 pub(super) fn edit_type(meta: &LoroMap, value: &str, add: bool) -> ItemResult<()> {
-    let value = identifier(value)?;
+    let key = format!("{TYPE_PREFIX}{}", identifier(value)?);
     if add {
-        meta.ensure_mergeable_map("types")
-            .map_err(loro_error)?
-            .insert(&value, true)
-            .map_err(loro_error)?;
-    } else if let Some(types) = optional_map(meta, "types")? {
-        types.delete(&value).map_err(loro_error)?;
+        meta.insert(&key, true).map_err(loro_error)?;
+    } else if meta.get(&key).is_some() {
+        meta.delete(&key).map_err(loro_error)?;
     }
-    read_types(meta)?;
+    // Projection validates the type count before this command commits.
     Ok(())
 }
-pub(super) fn read_types(meta: &LoroMap) -> ItemResult<Vec<String>> {
-    let Some(map) = optional_map(meta, "types")? else {
-        return Ok(Vec::new());
-    };
-    let LoroValue::Map(values) = map.get_value() else {
-        return Err(ItemError::Schema);
-    };
-    let mut types = Vec::with_capacity(values.len());
-    for (key, value) in values.iter() {
-        if value != &LoroValue::Bool(true) || identifier(key)? != *key {
+pub(super) fn entity_types(meta: &LoroMap, fields: &[&str]) -> ItemResult<Vec<String>> {
+    let mut types = Vec::new();
+    for key in meta.keys() {
+        if let Some(type_id) = key.strip_prefix(TYPE_PREFIX) {
+            if identifier(type_id)? != type_id
+                || !matches!(
+                    meta.get(&key),
+                    Some(ValueOrContainer::Value(LoroValue::Bool(true)))
+                )
+            {
+                return Err(ItemError::Schema);
+            }
+            types.push(type_id.to_owned());
+        } else if !fields.contains(&key.as_str()) {
             return Err(ItemError::Schema);
         }
-        types.push(key.clone());
     }
-    normalize_types(&types)
+    if types.len() > 64 {
+        return Err(ItemError::Capacity);
+    }
+    types.sort_unstable();
+    Ok(types)
 }
 pub(super) fn edge_name(relation: &str, value: &str) -> ItemResult<String> {
     if relation == DIRECTORY_RELATION {
@@ -397,58 +486,69 @@ pub(super) fn check_keys(meta: &LoroMap, keys: &[&str]) -> ItemResult<()> {
         Ok(())
     }
 }
-pub(super) fn read_item(meta: &LoroMap, id: uuid::Uuid) -> ItemResult<Item> {
-    check_keys(
+pub(super) fn read_item(meta: &LoroMap, id: uuid::Uuid) -> ItemResult<(Item, uuid::Uuid)> {
+    let types = entity_types(
         meta,
         &[
-            "deletes",
-            "created_by",
-            "kind",
-            "types",
-            "schema_registration",
-            "title",
-            "properties",
-            "file",
+            HEADER,
+            TITLE,
+            FILE,
+            SCHEMA_REGISTRATION,
+            PROPERTIES,
+            DELETES,
         ],
     )?;
+    let Some(ValueOrContainer::Value(LoroValue::Binary(bytes))) = meta.get(HEADER) else {
+        return Err(ItemError::InvalidBatch);
+    };
+    let (tag, batch) = bytes.split_first().ok_or(ItemError::InvalidBatch)?;
+    let kind = match tag {
+        0 => ItemContentKind::Metadata,
+        1 => ItemContentKind::Text,
+        2 => ItemContentKind::Structured,
+        3 => ItemContentKind::File,
+        _ => return Err(ItemError::Schema),
+    };
+    let batch = uuid::Uuid::from_slice(batch).map_err(|_| ItemError::InvalidBatch)?;
     let public_id = id.to_string();
-    let kind = parse_kind(&scalar_string(meta, "kind")?.ok_or(ItemError::Schema)?)?;
-    let title = scalar_string(meta, "title")?.ok_or(ItemError::Schema)?;
+    let title = scalar_string(meta, TITLE)?.unwrap_or_default();
     validate_text(&title, MAX_ITEM_TITLE_BYTES)?;
-    let types = read_types(meta)?;
     let properties = read_properties(meta)?;
     let body_ref = kind.has_body().then(|| public_id.clone());
     let file = if kind == ItemContentKind::File {
-        let Some(ValueOrContainer::Value(LoroValue::Binary(bytes))) = meta.get("file") else {
+        let Some(ValueOrContainer::Value(LoroValue::Binary(bytes))) = meta.get(FILE) else {
             return Err(ItemError::Schema);
         };
         let file: ItemFile = serde_json::from_slice(&bytes).map_err(|_| ItemError::Schema)?;
         validate_file(&file)?;
         Some(file)
     } else {
-        if meta.get("file").is_some() {
+        if meta.get(FILE).is_some() {
             return Err(ItemError::Schema);
         }
         None
     };
-    Ok(Item {
-        summary: ItemSummary {
-            id: public_id,
-            kind,
-            types,
-            title,
-            file,
-            alive: alive(meta)?,
+    Ok((
+        Item {
+            summary: ItemSummary {
+                id: public_id,
+                kind,
+                types,
+                title,
+                file,
+                alive: alive(meta)?,
+            },
+            properties,
+            body_ref,
         },
-        properties,
-        body_ref,
-    })
+        batch,
+    ))
 }
 pub(super) fn set_file(meta: &LoroMap, file: &ItemFile) -> ItemResult<()> {
     validate_file(file)?;
     // One map register keeps hash, length, and media type on the same revision.
     meta.insert(
-        "file",
+        FILE,
         LoroValue::Binary(
             serde_json::to_vec(file)
                 .map_err(|_| ItemError::InvalidMutation)?
@@ -497,11 +597,11 @@ pub(super) fn set_placement(meta: &LoroMap, p: &Placement) -> ItemResult<()> {
     let mut bytes = Vec::with_capacity(16 + p.position.len());
     bytes.extend_from_slice(parent.as_bytes());
     bytes.extend_from_slice(&p.position);
-    meta.insert("placement", LoroValue::Binary(bytes.into()))
+    meta.insert(PLACEMENT, LoroValue::Binary(bytes.into()))
         .map_err(loro_error)
 }
 pub(super) fn placement(meta: &LoroMap) -> ItemResult<Placement> {
-    let Some(ValueOrContainer::Value(LoroValue::Binary(bytes))) = meta.get("placement") else {
+    let Some(ValueOrContainer::Value(LoroValue::Binary(bytes))) = meta.get(PLACEMENT) else {
         return Err(ItemError::InvalidBatch);
     };
     let (parent, position) = bytes.split_at_checked(16).ok_or(ItemError::InvalidBatch)?;

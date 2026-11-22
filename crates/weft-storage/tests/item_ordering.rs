@@ -523,11 +523,17 @@ async fn placement_fixture(
         .collect();
     let parent = uuid::Uuid::parse_str(&made.created_items["p"]).unwrap();
     for (id, position) in ids.iter().zip(&positions) {
-        let meta = root.ensure_mergeable_map(id).unwrap();
+        let key = base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            uuid::Uuid::parse_str(id).unwrap().as_bytes(),
+        );
+        let Some(loro::ValueOrContainer::Container(loro::Container::Map(meta))) = root.get(&key)
+        else {
+            panic!("missing fixture edge");
+        };
         let mut bytes = parent.as_bytes().to_vec();
         bytes.extend(position);
-        meta.insert("placement", LoroValue::Binary(bytes.into()))
-            .unwrap();
+        meta.insert("l", LoroValue::Binary(bytes.into())).unwrap();
     }
     doc.commit();
     let bytes = doc.export(ExportMode::updates(&before)).unwrap();

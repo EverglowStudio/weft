@@ -306,7 +306,7 @@ impl Store {
             crdt::set_placement(
                 &crdt::entity(
                     &candidates[&entry.doc_id].root(),
-                    &physical_keys::uuid_string(&entry.edge_id)?,
+                    uuid::Uuid::from_slice(&entry.edge_id).map_err(|_| ItemError::Schema)?,
                 )?,
                 &crdt::Placement {
                     parent_id: parent.into(),

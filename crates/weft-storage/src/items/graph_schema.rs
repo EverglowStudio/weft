@@ -197,7 +197,7 @@ pub(super) fn initialize(
         name: name.into(),
     };
     meta.insert(
-        "schema_registration",
+        crdt::SCHEMA_REGISTRATION,
         serde_json::to_string(&registration).map_err(|_| ItemError::Schema)?,
     )
     .map_err(|_| ItemError::Crdt)?;
@@ -219,7 +219,7 @@ pub(super) async fn project_item(
     if old.is_none_or(|v| v.types != types_json || v.alive != value.summary.alive) {
         changes.endpoints.insert(id.clone());
     }
-    let raw = crdt::scalar_string(meta, "schema_registration")?;
+    let raw = crdt::scalar_string(meta, crdt::SCHEMA_REGISTRATION)?;
     let old_types: Vec<String> = old
         .map(|v| serde_json::from_str(&v.types).map_err(|_| ItemError::Schema))
         .transpose()?

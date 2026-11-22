@@ -1,5 +1,22 @@
 use super::{cache::ItemCache, crdt::Watch, *};
-use loro::LoroDoc;
+use loro::{ContainerTrait, LoroDoc, LoroMap};
+
+#[test]
+fn entry_watch_round_trips_uuid_bytes_and_rejects_noncanonical_keys() {
+    let doc = LoroDoc::new();
+    let kind = ItemShardKind::Entries;
+    let root = doc.get_map(kind.name());
+    let watch = Watch::new(&doc, kind);
+    let id = uuid::Uuid::from_bytes([0xff; 16]);
+    crdt::create_entity(&root, id).unwrap();
+    doc.commit();
+    assert_eq!(crdt::entity_key(id), "_____________________w");
+    assert_eq!(watch.take().unwrap(), [id].into_iter().collect());
+    // The last four bits in unpadded base64 must be zero for a 16-byte UUID.
+    root.insert("_____________________x", true).unwrap();
+    doc.commit();
+    assert_eq!(watch.take(), Err(ItemError::Schema));
+}
 
 #[test]
 fn nested_property_events_mark_only_the_owning_item() {
@@ -8,16 +25,20 @@ fn nested_property_events_mark_only_the_owning_item() {
         let root = doc.get_map(kind.name());
         let id = uuid::Uuid::new_v4();
         let other = uuid::Uuid::new_v4();
-        let entity = root.ensure_mergeable_map(&id.to_string()).unwrap();
-        let unrelated = root.ensure_mergeable_map(&other.to_string()).unwrap();
+        let entity = crdt::create_entity(&root, id).unwrap();
+        let unrelated = crdt::create_entity(&root, other).unwrap();
         crdt::write_types(&unrelated, &[]).unwrap();
         crdt::write_properties(&unrelated, &Default::default()).unwrap();
-        for key in ["types", "properties", "deletes"] {
+        for key in [crdt::PROPERTIES, crdt::DELETES] {
             assert!(unrelated.get(key).is_none());
         }
         assert!(crdt::alive(&unrelated).unwrap());
-        let properties = entity.ensure_mergeable_map("properties").unwrap();
+        let properties = entity
+            .insert_container(crdt::PROPERTIES, LoroMap::new())
+            .unwrap();
+        assert!(!properties.id().is_mergeable());
         let nested = properties.ensure_mergeable_map("nested").unwrap();
+        assert!(nested.id().is_mergeable());
         doc.commit();
         let watch = Watch::new(&doc, kind);
         nested.insert("source", "text").unwrap();

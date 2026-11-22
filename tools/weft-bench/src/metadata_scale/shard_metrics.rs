@@ -28,15 +28,14 @@ fn containers(map: &LoroMap) -> usize {
 }
 
 fn plain(map: &LoroMap) -> bool {
-    matches!(map.get("relation"), Some(ValueOrContainer::Value(LoroValue::String(s))) if s.as_str() == DIRECTORY_RELATION)
-        && matches!(map.get("name"), Some(ValueOrContainer::Value(LoroValue::String(s))) if s.starts_with("directory-"))
-        && ["types", "properties", "deletes"]
-            .iter()
-            .all(|key| match map.get(key) {
-                None => true,
-                Some(ValueOrContainer::Container(Container::Map(child))) => child.is_empty(),
-                _ => false,
-            })
+    matches!(map.get("i"), Some(ValueOrContainer::Value(LoroValue::Binary(header))) if header.get(32..) == Some(DIRECTORY_RELATION.as_bytes()))
+        && matches!(map.get("n"), Some(ValueOrContainer::Value(LoroValue::String(s))) if s.starts_with("directory-"))
+        && !map.keys().any(|key| key.starts_with('t'))
+        && ["p", "d"].iter().all(|key| match map.get(key) {
+            None => true,
+            Some(ValueOrContainer::Container(Container::Map(child))) => child.is_empty(),
+            _ => false,
+        })
 }
 
 struct Shard {

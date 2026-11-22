@@ -284,22 +284,31 @@ fn changed(fixture: &Fixture, faults: &[Fault], other_shard: bool) -> (String, V
     for fault in faults {
         match *fault {
             Fault::ForeignCreator(at) => {
-                let meta = crdt::entity(&root, &fixture.ids[at].to_string()).unwrap();
-                crdt::put_uuid(&meta, "created_by", Uuid::new_v4()).unwrap();
+                let meta = crdt::entity(&root, fixture.ids[at]).unwrap();
+                let header = crdt::edge_header(&meta).unwrap();
+                crdt::set_edge_header(&meta, header.child, Uuid::new_v4(), &header.relation)
+                    .unwrap();
             }
             Fault::Missing(at) | Fault::InvalidUuid(at) => {
-                let meta = crdt::entity(&root, &fixture.ids[at].to_string()).unwrap();
+                let meta = crdt::entity(&root, fixture.ids[at]).unwrap();
                 if matches!(*fault, Fault::Missing(_)) {
-                    crdt::put_uuid(&meta, "child_id", Uuid::new_v4()).unwrap();
+                    let header = crdt::edge_header(&meta).unwrap();
+                    crdt::set_edge_header(
+                        &meta,
+                        Uuid::new_v4(),
+                        header.created_by,
+                        &header.relation,
+                    )
+                    .unwrap();
                 } else {
-                    meta.insert("child_id", LoroValue::Binary(vec![0; 15].into()))
+                    meta.insert(crdt::HEADER, LoroValue::Binary(vec![0; 15].into()))
                         .unwrap();
                 }
             }
             Fault::Properties(at) => {
-                crdt::entity(&root, &fixture.ids[at].to_string())
+                crdt::entity(&root, fixture.ids[at])
                     .unwrap()
-                    .insert("properties", "not-a-map")
+                    .insert(crdt::PROPERTIES, "not-a-map")
                     .unwrap();
             }
         }

@@ -326,7 +326,7 @@ async fn transfer_batch(
         .epoch
         .clone();
     require(
-        !batch.manifest.parts.is_empty() && batch.manifest.parts.len() <= MAX_ITEM_SHARD_DOCS,
+        !batch.manifest.parts.is_empty() && batch.manifest.parts.len() <= MAX_ITEM_MANIFEST_PARTS,
         "invalid_manifest_part_count",
     )?;
     let accepted = target
