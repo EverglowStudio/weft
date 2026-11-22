@@ -2,7 +2,7 @@ use super::{
     CHUNK_SIZE, FileError, FileResult, FileStore, FileUse, MAX_FILE_SIZE, Manifest,
     check_cancelled,
     disk::check_source,
-    layout::{StagedFile, ensure_directory, regular_or_missing, sync_parent},
+    layout::{StagedFile, ensure_directory, regular_or_missing, sync_before_directory_flush},
     manifest::{ManifestFile, ManifestWriter, write_header},
 };
 use crate::diagnostics::file_io::{Io, IoKind};
@@ -44,6 +44,7 @@ pub struct OwnedFile {
     mirror: Option<(File, fs::Metadata)>,
     before: fs::Metadata,
     table: StagedFile,
+    durable_table: Option<fs::Metadata>,
     summary: Manifest,
     lifetime: CancellationToken,
     _file_use: FileUse,
@@ -106,16 +107,26 @@ impl OwnedFileWriter {
         }
         let summary = self.hashes.finish()?;
         write_header(&mut self.table.file, &summary)?;
-        self.blob.file.sync_all()?;
+        let recovery_directory = File::open(
+            self.recovery
+                .parent()
+                .ok_or(FileError::Invalid("recovery file has no parent directory"))?,
+        )?;
+        // The same drive flush can persist the sealed table, the raw bytes and
+        // the recovery name. Other mounts require their own complete sync.
+        let durable_table = cfg!(target_vendor = "apple")
+            .then(|| self.table.file.metadata())
+            .transpose()?;
+        #[cfg(target_vendor = "apple")]
+        sync_before_directory_flush(&self.table.file, &recovery_directory)?;
+        sync_before_directory_flush(&self.blob.file, &recovery_directory)?;
         if let Some(mirror) = &self.mirror {
             if mirror.metadata()?.len() != self.size {
                 return Err(FileError::Integrity("owned recovery length"));
             }
-            mirror.sync_all()?;
+            sync_before_directory_flush(mirror, &recovery_directory)?;
         }
-        sync_parent(&self.recovery)?;
-        // Recovery reads the durable raw file. The derived table is synced by
-        // publish_manifest before creating its final name.
+        recovery_directory.sync_all()?;
         let before = self.blob.file.metadata()?;
         let file = File::open(&self.blob.path)?;
         check_source(&self.blob.path, &file, &before)?;
@@ -142,6 +153,7 @@ impl OwnedFileWriter {
             mirror,
             before,
             table: self.table,
+            durable_table,
             summary,
             lifetime: self.lifetime,
             _file_use: self.file_use,
@@ -257,13 +269,40 @@ impl FileStore {
         owned.check_sources()?;
         check_cancelled(stop)?;
         check_cancelled(&owned.lifetime)?;
-        self.publish_manifest(&owned.table.path, &owned.summary, stop)?;
+        self.link_manifest(
+            &owned.table.path,
+            &owned.summary,
+            owned.durable_table.as_ref(),
+            stop,
+        )?;
         owned.check_sources()?;
         check_cancelled(stop)?;
         check_cancelled(&owned.lifetime)?;
         self.publish_object(&owned.blob.path, &owned.summary, stop)?;
         Ok(owned.summary.clone())
     }
+}
+
+#[cfg(all(test, target_vendor = "apple"))]
+#[test]
+fn a_replaced_owned_manifest_cannot_reuse_the_original_drive_flush() {
+    let root = tempfile::tempdir().unwrap();
+    let store = FileStore::open(root.path().join("cas")).unwrap();
+    let recovery = root.path().join("candidate");
+    let stop = CancellationToken::new();
+    let mut writer = store.create_owned_file(&recovery, 4).unwrap();
+    writer.write(b"file", &stop).unwrap();
+    let owned = writer.finish(&stop).unwrap();
+    let hash = owned.summary.hash.clone();
+    let replacement = root.path().join("replacement");
+    fs::copy(&owned.table.path, &replacement).unwrap();
+    fs::rename(replacement, &owned.table.path).unwrap();
+    assert!(matches!(
+        store.seal_owned_stream_cancellable(owned, &stop),
+        Err(FileError::Integrity("source changed during import"))
+    ));
+    assert!(!store.object_path(&hash).unwrap().exists());
+    assert_eq!(fs::read(recovery).unwrap(), b"file");
 }
 
 fn recovery_path(source: &Path) -> FileResult<PathBuf> {

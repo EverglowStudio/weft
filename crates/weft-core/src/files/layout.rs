@@ -101,10 +101,8 @@ impl FileStore {
             .ok_or(FileError::Invalid("file has no parent directory"))?;
         #[cfg(target_vendor = "apple")]
         {
-            use std::os::unix::fs::MetadataExt;
             self.create_parents(destination, |dir| create_directory(dir).map(|_| ()))?;
             let directory = File::open(path)?;
-            let device = directory.metadata()?.dev();
             // Darwin F_FULLFSYNC persists all prior fsyncs on the same device. Include
             // ancestor entries created by racing publishers. Other mounts require their
             // own full flush. The caller fully syncs the leaf after creating the link.
@@ -114,15 +112,7 @@ impl FileStore {
                 .take_while(|entry| entry.starts_with(self.root.as_path()))
             {
                 let parent = File::open(ancestor)?;
-                if parent.metadata()?.dev() != device {
-                    parent.sync_all()?;
-                    continue;
-                }
-                while let Err(error) = nix::unistd::fsync(&parent) {
-                    if error != nix::errno::Errno::EINTR {
-                        return Err(io::Error::from(error).into());
-                    }
-                }
+                sync_before_directory_flush(&parent, &directory)?;
             }
             Ok(directory)
         }
@@ -201,6 +191,25 @@ impl Drop for StagedFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
     }
+}
+
+/// Complete this inode's writeback before the caller fully syncs the directory.
+pub(super) fn sync_before_directory_flush(file: &File, _directory: &File) -> FileResult<()> {
+    #[cfg(target_vendor = "apple")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if file.metadata()?.dev() == _directory.metadata()?.dev() {
+            // F_FULLFSYNC on the same device covers all preceding fsyncs.
+            while let Err(error) = nix::unistd::fsync(file) {
+                if error != nix::errno::Errno::EINTR {
+                    return Err(io::Error::from(error).into());
+                }
+            }
+            return Ok(());
+        }
+    }
+    file.sync_all()?;
+    Ok(())
 }
 
 pub(super) fn sync_parent(path: &Path) -> FileResult<()> {

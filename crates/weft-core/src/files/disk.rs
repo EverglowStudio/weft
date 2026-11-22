@@ -274,13 +274,28 @@ impl FileStore {
         summary: &Manifest,
         stop: &CancellationToken,
     ) -> FileResult<()> {
+        self.link_manifest(staged, summary, None, stop)
+    }
+
+    pub(super) fn link_manifest(
+        &self,
+        staged: &Path,
+        summary: &Manifest,
+        durable_table: Option<&fs::Metadata>,
+        stop: &CancellationToken,
+    ) -> FileResult<()> {
         file_io::phase(Phase::ManifestPublish, WaitReason::BlockingIo).observe_sync(|| {
             check_cancelled(stop)?;
             let mut candidate = ManifestFile::open(staged, &summary.hash)?;
             if candidate.summary != *summary {
                 return Err(FileError::Integrity("staged manifest identity"));
             }
-            File::open(staged)?.sync_all()?;
+            let file = File::open(staged)?;
+            if let Some(before) = durable_table {
+                check_source(staged, &file, before)?;
+            } else {
+                file.sync_all()?;
+            }
             let destination = self.manifest_path(&summary.hash)?;
             let directory = self.publication_directory(&destination)?;
             check_cancelled(stop)?;
@@ -306,7 +321,7 @@ impl FileStore {
                 }
                 Err(error) => return Err(error.into()),
             }
-            // A new hard link names the staged inode synced above.
+            // The new hard link names the verified durable inode.
             directory.sync_all()?;
             check_cancelled(stop)
         })
