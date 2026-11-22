@@ -302,10 +302,11 @@ impl FileStore {
                             .checked_add(page.chunk_hashes.len() as u64)
                             .ok_or(FileError::Invalid("manifest page offset overflow"))?;
                     }
+                    File::open(&destination)?.sync_all()?;
                 }
                 Err(error) => return Err(error.into()),
             }
-            File::open(&destination)?.sync_all()?;
+            // A new hard link names the staged inode synced above.
             sync_parent(&destination)?;
             check_cancelled(stop)
         })

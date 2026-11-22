@@ -114,7 +114,8 @@ impl OwnedFileWriter {
             mirror.sync_all()?;
         }
         sync_parent(&self.recovery)?;
-        self.table.file.sync_all()?;
+        // Recovery reads the durable raw file. The derived table is synced by
+        // publish_manifest before creating its final name.
         let before = self.blob.file.metadata()?;
         let file = File::open(&self.blob.path)?;
         check_source(&self.blob.path, &file, &before)?;
