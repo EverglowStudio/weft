@@ -1,5 +1,5 @@
 //! Portable error categories and bounded, payload-free diagnostic projections.
-use std::{borrow::Cow, collections::VecDeque, error::Error, io};
+use std::{borrow::Cow, error::Error, io};
 use weft_core::{ConnectError, ErrorCode, task::TaskFailures};
 
 pub const MAX_ERROR_DEPTH: usize = 16;
@@ -136,30 +136,33 @@ pub struct Diagnostic {
 impl Diagnostic {
     pub fn project<N>(root: N, step: impl Fn(N) -> Step<N>) -> Self {
         let mut value = Self::default();
-        let mut nodes = VecDeque::from([(root, None, String::new())]);
+        let mut nodes = vec![(root, None, String::new(), 0)];
         let mut remaining = MAX_ERROR_DEPTH;
-        while let Some((node, branch, prefix)) = nodes.pop_front() {
-            let next = if remaining == 0 {
+        while let Some((node, branch, mut prefix, reserved)) = nodes.pop() {
+            let next = if remaining <= reserved {
                 value.truncated = true;
+                if branch.is_none() {
+                    prefix.clear();
+                }
                 Step::Leaf("diagnostic.truncated".into())
             } else {
                 remaining -= 1;
                 step(node)
             };
             match next {
-                Step::Next(next) => nodes.push_back((next, branch, prefix)),
+                Step::Next(next) => nodes.push((next, branch, prefix, reserved)),
                 Step::Label(label, next) => {
                     if prefix.len() + label.len() <= MAX_FIELD_BYTES {
-                        nodes.push_back((next, branch, prefix + &label));
+                        nodes.push((next, branch, prefix + &label, reserved));
                     } else {
                         value.truncated = true;
                     }
                 }
                 Step::Pair(business, layer, cleanup) => {
-                    // Share the depth budget across both branches even when
-                    // the business source chain is much longer than cleanup.
-                    nodes.push_back((business, branch, prefix));
-                    nodes.push_back((cleanup, Some(layer), String::new()));
+                    // Visit business first to retain domain cause ordering,
+                    // reserving a classification step for each pending cleanup.
+                    nodes.push((cleanup, Some(layer), String::new(), reserved));
+                    nodes.push((business, branch, prefix, reserved + 1));
                 }
                 Step::Leaf(label) => {
                     let field = match branch {
@@ -266,9 +269,18 @@ mod tests {
         }
         let paired = TaskFailures::combine(long, ConnectError::unavailable(private));
         let bounded = Diagnostic::classify(&paired, &[]);
-        assert!(bounded.truncated && bounded.primary.starts_with("connect/invalid_argument:"));
+        assert!(bounded.truncated);
+        assert_eq!(bounded.primary, "diagnostic.truncated");
         assert_eq!(bounded.cleanup, "task=connect/unavailable");
         assert!(!bounded.primary.contains(private));
+        let nested = Diagnostic::project(0, |i| match i {
+            0 => Step::Pair(1, "outer", 5),
+            1 => Step::Pair(2, "inner", 3),
+            3 => Step::Next(4),
+            _ => Step::Leaf(format!("cause{i}").into()),
+        });
+        assert_eq!(nested.primary, "cause2");
+        assert_eq!(nested.cleanup, "inner=cause4;outer=cause5");
         let split = Diagnostic::project(0, |i| match i {
             0 => Step::Pair(1, "cleanup", 2),
             1 => Step::Leaf("business.failed".into()),
