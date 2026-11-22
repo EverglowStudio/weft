@@ -7,7 +7,7 @@ use crate::Store;
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend,
     EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
-    sea_query::{Alias, Expr, ExprTrait, Func, OnConflict},
+    sea_query::{Alias, Expr, ExprTrait, Func, OnConflict, Query},
 };
 use std::sync::{
     Arc,
@@ -245,7 +245,7 @@ impl JobStore {
         if previous.request_digest() != digest {
             return Err(JobError::Conflict);
         }
-        super::ledger::lock_scope(tx, request).await?;
+        super::ledger::ensure_scope(tx, request).await?;
         Ok(previous)
     }
 
@@ -349,22 +349,25 @@ impl JobStore {
         let tx = begin_metadata(&self.connection).await?;
         let result = async {
             self.guard_in_transaction(&tx, claim).await?;
-            E::update_many()
+            let row = E::update_many()
                 .col_expr(
                     C::LeaseUntilMs,
                     now_ms(self.backend()).add(i64::from(lease_ms)),
                 )
                 .filter(job_key(&claim.snapshot.request.key))
-                .exec(&tx)
-                .await?;
-            read_full(&tx, &claim.snapshot.request.key).await
+                .exec_with_returning(&tx)
+                .await?
+                .into_iter()
+                .next()
+                .ok_or(JobError::Schema)?;
+            super::records::record(row)?.into_full()
         }
         .await;
         finish(tx, result).await
     }
 
-    /// The write both validates and locks the claim until this transaction
-    /// commits. Transactions changing file obligations first take the file lifecycle
+    /// Validate and lock the claim until this transaction commits.
+    /// Transactions changing file obligations first take the file lifecycle
     /// fence. Lease extensions and transfer counters only need this job row lock.
     /// Acquire this claim guard before Item space/body locks. Never replace it
     /// with a query performed on another connection or in another transaction.
@@ -373,16 +376,42 @@ impl JobStore {
         tx: &DatabaseTransaction,
         claim: &JobClaim,
     ) -> JobResult<()> {
-        let changed = E::update_many()
-            .col_expr(C::Revision, Expr::col(C::Revision))
-            .filter(job_key(&claim.snapshot.request.key))
-            .filter(C::Attempt.eq(claim.snapshot.attempt as i64))
-            .filter(C::ClaimToken.eq(&claim.token))
-            .filter(C::State.eq("running"))
-            .filter(Expr::col(C::LeaseUntilMs).gt(now_ms(tx.get_database_backend())))
-            .exec(tx)
-            .await?;
-        if changed.rows_affected != 1 {
+        let current = job_key(&claim.snapshot.request.key)
+            .add(C::Attempt.eq(claim.snapshot.attempt as i64))
+            .add(C::ClaimToken.eq(&claim.token))
+            .add(C::State.eq("running"));
+        let backend = tx.get_database_backend();
+        let valid_until = Expr::col(C::LeaseUntilMs).gt(now_ms(backend));
+        let live = if backend == DbBackend::Postgres {
+            // Read the database clock after LockRows returns. A lease can expire
+            // while waiting for a transaction that merely holds a row lock.
+            let locked = Query::select()
+                .column(C::LeaseUntilMs)
+                .from(E)
+                .cond_where(current)
+                .lock_exclusive()
+                .to_owned();
+            let query = Query::select()
+                .expr_as(valid_until, Alias::new("live"))
+                .from_subquery(locked, Alias::new("locked_job"))
+                .to_owned();
+            match tx.query_one(&query).await? {
+                Some(row) => row.try_get::<Option<bool>>("", "live")? == Some(true),
+                None => false,
+            }
+        } else {
+            // A caller can supply a deferred SQLite transaction. Acquire the
+            // writer before authorizing changes on that same transaction.
+            E::update_many()
+                .col_expr(C::Revision, Expr::col(C::Revision))
+                .filter(current)
+                .filter(valid_until)
+                .exec(tx)
+                .await?
+                .rows_affected
+                == 1
+        };
+        if !live {
             return Err(JobError::LeaseLost);
         }
         Ok(())

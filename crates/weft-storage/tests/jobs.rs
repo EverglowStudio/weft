@@ -462,6 +462,44 @@ async fn postgres_claim_lock_serializes_withdrawal_through_outer_rollback() {
 #[cfg(feature = "postgres")]
 #[tokio::test]
 #[ignore = "requires an isolated WEFT_TEST_DATABASE_URL PostgreSQL fixture"]
+async fn postgres_claim_expiring_while_waiting_for_a_row_lock_is_rejected() {
+    use std::time::Duration;
+    use weft_storage::sea_orm::TransactionTrait;
+
+    let store = Store::open(&postgres_url().await).await.unwrap();
+    let jobs = JobStore::new(&store);
+    let request = request(&store).await;
+    jobs.submit(request.clone()).await.unwrap();
+    let lease_ms = 3_000;
+    let claim = jobs
+        .claim(&request.key, &request.target_node, "worker", lease_ms)
+        .await
+        .unwrap();
+    let held = store.connection().begin().await.unwrap();
+    jobs.guard_in_transaction(&held, &claim).await.unwrap();
+    let waiter = store.connection().begin().await.unwrap();
+    {
+        let guard = jobs.guard_in_transaction(&waiter, &claim);
+        tokio::pin!(guard);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut guard)
+                .await
+                .is_err()
+        );
+        // The blocking transaction changes no data. Its unlock must still
+        // cause the waiter to evaluate the lease against the current clock.
+        tokio::time::sleep(Duration::from_millis(u64::from(lease_ms))).await;
+        held.commit().await.unwrap();
+        assert!(matches!(guard.await, Err(JobError::LeaseLost)));
+    }
+    waiter.rollback().await.unwrap();
+    drop(jobs);
+    store.close().await.unwrap();
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "requires an isolated WEFT_TEST_DATABASE_URL PostgreSQL fixture"]
 async fn postgres_heartbeat_and_progress_commit_during_file_lifecycle_fence() {
     use std::time::{Duration, Instant};
     let url = std::env::var("WEFT_TEST_DATABASE_URL").expect("isolated PostgreSQL fixture");

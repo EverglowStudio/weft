@@ -7,7 +7,8 @@ use super::{
 };
 use crate::items::ItemContentKind;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, Set,
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait, QueryFilter,
+    QuerySelect, Set,
     sea_query::{Expr, OnConflict},
 };
 
@@ -21,6 +22,20 @@ pub(super) fn reference(request: &SubmitJob, key: &str) -> PublicationRef {
 /// The scope row also serializes absent-object/placement insertion on PostgreSQL.
 /// No code takes an Item space lock before acquiring this row.
 pub(super) async fn lock_scope(tx: &DatabaseTransaction, request: &SubmitJob) -> JobResult<()> {
+    let mut query = scope::Entity::find_by_id((
+        request.key.namespace.clone(),
+        request.publication_scope.clone(),
+    ));
+    if tx.get_database_backend() == DbBackend::Postgres {
+        query = query.lock_exclusive();
+    }
+    let row = query.one(tx).await?.ok_or(JobError::Schema)?;
+    validate_scope(&row, request)
+}
+
+/// Admission creates the scope before any worker can claim the job. Competing
+/// admissions of the same scope serialize on its unique key.
+pub(super) async fn ensure_scope(tx: &DatabaseTransaction, request: &SubmitJob) -> JobResult<()> {
     use scope::{Column as C, Entity as E};
     let row = E::insert(scope::ActiveModel {
         namespace: Set(request.key.namespace.clone()),
@@ -37,6 +52,10 @@ pub(super) async fn lock_scope(tx: &DatabaseTransaction, request: &SubmitJob) ->
     )
     .exec_with_returning(tx)
     .await?;
+    validate_scope(&row, request)
+}
+
+fn validate_scope(row: &scope::Model, request: &SubmitJob) -> JobResult<()> {
     if row.plugin_id != request.plugin_id
         || row.target_node != request.target_node
         || row.app_id != request.space.app_id
