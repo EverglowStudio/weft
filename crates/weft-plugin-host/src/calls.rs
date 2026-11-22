@@ -75,6 +75,31 @@ impl Runtime {
         F: FnOnce(Arc<UnixClient>, Invocation, CallOptions) -> Fut,
         Fut: Future<Output = Result<T, Error>>,
     {
+        // V2 keys admission by request and attempt. Hold its single lane through
+        // remote Cancel/Observe drain before allowing pagination or a sibling Read.
+        let legacy = self
+            .manifest
+            .get()
+            .expect("registered manifest")
+            .protocol_version
+            < 3;
+        let _legacy_lane = if legacy {
+            Some(
+                self.select(&attempt, &cancelled, Some(deadline), async {
+                    Ok(attempt.legacy_lane.lock().await)
+                })
+                .await?,
+            )
+        } else {
+            None
+        };
+        let admission_options = |options| {
+            if legacy {
+                options
+            } else {
+                attempt.admission_options(options)
+            }
+        };
         // Acquire a plugin slot first so one saturated plugin cannot occupy all
         // global slots while waiting. Waiting admissions retain a queue permit.
         let permits = self
@@ -118,7 +143,7 @@ impl Runtime {
                 attempt.ensure_current()?;
                 opened = true;
                 let admitted = match client
-                    .open_with_options(invocation.clone(), attempt.admission_options(options(deadline)))
+                    .open_with_options(invocation.clone(), admission_options(options(deadline)))
                     .await
                 {
                     Ok(response) => response.into_owned(),
@@ -237,7 +262,7 @@ impl Runtime {
                     invocation.clone(),
                     // The outer deadline owns this local timeout. An explicit
                     // deadline response from the plugin retains its remote origin.
-                    attempt.admission_options(CallOptions::default()),
+                    admission_options(CallOptions::default()),
                 ),
             )
             .await

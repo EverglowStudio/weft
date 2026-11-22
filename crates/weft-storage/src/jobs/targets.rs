@@ -296,6 +296,32 @@ impl JobStore {
         key: &str,
         source: SourceTarget,
     ) -> JobResult<TargetSnapshot> {
+        self.record_resolution(claim, key, source, None).await
+    }
+
+    /// Pin the resolved metadata and its private staging identity in one commit.
+    pub async fn resolve_for_staging(
+        &self,
+        claim: &JobClaim,
+        key: &str,
+        source: SourceTarget,
+        stage: &str,
+    ) -> JobResult<TargetSnapshot> {
+        validate_stage(stage)?;
+        if source.directory {
+            return Err(JobError::Invalid("only files can be staged"));
+        }
+        self.record_resolution(claim, key, source, Some(stage))
+            .await
+    }
+
+    async fn record_resolution(
+        &self,
+        claim: &JobClaim,
+        key: &str,
+        source: SourceTarget,
+        stage: Option<&str>,
+    ) -> JobResult<TargetSnapshot> {
         source.validate()?;
         if !source.directory && source.version.is_empty() {
             return Err(JobError::Invalid("resolved file requires a version"));
@@ -314,12 +340,21 @@ impl JobStore {
             let job = &claim.snapshot.request.key;
             let previous = read(&tx, job, key).await?;
             same_source(&previous.source, &source)?;
-            E::update_many()
+            let mut update = E::update_many()
                 .col_expr(C::Source, Expr::val(encode(&source)?))
                 .filter(target_key(job))
-                .filter(C::TargetKey.eq(key))
-                .exec(&tx)
-                .await?;
+                .filter(C::TargetKey.eq(key));
+            if let Some(name) = stage {
+                update = update
+                    .col_expr(C::StageName, Expr::val(name))
+                    .col_expr(C::StagedBytes, Expr::val(0_i64))
+                    .filter(C::PublicationBase.is_not_null())
+                    .filter(C::Intent.is_null())
+                    .filter(C::ItemId.is_null());
+            }
+            if update.exec(&tx).await?.rows_affected != 1 {
+                return Err(JobError::Conflict);
+            }
             if !source.directory
                 && previous.source.size.is_none()
                 && let Some(size) = source.size
@@ -348,14 +383,7 @@ impl JobStore {
     /// An unsealed transfer restarts from zero in its new attempt's private
     /// file. A prepared intent is immutable and must instead be recovered.
     pub async fn start_staging(&self, claim: &JobClaim, key: &str, name: &str) -> JobResult<()> {
-        if name.is_empty()
-            || name.len() > 160
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
-        {
-            return Err(JobError::Invalid("invalid staging file name"));
-        }
+        validate_stage(name)?;
         let tx = super::store::begin_metadata(&self.connection).await?;
         let result = async {
             self.guard_in_transaction(&tx, claim).await?;
@@ -392,16 +420,22 @@ impl JobStore {
                 stage: stage.into(),
                 bytes,
             }],
+            None,
         )
         .await
     }
 
-    /// Settle the latest byte positions for several targets under one job lock and commit.
+    /// Commit the latest byte positions under one job lock. A running worker can renew
+    /// its lease in the same write, using the database clock.
     pub async fn progress_batch(
         &self,
         claim: &JobClaim,
         updates: &[TransferCheckpoint],
+        renew_ms: Option<u32>,
     ) -> JobResult<()> {
+        if let Some(ms) = renew_ms {
+            validate_lease(ms)?;
+        }
         if updates.is_empty()
             || updates.len() > MAX_PAGE as usize
             || updates
@@ -445,15 +479,20 @@ impl JobStore {
                 }
             }
             use job::Column as J;
-            let updated = job::Entity::update_many()
+            let mut update = job::Entity::update_many()
                 .col_expr(J::BytesDoneTotal, Expr::col(J::BytesDoneTotal).add(fresh))
                 .col_expr(J::BytesRetried, Expr::col(J::BytesRetried).add(retried))
                 .col_expr(J::Revision, Expr::col(J::Revision).add(1))
                 .filter(job_key(job))
                 .filter(J::BytesDoneTotal.lte(i64::MAX - fresh))
-                .filter(J::BytesRetried.lte(i64::MAX - retried))
-                .exec(&tx)
-                .await?;
+                .filter(J::BytesRetried.lte(i64::MAX - retried));
+            if let Some(ms) = renew_ms {
+                update = update.col_expr(
+                    J::LeaseUntilMs,
+                    super::store::now_ms(self.connection.get_database_backend()).add(i64::from(ms)),
+                );
+            }
+            let updated = update.exec(&tx).await?;
             if updated.rows_affected != 1 {
                 return Err(JobError::Capacity);
             }
@@ -600,6 +639,18 @@ async fn insert(
     let value = read(tx, key, &id).await?;
     same_source(&value.source, source)?;
     Ok((value, inserted != 0))
+}
+
+fn validate_stage(name: &str) -> JobResult<()> {
+    if name.is_empty()
+        || name.len() > 160
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+    {
+        return Err(JobError::Invalid("invalid staging file name"));
+    }
+    Ok(())
 }
 
 fn target_conflict() -> OnConflict {

@@ -1,7 +1,7 @@
 use crate::{Error, Result};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc, oneshot},
+    sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc, oneshot, watch},
     task::JoinHandle,
     time::{Instant, MissedTickBehavior},
 };
@@ -28,12 +28,17 @@ pub(super) struct Checkpoints {
 }
 
 impl Checkpoints {
-    pub fn start(jobs: JobStore, claim: JobClaim) -> (Self, JoinHandle<Result<()>>) {
+    pub fn start(
+        jobs: JobStore,
+        claim: JobClaim,
+        lease_ms: u32,
+        renewed: watch::Sender<Instant>,
+    ) -> (Self, JoinHandle<Result<()>>) {
         let (tx, rx) = mpsc::channel(super::TARGET_CONCURRENCY);
         let budget = Arc::new(Semaphore::new(MAX_LAG));
         let worker_budget = budget.clone();
         let worker = tokio::spawn(async move {
-            let result = run(jobs, claim, rx).await;
+            let result = run(jobs, claim, rx, lease_ms, renewed).await;
             worker_budget.close();
             result
         });
@@ -88,7 +93,13 @@ impl Checkpoints {
     }
 }
 
-async fn run(jobs: JobStore, claim: JobClaim, mut rx: mpsc::Receiver<Event>) -> Result<()> {
+async fn run(
+    jobs: JobStore,
+    claim: JobClaim,
+    mut rx: mpsc::Receiver<Event>,
+    lease_ms: u32,
+    renewed: watch::Sender<Instant>,
+) -> Result<()> {
     let mut interval = tokio::time::interval_at(Instant::now() + INTERVAL, INTERVAL);
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut pending = BTreeMap::new();
@@ -124,9 +135,13 @@ async fn run(jobs: JobStore, claim: JobClaim, mut rx: mpsc::Receiver<Event>) -> 
                     bytes,
                 })
                 .collect::<Vec<_>>();
-            super::sql(jobs.progress_batch(&claim, &batch))
-                .await
-                .map_err(Error::from)
+            // Use the start of the write as a conservative database-clock bound.
+            let started = Instant::now();
+            let result = super::sql(jobs.progress_batch(&claim, &batch, Some(lease_ms))).await;
+            if result.is_ok() {
+                renewed.send_replace(started);
+            }
+            result.map_err(Error::from)
         };
         if let Some(reply) = reply {
             let _ = reply.send(result.clone());
@@ -215,7 +230,12 @@ mod tests {
             .map(|(request, claim, target, before)| {
                 let jobs = jobs.clone();
                 async move {
-                    let (checkpoints, worker) = Checkpoints::start(jobs.clone(), claim.clone());
+                    let (checkpoints, worker) = Checkpoints::start(
+                        jobs.clone(),
+                        claim.clone(),
+                        60_000,
+                        watch::channel(Instant::now()).0,
+                    );
                     let stage = Arc::from("fixture.part");
                     for n in 1..=FRAMES {
                         let credit = checkpoints.reserve(BYTES).await.unwrap();
@@ -243,17 +263,14 @@ mod tests {
                     worker.await.unwrap().unwrap();
                     let progress_commits = record.into_full().unwrap().revision - before;
                     assert_eq!(progress_commits, 1);
-                    // A heartbeat extends the lease without changing the content revision.
-                    progress_commits + 1
+                    progress_commits
                 }
             });
-        let commits: u64 = join_all(work).await.into_iter().sum();
+        let revisions: u64 = join_all(work).await.into_iter().sum();
         let duration = started.elapsed().as_secs_f64();
-        assert_eq!(commits, (2 * JOBS) as u64);
-        let rate = commits as f64 / duration;
-        assert!(rate <= JOBS as f64);
+        assert_eq!(revisions, JOBS as u64);
         println!(
-            "CHECKPOINT jobs={JOBS} frames={} commits={commits} seconds={duration:.5} commits_per_second={rate:.4}",
+            "CHECKPOINT jobs={JOBS} frames={} progress_revisions={revisions} seconds={duration:.5}",
             JOBS * FRAMES
         );
         drop(jobs);

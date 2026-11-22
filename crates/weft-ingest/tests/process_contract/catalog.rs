@@ -12,6 +12,7 @@ async fn setup(
     page_delay_ms: u64,
     database: Option<&str>,
     cancel_gate: bool,
+    mode: &str,
 ) -> (
     Harness,
     PluginHandle,
@@ -20,7 +21,18 @@ async fn setup(
     tokio::net::UnixDatagram,
 ) {
     use weft_plugin_host::{Endpoint, Executable, Registration};
-    let h = Harness::database("normal", WAIT, SIZE * 4, database).await;
+    // Use the running host's lease for a full graph publication. Crash-specific tests
+    // configure their shorter lease separately.
+    let h = Harness::database_config(
+        "normal",
+        weft_ingest::Config {
+            lease_ms: 30_000,
+            call_timeout: WAIT,
+            max_staging_bytes: SIZE * 4,
+        },
+        database,
+    )
+    .await;
     let marker = h.root.path().join("catalog.events");
     let signal = h.root.path().join("read.sock");
     let received = tokio::net::UnixDatagram::bind(&signal).unwrap();
@@ -41,6 +53,7 @@ async fn setup(
         ]);
     }
     exe.env.extend([
+        ("WEFT_FIXTURE_MODE".into(), mode.into()),
         (
             "WEFT_FIXTURE_RECORDS".into(),
             OsString::from(files.to_string()),
@@ -75,12 +88,39 @@ async fn setup(
     (h, plugin, request, marker, received)
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "uses a strict single-admission protocol v2 process"]
+async fn legacy_multi_page_catalog() {
+    let (h, plugin, request, marker, _signal) =
+        setup(105, 10, None, false, "wire-legacy-strict").await;
+    assert_eq!(plugin.manifest().protocol_version, 2);
+    let completed = h
+        .runtime
+        .start(&request.key, plugin, vec![])
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(completed.published_files, 105);
+    let events = std::fs::read_to_string(marker).unwrap();
+    assert_eq!(
+        events
+            .lines()
+            .filter(|line| line.starts_with("page:"))
+            .count(),
+        2
+    );
+    assert_eq!(events.lines().filter(|line| *line == "read").count(), 105);
+    h.close(false).await;
+}
+
 /// Run against the separate F-plugin binary so both discovery and bytes cross
 /// real process boundaries. Its first Read is signalled by a Unix datagram.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "uses the separately built protocol fixture and publishes 1000 real files"]
 async fn pipelined_configurable_catalog() {
-    let (h, plugin, request, marker, received) = setup(FILES, 500, None, false).await;
+    let (h, plugin, request, marker, received) = setup(FILES, 500, None, false, "").await;
     let started = Instant::now();
     let run = h
         .runtime
@@ -229,15 +269,41 @@ async fn persist_catalog(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "measures durable paged discovery using an external resident-memory sampler"]
+#[ignore = "measures peak process-tree RSS throughout discovery, download and publication"]
 async fn durable_catalog_cardinality() {
     let files = std::env::var("WEFT_CATALOG_CARDINALITY")
         .unwrap()
         .parse::<u64>()
         .unwrap();
     let database = std::env::var("WEFT_RSS_TEST_DATABASE_URL").ok();
-    let (h, plugin, request, _, _) = setup(files, 0, database.as_deref(), false).await;
-    let elapsed = persist_catalog(&h, &plugin, &request, files).await;
+    if let Some(url) = &database {
+        weft_storage::Store::migrate(url).await.unwrap();
+    }
+    let (h, plugin, request, _, _signal) = setup(files, 0, database.as_deref(), false, "").await;
+    let started = Instant::now();
+    let run = h
+        .runtime
+        .start(&request.key, plugin, vec![])
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(run.state, weft_ingest::JobState::Completed);
+    assert_eq!(run.published_files, files);
+    assert_eq!(run.published_bytes, files * 1024);
+    let jobs = h.runtime.jobs();
+    let root = jobs
+        .target(&request.key, run.root_target.as_ref().unwrap())
+        .await
+        .unwrap();
+    let projection = h
+        .store
+        .item_snapshot(&request.space, root.item_id.as_ref().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(projection.state.item_count, files + 1);
+    let elapsed = started.elapsed().as_secs_f64();
     let (job, transfer) = h
         .runtime
         .jobs()
@@ -247,14 +313,14 @@ async fn durable_catalog_cardinality() {
     assert_eq!(job.into_full().unwrap().targets, files + 1);
     assert_eq!(transfer.files_known, files);
     assert_eq!(transfer.directories_pending, 0);
-    println!("DURABLE_CATALOG entries={files} seconds={elapsed:.4}");
+    println!("COMPLETED_CATALOG entries={files} seconds={elapsed:.4}");
     h.close(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "separately times discovery and durable replay of the full synthetic catalog"]
 async fn isolated_discovery_and_download_times() {
-    let (h, plugin, request, marker, _signal) = setup(FILES, 500, None, false).await;
+    let (h, plugin, request, marker, _signal) = setup(FILES, 500, None, false, "").await;
     let discovery_s = persist_catalog(&h, &plugin, &request, FILES).await;
     let download = Instant::now();
     let run = h
@@ -281,7 +347,7 @@ async fn isolated_discovery_and_download_times() {
 async fn cancelling_a_page_keeps_published_files_and_drains_blocked_reads() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use weft_core::diagnostics::file_io;
-    let (h, plugin, request, marker, signal) = setup(200, 0, None, true).await;
+    let (h, plugin, request, marker, signal) = setup(200, 0, None, true, "").await;
     let frames = tokio::net::UnixListener::bind(h.root.path().join("frames.sock")).unwrap();
     let run = h.runtime.start(&request.key, plugin, vec![]).await.unwrap();
     let observation = run.observation_run_id();
@@ -532,6 +598,52 @@ async fn killed_at_page_five_recovers_unique_publications() {
 }
 
 #[cfg(feature = "postgres")]
+async fn committed(stats: &weft_storage::sea_orm::DatabaseConnection, name: &str) -> i64 {
+    use weft_storage::sea_orm::{
+        ConnectionTrait,
+        sea_query::{Alias, Expr, ExprTrait, Query},
+    };
+    let query = Query::select()
+        .column(Alias::new("xact_commit"))
+        .from(Alias::new("pg_stat_database"))
+        .and_where(Expr::col(Alias::new("datname")).eq(name))
+        .to_owned();
+    stats
+        .query_one(&query)
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "xact_commit")
+        .unwrap()
+}
+
+#[cfg(feature = "postgres")]
+async fn flush_preflight_stats(store: &weft_storage::Store) {
+    use weft_storage::sea_orm::{
+        ConnectionTrait, TransactionTrait,
+        sea_query::{Alias, Func, Query},
+    };
+    let connection = store.connection();
+    let slots = connection
+        .get_postgres_connection_pool()
+        .options()
+        .get_max_connections();
+    let mut backends = Vec::new();
+    for _ in 0..slots {
+        backends.push(connection.begin().await.unwrap());
+    }
+    let flush = Query::select()
+        .expr(Func::cust(Alias::new("pg_stat_force_next_flush")))
+        .to_owned();
+    // Holding every connection guarantees that validation queries on earlier
+    // backends reach the baseline. Rolling back adds no committed transaction.
+    for backend in backends {
+        backend.query_one(&flush).await.unwrap().unwrap();
+        backend.rollback().await.unwrap();
+    }
+}
+
+#[cfg(feature = "postgres")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "compares actual single and concurrent transfer throughput on isolated PostgreSQL"]
 async fn four_postgres_transfers() {
@@ -545,13 +657,58 @@ async fn four_postgres_transfers() {
 
     let database = std::env::var("WEFT_TEST_DATABASE_URL").unwrap();
     Store::migrate(&database).await.unwrap();
-    let store = Arc::new(Store::open(&database).await.unwrap());
+    let store = Store::open(&database).await.unwrap();
+    use weft_storage::sea_orm::{
+        ConnectionTrait, Database,
+        sea_query::{Alias, Func, Query},
+    };
+    let stats = Database::connect(std::env::var("WEFT_TEST_PG_STATS_URL").unwrap())
+        .await
+        .unwrap();
+    let db_query = Query::select()
+        .expr_as(
+            Func::cust(Alias::new("current_database")),
+            Alias::new("name"),
+        )
+        .to_owned();
+    let name: String = store
+        .connection()
+        .query_one(&db_query)
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "name")
+        .unwrap();
+    let observer: String = stats
+        .query_one(&db_query)
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "name")
+        .unwrap();
+    assert_ne!(
+        name, observer,
+        "statistics queries require a separate database"
+    );
     let node = store.identity().await.unwrap();
+    store.close().await.unwrap();
     let mut speeds = Vec::new();
-    for (group, (parallel, paced)) in [(false, false), (true, false), (false, true), (true, true)]
-        .into_iter()
-        .enumerate()
+    let mut commit_rates = Vec::new();
+    for (group, (parallel, paced, jobs, mib)) in [
+        (false, false, 0, 8_u64),
+        (false, false, 4, 8),
+        (true, false, 4, 8),
+        (false, true, 4, 8),
+        (true, true, 4, 8),
+        (true, true, 8, 8),
+        // Eight complete 64 MiB read windows exercise sustained transfers
+        // including restart checkpoints as well as fixed submission/publication costs.
+        (true, true, 8, 512),
+    ]
+    .into_iter()
+    .enumerate()
     {
+        let store = Arc::new(Store::open(&database).await.unwrap());
         let root = tempfile::Builder::new()
             .prefix("s1-pg-")
             .tempdir_in("/tmp")
@@ -566,7 +723,7 @@ async fn four_postgres_transfers() {
             Config {
                 lease_ms: 10_000,
                 call_timeout: WAIT,
-                max_staging_bytes: 64 << 20,
+                max_staging_bytes: (mib * jobs as u64 + 1) << 20,
             },
         )
         .await
@@ -574,13 +731,18 @@ async fn four_postgres_transfers() {
         let host = Host::new();
         let gate = root.path().join("frames");
         let listener = tokio::net::UnixListener::bind(&gate).unwrap();
+        let finished = weft_plugin_sdk::CancellationToken::new();
+        let transfer_end = finished.clone();
         let pacing = tokio::spawn(async move {
             if !paced {
                 return;
             }
             let mut producers = tokio::task::JoinSet::new();
-            for _ in 0..4 {
-                let (mut producer, _) = listener.accept().await.unwrap();
+            loop {
+                let (mut producer, _) = tokio::select! {
+                    _ = transfer_end.cancelled() => break,
+                    accepted = listener.accept() => accepted.unwrap(),
+                };
                 producers.spawn(async move {
                     // An independent source supplies at most one 64 KiB frame per tick.
                     let mut clock = tokio::time::interval(Duration::from_millis(8));
@@ -601,9 +763,9 @@ async fn four_postgres_transfers() {
         });
         let mut batch = Vec::new();
         let mut bytes = 0u64;
-        for index in 0..4 {
+        for index in 0..jobs {
             // Distinct lengths produce independent CAS objects for every measurement.
-            let size = (8 << 20) + (group * 4 + index) as u64;
+            let size = (mib << 20) + (group * 8 + index) as u64;
             bytes += size;
             let plugin_id = format!("throughput-{index}");
             let mut exe = Executable::new(std::env::var_os("WEFT_PROTOCOL_FIXTURE_BIN").unwrap());
@@ -648,13 +810,15 @@ async fn four_postgres_transfers() {
                 source: "file-0".into(),
                 name: "data".into(),
             };
-            runtime.submit(request.clone()).await.unwrap();
             batch.push((request, plugin));
         }
+        flush_preflight_stats(&store).await;
+        let before = committed(&stats, &name).await;
         let start = Instant::now();
         let work = batch.into_iter().map(|(request, plugin)| {
             let runtime = &runtime;
             async move {
+                runtime.submit(request.clone()).await.unwrap();
                 let result = runtime
                     .start(&request.key, plugin, vec![])
                     .await
@@ -673,20 +837,51 @@ async fn four_postgres_transfers() {
             }
         }
         let elapsed = start.elapsed().as_secs_f64();
+        finished.cancel();
         pacing.await.unwrap();
+        runtime.close().await.unwrap();
+        host.close().await.unwrap();
+        files.close().await.unwrap();
+        drop(runtime);
+        // Closing every workload backend flushes its pending PostgreSQL statistics.
+        Arc::try_unwrap(store).ok().unwrap().close().await.unwrap();
+        let delta = committed(&stats, &name).await - before;
+        if jobs == 0 {
+            println!("PG_CONTROL jobs=0 xact_commit_delta={delta}");
+            assert_eq!(
+                delta, 0,
+                "startup or observation leaked into the job window"
+            );
+            continue;
+        }
+        if jobs == 8 {
+            assert!(delta > 0);
+            let actual_rate = delta as f64 / elapsed;
+            commit_rates.push((mib, actual_rate));
+            println!(
+                "PG_COMMIT jobs={jobs} mib_per_job={mib} xact_commit_delta={delta} seconds={elapsed:.4} commits_per_second={actual_rate:.4}"
+            );
+        }
         let mibps = bytes as f64 / 1048576. / elapsed;
         println!(
             "PG_DOWNLOAD concurrent={parallel} paced={paced} bytes={bytes} seconds={elapsed:.4} mib_per_s={mibps:.4}"
         );
         speeds.push(mibps);
-        runtime.close().await.unwrap();
-        host.close().await.unwrap();
-        files.close().await.unwrap();
     }
     println!(
         "PG_SPEEDUP native={:.4} paced={:.4}",
         speeds[1] / speeds[0],
         speeds[3] / speeds[2]
     );
-    Arc::try_unwrap(store).ok().unwrap().close().await.unwrap();
+    stats.close().await.unwrap();
+    assert!(
+        speeds[1] / speeds[0] >= 3.0 && speeds[3] / speeds[2] >= 3.0,
+        "four-job throughput multiplier (native {:.4}, paced {:.4})",
+        speeds[1] / speeds[0],
+        speeds[3] / speeds[2]
+    );
+    assert!(
+        commit_rates.iter().all(|(_, rate)| *rate <= 8.0),
+        "total commits per second by MiB/job: {commit_rates:?}"
+    );
 }

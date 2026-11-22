@@ -14,6 +14,7 @@ struct Current {
 pub struct Attempt {
     request_id: Arc<str>,
     operation: Option<Arc<str>>,
+    pub(crate) legacy_lane: Arc<tokio::sync::Mutex<()>>,
     number: u64,
     current: Arc<Mutex<Current>>,
     pub(crate) cancelled: CancellationToken,
@@ -31,6 +32,7 @@ impl Attempt {
         Ok(Self {
             request_id: request_id.into(),
             operation: None,
+            legacy_lane: Default::default(),
             number,
             current: Arc::new(Mutex::new(Current {
                 number,
@@ -58,6 +60,7 @@ impl Attempt {
         Ok(Self {
             request_id: self.request_id.clone(),
             operation: self.operation.clone(),
+            legacy_lane: self.legacy_lane.clone(),
             number,
             current: self.current.clone(),
             cancelled,

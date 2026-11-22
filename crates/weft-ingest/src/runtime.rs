@@ -944,6 +944,7 @@ impl Inner {
         // Stopping sibling writers after a file failure must preserve the route
         // lease until the host observes that failure and joins the attempt.
         let writer_stop = context_stop.child_token();
+        let (renewed, mut renewals) = tokio::sync::watch::channel(tokio::time::Instant::now());
         let work = async {
             let context = match context {
                 ContextInput::Fixed(bytes) => bytes,
@@ -962,7 +963,7 @@ impl Inner {
             attempt.ensure_current()?;
             pipeline::run(
                 self,
-                claim,
+                (claim, &renewed),
                 plugin,
                 &context,
                 (&attempt, progress),
@@ -980,15 +981,20 @@ impl Inner {
         // its SQL transaction. Awaiting heartbeat inside the pipeline select
         // would deadlock if the pipeline currently held the same job lock.
         let beat_task = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_millis(
-                u64::from(heartbeat_inner.config.lease_ms) / 3,
-            ));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let period = Duration::from_millis(u64::from(heartbeat_inner.config.lease_ms) / 3);
+            // The claim just committed a full lease. Renew after one third of it.
+            let mut deadline = tokio::time::Instant::now() + period;
             loop {
                 tokio::select! { biased;
                     _ = beat_stop.cancelled() => return Ok::<(), Error>(()),
-                    _ = interval.tick() => {},
+                    changed = renewals.changed() => {
+                        changed.map_err(|_| Error::Invalid("checkpoint lease monitor closed"))?;
+                        deadline = *renewals.borrow_and_update() + period;
+                        continue;
+                    },
+                    _ = tokio::time::sleep_until(deadline) => {},
                 }
+                deadline = tokio::time::Instant::now() + period;
                 heartbeat_inner
                     .jobs
                     .heartbeat(&heartbeat_claim, heartbeat_inner.config.lease_ms)

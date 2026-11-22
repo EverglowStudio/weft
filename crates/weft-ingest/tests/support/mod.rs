@@ -167,6 +167,8 @@ impl Plugin for Fixture {
     fn manifest(&self) -> Manifest {
         Manifest {
             protocol_version: PROTOCOL_VERSION,
+            min_protocol_version: Some(MIN_PROTOCOL_VERSION),
+            max_protocol_version: Some(MAX_PROTOCOL_VERSION),
             plugin_id: fixture_plugin_id(&self.mode).into(),
             artifact: "v1".into(),
             max_concurrent_jobs: (self.mode == "single-job").then_some(1),
@@ -361,6 +363,19 @@ impl Harness {
     }
 
     pub async fn database(mode: &str, timeout: Duration, budget: u64, url: Option<&str>) -> Self {
+        Self::database_config(
+            mode,
+            Config {
+                lease_ms: 3_000,
+                call_timeout: timeout,
+                max_staging_bytes: budget,
+            },
+            url,
+        )
+        .await
+    }
+
+    pub async fn database_config(mode: &str, config: Config, url: Option<&str>) -> Self {
         let root = tempfile::tempdir().unwrap();
         let local = format!("sqlite:{}", root.path().join("jobs.db").display());
         let store = Arc::new(Store::open(url.unwrap_or(&local)).await.unwrap());
@@ -373,11 +388,7 @@ impl Harness {
             store.clone(),
             files.clone(),
             root.path().join("staging"),
-            Config {
-                lease_ms: 3_000,
-                call_timeout: timeout,
-                max_staging_bytes: budget,
-            },
+            config,
         )
         .await
         .unwrap();

@@ -12,7 +12,7 @@ use weft_plugin_sdk::{
     ResolveRequest, Target,
 };
 use weft_storage::{
-    items::ItemFile,
+    items::{ItemError, ItemFile},
     jobs::{JobClaim, JobError, MAX_PAGE, SourceTarget, TargetSnapshot},
 };
 
@@ -23,17 +23,18 @@ const TARGET_CONCURRENCY: usize = 4;
 
 pub(crate) async fn run(
     inner: &Arc<Inner>,
-    claim: &JobClaim,
+    lease: (&JobClaim, &tokio::sync::watch::Sender<tokio::time::Instant>),
     plugin: &PluginHandle,
     context: &[u8],
     observed: (&Attempt, &ProgressState),
     disk_stop: &weft_core::CancellationToken,
     writer_stop: &CancellationToken,
 ) -> Result<()> {
+    let (claim, renewed) = lease;
     let (attempt, progress) = observed;
     let key = &claim.snapshot().request.key;
-    let root = if let Some(root) = &claim.snapshot().root_target {
-        root.clone()
+    let (root, first_file) = if let Some(root) = &claim.snapshot().root_target {
+        (root.clone(), None)
     } else {
         progress.target(None);
         let target = resolve(
@@ -47,10 +48,14 @@ pub(crate) async fn run(
         .await?;
         let root = sql(inner.jobs.record_root(claim, source(&target))).await?;
         progress.discovered([&root.source]);
-        root.key
+        (root.key.clone(), (!root.source.directory).then_some(root))
     };
-    let (checkpoints, checkpoint_task) =
-        checkpoint::Checkpoints::start(inner.jobs.clone(), claim.clone());
+    let (checkpoints, checkpoint_task) = checkpoint::Checkpoints::start(
+        inner.jobs.clone(),
+        claim.clone(),
+        inner.config.lease_ms,
+        renewed.clone(),
+    );
     let pipeline = Pipeline {
         checkpoints: &checkpoints,
         inner,
@@ -65,7 +70,7 @@ pub(crate) async fn run(
     };
     let (files, receive) = mpsc::channel(256);
     let discovery = async {
-        let result = pipeline.discover(files).await;
+        let result = pipeline.discover(files, first_file).await;
         if result.is_err() {
             pipeline.cancel();
         }
@@ -119,7 +124,16 @@ impl Pipeline<'_> {
         self.writer_stop.cancel();
     }
 
-    async fn discover(&self, files: mpsc::Sender<TargetSnapshot>) -> Result<()> {
+    async fn discover(
+        &self,
+        files: mpsc::Sender<TargetSnapshot>,
+        first_file: Option<TargetSnapshot>,
+    ) -> Result<()> {
+        if let Some(file) = first_file {
+            files.send(file).await.map_err(|_| Error::Cancelled)?;
+            self.progress.discovered_all();
+            return Ok(());
+        }
         let key = &self.claim.snapshot().request.key;
         let mut after = String::new();
         loop {
@@ -249,14 +263,14 @@ impl Pipeline<'_> {
     }
 
     async fn downloads(&self, files: mpsc::Receiver<TargetSnapshot>) -> Result<()> {
-        let (send, mut sealed) = mpsc::channel(TARGET_CONCURRENCY);
+        let (send, mut sealed) = mpsc::channel(MAX_PAGE as usize);
         let publish = async move {
-            let mut batch = Vec::with_capacity(TARGET_CONCURRENCY);
+            let mut batch = Vec::new();
             while let Some(first) = sealed.recv().await {
                 batch.push(first);
                 // A short coalescing window also bounds publication latency for a lone file.
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(5);
-                while batch.len() < TARGET_CONCURRENCY {
+                while batch.len() < MAX_PAGE as usize {
                     match tokio::time::timeout_at(deadline, sealed.recv()).await {
                         Ok(Some(next)) => batch.push(next),
                         _ => break,
@@ -283,12 +297,17 @@ impl Pipeline<'_> {
         mut files: mpsc::Receiver<TargetSnapshot>,
         sealed: mpsc::Sender<TargetSnapshot>,
     ) -> Result<()> {
+        let concurrency = if self.plugin.manifest().protocol_version >= 3 {
+            TARGET_CONCURRENCY
+        } else {
+            1
+        };
         let mut active = FuturesUnordered::new();
         let mut open = true;
         let mut failure = None;
         while open || !active.is_empty() {
             tokio::select! {
-                target = files.recv(), if open && active.len() < TARGET_CONCURRENCY => {
+                target = files.recv(), if open && active.len() < concurrency => {
                     if let Some(target) = target {
                         active.push(self.prepare_target(target));
                     } else {
@@ -375,6 +394,26 @@ impl Pipeline<'_> {
     }
 
     async fn commit_targets(&self, targets: &[TargetSnapshot]) -> Result<()> {
+        // Independent sealed files may touch more historical shards than a single
+        // graph transaction admits. Retry a smaller prefix after its rollback.
+        let mut remaining = targets;
+        let mut limit = targets.len();
+        while !remaining.is_empty() {
+            let len = remaining.len().min(limit);
+            match self.commit_group(&remaining[..len]).await {
+                Err(Error::Job(JobError::Item(ItemError::Capacity))) if len > 1 => {
+                    limit = len.div_ceil(2);
+                }
+                result => {
+                    result?;
+                    remaining = &remaining[len..];
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn commit_group(&self, targets: &[TargetSnapshot]) -> Result<()> {
         self.attempt.ensure_current()?;
         let keys: Vec<_> = targets.iter().map(|target| target.key.as_str()).collect();
         for target in targets {
@@ -511,18 +550,20 @@ async fn download(
             let mut pinned = source(&resolved);
             // Resolution may omit a length already committed by discovery or an earlier EOF.
             pinned.size = pinned.size.or(previous.source.size);
-            let target = sql(inner.jobs.resolved(claim, &previous.key, pinned)).await?;
-            if let Some(name) = &target.stage_name {
+            // Persist the new scratch identity before creating the file. Recovery
+            // also sweeps obsolete names if the process exits during cleanup.
+            let name = format!("{}.part", uuid::Uuid::now_v7());
+            let target = sql(inner
+                .jobs
+                .resolve_for_staging(claim, &previous.key, pinned, &name))
+            .await?;
+            if let Some(name) = &previous.stage_name {
                 progress.phase(ProgressPhase::Cleanup, ProgressStageState::Running);
                 file_io::phase(Phase::Cleanup, WaitReason::BlockingIo)
                     .observe(inner.staging.remove(name))
                     .await?;
                 progress.phase(ProgressPhase::Cleanup, ProgressStageState::Finished);
             }
-            let name = format!("{}.part", uuid::Uuid::now_v7());
-            // Persist the staging identity first. A crash can leave a missing scratch
-            // file, but cannot create an unidentifiable file outside the durable job.
-            sql(inner.jobs.start_staging(claim, &target.key, &name)).await?;
             let size = target.source.size;
             if previous.source.size.is_none()
                 && let Some(size) = size

@@ -620,7 +620,7 @@ pub fn validate_lease(value: u32) -> JobResult<()> {
     Ok(())
 }
 
-fn now_ms(backend: DbBackend) -> Expr {
+pub(super) fn now_ms(backend: DbBackend) -> Expr {
     let value = if backend == DbBackend::Postgres {
         Expr::from(Func::cust(Alias::new("date_part")).args([
             Expr::val("epoch"),

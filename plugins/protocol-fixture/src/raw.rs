@@ -20,6 +20,8 @@ struct Raw {
 }
 #[derive(Clone, Default)]
 struct RawObservation {
+    request_id: String,
+    attempt: u64,
     finished: CancellationToken,
     acknowledged: CancellationToken,
 }
@@ -61,10 +63,22 @@ impl PluginService for Raw {
     ) -> ServiceResult<Invocation> {
         let mut invocation = request.to_owned_message();
         invocation.lease_id = self.leases.fetch_add(1, Ordering::Relaxed);
-        self.observations
-            .lock()
-            .unwrap()
-            .insert(invocation.lease_id, RawObservation::default());
+        let mut active = self.observations.lock().unwrap();
+        if self.fixture.mode == "legacy-strict"
+            && active.values().any(|other| {
+                other.request_id == invocation.request_id && other.attempt >= invocation.attempt
+            })
+        {
+            return Err(ConnectError::aborted("duplicate or stale plugin attempt"));
+        }
+        active.insert(
+            invocation.lease_id,
+            RawObservation {
+                request_id: invocation.request_id.clone(),
+                attempt: invocation.attempt,
+                ..Default::default()
+            },
+        );
         Ok(Response::new(invocation))
     }
     async fn observe_progress(

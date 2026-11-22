@@ -369,7 +369,7 @@ async fn handshake(
             Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
         }
     };
-    let manifest = client
+    let mut manifest = client
         .handshake_with_options(
             Hello {
                 protocol_version: PROTOCOL_VERSION,
@@ -402,6 +402,7 @@ async fn handshake(
     if manifest.plugin_id != registration.plugin_id || manifest.artifact != registration.artifact {
         return Err(Error::Identity);
     }
+    manifest.streaming_discover &= selected >= 3;
     let _ = runtime.discovery.set(Arc::new(discovery));
     let _ = runtime.manifest.set(manifest);
     *runtime.client.lock().expect("plugin transport lock") = Some(Arc::new(client));

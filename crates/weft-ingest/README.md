@@ -130,14 +130,20 @@ Target proofs are historical: read `TargetSnapshot.publication`, source and inte
 under the original JobKey. `publication_object` reports the current ledger and
 must not replace a historical proof. Lost SQL acknowledgement reads the original
 result before constructing any new command or looking at a newer space version.
-Sealed files are published in bounded batches of up to four. Each file retains its own object, reference and publication receipt. One batch updates the Item space counters once. Cancelling a directory import preserves earlier
+Sealed files are published in batches of up to one storage page (128 targets). Each file retains its own object, reference and publication receipt. One batch updates the Item space counters once. Cancelling a directory import preserves earlier
 publications. For each directory, the producer persists each bounded Discover frame and its continuation cursor in one transaction. It enqueues the newly inserted
 targets in provider order. Additional parents point to the same Item. A restart
 first replays unfinished files in key order and then resumes directory cursors.
 The download queue holds 256 targets. A full queue makes the producer wait
 before requesting another page. Up to four targets can be active within one job.
+For protocol v2, the host serializes each job's provider calls through remote
+lease retirement. Protocol v3 admits independent child operations on that job.
 
 ## Byte path, recovery and bounds
+
+A transfer checkpoint updates byte counters and renews the job's database lease
+in one transaction. An independent heartbeat renews the lease during stalled
+provider calls and other gaps between checkpoints.
 
 Read frames stream through the existing host/SDK validator into a one-frame disk
 queue. A dedicated blocking worker uses Core's exclusive `OwnedFileWriter` to
