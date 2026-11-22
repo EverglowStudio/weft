@@ -59,6 +59,34 @@ pub struct ProgressSnapshot {
 }
 
 impl ProgressSnapshot {
+    /// Initial state for a job whose transfer has not been observed.
+    pub fn unobserved(job: JobKey, execution_node_id: String) -> Self {
+        Self {
+            job,
+            execution_node_id,
+            attempt: None,
+            target_key: None,
+            sequence: 0,
+            stage: None,
+            provider: None,
+            received_bytes: 0,
+            received_total: None,
+            bytes_done_total: 0,
+            bytes_retried: 0,
+            bytes_total: None,
+            total_kind: ProgressTotalKind::Unknown,
+            targets_done: 0,
+            targets_known: 0,
+            targets_final: false,
+            restored: false,
+            percent: None,
+            files_without_size: 0,
+            known_bytes: 0,
+            durable_state: None,
+            outcome: ProgressOutcome::Unobserved,
+        }
+    }
+
     fn apply_transfer(&mut self, transfer: &JobTransfer, published: u64, has_root: bool) {
         self.bytes_done_total = transfer.bytes_done_total;
         self.bytes_retried = transfer.bytes_retried;
@@ -123,39 +151,13 @@ pub(crate) struct ProgressState {
 }
 impl ProgressState {
     pub fn new(job: JobKey, node: String, running: bool) -> Self {
+        let mut initial = ProgressSnapshot::unobserved(job, node);
+        if running {
+            initial.outcome = ProgressOutcome::Running;
+        }
         Self {
             target: None,
-            latest: Arc::new(
-                watch::channel(ProgressSnapshot {
-                    job,
-                    execution_node_id: node,
-                    attempt: None,
-                    target_key: None,
-                    sequence: 0,
-                    stage: None,
-                    provider: None,
-                    received_bytes: 0,
-                    received_total: None,
-                    bytes_done_total: 0,
-                    bytes_retried: 0,
-                    bytes_total: None,
-                    total_kind: ProgressTotalKind::Unknown,
-                    targets_done: 0,
-                    targets_known: 0,
-                    targets_final: false,
-                    restored: false,
-                    percent: None,
-                    files_without_size: 0,
-                    known_bytes: 0,
-                    durable_state: None,
-                    outcome: if running {
-                        ProgressOutcome::Running
-                    } else {
-                        ProgressOutcome::Unobserved
-                    },
-                })
-                .0,
-            ),
+            latest: Arc::new(watch::channel(initial).0),
         }
     }
     pub fn latest(&self) -> ProgressSnapshot {
