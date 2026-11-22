@@ -392,6 +392,7 @@ pub(super) async fn run() -> Result<()> {
         transfer_report_sha256: old["transfer"]["report"]["sha256"]
             .as_str()
             .map(str::to_owned),
+        baseline_report: None,
     };
     let timing = super::timing::Collector::default();
     use tracing::instrument::WithSubscriber;

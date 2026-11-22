@@ -73,11 +73,22 @@ pub(super) async fn run(store: &Store, options: &Options) -> Result<Value> {
         .connection()
         .query_all(
             &Query::select()
-                .columns(["doc_id", "snapshot", "records"].map(Alias::new))
-                .from(Alias::new("weft_item_shard"))
-                .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
-                .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
-                .and_where(Expr::col(Alias::new("kind")).eq("entries"))
+                .column((Alias::new("s"), Alias::new("doc_id")))
+                .column((Alias::new("c"), Alias::new("snapshot")))
+                .column((Alias::new("s"), Alias::new("records")))
+                .from_as(Alias::new("weft_item_shard"), Alias::new("s"))
+                .join_as(
+                    JoinType::InnerJoin,
+                    Alias::new("weft_item_shard_checkpoint"),
+                    Alias::new("c"),
+                    Cond::all()
+                        .add(col("c", "app_id").eq(col("s", "app_id")))
+                        .add(col("c", "workspace_id").eq(col("s", "workspace_id")))
+                        .add(col("c", "doc_id").eq(col("s", "doc_id"))),
+                )
+                .and_where(col("s", "app_id").eq(&key.app_id))
+                .and_where(col("s", "workspace_id").eq(&key.workspace_id))
+                .and_where(col("s", "kind").eq("entries"))
                 .to_owned(),
         )
         .await?;

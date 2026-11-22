@@ -6,13 +6,15 @@ use super::{
 use libsqlite3_sys as ffi;
 use loro::{LoroDoc, bytes::Bytes};
 use sea_orm::{
-    ConnectionTrait, DatabaseBackend, SqliteTransactionMode, Statement, TransactionOptions,
-    TransactionTrait,
+    ConnectionTrait, Database, DatabaseBackend, SqliteTransactionMode, Statement,
+    TransactionOptions, TransactionTrait,
 };
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    io::{BufRead, BufReader},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -658,7 +660,7 @@ async fn measure_cold_shard_open(
         .connection()
         .query_all_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
-            "SELECT doc_id, snapshot FROM weft_item_shard WHERE app_id = ? AND workspace_id = ? ORDER BY doc_id",
+            "SELECT doc_id, snapshot FROM weft_item_shard_checkpoint WHERE app_id = ? AND workspace_id = ? ORDER BY doc_id",
             [key.app_id.clone().into(), key.workspace_id.clone().into()],
         ))
         .await?;
@@ -687,6 +689,7 @@ async fn measure_cold_shard_open(
     Ok(json!({
         "total_shards": shard_info.len(),
         "has_tail_columns": has_tail_columns,
+        "current_git_sha": current_git_sha(),
         "frozen_edited_item_shards": frozen_item_ids,
         "frozen_edited_entry_shards": frozen_entry_ids,
         "frozen_shards_with_tail": frozen_shards_with_tail,
@@ -699,7 +702,768 @@ async fn measure_cold_shard_open(
         "load_shard_cold_miss_combined": latency_summary_us(&combined_load_us),
         "probe_tx_median_ms": trial_total_ms[trial_total_ms.len() / 2],
         "frozen_shard_details": frozen_shard_details,
+        "same_id_comparison": build_same_id_comparison(
+            options.baseline_report.as_deref(),
+            &frozen_item_ids,
+            &frozen_entry_ids,
+            &tail_meta,
+            &per_shard_samples_us,
+            &item_load_us,
+            &entry_load_us,
+            &combined_load_us,
+        )?,
         "decode_only_all_shards_diag": latency_summary_us(&decode_only_us),
+    }))
+}
+
+fn current_git_sha() -> Option<String> {
+    let output = Command::new("git")
+        .args(["-C", env!("CARGO_MANIFEST_DIR"), "rev-parse", "HEAD"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8(output.stdout).ok()?;
+    let trimmed = sha.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_same_id_comparison(
+    baseline_path: Option<&Path>,
+    frozen_item_ids: &[String],
+    frozen_entry_ids: &[String],
+    tail_meta: &BTreeMap<String, (i64, i64)>,
+    per_shard_samples_us: &BTreeMap<String, Vec<f64>>,
+    item_load_us: &[f64],
+    entry_load_us: &[f64],
+    combined_load_us: &[f64],
+) -> Result<Value> {
+    let Some(path) = baseline_path else {
+        return Ok(Value::Null);
+    };
+    let raw = std::fs::read_to_string(path)?;
+    let doc: Value = serde_json::from_str(&raw)?;
+    let base = doc
+        .get("result")
+        .and_then(|v| v.get("cold_shard_open"))
+        .ok_or("baseline report missing result.cold_shard_open")?;
+
+    let parse_id_list = |field: &str| -> Result<Vec<String>> {
+        let arr = base
+            .get(field)
+            .and_then(Value::as_array)
+            .ok_or("baseline report missing frozen shard list")?;
+        let mut ids = Vec::with_capacity(arr.len());
+        for item in arr {
+            ids.push(
+                item.as_str()
+                    .ok_or("baseline frozen shard id is not a string")?
+                    .to_owned(),
+            );
+        }
+        Ok(ids)
+    };
+    let base_item_ids = parse_id_list("frozen_edited_item_shards")?;
+    let base_entry_ids = parse_id_list("frozen_edited_entry_shards")?;
+    require(
+        frozen_item_ids == base_item_ids.as_slice(),
+        "cold-open frozen item shard IDs do not match baseline report",
+    )?;
+    require(
+        frozen_entry_ids == base_entry_ids.as_slice(),
+        "cold-open frozen entry shard IDs do not match baseline report",
+    )?;
+
+    let mut base_details: BTreeMap<String, (f64, u64)> = BTreeMap::new();
+    if let Some(arr) = base.get("frozen_shard_details").and_then(Value::as_array) {
+        for row in arr {
+            if let (Some(id), Some(lat)) = (
+                row.get("doc_id").and_then(Value::as_str),
+                row.get("load_shard_us"),
+            ) {
+                let p95 = lat.get("p95_us").and_then(Value::as_f64).unwrap_or(0.0);
+                let n = lat.get("sample_count").and_then(Value::as_u64).unwrap_or(0);
+                base_details.insert(id.to_owned(), (p95, n));
+            }
+        }
+    }
+
+    let mut paired = Vec::new();
+    let mut with_tail_item_samples = Vec::new();
+    let mut with_tail_entry_samples = Vec::new();
+    let mut with_tail_combined_samples = Vec::new();
+    let mut checkpointed_only = Vec::new();
+    let mut with_tail_items_count = 0usize;
+    let mut with_tail_entries_count = 0usize;
+
+    for (kind, ids) in [("items", frozen_item_ids), ("entries", frozen_entry_ids)] {
+        for doc_id in ids {
+            let (tb, tbytes) = tail_meta.get(doc_id).copied().unwrap_or((0, 0));
+            let cur_samples = per_shard_samples_us
+                .get(doc_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let cur_summary = latency_summary_us(cur_samples);
+            let cur_p95 = cur_summary["p95_us"].as_f64().unwrap_or(0.0);
+            let (base_p95, base_n) = base_details.get(doc_id).copied().unwrap_or((0.0, 0));
+            let ratio = if base_p95 > 0.0 {
+                cur_p95 / base_p95
+            } else {
+                0.0
+            };
+            if tb > 0 {
+                if kind == "items" {
+                    with_tail_items_count += 1;
+                    with_tail_item_samples.extend_from_slice(cur_samples);
+                } else {
+                    with_tail_entries_count += 1;
+                    with_tail_entry_samples.extend_from_slice(cur_samples);
+                }
+                with_tail_combined_samples.extend_from_slice(cur_samples);
+            } else {
+                checkpointed_only.push(doc_id.clone());
+            }
+            paired.push(json!({
+                "doc_id": doc_id,
+                "kind": kind,
+                "tail_batches": tb,
+                "tail_bytes": tbytes,
+                "baseline_samples": base_n,
+                "current_samples": cur_samples.len(),
+                "baseline_p95_us": base_p95,
+                "current_p95_us": cur_p95,
+                "ratio_p95": ratio,
+            }));
+        }
+    }
+
+    let group_compare = |base_field: &str, cur_samples: &[f64]| -> Value {
+        let base_obj = &base[base_field];
+        let base_p95 = base_obj["p95_us"].as_f64().unwrap_or(0.0);
+        let base_n = base_obj["sample_count"].as_u64().unwrap_or(0);
+        let cur = latency_summary_us(cur_samples);
+        let cur_p95 = cur["p95_us"].as_f64().unwrap_or(0.0);
+        let ratio = if base_p95 > 0.0 {
+            cur_p95 / base_p95
+        } else {
+            0.0
+        };
+        json!({
+            "baseline_p95_us": base_p95,
+            "baseline_samples": base_n,
+            "current_p95_us": cur_p95,
+            "current_samples": cur_samples.len(),
+            "ratio_vs_baseline": ratio,
+            "within_1_5x_gate": ratio <= 1.5,
+        })
+    };
+
+    Ok(json!({
+        "baseline_report": path.display().to_string(),
+        "matched_item_shards": frozen_item_ids.len(),
+        "matched_entry_shards": frozen_entry_ids.len(),
+        "matched_total_shards": frozen_item_ids.len() + frozen_entry_ids.len(),
+        "with_tail_item_shards": with_tail_items_count,
+        "with_tail_entry_shards": with_tail_entries_count,
+        "with_tail_total_shards": with_tail_items_count + with_tail_entries_count,
+        "checkpointed_only_shards": checkpointed_only,
+        "all_matched_items": group_compare("load_shard_cold_miss_items", item_load_us),
+        "all_matched_entries": group_compare("load_shard_cold_miss_entries", entry_load_us),
+        "all_matched_combined": group_compare("load_shard_cold_miss_combined", combined_load_us),
+        "with_tail_items": group_compare("load_shard_cold_miss_items", &with_tail_item_samples),
+        "with_tail_entries": group_compare("load_shard_cold_miss_entries", &with_tail_entry_samples),
+        "with_tail_combined": group_compare("load_shard_cold_miss_combined", &with_tail_combined_samples),
+        "per_shard_paired": paired,
+    }))
+}
+
+pub(super) async fn run_replay_seed() -> Result<()> {
+    let started = Instant::now();
+    let mut args = std::env::args().skip(2);
+    let mut source_root: Option<PathBuf> = None;
+    let mut data_root: Option<PathBuf> = None;
+    while let Some(flag) = args.next() {
+        let value = args
+            .next()
+            .ok_or("usage: metadata_scale replay-seed --source-root ABS --data-root ABS")?;
+        match flag.as_str() {
+            "--source-root" => source_root = Some(value.into()),
+            "--data-root" => data_root = Some(value.into()),
+            _ => return Err("unknown option for replay-seed".into()),
+        }
+    }
+    let source_root = source_root.ok_or("replay-seed requires --source-root")?;
+    let data_root = data_root.ok_or("replay-seed requires --data-root")?;
+    require(
+        source_root.is_absolute() && data_root.is_absolute(),
+        "replay-seed paths must be absolute",
+    )?;
+    require(
+        !data_root.exists(),
+        "replay-seed --data-root must not already exist",
+    )?;
+
+    let src_db = source_root.join("graph.sqlite3");
+    require(src_db.exists(), "source graph.sqlite3 missing")?;
+    let key = fixture::space();
+
+    let src_conn = Database::connect(format!("sqlite://{}?mode=ro", src_db.display())).await?;
+    let space_row = src_conn
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "SELECT peer_id, schema_version, head, change_head, item_count, edge_count \
+             FROM weft_item_space WHERE app_id = ? AND workspace_id = ?",
+            [key.app_id.clone().into(), key.workspace_id.clone().into()],
+        ))
+        .await?
+        .ok_or("source weft_item_space missing")?;
+    let src_peer_id: String = space_row.try_get("", "peer_id")?;
+    let src_schema_version: i32 = space_row.try_get("", "schema_version")?;
+    let src_head: i64 = space_row.try_get("", "head")?;
+    let src_change_head: i64 = space_row.try_get("", "change_head")?;
+    let src_item_count: i64 = space_row.try_get("", "item_count")?;
+    let src_edge_count: i64 = space_row.try_get("", "edge_count")?;
+
+    let src_shard_rows = src_conn
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "SELECT doc_id, kind, records FROM weft_item_shard \
+             WHERE app_id = ? AND workspace_id = ? ORDER BY doc_id ASC",
+            [key.app_id.clone().into(), key.workspace_id.clone().into()],
+        ))
+        .await?;
+    let mut src_shards: BTreeMap<String, (String, i32)> = BTreeMap::new();
+    for row in src_shard_rows {
+        src_shards.insert(
+            row.try_get("", "doc_id")?,
+            (row.try_get("", "kind")?, row.try_get("", "records")?),
+        );
+    }
+
+    let op_rows = src_conn
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "SELECT batch_id, manifest FROM weft_item_operation \
+             WHERE app_id = ? AND workspace_id = ? AND applied = 1 AND manifest IS NOT NULL \
+             ORDER BY change_sequence ASC",
+            [key.app_id.clone().into(), key.workspace_id.clone().into()],
+        ))
+        .await?;
+    let mut operations: Vec<(String, ItemManifest, Vec<ItemFragmentChunk>)> =
+        Vec::with_capacity(op_rows.len());
+    for row in op_rows {
+        let batch_id: String = row.try_get("", "batch_id")?;
+        let manifest_bytes: Vec<u8> = row.try_get("", "manifest")?;
+        let manifest: ItemManifest = serde_json::from_slice(&manifest_bytes)?;
+        let chunk_rows = src_conn
+            .query_all_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "SELECT doc_id, offset, total_bytes, hash, raw FROM weft_item_fragment_chunk \
+                 WHERE app_id = ? AND workspace_id = ? AND batch_id = ? \
+                 ORDER BY doc_id ASC, offset ASC",
+                [
+                    key.app_id.clone().into(),
+                    key.workspace_id.clone().into(),
+                    batch_id.clone().into(),
+                ],
+            ))
+            .await?;
+        let mut chunks = Vec::with_capacity(chunk_rows.len());
+        for crow in chunk_rows {
+            chunks.push(ItemFragmentChunk {
+                batch_id: batch_id.clone(),
+                doc_id: crow.try_get("", "doc_id")?,
+                offset: crow.try_get::<i32>("", "offset")? as u32,
+                total_bytes: crow.try_get::<i32>("", "total_bytes")? as u32,
+                hash: crow.try_get("", "hash")?,
+                bytes: crow.try_get("", "raw")?,
+            });
+        }
+        operations.push((batch_id, manifest, chunks));
+    }
+    src_conn.close().await?;
+
+    std::fs::create_dir_all(&data_root)?;
+    std::fs::copy(source_root.join("fixture.json"), data_root.join("fixture.json"))?;
+    std::fs::copy(
+        source_root.join("identities.bin"),
+        data_root.join("identities.bin"),
+    )?;
+
+    let dest_db = data_root.join("graph.sqlite3");
+    let dest_url = format!("sqlite://{}?mode=rwc", dest_db.display());
+    let dest = Store::open(&dest_url).await?;
+    let mut total_chunks = 0usize;
+    for (_, manifest, chunks) in &operations {
+        let accepted = dest.item_receive_manifest(&key, manifest).await?;
+        let mut receipt = accepted.receipts[0].clone();
+        for chunk in chunks {
+            let ack = dest.item_receive_fragment(&key, chunk).await?;
+            require(ack.durable, "replay-seed fragment not durable")?;
+            receipt = ack.operation.ok_or("replay-seed missing op receipt")?;
+            total_chunks += 1;
+        }
+        require(
+            receipt.applied && receipt.durable,
+            "replay-seed operation remained pending",
+        )?;
+    }
+    let checkpointed = dest.item_checkpoint(&key).await?;
+    // Preserve source peer_id so local mutations allocate into the same owner shards.
+    dest.connection()
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "UPDATE weft_item_space SET peer_id = ? WHERE app_id = ? AND workspace_id = ?",
+            [
+                src_peer_id.clone().into(),
+                key.app_id.clone().into(),
+                key.workspace_id.clone().into(),
+            ],
+        ))
+        .await?;
+    dest.close().await?;
+
+    let verify = Store::open_existing(&format!("sqlite://{}", dest_db.display())).await?;
+    Store::check_offline(verify.connection()).await?;
+    let dest_state = verify.item_state(&key).await?;
+    require(
+        dest_state.head == src_head as u64
+            && dest_state.change_head == src_change_head as u64
+            && dest_state.pending == 0
+            && dest_state.item_count == src_item_count as u64
+            && dest_state.edge_count == src_edge_count as u64,
+        "replay-seed destination state mismatch",
+    )?;
+    let dest_schema_version: i32 = verify
+        .connection()
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "SELECT schema_version FROM weft_item_space WHERE app_id = ? AND workspace_id = ?",
+            [key.app_id.clone().into(), key.workspace_id.clone().into()],
+        ))
+        .await?
+        .ok_or("dest weft_item_space missing")?
+        .try_get("", "schema_version")?;
+    let dest_shard_rows = verify
+        .connection()
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "SELECT doc_id, kind, records, checkpoint_sequence, tail_batches \
+             FROM weft_item_shard WHERE app_id = ? AND workspace_id = ? ORDER BY doc_id ASC",
+            [key.app_id.clone().into(), key.workspace_id.clone().into()],
+        ))
+        .await?;
+    let mut dest_shards: BTreeMap<String, (String, i32)> = BTreeMap::new();
+    for row in dest_shard_rows {
+        let doc_id: String = row.try_get("", "doc_id")?;
+        let kind: String = row.try_get("", "kind")?;
+        let records: i32 = row.try_get("", "records")?;
+        let ckpt_seq: i64 = row.try_get("", "checkpoint_sequence")?;
+        let tail_batches: i32 = row.try_get("", "tail_batches")?;
+        require(
+            ckpt_seq > 0 && tail_batches == 0,
+            "replay-seed shard not cleanly checkpointed",
+        )?;
+        dest_shards.insert(doc_id, (kind, records));
+    }
+    require(
+        dest_shards == src_shards,
+        "replay-seed shard IDs or record counts do not match frozen source",
+    )?;
+    verify.close().await?;
+
+    println!(
+        "{}",
+        serde_json::to_string(&json!({
+            "schema_version": 1,
+            "suite": "metadata_scale",
+            "phase": "replay-seed",
+            "status": "ok",
+            "source_root": source_root.display().to_string(),
+            "data_root": data_root.display().to_string(),
+            "source_schema_version": src_schema_version,
+            "dest_schema_version": dest_schema_version,
+            "peer_id": src_peer_id,
+            "replayed_operations": operations.len(),
+            "replayed_chunks": total_chunks,
+            "checkpointed_shards": checkpointed,
+            "matched_shard_ids": dest_shards.len(),
+            "item_count": dest_state.item_count,
+            "edge_count": dest_state.edge_count,
+            "elapsed_ms": millis(started),
+        }))?
+    );
+    Ok(())
+}
+
+struct CrashRng(u64);
+impl CrashRng {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        z ^ (z >> 31)
+    }
+    fn range(&mut self, bound: usize) -> usize {
+        (self.next_u64() as usize) % bound
+    }
+}
+
+async fn crash_projection_digest(store: &Store, key: &ItemSpaceKey) -> Result<String> {
+    let mut hasher = blake3::Hasher::new();
+    let state = store.item_state(key).await?;
+    hasher.update(serde_json::to_string(&state)?.as_bytes());
+    for sql in [
+        "SELECT lower(hex(item_id)), doc_id, kind, types, alive, title, properties \
+         FROM weft_item i JOIN weft_item_space_key k ON k.space_id = i.space_id \
+         WHERE k.app_id = ? AND k.workspace_id = ? ORDER BY item_id ASC",
+        "SELECT lower(hex(edge_id)), doc_id, lower(hex(parent_id)), lower(hex(child_id)), \
+         relation_id, types, position, alive, name, properties \
+         FROM weft_item_edge e JOIN weft_item_space_key k ON k.space_id = e.space_id \
+         WHERE k.app_id = ? AND k.workspace_id = ? ORDER BY edge_id ASC",
+    ] {
+        let rows = store
+            .connection()
+            .query_all_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                sql,
+                [key.app_id.clone().into(), key.workspace_id.clone().into()],
+            ))
+            .await?;
+        for row in rows {
+            for col_idx in 0..10 {
+                if let Ok(text) = row.try_get_by_index::<String>(col_idx) {
+                    hasher.update(text.as_bytes());
+                } else if let Ok(num) = row.try_get_by_index::<i64>(col_idx) {
+                    hasher.update(&num.to_le_bytes());
+                } else if let Ok(bytes) = row.try_get_by_index::<Vec<u8>>(col_idx) {
+                    hasher.update(&bytes);
+                } else {
+                    break;
+                }
+                hasher.update(b"|");
+            }
+        }
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+pub(super) async fn run_crash_worker() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    require(
+        args.len() == 3,
+        "usage: metadata_scale crash-worker DB_PATH START_BATCH END_BATCH",
+    )?;
+    let db_path = PathBuf::from(&args[0]);
+    let start_batch: usize = args[1].parse()?;
+    let end_batch: usize = args[2].parse()?;
+    let key = fixture::space();
+    let store = Store::open_existing(&format!("sqlite://{}", db_path.display())).await?;
+
+    // Sample deterministic pools of existing F-10k directories, items, and edges.
+    let parent_rows = store
+        .connection()
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT lower(hex(item_id)) FROM weft_item WHERE alive = 1 AND types LIKE '%directory%' ORDER BY item_id ASC LIMIT 32",
+        ))
+        .await?;
+    let mut parents = Vec::with_capacity(parent_rows.len());
+    for row in parent_rows {
+        let hex_id: String = row.try_get_by_index(0)?;
+        parents.push(Uuid::parse_str(&hex_id)?.to_string());
+    }
+    let item_rows = store
+        .connection()
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT lower(hex(item_id)), alive FROM weft_item WHERE types LIKE '%fixture:work%' ORDER BY item_id ASC LIMIT 512",
+        ))
+        .await?;
+    let mut alive_items = Vec::new();
+    let mut dead_items = Vec::new();
+    for row in item_rows {
+        let hex_id: String = row.try_get_by_index(0)?;
+        let alive: i64 = row.try_get_by_index(1)?;
+        let id = Uuid::parse_str(&hex_id)?.to_string();
+        if alive != 0 {
+            alive_items.push(id);
+        } else {
+            dead_items.push(id);
+        }
+    }
+    let edge_rows = store
+        .connection()
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT lower(hex(e.edge_id)) FROM weft_item_edge e \
+             JOIN weft_item_name n ON n.space_id = e.space_id AND n.name_id = e.relation_id \
+             WHERE e.alive = 1 AND n.name = 'weft:directory_entry' ORDER BY e.edge_id ASC LIMIT 512",
+        ))
+        .await?;
+    let mut alive_edges = Vec::with_capacity(edge_rows.len());
+    for row in edge_rows {
+        let hex_id: String = row.try_get_by_index(0)?;
+        alive_edges.push(Uuid::parse_str(&hex_id)?.to_string());
+    }
+    require(
+        !parents.is_empty() && !alive_items.is_empty() && !alive_edges.is_empty(),
+        "crash-worker found empty F-10k pools",
+    )?;
+
+    for batch_idx in start_batch..=end_batch {
+        let mut rng = CrashRng(0x31f1_0000_u64.wrapping_add(batch_idx as u64 * 31));
+        let cmd = format!("stage3-crash-1000-batch-{batch_idx:04}");
+        let op = rng.range(7);
+        let mutations: Vec<ItemMutation> = match op {
+            0 => {
+                let parent = parents[rng.range(parents.len())].clone();
+                vec![
+                    ItemMutation::Create {
+                        temp_id: "c-item".into(),
+                        kind: ItemContentKind::Metadata,
+                        types: vec![model::WORK.into()],
+                        title: format!("Crash Work {batch_idx}"),
+                        properties: ItemProperties::from([
+                            ("ordinal".into(), json!(100_000 + batch_idx)),
+                            ("rating".into(), json!(batch_idx % 5)),
+                        ]),
+                        file: None,
+                    },
+                    ItemMutation::Link {
+                        temp_id: "c-edge".into(),
+                        parent: ItemRef::Id(parent),
+                        child: ItemRef::Temp("c-item".into()),
+                        relation: DIRECTORY_RELATION.into(),
+                        types: vec![],
+                        name: format!("crash-{batch_idx:04}.bin"),
+                        properties: ItemProperties::from([("role".into(), json!("crash"))]),
+                        order: ItemOrderTarget::End,
+                    },
+                ]
+            }
+            1 => {
+                let target = alive_items[rng.range(alive_items.len())].clone();
+                vec![
+                    ItemMutation::SetTitle {
+                        item: ItemRef::Id(target.clone()),
+                        title: format!("Crash Edited {batch_idx}"),
+                    },
+                    ItemMutation::EditProperties {
+                        item: ItemRef::Id(target),
+                        mutations: vec![ItemPropertyMutation::MapSet {
+                            path: vec![],
+                            key: "rating".into(),
+                            value: ItemPropertyValue::Json(json!((batch_idx % 10) + 1)),
+                        }],
+                    },
+                ]
+            }
+            2 => {
+                let edge_id = alive_edges[rng.range(alive_edges.len())].clone();
+                let next_parent = parents[rng.range(parents.len())].clone();
+                vec![
+                    ItemMutation::MoveEdge {
+                        edge_id: edge_id.clone(),
+                        parent: ItemRef::Id(next_parent),
+                        order: if batch_idx % 2 == 0 {
+                            ItemOrderTarget::Start
+                        } else {
+                            ItemOrderTarget::End
+                        },
+                    },
+                    ItemMutation::EditEdgeProperties {
+                        edge_id,
+                        mutations: vec![ItemPropertyMutation::MapSet {
+                            path: vec![],
+                            key: "confirmed".into(),
+                            value: ItemPropertyValue::Json(json!(batch_idx % 2 == 0)),
+                        }],
+                    },
+                ]
+            }
+            3 => {
+                let edge_id = alive_edges[rng.range(alive_edges.len())].clone();
+                vec![ItemMutation::SetEdgeName {
+                    edge_id,
+                    name: format!("moved-{batch_idx:04}.bin"),
+                }]
+            }
+            4 if alive_edges.len() > 32 => {
+                let idx = rng.range(alive_edges.len());
+                let edge_id = alive_edges.remove(idx);
+                vec![ItemMutation::Unlink { edge_id }]
+            }
+            5 if alive_items.len() > 32 => {
+                let idx = rng.range(alive_items.len());
+                let target = alive_items.remove(idx);
+                dead_items.push(target.clone());
+                vec![ItemMutation::Delete {
+                    item: ItemRef::Id(target),
+                }]
+            }
+            6 if !dead_items.is_empty() => {
+                let idx = rng.range(dead_items.len());
+                let target = dead_items.remove(idx);
+                alive_items.push(target.clone());
+                vec![ItemMutation::Restore {
+                    item: ItemRef::Id(target),
+                }]
+            }
+            _ => {
+                let target = alive_items[rng.range(alive_items.len())].clone();
+                vec![ItemMutation::EditProperties {
+                    item: ItemRef::Id(target),
+                    mutations: vec![ItemPropertyMutation::MapSet {
+                        path: vec![],
+                        key: "rating".into(),
+                        value: ItemPropertyValue::Json(json!(batch_idx)),
+                    }],
+                }]
+            }
+        };
+        let res = store.item_mutate(&key, &cmd, None, &mutations).await?;
+        require(
+            res.receipt.applied && res.receipt.durable,
+            "crash-worker batch failed",
+        )?;
+        if let Some(id) = res.created_items.get("c-item") {
+            alive_items.push(id.clone());
+        }
+        if let Some(id) = res.created_edges.get("c-edge") {
+            alive_edges.push(id.clone());
+        }
+    }
+
+    // Signal parent that end_batch is durably committed and wait for SIGKILL without closing Store.
+    println!("READY_FOR_SIGKILL");
+    std::io::Write::flush(&mut std::io::stdout())?;
+    std::thread::sleep(std::time::Duration::from_secs(60));
+    std::process::abort();
+}
+
+async fn measure_crash_1000(base_store: &Store, scratch: &Path) -> Result<Value> {
+    let started = Instant::now();
+    let crash_db = scratch.join("crash_1000/graph.sqlite3");
+    vacuum_copy(base_store, &crash_db).await?;
+    let key = fixture::space();
+    let base_state = base_store.item_state(&key).await?;
+    let exe = std::env::current_exe()?;
+
+    let mut rng = CrashRng(0x57a9_e310_2026);
+    let mut kill_set = BTreeSet::new();
+    kill_set.insert(1000usize);
+    while kill_set.len() < 20 {
+        kill_set.insert(1 + rng.range(999));
+    }
+    let kill_points: Vec<usize> = kill_set.into_iter().collect();
+
+    let mut start_batch = 1usize;
+    let mut kills_with_live_tails = 0usize;
+    let mut max_live_tail_batches = 0i64;
+    let mut max_live_tail_bytes = 0i64;
+    let mut offline_check_passes = 0usize;
+
+    for &kill_at in &kill_points {
+        let mut child = Command::new(&exe)
+            .arg("crash-worker")
+            .arg(&crash_db)
+            .arg(start_batch.to_string())
+            .arg(kill_at.to_string())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()?;
+        let stdout = child.stdout.take().ok_or("crash-worker missing stdout")?;
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        require(
+            line.trim() == "READY_FOR_SIGKILL",
+            "crash-worker did not reach READY_FOR_SIGKILL",
+        )?;
+        // Send real POSIX SIGKILL while Store is still open with live uncheckpointed tails.
+        child.kill()?;
+        let status = child.wait()?;
+        require(!status.success(), "crash-worker survived SIGKILL")?;
+
+        let inspect = Store::open_existing(&format!("sqlite://{}", crash_db.display())).await?;
+        Store::check_offline(inspect.connection()).await?;
+        offline_check_passes += 1;
+        let state = inspect.item_state(&key).await?;
+        let expected_head = base_state.head + kill_at as u64;
+        require(
+            state.head == expected_head
+                && state.change_head == expected_head
+                && state.pending == 0
+                && state
+                    .applied_version
+                    .iter()
+                    .map(|v| v.counter as u64)
+                    .sum::<u64>()
+                    == expected_head,
+            "post-SIGKILL state or VV mismatch",
+        )?;
+        let tail_row = inspect
+            .connection()
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "SELECT COALESCE(SUM(tail_batches), 0), COALESCE(SUM(tail_bytes), 0) \
+                 FROM weft_item_shard WHERE app_id = ? AND workspace_id = ?",
+                [key.app_id.clone().into(), key.workspace_id.clone().into()],
+            ))
+            .await?
+            .ok_or("tail summary query returned no row")?;
+        let tb: i64 = tail_row.try_get_by_index(0)?;
+        let tbytes: i64 = tail_row.try_get_by_index(1)?;
+        if tb > 0 {
+            kills_with_live_tails += 1;
+        }
+        max_live_tail_batches = max_live_tail_batches.max(tb);
+        max_live_tail_bytes = max_live_tail_bytes.max(tbytes);
+        inspect.close().await?;
+        start_batch = kill_at + 1;
+    }
+
+    let verify = Store::open_existing(&format!("sqlite://{}", crash_db.display())).await?;
+    Store::check_offline(verify.connection()).await?;
+    offline_check_passes += 1;
+    let pre_state = verify.item_state(&key).await?;
+    let pre_digest = crash_projection_digest(&verify, &key).await?;
+    let rebuilt_state = verify.item_rebuild(&key).await?;
+    let post_digest = crash_projection_digest(&verify, &key).await?;
+    require(
+        rebuilt_state == pre_state,
+        "post-crash-1000 item_rebuild state mismatch",
+    )?;
+    require(
+        post_digest == pre_digest,
+        "post-crash-1000 item_rebuild projection digest mismatch",
+    )?;
+    let final_checkpointed = verify.item_checkpoint(&key).await?;
+    Store::check_offline(verify.connection()).await?;
+    offline_check_passes += 1;
+    verify.close().await?;
+
+    Ok(json!({
+        "batches_applied": 1000,
+        "hard_kills": kill_points.len(),
+        "kill_signal": "SIGKILL",
+        "kill_points": kill_points,
+        "kills_with_live_tails": kills_with_live_tails,
+        "max_live_tail_batches": max_live_tail_batches,
+        "max_live_tail_bytes": max_live_tail_bytes,
+        "offline_check_passes": offline_check_passes,
+        "final_head": pre_state.head,
+        "final_item_count": pre_state.item_count,
+        "final_edge_count": pre_state.edge_count,
+        "state_vv_match": true,
+        "projection_digest": pre_digest,
+        "projection_digest_match": true,
+        "final_checkpointed_shards": final_checkpointed,
+        "elapsed_ms": millis(started),
     }))
 }
 
@@ -890,9 +1654,15 @@ pub(super) async fn run(
             measure_single_prop_update_10k(store, fixture, options, scratch.path()).await?,
         );
     }
+    if case == Some("crash-1000") {
+        out.insert(
+            "crash_1000".into(),
+            measure_crash_1000(store, scratch.path()).await?,
+        );
+    }
     require(
         !out.is_empty(),
-        "stage3-metrics --case must be one of f-page, cold-open, prop10k",
+        "stage3-metrics --case must be one of f-page, cold-open, prop10k, crash-1000",
     )?;
     Ok(Value::Object(out))
 }

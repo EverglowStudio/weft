@@ -54,6 +54,7 @@ pub(super) struct Options {
     build_report: Option<PathBuf>,
     transfer_report: Option<PathBuf>,
     transfer_report_sha256: Option<String>,
+    baseline_report: Option<PathBuf>,
 }
 
 impl Options {
@@ -106,6 +107,7 @@ impl Options {
             build_report: None,
             transfer_report: None,
             transfer_report_sha256: None,
+            baseline_report: None,
         };
         let mut seen = std::collections::BTreeSet::new();
         while let Some(flag) = args.next() {
@@ -140,6 +142,7 @@ impl Options {
                 "--build-report" => result.build_report = Some(value.into()),
                 "--transfer-report" => result.transfer_report = Some(value.into()),
                 "--transfer-report-sha256" => result.transfer_report_sha256 = Some(value),
+                "--baseline-report" => result.baseline_report = Some(value.into()),
                 _ => return Err(usage.into()),
             }
         }
@@ -175,6 +178,15 @@ impl Options {
                 _ => result.case.is_none(),
             },
             "--case is required for sample and optional only for stage3-metrics",
+        )?;
+        require(
+            result.baseline_report.is_none()
+                || (result.phase == "stage3-metrics"
+                    && result
+                        .baseline_report
+                        .as_ref()
+                        .is_some_and(|p| p.is_absolute())),
+            "--baseline-report must be an absolute path and requires stage3-metrics",
         )?;
         transfer::options(&result)?;
         if result.phase == "grow" {
@@ -226,6 +238,12 @@ pub async fn run() -> Result<()> {
         Some("million-successor" | "million-isolated")
     ) {
         return successor::run().await;
+    }
+    if std::env::args().nth(1).as_deref() == Some("replay-seed") {
+        return stage3_metrics::run_replay_seed().await;
+    }
+    if std::env::args().nth(1).as_deref() == Some("crash-worker") {
+        return stage3_metrics::run_crash_worker().await;
     }
     let Some(options) = Options::parse()? else {
         return Ok(());
