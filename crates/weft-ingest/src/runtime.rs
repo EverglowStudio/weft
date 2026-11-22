@@ -23,14 +23,20 @@ use weft_plugin_sdk::{CancellationToken, HOST_SLOTS, MAX_QUEUED, PLUGIN_SLOTS};
 use weft_storage::{
     Store,
     jobs::{
-        ClaimInspection, CompletedJobReceipt, JobClaim, JobError, JobKey, JobRecord, JobSnapshot,
-        JobState, JobStore, SubmitJob, validate_lease,
+        ClaimInspection, CompletedJobReceipt, JobClaim, JobError, JobKey, JobRecord, JobResult,
+        JobSnapshot, JobState, JobStore, SubmitJob, validate_lease,
     },
 };
 
 tokio::task_local! { static IN_COMPLETION_OBSERVER: (); }
 
 type Completion = Shared<BoxFuture<'static, Result<JobRecord>>>;
+type SubmissionRecords = Arc<[JobResult<JobRecord>]>;
+
+struct SubmissionBatch {
+    requests: Vec<SubmitJob>,
+    records: Shared<BoxFuture<'static, Result<SubmissionRecords>>>,
+}
 
 const PROCESSING_SLOTS: usize = 2;
 const PROCESSING_QUEUE: usize = 32;
@@ -138,6 +144,7 @@ struct Admission {
     plugin_slots: HashMap<String, Weak<Semaphore>>,
     active: HashMap<JobKey, Active>,
     submissions: Vec<Completion>,
+    pending_submissions: Option<SubmissionBatch>,
 }
 
 struct Active {
@@ -293,15 +300,20 @@ impl IngestRuntime {
             if admission.submissions.len() >= MAX_QUEUED {
                 return Err(Error::Capacity);
             }
-            let inner = self.inner.clone();
-            let task = tokio::spawn(async move {
-                let result = inner.jobs.submit(request).await.map_err(Error::from);
-                if let Err(error) = &result {
-                    inner.retain_failure(error.clone());
+            let batch = admission.pending_submissions.get_or_insert_with(|| {
+                let inner = self.inner.clone();
+                let task = tokio::spawn(async move { inner.submit_pending().await });
+                SubmissionBatch {
+                    requests: Vec::new(),
+                    records: async move { task.await? }.boxed().shared(),
                 }
-                result
             });
-            let done = async move { task.await? }.boxed().shared();
+            let index = batch.requests.len();
+            batch.requests.push(request);
+            let records = batch.records.clone();
+            let done = async move { Ok(records.await?[index].clone()?) }
+                .boxed()
+                .shared();
             admission.submissions.push(done.clone());
             done
         };
@@ -761,6 +773,27 @@ impl Drop for IngestRuntime {
 }
 
 impl Inner {
+    async fn submit_pending(&self) -> Result<SubmissionRecords> {
+        // Drain the requests already admitted together. No timer delays a lone submit.
+        let requests = self
+            .admission
+            .lock()
+            .expect("ingest admission")
+            .pending_submissions
+            .take()
+            .expect("registered submission batch")
+            .requests;
+        let result = self.jobs.submit_batch(&requests).await;
+        let error = match &result {
+            Ok(records) => records.iter().find_map(|record| record.as_ref().err()),
+            Err(error) => Some(error),
+        };
+        if let Some(error) = error {
+            self.retain_failure(error.clone().into());
+        }
+        Ok(result?.into())
+    }
+
     async fn completed(&self, result: Result<JobRecord>) -> Result<JobRecord> {
         // No admission, SQL, or failure lock is held across this external callback.
         let notification = match &self.completion {

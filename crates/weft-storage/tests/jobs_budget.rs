@@ -118,6 +118,58 @@ fn job_budget_validates_admission_limits() {
 }
 
 #[tokio::test]
+async fn batch_admission_isolates_a_late_scope_conflict_and_preserves_replay() {
+    let directory = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", directory.path().join("jobs.db").display());
+    let store = Store::open(&url).await.unwrap();
+    let jobs = JobStore::with_budget(&store, JobBudget::new(2).unwrap());
+    let first = request(&store).await;
+    let mut conflict = next(&first, "conflict");
+    conflict.plugin_id = "different-provider".into();
+    let second = next(&first, "second");
+    let full = next(&first, "full");
+    let records = jobs
+        .submit_batch(&[
+            first.clone(),
+            conflict.clone(),
+            second.clone(),
+            first.clone(),
+            full.clone(),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(records.len(), 5);
+    assert_eq!(records[0].as_ref().unwrap().key(), &first.key);
+    assert!(matches!(records[1], Err(JobError::Conflict)));
+    assert_eq!(records[2].as_ref().unwrap().key(), &second.key);
+    assert_eq!(records[3].as_ref().unwrap(), records[0].as_ref().unwrap());
+    assert!(matches!(records[4], Err(JobError::Capacity)));
+    assert_eq!(accepted(store.connection()).await, 2);
+    assert!(matches!(
+        jobs.query(&conflict.key).await,
+        Err(JobError::NotFound)
+    ));
+    assert!(matches!(
+        jobs.query(&full.key).await,
+        Err(JobError::NotFound)
+    ));
+    drop(jobs);
+    store.close().await.unwrap();
+    let reopened = Store::open_existing(&url).await.unwrap();
+    let jobs = JobStore::new(&reopened);
+    assert_eq!(
+        &jobs.query(&first.key).await.unwrap(),
+        records[0].as_ref().unwrap()
+    );
+    assert_eq!(
+        &jobs.query(&second.key).await.unwrap(),
+        records[2].as_ref().unwrap()
+    );
+    drop(jobs);
+    reopened.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn smaller_budgets_replay_completed_jobs_without_releasing_capacity() {
     let directory = tempfile::tempdir().unwrap();
     let url = format!("sqlite:{}", directory.path().join("jobs.db").display());

@@ -951,6 +951,41 @@ async fn dropped_submit_observer_keeps_close_waiting_for_occupied_connection() {
     h.close(false).await;
 }
 
+#[tokio::test]
+async fn close_joins_each_admitted_command_when_a_batch_contains_a_conflict() {
+    use weft_storage::jobs::JobError;
+    let h = Harness::open("normal", WAIT, SIZE).await;
+    let first = h.request("a").await;
+    let second = h.request("b").await;
+    let mut conflict = first.clone();
+    conflict.key.command_id = uuid::Uuid::new_v4().to_string();
+    conflict.plugin_id = "conflicting-provider".into();
+    let held = h.runtime.jobs().begin().await.unwrap();
+    let mut a = Box::pin(h.runtime.submit(first.clone()));
+    let mut bad = Box::pin(h.runtime.submit(conflict.clone()));
+    let mut b = Box::pin(h.runtime.submit(second.clone()));
+    assert!(futures::poll!(a.as_mut()).is_pending());
+    assert!(futures::poll!(bad.as_mut()).is_pending());
+    assert!(futures::poll!(b.as_mut()).is_pending());
+    drop((a, bad));
+    let mut close = Box::pin(h.runtime.close());
+    assert!(futures::poll!(close.as_mut()).is_pending());
+    held.rollback().await.unwrap();
+    assert_eq!(b.await.unwrap().key(), &second.key);
+    assert!(matches!(
+        close.await,
+        Err(weft_ingest::Error::Job(JobError::Conflict))
+    ));
+    let jobs = h.runtime.jobs();
+    assert_eq!(jobs.query(&first.key).await.unwrap().key(), &first.key);
+    assert!(matches!(
+        jobs.query(&conflict.key).await,
+        Err(JobError::NotFound)
+    ));
+    assert!(!h.marker.exists());
+    h.close(true).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropped_submit_failure_survives_external_writer_lock_and_repeated_close() {
     use weft_storage::sea_orm::{

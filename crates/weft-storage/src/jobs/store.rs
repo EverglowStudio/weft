@@ -152,6 +152,53 @@ impl JobStore {
         finish(tx, result).await
     }
 
+    /// Commit concurrently admitted commands together. An individual conflict or capacity
+    /// error rolls back just that command, including its quota reservation and scope.
+    /// The outer result reports transaction failures. Receipts retain the request order.
+    pub async fn submit_batch(
+        &self,
+        requests: &[SubmitJob],
+    ) -> JobResult<Vec<JobResult<JobRecord>>> {
+        if requests.is_empty() || requests.len() > MAX_PAGE as usize {
+            return Err(JobError::Invalid("invalid submission batch size"));
+        }
+        let tx = self.begin_reference_write().await?;
+        let budget = self.job_budget();
+        if let [request] = requests {
+            let result = Self::submit_in_transaction(&tx, request, budget).await;
+            return Ok(vec![finish(tx, result).await]);
+        }
+        let result = async {
+            let mut outcomes = Vec::with_capacity(requests.len());
+            for request in requests {
+                let savepoint = tx.begin().await?;
+                let result = Self::submit_in_transaction(&savepoint, request, budget).await;
+                match &result {
+                    Ok(_) => savepoint.commit().await?,
+                    Err(command) => {
+                        savepoint
+                            .rollback()
+                            .await
+                            .map_err(|rollback| JobError::Cleanup {
+                                primary: Arc::new(command.clone()),
+                                cleanup: Arc::new(rollback.into()),
+                            })?
+                    }
+                }
+                outcomes.push(result);
+            }
+            Ok(outcomes)
+        }
+        .await;
+        if let Ok(outcomes) = &result
+            && outcomes.iter().all(Result::is_err)
+        {
+            tx.rollback().await?;
+            return result;
+        }
+        finish(tx, result).await
+    }
+
     /// Admit one job in the same transaction as its product launch intent.
     /// The transaction owner acquires the file lifecycle fence before its other locks.
     pub async fn submit_in_transaction(
