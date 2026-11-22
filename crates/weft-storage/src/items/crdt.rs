@@ -7,7 +7,7 @@ use loro::{
     VersionVector, event::Diff,
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
 };
 
@@ -204,18 +204,47 @@ pub(super) fn metadata(bytes: &[u8]) -> ItemResult<()> {
     Ok(())
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct EntityDiff {
+    pub full: bool,
+    pub types_changed: bool,
+    pub properties: BTreeSet<String>,
+}
+
 #[derive(Default)]
 struct Dirty {
-    ids: BTreeSet<uuid::Uuid>,
+    entities: BTreeMap<uuid::Uuid, EntityDiff>,
     invalid: bool,
 }
 impl Dirty {
-    fn mark(&mut self, key: &str) {
+    fn entry(&mut self, key: &str) -> Option<&mut EntityDiff> {
         match decode_entity_key(key) {
-            Ok(id) => {
-                self.ids.insert(id);
+            Ok(id) => Some(self.entities.entry(id).or_default()),
+            Err(_) => {
+                self.invalid = true;
+                None
             }
-            Err(_) => self.invalid = true,
+        }
+    }
+    fn mark_full(&mut self, key: &str) {
+        if let Some(diff) = self.entry(key) {
+            diff.full = true;
+            diff.properties.clear();
+        }
+    }
+    fn mark_core(&mut self, key: &str) {
+        let _ = self.entry(key);
+    }
+    fn mark_types(&mut self, key: &str) {
+        if let Some(diff) = self.entry(key) {
+            diff.types_changed = true;
+        }
+    }
+    fn mark_property(&mut self, key: &str, property: &str) {
+        if let Some(diff) = self.entry(key)
+            && !diff.full
+        {
+            diff.properties.insert(property.to_owned());
         }
     }
 }
@@ -239,12 +268,35 @@ impl Watch {
                     [(id, _)] if id == &root => match entry.diff {
                         Diff::Map(change) => {
                             for key in change.updated.keys() {
-                                dirty.mark(key);
+                                dirty.mark_full(key);
                             }
                         }
                         _ => dirty.invalid = true,
                     },
-                    [(id, _), (_, Index::Key(key)), ..] if id == &root => dirty.mark(key),
+                    [(id, _), (_, Index::Key(key))] if id == &root => match entry.diff {
+                        Diff::Map(change) => {
+                            for field in change.updated.keys() {
+                                if let Some(prop) = field.strip_prefix(PROPERTY_PREFIX) {
+                                    dirty.mark_property(key, prop);
+                                } else if field.starts_with(TYPE_PREFIX) {
+                                    dirty.mark_types(key);
+                                } else {
+                                    dirty.mark_core(key);
+                                }
+                            }
+                        }
+                        _ => dirty.mark_full(key),
+                    },
+                    [(id, _), (_, Index::Key(key)), (_, Index::Key(field)), ..] if id == &root => {
+                        if let Some(prop) = field.strip_prefix(PROPERTY_PREFIX) {
+                            dirty.mark_property(key, prop);
+                        } else if field.as_str() == DELETES {
+                            dirty.mark_core(key);
+                        } else {
+                            dirty.mark_full(key);
+                        }
+                    }
+                    [(id, _), (_, Index::Key(key)), ..] if id == &root => dirty.mark_full(key),
                     _ => dirty.invalid = true,
                 }
             }
@@ -254,12 +306,12 @@ impl Watch {
             _subscription: subscription,
         }
     }
-    pub fn take(&self) -> ItemResult<BTreeSet<uuid::Uuid>> {
+    pub fn take(&self) -> ItemResult<BTreeMap<uuid::Uuid, EntityDiff>> {
         let dirty = std::mem::take(&mut *self.dirty.lock().map_err(|_| ItemError::Crdt)?);
         if dirty.invalid {
             return Err(ItemError::Schema);
         }
-        Ok(dirty.ids)
+        Ok(dirty.entities)
     }
 }
 

@@ -1,5 +1,10 @@
-use super::{cache::ItemCache, crdt::Watch, *};
+use super::{
+    cache::ItemCache,
+    crdt::{EntityDiff, Watch},
+    *,
+};
 use loro::{ContainerTrait, LoroDoc};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[test]
 fn entry_watch_round_trips_uuid_bytes_and_rejects_noncanonical_keys() {
@@ -11,7 +16,17 @@ fn entry_watch_round_trips_uuid_bytes_and_rejects_noncanonical_keys() {
     crdt::create_entity(&root, id).unwrap();
     doc.commit();
     assert_eq!(crdt::entity_key(id), "_____________________w");
-    assert_eq!(watch.take().unwrap(), [id].into_iter().collect());
+    assert_eq!(
+        watch.take().unwrap(),
+        BTreeMap::from([(
+            id,
+            EntityDiff {
+                full: true,
+                types_changed: false,
+                properties: BTreeSet::new(),
+            },
+        )])
+    );
     // The last four bits in unpadded base64 must be zero for a 16-byte UUID.
     root.insert("_____________________x", true).unwrap();
     doc.commit();
@@ -43,14 +58,30 @@ fn nested_property_events_mark_only_the_owning_item() {
         let watch = Watch::new(&doc, kind);
         nested.insert("source", "text").unwrap();
         doc.commit();
-        assert_eq!(watch.take().unwrap(), [id].into_iter().collect());
+        assert_eq!(
+            watch.take().unwrap(),
+            BTreeMap::from([(
+                id,
+                EntityDiff {
+                    full: false,
+                    types_changed: false,
+                    properties: BTreeSet::from(["nested".to_owned()]),
+                },
+            )])
+        );
         crdt::delete(&entity).unwrap();
         doc.commit();
-        assert_eq!(watch.take().unwrap(), [id].into_iter().collect());
+        assert_eq!(
+            watch.take().unwrap(),
+            BTreeMap::from([(id, EntityDiff::default())])
+        );
         assert!(!crdt::alive(&entity).unwrap());
         crdt::restore(&entity).unwrap();
         doc.commit();
-        assert_eq!(watch.take().unwrap(), [id].into_iter().collect());
+        assert_eq!(
+            watch.take().unwrap(),
+            BTreeMap::from([(id, EntityDiff::default())])
+        );
         assert!(crdt::alive(&entity).unwrap());
     }
 }

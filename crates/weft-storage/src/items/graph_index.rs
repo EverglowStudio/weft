@@ -368,18 +368,246 @@ impl<'a> Batch<'a> {
     }
 
     async fn delete_owner(&self, table: QueryTable, owner: OwnerKey) -> ItemResult<()> {
-        let owner = Cond::all()
+        self.delete_matching(table, owner, None).await
+    }
+
+    async fn delete_matching(
+        &self,
+        table: QueryTable,
+        owner: OwnerKey,
+        extra: Option<Cond>,
+    ) -> ItemResult<()> {
+        let mut filter = Cond::all()
             .add(Expr::col(Alias::new("owner_kind")).eq(owner.kind().as_i64()))
             .add(Expr::col(Alias::new("owner_key")).eq(owner.key()));
+        if let Some(extra) = extra {
+            filter = filter.add(extra);
+        }
         if self.has_retainers {
-            retained_inputs::capture(self.tx, self.key, table, owner.clone(), self.next).await?;
+            retained_inputs::capture(self.tx, self.key, table, filter.clone(), self.next).await?;
         }
         let delete = Query::delete()
             .from_table(Alias::new(table.name()))
             .and_where(Expr::col(Alias::new("space_id")).eq(self.space_id))
-            .cond_where(owner)
+            .cond_where(filter)
             .to_owned();
         timed!(IndexDelete, db!(self.tx.execute(&delete)))?;
+        Ok(())
+    }
+
+    /// Field-level partial projection driven by Loro `MapDiff` (`EntityDiff`).
+    /// Touches only changed types and changed top-level property/index entries.
+    pub(super) async fn project_partial(
+        &mut self,
+        owner: OwnerKey,
+        diff: &crdt::EntityDiff,
+        old_types_json: &str,
+        new_types: &[String],
+        old_properties_json: &str,
+        new_properties: &ItemProperties,
+    ) -> ItemResult<()> {
+        if diff.full {
+            return self.project(owner, true, new_types, new_properties).await;
+        }
+        if !diff.types_changed && diff.properties.is_empty() {
+            return Ok(());
+        }
+        let _timer = Timer::start(Phase::IndexMaintenance);
+        if owner.key() <= 0 {
+            return Err(ItemError::Schema);
+        }
+        if diff.types_changed {
+            let old_types: Vec<String> =
+                serde_json::from_str(old_types_json).map_err(|_| ItemError::Schema)?;
+            let old_set: BTreeSet<String> = old_types.into_iter().collect();
+            let new_set: BTreeSet<String> = crdt::canonical_types(new_types)?.into_iter().collect();
+            let mut removed_ids = Vec::new();
+            for name in old_set.difference(&new_set) {
+                removed_ids.push(self.name_id(name).await?);
+            }
+            for chunk in removed_ids.chunks(INSERT_ROWS) {
+                self.delete_matching(
+                    QueryTable::Type,
+                    owner,
+                    Some(Cond::all().add(Expr::col(Alias::new("type_id")).is_in(chunk.to_vec()))),
+                )
+                .await?;
+            }
+            for name in new_set.difference(&old_set) {
+                let type_id = self.name_id(name).await?;
+                self.types.push([
+                    self.space_id.into(),
+                    owner.kind().as_i64().into(),
+                    owner.key().into(),
+                    type_id.into(),
+                    self.next.into(),
+                ]);
+                if self.types.len() == INSERT_ROWS {
+                    self.flush_types().await?;
+                }
+            }
+        }
+        if diff.properties.is_empty() {
+            return Ok(());
+        }
+        let old_properties: ItemProperties =
+            serde_json::from_str(old_properties_json).map_err(|_| ItemError::Schema)?;
+        let mut removed_presence = Vec::new();
+        let mut added_presence = Vec::new();
+        let mut removed_refs: Vec<(i64, Vec<Vec<u8>>)> = Vec::new();
+        let mut added_refs: Vec<(i64, Vec<u8>)> = Vec::new();
+        let mut removed_time_paths = Vec::new();
+        let mut added_times: Vec<(i64, i64)> = Vec::new();
+        let mut removed_entry_ids: Vec<Vec<u8>> = Vec::new();
+        let mut added_prop_rows: Vec<(String, String, String)> = Vec::new();
+
+        for prop_name in &diff.properties {
+            let old_val = old_properties.get(prop_name);
+            let new_val = new_properties.get(prop_name);
+            if old_val == new_val {
+                continue;
+            }
+            let prop_id = self.name_id(prop_name).await?;
+            match (old_val.is_some(), new_val.is_some()) {
+                (true, false) => removed_presence.push(prop_id),
+                (false, true) => added_presence.push(prop_id),
+                _ => {}
+            }
+            let old_refs = old_val.map(auxiliary::references).unwrap_or_default();
+            let new_refs = new_val.map(auxiliary::references).unwrap_or_default();
+            if old_refs != new_refs {
+                let mut del_targets = Vec::new();
+                for target in old_refs.difference(&new_refs) {
+                    del_targets.push(physical_keys::uuid_bytes(target)?);
+                }
+                if !del_targets.is_empty() {
+                    removed_refs.push((prop_id, del_targets));
+                }
+                for target in new_refs.difference(&old_refs) {
+                    added_refs.push((prop_id, physical_keys::uuid_bytes(target)?));
+                }
+            }
+            if self.indexed.contains(prop_name) {
+                let mut old_rows = BTreeSet::new();
+                let mut old_times = BTreeMap::new();
+                if let Some(value) = old_val {
+                    collect(
+                        &mut vec![prop_name.clone()],
+                        value,
+                        &mut old_rows,
+                        &mut old_times,
+                    )?;
+                }
+                let mut new_rows = BTreeSet::new();
+                let mut new_times = BTreeMap::new();
+                if let Some(value) = new_val {
+                    collect(
+                        &mut vec![prop_name.clone()],
+                        value,
+                        &mut new_rows,
+                        &mut new_times,
+                    )?;
+                }
+                for (path, old_t) in &old_times {
+                    if new_times.get(path) != Some(old_t) {
+                        let segments: Vec<String> =
+                            serde_json::from_str(path).map_err(|_| ItemError::Schema)?;
+                        removed_time_paths.push(self.dictionary.path_id(&segments).await?);
+                    }
+                }
+                for (path, new_t) in &new_times {
+                    if old_times.get(path) != Some(new_t) {
+                        let segments: Vec<String> =
+                            serde_json::from_str(path).map_err(|_| ItemError::Schema)?;
+                        added_times.push((self.dictionary.path_id(&segments).await?, *new_t));
+                    }
+                }
+                for (path, kind, value) in old_rows.difference(&new_rows) {
+                    let entry =
+                        serde_json::to_vec(&(path, kind, value)).map_err(|_| ItemError::Schema)?;
+                    removed_entry_ids.push(value_hash_bytes(&entry));
+                }
+                for row in new_rows.difference(&old_rows) {
+                    added_prop_rows.push(row.clone());
+                }
+            }
+        }
+
+        for chunk in removed_presence.chunks(INSERT_ROWS) {
+            self.delete_matching(
+                QueryTable::Presence,
+                owner,
+                Some(Cond::all().add(Expr::col(Alias::new("property_id")).is_in(chunk.to_vec()))),
+            )
+            .await?;
+        }
+        for prop_id in added_presence {
+            self.auxiliary
+                .push_presence(self.tx, self.space_id, owner, prop_id)
+                .await?;
+        }
+        for (prop_id, targets) in removed_refs {
+            for chunk in targets.chunks(INSERT_ROWS) {
+                self.delete_matching(
+                    QueryTable::Reference,
+                    owner,
+                    Some(
+                        Cond::all()
+                            .add(Expr::col(Alias::new("property_id")).eq(prop_id))
+                            .add(Expr::col(Alias::new("target_id")).is_in(chunk.to_vec())),
+                    ),
+                )
+                .await?;
+            }
+        }
+        for (prop_id, target_id) in added_refs {
+            self.auxiliary
+                .push_reference(self.tx, self.space_id, owner, prop_id, target_id)
+                .await?;
+        }
+        for chunk in removed_time_paths.chunks(INSERT_ROWS) {
+            self.delete_matching(
+                QueryTable::Time,
+                owner,
+                Some(Cond::all().add(Expr::col(Alias::new("path_id")).is_in(chunk.to_vec()))),
+            )
+            .await?;
+        }
+        for (path_id, time_key) in added_times {
+            self.auxiliary
+                .push_time(self.tx, self.space_id, owner, path_id, time_key)
+                .await?;
+        }
+        for chunk in removed_entry_ids.chunks(INSERT_ROWS) {
+            self.delete_matching(
+                QueryTable::Property,
+                owner,
+                Some(Cond::all().add(Expr::col(Alias::new("entry_id")).is_in(chunk.to_vec()))),
+            )
+            .await?;
+        }
+        for (path, kind, value) in added_prop_rows {
+            let entry =
+                serde_json::to_vec(&(&path, &kind, &value)).map_err(|_| ItemError::Schema)?;
+            let segments: Vec<String> =
+                serde_json::from_str(&path).map_err(|_| ItemError::Schema)?;
+            let path_id = self.dictionary.path_id(&segments).await?;
+            self.properties.push([
+                self.space_id.into(),
+                owner.kind().as_i64().into(),
+                owner.key().into(),
+                value_hash_bytes(&entry).into(),
+                path_id.into(),
+                kind.into(),
+                key_prefix(&value).into(),
+                value_hash(&value).into(),
+                value.as_bytes().into(),
+                self.next.into(),
+            ]);
+            if self.properties.len() == INSERT_ROWS {
+                self.flush_properties().await?;
+            }
+        }
         Ok(())
     }
 

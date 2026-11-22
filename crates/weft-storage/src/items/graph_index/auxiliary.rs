@@ -281,6 +281,70 @@ impl Batch {
         Ok(())
     }
 
+    pub(super) async fn push_presence(
+        &mut self,
+        tx: &DatabaseTransaction,
+        space_id: i64,
+        owner: OwnerKey,
+        property_id: i64,
+    ) -> ItemResult<()> {
+        self.presence.push([
+            space_id.into(),
+            owner.kind().as_i64().into(),
+            owner.key().into(),
+            property_id.into(),
+            self.next.into(),
+        ]);
+        if self.presence.len() == INSERT_ROWS {
+            self.flush_presence(tx).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn push_reference(
+        &mut self,
+        tx: &DatabaseTransaction,
+        space_id: i64,
+        owner: OwnerKey,
+        property_id: i64,
+        target_id: Vec<u8>,
+    ) -> ItemResult<()> {
+        self.references.push([
+            space_id.into(),
+            owner.kind().as_i64().into(),
+            owner.key().into(),
+            property_id.into(),
+            target_id.into(),
+            self.next.into(),
+        ]);
+        if self.references.len() == INSERT_ROWS {
+            self.flush_references(tx).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn push_time(
+        &mut self,
+        tx: &DatabaseTransaction,
+        space_id: i64,
+        owner: OwnerKey,
+        path_id: i64,
+        time_key: i64,
+    ) -> ItemResult<()> {
+        self.times.push([
+            space_id.into(),
+            owner.kind().as_i64().into(),
+            owner.key().into(),
+            path_id.into(),
+            time_key.into(),
+            self.next.into(),
+        ]);
+        if self.times.len() == INSERT_ROWS {
+            self.flush_times(tx).await?;
+        }
+        Ok(())
+    }
+
     async fn flush_presence(&mut self, tx: &DatabaseTransaction) -> ItemResult<()> {
         insert(tx, "weft_item_presence", PRESENCE, &mut self.presence).await
     }

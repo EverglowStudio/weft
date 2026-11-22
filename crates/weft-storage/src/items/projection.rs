@@ -14,7 +14,7 @@ use sea_orm::{
     QueryFilter, QuerySelect, Set,
     sea_query::{Alias, Cond, Expr, ExprTrait, Func, OnConflict, Query},
 };
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 mod rebuild_reads;
 use rebuild_reads::{EdgeOwner, READ_ROWS, RebuildReadChunk};
@@ -103,6 +103,7 @@ pub(super) struct ProjectionContext {
     has_retainers: bool,
     known_present_items: HashSet<uuid::Uuid>,
     local_item_alive: HashMap<uuid::Uuid, Option<bool>>,
+    local_item_meta: HashMap<uuid::Uuid, Option<(String, String)>>,
     local_unprojected_items: HashSet<uuid::Uuid>,
     local_unprojected_edges: HashSet<uuid::Uuid>,
     next_item_local_id: Option<i64>,
@@ -110,16 +111,14 @@ pub(super) struct ProjectionContext {
 }
 
 impl ProjectionContext {
-    pub(super) async fn new(
-        tx: &DatabaseTransaction,
-        key: &ItemSpaceKey,
-    ) -> ItemResult<Self> {
+    pub(super) async fn new(tx: &DatabaseTransaction, key: &ItemSpaceKey) -> ItemResult<Self> {
         let has_retainers = retained_inputs::has_active_retainers(tx, key).await?;
         Ok(Self {
             space_id: None,
             has_retainers,
             known_present_items: HashSet::new(),
             local_item_alive: HashMap::new(),
+            local_item_meta: HashMap::new(),
             local_unprojected_items: HashSet::new(),
             local_unprojected_edges: HashSet::new(),
             next_item_local_id: None,
@@ -199,8 +198,7 @@ impl ProjectionContext {
                 db!(item::Entity::find()
                     .filter(item::Column::SpaceId.eq(space_id))
                     .filter(
-                        item::Column::ItemId
-                            .is_in(chunk.iter().map(|id| id.as_bytes().to_vec()))
+                        item::Column::ItemId.is_in(chunk.iter().map(|id| id.as_bytes().to_vec()))
                     )
                     .select_only()
                     .column(item::Column::ItemId)
@@ -233,6 +231,72 @@ impl ProjectionContext {
         }
     }
 
+    pub(super) async fn prefetch_local_item_meta(
+        &mut self,
+        tx: &DatabaseTransaction,
+        key: &ItemSpaceKey,
+        ids: &[uuid::Uuid],
+    ) -> ItemResult<()> {
+        let mut missing: Vec<uuid::Uuid> = Vec::new();
+        let mut seen = HashSet::new();
+        for &id in ids {
+            if !self.local_item_meta.contains_key(&id) && seen.insert(id) {
+                missing.push(id);
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let Some(space_id) = self.find_space(tx, key).await? else {
+            for id in missing {
+                self.local_item_meta.insert(id, None);
+            }
+            return Ok(());
+        };
+        for chunk in missing.chunks(BATCH_IN_LIMIT) {
+            for &id in chunk {
+                self.local_item_meta.insert(id, None);
+            }
+            let rows = timed!(
+                OwnerRead,
+                db!(item::Entity::find()
+                    .filter(item::Column::SpaceId.eq(space_id))
+                    .filter(
+                        item::Column::ItemId.is_in(chunk.iter().map(|id| id.as_bytes().to_vec()))
+                    )
+                    .select_only()
+                    .column(item::Column::ItemId)
+                    .column(item::Column::DocId)
+                    .column(item::Column::Kind)
+                    .into_tuple::<(Vec<u8>, String, String)>()
+                    .all(tx))
+            )?;
+            for (bytes, doc_id, kind) in rows {
+                let id = uuid::Uuid::from_slice(&bytes).map_err(|_| ItemError::Schema)?;
+                self.known_present_items.insert(id);
+                self.local_item_meta.insert(id, Some((doc_id, kind)));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn require_local_item_meta(
+        &mut self,
+        tx: &DatabaseTransaction,
+        key: &ItemSpaceKey,
+        id: &str,
+    ) -> ItemResult<(String, String)> {
+        let uuid = crdt::node_id(id)?;
+        if !self.local_item_meta.contains_key(&uuid) {
+            self.prefetch_local_item_meta(tx, key, &[uuid]).await?;
+        }
+        self.local_item_meta
+            .get(&uuid)
+            .cloned()
+            .flatten()
+            .ok_or(ItemError::NotFound)
+    }
+
     async fn prefetch_present_endpoints(
         &mut self,
         tx: &DatabaseTransaction,
@@ -255,8 +319,7 @@ impl ProjectionContext {
                 db!(item::Entity::find()
                     .filter(item::Column::SpaceId.eq(space_id))
                     .filter(
-                        item::Column::ItemId
-                            .is_in(chunk.iter().map(|id| id.as_bytes().to_vec()))
+                        item::Column::ItemId.is_in(chunk.iter().map(|id| id.as_bytes().to_vec()))
                     )
                     .select_only()
                     .column(item::Column::ItemId)
@@ -434,7 +497,12 @@ async fn flush_new_items(
     let mut file_items: HashMap<&str, &ItemFile> = HashMap::new();
     for (item, local_id) in batch.iter().zip(local_ids) {
         indexes
-            .project(OwnerKey::Item(local_id), false, &item.types, &item.properties)
+            .project(
+                OwnerKey::Item(local_id),
+                false,
+                &item.types,
+                &item.properties,
+            )
             .await?;
         if let Some(ref file) = item.file {
             file_items.insert(item.public_id.as_str(), file);
@@ -444,10 +512,7 @@ async fn flush_new_items(
         let locals = db!(local_file::Entity::find()
             .filter(local_file::Column::AppId.eq(&key.app_id))
             .filter(local_file::Column::WorkspaceId.eq(&key.workspace_id))
-            .filter(
-                local_file::Column::ItemId
-                    .is_in(file_items.keys().map(|id| (*id).to_owned()))
-            )
+            .filter(local_file::Column::ItemId.is_in(file_items.keys().map(|id| (*id).to_owned())))
             .all(tx))?;
         for local in locals {
             if let Some(file) = file_items.get(local.item_id.as_str())
@@ -550,7 +615,12 @@ async fn flush_new_edges(
     };
     for (edge, local_id) in batch.iter().zip(local_ids) {
         indexes
-            .project(OwnerKey::Edge(local_id), false, &edge.types, &edge.properties)
+            .project(
+                OwnerKey::Edge(local_id),
+                false,
+                &edge.types,
+                &edge.properties,
+            )
             .await?;
     }
     Ok(())
@@ -570,10 +640,7 @@ async fn batch_load_items(
             OwnerRead,
             db!(item::Entity::find()
                 .filter(item::Column::SpaceId.eq(space_id))
-                .filter(
-                    item::Column::ItemId
-                        .is_in(chunk.iter().map(|id| id.as_bytes().to_vec()))
-                )
+                .filter(item::Column::ItemId.is_in(chunk.iter().map(|id| id.as_bytes().to_vec())))
                 .all(tx))
         )?;
         for row in rows {
@@ -592,7 +659,7 @@ async fn batch_load_edges(
     tx: &DatabaseTransaction,
     space_id: i64,
     ids: &[uuid::Uuid],
-) -> ItemResult<HashMap<[u8; 16], EdgeOwner>> {
+) -> ItemResult<HashMap<[u8; 16], edge::Model>> {
     let mut out = HashMap::new();
     if ids.is_empty() {
         return Ok(out);
@@ -602,21 +669,7 @@ async fn batch_load_edges(
             OwnerRead,
             db!(edge::Entity::find()
                 .filter(edge::Column::SpaceId.eq(space_id))
-                .filter(
-                    edge::Column::EdgeId
-                        .is_in(chunk.iter().map(|id| id.as_bytes().to_vec()))
-                )
-                .select_only()
-                .column(edge::Column::LocalId)
-                .column(edge::Column::EdgeId)
-                .column(edge::Column::DocId)
-                .column(edge::Column::CreatedBy)
-                .column(edge::Column::RelationId)
-                .column(edge::Column::ChildId)
-                .column(edge::Column::ParentId)
-                .column(edge::Column::Alive)
-                .column(edge::Column::ProjectedBytes)
-                .into_model::<EdgeOwner>()
+                .filter(edge::Column::EdgeId.is_in(chunk.iter().map(|id| id.as_bytes().to_vec())))
                 .all(tx))
         )?;
         for row in rows {
@@ -731,8 +784,11 @@ pub(super) async fn project_candidates(
     ctx: &mut ProjectionContext,
 ) -> ItemResult<()> {
     {
-        let mut items: Vec<(&mut Candidate, BTreeSet<uuid::Uuid>)> = Vec::new();
-        for candidate in candidates.values_mut().filter(|c| c.kind == ItemShardKind::Items) {
+        let mut items: Vec<(&mut Candidate, BTreeMap<uuid::Uuid, crdt::EntityDiff>)> = Vec::new();
+        for candidate in candidates
+            .values_mut()
+            .filter(|c| c.kind == ItemShardKind::Items)
+        {
             candidate.doc.try_commit().map_err(crdt::loro_error)?;
             candidate.validate_header()?;
             let dirty = candidate.watch.take()?;
@@ -745,7 +801,7 @@ pub(super) async fn project_candidates(
         }
     }
     {
-        let mut entries: Vec<(&mut Candidate, BTreeSet<uuid::Uuid>)> = Vec::new();
+        let mut entries: Vec<(&mut Candidate, BTreeMap<uuid::Uuid, crdt::EntityDiff>)> = Vec::new();
         for candidate in candidates
             .values_mut()
             .filter(|c| c.kind == ItemShardKind::Entries)
@@ -768,7 +824,7 @@ async fn project_items_batch(
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,
     row: &mut space::Model,
-    batch_candidates: &mut [(&mut Candidate, BTreeSet<uuid::Uuid>)],
+    batch_candidates: &mut [(&mut Candidate, BTreeMap<uuid::Uuid, crdt::EntityDiff>)],
     next: i64,
     ctx: &mut ProjectionContext,
 ) -> ItemResult<()> {
@@ -778,7 +834,7 @@ async fn project_items_batch(
     let mut to_load = Vec::new();
     let mut seen_load = HashSet::new();
     for (_, dirty) in batch_candidates.iter() {
-        for &id in dirty {
+        for &id in dirty.keys() {
             if !ctx.local_unprojected_items.contains(&id) && seen_load.insert(id) {
                 to_load.push(id);
             }
@@ -791,7 +847,7 @@ async fn project_items_batch(
     for (candidate, dirty) in batch_candidates.iter_mut() {
         let root = candidate.root();
         let owner = super::cache::writer(candidate.owner, &candidate.id);
-        for &id in dirty.iter() {
+        for (&id, diff) in dirty.iter() {
             let _timer = Timer::start(Phase::OwnerProjection);
             let meta = crdt::entity(&root, id)?;
             let (value, batch) = crdt::read_item(&meta, id)?;
@@ -822,8 +878,8 @@ async fn project_items_batch(
                 candidate.records += 1;
                 row.item_records += 1;
             }
-            row.item_count += i64::from(value.summary.alive)
-                - i64::from(old.as_ref().is_some_and(|v| v.alive));
+            row.item_count +=
+                i64::from(value.summary.alive) - i64::from(old.as_ref().is_some_and(|v| v.alive));
             super::graph_schema::project_item(
                 tx,
                 key,
@@ -843,7 +899,8 @@ async fn project_items_batch(
                 + types_json.len()
                 + value.summary.title.len()
                 + 256
-                + file.map_or(0, |f| f.media_type.len() + f.hash.len())) as i64;
+                + file.map_or(0, |f| f.media_type.len() + f.hash.len()))
+                as i64;
             row.projection_bytes += size - old.as_ref().map_or(0, |v| v.projected_bytes);
             ctx.known_present_items.insert(id);
             if let Some(old_row) = old {
@@ -868,14 +925,8 @@ async fn project_items_batch(
                         (Alias::new("types"), types_json.into()),
                         (Alias::new("properties"), properties_json.into()),
                         (Alias::new("alive"), value.summary.alive.into()),
-                        (
-                            Alias::new("file_hash"),
-                            file.map(|f| f.hash.clone()).into(),
-                        ),
-                        (
-                            Alias::new("file_size"),
-                            file.map(|f| f.size as i64).into(),
-                        ),
+                        (Alias::new("file_hash"), file.map(|f| f.hash.clone()).into()),
+                        (Alias::new("file_size"), file.map(|f| f.size as i64).into()),
                         (
                             Alias::new("media_type"),
                             file.map(|f| f.media_type.clone()).into(),
@@ -890,10 +941,12 @@ async fn project_items_batch(
                     return Err(ItemError::Schema);
                 }
                 indexes
-                    .project(
+                    .project_partial(
                         OwnerKey::Item(old_row.local_id),
-                        true,
+                        diff,
+                        &old_row.types,
                         &value.summary.types,
+                        &old_row.properties,
                         &value.properties,
                     )
                     .await?;
@@ -950,7 +1003,7 @@ async fn project_entries_batch(
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,
     row: &mut space::Model,
-    batch_candidates: &mut [(&mut Candidate, BTreeSet<uuid::Uuid>)],
+    batch_candidates: &mut [(&mut Candidate, BTreeMap<uuid::Uuid, crdt::EntityDiff>)],
     next: i64,
     ctx: &mut ProjectionContext,
 ) -> ItemResult<()> {
@@ -962,7 +1015,7 @@ async fn project_entries_batch(
     let mut candidate_endpoints = Vec::new();
     for (candidate, dirty) in batch_candidates.iter() {
         let root = candidate.root();
-        for &id in dirty {
+        for &id in dirty.keys() {
             if !ctx.local_unprojected_edges.contains(&id) && seen_load.insert(id) {
                 to_load.push(id);
             }
@@ -990,7 +1043,7 @@ async fn project_entries_batch(
     for (candidate, dirty) in batch_candidates.iter_mut() {
         let root = candidate.root();
         let owner = super::cache::writer(candidate.owner, &candidate.id);
-        for &id in dirty.iter() {
+        for (&id, diff) in dirty.iter() {
             let _timer = Timer::start(Phase::OwnerProjection);
             let public_id = id.to_string();
             let meta = crdt::entity(&root, id)?;
@@ -1098,10 +1151,12 @@ async fn project_entries_batch(
                     return Err(ItemError::Schema);
                 }
                 indexes
-                    .project(
+                    .project_partial(
                         OwnerKey::Edge(old_row.local_id),
-                        true,
+                        diff,
+                        &old_row.types,
                         &types,
+                        &old_row.properties,
                         &property_values,
                     )
                     .await?;
@@ -1179,7 +1234,7 @@ async fn project_inner(
     };
     match candidate.kind {
         ItemShardKind::Items => {
-            for id in dirty {
+            for id in dirty.keys().copied() {
                 let _timer = Timer::start(Phase::OwnerProjection);
                 let meta = crdt::entity(&root, id)?;
                 let (value, batch) = crdt::read_item(&meta, id)?;
@@ -1313,7 +1368,7 @@ async fn project_inner(
             }
         }
         ItemShardKind::Entries => {
-            for (ordinal, id) in dirty.iter().copied().enumerate() {
+            for (ordinal, id) in dirty.keys().copied().enumerate() {
                 if let Some(endpoints) = rebuild_endpoints.as_deref_mut()
                     && ordinal.is_multiple_of(READ_ROWS)
                 {
@@ -1321,8 +1376,10 @@ async fn project_inner(
                     // original edge position; SQL loads at its original read site.
                     // Release the preceding chunk before collecting new keys.
                     endpoints.reads = None;
-                    endpoints.reads =
-                        Some(RebuildReadChunk::new(&root, dirty.range(id..).copied()));
+                    endpoints.reads = Some(RebuildReadChunk::new(
+                        &root,
+                        dirty.range(id..).map(|(&key, _)| key),
+                    ));
                 }
                 let _timer = Timer::start(Phase::OwnerProjection);
                 let public_id = id.to_string();

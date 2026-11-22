@@ -709,12 +709,7 @@ struct PhaseVisitor<'a>(&'a std::sync::Mutex<std::collections::BTreeMap<String, 
 impl tracing::field::Visit for PhaseVisitor<'_> {
     fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
         if field.name() == "phase" {
-            *self
-                .0
-                .lock()
-                .unwrap()
-                .entry(value.to_owned())
-                .or_default() += 1;
+            *self.0.lock().unwrap().entry(value.to_owned()).or_default() += 1;
         }
     }
 
@@ -887,7 +882,10 @@ async fn stage3_batch_projection_contract(source_url: &str) {
     }
 
     // active_retainers > 0 still captures exact before-images on update.
-    let retained = source.item_retain_current(&key, "retainer-1").await.unwrap();
+    let retained = source
+        .item_retain_current(&key, "retainer-1")
+        .await
+        .unwrap();
     source
         .item_mutate(
             &key,
@@ -935,7 +933,12 @@ async fn stage3_batch_projection_contract(source_url: &str) {
         );
     }
     assert_eq!(
-        source.item_get(&key, &first_item).await.unwrap().unwrap().properties["tag"],
+        source
+            .item_get(&key, &first_item)
+            .await
+            .unwrap()
+            .unwrap()
+            .properties["tag"],
         json!("updated-retained")
     );
 
@@ -955,4 +958,873 @@ async fn postgres_stage3_batch_projection_endpoint_budget_retainer_bypass_and_ge
     let url = std::env::var("WEFT_TEST_DATABASE_URL").expect("isolated PostgreSQL fixture");
     assert!(url.starts_with("postgres://") || url.starts_with("postgresql://"));
     stage3_batch_projection_contract(&url).await;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct NineTableSnapshot {
+    items: Vec<(Vec<u8>, String, String, String, bool, String, String)>,
+    edges: Vec<(
+        Vec<u8>,
+        String,
+        Vec<u8>,
+        Vec<u8>,
+        String,
+        String,
+        Vec<u8>,
+        bool,
+        String,
+        String,
+    )>,
+    types: Vec<(i64, Vec<u8>, String)>,
+    properties: Vec<(
+        i64,
+        Vec<u8>,
+        Vec<u8>,
+        String,
+        String,
+        Vec<u8>,
+        Vec<u8>,
+        Vec<u8>,
+    )>,
+    presence: Vec<(i64, Vec<u8>, String)>,
+    references: Vec<(i64, Vec<u8>, String, Vec<u8>)>,
+    times: Vec<(i64, Vec<u8>, String, i64)>,
+    definitions: Vec<(Vec<u8>, String, String, bool, String)>,
+    issues: Vec<(String, Vec<u8>, Vec<u8>, String)>,
+}
+
+async fn snapshot_nine_tables(store: &Store, key: &ItemSpaceKey) -> NineTableSnapshot {
+    use std::collections::HashMap;
+
+    let conn = store.connection();
+    let space_query = Query::select()
+        .column(Alias::new("space_id"))
+        .from(Alias::new("weft_item_space_key"))
+        .and_where(Expr::col(Alias::new("app_id")).eq(&key.app_id))
+        .and_where(Expr::col(Alias::new("workspace_id")).eq(&key.workspace_id))
+        .to_owned();
+    let space_id: i64 = conn
+        .query_one(&space_query)
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "space_id")
+        .unwrap();
+
+    let mut names = HashMap::<i64, String>::new();
+    let name_query = Query::select()
+        .columns([Alias::new("name_id"), Alias::new("name")])
+        .from(Alias::new("weft_item_name"))
+        .and_where(Expr::col(Alias::new("space_id")).eq(space_id))
+        .to_owned();
+    for row in conn.query_all(&name_query).await.unwrap() {
+        names.insert(
+            row.try_get("", "name_id").unwrap(),
+            row.try_get("", "name").unwrap(),
+        );
+    }
+
+    let mut paths = HashMap::<i64, String>::new();
+    let path_query = Query::select()
+        .columns([Alias::new("path_id"), Alias::new("path")])
+        .from(Alias::new("weft_item_path"))
+        .and_where(Expr::col(Alias::new("space_id")).eq(space_id))
+        .to_owned();
+    for row in conn.query_all(&path_query).await.unwrap() {
+        paths.insert(
+            row.try_get("", "path_id").unwrap(),
+            row.try_get("", "path").unwrap(),
+        );
+    }
+
+    let mut item_ids = HashMap::<i64, Vec<u8>>::new();
+    let mut items = Vec::new();
+    let item_query = Query::select()
+        .columns([
+            Alias::new("local_id"),
+            Alias::new("item_id"),
+            Alias::new("doc_id"),
+            Alias::new("kind"),
+            Alias::new("types"),
+            Alias::new("alive"),
+            Alias::new("title"),
+            Alias::new("properties"),
+        ])
+        .from(Alias::new("weft_item"))
+        .and_where(Expr::col(Alias::new("space_id")).eq(space_id))
+        .to_owned();
+    for row in conn.query_all(&item_query).await.unwrap() {
+        let local_id: i64 = row.try_get("", "local_id").unwrap();
+        let item_id: Vec<u8> = row.try_get("", "item_id").unwrap();
+        item_ids.insert(local_id, item_id.clone());
+        items.push((
+            item_id,
+            row.try_get("", "doc_id").unwrap(),
+            row.try_get("", "kind").unwrap(),
+            row.try_get("", "types").unwrap(),
+            row.try_get("", "alive").unwrap(),
+            row.try_get("", "title").unwrap(),
+            row.try_get("", "properties").unwrap(),
+        ));
+    }
+    items.sort();
+
+    let mut edge_ids = HashMap::<i64, Vec<u8>>::new();
+    let mut edges = Vec::new();
+    let edge_query = Query::select()
+        .columns([
+            Alias::new("local_id"),
+            Alias::new("edge_id"),
+            Alias::new("doc_id"),
+            Alias::new("parent_id"),
+            Alias::new("child_id"),
+            Alias::new("relation_id"),
+            Alias::new("types"),
+            Alias::new("position"),
+            Alias::new("alive"),
+            Alias::new("name"),
+            Alias::new("properties"),
+        ])
+        .from(Alias::new("weft_item_edge"))
+        .and_where(Expr::col(Alias::new("space_id")).eq(space_id))
+        .to_owned();
+    for row in conn.query_all(&edge_query).await.unwrap() {
+        let local_id: i64 = row.try_get("", "local_id").unwrap();
+        let edge_id: Vec<u8> = row.try_get("", "edge_id").unwrap();
+        let relation_id: i64 = row.try_get("", "relation_id").unwrap();
+        edge_ids.insert(local_id, edge_id.clone());
+        edges.push((
+            edge_id,
+            row.try_get("", "doc_id").unwrap(),
+            row.try_get("", "parent_id").unwrap(),
+            row.try_get("", "child_id").unwrap(),
+            names[&relation_id].clone(),
+            row.try_get("", "types").unwrap(),
+            row.try_get("", "position").unwrap(),
+            row.try_get("", "alive").unwrap(),
+            row.try_get("", "name").unwrap(),
+            row.try_get("", "properties").unwrap(),
+        ));
+    }
+    edges.sort();
+
+    let resolve_owner = |owner_kind: i64, owner_key: i64| -> Vec<u8> {
+        if owner_kind == 0 {
+            item_ids[&owner_key].clone()
+        } else {
+            edge_ids[&owner_key].clone()
+        }
+    };
+
+    let mut types = Vec::new();
+    let type_query = Query::select()
+        .columns([
+            Alias::new("owner_kind"),
+            Alias::new("owner_key"),
+            Alias::new("type_id"),
+        ])
+        .from(Alias::new("weft_item_type"))
+        .and_where(Expr::col(Alias::new("space_id")).eq(space_id))
+        .to_owned();
+    for row in conn.query_all(&type_query).await.unwrap() {
+        let owner_kind: i64 = row.try_get("", "owner_kind").unwrap();
+        let owner_key: i64 = row.try_get("", "owner_key").unwrap();
+        let type_id: i64 = row.try_get("", "type_id").unwrap();
+        types.push((
+            owner_kind,
+            resolve_owner(owner_kind, owner_key),
+            names[&type_id].clone(),
+        ));
+    }
+    types.sort();
+
+    let mut properties = Vec::new();
+    let prop_query = Query::select()
+        .columns([
+            Alias::new("owner_kind"),
+            Alias::new("owner_key"),
+            Alias::new("entry_id"),
+            Alias::new("path_id"),
+            Alias::new("value_kind"),
+            Alias::new("value_key"),
+            Alias::new("value_hash"),
+            Alias::new("value_data"),
+        ])
+        .from(Alias::new("weft_item_property"))
+        .and_where(Expr::col(Alias::new("space_id")).eq(space_id))
+        .to_owned();
+    for row in conn.query_all(&prop_query).await.unwrap() {
+        let owner_kind: i64 = row.try_get("", "owner_kind").unwrap();
+        let owner_key: i64 = row.try_get("", "owner_key").unwrap();
+        let path_id: i64 = row.try_get("", "path_id").unwrap();
+        properties.push((
+            owner_kind,
+            resolve_owner(owner_kind, owner_key),
+            row.try_get("", "entry_id").unwrap(),
+            paths[&path_id].clone(),
+            row.try_get("", "value_kind").unwrap(),
+            row.try_get("", "value_key").unwrap(),
+            row.try_get("", "value_hash").unwrap(),
+            row.try_get("", "value_data").unwrap(),
+        ));
+    }
+    properties.sort();
+
+    let mut presence = Vec::new();
+    let presence_query = Query::select()
+        .columns([
+            Alias::new("owner_kind"),
+            Alias::new("owner_key"),
+            Alias::new("property_id"),
+        ])
+        .from(Alias::new("weft_item_presence"))
+        .and_where(Expr::col(Alias::new("space_id")).eq(space_id))
+        .to_owned();
+    for row in conn.query_all(&presence_query).await.unwrap() {
+        let owner_kind: i64 = row.try_get("", "owner_kind").unwrap();
+        let owner_key: i64 = row.try_get("", "owner_key").unwrap();
+        let property_id: i64 = row.try_get("", "property_id").unwrap();
+        presence.push((
+            owner_kind,
+            resolve_owner(owner_kind, owner_key),
+            names[&property_id].clone(),
+        ));
+    }
+    presence.sort();
+
+    let mut references = Vec::new();
+    let ref_query = Query::select()
+        .columns([
+            Alias::new("owner_kind"),
+            Alias::new("owner_key"),
+            Alias::new("property_id"),
+            Alias::new("target_id"),
+        ])
+        .from(Alias::new("weft_item_reference"))
+        .and_where(Expr::col(Alias::new("space_id")).eq(space_id))
+        .to_owned();
+    for row in conn.query_all(&ref_query).await.unwrap() {
+        let owner_kind: i64 = row.try_get("", "owner_kind").unwrap();
+        let owner_key: i64 = row.try_get("", "owner_key").unwrap();
+        let property_id: i64 = row.try_get("", "property_id").unwrap();
+        references.push((
+            owner_kind,
+            resolve_owner(owner_kind, owner_key),
+            names[&property_id].clone(),
+            row.try_get("", "target_id").unwrap(),
+        ));
+    }
+    references.sort();
+
+    let mut times = Vec::new();
+    let time_query = Query::select()
+        .columns([
+            Alias::new("owner_kind"),
+            Alias::new("owner_key"),
+            Alias::new("path_id"),
+            Alias::new("time_key"),
+        ])
+        .from(Alias::new("weft_item_time"))
+        .and_where(Expr::col(Alias::new("space_id")).eq(space_id))
+        .to_owned();
+    for row in conn.query_all(&time_query).await.unwrap() {
+        let owner_kind: i64 = row.try_get("", "owner_kind").unwrap();
+        let owner_key: i64 = row.try_get("", "owner_key").unwrap();
+        let path_id: i64 = row.try_get("", "path_id").unwrap();
+        times.push((
+            owner_kind,
+            resolve_owner(owner_kind, owner_key),
+            paths[&path_id].clone(),
+            row.try_get("", "time_key").unwrap(),
+        ));
+    }
+    times.sort();
+
+    let mut definitions = Vec::new();
+    let def_query = Query::select()
+        .columns([
+            Alias::new("item_id"),
+            Alias::new("kind"),
+            Alias::new("name_id"),
+            Alias::new("active"),
+            Alias::new("definition"),
+        ])
+        .from(Alias::new("weft_item_definition"))
+        .and_where(Expr::col(Alias::new("space_id")).eq(space_id))
+        .to_owned();
+    for row in conn.query_all(&def_query).await.unwrap() {
+        let name_id: i64 = row.try_get("", "name_id").unwrap();
+        definitions.push((
+            row.try_get("", "item_id").unwrap(),
+            row.try_get("", "kind").unwrap(),
+            names[&name_id].clone(),
+            row.try_get("", "active").unwrap(),
+            row.try_get("", "definition").unwrap(),
+        ));
+    }
+    definitions.sort();
+
+    let mut issues = Vec::new();
+    let issue_query = Query::select()
+        .columns([
+            Alias::new("owner_kind"),
+            Alias::new("owner_id"),
+            Alias::new("schema_id"),
+            Alias::new("code"),
+        ])
+        .from(Alias::new("weft_item_schema_issue"))
+        .and_where(Expr::col(Alias::new("space_id")).eq(space_id))
+        .to_owned();
+    for row in conn.query_all(&issue_query).await.unwrap() {
+        issues.push((
+            row.try_get("", "owner_kind").unwrap(),
+            row.try_get("", "owner_id").unwrap(),
+            row.try_get("", "schema_id").unwrap(),
+            row.try_get("", "code").unwrap(),
+        ));
+    }
+    issues.sort();
+
+    NineTableSnapshot {
+        items,
+        edges,
+        types,
+        properties,
+        presence,
+        references,
+        times,
+        definitions,
+        issues,
+    }
+}
+
+async fn stage3_partial_projection_contract(source_url: &str) {
+    let key = ItemSpaceKey {
+        app_id: "stage3-partial-projection".into(),
+        workspace_id: format!("ws-{}", uuid::Uuid::new_v4()),
+    };
+    let source = if source_url == "sqlite::memory:" {
+        Store::open(source_url).await.unwrap()
+    } else {
+        Store::migrate(source_url).await.unwrap();
+        Store::open_existing(source_url).await.unwrap()
+    };
+    let peer = Store::open("sqlite::memory:").await.unwrap();
+
+    let mut seed_ops = vec![
+        item_support::indexed_property("ordinal"),
+        item_support::indexed_property("profile"),
+        item_support::indexed_property("notes"),
+        item_support::indexed_property("when"),
+        item_support::indexed_property("refs"),
+    ];
+    let item_count = 8usize;
+    for idx in 0..item_count {
+        seed_ops.push(metadata_item(
+            &format!("item-{idx}"),
+            vec!["test:alpha".into(), "test:beta".into()],
+            ItemProperties::from([
+                ("ordinal".into(), json!(idx as i64)),
+                ("unindexed".into(), json!(format!("u-{idx}"))),
+                (
+                    "profile".into(),
+                    json!({
+                        "meta": {"score": idx as i64, "label": format!("lbl-{idx}")},
+                        "tags": [format!("t0-{idx}"), format!("t1-{idx}")],
+                    }),
+                ),
+                ("when".into(), json!("2026-01-01T00:00:00Z")),
+            ]),
+        ));
+    }
+    for idx in 1..item_count {
+        seed_ops.push(ItemMutation::Link {
+            temp_id: format!("edge-{idx}"),
+            parent: ItemRef::Temp("item-0".into()),
+            child: ItemRef::Temp(format!("item-{idx}")),
+            relation: "contains".into(),
+            types: vec!["test:edge_a".into()],
+            name: format!("edge-{idx}"),
+            properties: ItemProperties::from([
+                ("ordinal".into(), json!(idx as i64)),
+                (
+                    "profile".into(),
+                    json!({"meta": {"rank": idx as i64}, "tags": ["e0"]}),
+                ),
+            ]),
+            order: ItemOrderTarget::End,
+        });
+    }
+    let seed = source
+        .item_mutate(&key, "seed-34", None, &seed_ops)
+        .await
+        .unwrap();
+    let item_ids: Vec<String> = (0..item_count)
+        .map(|idx| seed.created_items[&format!("item-{idx}")].clone())
+        .collect();
+    let edge_ids: Vec<String> = (1..item_count)
+        .map(|idx| seed.created_edges[&format!("edge-{idx}")].clone())
+        .collect();
+
+    let mut init_text_ops = Vec::new();
+    for item_id in &item_ids {
+        init_text_ops.push(ItemMutation::EditProperties {
+            item: ItemRef::Id(item_id.clone()),
+            mutations: vec![ItemPropertyMutation::MapSet {
+                path: Vec::new(),
+                key: "notes".into(),
+                value: ItemPropertyValue::Text("seed-text".into()),
+            }],
+        });
+    }
+    for edge_id in &edge_ids {
+        init_text_ops.push(ItemMutation::EditEdgeProperties {
+            edge_id: edge_id.clone(),
+            mutations: vec![ItemPropertyMutation::MapSet {
+                path: Vec::new(),
+                key: "notes".into(),
+                value: ItemPropertyValue::Text("edge-text".into()),
+            }],
+        });
+    }
+    source
+        .item_mutate(&key, "init-text", None, &init_text_ops)
+        .await
+        .unwrap();
+
+    let mut text_lens: Vec<u32> = vec![9; item_count + edge_ids.len()];
+    let mut list_lens: Vec<u32> = vec![2; item_count];
+    list_lens.extend(vec![1; edge_ids.len()]);
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_rand = || -> u64 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut retained_handle: Option<RetainedItemInput> = None;
+    let mut retained_expected: Option<Vec<ItemEntry>> = None;
+    let retained_query = ItemQuery {
+        scope: ItemQueryScope::All,
+        predicate: ItemFilter {
+            types: vec!["test:alpha".into()],
+            properties: vec![],
+        }
+        .into(),
+        order: vec![ItemQueryOrder::Title {
+            direction: ItemSortDirection::Asc,
+        }],
+    };
+
+    let total_edits = 1000usize;
+    let batch_size = 20usize;
+    for batch_idx in 0..(total_edits / batch_size) {
+        if batch_idx == 20 {
+            retained_expected = Some(
+                source
+                    .item_query(&key, &retained_query, "", 128)
+                    .await
+                    .unwrap()
+                    .entries,
+            );
+            retained_handle = Some(
+                source
+                    .item_retain_current(&key, "s34-retainer")
+                    .await
+                    .unwrap(),
+            );
+        } else if batch_idx == 35 {
+            if let Some(handle) = retained_handle.take() {
+                let point = ItemReadPoint::Retained(handle.clone());
+                let retained_actual = source
+                    .item_query_at(&key, &point, &retained_query, "", 128)
+                    .await
+                    .unwrap()
+                    .entries;
+                assert_eq!(
+                    retained_actual,
+                    retained_expected.take().unwrap(),
+                    "retained snapshot diverged under partial projection updates"
+                );
+                source.item_release_retained(&handle).await.unwrap();
+                source.item_prune_retained(&key, 128).await.unwrap();
+            }
+        }
+        let mut mutations = Vec::with_capacity(batch_size);
+        for step in 0..batch_size {
+            let op_index = batch_idx * batch_size + step;
+            let is_edge = (next_rand() % 4) == 0;
+            let kind_pick = next_rand() % 11;
+            if !is_edge {
+                let slot = (next_rand() as usize) % item_count;
+                let target_id = item_ids[slot].clone();
+                let mutation = match kind_pick {
+                    0 => ItemMutation::EditProperties {
+                        item: ItemRef::Id(target_id),
+                        mutations: vec![ItemPropertyMutation::MapSet {
+                            path: Vec::new(),
+                            key: "ordinal".into(),
+                            value: ItemPropertyValue::Json(json!(op_index as i64)),
+                        }],
+                    },
+                    1 => ItemMutation::EditProperties {
+                        item: ItemRef::Id(target_id),
+                        mutations: vec![ItemPropertyMutation::MapSet {
+                            path: vec![
+                                ItemPropertyPathSegment::Key("profile".into()),
+                                ItemPropertyPathSegment::Key("meta".into()),
+                            ],
+                            key: format!("k{}", next_rand() % 5),
+                            value: ItemPropertyValue::Json(json!(op_index as i64)),
+                        }],
+                    },
+                    2 => ItemMutation::EditProperties {
+                        item: ItemRef::Id(target_id),
+                        mutations: vec![ItemPropertyMutation::MapDelete {
+                            path: vec![
+                                ItemPropertyPathSegment::Key("profile".into()),
+                                ItemPropertyPathSegment::Key("meta".into()),
+                            ],
+                            key: format!("k{}", next_rand() % 5),
+                        }],
+                    },
+                    3 => {
+                        let pos = (next_rand() as u32) % (list_lens[slot] + 1);
+                        list_lens[slot] += 1;
+                        ItemMutation::EditProperties {
+                            item: ItemRef::Id(target_id),
+                            mutations: vec![ItemPropertyMutation::ListInsert {
+                                path: vec![
+                                    ItemPropertyPathSegment::Key("profile".into()),
+                                    ItemPropertyPathSegment::Key("tags".into()),
+                                ],
+                                index: pos,
+                                values: vec![ItemPropertyValue::Json(json!(format!(
+                                    "v{op_index}"
+                                )))],
+                            }],
+                        }
+                    }
+                    4 if list_lens[slot] > 0 => {
+                        let pos = (next_rand() as u32) % list_lens[slot];
+                        list_lens[slot] -= 1;
+                        ItemMutation::EditProperties {
+                            item: ItemRef::Id(target_id),
+                            mutations: vec![ItemPropertyMutation::ListDelete {
+                                path: vec![
+                                    ItemPropertyPathSegment::Key("profile".into()),
+                                    ItemPropertyPathSegment::Key("tags".into()),
+                                ],
+                                index: pos,
+                                len: 1,
+                            }],
+                        }
+                    }
+                    5 => {
+                        let pos = (next_rand() as u32) % (text_lens[slot] + 1);
+                        text_lens[slot] += 2;
+                        ItemMutation::EditProperties {
+                            item: ItemRef::Id(target_id),
+                            mutations: vec![ItemPropertyMutation::TextInsert {
+                                path: vec![ItemPropertyPathSegment::Key("notes".into())],
+                                index: pos,
+                                text: "ab".into(),
+                            }],
+                        }
+                    }
+                    6 if text_lens[slot] > 1 => {
+                        let pos = (next_rand() as u32) % (text_lens[slot] - 1);
+                        text_lens[slot] -= 1;
+                        ItemMutation::EditProperties {
+                            item: ItemRef::Id(target_id),
+                            mutations: vec![ItemPropertyMutation::TextDelete {
+                                path: vec![ItemPropertyPathSegment::Key("notes".into())],
+                                index: pos,
+                                len: 1,
+                            }],
+                        }
+                    }
+                    7 => {
+                        let ref_a = item_ids[(next_rand() as usize) % item_count].clone();
+                        let ref_b = item_ids[(next_rand() as usize) % item_count].clone();
+                        let val = if next_rand() % 3 == 0 {
+                            None
+                        } else {
+                            Some(json!([ref_a, ref_b]))
+                        };
+                        ItemMutation::SetProperty {
+                            item: ItemRef::Id(target_id),
+                            key: "refs".into(),
+                            value: val,
+                        }
+                    }
+                    8 => {
+                        let day = 1 + (next_rand() % 28);
+                        let val = if next_rand() % 4 == 0 {
+                            None
+                        } else {
+                            Some(json!(format!("2026-03-{day:02}T12:00:00Z")))
+                        };
+                        ItemMutation::SetProperty {
+                            item: ItemRef::Id(target_id),
+                            key: "when".into(),
+                            value: val,
+                        }
+                    }
+                    9 => {
+                        let type_name = format!("test:dyn_{}", next_rand() % 4);
+                        if next_rand() % 2 == 0 {
+                            ItemMutation::AddType {
+                                item: ItemRef::Id(target_id),
+                                type_id: type_name,
+                            }
+                        } else {
+                            ItemMutation::RemoveType {
+                                item: ItemRef::Id(target_id),
+                                type_id: type_name,
+                            }
+                        }
+                    }
+                    _ => ItemMutation::SetTitle {
+                        item: ItemRef::Id(target_id),
+                        title: format!("title-{op_index}"),
+                    },
+                };
+                mutations.push(mutation);
+            } else {
+                let edge_idx = (next_rand() as usize) % edge_ids.len();
+                let slot = item_count + edge_idx;
+                let edge_id = edge_ids[edge_idx].clone();
+                let mutation = match kind_pick % 6 {
+                    0 => ItemMutation::EditEdgeProperties {
+                        edge_id,
+                        mutations: vec![ItemPropertyMutation::MapSet {
+                            path: Vec::new(),
+                            key: "ordinal".into(),
+                            value: ItemPropertyValue::Json(json!(op_index as i64)),
+                        }],
+                    },
+                    1 => {
+                        let pos = (next_rand() as u32) % (list_lens[slot] + 1);
+                        list_lens[slot] += 1;
+                        ItemMutation::EditEdgeProperties {
+                            edge_id,
+                            mutations: vec![ItemPropertyMutation::ListInsert {
+                                path: vec![
+                                    ItemPropertyPathSegment::Key("profile".into()),
+                                    ItemPropertyPathSegment::Key("tags".into()),
+                                ],
+                                index: pos,
+                                values: vec![ItemPropertyValue::Json(json!(format!(
+                                    "e{op_index}"
+                                )))],
+                            }],
+                        }
+                    }
+                    2 => {
+                        let pos = (next_rand() as u32) % (text_lens[slot] + 1);
+                        text_lens[slot] += 1;
+                        ItemMutation::EditEdgeProperties {
+                            edge_id,
+                            mutations: vec![ItemPropertyMutation::TextInsert {
+                                path: vec![ItemPropertyPathSegment::Key("notes".into())],
+                                index: pos,
+                                text: "z".into(),
+                            }],
+                        }
+                    }
+                    3 => ItemMutation::EditEdgeProperties {
+                        edge_id,
+                        mutations: vec![if next_rand() % 3 == 0 {
+                            ItemPropertyMutation::MapDelete {
+                                path: Vec::new(),
+                                key: "refs".into(),
+                            }
+                        } else {
+                            ItemPropertyMutation::MapSet {
+                                path: Vec::new(),
+                                key: "refs".into(),
+                                value: ItemPropertyValue::Json(json!(
+                                    item_ids[(next_rand() as usize) % item_count]
+                                )),
+                            }
+                        }],
+                    },
+                    4 => {
+                        let type_name = format!("test:edge_dyn_{}", next_rand() % 3);
+                        if next_rand() % 2 == 0 {
+                            ItemMutation::AddEdgeType {
+                                edge_id,
+                                type_id: type_name,
+                            }
+                        } else {
+                            ItemMutation::RemoveEdgeType {
+                                edge_id,
+                                type_id: type_name,
+                            }
+                        }
+                    }
+                    _ => ItemMutation::SetEdgeName {
+                        edge_id,
+                        name: format!("ename-{op_index}"),
+                    },
+                };
+                mutations.push(mutation);
+            }
+        }
+        source
+            .item_mutate(&key, &format!("s34-batch-{batch_idx:03}"), None, &mutations)
+            .await
+            .unwrap();
+    }
+
+    if source.connection().get_database_backend() == DbBackend::Sqlite {
+        use weft_storage::sea_orm::Statement;
+        source
+            .connection()
+            .execute_raw(Statement::from_string(
+                DbBackend::Sqlite,
+                "CREATE TEMP TABLE _s34_counts (tbl TEXT NOT NULL, op TEXT NOT NULL, cnt INTEGER NOT NULL, PRIMARY KEY (tbl, op))".to_owned(),
+            ))
+            .await
+            .unwrap();
+        for tbl in [
+            "weft_item_type",
+            "weft_item_property",
+            "weft_item_presence",
+            "weft_item_reference",
+            "weft_item_time",
+        ] {
+            for op in ["INSERT", "UPDATE", "DELETE"] {
+                let sql = format!(
+                    "CREATE TEMP TRIGGER _s34_{tbl}_{op} AFTER {op} ON {tbl} BEGIN \
+                     INSERT INTO _s34_counts(tbl, op, cnt) VALUES ('{tbl}', '{op}', 1) \
+                     ON CONFLICT(tbl, op) DO UPDATE SET cnt = cnt + 1; END;"
+                );
+                source
+                    .connection()
+                    .execute_raw(Statement::from_string(DbBackend::Sqlite, sql))
+                    .await
+                    .unwrap();
+            }
+        }
+        source
+            .item_mutate(
+                &key,
+                "s34-single-prop-budget",
+                None,
+                &[ItemMutation::EditProperties {
+                    item: ItemRef::Id(item_ids[0].clone()),
+                    mutations: vec![ItemPropertyMutation::MapSet {
+                        path: Vec::new(),
+                        key: "ordinal".into(),
+                        value: ItemPropertyValue::Json(json!(999_999)),
+                    }],
+                }],
+            )
+            .await
+            .unwrap();
+        let rows = source
+            .connection()
+            .query_all_raw(Statement::from_string(
+                DbBackend::Sqlite,
+                "SELECT tbl, op, cnt FROM _s34_counts".to_owned(),
+            ))
+            .await
+            .unwrap();
+        let mut total_index_writes = 0i64;
+        for row in rows {
+            let tbl: String = row.try_get("", "tbl").unwrap();
+            let op: String = row.try_get("", "op").unwrap();
+            let cnt: i64 = row.try_get("", "cnt").unwrap();
+            assert!(
+                matches!(tbl.as_str(), "weft_item_property" | "weft_item_time"),
+                "modifying one existing scalar indexed property must not rewrite {tbl}"
+            );
+            if op != "DELETE" {
+                total_index_writes += cnt;
+            }
+        }
+        assert!(
+            total_index_writes <= 2,
+            "expected <= 2 written index rows for 1 modified integer property, got {total_index_writes}"
+        );
+
+        source
+            .connection()
+            .execute_raw(Statement::from_string(
+                DbBackend::Sqlite,
+                "DELETE FROM _s34_counts".to_owned(),
+            ))
+            .await
+            .unwrap();
+        source
+            .item_mutate(
+                &key,
+                "s34-unindexed-prop-budget",
+                None,
+                &[ItemMutation::EditProperties {
+                    item: ItemRef::Id(item_ids[0].clone()),
+                    mutations: vec![ItemPropertyMutation::MapSet {
+                        path: Vec::new(),
+                        key: "unindexed".into(),
+                        value: ItemPropertyValue::Json(json!("u-updated")),
+                    }],
+                }],
+            )
+            .await
+            .unwrap();
+        let unindexed_rows = source
+            .connection()
+            .query_all_raw(Statement::from_string(
+                DbBackend::Sqlite,
+                "SELECT tbl, op, cnt FROM _s34_counts".to_owned(),
+            ))
+            .await
+            .unwrap();
+        assert!(
+            unindexed_rows.is_empty(),
+            "modifying one existing unindexed property must write 0 index rows, got {unindexed_rows:?}"
+        );
+    }
+
+    item_support::forward(&source, &peer, &key).await;
+
+    let live_source = snapshot_nine_tables(&source, &key).await;
+    let live_peer = snapshot_nine_tables(&peer, &key).await;
+    assert_eq!(
+        live_source, live_peer,
+        "peer live 9-table projection diverged from source"
+    );
+
+    source.item_rebuild_from_genesis(&key).await.unwrap();
+    let rebuilt_source = snapshot_nine_tables(&source, &key).await;
+    assert_eq!(
+        live_source, rebuilt_source,
+        "source live partial projection diverged from item_rebuild_from_genesis"
+    );
+
+    peer.item_rebuild_from_genesis(&key).await.unwrap();
+    let rebuilt_peer = snapshot_nine_tables(&peer, &key).await;
+    assert_eq!(
+        live_peer, rebuilt_peer,
+        "peer live partial projection diverged from item_rebuild_from_genesis"
+    );
+
+    source.close().await.unwrap();
+    peer.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn stage3_partial_projection_random_1000_edits_and_genesis_parity() {
+    stage3_partial_projection_contract("sqlite::memory:").await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "requires a fresh empty isolated WEFT_TEST_DATABASE_URL PostgreSQL database"]
+async fn postgres_stage3_partial_projection_random_1000_edits_and_genesis_parity() {
+    let url = std::env::var("WEFT_TEST_DATABASE_URL").expect("isolated PostgreSQL fixture");
+    assert!(url.starts_with("postgres://") || url.starts_with("postgresql://"));
+    stage3_partial_projection_contract(&url).await;
 }

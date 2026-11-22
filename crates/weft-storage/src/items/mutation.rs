@@ -2,7 +2,7 @@ use super::{
     apply_timing::{Phase, Timer, timed},
     cache::Candidates,
     crdt,
-    entities::{edge, item, operation, space},
+    entities::{edge, operation, space},
     persistence::{self, Committed},
     projection, transport, *,
 };
@@ -98,21 +98,6 @@ fn entry_bucket(key: &ItemSpaceKey, parent: &str) -> u8 {
     hash.finalize().as_bytes()[0] % 32
 }
 
-async fn item_row(
-    tx: &DatabaseTransaction,
-    key: &ItemSpaceKey,
-    id: &str,
-) -> ItemResult<item::Model> {
-    crdt::node_id(id)?;
-    let space_id = physical_keys::find_space(tx, key)
-        .await?
-        .ok_or(ItemError::NotFound)?;
-    db!(item::Entity::find()
-        .filter(item::Column::SpaceId.eq(space_id))
-        .filter(item::Column::ItemId.eq(physical_keys::uuid_bytes(id)?))
-        .one(tx))?
-    .ok_or(ItemError::NotFound)
-}
 fn resolve<'a>(r: &'a ItemRef, created: &'a BTreeMap<String, String>) -> ItemResult<&'a str> {
     match r {
         ItemRef::Id(id) => {
@@ -136,6 +121,21 @@ async fn flush(
     // Canonical items first: a cross-shard Entry may point to an Item from this same batch.
     projection::project_candidates(tx, key, row, candidates, next, ctx).await
 }
+
+fn is_item_edit(mutation: &ItemMutation) -> bool {
+    matches!(
+        mutation,
+        ItemMutation::SetTitle { .. }
+            | ItemMutation::SetProperty { .. }
+            | ItemMutation::EditProperties { .. }
+            | ItemMutation::AddType { .. }
+            | ItemMutation::RemoveType { .. }
+            | ItemMutation::SetFile { .. }
+            | ItemMutation::Delete { .. }
+            | ItemMutation::Restore { .. }
+    )
+}
+
 impl Store {
     pub async fn item_mutate(
         &self,
@@ -146,8 +146,8 @@ impl Store {
     ) -> ItemResult<ItemMutationResult> {
         let _timer = Timer::start(Phase::Apply);
         let tx = timed!(TransactionBegin, persistence::begin(self).await)?;
-        let result = Box::pin(self.mutate_items(&tx, key, command_id, expected_version, mutations))
-            .await;
+        let result =
+            Box::pin(self.mutate_items(&tx, key, command_id, expected_version, mutations)).await;
         self.finish_items(key, tx, result, false).await
     }
     /// The caller owns COMMIT/ROLLBACK and must roll back the entire transaction on
@@ -240,6 +240,7 @@ impl Store {
         let mut proj_ctx = projection::ProjectionContext::new(tx, key).await?;
         {
             let mut prefetch = Vec::new();
+            let mut prefetch_meta = Vec::new();
             for mutation in mutations {
                 match mutation {
                     ItemMutation::Link { parent, child, .. } => {
@@ -261,10 +262,29 @@ impl Store {
                             prefetch.push(uuid);
                         }
                     }
+                    ItemMutation::SetTitle { item: r, .. }
+                    | ItemMutation::SetProperty { item: r, .. }
+                    | ItemMutation::EditProperties { item: r, .. }
+                    | ItemMutation::AddType { item: r, .. }
+                    | ItemMutation::RemoveType { item: r, .. }
+                    | ItemMutation::SetFile { item: r, .. }
+                    | ItemMutation::Delete { item: r }
+                    | ItemMutation::Restore { item: r } => {
+                        if let ItemRef::Id(id) = r
+                            && let Ok(uuid) = crdt::node_id(id)
+                        {
+                            prefetch_meta.push(uuid);
+                        }
+                    }
                     _ => {}
                 }
             }
-            proj_ctx.prefetch_local_endpoints(tx, key, &prefetch).await?;
+            proj_ctx
+                .prefetch_local_endpoints(tx, key, &prefetch)
+                .await?;
+            proj_ctx
+                .prefetch_local_item_meta(tx, key, &prefetch_meta)
+                .await?;
         }
         let mut append: BTreeMap<(String, String), VecDeque<Vec<u8>>> = BTreeMap::new();
         let mut append_counts = BTreeMap::<(String, String), usize>::new();
@@ -646,16 +666,14 @@ impl Store {
                 | ItemMutation::SetFile { item: r, .. }
                 | ItemMutation::Delete { item: r }
                 | ItemMutation::Restore { item: r } => {
-                    let item = timed!(
-                        OwnerRead,
-                        item_row(tx, key, resolve(r, &created_items)?).await
-                    )?;
-                    self.load_shard(tx, key, peer, &mut candidates, &item.doc_id)
+                    let target_id = resolve(r, &created_items)?.to_owned();
+                    let (doc_id, kind) = proj_ctx
+                        .require_local_item_meta(tx, key, &target_id)
                         .await?;
-                    let meta = crdt::entity(
-                        &candidates[&item.doc_id].root(),
-                        crdt::node_id(resolve(r, &created_items)?)?,
-                    )?;
+                    self.load_shard(tx, key, peer, &mut candidates, &doc_id)
+                        .await?;
+                    let meta =
+                        crdt::entity(&candidates[&doc_id].root(), crdt::node_id(&target_id)?)?;
                     match mutation {
                         ItemMutation::SetTitle { title, .. } => {
                             crdt::validate_text(title, MAX_ITEM_TITLE_BYTES)?;
@@ -674,20 +692,20 @@ impl Store {
                             crdt::edit_type(&meta, type_id, false)?
                         }
                         ItemMutation::SetFile { file, .. } => {
-                            if item.kind != "file" {
+                            if kind != "file" {
                                 return Err(ItemError::InvalidMutation);
                             }
                             crdt::set_file(&meta, file)?;
                         }
                         ItemMutation::Delete { .. } => {
                             crdt::delete(&meta)?;
-                            if let Ok(uuid) = crdt::node_id(resolve(r, &created_items)?) {
+                            if let Ok(uuid) = crdt::node_id(&target_id) {
                                 proj_ctx.note_local_item_alive(uuid, false);
                             }
                         }
                         ItemMutation::Restore { .. } => {
                             crdt::restore(&meta)?;
-                            if let Ok(uuid) = crdt::node_id(resolve(r, &created_items)?) {
+                            if let Ok(uuid) = crdt::node_id(&target_id) {
                                 proj_ctx.note_local_item_alive(uuid, true);
                             }
                         }
@@ -815,7 +833,11 @@ impl Store {
                     }
                 }
             }
-            flush(tx, key, &mut row, &mut candidates, next, &mut proj_ctx).await?;
+            let defer_flush =
+                is_item_edit(mutation) && mutations.get(index + 1).is_some_and(is_item_edit);
+            if !defer_flush {
+                flush(tx, key, &mut row, &mut candidates, next, &mut proj_ctx).await?;
+            }
         }
         timed!(
             SchemaReconcile,
