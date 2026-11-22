@@ -2,17 +2,21 @@
 mod action;
 mod raw;
 
-use std::{io::Write, path::PathBuf, sync::Mutex};
+use std::{
+    fs::{File, OpenOptions},
+    io::Write,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 use weft_plugin_sdk::*;
 
 const SIZE: u64 = 20 * MAX_CHUNK_BYTES as u64 + 37;
 const RECORDS: u64 = 257;
-static MARKER_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone)]
 struct Fixture {
     mode: String,
-    marker: Option<PathBuf>,
+    marker: Option<Arc<Mutex<File>>>,
     plugin_id: String,
     records: u64,
     page_size: u64,
@@ -55,17 +59,16 @@ impl Fixture {
         Ok(target(index, self.file_size))
     }
     fn mark(&self, event: &str) {
-        if let Some(path) = &self.marker {
-            // Concurrent provider calls must not interleave event text and its
-            // newline into records such as "readread" that observers miss.
-            let _guard = MARKER_LOCK.lock().expect("fixture marker lock");
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .expect("fixture marker");
-            file.write_all(format!("{event}\n").as_bytes())
-                .expect("fixture marker event");
+        if let Some(marker) = &self.marker {
+            // The event is visible before this call (or stream destructor) returns.
+            // Filesystem pressure must leave the RPC executor free to service Cancel.
+            tokio::task::block_in_place(|| {
+                marker
+                    .lock()
+                    .expect("fixture marker lock")
+                    .write_all(format!("{event}\n").as_bytes())
+                    .expect("fixture marker event");
+            });
         }
     }
 }
@@ -316,7 +319,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         PathBuf::from(std::env::var_os("WEFT_PLUGIN_SOCKET").ok_or("WEFT_PLUGIN_SOCKET missing")?);
     let fixture = Fixture {
         mode: std::env::var("WEFT_FIXTURE_MODE").unwrap_or_default(),
-        marker: std::env::var_os("WEFT_FIXTURE_MARKER").map(PathBuf::from),
+        marker: std::env::var_os("WEFT_FIXTURE_MARKER")
+            .map(|path| OpenOptions::new().create(true).append(true).open(path))
+            .transpose()?
+            .map(|file| Arc::new(Mutex::new(file))),
         plugin_id: std::env::var("WEFT_FIXTURE_ID").unwrap_or_else(|_| "fixture".into()),
         records: setting("WEFT_FIXTURE_RECORDS", RECORDS, 1_000_000)?,
         page_size: setting(
