@@ -1373,17 +1373,17 @@ fn ingest_worker_child() {
     let single_file = std::env::var("INGEST_SINGLE_FILE_BYTES")
         .ok()
         .map(|bytes| bytes.parse::<u64>().unwrap());
+    let database_url = std::env::var("INGEST_WORKER_DATABASE_URL")
+        .unwrap_or_else(|_| format!("sqlite:{}", root.join("state.db").display()));
+    let identity = std::env::var("INGEST_WORKER_COMMAND_ID").ok();
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .unwrap()
         .block_on(async {
-            let store = std::sync::Arc::new(
-                weft_storage::Store::open(&format!("sqlite:{}", root.join("state.db").display()))
-                    .await
-                    .unwrap(),
-            );
+            let store =
+                std::sync::Arc::new(weft_storage::Store::open(&database_url).await.unwrap());
             let files = std::sync::Arc::new(weft_core::managed_files::ManagedFiles::new(
                 weft_core::files::FileStore::open(root.join("cas")).unwrap(),
             ));
@@ -1416,9 +1416,9 @@ fn ingest_worker_child() {
             let request = weft_ingest::SubmitJob {
                 key: weft_ingest::JobKey {
                     namespace: "abrupt-stop".into(),
-                    command_id: "one".into(),
+                    command_id: identity.clone().unwrap_or_else(|| "one".into()),
                 },
-                publication_scope: "test-scope".into(),
+                publication_scope: identity.unwrap_or_else(|| "test-scope".into()),
                 expected_root: None,
                 target_node: store.identity().await.unwrap(),
                 plugin_id: plugin.manifest().plugin_id.clone(),

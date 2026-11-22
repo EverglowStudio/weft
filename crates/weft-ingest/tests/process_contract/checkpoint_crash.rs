@@ -12,6 +12,19 @@ use weft_storage::Store;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "kills a real worker during a 96 MiB transfer across two read windows"]
 async fn persisted_job_progress_survives_sigkill_within_one_window() {
+    verify_sigkill(None).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires an isolated PostgreSQL database and the separately built protocol fixture"]
+async fn postgres_job_progress_survives_sigkill_within_one_window() {
+    let url = std::env::var("WEFT_TEST_DATABASE_URL").unwrap();
+    Store::migrate(&url).await.unwrap();
+    verify_sigkill(Some(url)).await;
+}
+
+async fn verify_sigkill(database_url: Option<String>) {
     const KILL_AT: u64 = 80 << 20;
     const SIZE: u64 = 96 << 20;
     const CHUNK: u64 = weft_plugin_sdk::MAX_CHUNK_BYTES as u64;
@@ -20,6 +33,11 @@ async fn persisted_job_progress_survives_sigkill_within_one_window() {
         .tempdir_in("/tmp")
         .unwrap();
     let root = dir.path();
+    let url = database_url.unwrap_or_else(|| format!("sqlite:{}", root.join("state.db").display()));
+    let key = JobKey {
+        namespace: "abrupt-stop".into(),
+        command_id: uuid::Uuid::new_v4().to_string(),
+    };
     let provider_socket = root.join("provider.sock");
     let gate_socket = root.join("frames.sock");
     let listener = tokio::net::UnixListener::bind(&gate_socket).unwrap();
@@ -38,6 +56,8 @@ async fn persisted_job_progress_survives_sigkill_within_one_window() {
     let mut worker = tokio::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "ingest_worker_child", "--ignored", "--nocapture"])
         .env("INGEST_WORKER_ROOT", root)
+        .env("INGEST_WORKER_DATABASE_URL", &url)
+        .env("INGEST_WORKER_COMMAND_ID", &key.command_id)
         .env("INGEST_CATALOG_SOCKET", &provider_socket)
         .env("INGEST_SINGLE_FILE_BYTES", SIZE.to_string())
         .kill_on_drop(true)
@@ -74,11 +94,7 @@ async fn persisted_job_progress_survives_sigkill_within_one_window() {
     .unwrap();
     provider.kill().await.unwrap();
 
-    let store = Arc::new(
-        Store::open(&format!("sqlite:{}", root.join("state.db").display()))
-            .await
-            .unwrap(),
-    );
+    let store = Arc::new(Store::open(&url).await.unwrap());
     let files = Arc::new(ManagedFiles::new(
         FileStore::open(root.join("cas")).unwrap(),
     ));
@@ -94,10 +110,6 @@ async fn persisted_job_progress_survives_sigkill_within_one_window() {
     )
     .await
     .unwrap();
-    let key = JobKey {
-        namespace: "abrupt-stop".into(),
-        command_id: "one".into(),
-    };
     let (record, before) = runtime.jobs().query_with_transfer(&key).await.unwrap();
     let job = record.into_full().unwrap();
     assert_eq!(
