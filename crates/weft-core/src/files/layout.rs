@@ -44,7 +44,9 @@ impl FileStore {
         let gate = self.open_lock("writer.lock")?;
         lock_result(gate.try_lock_shared())?;
         let path = self.sharded_path("locks", hash, "lock")?;
-        self.prepare_parent(&path)?;
+        // Keep the lock inode for all live processes. After a power loss there are
+        // no surviving lock holders, so this coordination namespace can be recreated.
+        self.create_parents(&path, |directory| create_directory(directory).map(|_| ()))?;
         let object = OpenOptions::new()
             .read(true)
             .write(true)
@@ -89,6 +91,14 @@ impl FileStore {
 
     /// Create only the explicit destination's parents, flushing every new directory entry.
     pub(super) fn prepare_parent(&self, destination: &Path) -> FileResult<()> {
+        self.create_parents(destination, ensure_directory)
+    }
+
+    fn create_parents(
+        &self,
+        destination: &Path,
+        create: impl Fn(&Path) -> FileResult<()>,
+    ) -> FileResult<()> {
         let relative = destination
             .parent()
             .and_then(|parent| parent.strip_prefix(self.root.as_ref()).ok())
@@ -96,7 +106,7 @@ impl FileStore {
         let mut path = self.root.as_ref().clone();
         for component in relative.components() {
             path.push(component);
-            ensure_directory(&path)?;
+            create(&path)?;
         }
         Ok(())
     }
@@ -163,10 +173,20 @@ pub(super) fn sync_parent(path: &Path) -> FileResult<()> {
 }
 
 pub(super) fn ensure_directory(path: &Path) -> FileResult<()> {
+    if create_directory(path)? {
+        sync_parent(path)?;
+    }
+    Ok(())
+}
+
+fn create_directory(path: &Path) -> FileResult<bool> {
     directory_or_missing(path)?;
     match fs::create_dir(path) {
-        Ok(()) => sync_parent(path),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => directory_or_missing(path),
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            directory_or_missing(path)?;
+            Ok(false)
+        }
         Err(error) => Err(error.into()),
     }
 }
