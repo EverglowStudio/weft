@@ -341,11 +341,12 @@ impl JobStore {
         };
         let result = async {
             self.guard_in_transaction(&tx, claim).await?;
-            if stage.is_some() {
-                Self::pin_in_transaction(&tx, claim, key).await?;
-            }
             let job = &claim.snapshot.request.key;
-            let previous = read(&tx, job, key).await?;
+            let previous = if stage.is_some() {
+                Self::pin_in_transaction(&tx, claim, key).await?
+            } else {
+                read(&tx, job, key).await?
+            };
             same_source(&previous.source, &source)?;
             let mut update = E::update_many()
                 .col_expr(C::Source, Expr::val(encode(&source)?))
@@ -359,12 +360,15 @@ impl JobStore {
                     .filter(C::Intent.is_null())
                     .filter(C::ItemId.is_null());
             }
-            if update.exec(&tx).await?.rows_affected != 1 {
-                return Err(JobError::Conflict);
-            }
+            let row = update
+                .exec_with_returning(&tx)
+                .await?
+                .into_iter()
+                .next()
+                .ok_or(JobError::Conflict)?;
             Self::count_resolved_size(&tx, job, &previous.source, &source).await?;
             changed(&tx, job).await?;
-            read(&tx, job, key).await
+            super::records::target(row)
         }
         .await;
         finish(tx, result).await
@@ -710,13 +714,18 @@ async fn insert(
     name: &str,
 ) -> JobResult<(TargetSnapshot, bool)> {
     let id = source.key();
-    let inserted = E::insert(new_target(key, &id, source, parent, name)?)
+    let inserted = E::insert_many([new_target(key, &id, source, parent, name)?])
         .on_conflict(target_conflict())
-        .exec_without_returning(tx)
+        .exec_with_returning(tx)
         .await?;
-    let value = read(tx, key, &id).await?;
-    same_source(&value.source, source)?;
-    Ok((value, inserted != 0))
+    match inserted.into_iter().next() {
+        Some(row) => Ok((super::records::target(row)?, true)),
+        None => {
+            let previous = read(tx, key, &id).await?;
+            same_source(&previous.source, source)?;
+            Ok((previous, false))
+        }
+    }
 }
 
 fn validate_stage(name: &str) -> JobResult<()> {

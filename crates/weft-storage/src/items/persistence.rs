@@ -1,6 +1,6 @@
 use super::{
     apply_timing::{RebuildPhase, RebuildTimer, timed},
-    cache::Candidates,
+    cache::{Candidate, Candidates},
     crdt,
     entities::{operation, shard, shard_checkpoint, shard_tail, space},
     *,
@@ -230,6 +230,12 @@ pub(super) fn manifest(row: &operation::Model) -> ItemResult<ItemManifest> {
     }
     serde_json::from_slice(bytes).map_err(|_| ItemError::Schema)
 }
+pub(super) enum Allocation {
+    Items,
+    Files,
+    Entries(u8),
+}
+
 pub(crate) struct Committed {
     pub(super) id: String,
     pub(super) revision: i64,
@@ -832,21 +838,40 @@ impl Store {
         key: &ItemSpaceKey,
         peer: u64,
         candidates: &mut Candidates,
-        kind: ItemShardKind,
-        bucket: Option<u8>,
+        allocation: Allocation,
         take_cached: bool,
         append: (&[usize], impl Fn(&loro::LoroMap, usize) -> ItemResult<()>),
     ) -> ItemResult<(String, usize)> {
+        let (kind, bucket, limit) = match allocation {
+            Allocation::Items => (ItemShardKind::Items, None, MAX_ITEM_SHARD_RECORDS),
+            // File entities retain content identities as well as organization fields.
+            // Rotate new file allocations while the decoded working set is small.
+            Allocation::Files => (ItemShardKind::Items, None, 1024),
+            Allocation::Entries(bucket) => (
+                ItemShardKind::Entries,
+                Some(bucket),
+                ItemShardKind::Entries.record_limit(),
+            ),
+        };
         let (estimates, write) = append;
+        let append_to = |candidate: &mut Candidate| -> ItemResult<usize> {
+            let room = limit.saturating_sub(candidate.records);
+            let added = candidate
+                .append_with_estimates(&estimates[..estimates.len().min(room)], &write)?;
+            if added > 0 && added == room {
+                candidate.allocation_full = true;
+            }
+            Ok(added)
+        };
         let suffix = bucket.map(|b| format!("{b:02x}"));
         let excluded = candidates.keys().cloned().collect::<Vec<_>>();
         for candidate in candidates.values_mut().filter(|c| {
             c.kind == kind
                 && c.owner == peer
-                && c.records < kind.record_limit()
+                && c.records < limit
                 && suffix.as_ref().is_none_or(|s| c.id.ends_with(s))
         }) {
-            let accepted = candidate.append_with_estimates(estimates, &write)?;
+            let accepted = append_to(candidate)?;
             if accepted > 0 {
                 return Ok((candidate.id.clone(), accepted));
             }
@@ -860,7 +885,7 @@ impl Store {
                 .column(DocId)
                 .filter(Kind.eq(kind.name()))
                 .filter(AllocationOwner.eq(peer.to_string()))
-                .filter(Records.lt(kind.record_limit() as i32))
+                .filter(Records.lt(limit as i32))
                 .order_by_asc(Expr::col(SnapshotBytes).add(Expr::col(TailBytes)));
             if let Some(bucket) = bucket {
                 query = query.filter(AllocationBucket.eq(i32::from(bucket)));
@@ -871,10 +896,7 @@ impl Store {
             if let Some(id) = db!(query.into_tuple::<String>().one(tx))? {
                 self.load_shard_with(tx, key, peer, candidates, &id, take_cached)
                     .await?;
-                let accepted = candidates
-                    .get_mut(&id)
-                    .ok_or(ItemError::Schema)?
-                    .append_with_estimates(estimates, &write)?;
+                let accepted = append_to(candidates.get_mut(&id).ok_or(ItemError::Schema)?)?;
                 if accepted > 0 {
                     return Ok((id, accepted));
                 }
@@ -892,10 +914,7 @@ impl Store {
             id.clone(),
             super::cache::fresh(key, id.clone(), kind, peer, peer, true)?,
         );
-        let accepted = candidates
-            .get_mut(&id)
-            .ok_or(ItemError::Schema)?
-            .append_with_estimates(estimates, &write)?;
+        let accepted = append_to(candidates.get_mut(&id).ok_or(ItemError::Schema)?)?;
         if accepted == 0 {
             return Err(ItemError::Capacity);
         }

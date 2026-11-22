@@ -3,7 +3,7 @@ use super::{
     cache::Candidates,
     crdt,
     entities::{edge, operation, space},
-    persistence::{self, Committed},
+    persistence::{self, Allocation, Committed},
     projection, transport, *,
 };
 use crate::{Store, repository::db};
@@ -361,8 +361,11 @@ impl Store {
                             key,
                             peer,
                             &mut candidates,
-                            ItemShardKind::Items,
-                            None,
+                            if records.iter().any(|record| record.file.is_some()) {
+                                Allocation::Files
+                            } else {
+                                Allocation::Items
+                            },
                             keep_committed,
                             (&estimates, |root, count| {
                                 for record in records.iter().take(count) {
@@ -617,8 +620,7 @@ impl Store {
                                     key,
                                     peer,
                                     &mut candidates,
-                                    ItemShardKind::Entries,
-                                    Some(bucket),
+                                    Allocation::Entries(bucket),
                                     keep_committed,
                                     (&estimates, |root, count| {
                                         for record in &pending[..count] {

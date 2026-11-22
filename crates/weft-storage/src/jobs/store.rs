@@ -188,7 +188,7 @@ impl JobStore {
             }
             return Err(JobError::Capacity);
         }
-        let inserted = E::insert(job::ActiveModel {
+        let row = job::ActiveModel {
             namespace: Set(request.key.namespace.clone()),
             command_id: Set(request.key.command_id.clone()),
             request: Set(Some(encode(request)?)),
@@ -219,25 +219,29 @@ impl JobStore {
             files_without_size: Set(0),
             directories_pending: Set(0),
             failure: Set(None),
-        })
-        .on_conflict(
-            OnConflict::columns([C::Namespace, C::CommandId])
-                .do_nothing()
-                .to_owned(),
-        )
-        .exec_without_returning(tx)
-        .await?;
-        if inserted == 0 {
-            quota::Entity::update_many()
-                .col_expr(
-                    quota::Column::Accepted,
-                    Expr::col(quota::Column::Accepted).sub(1),
-                )
-                .filter(quota::Column::Id.eq(1))
-                .exec(tx)
-                .await?;
-        }
-        let previous = read(tx, &request.key).await?.ok_or(JobError::Schema)?;
+        };
+        let inserted = E::insert_many([row])
+            .on_conflict(
+                OnConflict::columns([C::Namespace, C::CommandId])
+                    .do_nothing()
+                    .to_owned(),
+            )
+            .exec_with_returning(tx)
+            .await?;
+        let previous = match inserted.into_iter().next() {
+            Some(row) => super::records::record(row)?,
+            None => {
+                quota::Entity::update_many()
+                    .col_expr(
+                        quota::Column::Accepted,
+                        Expr::col(quota::Column::Accepted).sub(1),
+                    )
+                    .filter(quota::Column::Id.eq(1))
+                    .exec(tx)
+                    .await?;
+                read(tx, &request.key).await?.ok_or(JobError::Schema)?
+            }
+        };
         if previous.request_digest() != digest {
             return Err(JobError::Conflict);
         }
@@ -308,7 +312,7 @@ impl JobStore {
                         .add(C::State.eq("running"))
                         .add(Expr::col(C::LeaseUntilMs).lte(now_ms(tx.get_database_backend()))),
                 );
-            let changed = E::update_many()
+            let row = E::update_many()
                 .col_expr(C::State, Expr::val("running"))
                 .col_expr(C::Attempt, Expr::col(C::Attempt).add(1))
                 .col_expr(C::ClaimToken, Expr::val(token.clone()))
@@ -324,14 +328,14 @@ impl JobStore {
                 .filter(C::Attempt.lt(i64::MAX))
                 .filter(C::Revision.lt(i64::MAX))
                 .filter(eligible)
-                .exec(&tx)
-                .await?;
-            if changed.rows_affected != 1 {
-                return Err(JobError::LeaseLost);
-            }
-            let (record, transfer) = read_with_transfer(&tx, key).await?;
+                .exec_with_returning(&tx)
+                .await?
+                .into_iter()
+                .next()
+                .ok_or(JobError::LeaseLost)?;
+            let transfer = super::records::transfer(&row)?;
             Ok(JobClaim {
-                snapshot: record.into_full()?,
+                snapshot: super::records::record(row)?.into_full()?,
                 transfer,
                 token,
             })

@@ -22,7 +22,7 @@ pub(super) fn reference(request: &SubmitJob, key: &str) -> PublicationRef {
 /// No code takes an Item space lock before acquiring this row.
 pub(super) async fn lock_scope(tx: &DatabaseTransaction, request: &SubmitJob) -> JobResult<()> {
     use scope::{Column as C, Entity as E};
-    E::insert(scope::ActiveModel {
+    let row = E::insert(scope::ActiveModel {
         namespace: Set(request.key.namespace.clone()),
         publication_scope: Set(request.publication_scope.clone()),
         plugin_id: Set(request.plugin_id.clone()),
@@ -32,24 +32,11 @@ pub(super) async fn lock_scope(tx: &DatabaseTransaction, request: &SubmitJob) ->
     })
     .on_conflict(
         OnConflict::columns([C::Namespace, C::PublicationScope])
-            .do_nothing()
+            .value(C::PluginId, Expr::col((E, C::PluginId)))
             .to_owned(),
     )
-    .exec_without_returning(tx)
+    .exec_with_returning(tx)
     .await?;
-    E::update_many()
-        .col_expr(C::PluginId, Expr::col(C::PluginId))
-        .filter(C::Namespace.eq(&request.key.namespace))
-        .filter(C::PublicationScope.eq(&request.publication_scope))
-        .exec(tx)
-        .await?;
-    let row = E::find_by_id((
-        request.key.namespace.clone(),
-        request.publication_scope.clone(),
-    ))
-    .one(tx)
-    .await?
-    .ok_or(JobError::Schema)?;
     if row.plugin_id != request.plugin_id
         || row.target_node != request.target_node
         || row.app_id != request.space.app_id
@@ -101,7 +88,9 @@ impl JobStore {
         let tx = self.begin_reference_write().await?;
         let result = async {
             self.guard_in_transaction(&tx, claim).await?;
-            Self::pin_in_transaction(&tx, claim, target_key).await
+            Self::pin_in_transaction(&tx, claim, target_key)
+                .await
+                .map(|_| ())
         }
         .await;
         finish(tx, result).await
@@ -110,7 +99,7 @@ impl JobStore {
         tx: &DatabaseTransaction,
         claim: &JobClaim,
         target_key: &str,
-    ) -> JobResult<()> {
+    ) -> JobResult<TargetSnapshot> {
         let request = &claim.snapshot.request;
         lock_scope(tx, request).await?;
         let id = (
@@ -125,7 +114,7 @@ impl JobStore {
         let value = records::target(raw.clone())?;
         if let Some(bytes) = &raw.publication_base {
             let _: PublicationBase = decode(bytes)?;
-            return Ok(());
+            return Ok(value);
         }
         if value.intent.is_some() || value.item_id.is_some() {
             return Err(JobError::Schema);
@@ -152,6 +141,7 @@ impl JobStore {
             .filter(target::Column::TargetKey.eq(target_key))
             .exec(tx)
             .await?;
-        changed(tx, &request.key).await
+        changed(tx, &request.key).await?;
+        Ok(value)
     }
 }
