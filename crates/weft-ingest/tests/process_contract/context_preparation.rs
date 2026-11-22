@@ -80,6 +80,45 @@ async fn concurrent_directory_targets_use_the_same_prepared_job_identity() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_heartbeat_drains_preparation_and_preserves_durable_cancellation() {
+    let h = Harness::open("normal", WAIT, SIZE * 4).await;
+    let request = h.request("a").await;
+    h.runtime.submit(request.clone()).await.unwrap();
+    let preparing = Arc::new(Semaphore::new(0));
+    let ready = preparing.clone();
+    let prepare: ContextPreparation = Arc::new(move |_, stop| {
+        let ready = ready.clone();
+        Box::pin(async move {
+            ready.add_permits(1);
+            stop.cancelled().await;
+            Ok(Vec::new())
+        })
+    });
+    let run = h
+        .runtime
+        .start_with_context(&request.key, h.plugin.clone(), prepare)
+        .await
+        .unwrap();
+    entered(&preparing).await;
+    // A different owner withdraws the claim without signalling this runtime.
+    let withdrawn = h.runtime.jobs().cancel(&request.key).await.unwrap();
+    let result = tokio::time::timeout(WAIT, run.wait()).await.unwrap();
+    assert!(
+        matches!(
+            result,
+            Err(Error::Job(weft_storage::jobs::JobError::LeaseLost))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(
+        h.runtime.jobs().query(&request.key).await.unwrap(),
+        withdrawn
+    );
+    assert_unresolved(&h, &request).await;
+    h.close(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reopened_claim_prepares_exact_route_attempt_keeps_heartbeat_and_skips_completed() {
     let mut h = Harness::open("bound-context", WAIT, SIZE * 4).await;
     let request = h.request("a").await;

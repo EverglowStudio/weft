@@ -4,7 +4,7 @@ use crate::{
 };
 use futures::{
     FutureExt,
-    future::{BoxFuture, Shared},
+    future::{BoxFuture, FusedFuture, Shared},
 };
 use std::{
     collections::HashMap,
@@ -912,7 +912,8 @@ impl Inner {
                     .await?;
             }
         });
-        let mut beat_done = async move { beat_task.await? }.boxed().shared();
+        let beat_done = async move { beat_task.await? }.fuse();
+        tokio::pin!(beat_done);
         let mut interrupted: Option<Error> = None;
         let result = loop {
             tokio::select! { biased;
@@ -934,9 +935,10 @@ impl Inner {
         // Once cancellation begins, keep polling work through RPC cleanup and
         // all disk/SQL joins. Never drop a transaction or import future here.
         heartbeat_stop.cancel();
-        if let Err(error) = file_io::phase(Phase::HeartbeatDrain, WaitReason::OwnedDrain)
-            .observe(beat_done)
-            .await
+        if !beat_done.is_terminated()
+            && let Err(error) = file_io::phase(Phase::HeartbeatDrain, WaitReason::OwnedDrain)
+                .observe(beat_done)
+                .await
             && interrupted.is_none()
         {
             interrupted = Some(error);
