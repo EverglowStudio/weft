@@ -9,6 +9,8 @@ mod events;
 mod file_io;
 #[path = "process_contract/progress.rs"]
 mod progress;
+#[path = "process_contract/reclamation.rs"]
+mod reclamation;
 mod support;
 
 use events::until_event;
@@ -526,6 +528,42 @@ async fn process_pages_deduplicate_targets_and_preserve_multiple_parents() {
             .iter()
             .filter(|target| target.source.directory)
             .all(|target| target.enumerated && target.cursor.is_empty())
+    );
+    let mut references = std::collections::HashSet::new();
+    let mut hashes = std::collections::HashSet::new();
+    for target in targets.iter().filter(|target| !target.source.directory) {
+        let item = target.item_id.as_deref().unwrap();
+        let fact = h
+            .store
+            .item_local_file(&request.space, item)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (fact.status, fact.verified_bytes),
+            (LocalFileStatus::Ready, SIZE)
+        );
+        references.insert(item);
+        hashes.insert(fact.hash);
+    }
+    assert_eq!(references.len(), 2);
+    assert_eq!(hashes.len(), 1);
+    let hash = hashes.into_iter().next().unwrap();
+    for area in ["objects", "manifests"] {
+        let mut path = h.root.path().join("cas").join(area);
+        for part in [&hash[..2], &hash[2..4], hash.as_str()] {
+            let files = std::fs::read_dir(&path)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<Vec<_>>();
+            assert_eq!(files, [std::ffi::OsStr::new(part)]);
+            path.push(part);
+        }
+        assert!(path.is_file());
+    }
+    println!(
+        "CAS_IDENTICAL managed_references={} objects=1 manifests=1",
+        references.len()
     );
     let file = targets
         .iter()

@@ -619,7 +619,9 @@ async fn reopen_after_partial_window_requires_explicit_attempt_and_restarts_from
         .await
         .unwrap();
     let stream = run.progress();
-    let mut last_bytes = high_water;
+    let queued = stream.latest();
+    assert!(queued.restored && queued.bytes_done_total >= high_water);
+    let mut last_bytes = queued.bytes_done_total;
     let mut stage_name = None;
     for (offset, received) in [
         (0, WINDOW_BYTES),

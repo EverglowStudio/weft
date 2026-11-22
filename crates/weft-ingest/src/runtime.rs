@@ -354,7 +354,7 @@ impl IngestRuntime {
         let task_key = key.clone();
         let task_stop = stop.clone();
         let progress = ProgressState::new(key.clone(), self.inner.node.clone(), true);
-        progress.durable(snapshot.state);
+        progress.queued(&snapshot);
         progress.phase(
             weft_plugin_sdk::ProgressPhase::Queued,
             weft_plugin_sdk::ProgressStageState::Running,

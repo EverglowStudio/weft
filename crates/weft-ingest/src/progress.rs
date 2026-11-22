@@ -225,6 +225,17 @@ impl ProgressState {
             snapshot.sequence = snapshot.sequence.saturating_add(1);
         });
     }
+    pub fn queued(&self, job: &JobSnapshot) {
+        self.update(|snapshot| {
+            snapshot.durable_state = Some(job.state);
+            snapshot.apply_transfer(
+                &job.transfer,
+                job.published_files,
+                job.root_target.is_some(),
+            );
+            snapshot.restored = job.attempt != 0;
+        });
+    }
     pub fn claimed(&self, job: &JobSnapshot) {
         self.update(|s| {
             s.attempt = Some(job.attempt);

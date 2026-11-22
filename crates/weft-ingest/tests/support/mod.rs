@@ -356,12 +356,13 @@ pub struct Harness {
 
 impl Harness {
     pub async fn open(mode: &str, timeout: Duration, budget: u64) -> Self {
+        Self::database(mode, timeout, budget, None).await
+    }
+
+    pub async fn database(mode: &str, timeout: Duration, budget: u64, url: Option<&str>) -> Self {
         let root = tempfile::tempdir().unwrap();
-        let store = Arc::new(
-            Store::open(&format!("sqlite:{}", root.path().join("jobs.db").display()))
-                .await
-                .unwrap(),
-        );
+        let local = format!("sqlite:{}", root.path().join("jobs.db").display());
+        let store = Arc::new(Store::open(url.unwrap_or(&local)).await.unwrap());
         let cas = FileStore::open(root.path().join("cas")).unwrap();
         let files = Arc::new(ManagedFiles::new(cas));
         let host = Host::new();

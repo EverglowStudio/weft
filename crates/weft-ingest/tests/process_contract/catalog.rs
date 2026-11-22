@@ -7,7 +7,10 @@ use weft_storage::jobs::SourceTarget;
 
 const FILES: u64 = 1000;
 
-async fn setup() -> (
+async fn setup(
+    files: u64,
+    page_delay_ms: u64,
+) -> (
     Harness,
     PluginHandle,
     SubmitJob,
@@ -25,10 +28,13 @@ async fn setup() -> (
     exe.env.extend([
         (
             "WEFT_FIXTURE_RECORDS".into(),
-            OsString::from(FILES.to_string()),
+            OsString::from(files.to_string()),
         ),
         ("WEFT_FIXTURE_PAGE_SIZE".into(), "100".into()),
-        ("WEFT_FIXTURE_PAGE_DELAY_MS".into(), "500".into()),
+        (
+            "WEFT_FIXTURE_PAGE_DELAY_MS".into(),
+            page_delay_ms.to_string().into(),
+        ),
         ("WEFT_FIXTURE_FILE_BYTES".into(), "1024".into()),
         ("WEFT_FIXTURE_MARKER".into(), marker.as_os_str().to_owned()),
         (
@@ -59,7 +65,7 @@ async fn setup() -> (
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "uses the separately built protocol fixture and publishes 1000 real files"]
 async fn pipelined_configurable_catalog() {
-    let (h, plugin, request, marker, received) = setup().await;
+    let (h, plugin, request, marker, received) = setup(FILES, 500).await;
     let started = Instant::now();
     let run = h
         .runtime
@@ -109,10 +115,12 @@ fn source(target: &Target) -> SourceTarget {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "separately times discovery and durable replay of the full synthetic catalog"]
-async fn isolated_discovery_and_download_times() {
-    let (h, plugin, request, marker, _signal) = setup().await;
+async fn persist_catalog(
+    h: &Harness,
+    plugin: &PluginHandle,
+    request: &SubmitJob,
+    files: u64,
+) -> f64 {
     let jobs = h.runtime.jobs();
     let claim = jobs
         .claim(&request.key, &request.target_node, "catalog-clock", 60_000)
@@ -141,6 +149,7 @@ async fn isolated_discovery_and_download_times() {
     h.store.publish_job_target(&claim, &root.key).await.unwrap();
     let mut cursor = Vec::new();
     let mut count = 0;
+    let mut heartbeat = Instant::now();
     loop {
         let page = plugin
             .discover(
@@ -167,14 +176,50 @@ async fn isolated_discovery_and_download_times() {
             .await
             .unwrap();
         count += inserted.len();
+        if heartbeat.elapsed() >= std::time::Duration::from_secs(10) {
+            jobs.heartbeat(&claim, 60_000).await.unwrap();
+            heartbeat = Instant::now();
+        }
         cursor = page.next_cursor;
         if cursor.is_empty() {
             break;
         }
     }
-    assert_eq!(count, FILES as usize);
+    assert_eq!(count as u64, files);
     let discovery_s = discovery.elapsed().as_secs_f64();
     jobs.pause(&claim).await.unwrap();
+    discovery_s
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "measures durable paged discovery using an external resident-memory sampler"]
+async fn durable_catalog_cardinality() {
+    let files = std::env::var("WEFT_CATALOG_CARDINALITY")
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    let (h, plugin, request, _, _) = setup(files, 0).await;
+    let elapsed = persist_catalog(&h, &plugin, &request, files).await;
+    let job = h
+        .runtime
+        .jobs()
+        .query(&request.key)
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
+    assert_eq!(job.targets, files + 1);
+    assert_eq!(job.transfer.files_known, files);
+    assert_eq!(job.transfer.directories_pending, 0);
+    println!("DURABLE_CATALOG entries={files} seconds={elapsed:.4}");
+    h.close(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "separately times discovery and durable replay of the full synthetic catalog"]
+async fn isolated_discovery_and_download_times() {
+    let (h, plugin, request, marker, _signal) = setup(FILES, 500).await;
+    let discovery_s = persist_catalog(&h, &plugin, &request, FILES).await;
     let download = Instant::now();
     let run = h
         .runtime
@@ -363,5 +408,167 @@ async fn killed_at_page_five_recovers_unique_publications() {
     files.close().await.unwrap();
     drop(runtime);
     drop(files);
+    Arc::try_unwrap(store).ok().unwrap().close().await.unwrap();
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "compares actual single and concurrent transfer throughput on isolated PostgreSQL"]
+async fn four_postgres_transfers() {
+    use futures::future::join_all;
+    use std::{sync::Arc, time::Duration};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use weft_core::{files::FileStore, managed_files::ManagedFiles};
+    use weft_ingest::{Config, IngestRuntime, JobKey};
+    use weft_plugin_host::{Endpoint, Executable, Host, Registration};
+    use weft_storage::{Store, items::ItemSpaceKey};
+
+    let store = Arc::new(
+        Store::open(&std::env::var("WEFT_TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap(),
+    );
+    let node = store.identity().await.unwrap();
+    let mut speeds = Vec::new();
+    for (group, (parallel, paced)) in [(false, false), (true, false), (false, true), (true, true)]
+        .into_iter()
+        .enumerate()
+    {
+        let root = tempfile::Builder::new()
+            .prefix("s1-pg-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let files = Arc::new(ManagedFiles::new(
+            FileStore::open(root.path().join("cas")).unwrap(),
+        ));
+        let runtime = IngestRuntime::open(
+            store.clone(),
+            files.clone(),
+            root.path().join("staging"),
+            Config {
+                lease_ms: 10_000,
+                call_timeout: WAIT,
+                max_staging_bytes: 64 << 20,
+            },
+        )
+        .await
+        .unwrap();
+        let host = Host::new();
+        let gate = root.path().join("frames");
+        let listener = tokio::net::UnixListener::bind(&gate).unwrap();
+        let pacing = tokio::spawn(async move {
+            if !paced {
+                return;
+            }
+            let mut producers = tokio::task::JoinSet::new();
+            for _ in 0..4 {
+                let (mut producer, _) = listener.accept().await.unwrap();
+                producers.spawn(async move {
+                    // An independent source supplies at most one 64 KiB frame per tick.
+                    let mut clock = tokio::time::interval(Duration::from_millis(8));
+                    clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    let mut last = 0;
+                    while let Ok(end) = producer.read_u64().await {
+                        assert!(end > last);
+                        last = end;
+                        clock.tick().await;
+                        producer.write_u8(1).await.unwrap();
+                    }
+                    assert!(last >= 8 << 20);
+                });
+            }
+            while let Some(result) = producers.join_next().await {
+                result.unwrap();
+            }
+        });
+        let mut batch = Vec::new();
+        let mut bytes = 0u64;
+        for index in 0..4 {
+            // Distinct lengths produce independent CAS objects for every measurement.
+            let size = (8 << 20) + (group * 4 + index) as u64;
+            bytes += size;
+            let plugin_id = format!("throughput-{index}");
+            let mut exe = Executable::new(std::env::var_os("WEFT_PROTOCOL_FIXTURE_BIN").unwrap());
+            exe.env.extend([
+                ("WEFT_FIXTURE_ID".into(), plugin_id.clone().into()),
+                ("WEFT_FIXTURE_FILE_BYTES".into(), size.to_string().into()),
+                ("WEFT_FIXTURE_CHUNK_BYTES".into(), "65536".into()),
+            ]);
+            if paced {
+                exe.env.insert(
+                    "WEFT_FIXTURE_FRAME_GATE".into(),
+                    gate.as_os_str().to_owned(),
+                );
+            }
+            let plugin = host
+                .register(Registration {
+                    plugin_id: plugin_id.clone(),
+                    artifact: "fixture-v1".into(),
+                    endpoint: Endpoint::Executable(exe),
+                    startup_timeout: WAIT,
+                    shutdown_timeout: WAIT,
+                })
+                .await
+                .unwrap();
+            let id = uuid::Uuid::new_v4().to_string();
+            let request = SubmitJob {
+                key: JobKey {
+                    namespace: "transfer-throughput".into(),
+                    command_id: id.clone(),
+                },
+                publication_scope: id.clone(),
+                target_node: node.clone(),
+                plugin_id,
+                artifact: "fixture-v1".into(),
+                max_file_bytes: size,
+                expected_root: None,
+                parent_item_id: None,
+                space: ItemSpaceKey {
+                    app_id: "fixture".into(),
+                    workspace_id: id,
+                },
+                source: "file-0".into(),
+                name: "data".into(),
+            };
+            runtime.submit(request.clone()).await.unwrap();
+            batch.push((request, plugin));
+        }
+        let start = Instant::now();
+        let work = batch.into_iter().map(|(request, plugin)| {
+            let runtime = &runtime;
+            async move {
+                let result = runtime
+                    .start(&request.key, plugin, vec![])
+                    .await
+                    .unwrap()
+                    .wait()
+                    .await
+                    .unwrap();
+                assert_eq!(result.published_bytes, request.max_file_bytes);
+            }
+        });
+        if parallel {
+            join_all(work).await;
+        } else {
+            for task in work {
+                task.await;
+            }
+        }
+        let elapsed = start.elapsed().as_secs_f64();
+        pacing.await.unwrap();
+        let mibps = bytes as f64 / 1048576. / elapsed;
+        println!(
+            "PG_DOWNLOAD concurrent={parallel} paced={paced} bytes={bytes} seconds={elapsed:.4} mib_per_s={mibps:.4}"
+        );
+        speeds.push(mibps);
+        runtime.close().await.unwrap();
+        host.close().await.unwrap();
+        files.close().await.unwrap();
+    }
+    println!(
+        "PG_SPEEDUP native={:.4} paced={:.4}",
+        speeds[1] / speeds[0],
+        speeds[3] / speeds[2]
+    );
     Arc::try_unwrap(store).ok().unwrap().close().await.unwrap();
 }
