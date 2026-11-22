@@ -5,11 +5,127 @@ use super::{
 };
 use libsqlite3_sys as ffi;
 use loro::{LoroDoc, bytes::Bytes};
-use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+use sea_orm::{
+    ConnectionTrait, DatabaseBackend, SqliteTransactionMode, Statement, TransactionOptions,
+    TransactionTrait,
+};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::Path, time::Instant};
-use tracing::instrument::WithSubscriber;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+use tracing::{
+    Event, Level, Metadata, Subscriber,
+    field::{Field, Visit},
+    instrument::WithSubscriber,
+};
+use tracing_subscriber::{
+    Layer, Registry,
+    layer::{Context, SubscriberExt},
+};
+use uuid::Uuid;
 use weft_storage::{Store, items::*};
+
+const SHARD_LOAD_TARGET: &str = "weft.items.shard_load";
+
+#[derive(Clone, Debug)]
+struct ShardLoadEvent {
+    doc_id: String,
+    cache_hit: bool,
+    elapsed_ns: u64,
+}
+
+#[derive(Clone, Default)]
+struct ShardLoadCollector {
+    events: Arc<Mutex<Vec<ShardLoadEvent>>>,
+}
+
+impl ShardLoadCollector {
+    fn subscriber(&self) -> impl Subscriber + Send + Sync + 'static {
+        Registry::default().with(self.clone())
+    }
+
+    fn take(&self) -> Vec<ShardLoadEvent> {
+        std::mem::take(&mut *self.events.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+#[derive(Default)]
+struct ShardLoadVisitor {
+    doc_id: Option<String>,
+    cache_hit: Option<bool>,
+    elapsed_ns: Option<u64>,
+}
+
+impl Visit for ShardLoadVisitor {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "doc_id" {
+            self.doc_id = Some(value.to_owned());
+        }
+    }
+
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        if field.name() == "cache_hit" {
+            self.cache_hit = Some(value);
+        }
+    }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        if field.name() == "elapsed_ns" {
+            self.elapsed_ns = Some(value);
+        }
+    }
+
+    fn record_debug(&mut self, _field: &Field, _value: &dyn std::fmt::Debug) {}
+}
+
+impl Layer<Registry> for ShardLoadCollector {
+    fn enabled(&self, metadata: &Metadata<'_>, _: Context<'_, Registry>) -> bool {
+        metadata.is_event()
+            && metadata.target() == SHARD_LOAD_TARGET
+            && *metadata.level() == Level::DEBUG
+    }
+
+    fn on_event(&self, event: &Event<'_>, _: Context<'_, Registry>) {
+        if event.metadata().target() != SHARD_LOAD_TARGET || *event.metadata().level() != Level::DEBUG
+        {
+            return;
+        }
+        let mut visitor = ShardLoadVisitor::default();
+        event.record(&mut visitor);
+        if let (Some(doc_id), Some(cache_hit), Some(elapsed_ns)) =
+            (visitor.doc_id, visitor.cache_hit, visitor.elapsed_ns)
+        {
+            self.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(ShardLoadEvent {
+                    doc_id,
+                    cache_hit,
+                    elapsed_ns,
+                });
+        }
+    }
+}
+
+fn latency_summary_us(samples: &[f64]) -> Value {
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let mean_us = if sorted.is_empty() {
+        0.0
+    } else {
+        sorted.iter().sum::<f64>() / sorted.len() as f64
+    };
+    json!({
+        "sample_count": sorted.len(),
+        "p50_us": percentile_us(&sorted, 0.50),
+        "p95_us": percentile_us(&sorted, 0.95),
+        "max_us": sorted.last().copied().unwrap_or(0.0),
+        "mean_us": mean_us,
+    })
+}
 
 struct SqliteStats {
     cache_write_pages: i32,
@@ -263,11 +379,30 @@ async fn measure_cold_shard_open(
     let key = fixture::space();
     let work_url = format!("sqlite://{}", work_path.display());
     let store = Store::open_existing(&work_url).await?;
+
+    // Freeze edited item shards deterministically (touched via mutation.rs:558 -> cache.rs:316).
+    let mut edited_item_shard_probes: BTreeMap<String, String> = BTreeMap::new();
+    let mut item_edit_counts: BTreeMap<String, usize> = BTreeMap::new();
     // Apply 32 small incremental batches so post-3.1 shards accumulate live tail fragments
     // before clean close flushes checkpoints.
     for step in 0..32u64 {
         let item_index = model::WORK_START + ((step * 271) % (options.count - model::WORK_START));
         let item_id = fixture.id(item_index)?;
+        let item_bytes = Uuid::parse_str(&item_id)?.as_bytes().to_vec();
+        let doc_row = store
+            .connection()
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "SELECT doc_id FROM weft_item WHERE item_id = ?",
+                [item_bytes.into()],
+            ))
+            .await?
+            .ok_or("cold-open item doc_id lookup failed")?;
+        let doc_id: String = doc_row.try_get("", "doc_id")?;
+        edited_item_shard_probes
+            .entry(doc_id.clone())
+            .or_insert_with(|| item_id.clone());
+        *item_edit_counts.entry(doc_id).or_default() += 1;
         let cmd = format!("stage3-cold-open-tail-{step:02}");
         let mutations = vec![ItemMutation::EditProperties {
             item: ItemRef::Id(item_id),
@@ -283,98 +418,288 @@ async fn measure_cold_shard_open(
             "cold-open tail batch failed",
         )?;
     }
+
+    // Freeze 16 deterministic edited entry shards (touched via mutation.rs:625 -> cache.rs:316).
+    let entry_rows = store
+        .connection()
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT doc_id, MIN(edge_id) AS edge_id FROM weft_item_edge WHERE alive = 1 GROUP BY doc_id ORDER BY doc_id LIMIT 16",
+        ))
+        .await?;
+    let mut edited_entry_shard_probes: BTreeMap<String, String> = BTreeMap::new();
+    for row in entry_rows {
+        let doc_id: String = row.try_get("", "doc_id")?;
+        let edge_bytes: Vec<u8> = row.try_get("", "edge_id")?;
+        let edge_id = Uuid::from_slice(&edge_bytes)?.to_string();
+        edited_entry_shard_probes.insert(doc_id, edge_id);
+    }
+    for step in 0..8u64 {
+        let cmd = format!("stage3-cold-open-entry-tail-{step:02}");
+        let mutations: Vec<ItemMutation> = edited_entry_shard_probes
+            .values()
+            .map(|edge_id| ItemMutation::EditEdgeProperties {
+                edge_id: edge_id.clone(),
+                mutations: vec![ItemPropertyMutation::MapSet {
+                    path: Vec::new(),
+                    key: "cold_probe".into(),
+                    value: ItemPropertyValue::Json(json!(step + 1)),
+                }],
+            })
+            .collect();
+        let result = store.item_mutate(&key, &cmd, None, &mutations).await?;
+        require(
+            result.receipt.applied && result.receipt.durable,
+            "cold-open entry tail batch failed",
+        )?;
+    }
+
     // Capture on-disk state while store is still open (before clean close checkpoints).
     vacuum_copy(&store, &snap_path).await?;
     store.close().await?;
 
     let snap_url = format!("sqlite://{}", snap_path.display());
     let snap_store = Store::open_existing(&snap_url).await?;
-    let rows = snap_store
+    let shard_columns: BTreeSet<String> = snap_store
         .connection()
-        .query_all_raw(Statement::from_sql_and_values(
+        .query_all_raw(Statement::from_string(
             DatabaseBackend::Sqlite,
-            "SELECT doc_id, kind, snapshot FROM weft_item_shard WHERE app_id = ? AND workspace_id = ? ORDER BY doc_id",
-            [key.app_id.clone().into(), key.workspace_id.clone().into()],
-        ))
-        .await?;
-    let has_tail_table = snap_store
-        .connection()
-        .query_one_raw(Statement::from_string(
-            DatabaseBackend::Sqlite,
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'weft_item_shard_tail'",
+            "PRAGMA table_info(weft_item_shard)",
         ))
         .await?
-        .is_some();
-    let mut tails: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
-    if has_tail_table {
-        let tail_rows = snap_store
+        .into_iter()
+        .map(|row| row.try_get::<String>("", "name"))
+        .collect::<std::result::Result<_, _>>()?;
+    let has_tail_columns =
+        shard_columns.contains("tail_batches") && shard_columns.contains("tail_bytes");
+    let mut tail_meta: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+    if has_tail_columns {
+        let meta_rows = snap_store
             .connection()
             .query_all_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Sqlite,
-                "SELECT doc_id, raw FROM weft_item_shard_tail WHERE app_id = ? AND workspace_id = ? ORDER BY doc_id, tail_seq",
+                "SELECT doc_id, tail_batches, tail_bytes FROM weft_item_shard WHERE app_id = ? AND workspace_id = ?",
                 [key.app_id.clone().into(), key.workspace_id.clone().into()],
             ))
             .await?;
-        for row in tail_rows {
+        for row in meta_rows {
             let doc_id: String = row.try_get("", "doc_id")?;
-            let raw: Vec<u8> = row.try_get("", "raw")?;
-            tails.entry(doc_id).or_default().push(raw);
+            let tb: i64 = row.try_get("", "tail_batches")?;
+            let tbytes: i64 = row.try_get("", "tail_bytes")?;
+            tail_meta.insert(doc_id, (tb, tbytes));
         }
     }
-    let mut shards: Vec<(String, Bytes, Vec<Vec<u8>>)> = Vec::with_capacity(rows.len());
-    for row in rows {
+    let shard_meta_rows = snap_store
+        .connection()
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "SELECT doc_id, kind, records, snapshot_bytes FROM weft_item_shard WHERE app_id = ? AND workspace_id = ? ORDER BY doc_id",
+            [key.app_id.clone().into(), key.workspace_id.clone().into()],
+        ))
+        .await?;
+    let mut shard_info: BTreeMap<String, (String, i64, i64)> = BTreeMap::new();
+    for row in shard_meta_rows {
         let doc_id: String = row.try_get("", "doc_id")?;
-        let snapshot: Vec<u8> = row.try_get("", "snapshot")?;
-        let shard_tails = tails.remove(&doc_id).unwrap_or_default();
-        shards.push((doc_id, Bytes::from(snapshot), shard_tails));
+        let kind: String = row.try_get("", "kind")?;
+        let records: i64 = row.try_get("", "records")?;
+        let snap_bytes: i64 = row.try_get("", "snapshot_bytes")?;
+        shard_info.insert(doc_id, (kind, records, snap_bytes));
     }
     snap_store.close().await?;
 
-    let shards_with_tail = shards.iter().filter(|(_, _, t)| !t.is_empty()).count();
-    let tail_fragments: usize = shards.iter().map(|(_, _, t)| t.len()).sum();
-    let mut per_shard_us = Vec::new();
-    let mut total_ms_samples = Vec::new();
-    for trial in 0..options.warmup + options.samples {
-        let mut trial_us = Vec::with_capacity(shards.len());
+    let frozen_item_ids: Vec<String> = edited_item_shard_probes.keys().cloned().collect();
+    let frozen_entry_ids: Vec<String> = edited_entry_shard_probes.keys().cloned().collect();
+    let frozen_item_set: BTreeSet<String> = frozen_item_ids.iter().cloned().collect();
+    let frozen_entry_set: BTreeSet<String> = frozen_entry_ids.iter().cloned().collect();
+    let expected_doc_ids: BTreeSet<String> = frozen_item_set
+        .union(&frozen_entry_set)
+        .cloned()
+        .collect();
+
+    let mut probe_mutations = Vec::with_capacity(expected_doc_ids.len());
+    for item_id in edited_item_shard_probes.values() {
+        probe_mutations.push(ItemMutation::EditProperties {
+            item: ItemRef::Id(item_id.clone()),
+            mutations: vec![ItemPropertyMutation::MapSet {
+                path: Vec::new(),
+                key: "cold_load_probe".into(),
+                value: ItemPropertyValue::Json(json!(1)),
+            }],
+        });
+    }
+    for edge_id in edited_entry_shard_probes.values() {
+        probe_mutations.push(ItemMutation::EditEdgeProperties {
+            edge_id: edge_id.clone(),
+            mutations: vec![ItemPropertyMutation::MapSet {
+                path: Vec::new(),
+                key: "cold_load_probe".into(),
+                value: ItemPropertyValue::Json(json!(1)),
+            }],
+        });
+    }
+
+    // Real production cold-cache miss benchmark: fresh Store::open_existing per trial,
+    // traversing mutation.rs:558 (items) & mutation.rs:625 (entries) -> cache.rs:316 load_shard,
+    // including SQL metadata/snapshot/(tail) reads, BLAKE3 verification, Loro decode, and header check.
+    // Rollback leaves snap_path byte-for-byte immutable across trials.
+    let cold_warmup = options.warmup.max(2);
+    let cold_trials = options.samples.max(20);
+    let mut item_load_us = Vec::new();
+    let mut entry_load_us = Vec::new();
+    let mut combined_load_us = Vec::new();
+    let mut per_shard_samples_us: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    let mut trial_total_ms = Vec::new();
+
+    for trial in 0..cold_warmup + cold_trials {
+        let trial_store = Store::open_existing(&snap_url).await?;
+        let before_cache = trial_store.item_cache_stats();
+        require(
+            before_cache.hits == 0 && before_cache.imports == 0,
+            "cold-open trial store did not start with an empty item cache",
+        )?;
+        let collector = ShardLoadCollector::default();
+        let tx = trial_store
+            .connection()
+            .begin_with_options(TransactionOptions {
+                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                ..Default::default()
+            })
+            .await?;
+        let cmd_id = format!("stage3-cold-load-probe-{trial:03}");
         let total_started = Instant::now();
-        for (_, snapshot, shard_tails) in &shards {
-            let started = Instant::now();
-            let doc = LoroDoc::from_snapshot_bytes(snapshot.clone())?;
-            if !shard_tails.is_empty() {
-                let detail = doc.import_batch_detailed(shard_tails)?;
-                require(
-                    detail.rollback_error.is_none() && detail.status.pending.is_none(),
-                    "cold-open tail import failed",
-                )?;
-            }
-            let _vv = doc.oplog_vv();
-            trial_us.push(started.elapsed().as_secs_f64() * 1e6);
-        }
+        let res = trial_store
+            .item_mutate_in_transaction(&tx, &key, &cmd_id, None, &probe_mutations)
+            .with_subscriber(collector.subscriber())
+            .await?;
         let total_ms = millis(total_started);
-        if trial >= options.warmup {
-            per_shard_us.extend(trial_us);
-            total_ms_samples.push(total_ms);
+        tx.rollback().await?;
+        require(
+            res.receipt.applied && res.receipt.durable,
+            "cold-open load_shard probe mutation failed",
+        )?;
+        let after_cache = trial_store.item_cache_stats();
+        trial_store.close().await?;
+
+        let events = collector.take();
+        require(
+            after_cache.hits == 0 && after_cache.imports == expected_doc_ids.len() as u64,
+            "cold-open trial cache stats mismatch (must be 100% cold misses)",
+        )?;
+        require(
+            events.len() == expected_doc_ids.len(),
+            "cold-open load_shard event count mismatch",
+        )?;
+        let mut observed_ids = BTreeSet::new();
+        for event in &events {
+            require(!event.cache_hit, "cold-open observed unexpected cache hit")?;
+            require(
+                observed_ids.insert(event.doc_id.clone()),
+                "cold-open observed duplicate doc_id in single trial",
+            )?;
+        }
+        require(
+            observed_ids == expected_doc_ids,
+            "cold-open observed doc_ids did not match frozen edited shard set",
+        )?;
+
+        if trial >= cold_warmup {
+            trial_total_ms.push(total_ms);
+            for event in events {
+                let us = event.elapsed_ns as f64 / 1000.0;
+                combined_load_us.push(us);
+                per_shard_samples_us
+                    .entry(event.doc_id.clone())
+                    .or_default()
+                    .push(us);
+                if frozen_item_set.contains(&event.doc_id) {
+                    item_load_us.push(us);
+                } else if frozen_entry_set.contains(&event.doc_id) {
+                    entry_load_us.push(us);
+                }
+            }
         }
     }
-    per_shard_us.sort_by(f64::total_cmp);
-    total_ms_samples.sort_by(f64::total_cmp);
-    let mean_us = if per_shard_us.is_empty() {
-        0.0
-    } else {
-        per_shard_us.iter().sum::<f64>() / per_shard_us.len() as f64
-    };
+    trial_total_ms.sort_by(f64::total_cmp);
+
+    let mut frozen_shard_details = Vec::with_capacity(expected_doc_ids.len());
+    let mut frozen_shards_with_tail = 0usize;
+    let mut frozen_total_tail_batches = 0i64;
+    let mut frozen_total_tail_bytes = 0i64;
+    for doc_id in &expected_doc_ids {
+        let (kind, records, snapshot_bytes) = shard_info
+            .get(doc_id)
+            .cloned()
+            .unwrap_or_else(|| ("unknown".into(), 0, 0));
+        let (tail_batches, tail_bytes) = tail_meta.get(doc_id).copied().unwrap_or((0, 0));
+        if tail_batches > 0 {
+            frozen_shards_with_tail += 1;
+        }
+        frozen_total_tail_batches += tail_batches;
+        frozen_total_tail_bytes += tail_bytes;
+        let samples = per_shard_samples_us
+            .get(doc_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        frozen_shard_details.push(json!({
+            "doc_id": doc_id,
+            "kind": kind,
+            "records": records,
+            "snapshot_bytes": snapshot_bytes,
+            "pre_probe_edit_batches": if kind == "items" { item_edit_counts.get(doc_id).copied().unwrap_or(0) } else { 8 },
+            "tail_batches": tail_batches,
+            "tail_bytes": tail_bytes,
+            "load_shard_us": latency_summary_us(samples),
+        }));
+    }
+
+    // Keep legacy in-memory decode diagnostic across all shards for continuity.
+    let diag_store = Store::open_existing(&snap_url).await?;
+    let all_rows = diag_store
+        .connection()
+        .query_all_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "SELECT doc_id, snapshot FROM weft_item_shard WHERE app_id = ? AND workspace_id = ? ORDER BY doc_id",
+            [key.app_id.clone().into(), key.workspace_id.clone().into()],
+        ))
+        .await?;
+    let mut all_snaps: Vec<Bytes> = Vec::with_capacity(all_rows.len());
+    for row in all_rows {
+        let snapshot: Vec<u8> = row.try_get("", "snapshot")?;
+        all_snaps.push(Bytes::from(snapshot));
+    }
+    diag_store.close().await?;
+    let mut decode_only_us = Vec::new();
+    for trial in 0..options.warmup + options.samples {
+        let mut trial_us = Vec::with_capacity(all_snaps.len());
+        for snapshot in &all_snaps {
+            let started = Instant::now();
+            if !snapshot.is_empty() {
+                let doc = LoroDoc::from_snapshot_bytes(snapshot.clone())?;
+                let _vv = doc.oplog_vv();
+            }
+            trial_us.push(started.elapsed().as_secs_f64() * 1e6);
+        }
+        if trial >= options.warmup {
+            decode_only_us.extend(trial_us);
+        }
+    }
+
     Ok(json!({
-        "total_shards": shards.len(),
-        "shards_with_tail": shards_with_tail,
-        "tail_fragments": tail_fragments,
-        "has_tail_table": has_tail_table,
-        "samples": options.samples,
-        "warmup": options.warmup,
-        "per_shard_p50_us": percentile_us(&per_shard_us, 0.50),
-        "per_shard_p95_us": percentile_us(&per_shard_us, 0.95),
-        "per_shard_max_us": per_shard_us.last().copied().unwrap_or(0.0),
-        "per_shard_mean_us": mean_us,
-        "all_shards_median_ms": total_ms_samples[total_ms_samples.len() / 2],
+        "total_shards": shard_info.len(),
+        "has_tail_columns": has_tail_columns,
+        "frozen_edited_item_shards": frozen_item_ids,
+        "frozen_edited_entry_shards": frozen_entry_ids,
+        "frozen_shards_with_tail": frozen_shards_with_tail,
+        "frozen_total_tail_batches": frozen_total_tail_batches,
+        "frozen_total_tail_bytes": frozen_total_tail_bytes,
+        "cold_trials": cold_trials,
+        "cold_warmup": cold_warmup,
+        "load_shard_cold_miss_items": latency_summary_us(&item_load_us),
+        "load_shard_cold_miss_entries": latency_summary_us(&entry_load_us),
+        "load_shard_cold_miss_combined": latency_summary_us(&combined_load_us),
+        "probe_tx_median_ms": trial_total_ms[trial_total_ms.len() / 2],
+        "frozen_shard_details": frozen_shard_details,
+        "decode_only_all_shards_diag": latency_summary_us(&decode_only_us),
     }))
 }
 
@@ -545,13 +870,29 @@ pub(super) async fn run(
         "stage3-metrics requires the F-10k seed",
     )?;
     let scratch = tempfile::tempdir()?;
-    let f_page = measure_f_page(store, fixture, scratch.path()).await?;
-    let cold_shard_open = measure_cold_shard_open(store, fixture, options, scratch.path()).await?;
-    let single_prop_update_10k =
-        measure_single_prop_update_10k(store, fixture, options, scratch.path()).await?;
-    Ok(json!({
-        "f_page": f_page,
-        "cold_shard_open": cold_shard_open,
-        "single_prop_update_10k": single_prop_update_10k,
-    }))
+    let case = options.case.as_deref();
+    let mut out = serde_json::Map::new();
+    if case.is_none() || case == Some("f-page") {
+        out.insert(
+            "f_page".into(),
+            measure_f_page(store, fixture, scratch.path()).await?,
+        );
+    }
+    if case.is_none() || case == Some("cold-open") {
+        out.insert(
+            "cold_shard_open".into(),
+            measure_cold_shard_open(store, fixture, options, scratch.path()).await?,
+        );
+    }
+    if case.is_none() || case == Some("prop10k") {
+        out.insert(
+            "single_prop_update_10k".into(),
+            measure_single_prop_update_10k(store, fixture, options, scratch.path()).await?,
+        );
+    }
+    require(
+        !out.is_empty(),
+        "stage3-metrics --case must be one of f-page, cold-open, prop10k",
+    )?;
+    Ok(Value::Object(out))
 }

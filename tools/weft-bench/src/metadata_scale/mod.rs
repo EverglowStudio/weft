@@ -169,8 +169,12 @@ impl Options {
             "rebuild/sync-target require audit",
         )?;
         require(
-            (result.phase == "sample") == result.case.is_some(),
-            "--case is required only for sample",
+            match result.phase.as_str() {
+                "sample" => result.case.is_some(),
+                "stage3-metrics" => true,
+                _ => result.case.is_none(),
+            },
+            "--case is required for sample and optional only for stage3-metrics",
         )?;
         transfer::options(&result)?;
         if result.phase == "grow" {

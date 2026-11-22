@@ -324,6 +324,14 @@ impl Store {
         if candidates.contains_key(id) {
             return Ok(());
         }
+        let shard_load_started = tracing::event_enabled!(
+            target: "weft.items.shard_load",
+            tracing::Level::DEBUG,
+            doc_id,
+            cache_hit,
+            elapsed_ns
+        )
+        .then(web_time::Instant::now);
         use shard::Column::*;
         let row = db!(shard::Entity::find_by_id((
             key.app_id.clone(),
@@ -371,6 +379,7 @@ impl Store {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(key, &row);
+        let cache_hit = cached.is_some();
         let doc = if let Some(doc) = cached {
             doc
         } else {
@@ -432,6 +441,15 @@ impl Store {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .observe(candidates);
+        if let Some(started) = shard_load_started {
+            let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            tracing::debug!(
+                target: "weft.items.shard_load",
+                doc_id = id,
+                cache_hit,
+                elapsed_ns
+            );
+        }
         Ok(())
     }
 }
