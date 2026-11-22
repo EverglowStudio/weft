@@ -604,23 +604,32 @@ async fn killed_at_page_five_recovers_unique_publications() {
 }
 
 #[cfg(feature = "postgres")]
-async fn committed(stats: &weft_storage::sea_orm::DatabaseConnection, name: &str) -> i64 {
+async fn committed(
+    stats: &weft_storage::sea_orm::DatabaseConnection,
+    name: &str,
+    after_disconnect: bool,
+) -> i64 {
     use weft_storage::sea_orm::{
         ConnectionTrait,
         sea_query::{Alias, Expr, ExprTrait, Query},
     };
     let query = Query::select()
         .column(Alias::new("xact_commit"))
+        .column(Alias::new("numbackends"))
         .from(Alias::new("pg_stat_database"))
         .and_where(Expr::col(Alias::new("datname")).eq(name))
         .to_owned();
-    stats
-        .query_one(&query)
-        .await
-        .unwrap()
-        .unwrap()
-        .try_get("", "xact_commit")
-        .unwrap()
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let row = stats.query_one(&query).await.unwrap().unwrap();
+            if !after_disconnect || row.try_get::<i32>("", "numbackends").unwrap() == 0 {
+                return row.try_get("", "xact_commit").unwrap();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("workload database still has connected backends")
 }
 
 #[cfg(feature = "postgres")]
@@ -819,7 +828,7 @@ async fn four_postgres_transfers() {
             batch.push((request, plugin));
         }
         flush_preflight_stats(&store).await;
-        let before = committed(&stats, &name).await;
+        let before = committed(&stats, &name, false).await;
         let start = Instant::now();
         let work = batch.into_iter().map(|(request, plugin)| {
             let runtime = &runtime;
@@ -849,9 +858,10 @@ async fn four_postgres_transfers() {
         host.close().await.unwrap();
         files.close().await.unwrap();
         drop(runtime);
-        // Closing every workload backend flushes its pending PostgreSQL statistics.
+        // Pool close returns before PostgreSQL finishes all backend exits. Wait on the
+        // separate observer database for the server's final counters, outside elapsed.
         Arc::try_unwrap(store).ok().unwrap().close().await.unwrap();
-        let delta = committed(&stats, &name).await - before;
+        let delta = committed(&stats, &name, true).await - before;
         if jobs == 0 {
             println!("PG_CONTROL jobs=0 xact_commit_delta={delta}");
             assert_eq!(
