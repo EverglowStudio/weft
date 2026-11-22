@@ -244,7 +244,7 @@ impl FileStore {
     ) -> FileResult<PathBuf> {
         file_io::phase(Phase::ObjectPublish, WaitReason::BlockingIo).observe_sync(|| {
             let destination = self.object_path(&summary.hash)?;
-            self.prepare_parent(&destination)?;
+            let directory = self.publication_directory(&destination)?;
             check_cancelled(stop)?;
             match fs::hard_link(source, &destination) {
                 Ok(()) => {}
@@ -261,7 +261,7 @@ impl FileStore {
                 Err(error) => return Err(error.into()),
             }
             // Publication has committed. Finish durability even if cancellation now races it.
-            sync_parent(&destination)?;
+            directory.sync_all()?;
             Ok(destination)
         })
     }
@@ -282,7 +282,7 @@ impl FileStore {
             }
             File::open(staged)?.sync_all()?;
             let destination = self.manifest_path(&summary.hash)?;
-            self.prepare_parent(&destination)?;
+            let directory = self.publication_directory(&destination)?;
             check_cancelled(stop)?;
             match fs::hard_link(staged, &destination) {
                 Ok(()) => {}
@@ -307,7 +307,7 @@ impl FileStore {
                 Err(error) => return Err(error.into()),
             }
             // A new hard link names the staged inode synced above.
-            sync_parent(&destination)?;
+            directory.sync_all()?;
             check_cancelled(stop)
         })
     }

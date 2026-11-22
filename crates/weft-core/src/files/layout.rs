@@ -94,6 +94,45 @@ impl FileStore {
         self.create_parents(destination, ensure_directory)
     }
 
+    /// Return the directory whose final link must be synced before acknowledging publication.
+    pub(super) fn publication_directory(&self, destination: &Path) -> FileResult<File> {
+        let path = destination
+            .parent()
+            .ok_or(FileError::Invalid("file has no parent directory"))?;
+        #[cfg(target_vendor = "apple")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            self.create_parents(destination, |dir| create_directory(dir).map(|_| ()))?;
+            let directory = File::open(path)?;
+            let device = directory.metadata()?.dev();
+            // Darwin F_FULLFSYNC persists all prior fsyncs on the same device. Include
+            // ancestor entries created by racing publishers. Other mounts require their
+            // own full flush. The caller fully syncs the leaf after creating the link.
+            for ancestor in path
+                .ancestors()
+                .skip(1)
+                .take_while(|entry| entry.starts_with(self.root.as_path()))
+            {
+                let parent = File::open(ancestor)?;
+                if parent.metadata()?.dev() != device {
+                    parent.sync_all()?;
+                    continue;
+                }
+                while let Err(error) = nix::unistd::fsync(&parent) {
+                    if error != nix::errno::Errno::EINTR {
+                        return Err(io::Error::from(error).into());
+                    }
+                }
+            }
+            Ok(directory)
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            self.prepare_parent(destination)?;
+            Ok(File::open(path)?)
+        }
+    }
+
     fn create_parents(
         &self,
         destination: &Path,
