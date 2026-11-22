@@ -29,6 +29,7 @@ pub struct WorkerConfig {
 type Closed = Shared<BoxFuture<'static, Result<()>>>;
 struct Inner {
     scratch: Arc<Scratch>,
+    prepared_only: bool,
     work: Work,
     tools: ToolIdentities,
     closed: Mutex<Option<Closed>>,
@@ -45,6 +46,15 @@ impl MediaDerive {
     /// Blocking filesystem/tool inspection before RPC admission. No background
     /// recovery runs: generation occurs only for an explicit canonical request.
     pub fn open(config: WorkerConfig) -> Result<Self> {
+        Self::open_mode(config, false)
+    }
+
+    /// Serve only a previously received and verified result in this private scratch.
+    pub fn open_prepared(config: WorkerConfig) -> Result<Self> {
+        Self::open_mode(config, true)
+    }
+
+    fn open_mode(config: WorkerConfig, prepared_only: bool) -> Result<Self> {
         let scratch = Arc::new(Scratch::open(
             &config.scratch_root,
             &config.cas_root,
@@ -56,6 +66,7 @@ impl MediaDerive {
         Ok(Self {
             inner: Arc::new(Inner {
                 scratch,
+                prepared_only,
                 work: Work::new(),
                 tools,
                 closed: Mutex::new(None),
@@ -101,9 +112,16 @@ impl MediaDerive {
 
     async fn prepare(&self, request: DerivationRequest, call: &Call) -> Result<DerivationReport> {
         let scratch = self.inner.scratch.clone();
+        let prepared = self.inner.prepared_only;
         self.inner
             .work
-            .run(call, move |stop| scratch.prepare(&request, stop))
+            .run(call, move |stop| {
+                if prepared {
+                    scratch.report(&request, stop)
+                } else {
+                    scratch.prepare(&request, stop)
+                }
+            })
             .await
     }
 }

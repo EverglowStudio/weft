@@ -130,9 +130,8 @@ Target proofs are historical: read `TargetSnapshot.publication`, source and inte
 under the original JobKey. `publication_object` reports the current ledger and
 must not replace a historical proof. Lost SQL acknowledgement reads the original
 result before constructing any new command or looking at a newer space version.
-Files commit independently. Cancelling a directory import preserves earlier
-publications. For each directory, the producer persists a bounded Discover
-page and its next cursor in one transaction. It enqueues the newly inserted
+Sealed files are published in bounded batches of up to four. Each file retains its own object, reference and publication receipt. One batch updates the Item space counters once. Cancelling a directory import preserves earlier
+publications. For each directory, the producer persists each bounded Discover frame and its continuation cursor in one transaction. It enqueues the newly inserted
 targets in provider order. Additional parents point to the same Item. A restart
 first replays unfinished files in key order and then resumes directory cursors.
 The download queue holds 256 targets. A full queue makes the producer wait
@@ -183,8 +182,11 @@ Recovery is explicit:
 | SQL committed, acknowledgement lost | Read the exact historical result and return its original UUIDs/receipt without another mutation or count. |
 | Old response buffered after cancellation/takeover | The SQL guard rejects its old token/attempt even if all bytes and CAS checks succeeded. |
 
-The runtime acquires a permit for the provider before a global permit. It admits
-at most two active jobs per provider, eight globally, and 128 waiters. Plugin
+The runtime acquires a provider permit before a worker permit. Downloads admit
+at most eight active jobs and 128 waiters. The provider limit defaults to two
+and the manifest can lower it. Trusted host media workers use `start_processing`
+to publish derivatives with two independent slots and 32 waiters. They share the
+same job ledger, CAS publication and cancellation barriers. Plugin
 SDK/host independently keeps its 8 host slots, 2 slots per plugin, 128 queued
 calls and cumulative eight-frame credit. Raw data frames are at most 256 KiB.
 Discovery and durable query pages

@@ -48,7 +48,7 @@ impl Transfer {
     pub fn download(store: FileStore, remote: Arc<dyn FileRemote>, hash: &str) -> FileResult<Self> {
         validate_hash(hash)?;
         let file_use = store.acquire_use()?;
-        Self::download_with_use(store, remote, hash, file_use)
+        Self::download_with_use(store, remote, hash, file_use, false)
     }
 
     /// The caller must supply the guard obtained from this same store. Only ManagedFiles
@@ -58,6 +58,7 @@ impl Transfer {
         remote: Arc<dyn FileRemote>,
         hash: &str,
         file_use: FileUse,
+        queue_same_object: bool,
     ) -> FileResult<Self> {
         validate_hash(hash)?;
         let initial = TransferState {
@@ -81,8 +82,14 @@ impl Transfer {
                 let _file_use = file_use;
                 use crate::diagnostics::{Observation, Operation, Outcome};
                 let observation = Observation::begin(Operation::FileTransfer);
-                let result =
-                    runtime.block_on(download(store, remote, &hash, &cancelled, &progress));
+                let result = runtime.block_on(download(
+                    store,
+                    remote,
+                    &hash,
+                    &cancelled,
+                    &progress,
+                    queue_same_object,
+                ));
                 observation.finish(match &result {
                     Ok(_) => Outcome::Succeeded,
                     Err(FileError::Cancelled) => Outcome::Interrupted,
@@ -147,10 +154,11 @@ async fn download(
     hash: &str,
     stop: &CancellationToken,
     states: &watch::Sender<TransferState>,
+    queue_same_object: bool,
 ) -> FileResult<PathBuf> {
     check_cancelled(stop)?;
     // The original blocking closure owns the admission guard through this entire future.
-    let _writer = store.writer()?;
+    let _writer = store.object_writer(hash, queue_same_object.then_some(stop))?;
     // Published content can recover offline, but only after checking every chunk and the root.
     if store.object_path(hash)?.try_exists()? {
         let summary = store.manifest(hash)?;

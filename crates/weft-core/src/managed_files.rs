@@ -1,7 +1,7 @@
 //! Owner-scoped native CAS work, independent of the database actor.
 //!
 //! Shared reads have a separate bounded queue so writers cannot delay new reader admission. I/O
-//! runs on blocking workers; downloads retain the existing Transfer protocol and writer lock.
+//! runs on blocking workers; downloads retain the existing Transfer protocol and per-object exclusion.
 //! Exclusive stream writers, like readers, are handed to a caller-owned blocking worker;
 //! only their stopped candidates enter this runtime's publication queue.
 //! Dropping a request handle only detaches its observer. Explicit cancellation or runtime close
@@ -444,7 +444,7 @@ async fn run(
     stop: CancellationToken,
 ) -> Result<(), TaskError> {
     let (writers, readers) = tokio::join!(
-        run_queue(store.clone(), writes, stop.clone(), 1),
+        run_queue(store.clone(), writes, stop.clone(), 4),
         run_queue(store, reads, stop, 4),
     );
     writers.and(readers)
@@ -689,7 +689,7 @@ impl Download {
         } = self;
         // This is the guard acquired from this runtime's store before queue admission.
         // Move it into the existing transfer worker; never reopen the lock on this async task.
-        let transfer = match Transfer::download_with_use(store, remote, &hash, file_use) {
+        let transfer = match Transfer::download_with_use(store, remote, &hash, file_use, true) {
             Ok(transfer) => transfer,
             Err(error) => return Self::finish(states, reply, Err(error), None),
         };

@@ -32,6 +32,14 @@ The modules have separate responsibilities: `types` owns canonical parameters;
 SDK trait; `run` owns durable ingest plus the extra provider cleanup barrier. The executable
 in this crate is the only additional process entry point.
 
+
+`render_remux` takes a verified original in an isolated directory and renders
+and checks a fixed MP4 stream copy with the worker's trusted tools. Its
+`DerivationReport` pins the original, operation, producer and output digest.
+`publish_prepared` accepts that report and its verified output through the
+normal durable ingest and publication checks. This allows a paired node to
+perform the render while the original owner publishes the derived Item.
+
 `start_video_probe(source: CasSource, tools: ToolIdentity, config: WorkerConfig,
 executable: PathBuf) -> Result<VideoProbeRun>` is the read-only CAS stream entry
 point. Its `wait(&self)` and `cancel_and_wait(&self)` both return

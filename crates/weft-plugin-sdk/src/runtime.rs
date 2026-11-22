@@ -21,24 +21,32 @@ use tokio::{net::UnixListener, runtime::Handle, sync::Notify, task::JoinSet};
 use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
 
 pub type PluginStream = connectrpc::ServiceStream<ReadFrame>;
+pub type DiscoveryStream = connectrpc::ServiceStream<DiscoveryFrame>;
+pub type UnixDiscoveryClient = DiscoveryServiceClient<connectrpc::client::SharedHttp2Connection>;
 pub type UnixClient = PluginServiceClient<connectrpc::client::SharedHttp2Connection>;
 
 /// Connect eagerly so startup failures are observed before registration.
 pub async fn connect(path: impl AsRef<Path>) -> Result<UnixClient, ConnectError> {
-    let uri = "http://weft.plugin"
+    Ok(connect_services(path).await?.0)
+}
+
+/// Share a single HTTP/2 connection between control, file and discovery calls.
+pub async fn connect_services(
+    path: impl AsRef<Path>,
+) -> Result<(UnixClient, UnixDiscoveryClient), ConnectError> {
+    let uri: hyper::Uri = "http://weft.plugin"
         .parse()
         .expect("constant plugin authority");
     let connection =
-        connectrpc::client::Http2Connection::connect_unix(path.as_ref().to_path_buf(), uri).await?;
-    Ok(PluginServiceClient::new(
-        connection.shared(16),
-        connectrpc::client::ClientConfig::new(
-            "http://weft.plugin"
-                .parse()
-                .expect("constant plugin authority"),
-        )
+        connectrpc::client::Http2Connection::connect_unix(path.as_ref().to_path_buf(), uri.clone())
+            .await?
+            .shared(16);
+    let config = connectrpc::client::ClientConfig::new(uri)
         .with_default_max_message_size(MAX_CONTROL_BYTES)
-        .with_default_element_memory_limit(MAX_CONTROL_BYTES * 2),
+        .with_default_element_memory_limit(MAX_CONTROL_BYTES * 2);
+    Ok((
+        PluginServiceClient::new(connection.clone(), config.clone()),
+        DiscoveryServiceClient::new(connection, config),
     ))
 }
 
@@ -60,6 +68,16 @@ pub trait Plugin: Send + Sync + 'static {
         call: Call,
         request: DiscoverRequest,
     ) -> impl Future<Output = Result<DiscoverResponse, ConnectError>> + Send;
+    /// Advertise streaming_discover only when this authoritative stream is implemented.
+    fn discover_stream(
+        &self,
+        _call: Call,
+        _request: DiscoverRequest,
+    ) -> impl Future<Output = Result<DiscoveryStream, ConnectError>> + Send {
+        std::future::ready(Err(ConnectError::unimplemented(
+            "streaming discovery unavailable",
+        )))
+    }
     fn resolve(
         &self,
         call: Call,
@@ -101,6 +119,7 @@ struct Credit {
     consumed: u64,
 }
 struct Active {
+    listing: bool,
     operation: Option<String>,
     cancelled: CancellationToken,
     finished: CancellationToken,
@@ -201,12 +220,12 @@ impl<P: Plugin> CallGuard<P> {
             progress: self.active.progress.clone(),
         }
     }
-    async fn credit(&self) -> Result<(), ConnectError> {
+    async fn credit(&self, limit: u64) -> Result<(), ConnectError> {
         loop {
             let changed = self.active.changed.notified();
             {
                 let credit = self.active.credit.lock().expect("plugin credit lock");
-                if credit.sent - credit.consumed < MAX_IN_FLIGHT as u64 {
+                if credit.sent - credit.consumed < limit {
                     return Ok(());
                 }
             }
@@ -219,13 +238,13 @@ impl<P: Plugin> CallGuard<P> {
     }
 }
 
-struct ReadLease<P: Plugin> {
+struct StreamLease<P: Plugin, T> {
     // Fields drop in declaration order: release provider resources before the
     // call guard schedules asynchronous cleanup and eventual lease retirement.
-    provider: PluginStream,
+    provider: connectrpc::ServiceStream<T>,
     call: CallGuard<P>,
 }
-impl<P: Plugin> Drop for ReadLease<P> {
+impl<P: Plugin, T> Drop for StreamLease<P, T> {
     fn drop(&mut self) {
         // HTTP/2 may drop the response before a Cancel RPC arrives. Notify the
         // provider before its stream destructor runs on that path as well.
@@ -261,6 +280,14 @@ impl<P: Plugin> Server<P> {
         invocation: Option<&Invocation>,
         capability: &str,
     ) -> Result<CallGuard<P>, ConnectError> {
+        self.begin_lane(invocation, capability, false)
+    }
+    fn begin_lane(
+        &self,
+        invocation: Option<&Invocation>,
+        capability: &str,
+        listing: bool,
+    ) -> Result<CallGuard<P>, ConnectError> {
         if !self
             .manifest
             .capabilities
@@ -290,6 +317,11 @@ impl<P: Plugin> Server<P> {
             .get(&key)
             .cloned()
             .ok_or_else(|| ConnectError::aborted("plugin invocation lease is not active"))?;
+        if entry.listing != listing {
+            return Err(ConnectError::failed_precondition(
+                "incorrect discovery admission lane",
+            ));
+        }
         if entry.cancelled.is_cancelled() {
             return Err(ConnectError::aborted("plugin invocation was cancelled"));
         }
@@ -316,8 +348,10 @@ impl<P: Plugin> Server<P> {
     pub async fn serve(self, listener: UnixListener, stop: CancellationToken) -> io::Result<()> {
         let state = self.state.clone();
         let _stop_on_drop = state.stop.clone().drop_guard();
+        let server = Arc::new(self);
+        let router = PluginServiceExt::register(server.clone(), connectrpc::Router::new());
         let service =
-            connectrpc::ConnectRpcService::new(Arc::new(self).register(connectrpc::Router::new()))
+            connectrpc::ConnectRpcService::new(DiscoveryServiceExt::register(server, router))
                 .with_limits(
                     connectrpc::Limits::default()
                         .with_max_request_body_size(MAX_CONTROL_BYTES)
@@ -378,12 +412,20 @@ impl<P: Plugin> PluginService for Server<P> {
         _: RequestContext,
         request: ServiceRequest<'_, Hello>,
     ) -> ServiceResult<Manifest> {
-        if request.protocol_version != PROTOCOL_VERSION {
-            return Err(ConnectError::failed_precondition(
-                "unsupported plugin protocol version",
-            ));
-        }
-        Ok(Response::new(self.manifest.clone()))
+        let mut manifest = self.manifest.clone();
+        manifest.protocol_version = negotiate_protocol(
+            protocol_range(
+                manifest.protocol_version,
+                manifest.min_protocol_version,
+                manifest.max_protocol_version,
+            )?,
+            protocol_range(
+                request.protocol_version,
+                request.min_protocol_version,
+                request.max_protocol_version,
+            )?,
+        )?;
+        Ok(Response::new(manifest))
     }
     async fn open(
         &self,
@@ -435,7 +477,18 @@ impl<P: Plugin> PluginService for Server<P> {
                     })
                 };
                 if pending.is_empty() {
-                    if active.len() >= PLUGIN_SLOTS {
+                    let listing = invocation.discovery_listing;
+                    let limit = if listing {
+                        usize::from(self.manifest.streaming_discover)
+                    } else {
+                        PLUGIN_SLOTS
+                    };
+                    if active
+                        .values()
+                        .filter(|entry| entry.listing == listing)
+                        .count()
+                        >= limit
+                    {
                         return Err(ConnectError::resource_exhausted(
                             "plugin execution slots exhausted",
                         ));
@@ -456,6 +509,7 @@ impl<P: Plugin> PluginService for Server<P> {
                             invocation.lease_id,
                         ),
                         Arc::new(Active {
+                            listing,
                             operation: operation.map(str::to_owned),
                             cancelled: self.state.stop.child_token(),
                             finished: CancellationToken::new(),
@@ -637,7 +691,7 @@ impl<P: Plugin> PluginService for Server<P> {
         };
         // Own both values before constructing the lazy output, so dropping an
         // output that has never been polled follows the same cleanup order.
-        let lease = ReadLease {
+        let lease = StreamLease {
             provider: stream,
             call: guard,
         };
@@ -646,7 +700,7 @@ impl<P: Plugin> PluginService for Server<P> {
             let mut complete = false;
             let mut progress_at: Option<tokio::time::Instant> = None;
             loop {
-                if !complete { lease.call.credit().await?; }
+                if !complete { lease.call.credit(MAX_IN_FLIGHT as u64).await?; }
                 let frame = tokio::select! {
                     biased;
                     _ = lease.call.active.cancelled.cancelled() => Err(ConnectError::canceled("plugin call cancelled")),
@@ -789,3 +843,59 @@ fn retire(
 #[cfg(test)]
 #[path = "runtime_contract.rs"]
 mod contract;
+
+#[allow(refining_impl_trait)]
+impl<P: Plugin> DiscoveryService for Server<P> {
+    async fn discover(
+        &self,
+        _: RequestContext,
+        request: ServiceRequest<'_, DiscoverRequest>,
+    ) -> ServiceResult<DiscoveryStream> {
+        let request = request.to_owned_message();
+        if !self.manifest.streaming_discover {
+            return Err(ConnectError::unimplemented(
+                "streaming discovery unavailable",
+            ));
+        }
+        let mut validator = DiscoveryValidator::new(&request)?;
+        let guard = self.begin_lane(
+            request.invocation.as_option(),
+            "discover",
+            !request.describe_only,
+        )?;
+        let call = guard.call();
+        let provider = {
+            let work = self.plugin.discover_stream(call.clone(), request);
+            tokio::pin!(work);
+            let cancel_before_drop = call.cancelled.clone().drop_guard();
+            let stream = tokio::select! { biased;
+                _ = call.cancelled.cancelled() => return Err(ConnectError::canceled("discovery cancelled")),
+                result = &mut work => result?,
+            };
+            drop(cancel_before_drop.disarm());
+            stream
+        };
+        let lease = StreamLease {
+            provider,
+            call: guard,
+        };
+        let stream: DiscoveryStream = Box::pin(async_stream::try_stream! {
+            let mut lease = lease;
+            let mut final_batch = false;
+            loop {
+                if !final_batch { lease.call.credit(1).await?; }
+                let frame = tokio::select! { biased;
+                    _ = lease.call.active.cancelled.cancelled() => Err(ConnectError::canceled("discovery cancelled")),
+                    frame = lease.provider.next() => Ok(frame),
+                }?;
+                let Some(frame) = frame else { validator.finish()?; break };
+                let frame = frame?;
+                validator.accept(&frame)?;
+                final_batch = frame.r#final;
+                lease.call.active.credit.lock().expect("plugin credit lock").sent = frame.sequence;
+                yield frame;
+            }
+        });
+        Ok(Response::new(stream))
+    }
+}

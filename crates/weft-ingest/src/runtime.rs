@@ -32,6 +32,30 @@ tokio::task_local! { static IN_COMPLETION_OBSERVER: (); }
 
 type Completion = Shared<BoxFuture<'static, Result<JobRecord>>>;
 
+const PROCESSING_SLOTS: usize = 2;
+const PROCESSING_QUEUE: usize = 32;
+const MAX_ACTIVE: usize = HOST_SLOTS + MAX_QUEUED + PROCESSING_SLOTS + PROCESSING_QUEUE;
+
+struct WorkPool {
+    running: Arc<Semaphore>,
+    waiting: Arc<Semaphore>,
+}
+
+impl WorkPool {
+    fn new(running: usize, waiting: usize) -> Self {
+        Self {
+            running: Arc::new(Semaphore::new(running)),
+            waiting: Arc::new(Semaphore::new(waiting)),
+        }
+    }
+}
+
+struct QueuedRun {
+    waiting: OwnedSemaphorePermit,
+    running: Arc<Semaphore>,
+    observation: file_io::PhaseGuard,
+}
+
 /// A host wakeup after an owned attempt/control task has drained. This is not a
 /// publication acknowledgment. The callback is fixed at construction and is
 /// awaited even when every RunHandle/wait observer has been dropped.
@@ -85,7 +109,8 @@ impl Config {
 }
 
 /// The caller owns Store, ManagedFiles and plugin Host lifetimes. Close ingest
-/// first, then Host/ManagedFiles, then the database. No implicit recovery runs.
+/// first, then Host/ManagedFiles, then the database. Opening releases interrupted
+/// claims for this staging directory so the host can resume them.
 pub struct IngestRuntime {
     inner: Arc<Inner>,
 }
@@ -100,8 +125,8 @@ pub(crate) struct Inner {
     node: String,
     worker: String,
     stop: CancellationToken,
-    slots: Arc<Semaphore>,
-    queue: Arc<Semaphore>,
+    downloads: WorkPool,
+    processing: WorkPool,
     admission: Mutex<Admission>,
     failure: Mutex<Option<Error>>,
 }
@@ -194,6 +219,8 @@ impl IngestRuntime {
         }
         staging.check_budget()?;
         let node = store.identity().await?;
+        let worker = staging.worker_id.clone();
+        jobs.recover_worker(&node, &worker).await?;
         Ok(Self {
             inner: Arc::new(Inner {
                 store,
@@ -203,10 +230,10 @@ impl IngestRuntime {
                 config,
                 completion,
                 node,
-                worker: uuid::Uuid::now_v7().to_string(),
+                worker,
                 stop: CancellationToken::new(),
-                slots: Arc::new(Semaphore::new(HOST_SLOTS)),
-                queue: Arc::new(Semaphore::new(MAX_QUEUED)),
+                downloads: WorkPool::new(HOST_SLOTS, MAX_QUEUED),
+                processing: WorkPool::new(PROCESSING_SLOTS, PROCESSING_QUEUE),
                 admission: Mutex::new(Admission::default()),
                 failure: Mutex::new(None),
             }),
@@ -292,8 +319,25 @@ impl IngestRuntime {
         if context.len() > weft_plugin_sdk::MAX_CONTROL_BYTES {
             return Err(Error::Capacity);
         }
-        self.start_inner(key, plugin, ContextInput::Fixed(context))
-            .await
+        self.start_inner(
+            key,
+            plugin,
+            ContextInput::Fixed(context),
+            &self.inner.downloads,
+        )
+        .await
+    }
+
+    /// Run a trusted local processing worker against an existing CAS source.
+    /// Its publication uses the ordinary durable job and its own bounded pool.
+    pub async fn start_processing(&self, key: &JobKey, plugin: PluginHandle) -> Result<RunHandle> {
+        self.start_inner(
+            key,
+            plugin,
+            ContextInput::Fixed(Vec::new()),
+            &self.inner.processing,
+        )
+        .await
     }
 
     /// Prepare transient context using the actual claim's invocation. Preparation
@@ -304,8 +348,13 @@ impl IngestRuntime {
         plugin: PluginHandle,
         prepare: ContextPreparation,
     ) -> Result<RunHandle> {
-        self.start_inner(key, plugin, ContextInput::Prepared(prepare))
-            .await
+        self.start_inner(
+            key,
+            plugin,
+            ContextInput::Prepared(prepare),
+            &self.inner.downloads,
+        )
+        .await
     }
 
     async fn start_inner(
@@ -313,6 +362,7 @@ impl IngestRuntime {
         key: &JobKey,
         plugin: PluginHandle,
         context: ContextInput,
+        pool: &WorkPool,
     ) -> Result<RunHandle> {
         let (record, transfer) = self.inner.jobs.query_with_transfer(key).await?;
         let snapshot = record.into_full()?;
@@ -341,15 +391,15 @@ impl IngestRuntime {
         if snapshot.state == JobState::Cancelled {
             return Err(JobError::LeaseLost.into());
         }
-        if active.len() >= HOST_SLOTS + MAX_QUEUED {
+        if active.len() >= MAX_ACTIVE {
             return Err(Error::Capacity);
         }
-        let queued = self
-            .inner
-            .queue
+        let queued = pool
+            .waiting
             .clone()
             .try_acquire_owned()
             .map_err(|_| Error::Capacity)?;
+        let running = pool.running.clone();
         let stop = CancellationToken::new();
         let inner = self.inner.clone();
         let task_key = key.clone();
@@ -389,7 +439,11 @@ impl IngestRuntime {
                                 plugin,
                                 context,
                                 task_stop,
-                                (queued, queue),
+                                QueuedRun {
+                                    waiting: queued,
+                                    running,
+                                    observation: queue,
+                                },
                                 &task_progress,
                             )
                             .await
@@ -429,6 +483,29 @@ impl IngestRuntime {
         })
     }
 
+    /// A manual pause revokes the claim before draining the local worker.
+    pub async fn pause_by_user(&self, key: &JobKey) -> Result<JobRecord> {
+        let record = self.inner.jobs.pause_by_user(key).await?;
+        let done = self
+            .inner
+            .admission
+            .lock()
+            .expect("ingest admission")
+            .active
+            .get(key)
+            .map(|active| {
+                active.stop.cancel();
+                active.done.clone()
+            });
+        if let Some(done) = done
+            && let Err(error) = done.await
+            && !error.interrupted()
+        {
+            return Err(error);
+        }
+        Ok(record)
+    }
+
     pub async fn cancel_and_wait(&self, key: &JobKey) -> Result<JobRecord> {
         key.validate()?;
         let done = {
@@ -450,7 +527,7 @@ impl IngestRuntime {
                 // A completed failure can include scratch cleanup failure.
                 // Retry withdrawal/cleanup while retaining its prior error.
                 self.inner.reap_completed(active, Some(key));
-                if !active.contains_key(key) && active.len() >= HOST_SLOTS + MAX_QUEUED {
+                if !active.contains_key(key) && active.len() >= MAX_ACTIVE {
                     return Err(Error::Capacity);
                 }
                 let progress = active
@@ -536,7 +613,7 @@ impl IngestRuntime {
                 entry.done.clone()
             } else {
                 self.inner.reap_completed(active, Some(key));
-                if !active.contains_key(key) && active.len() >= HOST_SLOTS + MAX_QUEUED {
+                if !active.contains_key(key) && active.len() >= MAX_ACTIVE {
                     return Err(Error::Capacity);
                 }
                 let progress = ProgressState::new(key.clone(), self.inner.node.clone(), true);
@@ -792,10 +869,9 @@ impl Inner {
         plugin: PluginHandle,
         context: ContextInput,
         stop: CancellationToken,
-        admission: (OwnedSemaphorePermit, file_io::PhaseGuard),
+        queued: QueuedRun,
         progress: &ProgressState,
     ) -> Result<JobSnapshot> {
-        let (queued, queue) = admission;
         let plugin_slots = {
             let mut admission = self.admission.lock().expect("ingest admission");
             admission
@@ -806,24 +882,28 @@ impl Inner {
                 .entry(plugin.manifest().plugin_id.clone())
                 .or_default();
             entry.upgrade().unwrap_or_else(|| {
-                let slots = Arc::new(Semaphore::new(PLUGIN_SLOTS));
+                let limit = plugin
+                    .manifest()
+                    .max_concurrent_jobs
+                    .map_or(PLUGIN_SLOTS, |limit| (limit as usize).min(PLUGIN_SLOTS));
+                let slots = Arc::new(Semaphore::new(limit));
                 *entry = Arc::downgrade(&slots);
                 slots
             })
         };
         // A slow provider may queue for its own limit without occupying host capacity.
-        let (_provider, _host) = queue.observe(async {
+        let (_provider, _host) = queued.observation.observe(async {
             tokio::select! { biased;
                 _ = self.stop.cancelled() => Err(Error::Cancelled),
                 _ = stop.cancelled() => Err(Error::Cancelled),
                 permits = async {
                     let provider = plugin_slots.acquire_owned().await.map_err(|_| Error::Closed)?;
-                    let host = self.slots.acquire().await.map_err(|_| Error::Closed)?;
+                    let host = queued.running.acquire().await.map_err(|_| Error::Closed)?;
                     Ok((provider, host))
                 } => permits,
             }
         }).await?;
-        drop(queued);
+        drop(queued.waiting);
         let claim = file_io::phase(Phase::Claim, WaitReason::Database)
             .observe(async {
                 let claim = self
@@ -860,13 +940,16 @@ impl Inner {
             claim.snapshot().attempt,
         )?;
         let disk_stop = weft_core::CancellationToken::new();
-        let writer_stop = CancellationToken::new();
+        let context_stop = CancellationToken::new();
+        // Stopping sibling writers after a file failure must preserve the route
+        // lease until the host observes that failure and joins the attempt.
+        let writer_stop = context_stop.child_token();
         let work = async {
             let context = match context {
                 ContextInput::Fixed(bytes) => bytes,
                 ContextInput::Prepared(prepare) => {
                     file_io::phase(Phase::ContextPreparation, WaitReason::Provider)
-                        .observe(prepare(attempt.clone(), writer_stop.clone()))
+                        .observe(prepare(attempt.clone(), context_stop.clone()))
                         .await
                         .map_err(|error| Error::ContextPreparation(Arc::new(error)))?
                 }
@@ -928,7 +1011,7 @@ impl Inner {
                 progress.draining();
                 attempt.cancel();
                 disk_stop.cancel();
-                writer_stop.cancel();
+                context_stop.cancel();
                 heartbeat_stop.cancel();
             }
         };

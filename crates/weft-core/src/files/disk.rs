@@ -52,7 +52,6 @@ impl FileStore {
     ) -> FileResult<Manifest> {
         check_cancelled(stop)?;
         let _file_use = self.acquire_use()?;
-        let _writer = self.writer()?;
         let source = source.as_ref();
         regular_or_missing(source)?;
         let mut input = File::open(source)?;
@@ -79,6 +78,7 @@ impl FileStore {
         check_cancelled(stop)?;
         // Validate a pre-existing object against the verified candidate BEFORE exposing a new
         // manifest. Corrupt or incomplete existing objects are never overwritten or repaired.
+        let _writer = self.object_writer(&summary.hash, Some(stop))?;
         self.verify_existing_object(&summary, &mut manifest, stop)?;
         check_source(source, &input, &before)?;
         check_cancelled(stop)?;
@@ -112,7 +112,6 @@ impl FileStore {
     ) -> FileResult<Manifest> {
         check_cancelled(stop)?;
         let _file_use = self.acquire_use()?;
-        let _writer = self.writer()?;
         let source = source.as_ref();
         regular_or_missing(source)?;
         let mut input = File::open(source)?;
@@ -135,6 +134,7 @@ impl FileStore {
         blob.file.sync_all()?;
         check_source(source, &input, &before)?;
         check_cancelled(stop)?;
+        let _writer = self.object_writer(&summary.hash, Some(stop))?;
         self.verify_existing_object(&summary, &mut manifest, stop)?;
         check_source(source, &input, &before)?;
         check_cancelled(stop)?;

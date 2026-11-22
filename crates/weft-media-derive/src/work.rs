@@ -37,6 +37,13 @@ impl Stop {
         }
     }
 
+    pub fn cancellable(timeout: Duration, cancel: CancellationToken) -> Self {
+        Self {
+            call: cancel,
+            ..Self::standalone(timeout)
+        }
+    }
+
     pub fn with_file_use(mut self, file_use: Arc<FileUse>) -> Self {
         self.file_use = Some(file_use);
         self

@@ -342,7 +342,7 @@ async fn action_cancel_supersede_and_timeout_each_drain_without_replay() {
         match mode {
             "cancel" => assert!(matches!(error, Error::Cancelled)),
             "supersede" => assert!(matches!(error, Error::StaleAttempt)),
-            _ => assert!(matches!(error, Error::Timeout)),
+            _ => assert!(matches!(error, Error::Timeout), "{error:?}"),
         }
         cleaned(&marker, &resources);
         host.close().await.unwrap();

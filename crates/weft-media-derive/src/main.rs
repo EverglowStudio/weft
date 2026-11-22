@@ -31,7 +31,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("unsupported plugin protocol version".into());
     }
     let socket = std::env::var_os("WEFT_PLUGIN_SOCKET").ok_or("WEFT_PLUGIN_SOCKET missing")?;
-    let provider = MediaDerive::open(config)?;
+    let provider = if std::env::var_os("WEFT_MEDIA_DERIVE_PREPARED").is_some() {
+        MediaDerive::open_prepared(config)?
+    } else {
+        MediaDerive::open(config)?
+    };
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

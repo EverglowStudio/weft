@@ -274,6 +274,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "requires an isolated PostgreSQL database"]
     async fn postgres_coalesces_eight_jobs() {
-        measure_eight_jobs(&std::env::var("WEFT_TEST_DATABASE_URL").unwrap()).await;
+        let url = std::env::var("WEFT_TEST_DATABASE_URL").unwrap();
+        Store::migrate(&url).await.unwrap();
+        measure_eight_jobs(&url).await;
     }
 }

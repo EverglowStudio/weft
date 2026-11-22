@@ -18,8 +18,8 @@ use tokio::{
 };
 use tokio_util::task::TaskTracker;
 use weft_plugin_sdk::{
-    CancellationToken, Empty, HOST_SLOTS, Hello, MAX_QUEUED, Manifest, PLUGIN_SLOTS,
-    PROTOCOL_VERSION, UnixClient,
+    CancellationToken, Empty, HOST_SLOTS, Hello, MAX_PROTOCOL_VERSION, MAX_QUEUED,
+    MIN_PROTOCOL_VERSION, Manifest, PLUGIN_SLOTS, PROTOCOL_VERSION, UnixClient,
 };
 
 pub(crate) const CONTROL_TIMEOUT: Duration = Duration::from_secs(1);
@@ -121,6 +121,7 @@ pub struct ExitReport {
 
 pub(crate) struct Scheduler {
     pub slots: Arc<Semaphore>,
+    pub listings: Arc<Semaphore>,
     pub queue: Arc<Semaphore>,
 }
 struct Registry {
@@ -141,6 +142,8 @@ pub(crate) struct Runtime {
     pub tracker: TaskTracker,
     client: Mutex<Option<Arc<UnixClient>>>,
     pub manifest: OnceLock<Manifest>,
+    pub discovery: OnceLock<Arc<weft_plugin_sdk::UnixDiscoveryClient>>,
+    pub listings: Arc<Semaphore>,
     pub scheduler: Arc<Scheduler>,
     pub slots: Arc<Semaphore>,
     failure: Mutex<Option<Error>>,
@@ -197,6 +200,7 @@ impl Host {
             }),
             scheduler: Arc::new(Scheduler {
                 slots: Arc::new(Semaphore::new(HOST_SLOTS)),
+                listings: Arc::new(Semaphore::new(HOST_SLOTS)),
                 queue: Arc::new(Semaphore::new(MAX_QUEUED)),
             }),
         }
@@ -225,6 +229,8 @@ impl Host {
             tracker: TaskTracker::new(),
             client: Mutex::new(None),
             manifest: OnceLock::new(),
+            discovery: OnceLock::new(),
+            listings: Arc::new(Semaphore::new(1)),
             scheduler: self.scheduler.clone(),
             slots: Arc::new(Semaphore::new(PLUGIN_SLOTS)),
             failure: Mutex::new(None),
@@ -357,8 +363,8 @@ async fn handshake(
     path: &std::path::Path,
     registration: &Registration,
 ) -> Result<(), Error> {
-    let client = loop {
-        match weft_plugin_sdk::connect(path).await {
+    let (client, discovery) = loop {
+        match weft_plugin_sdk::connect_services(path).await {
             Ok(client) => break client,
             Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
         }
@@ -367,6 +373,8 @@ async fn handshake(
         .handshake_with_options(
             Hello {
                 protocol_version: PROTOCOL_VERSION,
+                min_protocol_version: Some(MIN_PROTOCOL_VERSION),
+                max_protocol_version: Some(MAX_PROTOCOL_VERSION),
                 ..Default::default()
             },
             CallOptions::default().with_timeout(registration.startup_timeout),
@@ -374,9 +382,27 @@ async fn handshake(
         .await?
         .into_owned();
     weft_plugin_sdk::check_manifest(&manifest).map_err(protocol)?;
+    let selected = weft_plugin_sdk::negotiate_protocol(
+        MIN_PROTOCOL_VERSION..=MAX_PROTOCOL_VERSION,
+        weft_plugin_sdk::protocol_range(
+            manifest.protocol_version,
+            manifest.min_protocol_version,
+            manifest.max_protocol_version,
+        )
+        .map_err(protocol)?,
+    )
+    .map_err(protocol)?;
+    if selected != manifest.protocol_version {
+        return Err(protocol(
+            weft_plugin_sdk::ConnectError::failed_precondition(
+                "plugin selected an unexpected protocol version",
+            ),
+        ));
+    }
     if manifest.plugin_id != registration.plugin_id || manifest.artifact != registration.artifact {
         return Err(Error::Identity);
     }
+    let _ = runtime.discovery.set(Arc::new(discovery));
     let _ = runtime.manifest.set(manifest);
     *runtime.client.lock().expect("plugin transport lock") = Some(Arc::new(client));
     Ok(())

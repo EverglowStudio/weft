@@ -37,6 +37,23 @@ impl Drop for ReadLifetime {
     }
 }
 impl Fixture {
+    fn describe(&self, id: &str) -> Result<Target, ConnectError> {
+        if id == "root" {
+            return Ok(Target {
+                id: "root".into(),
+                display_name: "Fixture catalog".into(),
+                directory: true,
+                version: "synthetic-v1".into(),
+                ..Default::default()
+            });
+        }
+        let index = id
+            .strip_prefix("file-")
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| *value < self.records)
+            .ok_or_else(|| ConnectError::not_found("fixture target not found"))?;
+        Ok(target(index, self.file_size))
+    }
     fn mark(&self, event: &str) {
         if let Some(path) = &self.marker {
             // Concurrent provider calls must not interleave event text and its
@@ -65,6 +82,11 @@ impl Plugin for Fixture {
     fn manifest(&self) -> Manifest {
         Manifest {
             protocol_version: PROTOCOL_VERSION,
+            min_protocol_version: (self.mode != "legacy" && !self.mode.starts_with("wire-"))
+                .then_some(MIN_PROTOCOL_VERSION),
+            max_protocol_version: (self.mode != "legacy" && !self.mode.starts_with("wire-"))
+                .then_some(MAX_PROTOCOL_VERSION),
+            streaming_discover: self.mode != "legacy" && !self.mode.starts_with("wire-"),
             plugin_id: self.plugin_id.clone(),
             artifact: "fixture-v1".into(),
             capabilities: vec!["discover".into(), "resolve".into(), "read".into()],
@@ -152,31 +174,39 @@ impl Plugin for Fixture {
             self.mark("progress-resolve");
             std::future::pending::<()>().await;
         }
-        if request.target == "root" {
-            return Ok(ResolveResponse {
-                invocation: Some(call.invocation).into(),
-                target: Some(Target {
-                    id: "root".into(),
-                    display_name: "Fixture catalog".into(),
-                    directory: true,
-                    version: "synthetic-v1".into(),
-                    ..Default::default()
-                })
-                .into(),
-                ..Default::default()
-            });
-        }
-        let index = request
-            .target
-            .strip_prefix("file-")
-            .and_then(|value| value.parse::<u64>().ok())
-            .filter(|value| *value < self.records)
-            .ok_or_else(|| ConnectError::not_found("fixture target not found"))?;
         Ok(ResolveResponse {
             invocation: Some(call.invocation).into(),
-            target: Some(target(index, self.file_size)).into(),
+            target: Some(self.describe(&request.target)?).into(),
             ..Default::default()
         })
+    }
+    async fn discover_stream(
+        &self,
+        call: Call,
+        mut request: DiscoverRequest,
+    ) -> Result<DiscoveryStream, ConnectError> {
+        self.mark("stream");
+        let fixture = self.clone();
+        let entry = fixture.describe(&request.target)?;
+        Ok(Box::pin(async_stream::try_stream! {
+            let mut sequence = 0;
+            loop {
+                let (targets, cursor) = if request.describe_only || !entry.directory {
+                    (Vec::new(), Vec::new())
+                } else {
+                    let page = fixture.discover(call.clone(), request.clone()).await?;
+                    (page.targets, page.next_cursor)
+                };
+                sequence += 1;
+                let done = cursor.is_empty();
+                request.cursor.clone_from(&cursor);
+                yield DiscoveryFrame { invocation: Some(call.invocation.clone()).into(),
+                    entry: Some(entry.clone()).into(), targets, cursor, r#final: done, sequence,
+                    ..Default::default()
+                };
+                if done { break; }
+            }
+        }))
     }
     async fn finish_call(&self, _call: Call) -> Result<(), ConnectError> {
         if self.mode == "progress-finish-stall" {

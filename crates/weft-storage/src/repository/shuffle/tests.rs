@@ -258,7 +258,7 @@ mod native {
             .fetch_one(&mut *connection)
             .await
             .unwrap();
-        assert_eq!(cache, -32768);
+        assert_eq!(cache, -2048);
         let foreign_keys: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
             .fetch_one(&mut *connection)
             .await

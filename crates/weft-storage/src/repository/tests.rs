@@ -16,7 +16,7 @@ async fn sqlite_initialization_preserves_memory_identity_and_pool_wait_budget() 
         .fetch_one(&mut *held)
         .await
         .unwrap();
-    assert_eq!(cache, -32768);
+    assert_eq!(cache, -2048);
     let error = tokio::time::timeout(WAIT * 2, pool.acquire())
         .await
         .expect("ordinary pool wait must remain bounded")

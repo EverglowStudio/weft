@@ -18,6 +18,7 @@ fn main() {
         "src/provider.rs",
         "src/main.rs",
         "src/run.rs",
+        "src/remote_candidate.rs",
     ] {
         println!("cargo:rerun-if-changed={name}");
         hash.update(name.as_bytes());

@@ -8,6 +8,7 @@ mod image_request;
 mod process;
 mod progress;
 mod provider;
+mod remote_candidate;
 mod run;
 mod scratch;
 mod types;
@@ -20,8 +21,10 @@ pub use image_request::image_request;
 pub use process::{ToolPaths, inspect_tools};
 pub use progress::{DerivationProgress, DerivationProgressOutcome, DerivationProgressStream};
 pub use provider::{MediaDerive, WorkerConfig};
+pub use remote_candidate::render_remux;
 pub use run::{
-    DerivationOutcome, DerivationRun, ReadyDerivation, start, start_image, start_image_attempt,
+    DerivationOutcome, DerivationRun, ReadyDerivation, publish_prepared, start, start_image,
+    start_image_attempt,
 };
 pub use types::*;
 pub use video_probe::{VideoProbeRun, start_video_probe};

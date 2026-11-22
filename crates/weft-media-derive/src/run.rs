@@ -21,8 +21,8 @@ use weft_plugin_host::{Attempt, Endpoint, Executable, Host, PluginHandle, Regist
 use weft_plugin_sdk::CancellationToken;
 use weft_storage::items::ItemFile;
 
-/// Fixed media-worker concurrency in one native host. Pending work remains in
-/// `weft-ingest`; this helper has no second scheduler, waiting queue or retry policy.
+/// Fixed native tool concurrency. Durable publication uses the host's local
+/// processing pool for thumbnails, remuxes and received remote candidates.
 pub(crate) static RUNNING: Semaphore = Semaphore::const_new(1);
 
 // Original owned callers await this blocking check before any `weft-ingest`/Host work.
@@ -108,7 +108,12 @@ pub fn start(
     file_use: FileUse,
 ) -> Result<DerivationRun> {
     start_mode(
-        runtime, submitted, config, executable, file_use, false, false,
+        runtime,
+        submitted,
+        config,
+        executable,
+        file_use,
+        Mode::Generate,
     )
 }
 
@@ -122,7 +127,12 @@ pub fn start_image(
     file_use: FileUse,
 ) -> Result<DerivationRun> {
     start_mode(
-        runtime, submitted, config, executable, file_use, true, false,
+        runtime,
+        submitted,
+        config,
+        executable,
+        file_use,
+        Mode::Image,
     )
 }
 
@@ -138,7 +148,41 @@ pub fn start_image_attempt(
     executable: PathBuf,
     file_use: FileUse,
 ) -> Result<DerivationRun> {
-    start_mode(runtime, submitted, config, executable, file_use, true, true)
+    start_mode(
+        runtime,
+        submitted,
+        config,
+        executable,
+        file_use,
+        Mode::ImageAttempt,
+    )
+}
+
+/// Publish one authenticated remote result. The worker rehashes the prepared
+/// output before exposing bytes and the normal ingest job owns CAS and Item publication.
+pub fn publish_prepared(
+    runtime: Arc<IngestRuntime>,
+    submitted: SubmitJob,
+    config: WorkerConfig,
+    executable: PathBuf,
+    file_use: FileUse,
+) -> Result<DerivationRun> {
+    start_mode(
+        runtime,
+        submitted,
+        config,
+        executable,
+        file_use,
+        Mode::Prepared,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Generate,
+    Image,
+    ImageAttempt,
+    Prepared,
 }
 
 fn start_mode(
@@ -147,9 +191,10 @@ fn start_mode(
     config: WorkerConfig,
     executable: PathBuf,
     file_use: FileUse,
-    image: bool,
-    pause_attempt: bool,
+    mode: Mode,
 ) -> Result<DerivationRun> {
+    let image = matches!(mode, Mode::Image | Mode::ImageAttempt);
+    let pause_attempt = matches!(mode, Mode::ImageAttempt);
     let request = DerivationRequest::parse(&submitted.source)?;
     if image && !request.operation.is_image() {
         return Err(Error::Invalid("image operation required"));
@@ -168,7 +213,11 @@ fn start_mode(
     if encoded.len() > 16 * 1024 {
         return Err(Error::Capacity);
     }
-    let permit = RUNNING.try_acquire().map_err(|_| Error::Capacity)?;
+    let permit = if matches!(mode, Mode::Prepared) {
+        None
+    } else {
+        Some(RUNNING.try_acquire().map_err(|_| Error::Capacity)?)
+    };
     let cancel = CancellationToken::new();
     let stop = cancel.clone();
     let progress = crate::progress::State::new(submitted.key.clone());
@@ -203,6 +252,11 @@ fn start_mode(
         let host = Host::new();
         let mut program = Executable::new(executable);
         program.inherited_fd = Some(inherited_fd);
+        if matches!(mode, Mode::Prepared) {
+            program
+                .env
+                .insert("WEFT_MEDIA_DERIVE_PREPARED".into(), "1".into());
+        }
         program
             .env
             .insert("WEFT_MEDIA_DERIVE_CONFIG".into(), encoded.into());
@@ -266,7 +320,7 @@ fn start_mode(
                     if state.state() != JobState::Completed { return Err(Error::Cancelled); }
                     state
                 } else {
-                    let run = runtime.start(&submitted.key, plugin.clone(), Vec::new()).await?;
+                    let run = runtime.start_processing(&submitted.key, plugin.clone()).await?;
                     observed.ingest(run.progress(), async {
                     Ok::<_, Error>(tokio::select! { biased;
                         _ = stop.cancelled() => {

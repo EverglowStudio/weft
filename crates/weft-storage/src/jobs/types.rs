@@ -155,6 +155,7 @@ pub struct JobSnapshot {
     pub request: SubmitJob,
     pub request_digest: String,
     pub state: JobState,
+    pub paused_by_user: bool,
     pub attempt: u64,
     pub worker_id: Option<String>,
     pub lease_until_ms: Option<i64>,

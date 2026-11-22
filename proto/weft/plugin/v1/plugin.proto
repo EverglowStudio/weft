@@ -20,8 +20,18 @@ service PluginService {
   rpc Shutdown(Empty) returns (Empty);
 }
 
+// The streaming service has its own Connect method path. The original unary
+// PluginService/Discover remains available to single-version providers.
+service DiscoveryService {
+  rpc Discover(DiscoverRequest) returns (stream DiscoveryFrame);
+}
+
 message Empty {}
-message Hello { uint32 protocol_version = 1; }
+message Hello {
+  uint32 protocol_version = 1; // Single-version peers use this field alone.
+  optional uint32 min_protocol_version = 2;
+  optional uint32 max_protocol_version = 3;
+}
 message Manifest {
   uint32 protocol_version = 1;
   string plugin_id = 2;
@@ -33,6 +43,11 @@ message Manifest {
   // Optional bounded UTF-8 JSON metadata declared by the plugin (view layout,
   // short code, diagnostic labels). Preserved opaquely by platform host.
   bytes metadata = 6;
+  optional uint32 min_protocol_version = 7;
+  optional uint32 max_protocol_version = 8;
+  // A provider can lower the default per-plugin ingest admission limit.
+  optional uint32 max_concurrent_jobs = 9;
+  bool streaming_discover = 10;
 }
 message Invocation {
   string request_id = 1;
@@ -40,6 +55,8 @@ message Invocation {
   // Echo Call.invocation verbatim. Retired leases can never execute again.
   uint64 lease_id = 3;
   string instance_id = 4;
+  // One bounded listing admission stays independent from per-file work.
+  bool discovery_listing = 5;
 }
 message Target {
   // Provider-local stable identity. Neither a path nor an Item ID is implied.
@@ -59,11 +76,20 @@ message DiscoverRequest {
   // Per-call provider configuration, credentials and explicit route selection.
   // Never a product read-model or database snapshot.
   bytes context = 5;
+  bool describe_only = 6; // Return the canonical entry without expanding a directory.
 }
 message DiscoverResponse {
   Invocation invocation = 1;
   repeated Target targets = 2;
   bytes next_cursor = 3; // Empty means exhaustion; otherwise opaque.
+}
+message DiscoveryFrame {
+  Invocation invocation = 1;
+  Target entry = 2; // Canonical descriptor of the requested target.
+  repeated Target targets = 3; // Ordered children in this batch.
+  bytes cursor = 4; // Durable continuation after this batch.
+  bool final = 5;
+  uint64 sequence = 6; // Per-stream credit, including the final batch.
 }
 message ResolveRequest {
   Invocation invocation = 1;

@@ -8,7 +8,10 @@ pub mod proto {
 pub use connectrpc::{ConnectError, ErrorCode, ErrorDetail};
 pub use proto::weft::plugin::v1::*;
 
+/// Single-version bootstrap value understood by pre-negotiation plugins.
 pub const PROTOCOL_VERSION: u32 = 2;
+pub const MIN_PROTOCOL_VERSION: u32 = 2;
+pub const MAX_PROTOCOL_VERSION: u32 = 3;
 /// Host-only Connect metadata on Open and on Cancel when an Open reply is lost.
 /// It distinguishes sibling operations before the SDK has assigned a lease ID.
 pub const OPERATION_HEADER: &str = "weft-plugin-operation";
@@ -39,6 +42,9 @@ pub mod route;
 #[cfg(unix)]
 mod runtime;
 #[cfg(unix)]
-pub use runtime::{Call, Plugin, PluginStream, Server, UnixClient, connect};
+pub use runtime::{
+    Call, DiscoveryStream, Plugin, PluginStream, Server, UnixClient, UnixDiscoveryClient, connect,
+    connect_services,
+};
 #[cfg(unix)]
 pub use tokio_util::sync::CancellationToken;

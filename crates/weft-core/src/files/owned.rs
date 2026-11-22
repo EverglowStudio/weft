@@ -247,7 +247,7 @@ impl FileStore {
             ));
         }
         owned.check_sources()?;
-        let _writer = self.writer()?;
+        let _writer = self.object_writer(&owned.summary.hash, Some(stop))?;
         let mut manifest = ManifestFile::open(&owned.table.path, &owned.summary.hash)?;
         if manifest.summary != owned.summary {
             return Err(FileError::Integrity("owned manifest identity"));

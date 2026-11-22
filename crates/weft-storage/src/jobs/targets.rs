@@ -118,7 +118,7 @@ impl JobStore {
         source: SourceTarget,
     ) -> JobResult<TargetSnapshot> {
         source.validate()?;
-        let tx = self.begin().await?;
+        let tx = self.begin_reference_write().await?;
         let result = async {
             self.guard_in_transaction(&tx, claim).await?;
             let request = &claim.snapshot().request;
@@ -194,7 +194,7 @@ impl JobStore {
         // Direct native callers have the same aggregate page budget as the
         // SDK path; bounded record count alone does not bound all strings.
         let _ = encode(&sources)?;
-        let tx = self.begin().await?;
+        let tx = self.begin_reference_write().await?;
         let result = async {
             self.guard_in_transaction(&tx, claim).await?;
             let key = &claim.snapshot.request.key;
@@ -469,7 +469,7 @@ impl JobStore {
         key: &str,
         file: Option<ItemFile>,
     ) -> JobResult<TargetSnapshot> {
-        let tx = self.begin().await?;
+        let tx = self.begin_reference_write().await?;
         let result = async {
             self.guard_in_transaction(&tx, claim).await?;
             let job = &claim.snapshot.request.key;
@@ -543,7 +543,7 @@ impl JobStore {
         hash: &str,
         size: u64,
     ) -> JobResult<()> {
-        let tx = self.begin().await?;
+        let tx = self.begin_reference_write().await?;
         let result = async {
             self.guard_in_transaction(&tx, claim).await?;
             let job = &claim.snapshot.request.key;

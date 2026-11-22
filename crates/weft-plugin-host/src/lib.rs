@@ -8,7 +8,7 @@ mod process;
 mod progress;
 
 pub use attempt::Attempt;
-pub use calls::ReadStream;
+pub use calls::{DiscoveryStream, FrameStream, ReadStream};
 pub use process::{Endpoint, Executable, ExitReport, Host, PluginHandle, Registration};
 pub use progress::{ProgressAvailability, ProgressReceiver, ProgressSink, ProgressUpdate};
 

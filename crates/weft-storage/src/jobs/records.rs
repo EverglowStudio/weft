@@ -147,6 +147,9 @@ pub(super) fn full(row: job::Model) -> JobResult<JobSnapshot> {
         "failed" => JobState::Failed,
         _ => return Err(JobError::Schema),
     };
+    if row.paused_by_user && state != JobState::Paused {
+        return Err(JobError::Schema);
+    }
     if state == JobState::Running
         && (row.attempt == 0 || row.claim_token.is_none() || row.lease_until_ms.is_none())
     {
@@ -163,6 +166,7 @@ pub(super) fn full(row: job::Model) -> JobResult<JobSnapshot> {
         request,
         request_digest: row.request_digest,
         state,
+        paused_by_user: row.paused_by_user,
         attempt: row.attempt as u64,
         worker_id: row.worker_id,
         lease_until_ms: row.lease_until_ms,

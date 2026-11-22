@@ -57,6 +57,15 @@ immutable artifact/build identifier, and the implemented capabilities from
 `ConnectError::unimplemented`. `Server::new` fills `Manifest.instance_id` with
 a random UUID; providers should leave that field at its default.
 
+The handshake selects the highest version common to both peers' inclusive
+protocol ranges. A legacy single version represents a one-version range.
+Providers implementing `discover_stream` advertise `streaming_discover`. Each
+acknowledged batch includes the canonical entry, ordered children, continuation
+cursor and terminal flag. A describe-only request returns the entry as one final
+batch. Hosts use Resolve for providers that only support the previous protocol.
+Providers may lower the default two simultaneous ingest jobs through
+`Manifest.max_concurrent_jobs`.
+
 Start with a caller-owned Unix listener:
 
 ```rust,ignore

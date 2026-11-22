@@ -721,12 +721,20 @@ async fn abandoned_cancel_and_close_observers_retain_sql_and_cleanup_joins() {
             .lines()
             .any(|line| line == "read-closed")
     );
-    assert!(
-        std::fs::read_dir(h.root.path().join("staging"))
-            .unwrap()
-            .all(|entry| entry.unwrap().file_name() == "writer.lock")
-    );
+    assert_staging_drained(&h);
     h.close(false).await;
+}
+
+fn assert_staging_drained(h: &Harness) {
+    let staging = h.root.path().join("staging");
+    let mut names: Vec<_> = std::fs::read_dir(&staging)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["owner-id", "writer.lock"]);
+    let owner = uuid::Uuid::from_slice(&std::fs::read(staging.join("owner-id")).unwrap()).unwrap();
+    assert!(!owner.is_nil());
 }
 
 async fn failed_download_withdrawal_reclaims_budget(reject_first_cleanup: bool) {
@@ -832,11 +840,7 @@ async fn failed_download_withdrawal_reclaims_budget(reject_first_cleanup: bool) 
             .entries
             .is_empty()
     );
-    assert!(
-        std::fs::read_dir(h.root.path().join("staging"))
-            .unwrap()
-            .all(|entry| entry.unwrap().file_name() == "writer.lock")
-    );
+    assert_staging_drained(&h);
 
     // One file exhausts the configured reservation budget. Another real read
     // can complete only if withdrawal released that reservation in this runtime.
@@ -1196,10 +1200,122 @@ async fn authentication_and_staging_capacity_are_queryable_without_context() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_blocked_provider_leaves_global_slots_for_other_providers() {
+    blocked_provider_limit("normal", 2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_manifest_can_limit_its_plugin_to_one_running_job() {
+    blocked_provider_limit("single-job", 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_processing_publishes_while_all_download_slots_are_occupied() {
+    use weft_plugin_sdk::{HOST_SLOTS, PLUGIN_SLOTS};
+    let h = Harness::open("normal", Duration::from_secs(60), SIZE * 12).await;
+    let mut downloads = Vec::new();
+    let mut markers = Vec::new();
+    for index in 0..HOST_SLOTS / PLUGIN_SLOTS {
+        let id = format!("stall-provider-{index}");
+        let marker = h.root.path().join(&id);
+        let provider = register(&h.host, &id, &marker).await;
+        for _ in 0..PLUGIN_SLOTS {
+            let mut request = h.request("a").await;
+            request.plugin_id.clone_from(&id);
+            h.runtime.submit(request.clone()).await.unwrap();
+            h.runtime
+                .start(&request.key, provider.clone(), vec![])
+                .await
+                .unwrap();
+            downloads.push(request.key);
+        }
+        markers.push(marker);
+    }
+    tokio::time::timeout(WAIT, async {
+        while !markers.iter().all(|path| {
+            std::fs::read_to_string(path)
+                .unwrap_or_default()
+                .lines()
+                .filter(|event| *event == "stalled")
+                .count()
+                == PLUGIN_SLOTS
+        }) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let waiting = h.request("a").await;
+    h.runtime.submit(waiting.clone()).await.unwrap();
+    h.runtime
+        .start(&waiting.key, h.plugin.clone(), vec![])
+        .await
+        .unwrap();
+    // A local media worker owns its own provider process and plugin host.
+    let worker_host = weft_plugin_host::Host::new();
+    let worker = register(
+        &worker_host,
+        "second-provider",
+        &h.root.path().join("derived"),
+    )
+    .await;
+    let mut request = h.request("a").await;
+    request.plugin_id.clone_from(&worker.manifest().plugin_id);
+    h.runtime.submit(request.clone()).await.unwrap();
+    let started = std::time::Instant::now();
+    let derived = h
+        .runtime
+        .start_processing(&request.key, worker)
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(WAIT, derived.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (result.state, result.published_bytes),
+        (JobState::Completed, SIZE)
+    );
+    let hash = blake3::hash(&bytes(0, SIZE as usize)).to_string();
+    assert_eq!(
+        std::fs::metadata(h.files.ready_path(&hash).await.unwrap())
+            .unwrap()
+            .len(),
+        SIZE
+    );
+    for key in &downloads {
+        assert_eq!(
+            h.runtime.jobs().query(key).await.unwrap().state(),
+            JobState::Running
+        );
+    }
+    let queued = h
+        .runtime
+        .jobs()
+        .query(&waiting.key)
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
+    assert_eq!((queued.state, queued.attempt), (JobState::Pending, 0));
+    println!(
+        "PROCESSING_ADMISSION active_downloads={} waiting_downloads=1 published_bytes={SIZE} elapsed_ms={:.3}",
+        downloads.len(),
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+    h.runtime.cancel_and_wait(&waiting.key).await.unwrap();
+    for key in &downloads {
+        h.runtime.cancel_and_wait(key).await.unwrap();
+    }
+    worker_host.close().await.unwrap();
+    h.close(false).await;
+}
+
+async fn blocked_provider_limit(mode: &str, expected: u32) {
     use std::sync::Arc;
     use tokio::sync::Semaphore;
     use weft_ingest::ContextPreparation;
-    let h = Harness::open("normal", WAIT, SIZE * 10).await;
+    let h = Harness::open(mode, WAIT, SIZE * 10).await;
     let healthy = register(&h.host, "second-provider", &h.root.path().join("healthy")).await;
     let entered = Arc::new(Semaphore::new(0));
     let prepare: ContextPreparation = {
@@ -1223,7 +1339,7 @@ async fn a_blocked_provider_leaves_global_slots_for_other_providers() {
             .unwrap();
         keys.push(request.key);
     }
-    tokio::time::timeout(WAIT, entered.acquire_many(2))
+    tokio::time::timeout(WAIT, entered.acquire_many(expected))
         .await
         .unwrap()
         .unwrap()
@@ -1276,7 +1392,7 @@ async fn a_blocked_provider_leaves_global_slots_for_other_providers() {
     run.wait().await.unwrap();
     h.close(false).await;
     assert_eq!(admitted.ok(), Some(true));
-    assert_eq!(running, 2);
+    assert_eq!(running, expected as usize);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

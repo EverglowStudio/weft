@@ -13,267 +13,254 @@ use sea_orm::{
     sea_query::{Expr, ExprTrait},
 };
 
+enum Planned {
+    Existing(PublicationReceipt),
+    Write(Box<TargetPublication>),
+}
+
+struct TargetPublication {
+    value: TargetSnapshot,
+    reference: PublicationRef,
+    kind: ItemContentKind,
+    effect: PublicationEffect,
+    revision: u64,
+    prior_item: Option<String>,
+    prior_edge: Option<String>,
+    item_temp: String,
+    edge_temp: String,
+    mutations: Vec<ItemMutation>,
+}
+
 impl Store {
     pub async fn publish_job_target(
         &self,
         claim: &JobClaim,
         key: &str,
     ) -> JobResult<PublicationReceipt> {
+        self.publish_job_targets(claim, &[key])
+            .await?
+            .pop()
+            .ok_or(JobError::Schema)
+    }
+
+    /// Commit sealed targets in one graph command. Each target keeps its own durable
+    /// publication receipt, file fact and exact mutation subset for offline verification.
+    pub async fn publish_job_targets(
+        &self,
+        claim: &JobClaim,
+        keys: &[&str],
+    ) -> JobResult<Vec<PublicationReceipt>> {
+        if keys.is_empty() || keys.len() > MAX_PAGE as usize {
+            return Err(JobError::Invalid("invalid publication batch size"));
+        }
+        if keys.iter().collect::<std::collections::HashSet<_>>().len() != keys.len() {
+            return Err(JobError::Invalid("duplicate publication target"));
+        }
         let jobs = JobStore::new(self);
-        let tx = jobs.begin().await?;
+        let tx = jobs.begin_reference_write().await?;
         let result = async {
             jobs.guard_in_transaction(&tx, claim).await?;
             let request = &claim.snapshot.request;
-            let raw = target::Entity::find_by_id((
-                request.key.namespace.clone(),
-                request.key.command_id.clone(),
-                key.to_owned(),
-            ))
-            .one(&tx)
-            .await?
-            .ok_or(JobError::NotFound)?;
-            let value = records::target(raw.clone())?;
-            // Read the historical result before consulting today's ledger or space version.
-            if let Some(receipt) = value.publication {
-                return Ok(receipt);
-            }
-            let intent = value
-                .intent
-                .as_ref()
-                .ok_or(JobError::Invalid("target is not prepared"))?;
-            if intent.file.is_some() && !value.sealed {
-                return Err(JobError::Invalid("file is not sealed"));
-            }
-            let base: PublicationBase =
-                decode(raw.publication_base.as_deref().ok_or(JobError::Schema)?)?;
             ledger::lock_scope(&tx, request).await?;
-            let reference = ledger::reference(request, key);
-            let row = ledger::object_row(&tx, &reference).await?;
-            let current = row.as_ref().map(records::object).transpose()?;
-            if row
-                .as_ref()
-                .is_some_and(|r| r.canonical_id != value.source.id)
-            {
-                return Err(JobError::Conflict);
-            }
-            let kind = if value.source.directory {
-                ItemContentKind::Metadata
-            } else {
-                ItemContentKind::File
-            };
             let state = publication_state(&tx, &request.space).await?;
-            let (effect, revision) = match (&base, &current) {
-                (PublicationBase::Absent, None) => (PublicationEffect::Created, 1),
-                (PublicationBase::Absent, Some((object, _))) => {
-                    // Only the first exact publication can satisfy a competing absent pin.
-                    if object.revision != 1
-                        || object.kind != kind
-                        || object.source_version != value.source.version
-                        || object.file != intent.file
-                        || (kind == ItemContentKind::File && value.source.version.is_empty())
-                    {
-                        return Err(JobError::Conflict);
-                    }
-                    (PublicationEffect::Unchanged, object.revision)
-                }
-                (
-                    PublicationBase::Existing {
-                        object: pinned,
-                        baseline,
-                    },
-                    Some((object, live_baseline)),
-                ) => {
-                    if pinned.as_ref() != object
-                        || baseline.as_ref() != live_baseline
-                        || object.kind != kind
-                    {
-                        return Err(JobError::Conflict);
-                    }
-                    if object.source_version == value.source.version {
-                        if object.file != intent.file {
-                            return Err(JobError::SourceChanged);
-                        }
-                        (PublicationEffect::Unchanged, object.revision)
-                    } else {
-                        (
-                            PublicationEffect::Updated,
-                            object
-                                .revision
-                                .checked_add(1)
-                                .filter(|r| *r <= i64::MAX as u64)
-                                .ok_or(JobError::Capacity)?,
-                        )
-                    }
-                }
-                _ => return Err(JobError::Conflict),
-            };
-            if let Some((object, baseline)) = &current
-                && publication_item(&tx, &request.space, &object.item_id)
-                    .await?
-                    .as_ref()
-                    != Some(baseline)
-            {
-                return Err(JobError::Conflict);
-            }
-            let child = current
-                .as_ref()
-                .map(|(o, _)| ItemRef::Id(o.item_id.clone()))
-                .unwrap_or_else(|| ItemRef::Temp("item".into()));
+            let mut plans = Vec::with_capacity(keys.len());
             let mut mutations = Vec::new();
-            if effect == PublicationEffect::Created {
-                mutations.push(ItemMutation::Create {
-                    temp_id: "item".into(),
-                    kind,
-                    types: if kind == ItemContentKind::Metadata {
-                        vec![DIRECTORY_TYPE.into()]
-                    } else {
-                        vec![]
-                    },
-                    title: value.name.clone(),
-                    properties: Default::default(),
-                    file: intent.file.clone(),
-                });
-            } else if current.as_ref().is_some_and(|(o, _)| o.file != intent.file) {
-                mutations.push(ItemMutation::SetFile {
-                    item: child.clone(),
-                    file: intent.file.clone().ok_or(JobError::Conflict)?,
-                });
-            }
-            let old_edge = match &value.parent_item_id {
-                Some(parent) => {
-                    placement_check(
-                        &tx,
-                        &request.space,
-                        &reference,
-                        parent,
-                        current.as_ref().map(|(o, _)| o.item_id.as_str()),
-                        &value.name,
-                    )
-                    .await?
+            for (index, &key) in keys.iter().enumerate() {
+                let plan = plan_target(&tx, request, key, index).await?;
+                if let Planned::Write(target) = &plan {
+                    mutations.extend_from_slice(&target.mutations);
                 }
-                None => None,
-            };
-            if let Some(parent) = &value.parent_item_id
-                && old_edge.is_none()
-            {
-                mutations.push(link(parent, child, &value.name));
+                plans.push(plan);
             }
-            let (plan, mutation) = self
+            if plans.iter().all(|p| matches!(p, Planned::Existing(_))) {
+                return Ok(plans
+                    .into_iter()
+                    .filter_map(|p| match p {
+                        Planned::Existing(r) => Some(r),
+                        _ => None,
+                    })
+                    .collect());
+            }
+            let (command, result) = self
                 .publication_mutate(&tx, &request.space, &state.applied_version, mutations)
                 .await?;
-            let item_id = match &current {
-                Some((o, _)) => o.item_id.clone(),
-                None => mutation
-                    .as_ref()
-                    .and_then(|m| m.created_items.get("item"))
-                    .cloned()
-                    .ok_or(JobError::Schema)?,
-            };
-            let edge_id = old_edge.as_ref().map(|e| e.id.clone()).or_else(|| {
-                mutation
-                    .as_ref()
-                    .and_then(|m| m.created_edges.get("entry"))
-                    .cloned()
-            });
-            let baseline = publication_item(&tx, &request.space, &item_id)
-                .await?
-                .ok_or(JobError::Schema)?;
-            let object = PublicationObject {
-                reference: reference.clone(),
-                revision,
-                item_id: item_id.clone(),
-                source_version: value.source.version.clone(),
-                kind,
-                file: intent.file.clone(),
-            };
-            if effect != PublicationEffect::Unchanged {
-                let model = object::ActiveModel {
-                    namespace: Set(reference.namespace.clone()),
-                    publication_scope: Set(reference.publication_scope.clone()),
-                    target_key: Set(reference.target_key.clone()),
-                    canonical_id: Set(value.source.id),
-                    item_id: Set(item_id.clone()),
-                    revision: Set(revision as i64),
-                    source_version: Set(value.source.version),
-                    kind: Set(if kind == ItemContentKind::File {
-                        "file"
-                    } else {
-                        "metadata"
+            let mut receipts = Vec::with_capacity(keys.len());
+            let mut files = 0i64;
+            let mut bytes = 0i64;
+            for plan in plans {
+                let receipt = match plan {
+                    Planned::Existing(receipt) => receipt,
+                    Planned::Write(target) => {
+                        if let Some(file) =
+                            target.value.intent.as_ref().and_then(|i| i.file.as_ref())
+                        {
+                            files += 1;
+                            bytes = bytes
+                                .checked_add(
+                                    i64::try_from(file.size).map_err(|_| JobError::Capacity)?,
+                                )
+                                .ok_or(JobError::Capacity)?;
+                        }
+                        self.commit_publication(
+                            &tx,
+                            request,
+                            *target,
+                            command.as_ref(),
+                            result.as_ref(),
+                        )
+                        .await?
                     }
-                    .into()),
-                    file: Set(intent.file.as_ref().map(encode).transpose()?),
-                    file_hash: Set(intent.file.as_ref().map(|file| file.hash.clone())),
-                    baseline: Set(encode(&baseline)?),
                 };
-                if row.is_some() {
-                    model.update(&tx).await?;
-                } else {
-                    model.insert(&tx).await?;
-                }
+                receipts.push(receipt);
             }
-            if let (Some(parent), Some(edge)) = (&value.parent_item_id, &edge_id)
-                && old_edge.is_none()
-            {
-                save_placement(&tx, &request.space, &reference, parent, edge).await?;
-            }
-            if let Some(file) = &intent.file {
-                let (fact, _) = self
-                    .item_record_file_fact_in_transaction(
-                        &tx,
-                        &request.space,
-                        &item_id,
-                        &LocalFileFact {
-                            hash: file.hash.clone(),
-                            size: file.size,
-                            status: LocalFileStatus::Ready,
-                            verified_bytes: file.size,
-                        },
-                        true,
-                    )
-                    .await?;
-                if fact.is_none() {
-                    return Err(JobError::Conflict);
-                }
+            if files > 0 {
                 let counted = job::Entity::update_many()
                     .col_expr(
                         job::Column::PublishedFiles,
-                        Expr::col(job::Column::PublishedFiles).add(1),
+                        Expr::col(job::Column::PublishedFiles).add(files),
                     )
                     .col_expr(
                         job::Column::PublishedBytes,
-                        Expr::col(job::Column::PublishedBytes).add(file.size as i64),
+                        Expr::col(job::Column::PublishedBytes).add(bytes),
                     )
                     .filter(job_key(&request.key))
-                    .filter(job::Column::PublishedBytes.lte(i64::MAX - file.size as i64))
+                    .filter(job::Column::PublishedBytes.lte(i64::MAX - bytes))
                     .exec(&tx)
                     .await?;
                 if counted.rows_affected != 1 {
                     return Err(JobError::Capacity);
                 }
             }
-            let receipt = PublicationReceipt {
-                object,
-                effect,
-                item_receipt: mutation.map(|m| m.receipt),
-            };
-            target::Entity::update_many()
-                .col_expr(target::Column::ItemId, Expr::val(item_id))
-                .col_expr(target::Column::EdgeId, Expr::val(edge_id))
-                .col_expr(
-                    target::Column::FinalPlan,
-                    Expr::val(plan.as_ref().map(encode).transpose()?),
-                )
-                .col_expr(target::Column::Publication, Expr::val(encode(&receipt)?))
-                .filter(target_key(&request.key))
-                .filter(target::Column::TargetKey.eq(key))
-                .exec(&tx)
-                .await?;
             jobs.guard_in_transaction(&tx, claim).await?;
             changed(&tx, &request.key).await?;
-            Ok(receipt)
+            Ok(receipts)
         }
         .await;
         finish(tx, result).await
+    }
+
+    async fn commit_publication(
+        &self,
+        tx: &DatabaseTransaction,
+        request: &SubmitJob,
+        planned: TargetPublication,
+        command: Option<&FinalPlan>,
+        mutation: Option<&ItemMutationResult>,
+    ) -> JobResult<PublicationReceipt> {
+        let TargetPublication {
+            value,
+            reference,
+            kind,
+            effect,
+            revision,
+            prior_item,
+            prior_edge,
+            item_temp,
+            edge_temp,
+            mutations,
+        } = planned;
+        let intent = value.intent.as_ref().ok_or(JobError::Schema)?;
+        let existed = prior_item.is_some();
+        let mutation = mutation.filter(|_| !mutations.is_empty());
+        let plan = command
+            .filter(|_| !mutations.is_empty())
+            .map(|c| FinalPlan {
+                command_id: c.command_id.clone(),
+                expected_version: c.expected_version.clone(),
+                mutations,
+            });
+        let item_id = match prior_item {
+            Some(id) => id,
+            None => mutation
+                .as_ref()
+                .and_then(|m| m.created_items.get(&item_temp))
+                .cloned()
+                .ok_or(JobError::Schema)?,
+        };
+        let edge_id = prior_edge.clone().or_else(|| {
+            mutation
+                .as_ref()
+                .and_then(|m| m.created_edges.get(&edge_temp))
+                .cloned()
+        });
+        let baseline = publication_item(tx, &request.space, &item_id)
+            .await?
+            .ok_or(JobError::Schema)?;
+        let object = PublicationObject {
+            reference: reference.clone(),
+            revision,
+            item_id: item_id.clone(),
+            source_version: value.source.version.clone(),
+            kind,
+            file: intent.file.clone(),
+        };
+        if effect != PublicationEffect::Unchanged {
+            let model = object::ActiveModel {
+                namespace: Set(reference.namespace.clone()),
+                publication_scope: Set(reference.publication_scope.clone()),
+                target_key: Set(reference.target_key.clone()),
+                canonical_id: Set(value.source.id),
+                item_id: Set(item_id.clone()),
+                revision: Set(revision as i64),
+                source_version: Set(value.source.version),
+                kind: Set(if kind == ItemContentKind::File {
+                    "file"
+                } else {
+                    "metadata"
+                }
+                .into()),
+                file: Set(intent.file.as_ref().map(encode).transpose()?),
+                file_hash: Set(intent.file.as_ref().map(|file| file.hash.clone())),
+                baseline: Set(encode(&baseline)?),
+            };
+            if existed {
+                model.update(tx).await?;
+            } else {
+                model.insert(tx).await?;
+            }
+        }
+        if let (Some(parent), Some(edge)) = (&value.parent_item_id, &edge_id)
+            && prior_edge.is_none()
+        {
+            save_placement(tx, &request.space, &reference, parent, edge).await?;
+        }
+        if let Some(file) = &intent.file {
+            let (fact, _) = self
+                .item_record_file_fact_in_transaction(
+                    tx,
+                    &request.space,
+                    &item_id,
+                    &LocalFileFact {
+                        hash: file.hash.clone(),
+                        size: file.size,
+                        status: LocalFileStatus::Ready,
+                        verified_bytes: file.size,
+                    },
+                    true,
+                )
+                .await?;
+            if fact.is_none() {
+                return Err(JobError::Conflict);
+            }
+        }
+        let receipt = PublicationReceipt {
+            object,
+            effect,
+            item_receipt: mutation.map(|m| m.receipt.clone()),
+        };
+        target::Entity::update_many()
+            .col_expr(target::Column::ItemId, Expr::val(item_id))
+            .col_expr(target::Column::EdgeId, Expr::val(edge_id))
+            .col_expr(
+                target::Column::FinalPlan,
+                Expr::val(plan.as_ref().map(encode).transpose()?),
+            )
+            .col_expr(target::Column::Publication, Expr::val(encode(&receipt)?))
+            .filter(target_key(&request.key))
+            .filter(target::Column::TargetKey.eq(&value.key))
+            .exec(tx)
+            .await?;
+        Ok(receipt)
     }
     pub async fn publish_job_placement(
         &self,
@@ -282,7 +269,7 @@ impl Store {
         key: &str,
     ) -> JobResult<PublicationPlacementReceipt> {
         let jobs = JobStore::new(self);
-        let tx = jobs.begin().await?;
+        let tx = jobs.begin_reference_write().await?;
         let result = async {
             jobs.guard_in_transaction(&tx, claim).await?;
             let request = &claim.snapshot.request;
@@ -419,11 +406,167 @@ impl Store {
         Ok((Some(plan), Some(result)))
     }
 }
+async fn plan_target(
+    tx: &DatabaseTransaction,
+    request: &SubmitJob,
+    key: &str,
+    index: usize,
+) -> JobResult<Planned> {
+    let item_temp = format!("item-{index}");
+    let edge_temp = format!("entry-{index}");
+    let raw = target::Entity::find_by_id((
+        request.key.namespace.clone(),
+        request.key.command_id.clone(),
+        key.to_owned(),
+    ))
+    .one(tx)
+    .await?
+    .ok_or(JobError::NotFound)?;
+    let value = records::target(raw.clone())?;
+    // Read the historical result before consulting today's ledger or space version.
+    if let Some(receipt) = value.publication {
+        return Ok(Planned::Existing(receipt));
+    }
+    let intent = value
+        .intent
+        .as_ref()
+        .ok_or(JobError::Invalid("target is not prepared"))?;
+    if intent.file.is_some() && !value.sealed {
+        return Err(JobError::Invalid("file is not sealed"));
+    }
+    let base: PublicationBase = decode(raw.publication_base.as_deref().ok_or(JobError::Schema)?)?;
+    let reference = ledger::reference(request, key);
+    let row = ledger::object_row(tx, &reference).await?;
+    let current = row.as_ref().map(records::object).transpose()?;
+    if row
+        .as_ref()
+        .is_some_and(|r| r.canonical_id != value.source.id)
+    {
+        return Err(JobError::Conflict);
+    }
+    let kind = if value.source.directory {
+        ItemContentKind::Metadata
+    } else {
+        ItemContentKind::File
+    };
+    let (effect, revision) = match (&base, &current) {
+        (PublicationBase::Absent, None) => (PublicationEffect::Created, 1),
+        (PublicationBase::Absent, Some((object, _))) => {
+            // Only the first exact publication can satisfy a competing absent pin.
+            if object.revision != 1
+                || object.kind != kind
+                || object.source_version != value.source.version
+                || object.file != intent.file
+                || (kind == ItemContentKind::File && value.source.version.is_empty())
+            {
+                return Err(JobError::Conflict);
+            }
+            (PublicationEffect::Unchanged, object.revision)
+        }
+        (
+            PublicationBase::Existing {
+                object: pinned,
+                baseline,
+            },
+            Some((object, live_baseline)),
+        ) => {
+            if pinned.as_ref() != object
+                || baseline.as_ref() != live_baseline
+                || object.kind != kind
+            {
+                return Err(JobError::Conflict);
+            }
+            if object.source_version == value.source.version {
+                if object.file != intent.file {
+                    return Err(JobError::SourceChanged);
+                }
+                (PublicationEffect::Unchanged, object.revision)
+            } else {
+                (
+                    PublicationEffect::Updated,
+                    object
+                        .revision
+                        .checked_add(1)
+                        .filter(|r| *r <= i64::MAX as u64)
+                        .ok_or(JobError::Capacity)?,
+                )
+            }
+        }
+        _ => return Err(JobError::Conflict),
+    };
+    if let Some((object, baseline)) = &current
+        && publication_item(tx, &request.space, &object.item_id)
+            .await?
+            .as_ref()
+            != Some(baseline)
+    {
+        return Err(JobError::Conflict);
+    }
+    let child = current
+        .as_ref()
+        .map(|(o, _)| ItemRef::Id(o.item_id.clone()))
+        .unwrap_or_else(|| ItemRef::Temp(item_temp.clone()));
+    let mut mutations = Vec::new();
+    if effect == PublicationEffect::Created {
+        mutations.push(ItemMutation::Create {
+            temp_id: item_temp.clone(),
+            kind,
+            types: if kind == ItemContentKind::Metadata {
+                vec![DIRECTORY_TYPE.into()]
+            } else {
+                vec![]
+            },
+            title: value.name.clone(),
+            properties: Default::default(),
+            file: intent.file.clone(),
+        });
+    } else if current.as_ref().is_some_and(|(o, _)| o.file != intent.file) {
+        mutations.push(ItemMutation::SetFile {
+            item: child.clone(),
+            file: intent.file.clone().ok_or(JobError::Conflict)?,
+        });
+    }
+    let old_edge = match &value.parent_item_id {
+        Some(parent) => {
+            placement_check(
+                tx,
+                &request.space,
+                &reference,
+                parent,
+                current.as_ref().map(|(o, _)| o.item_id.as_str()),
+                &value.name,
+            )
+            .await?
+        }
+        None => None,
+    };
+    if let Some(parent) = &value.parent_item_id
+        && old_edge.is_none()
+    {
+        mutations.push(named_link(&edge_temp, parent, child, &value.name));
+    }
+    Ok(Planned::Write(Box::new(TargetPublication {
+        value,
+        reference,
+        kind,
+        effect,
+        revision,
+        item_temp,
+        edge_temp,
+        mutations,
+        prior_item: current.map(|(o, _)| o.item_id),
+        prior_edge: old_edge.map(|e| e.id),
+    })))
+}
+
 fn link(parent: &str, child: ItemRef, name: &str) -> ItemMutation {
+    named_link("entry", parent, child, name)
+}
+fn named_link(temp_id: &str, parent: &str, child: ItemRef, name: &str) -> ItemMutation {
     ItemMutation::Link {
         relation: DIRECTORY_RELATION.into(),
         types: vec![],
-        temp_id: "entry".into(),
+        temp_id: temp_id.into(),
         parent: ItemRef::Id(parent.to_owned()),
         child,
         name: name.to_owned(),

@@ -1,13 +1,10 @@
 use super::support::{WAIT, WINDOW_BYTES};
-use std::{
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use weft_core::{files::FileStore, managed_files::ManagedFiles};
 use weft_ingest::{Config, IngestRuntime, JobKey, JobState};
 use weft_plugin_host::{Endpoint, Executable, Host, Registration};
-use weft_storage::Store;
+use weft_storage::{Store, jobs::JobStore};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "kills a real worker during a 96 MiB transfer across two read windows"]
@@ -95,6 +92,13 @@ async fn verify_sigkill(database_url: Option<String>) {
     provider.kill().await.unwrap();
 
     let store = Arc::new(Store::open(&url).await.unwrap());
+    let interrupted = JobStore::new(&store)
+        .query(&key)
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
+    assert_eq!(interrupted.state, JobState::Running);
     let files = Arc::new(ManagedFiles::new(
         FileStore::open(root.join("cas")).unwrap(),
     ));
@@ -113,13 +117,17 @@ async fn verify_sigkill(database_url: Option<String>) {
     let (record, before) = runtime.jobs().query_with_transfer(&key).await.unwrap();
     let job = record.into_full().unwrap();
     assert_eq!(
-        (job.state, job.attempt, before.bytes_retried),
-        (JobState::Running, 1, 0)
+        (
+            job.state,
+            job.paused_by_user,
+            job.attempt,
+            before.bytes_retried
+        ),
+        (JobState::Paused, false, 1, 0)
     );
+    assert!(job.lease_until_ms.is_none());
     let lag = KILL_AT.checked_sub(before.bytes_done_total).unwrap();
     assert!(lag <= WINDOW_BYTES);
-    let expires =
-        UNIX_EPOCH + Duration::from_millis(job.lease_until_ms.unwrap().try_into().unwrap());
     let host = Host::new();
     let mut exe = Executable::new(binary);
     exe.env
@@ -134,9 +142,6 @@ async fn verify_sigkill(database_url: Option<String>) {
         })
         .await
         .unwrap();
-    if let Ok(remaining) = (expires + Duration::from_millis(1)).duration_since(SystemTime::now()) {
-        tokio::time::sleep(remaining).await;
-    }
     let resumed = runtime.start(&key, plugin, vec![]).await.unwrap();
     let progress = resumed.progress();
     assert!(progress.latest().restored);

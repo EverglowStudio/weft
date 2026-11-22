@@ -151,11 +151,10 @@ async fn dropped_queue_observer_does_not_cancel_or_leak_a_handed_off_guard() {
     drop(observer);
     assert!(!stop.is_cancelled());
     start.send(()).unwrap();
-    // FIFO completion proves the detached guard result was dropped by the worker.
-    drop(timeout(WAIT, files.acquire_use()).await.unwrap().unwrap());
+    // Join all workers: a shared-use command can run concurrently with recovery.
+    timeout(WAIT, files.close()).await.unwrap().unwrap();
     assert!(!stop.is_cancelled());
     intact(&cas).await;
-    timeout(WAIT, files.close()).await.unwrap().unwrap();
 }
 
 #[tokio::test]

@@ -135,52 +135,154 @@ impl Pipeline<'_> {
             self.attempt.ensure_current()?;
             let progress = self.progress.for_target(&directory.key);
             if directory.item_id.is_none() {
-                self.publish(directory.clone()).await?;
+                if let Some(target) = self.prepare_target(directory.clone()).await? {
+                    self.commit_targets(std::slice::from_ref(&target)).await?;
+                }
             }
-            // Only this task appends to the queue. Await capacity before asking
-            // the provider for another batch, including pages containing only directories.
             drop(files.reserve().await.map_err(|_| Error::Cancelled)?);
             progress.phase(ProgressPhase::Discover, ProgressStageState::Running);
             let (attempt, receiver) = progress.provider_attempt(self.attempt);
-            let page = file_io::phase(Phase::Discover, WaitReason::Provider)
-                .observe(progress.observe(
-                    receiver,
-                    self.plugin.discover(
-                        &attempt,
-                        DiscoverRequest {
-                            target: directory.source.id.clone(),
-                            cursor: directory.cursor.clone(),
-                            page_size: MAX_PAGE,
-                            context: self.context.to_vec(),
-                            ..Default::default()
-                        },
-                        self.inner.config.call_timeout,
-                    ),
-                ))
+            let request = DiscoverRequest {
+                target: directory.source.id.clone(),
+                cursor: directory.cursor.clone(),
+                page_size: MAX_PAGE,
+                context: self.context.to_vec(),
+                ..Default::default()
+            };
+            file_io::phase(Phase::Discover, WaitReason::Provider)
+                .observe(progress.observe(receiver, async {
+                    if self.plugin.manifest().streaming_discover {
+                        let mut stream = self.plugin.discover_stream(
+                            &attempt,
+                            request,
+                            self.inner.config.call_timeout,
+                        )?;
+                        let mut cursor = directory.cursor.clone();
+                        let result: Result<()> = async {
+                            loop {
+                                let frame = stream
+                                    .message()
+                                    .await?
+                                    .ok_or(Error::Invalid("directory stream ended early"))?;
+                                if frame.entry.id != directory.source.id
+                                    || frame.entry.version != directory.source.version
+                                    || !frame.entry.directory
+                                {
+                                    return Err(JobError::SourceChanged.into());
+                                }
+                                if frame.r#final {
+                                    // A trailing protocol error must not durably mark the directory exhausted.
+                                    if stream.message().await?.is_some() {
+                                        return Err(Error::Invalid(
+                                            "data after final discovery batch",
+                                        ));
+                                    }
+                                }
+                                self.record_batch(
+                                    &files,
+                                    &progress,
+                                    &directory.key,
+                                    &cursor,
+                                    frame.cursor.clone(),
+                                    &frame.targets,
+                                )
+                                .await?;
+                                if frame.r#final {
+                                    return Ok(());
+                                }
+                                cursor = frame.cursor;
+                                drop(files.reserve().await.map_err(|_| Error::Cancelled)?);
+                            }
+                        }
+                        .await;
+                        if let Err(error) = result {
+                            let cleanup = stream.cancel_and_wait().await.err().map(Error::from);
+                            return Err(with_cleanup(error, cleanup));
+                        }
+                    } else {
+                        let page = self
+                            .plugin
+                            .discover(&attempt, request, self.inner.config.call_timeout)
+                            .await?;
+                        self.record_batch(
+                            &files,
+                            &progress,
+                            &directory.key,
+                            &directory.cursor,
+                            page.next_cursor,
+                            &page.targets,
+                        )
+                        .await?;
+                    }
+                    Ok(())
+                }))
                 .await?;
             progress.phase(ProgressPhase::Discover, ProgressStageState::Finished);
-            let entries = page.targets.iter().map(source).collect::<Vec<_>>();
-            let inserted = sql(self.inner.jobs.record_page(
-                self.claim,
-                &directory.key,
-                &directory.cursor,
-                page.next_cursor,
-                &entries,
-            ))
-            .await?;
-            progress.discovered(inserted.iter().map(|target| &target.source));
-            for target in inserted
-                .into_iter()
-                .filter(|target| !target.source.directory)
-            {
-                files.send(target).await.map_err(|_| Error::Cancelled)?;
-            }
         }
         self.progress.discovered_all();
         Ok(())
     }
 
-    async fn downloads(&self, mut files: mpsc::Receiver<TargetSnapshot>) -> Result<()> {
+    async fn record_batch(
+        &self,
+        files: &mpsc::Sender<TargetSnapshot>,
+        progress: &ProgressState,
+        directory: &str,
+        cursor: &[u8],
+        next: Vec<u8>,
+        targets: &[Target],
+    ) -> Result<()> {
+        let entries = targets.iter().map(source).collect::<Vec<_>>();
+        let inserted = sql(self
+            .inner
+            .jobs
+            .record_page(self.claim, directory, cursor, next, &entries))
+        .await?;
+        progress.discovered(inserted.iter().map(|target| &target.source));
+        for target in inserted
+            .into_iter()
+            .filter(|target| !target.source.directory)
+        {
+            files.send(target).await.map_err(|_| Error::Cancelled)?;
+        }
+        Ok(())
+    }
+
+    async fn downloads(&self, files: mpsc::Receiver<TargetSnapshot>) -> Result<()> {
+        let (send, mut sealed) = mpsc::channel(TARGET_CONCURRENCY);
+        let publish = async move {
+            let mut batch = Vec::with_capacity(TARGET_CONCURRENCY);
+            while let Some(first) = sealed.recv().await {
+                batch.push(first);
+                // A short coalescing window also bounds publication latency for a lone file.
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(5);
+                while batch.len() < TARGET_CONCURRENCY {
+                    match tokio::time::timeout_at(deadline, sealed.recv()).await {
+                        Ok(Some(next)) => batch.push(next),
+                        _ => break,
+                    }
+                }
+                if let Err(error) = self.commit_targets(&batch).await {
+                    self.cancel();
+                    return Err(error);
+                }
+                batch.clear();
+            }
+            Ok(())
+        };
+        let (prepared, committed) = tokio::join!(self.prepare_files(files, send), publish);
+        match (prepared, committed) {
+            (Err(a), Err(b)) if a.interrupted() => Err(b),
+            (Err(a), b) => Err(with_cleanup(a, b.err())),
+            (Ok(()), b) => b,
+        }
+    }
+
+    async fn prepare_files(
+        &self,
+        mut files: mpsc::Receiver<TargetSnapshot>,
+        sealed: mpsc::Sender<TargetSnapshot>,
+    ) -> Result<()> {
         let mut active = FuturesUnordered::new();
         let mut open = true;
         let mut failure = None;
@@ -188,12 +290,17 @@ impl Pipeline<'_> {
             tokio::select! {
                 target = files.recv(), if open && active.len() < TARGET_CONCURRENCY => {
                     if let Some(target) = target {
-                        active.push(self.publish(target));
+                        active.push(self.prepare_target(target));
                     } else {
                         open = false;
                     }
                 }
                 Some(result) = active.next(), if !active.is_empty() => {
+                    let result = match result {
+                        Ok(Some(target)) => sealed.send(target).await.map_err(|_| Error::Cancelled),
+                        Ok(None) => Ok(()),
+                        Err(error) => Err(error),
+                    };
                     if let Err(error) = result {
                         if failure.is_none() {
                             files.close();
@@ -211,7 +318,7 @@ impl Pipeline<'_> {
         failure.map_or(Ok(()), Err)
     }
 
-    async fn publish(&self, mut target: TargetSnapshot) -> Result<()> {
+    async fn prepare_target(&self, mut target: TargetSnapshot) -> Result<Option<TargetSnapshot>> {
         let Self {
             inner,
             claim,
@@ -232,7 +339,6 @@ impl Pipeline<'_> {
         let scoped = progress.for_target(&target.key);
         let progress = &scoped;
         let observed = (attempt, progress);
-        let key = &claim.snapshot().request.key;
         attempt.ensure_current()?;
         progress.target(Some(&target.key));
         if target.item_id.is_none() {
@@ -261,13 +367,26 @@ impl Pipeline<'_> {
             }
             if !target.source.directory {
                 seal(inner, claim, &target, disk_stop, owned, progress).await?;
-                target = sql(inner.jobs.target(key, &target.key)).await?;
             }
             attempt.ensure_current()?;
-            progress.phase(ProgressPhase::Publish, ProgressStageState::Running);
-            file_io::phase(Phase::Publish, WaitReason::Database)
-                .observe(inner.store.publish_job_target(claim, &target.key))
-                .await?;
+            return Ok(Some(target));
+        }
+        Ok(None)
+    }
+
+    async fn commit_targets(&self, targets: &[TargetSnapshot]) -> Result<()> {
+        self.attempt.ensure_current()?;
+        let keys: Vec<_> = targets.iter().map(|target| target.key.as_str()).collect();
+        for target in targets {
+            self.progress
+                .for_target(&target.key)
+                .phase(ProgressPhase::Publish, ProgressStageState::Running);
+        }
+        file_io::phase(Phase::Publish, WaitReason::Database)
+            .observe(self.inner.store.publish_job_targets(self.claim, &keys))
+            .await?;
+        for target in targets {
+            let progress = self.progress.for_target(&target.key);
             if !target.source.directory {
                 progress.target_done();
             }
@@ -275,7 +394,7 @@ impl Pipeline<'_> {
             if let Some(name) = &target.stage_name {
                 progress.phase(ProgressPhase::Cleanup, ProgressStageState::Running);
                 file_io::phase(Phase::Cleanup, WaitReason::BlockingIo)
-                    .observe(inner.staging.remove(name))
+                    .observe(self.inner.staging.remove(name))
                     .await?;
                 progress.phase(ProgressPhase::Cleanup, ProgressStageState::Finished);
             }
@@ -298,6 +417,41 @@ async fn resolve(
         .observe(
             receiver,
             file_io::phase(Phase::Resolve, WaitReason::Provider).observe(async {
+                if plugin.manifest().streaming_discover {
+                    let mut stream = plugin.discover_stream(
+                        &provider_attempt,
+                        DiscoverRequest {
+                            target: id.to_owned(),
+                            page_size: 1,
+                            context: context.to_vec(),
+                            describe_only: true,
+                            ..Default::default()
+                        },
+                        inner.config.call_timeout,
+                    )?;
+                    let result: Result<Target> = async {
+                        let frame = stream
+                            .message()
+                            .await?
+                            .ok_or(Error::Invalid("discovery entry missing"))?;
+                        let entry = frame
+                            .entry
+                            .into_option()
+                            .ok_or(Error::Invalid("discovery entry missing"))?;
+                        if stream.message().await?.is_some() {
+                            return Err(Error::Invalid("multiple describe-only batches"));
+                        }
+                        Ok(entry)
+                    }
+                    .await;
+                    return match result {
+                        Ok(entry) => Ok(entry),
+                        Err(error) => Err(with_cleanup(
+                            error,
+                            stream.cancel_and_wait().await.err().map(Error::from),
+                        )),
+                    };
+                }
                 let response = plugin
                     .resolve(
                         &provider_attempt,

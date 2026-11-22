@@ -2,7 +2,7 @@ use super::support::*;
 use std::{ffi::OsString, time::Instant};
 use weft_ingest::SubmitJob;
 use weft_plugin_host::{Attempt, PluginHandle};
-use weft_plugin_sdk::{DiscoverRequest, ResolveRequest, Target};
+use weft_plugin_sdk::{DiscoverRequest, Target};
 use weft_storage::jobs::SourceTarget;
 
 const FILES: u64 = 1000;
@@ -117,6 +117,31 @@ async fn pipelined_configurable_catalog() {
     assert_eq!(completed.targets, FILES + 1);
     assert_eq!(completed.published_files, FILES);
     assert_eq!(completed.published_bytes, FILES * 1024);
+    let mut commands = std::collections::HashSet::new();
+    let mut count = 0;
+    let mut after = String::new();
+    loop {
+        let page = h
+            .runtime
+            .jobs()
+            .targets(&request.key, &after, 100)
+            .await
+            .unwrap();
+        let Some(last) = page.last() else { break };
+        after.clone_from(&last.key);
+        for file in page.into_iter().filter(|f| !f.source.directory) {
+            let receipt = file.publication.unwrap().item_receipt.unwrap();
+            assert!(receipt.applied && receipt.durable);
+            commands.insert(receipt.batch_id);
+            count += 1;
+        }
+    }
+    assert_eq!(count, FILES);
+    assert!(commands.len() < count as usize);
+    println!(
+        "GRAPH_PUBLICATION targets={count} space_batches={}",
+        commands.len()
+    );
     h.close(false).await;
 }
 
@@ -144,50 +169,50 @@ async fn persist_catalog(
     let attempt =
         Attempt::new(request.key.request_id().unwrap(), claim.snapshot().attempt).unwrap();
     let discovery = Instant::now();
-    let resolved = plugin
-        .resolve(
+    assert!(plugin.manifest().streaming_discover);
+    let mut describe = plugin
+        .discover_stream(
             &attempt,
-            ResolveRequest {
+            DiscoverRequest {
                 target: "root".into(),
+                page_size: 1,
+                describe_only: true,
                 ..Default::default()
             },
             WAIT,
         )
-        .await
         .unwrap();
-    let root = jobs
-        .record_root(&claim, source(&resolved.target))
+    let resolved = describe
+        .message()
         .await
+        .unwrap()
+        .unwrap()
+        .entry
+        .into_option()
         .unwrap();
+    assert!(describe.message().await.unwrap().is_none());
+    let root = jobs.record_root(&claim, source(&resolved)).await.unwrap();
     jobs.pin_publication(&claim, &root.key).await.unwrap();
     jobs.prepare(&claim, &root.key, None).await.unwrap();
     h.store.publish_job_target(&claim, &root.key).await.unwrap();
+    let mut stream = plugin
+        .discover_stream(
+            &attempt,
+            DiscoverRequest {
+                target: root.source.id.clone(),
+                page_size: 100,
+                ..Default::default()
+            },
+            WAIT,
+        )
+        .unwrap();
     let mut cursor = Vec::new();
     let mut count = 0;
     let mut heartbeat = Instant::now();
-    loop {
-        let page = plugin
-            .discover(
-                &attempt,
-                DiscoverRequest {
-                    target: root.source.id.clone(),
-                    cursor: cursor.clone(),
-                    page_size: 100,
-                    ..Default::default()
-                },
-                WAIT,
-            )
-            .await
-            .unwrap();
+    while let Some(page) = stream.message().await.unwrap() {
         let entries = page.targets.iter().map(source).collect::<Vec<_>>();
         let inserted = jobs
-            .record_page(
-                &claim,
-                &root.key,
-                &cursor,
-                page.next_cursor.clone(),
-                &entries,
-            )
+            .record_page(&claim, &root.key, &cursor, page.cursor.clone(), &entries)
             .await
             .unwrap();
         count += inserted.len();
@@ -195,10 +220,7 @@ async fn persist_catalog(
             jobs.heartbeat(&claim, 60_000).await.unwrap();
             heartbeat = Instant::now();
         }
-        cursor = page.next_cursor;
-        if cursor.is_empty() {
-            break;
-        }
+        cursor = page.cursor;
     }
     assert_eq!(count as u64, files);
     let discovery_s = discovery.elapsed().as_secs_f64();
@@ -344,11 +366,7 @@ async fn cancelling_a_page_keeps_published_files_and_drains_blocked_reads() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "kills an ingest worker after five durable pages and publishes 1000 real files on restart"]
 async fn killed_at_page_five_recovers_unique_publications() {
-    use std::{
-        collections::HashSet,
-        sync::Arc,
-        time::{Duration, SystemTime, UNIX_EPOCH},
-    };
+    use std::{collections::HashSet, sync::Arc, time::Duration};
     use weft_core::{files::FileStore, managed_files::ManagedFiles};
     use weft_ingest::{Config, IngestRuntime, JobKey, JobState};
     use weft_plugin_host::{Endpoint, Executable, Host, Registration};
@@ -424,9 +442,15 @@ async fn killed_at_page_five_recovers_unique_publications() {
     let jobs = runtime.jobs();
     let before = jobs.query(&key).await.unwrap().into_full().unwrap();
     assert_eq!(
-        (before.state, before.attempt, before.targets),
-        (JobState::Running, 1, 501)
+        (
+            before.state,
+            before.paused_by_user,
+            before.attempt,
+            before.targets
+        ),
+        (JobState::Paused, false, 1, 501)
     );
+    assert!(before.lease_until_ms.is_none());
     let root_key = before.root_target.as_ref().unwrap();
     assert_eq!(jobs.target(&key, root_key).await.unwrap().cursor, cursor);
     let marker = root.join("restart.events");
@@ -446,11 +470,6 @@ async fn killed_at_page_five_recovers_unique_publications() {
         })
         .await
         .unwrap();
-    let expires =
-        UNIX_EPOCH + Duration::from_millis(before.lease_until_ms.unwrap().try_into().unwrap());
-    if let Ok(remaining) = (expires + Duration::from_millis(1)).duration_since(SystemTime::now()) {
-        tokio::time::sleep(remaining).await;
-    }
     let completed = runtime
         .start(&key, plugin, Vec::new())
         .await
@@ -524,11 +543,9 @@ async fn four_postgres_transfers() {
     use weft_plugin_host::{Endpoint, Executable, Host, Registration};
     use weft_storage::{Store, items::ItemSpaceKey};
 
-    let store = Arc::new(
-        Store::open(&std::env::var("WEFT_TEST_DATABASE_URL").unwrap())
-            .await
-            .unwrap(),
-    );
+    let database = std::env::var("WEFT_TEST_DATABASE_URL").unwrap();
+    Store::migrate(&database).await.unwrap();
+    let store = Arc::new(Store::open(&database).await.unwrap());
     let node = store.identity().await.unwrap();
     let mut speeds = Vec::new();
     for (group, (parallel, paced)) in [(false, false), (true, false), (false, true), (true, true)]

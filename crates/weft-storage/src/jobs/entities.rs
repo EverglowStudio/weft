@@ -18,6 +18,7 @@ pub(super) mod job {
         pub request_digest: String,
         pub target_node: String,
         pub state: String,
+        pub paused_by_user: bool,
         pub attempt: i64,
         pub claim_token: Option<String>,
         pub worker_id: Option<String>,

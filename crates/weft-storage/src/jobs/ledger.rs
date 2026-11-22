@@ -98,7 +98,7 @@ impl JobStore {
     }
     /// Persist exactly one pre-download ledger pin. A retry never refreshes it.
     pub async fn pin_publication(&self, claim: &JobClaim, target_key: &str) -> JobResult<()> {
-        let tx = self.begin().await?;
+        let tx = self.begin_reference_write().await?;
         let result = async {
             self.guard_in_transaction(&tx, claim).await?;
             let request = &claim.snapshot.request;

@@ -507,6 +507,65 @@ async fn independent_process_pages_resolves_and_streams_a_pinned_range() {
     assert_reaped(&marker);
 }
 
+#[tokio::test]
+async fn streaming_catalog_negotiates_the_highest_version_and_resumes_the_exact_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host::new();
+    let (plugin, marker) = start(&host, dir.path(), "", "catalog").await;
+    assert_eq!(plugin.manifest().protocol_version, MAX_PROTOCOL_VERSION);
+    assert!(plugin.manifest().streaming_discover);
+    let attempt = Attempt::new("stream-contract", 1).unwrap();
+    let mut stream = plugin
+        .discover_stream(&attempt, discover(Vec::new()), CALL_TIMEOUT)
+        .unwrap();
+    let first = stream.message().await.unwrap().unwrap();
+    assert_eq!(
+        (first.entry.id.as_str(), first.targets.len(), first.r#final),
+        ("root", 128, false)
+    );
+    stream.cancel_and_wait().await.unwrap();
+    let mut resumed = plugin
+        .discover_stream(&attempt, discover(first.cursor), CALL_TIMEOUT)
+        .unwrap();
+    let second = resumed.message().await.unwrap().unwrap();
+    assert_eq!(second.targets[0].id, "file-128");
+    let last = resumed.message().await.unwrap().unwrap();
+    assert!(last.r#final);
+    assert_eq!(last.targets[0].id, "file-256");
+    assert!(resumed.message().await.unwrap().is_none());
+    let client = connect(socket(&marker)).await.unwrap();
+    for (min, max, expected) in [(1, 2, Some(2)), (2, 8, Some(3)), (4, 6, None)] {
+        let result = client
+            .handshake(Hello {
+                protocol_version: PROTOCOL_VERSION,
+                min_protocol_version: Some(min),
+                max_protocol_version: Some(max),
+                ..Default::default()
+            })
+            .await;
+        match expected {
+            Some(version) => assert_eq!(result.unwrap().into_owned().protocol_version, version),
+            None => assert_eq!(result.unwrap_err().code, ErrorCode::FailedPrecondition),
+        }
+    }
+    let (legacy, _) = start(&host, dir.path(), "legacy", "legacy").await;
+    assert_eq!(legacy.manifest().protocol_version, PROTOCOL_VERSION);
+    assert!(!legacy.manifest().streaming_discover);
+    let root = legacy
+        .resolve(
+            &attempt,
+            ResolveRequest {
+                target: "root".into(),
+                ..Default::default()
+            },
+            CALL_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    assert!(root.target.directory);
+    host.close().await.unwrap();
+}
+
 async fn raw_lease(client: &UnixClient, request_id: &str, attempt: u64) -> Invocation {
     let manifest = client
         .handshake(Hello {

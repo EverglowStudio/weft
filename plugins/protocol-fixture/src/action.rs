@@ -116,6 +116,14 @@ impl Plugin for ActionFixture {
         self.fixture.discover(call, request).await
     }
 
+    async fn discover_stream(
+        &self,
+        call: Call,
+        request: DiscoverRequest,
+    ) -> Result<DiscoveryStream, ConnectError> {
+        self.fixture.discover_stream(call, request).await
+    }
+
     async fn resolve(
         &self,
         call: Call,

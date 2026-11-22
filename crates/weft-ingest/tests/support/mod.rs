@@ -169,6 +169,7 @@ impl Plugin for Fixture {
             protocol_version: PROTOCOL_VERSION,
             plugin_id: fixture_plugin_id(&self.mode).into(),
             artifact: "v1".into(),
+            max_concurrent_jobs: (self.mode == "single-job").then_some(1),
             capabilities: vec!["discover".into(), "resolve".into(), "read".into()],
             ..Default::default()
         }
@@ -324,7 +325,7 @@ impl Plugin for Fixture {
                         }).into(), ..Default::default() };
                     sequence += 1;
                 }
-                if matches!(mode.as_str(), "stall" | "crash-frontier" | "progress-transfer" | "progress-read-frame") {
+                if mode.starts_with("stall-provider-") || matches!(mode.as_str(), "stall" | "crash-frontier" | "progress-transfer" | "progress-read-frame") {
                     mark(&marker, "stalled");
                     call.cancelled.cancelled().await;
                     Err(ConnectError::canceled("fixture cancelled"))?;
@@ -433,10 +434,11 @@ impl Harness {
     }
 }
 
-fn fixture_plugin_id(mode: &str) -> &'static str {
-    match mode {
-        "second-provider" => "second-provider",
-        _ => "ingest-fixture",
+fn fixture_plugin_id(mode: &str) -> &str {
+    if mode == "second-provider" || mode.starts_with("stall-provider-") {
+        mode
+    } else {
+        "ingest-fixture"
     }
 }
 

@@ -45,9 +45,12 @@ impl PluginService for Raw {
         _: ServiceRequest<'_, Hello>,
     ) -> ServiceResult<Manifest> {
         let mut manifest = self.fixture.manifest();
+        manifest.streaming_discover = false;
+        manifest.min_protocol_version = None;
+        manifest.max_protocol_version = None;
         manifest.instance_id = "adversarial-fixture-instance".into();
         if self.fixture.mode == "version" {
-            manifest.protocol_version += 1;
+            manifest.protocol_version = MAX_PROTOCOL_VERSION + 1;
         }
         Ok(Response::new(manifest))
     }

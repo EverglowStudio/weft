@@ -20,6 +20,7 @@ const MAX_STAGE_FILES: usize = weft_storage::jobs::MAX_JOBS as usize * 2;
 /// CAS objects and upload/dirty data are outside this directory and untouched.
 pub(crate) struct Staging {
     root: PathBuf,
+    pub worker_id: String,
     lock: Mutex<Option<File>>,
     limit: u64,
     reservations: Mutex<BTreeMap<String, u64>>,
@@ -61,12 +62,35 @@ impl Staging {
                 }
                 Err(fs::TryLockError::Error(error)) => return Err(error.into()),
             }
+            // The process lock identifies this exact staging owner across restarts.
+            // Persist the identity before any claim can reference it.
+            let identity = root.join("owner-id");
+            regular_or_missing(&identity)?;
+            let worker_id = if identity.try_exists()? {
+                uuid::Uuid::from_slice(&fs::read(&identity)?)
+                    .map_err(|_| Error::Invalid("invalid staging worker identity"))?
+            } else {
+                let id = uuid::Uuid::new_v4();
+                let staging = root.join("owner-id.tmp");
+                regular_or_missing(&staging)?;
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&staging)?;
+                file.write_all(id.as_bytes())?;
+                file.sync_all()?;
+                fs::rename(staging, &identity)?;
+                File::open(&root)?.sync_all()?;
+                id
+            }
+            .to_string();
             let mut reservations = BTreeMap::new();
             // Bounded by file count even when an interrupted process left
             // unpublished files. No file's bytes are read into this catalog.
             for entry in fs::read_dir(&root)? {
                 let entry = entry?;
-                if entry.file_name() == "writer.lock" {
+                if entry.file_name() == "writer.lock" || entry.file_name() == "owner-id" {
                     continue;
                 }
                 let name = entry
@@ -83,6 +107,7 @@ impl Staging {
             Ok(Arc::new(Self {
                 root,
                 lock: Mutex::new(Some(lock)),
+                worker_id,
                 limit,
                 reservations: Mutex::new(reservations),
                 files,

@@ -136,7 +136,7 @@ impl Store {
         // This connection setting reads the schema and can recover a hot journal.
         // Run it after acquisition, outside the five-second pool wait budget,
         // while startup owns the Store and can await its close on failure.
-        sqlx::query("PRAGMA cache_size = -32768")
+        sqlx::query("PRAGMA cache_size = -2048")
             .execute(&mut *connection)
             .await
             .map_err(|error| DbErr::Exec(sea_orm::RuntimeErr::SqlxError(error.into())))?;
@@ -144,7 +144,7 @@ impl Store {
         // connections. Hold this checkout until the replacement options are set.
         let options = (*pool.connect_options())
             .clone()
-            .pragma("cache_size", "-32768");
+            .pragma("cache_size", "-2048");
         pool.set_connect_options(options);
         Ok(())
     }

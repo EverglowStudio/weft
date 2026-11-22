@@ -1,9 +1,10 @@
-use super::{FileError, FileResult, FileStore, validate_hash};
+use super::{FileError, FileResult, FileStore, check_cancelled, validate_hash};
 use std::{
     fs::{self, File, OpenOptions},
     io,
     path::{Path, PathBuf},
 };
+use uniffi_core::async_runtime::CancellationToken;
 
 impl FileStore {
     pub(super) fn object_path(&self, hash: &str) -> FileResult<PathBuf> {
@@ -31,6 +32,38 @@ impl FileStore {
         let file = self.open_lock("writer.lock")?;
         lock_result(file.try_lock())?;
         Ok(file)
+    }
+
+    // Release and recovery still exclude cooperative publishers. Distinct objects
+    // take shared access to that gate and exclusive access only to their own hash.
+    pub(super) fn object_writer(
+        &self,
+        hash: &str,
+        wait: Option<&CancellationToken>,
+    ) -> FileResult<(File, File)> {
+        let gate = self.open_lock("writer.lock")?;
+        lock_result(gate.try_lock_shared())?;
+        let path = self.sharded_path("locks", hash, "lock")?;
+        self.prepare_parent(&path)?;
+        let object = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        loop {
+            match object.try_lock() {
+                Ok(()) => return Ok((gate, object)),
+                Err(fs::TryLockError::WouldBlock) => {
+                    let stop = wait.ok_or(FileError::Busy)?;
+                    check_cancelled(stop)?;
+                    // Independent processes also use this permanent inode. Waiting
+                    // stays cancellable even when the other writer belongs to a peer.
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+            }
+        }
     }
 
     // Every acquisition opens a distinct description. Never upgrade a shared descriptor or

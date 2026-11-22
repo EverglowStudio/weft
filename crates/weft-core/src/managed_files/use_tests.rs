@@ -674,3 +674,77 @@ async fn concurrent_owned_stream_seal_measurement() {
         latency[(latency.len() * 95).div_ceil(100) - 1]
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "writes two real 4 GiB candidates and measures shared access during a verified duplicate seal"]
+async fn shared_use_during_four_gibibyte_seal() {
+    use crate::{
+        diagnostics::file_io::{Task, TaskKind},
+        files::CHUNK_SIZE,
+    };
+    use std::time::Instant;
+
+    const SIZE: u64 = 4 << 30;
+    let root = tempfile::tempdir().unwrap();
+    let files = Arc::new(ManagedFiles::new(
+        FileStore::open(root.path().join("cas")).unwrap(),
+    ));
+    let prepare = |name: &str| {
+        let path = root.path().join(name);
+        let files = files.clone();
+        tokio::task::spawn_blocking(move || {
+            let stop = CancellationToken::new();
+            let mut writer = files.create_owned_file(&path, SIZE).unwrap();
+            let chunk = vec![0x41; CHUNK_SIZE];
+            for _ in 0..SIZE / CHUNK_SIZE as u64 {
+                writer.write(&chunk, &stop).unwrap();
+            }
+            writer.finish(&stop).unwrap()
+        })
+    };
+    files
+        .seal_owned_stream_cancellable(prepare("seed").await.unwrap(), CancellationToken::new())
+        .await
+        .unwrap();
+    let candidate = prepare("duplicate").await.unwrap();
+    let task = Task::begin(TaskKind::Ingest, None);
+    let verifying = || {
+        file_io::snapshot()
+            .active
+            .iter()
+            .any(|r| r.run_id == task.run_id() && r.active.iter().any(|p| p.phase == Phase::Verify))
+    };
+    let samples = async {
+        tokio::time::timeout(WAIT, async {
+            while !verifying() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut measured = Vec::new();
+        for _ in 0..32 {
+            assert!(verifying());
+            let start = Instant::now();
+            drop(files.acquire_use().await.unwrap());
+            measured.push(start.elapsed().as_secs_f64() * 1000.0);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        measured.sort_by(f64::total_cmp);
+        measured
+    };
+    let (sealed, latency) = tokio::join!(
+        task.context()
+            .scope(files.seal_owned_stream_cancellable(candidate, CancellationToken::new())),
+        samples
+    );
+    assert_eq!(sealed.unwrap().size, SIZE);
+    let p95 = latency[(latency.len() * 95).div_ceil(100) - 1];
+    println!(
+        "CAS_LIVE_SEAL bytes={SIZE} samples={} acquire_p95_ms={p95:.4}",
+        latency.len()
+    );
+    assert!(p95 < 100.0);
+    task.finish(Outcome::Succeeded, true);
+    files.close().await.unwrap();
+}

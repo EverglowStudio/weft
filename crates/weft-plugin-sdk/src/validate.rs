@@ -19,9 +19,43 @@ pub fn check_invocation(value: &Invocation) -> Result<(), ConnectError> {
     Ok(())
 }
 
+/// Missing bounds describe a legacy singleton. Partial or inverted ranges cannot negotiate.
+pub fn protocol_range(
+    single: u32,
+    min: Option<u32>,
+    max: Option<u32>,
+) -> Result<std::ops::RangeInclusive<u32>, ConnectError> {
+    match (min, max) {
+        (None, None) if single > 0 => Ok(single..=single),
+        (Some(min), Some(max)) if min > 0 && min <= max => Ok(min..=max),
+        _ => Err(ConnectError::failed_precondition(
+            "invalid plugin protocol range",
+        )),
+    }
+}
+
+pub fn negotiate_protocol(
+    local: std::ops::RangeInclusive<u32>,
+    peer: std::ops::RangeInclusive<u32>,
+) -> Result<u32, ConnectError> {
+    let highest = *local.end().min(peer.end());
+    if local.contains(&highest) && peer.contains(&highest) {
+        Ok(highest)
+    } else {
+        Err(ConnectError::failed_precondition(
+            "disjoint plugin protocol ranges",
+        ))
+    }
+}
+
 pub fn check_manifest(value: &Manifest) -> Result<(), ConnectError> {
     check_control(value)?;
-    if value.protocol_version != PROTOCOL_VERSION {
+    let versions = protocol_range(
+        value.protocol_version,
+        value.min_protocol_version,
+        value.max_protocol_version,
+    )?;
+    if !versions.contains(&value.protocol_version) {
         return Err(ConnectError::failed_precondition(
             "unsupported plugin protocol version",
         ));
@@ -34,6 +68,7 @@ pub fn check_manifest(value: &Manifest) -> Result<(), ConnectError> {
         || value.instance_id.len() > 256
         || value.capabilities.is_empty()
         || value.capabilities.len() > 4
+        || value.max_concurrent_jobs == Some(0)
     {
         return Err(ConnectError::invalid_argument("invalid plugin manifest"));
     }
@@ -92,6 +127,87 @@ pub fn check_page(value: &DiscoverResponse, limit: u32) -> Result<(), ConnectErr
         check_target(target)?;
     }
     Ok(())
+}
+
+pub struct DiscoveryValidator {
+    invocation: Invocation,
+    limit: usize,
+    describe_only: bool,
+    sequence: u64,
+    cursor: Vec<u8>,
+    entry: Option<Target>,
+    finished: bool,
+}
+
+impl DiscoveryValidator {
+    pub fn new(request: &DiscoverRequest) -> Result<Self, ConnectError> {
+        check_control(request)?;
+        let invocation = request
+            .invocation
+            .as_option()
+            .ok_or_else(|| ConnectError::invalid_argument("discovery invocation required"))?;
+        check_invocation(invocation)?;
+        if request.page_size == 0 || request.page_size as usize > MAX_PAGE_RECORDS {
+            return Err(ConnectError::invalid_argument(
+                "invalid discovery page size",
+            ));
+        }
+        Ok(Self {
+            invocation: invocation.clone(),
+            limit: request.page_size as usize,
+            describe_only: request.describe_only,
+            sequence: 0,
+            cursor: request.cursor.clone(),
+            entry: None,
+            finished: false,
+        })
+    }
+
+    pub fn accept(&mut self, frame: &DiscoveryFrame) -> Result<(), ConnectError> {
+        check_control(frame)?;
+        check_echo(frame.invocation.as_option(), &self.invocation)?;
+        let entry = frame
+            .entry
+            .as_option()
+            .ok_or_else(|| ConnectError::data_loss("discovery entry missing"))?;
+        check_target(entry)?;
+        if self.finished
+            || self.sequence.checked_add(1) != Some(frame.sequence)
+            || frame.targets.len() > self.limit
+            || self
+                .entry
+                .as_ref()
+                .is_some_and(|previous| previous != entry)
+            || frame.r#final != frame.cursor.is_empty()
+            || (!frame.r#final && frame.cursor == self.cursor)
+            || ((self.describe_only || !entry.directory)
+                && (!frame.r#final || !frame.targets.is_empty()))
+        {
+            return Err(ConnectError::data_loss(
+                "invalid discovery batch or continuation",
+            ));
+        }
+        for target in &frame.targets {
+            check_target(target)?;
+        }
+        if self.entry.is_none() {
+            self.entry = Some(entry.clone());
+        }
+        self.cursor.clone_from(&frame.cursor);
+        self.sequence = frame.sequence;
+        self.finished = frame.r#final;
+        Ok(())
+    }
+
+    pub fn finish(&self) -> Result<(), ConnectError> {
+        if self.finished {
+            Ok(())
+        } else {
+            Err(ConnectError::data_loss(
+                "discovery ended without a final batch",
+            ))
+        }
+    }
 }
 
 /// Validates a complete read, including range accounting and terminal framing.

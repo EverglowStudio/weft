@@ -25,7 +25,8 @@ impl Store {
     }
 }
 
-/// Serialize transactions changing file references or their visibility to garbage collection.
+/// Exclude transactions establishing or removing file references for exact reclamation.
+/// PostgreSQL job writers hold a shared lock on this row while updating their own references.
 /// Lease heartbeats, staging receipts and progress counters keep their job row locks only.
 ///
 /// Call immediately after starting the outer transaction, before any job,
