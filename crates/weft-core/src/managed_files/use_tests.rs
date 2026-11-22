@@ -576,3 +576,101 @@ async fn concurrent_import_and_shared_use_measurement() {
         latency_ms[(latency_ms.len() * 95).div_ceil(100) - 1]
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "times real seal publication and concurrent shared use for 256 MiB streams"]
+async fn concurrent_owned_stream_seal_measurement() {
+    use crate::{
+        diagnostics::file_io::{Task, TaskKind},
+        files::CHUNK_SIZE,
+    };
+    use std::time::Instant;
+
+    const SIZE: u64 = 256 * 1024 * 1024;
+    let root = tempfile::tempdir().unwrap();
+    let files = Arc::new(ManagedFiles::new(
+        FileStore::open(root.path().join("cas")).unwrap(),
+    ));
+    let prepare = |label: &'static str, tags: [u8; 2]| {
+        let root = root.path().to_owned();
+        let files = files.clone();
+        tokio::task::spawn_blocking(move || {
+            tags.map(|tag| {
+                let stop = CancellationToken::new();
+                let path = root.join(format!("{label}-{tag}.part"));
+                let mut writer = files.create_owned_file(path, SIZE).unwrap();
+                let chunk = vec![tag; CHUNK_SIZE];
+                for _ in 0..SIZE / CHUNK_SIZE as u64 {
+                    writer.write(&chunk, &stop).unwrap();
+                }
+                writer.finish(&stop).unwrap()
+            })
+        })
+    };
+    let sequential = |candidates: [OwnedFile; 2]| async {
+        let start = Instant::now();
+        for owned in candidates {
+            assert_eq!(
+                files
+                    .seal_owned_stream_cancellable(owned, CancellationToken::new())
+                    .await
+                    .unwrap()
+                    .size,
+                SIZE
+            );
+        }
+        start.elapsed().as_secs_f64()
+    };
+    let parallel = |[a, b]: [OwnedFile; 2]| async {
+        let start = Instant::now();
+        let (a, b) = tokio::join!(
+            files.seal_owned_stream_cancellable(a, CancellationToken::new()),
+            files.seal_owned_stream_cancellable(b, CancellationToken::new()),
+        );
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!((a.size, b.size), (SIZE, SIZE));
+        assert_ne!(a.hash, b.hash);
+        start.elapsed().as_secs_f64()
+    };
+
+    // Hash, write and sync each candidate before starting the seal timer.
+    let fresh_serial = sequential(prepare("new-serial", [0, 1]).await.unwrap()).await;
+    let fresh_parallel = parallel(prepare("new-parallel", [2, 3]).await.unwrap()).await;
+    // A byte-identical candidate for each distinct object exercises the physical
+    // verifier that runs when no database-backed Ready evidence is supplied.
+    let existing_serial = sequential(prepare("existing-serial", [2, 3]).await.unwrap()).await;
+    let existing = prepare("existing-parallel", [2, 3]).await.unwrap();
+    let task = Task::begin(TaskKind::Ingest, None);
+    let active_verification = || {
+        file_io::snapshot().active.iter().any(|run| {
+            run.run_id == task.run_id() && run.active.iter().any(|p| p.phase == Phase::Verify)
+        })
+    };
+    let samples = async {
+        tokio::time::timeout(WAIT, async {
+            while !active_verification() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut latency = Vec::new();
+        for _ in 0..24 {
+            assert!(active_verification());
+            let start = Instant::now();
+            drop(files.acquire_use().await.unwrap());
+            latency.push(start.elapsed().as_secs_f64() * 1e3);
+        }
+        latency.sort_by(f64::total_cmp);
+        latency
+    };
+    let (existing_parallel, latency) =
+        tokio::join!(task.context().scope(parallel(existing)), samples);
+    task.finish(Outcome::Succeeded, true);
+    files.close().await.unwrap();
+    println!(
+        "CAS_SEAL bytes={SIZE} fresh_serial_s={fresh_serial:.6} fresh_parallel_s={fresh_parallel:.6} existing_serial_s={existing_serial:.6} existing_parallel_s={existing_parallel:.6} samples={} p95_ms={:.4}",
+        latency.len(),
+        latency[(latency.len() * 95).div_ceil(100) - 1]
+    );
+}
