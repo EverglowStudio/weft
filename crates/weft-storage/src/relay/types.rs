@@ -22,16 +22,13 @@ pub enum RelayError {
     #[error("relay schema or stored state is unsupported")]
     Schema,
     #[error("relay database operation failed")]
-    Database,
+    Database(#[from] crate::DatabaseError),
+    #[error(transparent)]
+    Rollback(#[from] crate::ledger::Rollback<RelayError>),
 }
 impl From<sea_orm::DbErr> for RelayError {
-    fn from(_: sea_orm::DbErr) -> Self {
-        Self::Database
-    }
-}
-impl From<crate::StoreError> for RelayError {
-    fn from(_: crate::StoreError) -> Self {
-        Self::Database
+    fn from(error: sea_orm::DbErr) -> Self {
+        Self::Database(error.into())
     }
 }
 pub type RelayResult<T> = Result<T, RelayError>;

@@ -1,6 +1,6 @@
 //! Portable error categories and bounded, payload-free diagnostic projections.
-use connectrpc::{ConnectError, ErrorCode};
-use std::{borrow::Cow, error::Error, io};
+use std::{borrow::Cow, collections::VecDeque, error::Error, io};
+use weft_core::{ConnectError, ErrorCode, task::TaskFailures};
 
 pub const MAX_ERROR_DEPTH: usize = 16;
 pub const MAX_FIELD_BYTES: usize = 2048;
@@ -136,26 +136,30 @@ pub struct Diagnostic {
 impl Diagnostic {
     pub fn project<N>(root: N, step: impl Fn(N) -> Step<N>) -> Self {
         let mut value = Self::default();
-        let mut nodes = vec![(root, None, String::new())];
+        let mut nodes = VecDeque::from([(root, None, String::new())]);
         let mut remaining = MAX_ERROR_DEPTH;
-        while let Some((node, branch, prefix)) = nodes.pop() {
-            if remaining == 0 {
+        while let Some((node, branch, prefix)) = nodes.pop_front() {
+            let next = if remaining == 0 {
                 value.truncated = true;
-                break;
-            }
-            remaining -= 1;
-            match step(node) {
-                Step::Next(next) => nodes.push((next, branch, prefix)),
+                Step::Leaf("diagnostic.truncated".into())
+            } else {
+                remaining -= 1;
+                step(node)
+            };
+            match next {
+                Step::Next(next) => nodes.push_back((next, branch, prefix)),
                 Step::Label(label, next) => {
                     if prefix.len() + label.len() <= MAX_FIELD_BYTES {
-                        nodes.push((next, branch, prefix + &label));
+                        nodes.push_back((next, branch, prefix + &label));
                     } else {
                         value.truncated = true;
                     }
                 }
                 Step::Pair(business, layer, cleanup) => {
-                    nodes.push((cleanup, Some(layer), String::new()));
-                    nodes.push((business, branch, prefix));
+                    // Share the depth budget across both branches even when
+                    // the business source chain is much longer than cleanup.
+                    nodes.push_back((business, branch, prefix));
+                    nodes.push_back((cleanup, Some(layer), String::new()));
                 }
                 Step::Leaf(label) => {
                     let field = match branch {
@@ -203,7 +207,15 @@ impl Diagnostic {
             if let Some(step) = domain(node) {
                 return step;
             }
+            if let Some(failures) = node.downcast_ref::<TaskFailures>() {
+                return Step::Pair(&failures.business, "task", &failures.cleanup);
+            }
             if let Some(error) = node.downcast_ref::<ConnectError>() {
+                // The wrapper repeats the original business code and message.
+                // Classify the two original causes, including any provider tags.
+                if let Some(pair) = error.source().filter(|source| source.is::<TaskFailures>()) {
+                    return Step::Next(pair);
+                }
                 if let Some(label) = rules.iter().find_map(|rule| rule.classify(error)) {
                     return Step::Leaf(label.into());
                 }
@@ -247,6 +259,16 @@ mod tests {
             }
         });
         assert!(exhausted.truncated);
+        assert_eq!(exhausted.cleanup, "cleanup=diagnostic.truncated");
+        let mut long = ConnectError::invalid_argument(private);
+        for _ in 0..MAX_ERROR_DEPTH {
+            long = ConnectError::invalid_argument(private).with_source(long);
+        }
+        let paired = TaskFailures::combine(long, ConnectError::unavailable(private));
+        let bounded = Diagnostic::classify(&paired, &[]);
+        assert!(bounded.truncated && bounded.primary.starts_with("connect/invalid_argument:"));
+        assert_eq!(bounded.cleanup, "task=connect/unavailable");
+        assert!(!bounded.primary.contains(private));
         let split = Diagnostic::project(0, |i| match i {
             0 => Step::Pair(1, "cleanup", 2),
             1 => Step::Leaf("business.failed".into()),

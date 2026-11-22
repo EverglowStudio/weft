@@ -9,6 +9,25 @@ use sea_orm::{
     sea_query::{Expr, Value},
 };
 
+/// The original operation and the independent failure to roll it back. The
+/// driver cause remains available through the database diagnostic's private API.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("ledger operation and rollback failed")]
+pub struct Rollback<E> {
+    #[source]
+    pub operation: Box<E>,
+    pub rollback: crate::DatabaseError,
+}
+
+impl<E> Rollback<E> {
+    pub fn map<F>(self, convert: impl FnOnce(E) -> F) -> Rollback<F> {
+        Rollback {
+            operation: Box::new(convert(*self.operation)),
+            rollback: self.rollback,
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum LedgerError {
     #[error("command identity is already bound to different content")]
@@ -21,6 +40,8 @@ pub enum LedgerError {
     InvalidRevision,
     #[error("ledger database operation failed")]
     Database(#[from] DbErr),
+    #[error(transparent)]
+    Rollback(#[from] Rollback<LedgerError>),
 }
 
 pub async fn begin(conn: &DatabaseConnection) -> Result<DatabaseTransaction, DbErr> {
@@ -38,14 +59,17 @@ pub async fn finish<T, E>(
     tx: DatabaseTransaction,
     result: Result<T, E>,
     database: impl FnOnce(DbErr) -> E,
+    both: impl FnOnce(Rollback<E>) -> E,
 ) -> Result<T, E> {
     match result {
         Ok(value) => db!(tx.commit()).map(|()| value).map_err(database),
-        Err(error) => {
-            // Preserve the operation's failure after the transaction owner drains rollback.
-            let _ = db!(tx.rollback());
-            Err(error)
-        }
+        Err(operation) => match db!(tx.rollback()) {
+            Ok(()) => Err(operation),
+            Err(rollback) => Err(both(Rollback {
+                operation: Box::new(operation),
+                rollback: rollback.into(),
+            })),
+        },
     }
 }
 
@@ -100,7 +124,15 @@ where
                 original: state.clone(),
                 state,
             }),
-            Err(error) => finish(transaction, Err(error), LedgerError::from).await,
+            Err(error) => {
+                finish(
+                    transaction,
+                    Err(error),
+                    LedgerError::from,
+                    LedgerError::Rollback,
+                )
+                .await
+            }
         }
     }
 
@@ -108,6 +140,7 @@ where
         self,
         result: Result<T, X>,
         error: fn(LedgerError) -> X,
+        both: fn(Rollback<X>) -> X,
     ) -> Result<T, X> {
         let result = async {
             let value = result?;
@@ -122,7 +155,7 @@ where
             Ok(value)
         }
         .await;
-        finish(self.transaction, result, |e| error(e.into())).await
+        finish(self.transaction, result, |e| error(e.into()), both).await
     }
 }
 
@@ -134,6 +167,7 @@ pub async fn write_scope<E, T, F, X>(
     key: E::Column,
     value: impl Into<Value>,
     error: fn(LedgerError) -> X,
+    both: fn(Rollback<X>) -> X,
     action: F,
 ) -> Result<T, X>
 where
@@ -144,7 +178,7 @@ where
 {
     let mut scope = Scope::open(conn, entity, key, value).await.map_err(error)?;
     let result = action(&scope.transaction, &mut scope.state).await;
-    scope.finish(result, error).await
+    scope.finish(result, error, both).await
 }
 
 /// Resolve an immutable command identity inside its scope. The identity can
@@ -357,6 +391,79 @@ impl<T> Page<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn rollback_failure_preserves_the_operation_and_private_driver_error() {
+        let conn = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+        let tx = begin(&conn).await.unwrap();
+        // End the physical transaction first so the real rollback fails.
+        tx.execute_unprepared("ROLLBACK").await.unwrap();
+        let failure = finish::<(), _>(
+            tx,
+            Err(LedgerError::Conflict),
+            LedgerError::from,
+            LedgerError::Rollback,
+        )
+        .await
+        .unwrap_err();
+        let LedgerError::Rollback(failure) = failure else {
+            panic!("expected both failures")
+        };
+        assert!(matches!(*failure.operation, LedgerError::Conflict));
+        assert!(failure.rollback.private_cause().is_some());
+        conn.close().await.unwrap();
+    }
+
+    #[cfg(all(feature = "postgres", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    #[ignore = "requires a dedicated WEFT_TEST_DATABASE_URL"]
+    async fn postgres_lost_transaction_keeps_both_failures() {
+        use sea_orm::{Database, Statement};
+
+        let url = std::env::var("WEFT_TEST_DATABASE_URL").unwrap();
+        let conn = Database::connect(&url).await.unwrap();
+        let control = Database::connect(&url).await.unwrap();
+        let tx = begin(&conn).await.unwrap();
+        let process: i32 = tx
+            .query_one_raw(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT pg_backend_pid() AS pid",
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "pid")
+            .unwrap();
+        // Terminate exactly the checkout created above, then roll it back.
+        let terminated: bool = control
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT pg_terminate_backend($1, 5000) AS stopped",
+                [process.into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "stopped")
+            .unwrap();
+        assert!(terminated);
+        let failure = finish::<(), _>(
+            tx,
+            Err(LedgerError::Conflict),
+            LedgerError::from,
+            LedgerError::Rollback,
+        )
+        .await
+        .unwrap_err();
+        let LedgerError::Rollback(failure) = failure else {
+            panic!("expected both failures")
+        };
+        assert!(matches!(*failure.operation, LedgerError::Conflict));
+        assert!(failure.rollback.private_cause().is_some());
+        control.close().await.unwrap();
+        conn.close().await.unwrap();
+    }
 
     #[test]
     fn transactions_keep_command_identity_budget_and_withdrawal_history() {

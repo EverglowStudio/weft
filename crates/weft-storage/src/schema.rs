@@ -311,6 +311,20 @@ impl ProductSchema {
         conn: &impl ConnectionTrait,
         table: &Table,
     ) -> Result<(), StoreError> {
+        // These schemas declare their keys and indexes explicitly. Other
+        // constraints and user triggers can change which writes are accepted.
+        let changed_behavior = Query::select()
+            .column(Alias::new("oid"))
+            .from_as((Alias::new("pg_catalog"), Alias::new("pg_class")), Alias::new("t"))
+            .and_where(Expr::cust("t.relnamespace = current_schema()::regnamespace"))
+            .and_where(Expr::col((Alias::new("t"), Alias::new("relname"))).eq(table.name.clone()))
+            .and_where(Expr::cust(
+                "(EXISTS (SELECT 1 FROM pg_catalog.pg_constraint c WHERE c.conrelid = t.oid AND c.contype IN ('c','f','x')) OR EXISTS (SELECT 1 FROM pg_catalog.pg_trigger g WHERE g.tgrelid = t.oid AND NOT g.tgisinternal))"
+            ))
+            .to_owned();
+        if db!(conn.query_one(&changed_behavior))?.is_some() {
+            return Err(StoreError::Schema);
+        }
         // PostgreSQL normalizes index DDL. Read the physical key list and
         // uniqueness, including the primary key, in the current schema only.
         let query = Query::select()
@@ -461,6 +475,25 @@ mod tests {
         ));
         tx.rollback().await.unwrap();
         layout.validate(&conn).await.unwrap();
+        if conn.get_database_backend() == DbBackend::Postgres {
+            for ddl in [
+                "ALTER TABLE contract_schema_meta ADD CONSTRAINT cap CHECK (head < 3)",
+                "CREATE TRIGGER extra BEFORE UPDATE ON contract_schema_meta FOR EACH ROW EXECUTE FUNCTION pg_catalog.suppress_redundant_updates_trigger()",
+            ] {
+                let tx = conn.begin().await.unwrap();
+                tx.execute_unprepared(ddl).await.unwrap();
+                assert!(matches!(
+                    layout.validate(&tx).await,
+                    Err(StoreError::Schema)
+                ));
+                assert!(matches!(
+                    layout.initialize(&tx, &seed).await,
+                    Err(StoreError::Schema)
+                ));
+                tx.rollback().await.unwrap();
+                layout.validate(&conn).await.unwrap();
+            }
+        }
         conn.close().await.unwrap();
     }
 

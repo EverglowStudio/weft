@@ -24,7 +24,14 @@ pub fn error(value: RelayError) -> ConnectError {
         RelayError::NotFound => ConnectError::not_found(value.to_string()),
         RelayError::Capacity => ConnectError::resource_exhausted(value.to_string()),
         RelayError::Schema => ConnectError::failed_precondition(value.to_string()),
-        RelayError::Database => ConnectError::unavailable(value.to_string()),
+        RelayError::Database(cause) => {
+            ConnectError::unavailable("relay database operation failed").with_source(cause)
+        }
+        RelayError::Rollback(failure) => crate::task::TaskFailures::combine(
+            error(*failure.operation),
+            ConnectError::unavailable("relay transaction rollback failed")
+                .with_source(failure.rollback),
+        ),
     }
 }
 

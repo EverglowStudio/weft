@@ -4735,7 +4735,6 @@ dependencies = [
 name = "weft-host-logging"
 version = "0.1.0"
 dependencies = [
- "connectrpc",
  "futures",
  "sea-orm",
  "serde",
@@ -4746,6 +4745,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "weft-core",
  "weft-plugin-host",
  "weft-storage",
 ]

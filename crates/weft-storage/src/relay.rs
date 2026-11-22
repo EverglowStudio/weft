@@ -7,7 +7,7 @@ pub(crate) use schema::{create_schema, validate_schema};
 pub use types::*;
 
 use crate::{
-    Store, StoreError,
+    Store,
     ledger::{self, LedgerError, Page, ReceiptState},
     repository::db,
 };
@@ -33,13 +33,13 @@ impl Store {
             let retained = (envelope.context.len() + envelope.payload.len()) as i64;
             let revision = advance(&mut scope.state, 1, retained)?;
             let saved = insert(transaction, &envelope.command, revision, Some(envelope)).await?;
-            crate::notify_changed(transaction)
-                .await
-                .map_err(StoreError::from)?;
+            crate::notify_changed(transaction).await?;
             receipt(saved)
         }
         .await;
-        scope.finish(result, RelayError::from).await
+        scope
+            .finish(result, RelayError::from, RelayError::Rollback)
+            .await
     }
 
     /// The digest and target must match; a command cannot be rebound by querying or withdrawing it.
@@ -80,13 +80,13 @@ impl Store {
                     insert(transaction, command, revision, None).await?
                 }
             };
-            crate::notify_changed(transaction)
-                .await
-                .map_err(StoreError::from)?;
+            crate::notify_changed(transaction).await?;
             receipt(saved)
         }
         .await;
-        scope.finish(result, RelayError::from).await
+        scope
+            .finish(result, RelayError::from, RelayError::Rollback)
+            .await
     }
 
     /// ACK only after the target commits the delivered state locally. A stale ACK cannot hide withdrawal.
@@ -116,13 +116,13 @@ impl Store {
             update.payload = Set(None);
             update.retained_bytes = Set(0);
             let saved = db!(update.update(transaction))?;
-            crate::notify_changed(transaction)
-                .await
-                .map_err(StoreError::from)?;
+            crate::notify_changed(transaction).await?;
             receipt(saved)
         }
         .await;
-        scope.finish(result, RelayError::from).await
+        scope
+            .finish(result, RelayError::from, RelayError::Rollback)
+            .await
     }
 
     /// Pull never acknowledges. Pages contain each command's latest state, ordered by change revision.
@@ -175,7 +175,9 @@ impl Store {
             })
         }
         .await;
-        scope.finish(result, RelayError::from).await
+        scope
+            .finish(result, RelayError::from, RelayError::Rollback)
+            .await
     }
     async fn relay_scope(&self) -> RelayResult<ledger::Scope<metadata::Entity>> {
         Ok(
@@ -295,7 +297,8 @@ impl From<LedgerError> for RelayError {
             LedgerError::Capacity => Self::Capacity,
             LedgerError::Corrupt => Self::Schema,
             LedgerError::InvalidRevision => Self::InvalidRequest,
-            LedgerError::Database(_) => Self::Database,
+            LedgerError::Database(error) => error.into(),
+            LedgerError::Rollback(failure) => Self::Rollback(failure.map(Self::from)),
         }
     }
 }

@@ -2,6 +2,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io,
+    os::unix::ffi::OsStrExt,
     os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Mutex,
@@ -84,6 +85,7 @@ impl std::error::Error for SocketPathError {}
 
 impl BoundSocket {
     pub fn bind(path: &Path) -> io::Result<(Self, UnixListener)> {
+        super::single_line(path.as_os_str().as_bytes())?;
         match fs::symlink_metadata(path) {
             Ok(meta) => {
                 if !meta.file_type().is_socket() {
@@ -226,8 +228,10 @@ impl DatabaseLease {
         {
             return Err(invalid("persistent database and socket paths are required"));
         }
+        super::single_line(socket.as_os_str().as_bytes())?;
         let database = absolute_file(database, access)?;
         let socket = absolute_file(socket, access)?;
+        super::single_line(socket.as_os_str().as_bytes())?;
         std::os::unix::net::SocketAddr::from_pathname(&socket)?;
         let file = OpenOptions::new()
             .read(true)

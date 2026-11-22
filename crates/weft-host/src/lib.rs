@@ -36,7 +36,22 @@ pub fn shutdown_signal() -> io::Result<impl Future<Output = ()>> {
 /// Write one startup protocol line atomically with respect to other stdout
 /// users and flush it before the caller starts waiting for shutdown.
 pub fn announce(line: impl fmt::Display) -> io::Result<()> {
-    let mut output = io::stdout().lock();
+    announce_to(io::stdout().lock(), line)
+}
+
+fn single_line(bytes: &[u8]) -> io::Result<()> {
+    if bytes.iter().any(|byte| matches!(byte, b'\n' | b'\r')) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "startup endpoint contains a line break",
+        ));
+    }
+    Ok(())
+}
+
+fn announce_to(mut output: impl Write, line: impl fmt::Display) -> io::Result<()> {
+    let line = line.to_string();
+    single_line(line.as_bytes())?;
     writeln!(output, "{line}")?;
     output.flush()
 }
@@ -75,5 +90,33 @@ pub async fn with_diagnostics<T>(work: impl Future<Output = T>, mut report: impl
             result = &mut work => { weft_core::diagnostics::emit_snapshot(); return result; }
             _ = tick.tick() => { report(); weft_core::diagnostics::emit_snapshot(); }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_records_reject_line_breaks_before_writing_or_binding() {
+        let mut output = Vec::new();
+        for line in ["first\nsecond", "first\rsecond"] {
+            assert_eq!(
+                announce_to(&mut output, line).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            #[cfg(unix)]
+            {
+                let path = std::env::temp_dir().join(format!("weft-{}-{line}", std::process::id()));
+                assert_eq!(
+                    BoundSocket::bind(&path).err().unwrap().kind(),
+                    io::ErrorKind::InvalidInput
+                );
+                assert!(!path.exists());
+            }
+        }
+        assert!(output.is_empty());
+        announce_to(&mut output, "ready").unwrap();
+        assert_eq!(output, b"ready\n");
     }
 }
