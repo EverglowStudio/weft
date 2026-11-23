@@ -80,149 +80,6 @@ pub(super) async fn small_candidate(
     Ok(row.try_get::<i64>("", "matches")? <= 4096)
 }
 
-#[cfg(test)]
-mod probe_tests {
-    use super::*;
-
-    #[test]
-    fn descendant_probe_limits_raw_adjacency_and_batches_bindings() {
-        let key = ItemSpaceKey {
-            app_id: "app".into(),
-            workspace_id: "space".into(),
-        };
-        let input = QuerySource::current();
-        let frontier: Vec<_> = (0..DESCENDANT_PROOF_BATCH)
-            .map(|index| {
-                physical_keys::uuid_bytes(&format!("00000000-0000-4000-8000-{index:012x}")).unwrap()
-            })
-            .collect();
-        for limit in [1, (DESCENDANT_PROOF_EDGES + 1) as u64] {
-            let adjacency = descendant_adjacency(&input, &key, "contains", &frontier, limit);
-            for backend in [DbBackend::Sqlite, DbBackend::Postgres] {
-                require_bindings(backend, &adjacency).unwrap();
-            }
-            for values in [
-                adjacency.build(SqliteQueryBuilder).1,
-                adjacency.build(PostgresQueryBuilder).1,
-            ] {
-                for id in &frontier {
-                    assert!(
-                        values
-                            .0
-                            .contains(&sea_orm::sea_query::Value::from(id.clone()))
-                    );
-                }
-            }
-            for sql in [
-                adjacency.to_string(SqliteQueryBuilder),
-                adjacency.to_string(PostgresQueryBuilder),
-            ] {
-                assert!(sql.starts_with("SELECT \"sd\".\"child_id\" FROM"), "{sql}");
-                assert!(sql.contains("\"sd\".\"parent_id\" IN ("), "{sql}");
-                assert!(sql.contains("\"sd\".\"space_id\" = (SELECT"), "{sql}");
-                assert!(sql.contains("\"sd\".\"relation_id\" = (SELECT"), "{sql}");
-                assert!(sql.contains("\"sd\".\"alive\" = "), "{sql}");
-                assert!(sql.ends_with(&format!("LIMIT {limit}")), "{sql}");
-                for forbidden in [
-                    "RECURSIVE",
-                    "DISTINCT",
-                    "GROUP BY",
-                    "ORDER BY",
-                    "JOIN",
-                    "EXISTS",
-                    "\"weft_item\"",
-                    "weft_item_property",
-                ] {
-                    assert!(!sql.contains(forbidden), "{forbidden}: {sql}");
-                }
-            }
-        }
-        let live = live_descendant_items(&input, &key, &frontier);
-        for backend in [DbBackend::Sqlite, DbBackend::Postgres] {
-            require_bindings(backend, &live).unwrap();
-        }
-        for sql in [
-            live.to_string(SqliteQueryBuilder),
-            live.to_string(PostgresQueryBuilder),
-        ] {
-            assert!(sql.contains("\"sn\".\"item_id\" IN ("), "{sql}");
-            assert!(sql.contains("\"sn\".\"alive\" = "), "{sql}");
-            assert!(
-                sql.ends_with(&format!("LIMIT {DESCENDANT_PROOF_BATCH}")),
-                "{sql}"
-            );
-        }
-    }
-
-    #[test]
-    fn cardinality_probe_bounds_adjacency_before_joins_or_deduplication() {
-        let key = ItemSpaceKey {
-            app_id: "app".into(),
-            workspace_id: "space".into(),
-        };
-        for direction in [
-            ItemRelationDirection::Incoming,
-            ItemRelationDirection::Outgoing,
-        ] {
-            let clause = ItemRelationFilter {
-                relation: "tagged".into(),
-                direction,
-                targets: vec!["00000000-0000-4000-8000-000000000001".into()],
-                mode: ItemRelationMatch::All,
-                edge_predicate: ItemFilter {
-                    types: vec!["proof".into()],
-                    properties: vec![ItemPropertyFilter {
-                        path: vec!["source".into()],
-                        operator: ItemPropertyOperator::Eq,
-                        value: ItemScalar::String("primary".into()),
-                    }],
-                }
-                .into(),
-            };
-            let count = bounded_candidate_count(&QuerySource::current(), &key, &clause).unwrap();
-            for values in [
-                count.build(SqliteQueryBuilder).1,
-                count.build(PostgresQueryBuilder).1,
-            ] {
-                let expected = physical_keys::uuid_bytes(&clause.targets[0]).unwrap();
-                assert!(
-                    values
-                        .0
-                        .contains(&sea_orm::sea_query::Value::from(expected))
-                );
-            }
-            for sql in [
-                count.to_string(SqliteQueryBuilder),
-                count.to_string(PostgresQueryBuilder),
-            ] {
-                assert!(sql.starts_with("SELECT COUNT(1)"), "{sql}");
-                assert!(sql.contains("LIMIT 4097)"), "{sql}");
-                assert!(sql.contains("\"rc\".\"space_id\" = (SELECT"), "{sql}");
-                assert!(sql.contains("weft_item_space_key"), "{sql}");
-                assert!(sql.contains("\"app_id\" = 'app'"), "{sql}");
-                assert!(sql.contains("\"workspace_id\" = 'space'"), "{sql}");
-                assert!(
-                    sql.contains(&format!("\"rc\".\"{}\" IN (", endpoints(direction).1)),
-                    "{sql}"
-                );
-                assert!(sql.contains("\"rc\".\"relation_id\" = (SELECT"), "{sql}");
-                assert!(sql.contains("\"name\" = 'tagged'"), "{sql}");
-                assert!(sql.contains("\"rc\".\"alive\" = "), "{sql}");
-                for forbidden in [
-                    "DISTINCT",
-                    "GROUP BY",
-                    "ORDER BY",
-                    "JOIN",
-                    "EXISTS",
-                    "weft_item_property",
-                ] {
-                    assert!(!sql.contains(forbidden), "{forbidden}: {sql}");
-                }
-            }
-        }
-    }
-}
-
 /// Reverse the selected required relation's targets into an Item candidate set.
 /// IN deduplicates parallel evidence; All still needs the full residual predicate
 /// because this set is only a safe superset. Keep all same-edge and live checks.
@@ -587,4 +444,147 @@ pub(super) fn membership(
             Expr::exists(query)
         }
     })
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    #[test]
+    fn descendant_probe_limits_raw_adjacency_and_batches_bindings() {
+        let key = ItemSpaceKey {
+            app_id: "app".into(),
+            workspace_id: "space".into(),
+        };
+        let input = QuerySource::current();
+        let frontier: Vec<_> = (0..DESCENDANT_PROOF_BATCH)
+            .map(|index| {
+                physical_keys::uuid_bytes(&format!("00000000-0000-4000-8000-{index:012x}")).unwrap()
+            })
+            .collect();
+        for limit in [1, (DESCENDANT_PROOF_EDGES + 1) as u64] {
+            let adjacency = descendant_adjacency(&input, &key, "contains", &frontier, limit);
+            for backend in [DbBackend::Sqlite, DbBackend::Postgres] {
+                require_bindings(backend, &adjacency).unwrap();
+            }
+            for values in [
+                adjacency.build(SqliteQueryBuilder).1,
+                adjacency.build(PostgresQueryBuilder).1,
+            ] {
+                for id in &frontier {
+                    assert!(
+                        values
+                            .0
+                            .contains(&sea_orm::sea_query::Value::from(id.clone()))
+                    );
+                }
+            }
+            for sql in [
+                adjacency.to_string(SqliteQueryBuilder),
+                adjacency.to_string(PostgresQueryBuilder),
+            ] {
+                assert!(sql.starts_with("SELECT \"sd\".\"child_id\" FROM"), "{sql}");
+                assert!(sql.contains("\"sd\".\"parent_id\" IN ("), "{sql}");
+                assert!(sql.contains("\"sd\".\"space_id\" = (SELECT"), "{sql}");
+                assert!(sql.contains("\"sd\".\"relation_id\" = (SELECT"), "{sql}");
+                assert!(sql.contains("\"sd\".\"alive\" = "), "{sql}");
+                assert!(sql.ends_with(&format!("LIMIT {limit}")), "{sql}");
+                for forbidden in [
+                    "RECURSIVE",
+                    "DISTINCT",
+                    "GROUP BY",
+                    "ORDER BY",
+                    "JOIN",
+                    "EXISTS",
+                    "\"weft_item\"",
+                    "weft_item_property",
+                ] {
+                    assert!(!sql.contains(forbidden), "{forbidden}: {sql}");
+                }
+            }
+        }
+        let live = live_descendant_items(&input, &key, &frontier);
+        for backend in [DbBackend::Sqlite, DbBackend::Postgres] {
+            require_bindings(backend, &live).unwrap();
+        }
+        for sql in [
+            live.to_string(SqliteQueryBuilder),
+            live.to_string(PostgresQueryBuilder),
+        ] {
+            assert!(sql.contains("\"sn\".\"item_id\" IN ("), "{sql}");
+            assert!(sql.contains("\"sn\".\"alive\" = "), "{sql}");
+            assert!(
+                sql.ends_with(&format!("LIMIT {DESCENDANT_PROOF_BATCH}")),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn cardinality_probe_bounds_adjacency_before_joins_or_deduplication() {
+        let key = ItemSpaceKey {
+            app_id: "app".into(),
+            workspace_id: "space".into(),
+        };
+        for direction in [
+            ItemRelationDirection::Incoming,
+            ItemRelationDirection::Outgoing,
+        ] {
+            let clause = ItemRelationFilter {
+                relation: "tagged".into(),
+                direction,
+                targets: vec!["00000000-0000-4000-8000-000000000001".into()],
+                mode: ItemRelationMatch::All,
+                edge_predicate: ItemFilter {
+                    types: vec!["proof".into()],
+                    properties: vec![ItemPropertyFilter {
+                        path: vec!["source".into()],
+                        operator: ItemPropertyOperator::Eq,
+                        value: ItemScalar::String("primary".into()),
+                    }],
+                }
+                .into(),
+            };
+            let count = bounded_candidate_count(&QuerySource::current(), &key, &clause).unwrap();
+            for values in [
+                count.build(SqliteQueryBuilder).1,
+                count.build(PostgresQueryBuilder).1,
+            ] {
+                let expected = physical_keys::uuid_bytes(&clause.targets[0]).unwrap();
+                assert!(
+                    values
+                        .0
+                        .contains(&sea_orm::sea_query::Value::from(expected))
+                );
+            }
+            for sql in [
+                count.to_string(SqliteQueryBuilder),
+                count.to_string(PostgresQueryBuilder),
+            ] {
+                assert!(sql.starts_with("SELECT COUNT(1)"), "{sql}");
+                assert!(sql.contains("LIMIT 4097)"), "{sql}");
+                assert!(sql.contains("\"rc\".\"space_id\" = (SELECT"), "{sql}");
+                assert!(sql.contains("weft_item_space_key"), "{sql}");
+                assert!(sql.contains("\"app_id\" = 'app'"), "{sql}");
+                assert!(sql.contains("\"workspace_id\" = 'space'"), "{sql}");
+                assert!(
+                    sql.contains(&format!("\"rc\".\"{}\" IN (", endpoints(direction).1)),
+                    "{sql}"
+                );
+                assert!(sql.contains("\"rc\".\"relation_id\" = (SELECT"), "{sql}");
+                assert!(sql.contains("\"name\" = 'tagged'"), "{sql}");
+                assert!(sql.contains("\"rc\".\"alive\" = "), "{sql}");
+                for forbidden in [
+                    "DISTINCT",
+                    "GROUP BY",
+                    "ORDER BY",
+                    "JOIN",
+                    "EXISTS",
+                    "weft_item_property",
+                ] {
+                    assert!(!sql.contains(forbidden), "{forbidden}: {sql}");
+                }
+            }
+        }
+    }
 }

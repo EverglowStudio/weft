@@ -411,7 +411,7 @@ fn mixed_link(index: usize, p: &str, q: &str, child: &str) -> ItemMutation {
     };
     let mut mutation = graph_link(
         &format!("entry-{index:04}"),
-        if index % 2 == 0 { p } else { q },
+        if index.is_multiple_of(2) { p } else { q },
         child,
         relation,
         types,

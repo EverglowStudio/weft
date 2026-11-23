@@ -54,7 +54,7 @@ fn hex(bytes: &[u8]) -> String {
         .collect()
 }
 fn unhex(value: &str) -> ItemResult<Vec<u8>> {
-    if value.len() % 2 != 0
+    if !value.len().is_multiple_of(2)
         || !value
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -63,7 +63,9 @@ fn unhex(value: &str) -> ItemResult<Vec<u8>> {
     }
     Ok(value
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             let digit = |b: u8| if b <= b'9' { b - b'0' } else { b - b'a' + 10 };
             (digit(pair[0]) << 4) | digit(pair[1])
@@ -224,10 +226,10 @@ async fn prepare(
         } else {
             None
         };
-        if let Request::Assertions(r) = request {
-            if input.version() != &r.selection.expected {
-                return Err(ItemError::StaleVersion);
-            }
+        if let Request::Assertions(r) = request
+            && input.version() != &r.selection.expected
+        {
+            return Err(ItemError::StaleVersion);
         }
         let mut plan = if let Request::Assertions(r) = request {
             plan::Plan::assertions(&input, key, &r.selection, None)?

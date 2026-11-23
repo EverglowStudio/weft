@@ -1396,7 +1396,8 @@ pub(super) async fn ordered_prefix_contract(store: &Store) {
                         })
                         .unwrap_or_else(|| panic!("{plan:#?}"));
                     let driver = &plan[driver_index];
-                    for bound in ["space_id=?"] {
+                    {
+                        let bound = "space_id=?";
                         assert!(driver.contains(bound), "{plan:#?}");
                     }
                     if time_order {
@@ -1627,10 +1628,10 @@ async fn ordered_prefix_cap_contract(
             time_order,
             "{plan:#?}"
         );
-        assert_eq!(
-            plan.iter()
+        assert!(
+            !plan
+                .iter()
                 .any(|line| line.contains("complete canonical plan retained")),
-            false,
             "{plan:#?}"
         );
         assert_eq!(

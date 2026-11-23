@@ -80,13 +80,13 @@ impl ItemSourceChildrenRequest {
             }
         }
         for group in &self.scope.groups {
-            if let ItemGroupSelector::Property { source, .. } = &group.selector {
-                if !matches!(
+            if let ItemGroupSelector::Property { source, .. } = &group.selector
+                && !matches!(
                     source,
                     DateSourceSelector::Unit | DateSourceSelector::Related { .. }
-                ) {
-                    return Err(ItemError::InvalidPage);
-                }
+                )
+            {
+                return Err(ItemError::InvalidPage);
             }
         }
         budget.steps(&self.source_steps)?;

@@ -316,7 +316,7 @@ async fn nine_shards_collapse_513_heads_and_wait_for_an_unlisted_predecessor() {
     assert!(pending.entries[0].missing_dependencies.is_empty());
     assert_eq!(
         pending.entries[0].missing_version,
-        [last.manifest.writer.clone()]
+        std::slice::from_ref(&last.manifest.writer)
     );
     assert!(last.receive(&target).await);
     assert_eq!(target.item_recover(&key, 128).await.unwrap().pending, 0);

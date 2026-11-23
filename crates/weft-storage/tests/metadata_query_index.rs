@@ -2,6 +2,10 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 mod item_query_support;
+#[allow(
+    dead_code,
+    reason = "This target uses only the physical-key fixture helpers."
+)]
 mod item_support;
 use item_query_support::*;
 #[path = "metadata_query_index/bounded_reach.rs"]

@@ -351,7 +351,7 @@ async fn retained_qualification(store: &Store) {
                 .await
                 .unwrap()
                 .entries,
-            [file.clone()]
+            std::slice::from_ref(file)
         );
     }
     let root = ItemSourceChildrenRequest {

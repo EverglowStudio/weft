@@ -319,6 +319,10 @@ fn page_candidate_plan(query: &ItemQuery) -> CandidatePlan<'_> {
     plan
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep the independent query inputs explicit at this private SQL builder."
+)]
 fn prepare_query(
     input: &QuerySource,
     point: &ItemReadPoint,
@@ -335,7 +339,7 @@ fn prepare_query(
     }
     // The shared async planner normalizes once before selecting any candidate.
     let binding = queries::read_point_binding(point, &normalize::fingerprint(key, query)?)?;
-    let cursor = ordering::decode(after, &binding, &query)?;
+    let cursor = ordering::decode(after, &binding, query)?;
     let has_edge = matches!(
         &query.scope,
         ItemQueryScope::Children { .. } | ItemQueryScope::Parents { .. }
@@ -346,7 +350,7 @@ fn prepare_query(
         input,
         &mut select,
         key,
-        &query,
+        query,
         backend,
         cursor.as_ref(),
         has_candidate,
@@ -536,16 +540,16 @@ impl Store {
             } else {
                 None
             };
-            if let Some(candidate) = probe {
-                if filters::small_candidate(&input, &tx, key, candidate).await? {
-                    plan.filter = Some(candidate);
-                    plan.relation = None;
-                    plan.reverse_reachable = true;
-                    replan = true;
-                }
-                // A wide default driver was never installed. Its complete
-                // predicate therefore remains active on the Item UUID stream.
+            if let Some(candidate) = probe
+                && filters::small_candidate(&input, &tx, key, candidate).await?
+            {
+                plan.filter = Some(candidate);
+                plan.relation = None;
+                plan.reverse_reachable = true;
+                replan = true;
             }
+            // A wide default driver was never installed. Its complete
+            // predicate therefore remains active on the Item UUID stream.
             if let Some(candidate) = plan.relation {
                 if relations::small_candidate(&input, &tx, key, candidate).await? {
                     plan.reverse_reachable =
@@ -614,13 +618,12 @@ impl Store {
                 }
                 // Keep the cheap bounded prefix first. Only its same-snapshot
                 // insufficiency permits the unbounded present-time stream.
-                if prepared.prefix_proof == Some(false) {
-                    if let Some(select) =
+                if prepared.prefix_proof == Some(false)
+                    && let Some(select) =
                         ordering::forward_time_select(&input, key, &query, cursor.as_ref(), limit)?
-                    {
-                        prepared.forward_time_proof =
-                            select_if_sufficient(&tx, &mut prepared, select, &mode, limit).await?;
-                    }
+                {
+                    prepared.forward_time_proof =
+                        select_if_sufficient(&tx, &mut prepared, select, &mode, limit).await?;
                 }
             }
             Ok(prepared)

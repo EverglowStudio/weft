@@ -1,6 +1,10 @@
 //! Correlate a candidate key with the actual date-source path before reduction.
 use super::*;
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Each SQL builder holds one correlated group value at a time."
+)]
 pub(in crate::items) enum GroupValue {
     Scalar { kind: Expr, hash: Expr, data: Expr },
     Target { id: Expr },

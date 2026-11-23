@@ -934,6 +934,10 @@ fn unit_relations(
     Ok(with)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep the independent query inputs explicit at this private SQL builder."
+)]
 fn build_relations(
     input: &QuerySource,
     key: &ItemSpaceKey,
@@ -971,6 +975,10 @@ fn build_relations(
     Ok((with, selected, admitted))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep the independent query inputs explicit at this private SQL builder."
+)]
 pub(super) fn admitted_relations(
     input: &QuerySource,
     key: &ItemSpaceKey,
@@ -1091,6 +1099,10 @@ fn field_owners(
 
 /// Each field selects its own owners and reduces within its preferred family.
 /// Fallback only considers the resulting field dates, never another owner.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep the independent query inputs explicit at this private SQL builder."
+)]
 fn append_dates(
     input: &QuerySource,
     with: &mut WithClause,

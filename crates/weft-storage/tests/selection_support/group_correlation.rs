@@ -300,7 +300,7 @@ pub async fn positive_missing(store: &Store) {
         .await;
         assert_eq!(
             group_pages(store, &key, groups(selected, value.clone(), 1)).await,
-            [null.clone()]
+            std::slice::from_ref(&null)
         );
         let mut missing_only = base.clone();
         missing_only.groups.push(ItemGroupConstraint {

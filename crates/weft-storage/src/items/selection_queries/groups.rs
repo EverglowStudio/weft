@@ -452,6 +452,10 @@ pub(super) fn scalar(kind: &str, data: &[u8]) -> ItemResult<ItemScalar> {
     Ok(scalar)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep the independent query inputs explicit at this private SQL builder."
+)]
 pub(super) fn select(
     input: &QuerySource,
     key: &ItemSpaceKey,

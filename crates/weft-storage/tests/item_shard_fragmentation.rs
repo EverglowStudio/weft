@@ -581,7 +581,7 @@ async fn assert_created(
 
 #[tokio::test]
 async fn cold_fragmented_shards_admit_a_complete_small_page_and_preserve_atomicity() {
-    assert!(MAX_ITEM_MANIFEST_PARTS > SHARDS);
+    const { assert!(MAX_ITEM_MANIFEST_PARTS > SHARDS) };
     assert_eq!(MAX_ITEM_SHARD_RECORDS, RECORDS);
     assert_eq!(MAX_ITEM_SHARD_BYTES, SHARD_BYTES);
     assert_eq!(MAX_ITEM_ASSEMBLY_BYTES, 64 * 1024 * 1024);
@@ -761,7 +761,8 @@ async fn cold_fragmented_shards_admit_a_complete_small_page_and_preserve_atomici
         changed
     );
     assert_eq!(
-        store.item_cache_stats().imports, 0,
+        store.item_cache_stats().imports,
+        0,
         "new allocations must skip byte-sealed history"
     );
     cache_bounds(&store);

@@ -6,11 +6,7 @@ mod retained_support;
 mod support_queries;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use weft_storage::{
-    Store,
-    items::*,
-    sea_orm::{ConnectionTrait, DbBackend},
-};
+use weft_storage::{Store, items::*, sea_orm::DbBackend};
 
 pub fn space(label: &str) -> ItemSpaceKey {
     ItemSpaceKey {

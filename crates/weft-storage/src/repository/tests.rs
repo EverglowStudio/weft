@@ -20,8 +20,7 @@ async fn sqlite_initialization_preserves_memory_identity_and_pool_wait_budget() 
     let error = tokio::time::timeout(WAIT * 2, pool.acquire())
         .await
         .expect("ordinary pool wait must remain bounded")
-        .err()
-        .expect("the only connection is still checked out");
+        .expect_err("the only connection is still checked out");
     assert!(matches!(error, sqlx::Error::PoolTimedOut));
     drop(held);
     assert_eq!(store.identity().await.unwrap(), identity);

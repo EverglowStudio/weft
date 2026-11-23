@@ -1573,10 +1573,10 @@ mod unit_unknown {
                             "work",
                             json!({"nested": {"when": [0, 0, 86_400_000, "0", null]}}),
                         );
-                        if let ItemMutation::Create { types, .. } = &mut mutation {
-                            if index % 1000 == 0 {
-                                types.push("sparse".into());
-                            }
+                        if let ItemMutation::Create { types, .. } = &mut mutation
+                            && index % 1000 == 0
+                        {
+                            types.push("sparse".into());
                         }
                         mutation
                     })

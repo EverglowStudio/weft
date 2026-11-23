@@ -4,8 +4,9 @@ mod item_support;
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, path::Path, process::Command};
 use weft_storage::{
-    Store, lock_file_lifecycle,
+    Store,
     items::*,
+    lock_file_lifecycle,
     sea_orm::{ConnectionTrait, DbBackend, Statement, TransactionTrait},
 };
 
@@ -96,18 +97,29 @@ async fn conditional_checkpoint_triggers_sync_close_and_corruption_rejection() {
                 &key,
                 &format!("batch-{step}"),
                 None,
-                &[create_item("item", &format!("Item {step}"), json!({"step": step}))],
+                &[create_item(
+                    "item",
+                    &format!("Item {step}"),
+                    json!({"step": step}),
+                )],
             )
             .await
             .unwrap();
         created_ids.push(res.created_items["item"].clone());
-        let (tail_batches, tail_bytes, checkpointed, shards) = shard_tail_summary(&store, &key).await;
+        let (tail_batches, tail_bytes, checkpointed, shards) =
+            shard_tail_summary(&store, &key).await;
         assert_eq!(shards, 1);
         assert_eq!(tail_batches, step as i64);
         assert!(tail_bytes > 0);
         assert_eq!(checkpointed, 0);
-        assert_eq!(query_i64(&store, "SELECT COUNT(*) FROM weft_item_shard_checkpoint").await, 0);
-        assert_eq!(query_i64(&store, "SELECT COUNT(*) FROM weft_item_shard_tail").await, step as i64);
+        assert_eq!(
+            query_i64(&store, "SELECT COUNT(*) FROM weft_item_shard_checkpoint").await,
+            0
+        );
+        assert_eq!(
+            query_i64(&store, "SELECT COUNT(*) FROM weft_item_shard_tail").await,
+            step as i64
+        );
     }
 
     // 4th batch hits max_tail_batches == 4 and flushes checkpoint cleanly.
@@ -128,8 +140,14 @@ async fn conditional_checkpoint_triggers_sync_close_and_corruption_rejection() {
     assert_eq!(tail_batches, 0);
     assert_eq!(tail_bytes, 0);
     assert_eq!(checkpointed, 1);
-    assert_eq!(query_i64(&store, "SELECT COUNT(*) FROM weft_item_shard_checkpoint").await, 1);
-    assert_eq!(query_i64(&store, "SELECT COUNT(*) FROM weft_item_shard_tail").await, 0);
+    assert_eq!(
+        query_i64(&store, "SELECT COUNT(*) FROM weft_item_shard_checkpoint").await,
+        1
+    );
+    assert_eq!(
+        query_i64(&store, "SELECT COUNT(*) FROM weft_item_shard_tail").await,
+        0
+    );
 
     // 5th batch leaves 1 live tail. Snapshot before close to simulate crash / live tail copy.
     store
@@ -169,7 +187,10 @@ async fn conditional_checkpoint_triggers_sync_close_and_corruption_rejection() {
         .await
         .unwrap();
     assert_eq!(shard_tail_summary(&verify_ro, &key).await.0, 1);
-    assert_eq!(query_i64(&verify_ro, "SELECT COUNT(*) FROM weft_item_shard_tail").await, 1);
+    assert_eq!(
+        query_i64(&verify_ro, "SELECT COUNT(*) FROM weft_item_shard_tail").await,
+        1
+    );
     verify_ro.close().await.unwrap();
 
     // Clean close on the writer store MUST flush dirty shards to checkpoint.
@@ -179,7 +200,10 @@ async fn conditional_checkpoint_triggers_sync_close_and_corruption_rejection() {
         .unwrap();
     Store::check_offline(reopened.connection()).await.unwrap();
     assert_eq!(shard_tail_summary(&reopened, &key).await.0, 0);
-    assert_eq!(query_i64(&reopened, "SELECT COUNT(*) FROM weft_item_shard_tail").await, 0);
+    assert_eq!(
+        query_i64(&reopened, "SELECT COUNT(*) FROM weft_item_shard_tail").await,
+        0
+    );
 
     // Byte-threshold policy flushes immediately when tail_bytes >= max_tail_bytes.
     reopened.set_item_checkpoint_policy(ItemCheckpointPolicy {
@@ -228,7 +252,9 @@ async fn conditional_checkpoint_triggers_sync_close_and_corruption_rejection() {
     let direct_check = Store::open_existing(&format!("sqlite://{}", direct_path.display()))
         .await
         .unwrap();
-    Store::check_offline(direct_check.connection()).await.unwrap();
+    Store::check_offline(direct_check.connection())
+        .await
+        .unwrap();
     assert_eq!(shard_tail_summary(&direct_check, &key).await.0, 0);
     direct_check.close().await.unwrap();
 
@@ -368,7 +394,10 @@ impl SplitMix64 {
     }
 }
 
-async fn load_live_ids(store: &Store, key: &ItemSpaceKey) -> (Vec<String>, Vec<String>, Vec<(String, String)>) {
+async fn load_live_ids(
+    store: &Store,
+    key: &ItemSpaceKey,
+) -> (Vec<String>, Vec<String>, Vec<(String, String)>) {
     let item_rows = store
         .connection()
         .query_all_raw(Statement::from_sql_and_values(
@@ -594,7 +623,10 @@ async fn run_crash_batches(db_path: &Path, start_batch: usize, end_batch: usize)
                 json!({"batch": batch_idx}),
             )],
         };
-        let res = store.item_mutate(&key, &cmd, None, &mutations).await.unwrap();
+        let res = store
+            .item_mutate(&key, &cmd, None, &mutations)
+            .await
+            .unwrap();
         assert!(res.receipt.applied && res.receipt.durable);
         for created in res.created_items.values() {
             if !alive_items.contains(created) {
@@ -684,7 +716,11 @@ async fn random_mixed_1000_batches_with_20_hard_kills_preserves_vv_state_and_pro
         assert!(state.change_head > previous_change_head);
         assert_eq!(state.pending, 0);
         assert_eq!(
-            state.applied_version.iter().map(|v| v.counter as u64).sum::<u64>(),
+            state
+                .applied_version
+                .iter()
+                .map(|v| v.counter as u64)
+                .sum::<u64>(),
             expected_head
         );
         let (tail_batches, _, _, _) = shard_tail_summary(&inspect, &key).await;
@@ -820,7 +856,10 @@ async fn external_tx_checkpoint_rollback_still_flushes_committed_tails_on_close(
                 .unwrap()
                 .try_get_by_index(0)
                 .unwrap();
-            assert_eq!(in_tx_tail, 0, "{name}: 64th batch must trigger checkpoint in tx");
+            assert_eq!(
+                in_tx_tail, 0,
+                "{name}: 64th batch must trigger checkpoint in tx"
+            );
             tx.rollback().await.unwrap();
             assert_eq!(shard_tail_summary(&store, &key).await.0, 63, "{name}");
         }
@@ -830,7 +869,10 @@ async fn external_tx_checkpoint_rollback_still_flushes_committed_tails_on_close(
         let reopened = Store::open_existing(&url).await.unwrap();
         let (tail_after_close, tail_bytes_after_close, checkpointed_shards, total_shards) =
             shard_tail_summary(&reopened, &key).await;
-        assert_eq!(tail_after_close, 0, "{name}: writer close must flush committed tails");
+        assert_eq!(
+            tail_after_close, 0,
+            "{name}: writer close must flush committed tails"
+        );
         assert_eq!(tail_bytes_after_close, 0, "{name}");
         assert_eq!(checkpointed_shards, total_shards, "{name}");
         assert_eq!(total_shards, 1, "{name}");
@@ -864,7 +906,9 @@ async fn rebuild_sigkill_child_worker() {
         return;
     };
     let key = space_key("rebuild-sigkill");
-    let store = Store::open_existing(&format!("sqlite://{db}")).await.unwrap();
+    let store = Store::open_existing(&format!("sqlite://{db}"))
+        .await
+        .unwrap();
     let _ = store.item_rebuild(&key).await;
 }
 
@@ -926,7 +970,10 @@ async fn rebuild_sigkill_mid_tx2_persists_rebuild_required_and_recovers() {
     }
     let status = child.wait().unwrap();
     observer.close().await.unwrap();
-    assert!(killed, "parent did not observe rebuild_required within deadline");
+    assert!(
+        killed,
+        "parent did not observe rebuild_required within deadline"
+    );
     assert!(
         !status.success(),
         "SIGKILL child unexpectedly exited cleanly: {status}"

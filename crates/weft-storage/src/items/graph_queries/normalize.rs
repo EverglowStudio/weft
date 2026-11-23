@@ -39,7 +39,7 @@ fn filter(filter: &mut ItemFilter) -> ItemResult<()> {
             ItemScalar::Unsigned(value) if value <= i64::MAX as u64 => {
                 ItemScalar::Integer(value as i64)
             }
-            ItemScalar::Float(value) if value == 0.0 => ItemScalar::Float(0.0),
+            ItemScalar::Float(0.0) => ItemScalar::Float(0.0),
             ref value => value.clone(),
         };
     }

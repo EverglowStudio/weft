@@ -4,6 +4,10 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The public request and result types expose their payloads directly."
+)]
 pub enum ItemSelection {
     Query {
         query: ItemQuery,
@@ -223,6 +227,10 @@ pub struct ItemAssertionPage {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The public request and result types expose their payloads directly."
+)]
 pub enum ItemSelectionExplainRequest {
     Groups { request: ItemGroupRequest },
     Members { request: ItemSelectionMemberRequest },

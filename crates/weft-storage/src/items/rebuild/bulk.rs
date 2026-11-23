@@ -246,7 +246,11 @@ impl RebuildDictionary {
         })
     }
 
-    pub(super) async fn name_id(&mut self, tx: &DatabaseTransaction, name: &str) -> ItemResult<i64> {
+    pub(super) async fn name_id(
+        &mut self,
+        tx: &DatabaseTransaction,
+        name: &str,
+    ) -> ItemResult<i64> {
         if let Some(&id) = self.names.get(name) {
             return Ok(id);
         }
@@ -263,8 +267,7 @@ impl RebuildDictionary {
         if let Some(&id) = self.paths.get(encoded) {
             return Ok(id);
         }
-        let segments: Vec<String> =
-            serde_json::from_str(encoded).map_err(|_| ItemError::Schema)?;
+        let segments: Vec<String> = serde_json::from_str(encoded).map_err(|_| ItemError::Schema)?;
         let id = physical_keys::intern_path(tx, self.space_id, &segments).await?;
         self.paths.insert(encoded.to_owned(), id);
         Ok(id)
@@ -493,10 +496,7 @@ impl BulkWriter {
         if !self.seen_edges.insert(edge.edge_id) {
             return Err(ItemError::Conflict);
         }
-        if edge.alive
-            && directory.is_alive(&edge.parent_id)
-            && directory.is_alive(&edge.child_id)
-        {
+        if edge.alive && directory.is_alive(&edge.parent_id) && directory.is_alive(&edge.child_id) {
             cardinality_one.record(
                 edge.parent_id,
                 &edge.relation,

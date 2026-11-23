@@ -206,7 +206,11 @@ async fn mixed_contract(store: &Store) {
     store.item_checkpoint(&fixture.space).await.unwrap();
     for (table, column, value) in [
         ("weft_item", "types", Expr::val("not-json")),
-        ("weft_item_shard_checkpoint", "snapshot", Expr::val(vec![0_u8])),
+        (
+            "weft_item_shard_checkpoint",
+            "snapshot",
+            Expr::val(vec![0_u8]),
+        ),
     ] {
         let update = Query::update()
             .table(Alias::new(table))

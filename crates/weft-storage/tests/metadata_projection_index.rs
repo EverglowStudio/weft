@@ -960,32 +960,36 @@ async fn postgres_stage3_batch_projection_endpoint_budget_retainer_bypass_and_ge
     stage3_batch_projection_contract(&url).await;
 }
 
+type SnapshotItem = (Vec<u8>, String, String, String, bool, String, String);
+type SnapshotEdge = (
+    Vec<u8>,
+    String,
+    Vec<u8>,
+    Vec<u8>,
+    String,
+    String,
+    Vec<u8>,
+    bool,
+    String,
+    String,
+);
+type SnapshotProperty = (
+    i64,
+    Vec<u8>,
+    Vec<u8>,
+    String,
+    String,
+    Vec<u8>,
+    Vec<u8>,
+    Vec<u8>,
+);
+
 #[derive(Debug, PartialEq, Eq)]
 struct NineTableSnapshot {
-    items: Vec<(Vec<u8>, String, String, String, bool, String, String)>,
-    edges: Vec<(
-        Vec<u8>,
-        String,
-        Vec<u8>,
-        Vec<u8>,
-        String,
-        String,
-        Vec<u8>,
-        bool,
-        String,
-        String,
-    )>,
+    items: Vec<SnapshotItem>,
+    edges: Vec<SnapshotEdge>,
     types: Vec<(i64, Vec<u8>, String)>,
-    properties: Vec<(
-        i64,
-        Vec<u8>,
-        Vec<u8>,
-        String,
-        String,
-        Vec<u8>,
-        Vec<u8>,
-        Vec<u8>,
-    )>,
+    properties: Vec<SnapshotProperty>,
     presence: Vec<(i64, Vec<u8>, String)>,
     references: Vec<(i64, Vec<u8>, String, Vec<u8>)>,
     times: Vec<(i64, Vec<u8>, String, i64)>,
@@ -1433,22 +1437,22 @@ async fn stage3_partial_projection_contract(source_url: &str) {
                     .await
                     .unwrap(),
             );
-        } else if batch_idx == 35 {
-            if let Some(handle) = retained_handle.take() {
-                let point = ItemReadPoint::Retained(handle.clone());
-                let retained_actual = source
-                    .item_query_at(&key, &point, &retained_query, "", 128)
-                    .await
-                    .unwrap()
-                    .entries;
-                assert_eq!(
-                    retained_actual,
-                    retained_expected.take().unwrap(),
-                    "retained snapshot diverged under partial projection updates"
-                );
-                source.item_release_retained(&handle).await.unwrap();
-                source.item_prune_retained(&key, 128).await.unwrap();
-            }
+        } else if batch_idx == 35
+            && let Some(handle) = retained_handle.take()
+        {
+            let point = ItemReadPoint::Retained(handle.clone());
+            let retained_actual = source
+                .item_query_at(&key, &point, &retained_query, "", 128)
+                .await
+                .unwrap()
+                .entries;
+            assert_eq!(
+                retained_actual,
+                retained_expected.take().unwrap(),
+                "retained snapshot diverged under partial projection updates"
+            );
+            source.item_release_retained(&handle).await.unwrap();
+            source.item_prune_retained(&key, 128).await.unwrap();
         }
         let mut mutations = Vec::with_capacity(batch_size);
         for step in 0..batch_size {

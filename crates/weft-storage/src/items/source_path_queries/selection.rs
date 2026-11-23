@@ -21,15 +21,15 @@ pub(super) fn plan(
             .iter_mut()
             .chain(selection.constraints.iter_mut().map(|c| &mut c.field))
         {
-            if let DateSourceSelector::Related { steps, .. } = &mut field.source {
-                if common(&request.source_steps, steps) < request.source_steps.len() {
-                    // An ancestor or sibling is not a date owned by this Source.
-                    // Preserve the selector/index admission, but give it no facts.
-                    // The existing date fallback/Unknown machinery then applies.
-                    masked_steps.push(steps.clone());
-                    let last = steps.last_mut().ok_or(ItemError::InvalidPage)?;
-                    last.target_predicate = ItemPredicate::Ids { ids: vec![] };
-                }
+            if let DateSourceSelector::Related { steps, .. } = &mut field.source
+                && common(&request.source_steps, steps) < request.source_steps.len()
+            {
+                // An ancestor or sibling is not a date owned by this Source.
+                // Preserve the selector/index admission, but give it no facts.
+                // The existing date fallback/Unknown machinery then applies.
+                masked_steps.push(steps.clone());
+                let last = steps.last_mut().ok_or(ItemError::InvalidPage)?;
+                last.target_predicate = ItemPredicate::Ids { ids: vec![] };
             }
         }
     }

@@ -149,6 +149,10 @@ pub(super) fn members(
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep the independent query inputs explicit at this private SQL builder."
+)]
 fn members_with_units(
     input: &QuerySource,
     key: &ItemSpaceKey,

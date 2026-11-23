@@ -113,7 +113,7 @@ pub(in crate::items) async fn create_schema(tx: &DatabaseTransaction) -> ItemRes
         let mut create = Table::create();
         create.table(Alias::new(table));
         for column in columns {
-            create.col(&mut make_column(column));
+            create.col(make_column(column));
         }
         let mut pk = Index::create();
         for column in primary {
@@ -155,7 +155,7 @@ pub(in crate::items) async fn create_schema(tx: &DatabaseTransaction) -> ItemRes
                 .copied()
                 .chain(["input_epoch", "valid_to", "history_bytes"])
         {
-            create.col(&mut make_column(column));
+            create.col(make_column(column));
         }
         let mut primary = Index::create();
         for column in table

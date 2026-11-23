@@ -8,12 +8,12 @@ use super::{
     entities::{edge, item, local_file, operation, shard, shard_checkpoint},
     graph_schema, persistence, physical_keys, retained_inputs, schema, *,
 };
+use crate::{Store, repository::db};
 use bulk::{BulkWriter, CardinalityOneTracker, ItemDirectory};
 use decode::{
     ItemRegistryInput, RawChunk, RebuildMode, ShardDecodeInput, decode_item_registry_batch,
     decode_shard_batch,
 };
-use crate::{Store, repository::db};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait, QueryFilter,
     QueryOrder, QuerySelect,
@@ -177,7 +177,10 @@ async fn load_shard_batch_inputs(
     details: &mut RebuildDetails,
     checkpoint_detail: RebuildDetail,
     raw_detail: RebuildDetail,
-) -> ItemResult<(Vec<ShardDecodeInput>, Option<Arc<HashMap<String, ItemManifest>>>)> {
+) -> ItemResult<(
+    Vec<ShardDecodeInput>,
+    Option<Arc<HashMap<String, ItemManifest>>>,
+)> {
     let checkpoint_ids: Vec<String> = rows
         .iter()
         .filter(|row| row.checkpoint_sequence > 0)
@@ -185,13 +188,14 @@ async fn load_shard_batch_inputs(
         .collect();
     let mut checkpoints: HashMap<String, Vec<u8>> = HashMap::new();
     if !checkpoint_ids.is_empty() {
-        let loaded = details.start(checkpoint_detail).finish(db!(
-            shard_checkpoint::Entity::find()
-                .filter(shard_checkpoint::Column::AppId.eq(&key.app_id))
-                .filter(shard_checkpoint::Column::WorkspaceId.eq(&key.workspace_id))
-                .filter(shard_checkpoint::Column::DocId.is_in(checkpoint_ids))
-                .all(tx)
-        ))?;
+        let loaded =
+            details
+                .start(checkpoint_detail)
+                .finish(db!(shard_checkpoint::Entity::find()
+                    .filter(shard_checkpoint::Column::AppId.eq(&key.app_id))
+                    .filter(shard_checkpoint::Column::WorkspaceId.eq(&key.workspace_id))
+                    .filter(shard_checkpoint::Column::DocId.is_in(checkpoint_ids))
+                    .all(tx)))?;
         for row in loaded {
             checkpoints.insert(row.doc_id, row.snapshot);
         }
@@ -286,10 +290,10 @@ async fn load_shard_batch_inputs(
         let mut batch_ids: Vec<String> = Vec::new();
         let mut seen_batches = std::collections::HashSet::new();
         for row in chunk_rows {
-            let doc_id: String = raw_timer
-                .check(row.try_get("", "doc_id").map_err(|_| ItemError::Schema))?;
-            let batch_id: String = raw_timer
-                .check(row.try_get("", "batch_id").map_err(|_| ItemError::Schema))?;
+            let doc_id: String =
+                raw_timer.check(row.try_get("", "doc_id").map_err(|_| ItemError::Schema))?;
+            let batch_id: String =
+                raw_timer.check(row.try_get("", "batch_id").map_err(|_| ItemError::Schema))?;
             if seen_batches.insert(batch_id.clone()) {
                 batch_ids.push(batch_id.clone());
             }
@@ -299,7 +303,8 @@ async fn load_shard_batch_inputs(
                         .map_err(|_| ItemError::Schema),
                 )?,
                 batch_id,
-                offset: raw_timer.check(row.try_get("", "offset").map_err(|_| ItemError::Schema))?,
+                offset: raw_timer
+                    .check(row.try_get("", "offset").map_err(|_| ItemError::Schema))?,
                 total_bytes: raw_timer.check(
                     row.try_get("", "total_bytes")
                         .map_err(|_| ItemError::Schema),
@@ -432,14 +437,15 @@ impl Store {
                 let mut replay = RebuildTimer::start(RebuildPhase::ReplayItems);
                 let mut after = String::new();
                 loop {
-                    let page = replay.check(details.start(RebuildDetail::ItemsShardPage).finish(
-                        db!(persistence::shards(key)
+                    let page =
+                        replay.check(details.start(RebuildDetail::ItemsShardPage).finish(
+                            db!(persistence::shards(key)
                             .filter(shard::Column::Kind.eq(ItemShardKind::Items.name()))
                             .filter(shard::Column::DocId.gt(&after))
                             .order_by_asc(shard::Column::DocId)
                             .limit(SHARD_PAGE_LIMIT)
                             .all(&tx)),
-                    ))?;
+                        ))?;
                     let Some(last_id) = page.last().map(|s| s.doc_id.clone()) else {
                         break;
                     };
@@ -457,26 +463,32 @@ impl Store {
                             )
                             .await,
                         )?;
-                        let decoded = replay.check(details.start(RebuildDetail::ItemsLoroImport).finish(
-                            decode_shard_batch(
-                                inputs,
-                                key.clone(),
-                                ItemShardKind::Items,
-                                mode,
-                                manifests,
-                                None,
-                                None,
-                                None,
-                            )
-                            .await,
-                        ))?;
+                        let decoded = replay.check(
+                            details.start(RebuildDetail::ItemsLoroImport).finish(
+                                decode_shard_batch(
+                                    inputs,
+                                    key.clone(),
+                                    ItemShardKind::Items,
+                                    mode,
+                                    manifests,
+                                    None,
+                                    None,
+                                    None,
+                                )
+                                .await,
+                            ),
+                        )?;
                         let mut project_timer = details.start(RebuildDetail::ItemsProject);
                         if writer.is_none() {
-                            let space_id = replay
-                                .check(project_timer.check(physical_keys::ensure_space(&tx, key).await))?;
-                            writer = Some(replay.check(
-                                project_timer.check(BulkWriter::new(&tx, space_id, next, all).await),
-                            )?);
+                            let space_id = replay.check(
+                                project_timer.check(physical_keys::ensure_space(&tx, key).await),
+                            )?;
+                            writer = Some(
+                                replay.check(
+                                    project_timer
+                                        .check(BulkWriter::new(&tx, space_id, next, all).await),
+                                )?,
+                            );
                         }
                         let bulk = writer.as_mut().unwrap();
                         for shard in decoded {
@@ -484,21 +496,27 @@ impl Store {
                                 row.item_records += 1;
                                 row.item_count += i64::from(item.alive);
                                 row.projection_bytes += item.projected_bytes;
-                                replay.check(project_timer.check(
-                                    bulk.push_item(&tx, item, &mut directory, &mut local_files)
-                                        .await,
-                                ))?;
+                                replay.check(
+                                    project_timer.check(
+                                        bulk.push_item(&tx, item, &mut directory, &mut local_files)
+                                            .await,
+                                    ),
+                                )?;
                             }
                         }
                         project_timer.finish(Ok::<_, ItemError>(()))?;
                     }
                 }
                 if let Some(bulk) = writer.as_mut() {
-                    replay.check(details.start(RebuildDetail::ItemsProject).finish(async {
-                        bulk.flush_items(&tx).await?;
-                        bulk.flush_definitions(&tx).await
-                    }
-                    .await))?;
+                    replay.check(
+                        details.start(RebuildDetail::ItemsProject).finish(
+                            async {
+                                bulk.flush_items(&tx).await?;
+                                bulk.flush_definitions(&tx).await
+                            }
+                            .await,
+                        ),
+                    )?;
                 }
                 replay.finish(Ok::<_, ItemError>(()))?;
             }
@@ -519,14 +537,15 @@ impl Store {
                 let mut replay = RebuildTimer::start(RebuildPhase::ReplayEntries);
                 let mut after = String::new();
                 loop {
-                    let page = replay.check(details.start(RebuildDetail::EntriesShardPage).finish(
-                        db!(persistence::shards(key)
+                    let page =
+                        replay.check(details.start(RebuildDetail::EntriesShardPage).finish(
+                            db!(persistence::shards(key)
                             .filter(shard::Column::Kind.eq(ItemShardKind::Entries.name()))
                             .filter(shard::Column::DocId.gt(&after))
                             .order_by_asc(shard::Column::DocId)
                             .limit(SHARD_PAGE_LIMIT)
                             .all(&tx)),
-                    ))?;
+                        ))?;
                     let Some(last_id) = page.last().map(|s| s.doc_id.clone()) else {
                         break;
                     };
@@ -544,26 +563,32 @@ impl Store {
                             )
                             .await,
                         )?;
-                        let decoded = replay.check(details.start(RebuildDetail::EntriesLoroImport).finish(
-                            decode_shard_batch(
-                                inputs,
-                                key.clone(),
-                                ItemShardKind::Entries,
-                                mode,
-                                manifests,
-                                Some(Arc::clone(&directory)),
-                                Some(Arc::clone(&registry)),
-                                Some(Arc::clone(&indexed)),
-                            )
-                            .await,
-                        ))?;
+                        let decoded = replay.check(
+                            details.start(RebuildDetail::EntriesLoroImport).finish(
+                                decode_shard_batch(
+                                    inputs,
+                                    key.clone(),
+                                    ItemShardKind::Entries,
+                                    mode,
+                                    manifests,
+                                    Some(Arc::clone(&directory)),
+                                    Some(Arc::clone(&registry)),
+                                    Some(Arc::clone(&indexed)),
+                                )
+                                .await,
+                            ),
+                        )?;
                         let mut project_timer = details.start(RebuildDetail::EntriesProject);
                         if writer.is_none() {
-                            let space_id = replay
-                                .check(project_timer.check(physical_keys::ensure_space(&tx, key).await))?;
-                            writer = Some(replay.check(
-                                project_timer.check(BulkWriter::new(&tx, space_id, next, all).await),
-                            )?);
+                            let space_id = replay.check(
+                                project_timer.check(physical_keys::ensure_space(&tx, key).await),
+                            )?;
+                            writer = Some(
+                                replay.check(
+                                    project_timer
+                                        .check(BulkWriter::new(&tx, space_id, next, all).await),
+                                )?,
+                            );
                         }
                         let bulk = writer.as_mut().unwrap();
                         for shard in decoded {
@@ -571,17 +596,19 @@ impl Store {
                                 row.edge_records += 1;
                                 row.edge_count += i64::from(edge.alive);
                                 row.projection_bytes += edge.projected_bytes;
-                                replay.check(project_timer.check(
-                                    bulk.push_edge(
-                                        &tx,
-                                        edge,
-                                        &directory,
-                                        &registry,
-                                        &mut cardinality_one,
-                                        &mut cardinality_issues,
-                                    )
-                                    .await,
-                                ))?;
+                                replay.check(
+                                    project_timer.check(
+                                        bulk.push_edge(
+                                            &tx,
+                                            edge,
+                                            &directory,
+                                            &registry,
+                                            &mut cardinality_one,
+                                            &mut cardinality_issues,
+                                        )
+                                        .await,
+                                    ),
+                                )?;
                             }
                         }
                         project_timer.finish(Ok::<_, ItemError>(()))?;
@@ -651,8 +678,9 @@ impl Store {
                         )?;
                         let mut values_timer = details.start(RebuildDetail::RegistryValuesProject);
                         for entry in decoded {
-                            reg_timer
-                                .check(values_timer.check(bulk.push_item_registry(&tx, entry).await))?;
+                            reg_timer.check(
+                                values_timer.check(bulk.push_item_registry(&tx, entry).await),
+                            )?;
                         }
                         values_timer.finish(Ok::<_, ItemError>(()))?;
                     }
@@ -660,10 +688,18 @@ impl Store {
                         let code = reg_timer.check(graph_schema::cardinality_code_text())?;
                         let mut issues_timer = details.start(RebuildDetail::RegistryIssues);
                         for (edge_id, schema_id) in cardinality_issues {
-                            reg_timer.check(issues_timer.check(
-                                bulk.push_issue(&tx, "edge", edge_id.to_vec(), schema_id, code.clone())
+                            reg_timer.check(
+                                issues_timer.check(
+                                    bulk.push_issue(
+                                        &tx,
+                                        "edge",
+                                        edge_id.to_vec(),
+                                        schema_id,
+                                        code.clone(),
+                                    )
                                     .await,
-                            ))?;
+                                ),
+                            )?;
                         }
                         issues_timer.finish(Ok::<_, ItemError>(()))?;
                     }
@@ -771,7 +807,10 @@ mod single_space_tests {
     #[tokio::test]
     async fn cancelled_rebuild_persists_rebuild_required_blocks_io_and_recovers() {
         let dir = tempfile::tempdir().unwrap();
-        let url = format!("sqlite://{}/cancel-rebuild.sqlite?mode=rwc", dir.path().display());
+        let url = format!(
+            "sqlite://{}/cancel-rebuild.sqlite?mode=rwc",
+            dir.path().display()
+        );
         let store = Store::open(&url).await.unwrap();
         let key = ItemSpaceKey {
             app_id: "rebuild-cancel".into(),
@@ -857,7 +896,13 @@ mod single_space_tests {
         );
         assert_eq!(
             reopened
-                .item_children_window(&key, &ItemChildrenAnchor::Root { item_id: root_id.clone() }, 16)
+                .item_children_window(
+                    &key,
+                    &ItemChildrenAnchor::Root {
+                        item_id: root_id.clone()
+                    },
+                    16
+                )
                 .await,
             Err(ItemError::RebuildRequired)
         );
@@ -891,7 +936,13 @@ mod single_space_tests {
         assert!(!reopened.item_rebuild_required(&key).await.unwrap());
         Store::check_offline(reopened.connection()).await.unwrap();
         assert_eq!(
-            reopened.item_get(&key, &child_id).await.unwrap().unwrap().summary.title,
+            reopened
+                .item_get(&key, &child_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .summary
+                .title,
             "Child"
         );
         reopened.close().await.unwrap();
@@ -1046,7 +1097,13 @@ mod single_space_tests {
             expected_query
         );
         assert_eq!(
-            store.item_get(&key, &p2_id).await.unwrap().unwrap().summary.title,
+            store
+                .item_get(&key, &p2_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .summary
+                .title,
             "Bob"
         );
         store.close().await.unwrap();

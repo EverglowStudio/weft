@@ -79,7 +79,7 @@ async fn title_candidates_contract(store: &Store) {
             .iter()
             .map(|i| (titles[*i].to_string(), ids[&i.to_string()].clone()))
             .collect();
-        pages(&store, &key, &ItemReadPoint::Current, &query, expected).await;
+        pages(store, &key, &ItemReadPoint::Current, &query, expected).await;
         let plan = store
             .item_query_explain(&key, &query, "", 128)
             .await
@@ -808,10 +808,10 @@ async fn small_scope_pages_keep_uuid_ties_same_edge_and_retained_membership() {
         ("target", "target", "target"),
     ] {
         let mut item = create(name, kind, title);
-        if let ItemMutation::Create { properties, .. } = &mut item {
-            if let Some(rank) = ["a", "b", "c"].iter().position(|value| *value == name) {
-                *properties = serde_json::from_value(json!({"rank": rank + 1})).unwrap();
-            }
+        if let ItemMutation::Create { properties, .. } = &mut item
+            && let Some(rank) = ["a", "b", "c"].iter().position(|value| *value == name)
+        {
+            *properties = serde_json::from_value(json!({"rank": rank + 1})).unwrap();
         }
         mutations.push(item);
     }
@@ -1240,10 +1240,10 @@ async fn shuffle_relation_overflow_contract(store: &Store) {
                 true,
                 true,
             );
-            if owner == "wrong-proof" {
-                if let ItemMutation::Link { types, .. } = &mut edge {
-                    types.clear();
-                }
+            if owner == "wrong-proof"
+                && let ItemMutation::Link { types, .. } = &mut edge
+            {
+                types.clear();
             }
             mutations.push(edge);
         }

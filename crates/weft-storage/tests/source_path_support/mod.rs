@@ -5,9 +5,7 @@ mod hash;
 mod retained;
 
 pub use contracts::all;
-pub use hash::{
-    COLLISION, directory_hash, hash_capacity, hash_collisions, hash_lookup, hash_retained,
-};
+pub use hash::{directory_hash, hash_capacity, hash_lookup, hash_retained};
 pub use retained::retained_closure;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;

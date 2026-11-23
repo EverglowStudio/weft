@@ -101,7 +101,10 @@ pub(super) struct DecodedItemRegistry {
     pub issues: Vec<(Vec<u8>, String)>,
 }
 
-pub(super) fn validate_shard_row(row: &shard::Model, expected_kind: ItemShardKind) -> ItemResult<u64> {
+pub(super) fn validate_shard_row(
+    row: &shard::Model,
+    expected_kind: ItemShardKind,
+) -> ItemResult<u64> {
     let valid_checkpoint = if row.checkpoint_sequence == 0 {
         row.snapshot_bytes == 0
             && row.snapshot_hash.is_empty()
@@ -120,7 +123,11 @@ pub(super) fn validate_shard_row(row: &shard::Model, expected_kind: ItemShardKin
     };
     let estimated_bytes = usize::try_from(row.snapshot_bytes)
         .unwrap_or(0)
-        .saturating_add(usize::try_from(row.tail_bytes).unwrap_or(0).saturating_mul(2));
+        .saturating_add(
+            usize::try_from(row.tail_bytes)
+                .unwrap_or(0)
+                .saturating_mul(2),
+        );
     if !valid_checkpoint
         || row.snapshot_bytes as usize > MAX_ITEM_SHARD_BYTES
         || row.tail_bytes as usize > MAX_ITEM_SHARD_BYTES
@@ -180,9 +187,9 @@ fn assemble_tail_blobs(
         }
         let offset = chunk.offset as usize;
         let total_bytes = chunk.total_bytes as usize;
-        let same_batch = current
-            .as_ref()
-            .is_some_and(|(seq, id, _, _, _)| *seq == chunk.change_sequence && *id == chunk.batch_id);
+        let same_batch = current.as_ref().is_some_and(|(seq, id, _, _, _)| {
+            *seq == chunk.change_sequence && *id == chunk.batch_id
+        });
         if !same_batch {
             if let Some(entry) = current.take() {
                 finish(entry, &mut blobs, &mut total_tail_bytes)?;
@@ -262,9 +269,7 @@ fn advance_heads(heads: &mut BTreeMap<String, ItemPeerVersion>, manifest: &ItemM
     for id in &manifest.dependencies {
         heads.remove(id);
     }
-    heads.retain(|_, writer| {
-        crdt::prefix(&manifest.base_version, writer.peer_id) < writer.counter
-    });
+    heads.retain(|_, writer| crdt::prefix(&manifest.base_version, writer.peer_id) < writer.counter);
     heads.insert(manifest.batch_id.clone(), manifest.writer.clone());
 }
 
@@ -315,8 +320,7 @@ fn reconstruct_genesis_doc(
             }
             bytes.extend_from_slice(&chunk.raw);
         }
-        if bytes.len() != part.bytes as usize
-            || blake3::hash(&bytes).to_hex().as_str() != part.hash
+        if bytes.len() != part.bytes as usize || blake3::hash(&bytes).to_hex().as_str() != part.hash
         {
             return Err(ItemError::Schema);
         }
@@ -375,9 +379,11 @@ fn validate_shard_header(
     Ok(())
 }
 
+type PropertyReferences = Vec<(String, Vec<[u8; 16]>)>;
+
 fn extract_dependencies(
     properties: &ItemProperties,
-) -> ItemResult<(Vec<String>, Vec<(String, Vec<[u8; 16]>)>)> {
+) -> ItemResult<(Vec<String>, PropertyReferences)> {
     let mut presence_names = Vec::with_capacity(properties.len());
     let mut reference_targets = Vec::new();
     for (name, value) in properties {
@@ -422,7 +428,8 @@ fn decode_one_shard(
         }
     };
     doc.set_memory_budget(
-        loro::MemoryBudget::new().with_max_kv_block_cache_bytes(cache::READ_SHARD_BLOCK_CACHE_BYTES),
+        loro::MemoryBudget::new()
+            .with_max_kv_block_cache_bytes(cache::READ_SHARD_BLOCK_CACHE_BYTES),
     );
     doc.try_commit().map_err(crdt::loro_error)?;
     validate_shard_header(&doc, key, &input.row.doc_id, kind, allocation_owner)?;
@@ -447,7 +454,8 @@ fn decode_one_shard(
                 let types = crdt::canonical_types(&value.summary.types)?;
                 let types_json =
                     serde_json::to_string(&value.summary.types).map_err(|_| ItemError::Schema)?;
-                let properties_json = crdt::properties_json(&value.properties, MAX_ITEM_SHARD_BYTES)?;
+                let properties_json =
+                    crdt::properties_json(&value.properties, MAX_ITEM_SHARD_BYTES)?;
                 let (presence_names, reference_targets) = extract_dependencies(&value.properties)?;
                 let file = value.summary.file.as_ref();
                 let projected_bytes = (properties_json.len()
@@ -512,7 +520,8 @@ fn decode_one_shard(
                     return Err(ItemError::InvalidBatch);
                 }
                 let property_values = crdt::read_properties(&meta)?;
-                let properties_json = crdt::properties_json(&property_values, MAX_ITEM_SHARD_BYTES)?;
+                let properties_json =
+                    crdt::properties_json(&property_values, MAX_ITEM_SHARD_BYTES)?;
                 crdt::verify_entity_owner(&root, id, &meta, writer_owner)?;
                 let parent_uuid = crdt::node_id(&placement.parent_id)?;
                 let parent_bytes = *parent_uuid.as_bytes();
@@ -521,7 +530,8 @@ fn decode_one_shard(
                     return Err(ItemError::InvalidBatch);
                 }
                 let types = crdt::canonical_types(&raw_types)?;
-                let types_json = serde_json::to_string(&raw_types).map_err(|_| ItemError::Schema)?;
+                let types_json =
+                    serde_json::to_string(&raw_types).map_err(|_| ItemError::Schema)?;
                 let projected_bytes = (properties_json.len()
                     + types_json.len()
                     + relation.len()
@@ -577,6 +587,10 @@ fn decode_one_shard(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The blocking decoder owns these frozen inputs across native and WASM executors."
+)]
 pub(super) async fn decode_shard_batch(
     inputs: Vec<ShardDecodeInput>,
     key: ItemSpaceKey,
@@ -781,7 +795,9 @@ pub(super) async fn decode_item_registry_batch(
                         scope.spawn(move || -> ItemResult<Vec<DecodedItemRegistry>> {
                             chunk
                                 .into_iter()
-                                .map(|input| decode_one_item_registry(input, dir_ref, reg_ref, idx_ref))
+                                .map(|input| {
+                                    decode_one_item_registry(input, dir_ref, reg_ref, idx_ref)
+                                })
                                 .collect()
                         })
                     })

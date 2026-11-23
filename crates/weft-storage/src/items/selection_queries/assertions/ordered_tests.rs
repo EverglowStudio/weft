@@ -190,7 +190,7 @@ async fn pages_and_points(
             .item_selection_assertions_at(key, point, &next)
             .await
             .unwrap();
-        assert_eq!(page.entries, [row.clone()]);
+        assert_eq!(page.entries, std::slice::from_ref(row));
         assert_eq!(page.version, all.version);
         assert_eq!(page.has_more, index + 1 < all.entries.len());
         assert_ne!(page.through, next.after);
@@ -209,7 +209,7 @@ async fn pages_and_points(
             )
             .await
             .unwrap();
-        assert_eq!(exact.entries, [row.clone()]);
+        assert_eq!(exact.entries, std::slice::from_ref(row));
         assert!(!exact.has_more);
     }
     let done = store

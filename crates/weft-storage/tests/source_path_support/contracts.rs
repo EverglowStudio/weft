@@ -92,7 +92,7 @@ pub async fn all(store: &Store) {
                 ..request.clone()
             };
             let found = store.item_source_children(&f.key, &exact).await.unwrap();
-            assert_eq!(found.entries, [entry.clone()]);
+            assert_eq!(found.entries, std::slice::from_ref(entry));
             assert!(!found.has_more);
         }
     }
@@ -376,7 +376,7 @@ async fn qualified_sources(store: &Store) {
                 .await
                 .unwrap()
                 .entries,
-            [entry.clone()]
+            std::slice::from_ref(entry)
         );
     }
     let namespaces = pages(
@@ -631,27 +631,25 @@ async fn projected_dated_units(store: &Store, f: &Fixture, base: &ItemSourceChil
             source_ids(&pages(store, &f.key, &ItemReadPoint::Current, untyped).await),
             [f.id("source-query-type")]
         );
-        if let ItemSelection::Dated { selection, .. } = &selected.scope.selection {
-            if matches!(selection.unit, DateUnitSelector::RelationPath { .. }) {
-                for change_target in [false, true] {
-                    let mut invalid_path = selected.clone();
-                    if let ItemSelection::Dated { selection, .. } =
-                        &mut invalid_path.scope.selection
-                    {
-                        if let DateUnitSelector::RelationPath { steps } = &mut selection.unit {
-                            if change_target {
-                                steps[0].target_predicate = equal("role", "unit");
-                            } else {
-                                steps[0].edge_predicate = edge_filter("other");
-                            }
-                        }
+        if let ItemSelection::Dated { selection, .. } = &selected.scope.selection
+            && matches!(selection.unit, DateUnitSelector::RelationPath { .. })
+        {
+            for change_target in [false, true] {
+                let mut invalid_path = selected.clone();
+                if let ItemSelection::Dated { selection, .. } = &mut invalid_path.scope.selection
+                    && let DateUnitSelector::RelationPath { steps } = &mut selection.unit
+                {
+                    if change_target {
+                        steps[0].target_predicate = equal("role", "unit");
+                    } else {
+                        steps[0].edge_predicate = edge_filter("other");
                     }
-                    assert!(
-                        pages(store, &f.key, &ItemReadPoint::Current, invalid_path)
-                            .await
-                            .is_empty()
-                    );
                 }
+                assert!(
+                    pages(store, &f.key, &ItemReadPoint::Current, invalid_path)
+                        .await
+                        .is_empty()
+                );
             }
         }
     }

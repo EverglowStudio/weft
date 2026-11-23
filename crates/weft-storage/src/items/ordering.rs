@@ -245,6 +245,10 @@ pub(super) async fn append_positions(
 }
 
 impl Store {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The ordering inputs bind one transaction and one concrete edge position."
+    )]
     pub(super) async fn order_position(
         &self,
         tx: &DatabaseTransaction,
