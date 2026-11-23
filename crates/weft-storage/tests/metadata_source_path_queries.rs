@@ -3,7 +3,7 @@
 
 #[path = "item_support/physical.rs"]
 mod physical;
-mod source_path_support;
+pub mod source_path_support;
 use weft_storage::{Store, items::*};
 
 #[tokio::test]

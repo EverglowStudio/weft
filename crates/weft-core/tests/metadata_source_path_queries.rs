@@ -3,7 +3,7 @@
 #[path = "../../weft-storage/tests/item_support/physical.rs"]
 mod physical;
 #[path = "../../weft-storage/tests/source_path_support/mod.rs"]
-mod source_path_support;
+pub mod source_path_support;
 use connectrpc::client::{ClientConfig, HttpClient};
 use std::{sync::Arc, time::Duration};
 use tokio::net::TcpListener;
@@ -99,7 +99,7 @@ async fn source_path_direct_protobuf_json_page_lookup_stale_and_close() {
                     request: exact.clone(),
                 };
                 let found = direct.item_source_children(call.clone()).await.unwrap();
-                assert_eq!(found.entries, [entry.clone()]);
+                assert_eq!(found.entries.as_slice(), std::slice::from_ref(entry));
                 assert_eq!(http.item_source_children(call).await.unwrap(), found);
                 let json: ItemSourceChildrenPage = json_client
                     .source_children(pb::SourceChildrenRequest {
@@ -132,7 +132,7 @@ async fn source_path_direct_protobuf_json_page_lookup_stale_and_close() {
                         request: hash.clone(),
                     };
                     let found = direct.item_source_children(call.clone()).await.unwrap();
-                    assert_eq!(found.entries, [entry.clone()]);
+                    assert_eq!(found.entries.as_slice(), std::slice::from_ref(entry));
                     assert!(!found.has_more);
                     assert!(found.through.is_empty());
                     assert_eq!(http.item_source_children(call).await.unwrap(), found);
