@@ -176,14 +176,13 @@ fn schema_kind(types: &[String]) -> ItemResult<Option<&'static str>> {
     }
     Ok(kinds.first().copied())
 }
-pub(super) fn initialize(
-    meta: &LoroMap,
+pub(super) fn registration(
     kind: ItemContentKind,
     types: &[String],
     properties: &ItemProperties,
-) -> ItemResult<()> {
+) -> ItemResult<Option<String>> {
     let Some(schema_kind) = schema_kind(types)? else {
-        return Ok(());
+        return Ok(None);
     };
     if kind != ItemContentKind::Metadata {
         return Err(ItemError::SchemaViolation);
@@ -204,12 +203,9 @@ pub(super) fn initialize(
         kind: schema_kind.into(),
         name: name.into(),
     };
-    meta.insert(
-        crdt::SCHEMA_REGISTRATION,
+    Ok(Some(
         serde_json::to_string(&registration).map_err(|_| ItemError::Schema)?,
-    )
-    .map_err(|_| ItemError::Crdt)?;
-    Ok(())
+    ))
 }
 
 pub(super) struct DecodedDefinition {
@@ -255,7 +251,7 @@ pub(super) fn extract_definition(
 pub(super) async fn project_item(
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,
-    meta: &LoroMap,
+    raw: Option<String>,
     value: &Item,
     old: Option<&item::Model>,
     changes: &mut Changes,
@@ -274,7 +270,6 @@ pub(super) async fn project_item(
             changes.relation_endpoints.insert(id.clone());
         }
     }
-    let raw = crdt::scalar_string(meta, crdt::SCHEMA_REGISTRATION)?;
     let old_types: Vec<String> = old
         .map(|v| serde_json::from_str(&v.types).map_err(|_| ItemError::Schema))
         .transpose()?

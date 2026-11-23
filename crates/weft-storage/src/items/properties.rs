@@ -351,10 +351,7 @@ fn replace_list(list: &LoroList, values: &[Value]) -> ItemResult<()> {
         return Err(ItemError::Capacity);
     }
     list.clear().map_err(|_| ItemError::Crdt)?;
-    for (index, value) in values.iter().enumerate() {
-        list_json(list, index, value)?;
-    }
-    Ok(())
+    initialize_list(list, values)
 }
 
 fn replace_text(text: &LoroText, value: &str) -> ItemResult<()> {
@@ -408,22 +405,49 @@ fn map_value(map: &LoroMap, key: &str, value: &ItemPropertyValue) -> ItemResult<
     }
 }
 
+fn initialize_map_value(map: &LoroMap, key: &str, value: &Value) -> ItemResult<()> {
+    match value {
+        Value::Object(values) => {
+            let child = map.ensure_mergeable_map(key).map_err(|_| ItemError::Crdt)?;
+            initialize_map(&child, values)
+        }
+        Value::Array(values) => {
+            let child = map
+                .ensure_mergeable_list(key)
+                .map_err(|_| ItemError::Crdt)?;
+            initialize_list(&child, values)
+        }
+        _ => map.insert(key, atomic(value)?).map_err(|_| ItemError::Crdt),
+    }
+}
+
+fn initialize_map(map: &LoroMap, values: &Map<String, Value>) -> ItemResult<()> {
+    for (key, value) in values {
+        initialize_map_value(map, key, value)?;
+    }
+    Ok(())
+}
+
+fn initialize_list(list: &LoroList, values: &[Value]) -> ItemResult<()> {
+    for (index, value) in values.iter().enumerate() {
+        list_json(list, index, value)?;
+    }
+    Ok(())
+}
+
 fn list_json(list: &LoroList, index: usize, value: &Value) -> ItemResult<()> {
     match value {
         Value::Object(values) => {
             let child = list
                 .insert_container(index, LoroMap::new())
                 .map_err(|_| ItemError::Crdt)?;
-            replace_map(
-                &child,
-                values.iter().map(|(key, value)| (key.as_str(), value)),
-            )
+            initialize_map(&child, values)
         }
         Value::Array(values) => {
             let child = list
                 .insert_container(index, LoroList::new())
                 .map_err(|_| ItemError::Crdt)?;
-            replace_list(&child, values)
+            initialize_list(&child, values)
         }
         _ => list
             .insert(index, atomic(value)?)
@@ -456,14 +480,8 @@ pub(super) fn initialize(meta: &LoroMap, values: &ItemProperties) -> ItemResult<
         budget.key(key)?;
         validate_json(value, 1, &mut budget)?;
     }
-    if meta
-        .keys()
-        .any(|key| key.starts_with(crdt::PROPERTY_PREFIX))
-    {
-        return Err(ItemError::Conflict);
-    }
     for (key, value) in values {
-        map_json(meta, &prefixed(key), value)?;
+        initialize_map_value(meta, &prefixed(key), value)?;
     }
     Ok(())
 }

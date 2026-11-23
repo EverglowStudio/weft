@@ -15,6 +15,8 @@
 //!
 //! | Phase | Boundary and included children |
 //! | --- | --- |
+//! | `projection` | Transactional projection of all changed owners, including index flushes |
+//! | `order_append` | Batched visible-tail lookup and in-memory append positions |
 //! | `apply` | `Store::item_mutate`, including transaction begin and finish |
 //! | `apply_in_transaction` | Caller-owned transaction entry; excludes its outer COMMIT/ROLLBACK |
 //! | `endpoint_read` | One mutation endpoint lookup or projection endpoint existence query |
@@ -52,7 +54,7 @@
 pub const TARGET: &str = "weft.items.apply_timing";
 
 /// The complete, fixed set of phase labels. Counts are invocations, not rows.
-pub const PHASES: [&str; 18] = [
+pub const PHASES: [&str; 20] = [
     "apply",
     "apply_in_transaction",
     "endpoint_read",
@@ -71,6 +73,8 @@ pub const PHASES: [&str; 18] = [
     "transaction_begin",
     "transaction_commit",
     "transaction_rollback",
+    "projection",
+    "order_append",
 ];
 
 pub(super) enum Phase {
@@ -93,6 +97,8 @@ pub(super) enum Phase {
     TransactionBegin,
     TransactionCommit,
     TransactionRollback,
+    Projection,
+    OrderAppend,
 }
 
 pub(super) struct Timer(Option<Active>);

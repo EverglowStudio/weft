@@ -44,9 +44,8 @@ pub(super) const REBUILD_INDEX_NAMES: [&str; 5] = [
 ];
 const BINARY_PROPERTY_COLUMNS: [&str; 4] = ["entry_id", "value_key", "value_hash", "value_data"];
 const VALUE_PREFIX_BYTES: usize = 64;
-// Each 500-row statement stays well below SQLite's 32,766 and PostgreSQL's 65,535
-// bound parameter limits (500 * 10 = 5,000 max params). Buffers never span transactions.
-const INSERT_ROWS: usize = 500;
+// At most 10,240 parameters per statement, within SQLite and PostgreSQL limits.
+const INSERT_ROWS: usize = 1024;
 
 pub(super) async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
     auxiliary::create_schema(tx).await?;
@@ -330,8 +329,7 @@ impl<'a> Batch<'a> {
         if owner.key() <= 0 {
             return Err(ItemError::Schema);
         }
-        let types = crdt::canonical_types(types)?;
-        crdt::properties_json(properties, super::MAX_ITEM_SHARD_BYTES)?;
+        // Both inputs were canonicalized and serialized by the owner projection.
         if replace_existing {
             for table in [
                 QueryTable::Type,
@@ -351,7 +349,7 @@ impl<'a> Batch<'a> {
             )
             .await?;
         for name in types {
-            let type_id = self.name_id(&name).await?;
+            let type_id = self.name_id(name).await?;
             self.types.push([
                 self.space_id.into(),
                 owner.kind().as_i64().into(),
@@ -601,7 +599,7 @@ impl<'a> Batch<'a> {
                 kind.into(),
                 key_prefix(&value).into(),
                 value_hash(&value).into(),
-                value.as_bytes().into(),
+                value.into_bytes().into(),
                 self.next.into(),
             ]);
             if self.properties.len() == INSERT_ROWS {
@@ -652,7 +650,7 @@ impl<'a> Batch<'a> {
                 kind.into(),
                 key_prefix(&value).into(),
                 value_hash(&value).into(),
-                value.as_bytes().into(),
+                value.into_bytes().into(),
                 self.next.into(),
             ]);
             if self.properties.len() == INSERT_ROWS {

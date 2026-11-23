@@ -380,7 +380,9 @@ async fn attempt(
         false,
     )
     .unwrap();
-    candidate.doc.import(&input.1).unwrap();
+    candidate
+        .import(std::slice::from_ref(&input.1), ItemError::Schema)
+        .unwrap();
     let next = row.change_head;
     let mut endpoints = RebuildEndpoints::default();
     let result = if rebuild {

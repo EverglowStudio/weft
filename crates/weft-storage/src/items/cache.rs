@@ -23,7 +23,10 @@ pub(super) struct Candidate {
     pub owner: u64,
     pub doc: LoroDoc,
     pub base: VersionVector,
-    pub watch: crdt::Watch,
+    watch: Option<crdt::Watch>,
+    // Only the admitted prefix of a local create/link trial has projection data.
+    pub new_items: BTreeMap<uuid::Uuid, (Item, uuid::Uuid, Option<String>)>,
+    pub new_edges: BTreeMap<uuid::Uuid, crdt::EdgeProjection>,
     pub heads: BTreeMap<String, ItemPeerVersion>,
     pub revision: i64,
     pub initial_records: usize,
@@ -123,7 +126,33 @@ impl Candidate {
             .insert(manifest.batch_id.clone(), manifest.writer.clone());
     }
 
-    pub fn import(&self, blobs: &[Vec<u8>], invalid: ItemError) -> ItemResult<loro::ImportStatus> {
+    fn watch_changes(&mut self) {
+        self.watch
+            .get_or_insert_with(|| crdt::Watch::new(&self.doc, self.kind));
+    }
+
+    pub fn watched_root(&mut self) -> LoroMap {
+        self.watch_changes();
+        self.root()
+    }
+
+    pub fn take_dirty(&mut self) -> ItemResult<BTreeMap<uuid::Uuid, crdt::EntityDiff>> {
+        let mut dirty = match self.watch.take() {
+            Some(watch) => watch.take()?,
+            None => BTreeMap::new(),
+        };
+        for id in self.new_items.keys().chain(self.new_edges.keys()) {
+            dirty.entry(*id).or_default();
+        }
+        Ok(dirty)
+    }
+
+    pub fn import(
+        &mut self,
+        blobs: &[Vec<u8>],
+        invalid: ItemError,
+    ) -> ItemResult<loro::ImportStatus> {
+        self.watch_changes();
         let status = crdt::import(&self.doc, blobs, invalid)?;
         // Hidden child edits may not emit a visible map event. Inspect only the
         // imported op ranges and never resolve a missing entity or delete-set container.
@@ -366,7 +395,6 @@ pub(super) fn fresh(
     configure_shard(&doc, header);
     doc.set_peer_id(writer(peer, &id))
         .map_err(|_| ItemError::Crdt)?;
-    let watch = crdt::Watch::new(&doc, kind);
     if header {
         let map = doc.get_map("shard");
         for (k, v) in [
@@ -386,7 +414,9 @@ pub(super) fn fresh(
         owner,
         base: VersionVector::default(),
         doc,
-        watch,
+        watch: None,
+        new_items: BTreeMap::new(),
+        new_edges: BTreeMap::new(),
         heads: BTreeMap::new(),
         revision: 0,
         initial_records: 0,
@@ -706,7 +736,9 @@ impl Store {
                 .parse()
                 .map_err(|_| ItemError::Schema)?,
             base: doc.oplog_vv(),
-            watch: crdt::Watch::new(&doc, kind),
+            watch: None,
+            new_items: BTreeMap::new(),
+            new_edges: BTreeMap::new(),
             doc,
             heads: serde_json::from_slice(&row.heads).map_err(|_| ItemError::Schema)?,
             revision: row.revision,

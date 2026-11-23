@@ -6,6 +6,8 @@ use sea_orm::{
     sea_query::{Alias, Cond, Expr, ExprTrait, JoinType, Order, Query, SelectStatement},
 };
 
+use std::collections::{BTreeMap, VecDeque};
+
 #[cfg(test)]
 #[path = "ordering_tests.rs"]
 mod tests;
@@ -23,29 +25,14 @@ struct Entry {
 fn col(t: &str, c: &str) -> Expr {
     Expr::col((Alias::new(t), Alias::new(c)))
 }
-fn visible(
-    key: &ItemSpaceKey,
-    parent: Option<&str>,
-    relation: &str,
-    exclude: &str,
-) -> ItemResult<SelectStatement> {
+fn visible_edges(key: &ItemSpaceKey) -> SelectStatement {
     let mut q = Query::select();
     for c in ["edge_id", "parent_id", "doc_id", "position"] {
         q.column((Alias::new("e"), Alias::new(c)));
     }
     q.from_as(Alias::new("weft_item_edge"), Alias::new("e"))
         .cond_where(physical_keys::scope(key, "e"))
-        .and_where(col("e", "alive").eq(true))
-        .and_where(col("e", "relation_id").eq(physical_keys::name_expr(
-            physical_keys::space_expr(key),
-            relation,
-        )));
-    if !exclude.is_empty() {
-        q.and_where(col("e", "edge_id").ne(physical_keys::uuid_bytes(exclude)?));
-    }
-    if let Some(parent) = parent {
-        q.and_where(col("e", "parent_id").eq(physical_keys::uuid_bytes(parent)?));
-    }
+        .and_where(col("e", "alive").eq(true));
     for (alias, endpoint) in [("p", "parent_id"), ("c", "child_id")] {
         q.join_as(
             JoinType::InnerJoin,
@@ -56,6 +43,25 @@ fn visible(
                 .add(col(alias, "item_id").eq(col("e", endpoint))),
         )
         .and_where(col(alias, "alive").eq(true));
+    }
+    q
+}
+fn visible(
+    key: &ItemSpaceKey,
+    parent: Option<&str>,
+    relation: &str,
+    exclude: &str,
+) -> ItemResult<SelectStatement> {
+    let mut q = visible_edges(key);
+    q.and_where(col("e", "relation_id").eq(physical_keys::name_expr(
+        physical_keys::space_expr(key),
+        relation,
+    )));
+    if !exclude.is_empty() {
+        q.and_where(col("e", "edge_id").ne(physical_keys::uuid_bytes(exclude)?));
+    }
+    if let Some(parent) = parent {
+        q.and_where(col("e", "parent_id").eq(physical_keys::uuid_bytes(parent)?));
     }
     Ok(q)
 }
@@ -189,18 +195,55 @@ fn positions(lower: Option<&[u8]>, upper: Option<&[u8]>, count: usize) -> ItemRe
     Ok(positions)
 }
 
+pub(super) type AppendPositions = BTreeMap<(String, String), ItemResult<VecDeque<Vec<u8>>>>;
+
+/// Read the last visible sibling once per requested view in a single round trip.
+/// The correlated LIMIT uses the same ordered index seek even for very large sibling sets.
 pub(super) async fn append_positions(
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,
-    parent: &str,
-    relation: &str,
-    count: usize,
-) -> ItemResult<Vec<Vec<u8>>> {
-    let tail = neighbor(tx, key, parent, relation, "", None, false)
-        .await?
-        .map(|e| e.position);
-    positions(tail.as_deref(), None, count)
+    counts: &BTreeMap<(String, String), usize>,
+) -> ItemResult<AppendPositions> {
+    let _timer = apply_timing::Timer::start(apply_timing::Phase::OrderAppend);
+    let views = counts
+        .keys()
+        .map(|(parent, relation)| Ok((physical_keys::uuid_bytes(parent)?, relation.as_str())))
+        .collect::<ItemResult<Vec<_>>>()?;
+    let mut tail = visible_edges(key);
+    tail.clear_selects()
+        .column((Alias::new("e"), Alias::new("position")))
+        .and_where(col("e", "parent_id").eq(col("views", "column1")))
+        .and_where(col("e", "relation_id").eq(physical_keys::name_expr(
+            physical_keys::space_expr(key),
+            col("views", "column2"),
+        )));
+    ordered(&mut tail, false);
+    tail.limit(1);
+    let query = Query::select()
+        .expr_as(col("views", "column1"), Alias::new("parent_id"))
+        .expr_as(col("views", "column2"), Alias::new("relation"))
+        .expr_as(
+            Expr::SubQuery(None, Box::new(tail.into())),
+            Alias::new("tail"),
+        )
+        .from_values(views, Alias::new("views"))
+        .to_owned();
+    let mut result = AppendPositions::new();
+    for row in db!(tx.query_all(&query))? {
+        let parent = physical_keys::uuid_string(&row.try_get::<Vec<u8>>("", "parent_id")?)?;
+        let relation: String = row.try_get("", "relation")?;
+        let bound: Option<Vec<u8>> = row.try_get("", "tail")?;
+        let view = (parent, relation);
+        let count = *counts.get(&view).ok_or(ItemError::Schema)?;
+        // A later view's capacity error is reported when that mutation is reached.
+        result.insert(
+            view,
+            positions(bound.as_deref(), None, count).map(Into::into),
+        );
+    }
+    Ok(result)
 }
+
 impl Store {
     pub(super) async fn order_position(
         &self,
@@ -305,7 +348,10 @@ impl Store {
                 .await?;
             crdt::set_placement(
                 &crdt::entity(
-                    &candidates[&entry.doc_id].root(),
+                    &candidates
+                        .get_mut(&entry.doc_id)
+                        .ok_or(ItemError::Schema)?
+                        .watched_root(),
                     uuid::Uuid::from_slice(&entry.edge_id).map_err(|_| ItemError::Schema)?,
                 )?,
                 &crdt::Placement {

@@ -487,7 +487,7 @@ impl Store {
                 }
                 Err(e) => return Err(e),
             }
-            let c = candidates.get(&meta.doc_id).ok_or(ItemError::Schema)?;
+            let c = candidates.get_mut(&meta.doc_id).ok_or(ItemError::Schema)?;
             if c.kind != meta.kind || c.owner != meta.allocation_owner {
                 return Err(ItemError::Conflict);
             }

@@ -134,13 +134,13 @@ pub(crate) fn scope(key: &ItemSpaceKey, alias: &str) -> Cond {
 pub(crate) fn same_space(left: &str, right: &str) -> Expr {
     field(left, "space_id").eq(field(right, "space_id"))
 }
-pub(crate) fn name_expr(space: Expr, name: &str) -> Expr {
+pub(crate) fn name_expr(space: Expr, name: impl Into<Expr>) -> Expr {
     scalar(
         Query::select()
             .column(Alias::new("name_id"))
             .from(Alias::new(NAMES))
             .and_where(col("space_id").eq(space))
-            .and_where(col("name").eq(name))
+            .and_where(col("name").eq(name.into()))
             .to_owned(),
     )
 }

@@ -11,7 +11,7 @@ use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, IntoActiveModel, QueryFilter,
     sea_query::{Alias, Expr, Query},
 };
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 struct Creation<'a> {
     temp_id: &'a str,
@@ -20,7 +20,9 @@ struct Creation<'a> {
     title: &'a str,
     properties: &'a ItemProperties,
     file: Option<&'a ItemFile>,
-    id: String,
+    // Surface validation errors in the admission order of the original mutations.
+    registration: ItemResult<Option<String>>,
+    id: uuid::Uuid,
 }
 
 struct Linking<'a> {
@@ -29,9 +31,9 @@ struct Linking<'a> {
     child: String,
     relation: String,
     types: Vec<String>,
-    name: &'a str,
+    name: String,
     properties: &'a ItemProperties,
-    id: String,
+    id: uuid::Uuid,
     position: Vec<u8>,
 }
 
@@ -248,7 +250,8 @@ impl Store {
         let next = row.change_head.checked_add(1).ok_or(ItemError::Capacity)?;
         let base_version = crdt::decode_version(&row.applied_version)?;
         let peer = row.peer_id.parse().map_err(|_| ItemError::Schema)?;
-        let batch_id = uuid::Uuid::now_v7().to_string();
+        let batch_uuid = uuid::Uuid::now_v7();
+        let batch_id = batch_uuid.to_string();
         let mut candidates = Candidates::new();
         let mut created_items = BTreeMap::new();
         let mut created_edges = BTreeMap::new();
@@ -301,8 +304,7 @@ impl Store {
                 .prefetch_local_item_meta(tx, key, &prefetch_meta)
                 .await?;
         }
-        let mut append: BTreeMap<(String, String), VecDeque<Vec<u8>>> = BTreeMap::new();
-        let mut append_counts = BTreeMap::<(String, String), usize>::new();
+        let mut append = super::ordering::AppendPositions::new();
         let mut skip = 0;
         for (index, mutation) in mutations.iter().enumerate() {
             if skip > 0 {
@@ -317,7 +319,6 @@ impl Store {
                 }
             ) {
                 append.clear();
-                append_counts.clear();
             }
             match mutation {
                 ItemMutation::Create { .. } => {
@@ -343,19 +344,21 @@ impl Store {
                             return Err(ItemError::InvalidMutation);
                         }
                         crdt::validate_text(title, MAX_ITEM_TITLE_BYTES)?;
+                        let types = crdt::normalize_types(types)?;
                         records.push(Creation {
                             temp_id,
                             kind: *kind,
-                            types: crdt::normalize_types(types)?,
+                            registration: graph_schema::registration(*kind, &types, properties),
+                            types,
                             title,
                             properties,
                             file: file.as_ref(),
-                            id: uuid::Uuid::now_v7().to_string(),
+                            id: uuid::Uuid::now_v7(),
                         });
                     }
                     let estimates: Vec<usize> =
                         records.iter().map(estimate_creation_bytes).collect();
-                    let (_, accepted) = self
+                    let (doc_id, accepted) = self
                         .allocate_shard(
                             tx,
                             key,
@@ -369,21 +372,16 @@ impl Store {
                             keep_committed,
                             (&estimates, |root, count| {
                                 for record in records.iter().take(count) {
-                                    let meta =
-                                        crdt::create_entity(root, crdt::node_id(&record.id)?)?;
-                                    crdt::set_item_header(
-                                        &meta,
-                                        record.kind,
-                                        crdt::node_id(&batch_id)?,
-                                    )?;
+                                    let meta = crdt::create_entity(root, record.id)?;
+                                    crdt::set_item_header(&meta, record.kind, batch_uuid)?;
                                     crdt::set_string(&meta, crdt::TITLE, record.title)?;
                                     crdt::write_types(&meta, &record.types)?;
-                                    graph_schema::initialize(
-                                        &meta,
-                                        record.kind,
-                                        &record.types,
-                                        record.properties,
-                                    )?;
+                                    if let Some(raw) =
+                                        record.registration.as_ref().map_err(Clone::clone)?
+                                    {
+                                        meta.insert(crdt::SCHEMA_REGISTRATION, raw.as_str())
+                                            .map_err(crdt::loro_error)?;
+                                    }
                                     crdt::initialize_properties(&meta, record.properties)?;
                                     if let Some(file) = record.file {
                                         crdt::set_file(&meta, file)?;
@@ -393,11 +391,26 @@ impl Store {
                             }),
                         )
                         .await?;
+                    let candidate = candidates.get_mut(&doc_id).ok_or(ItemError::Schema)?;
                     for record in records.into_iter().take(accepted) {
-                        if let Ok(uuid) = crdt::node_id(&record.id) {
-                            proj_ctx.note_local_created_item(uuid);
-                        }
-                        created_items.insert(record.temp_id.to_owned(), record.id);
+                        let id = record.id.to_string();
+                        proj_ctx.note_local_item_alive(record.id, true);
+                        created_items.insert(record.temp_id.to_owned(), id.clone());
+                        let item = Item {
+                            body_ref: record.kind.has_body().then(|| id.clone()),
+                            summary: ItemSummary {
+                                id,
+                                kind: record.kind,
+                                types: record.types,
+                                title: record.title.to_owned(),
+                                file: record.file.cloned(),
+                                alive: true,
+                            },
+                            properties: record.properties.clone(),
+                        };
+                        candidate
+                            .new_items
+                            .insert(record.id, (item, batch_uuid, record.registration?));
                     }
                     skip = accepted - 1;
                 }
@@ -425,9 +438,10 @@ impl Store {
                     let relation = crdt::identifier(relation)?;
                     let types = crdt::normalize_types(types)?;
                     let append_key = (parent.clone(), relation.clone());
-                    let public_id = uuid::Uuid::now_v7().to_string();
+                    let public_id = uuid::Uuid::now_v7();
                     let position = if matches!(order, ItemOrderTarget::End) {
-                        if append_counts.is_empty() {
+                        if append.is_empty() {
+                            let mut append_counts = BTreeMap::new();
                             // Count each ordering view once per consecutive End run.
                             // Invalid lookahead remains for its original command to reject.
                             for value in &mutations[index..] {
@@ -448,21 +462,15 @@ impl Store {
                                         .or_default() += 1;
                                 }
                             }
-                        }
-                        if !append.contains_key(&append_key) {
-                            let count = *append_counts.get(&append_key).ok_or(ItemError::Schema)?;
-                            append.insert(
-                                append_key.clone(),
-                                super::ordering::append_positions(
-                                    tx, key, &parent, &relation, count,
-                                )
-                                .await?
-                                .into(),
-                            );
+                            append =
+                                super::ordering::append_positions(tx, key, &append_counts).await?;
                         }
                         append
                             .get(&append_key)
-                            .and_then(VecDeque::front)
+                            .ok_or(ItemError::Schema)?
+                            .as_ref()
+                            .map_err(Clone::clone)?
+                            .front()
                             .cloned()
                             .ok_or(ItemError::Schema)?
                     } else {
@@ -472,7 +480,7 @@ impl Store {
                             &mut candidates,
                             &parent,
                             &relation,
-                            &public_id,
+                            &public_id.to_string(),
                             order,
                         )
                         .await?
@@ -483,7 +491,7 @@ impl Store {
                         child,
                         relation: relation.clone(),
                         types,
-                        name,
+                        name: crdt::edge_name(&relation, name)?,
                         properties,
                         id: public_id,
                         position,
@@ -495,7 +503,6 @@ impl Store {
                     // at its original mutation, after admitting and projecting earlier
                     // records: a prefix's Capacity error must still take precedence.
                     if matches!(order, ItemOrderTarget::End)
-                        && crdt::edge_name(&relation, name).is_ok()
                         && crdt::properties_json(properties, MAX_ITEM_PROPERTIES_BYTES).is_ok()
                     {
                         let mut names = BTreeSet::from([temp_id]);
@@ -548,41 +555,21 @@ impl Store {
                                 Err(ItemError::NotFound) => break,
                                 Err(error) => return Err(error),
                             };
-                            if crdt::edge_name(&next_relation, name).is_err()
-                                || crdt::properties_json(properties, MAX_ITEM_PROPERTIES_BYTES)
-                                    .is_err()
+                            let Ok(name) = crdt::edge_name(&next_relation, name) else {
+                                break;
+                            };
+                            if crdt::properties_json(properties, MAX_ITEM_PROPERTIES_BYTES).is_err()
                             {
                                 break;
                             }
                             let next_key = (next_parent.to_owned(), next_relation.clone());
-                            if !append.contains_key(&next_key) {
-                                let count =
-                                    *append_counts.get(&next_key).ok_or(ItemError::Schema)?;
-                                let positions = match super::ordering::append_positions(
-                                    tx,
-                                    key,
-                                    next_parent,
-                                    &next_relation,
-                                    count,
-                                )
-                                .await
-                                {
-                                    Ok(positions) => positions,
-                                    // Preserve a position error's command order; database
-                                    // failures still abort this transaction immediately.
-                                    Err(ItemError::Capacity | ItemError::InvalidMutation) => {
-                                        break;
-                                    }
-                                    Err(error) => return Err(error),
-                                };
-                                append.insert(next_key.clone(), positions.into());
-                            }
-                            let used = used.entry(next_key.clone()).or_default();
-                            let position = append
-                                .get(&next_key)
-                                .and_then(|positions| positions.get(*used))
-                                .cloned()
-                                .ok_or(ItemError::Schema)?;
+                            let Ok(positions) = append.get(&next_key).ok_or(ItemError::Schema)?
+                            else {
+                                break;
+                            };
+                            let used = used.entry(next_key).or_default();
+                            let position =
+                                positions.get(*used).cloned().ok_or(ItemError::Schema)?;
                             *used += 1;
                             records.push(Linking {
                                 temp_id,
@@ -592,7 +579,7 @@ impl Store {
                                 types: next_types,
                                 name,
                                 properties,
-                                id: uuid::Uuid::now_v7().to_string(),
+                                id: uuid::Uuid::now_v7(),
                                 position,
                             });
                         }
@@ -600,19 +587,31 @@ impl Store {
                     // Order repair may have changed an existing candidate. Drain
                     // its projection before the append's isolated encoding trial.
                     flush(tx, key, &mut row, &mut candidates, next, &mut proj_ctx).await?;
-                    let mut buckets = BTreeMap::<u8, Vec<&Linking<'_>>>::new();
-                    for record in &records {
+                    skip = records.len() - 1;
+                    let mut buckets = BTreeMap::<u8, Vec<Linking<'_>>>::new();
+                    for record in records {
+                        if matches!(order, ItemOrderTarget::End) {
+                            append
+                                .get_mut(&(record.parent.clone(), record.relation.clone()))
+                                .ok_or(ItemError::Schema)?
+                                .as_mut()
+                                .map_err(|e| e.clone())?
+                                .pop_front()
+                                .ok_or(ItemError::Schema)?;
+                        }
+                        created_edges.insert(record.temp_id.to_owned(), record.id.to_string());
                         buckets
                             .entry(entry_bucket(key, &record.parent))
                             .or_default()
                             .push(record);
                     }
                     for (bucket, group) in buckets {
-                        let mut pending = &group[..];
-                        while !pending.is_empty() {
+                        let mut pending = group.into_iter();
+                        while pending.len() > 0 {
                             let estimates: Vec<usize> = pending
+                                .as_slice()
                                 .iter()
-                                .map(|record| estimate_linking_bytes(record))
+                                .map(estimate_linking_bytes)
                                 .collect();
                             let (doc_id, accepted) = self
                                 .allocate_shard(
@@ -623,21 +622,18 @@ impl Store {
                                     Allocation::Entries(bucket),
                                     keep_committed,
                                     (&estimates, |root, count| {
-                                        for record in &pending[..count] {
-                                            let meta = crdt::create_entity(
-                                                root,
-                                                crdt::edge_id(&record.id)?,
-                                            )?;
+                                        for record in &pending.as_slice()[..count] {
+                                            let meta = crdt::create_entity(root, record.id)?;
                                             crdt::set_edge_header(
                                                 &meta,
                                                 crdt::node_id(&record.child)?,
-                                                crdt::node_id(&batch_id)?,
+                                                batch_uuid,
                                                 &record.relation,
                                                 &crdt::Placement {
                                                     parent_id: record.parent.clone(),
                                                     position: record.position.clone(),
                                                 },
-                                                &crdt::edge_name(&record.relation, record.name)?,
+                                                &record.name,
                                             )?;
                                             crdt::write_types(&meta, &record.types)?;
                                             crdt::initialize_properties(&meta, record.properties)?;
@@ -646,18 +642,31 @@ impl Store {
                                     }),
                                 )
                                 .await?;
-                            for record in &pending[..accepted] {
-                                if let Ok(uuid) = crdt::edge_id(&record.id) {
-                                    proj_ctx.note_local_created_edge(uuid);
-                                }
+                            let candidate = candidates.get_mut(&doc_id).ok_or(ItemError::Schema)?;
+                            for record in pending.by_ref().take(accepted) {
+                                candidate.new_edges.insert(
+                                    record.id,
+                                    crdt::EdgeProjection {
+                                        child: crdt::node_id(&record.child)?,
+                                        created_by: batch_uuid,
+                                        relation: record.relation,
+                                        placement: crdt::Placement {
+                                            parent_id: record.parent,
+                                            position: record.position,
+                                        },
+                                        name: record.name,
+                                        types: record.types,
+                                        properties: record.properties.clone(),
+                                        alive: true,
+                                    },
+                                );
                             }
-                            pending = &pending[accepted..];
-                            if !pending.is_empty() {
+                            if pending.len() > 0 {
                                 projection::project_one(
                                     tx,
                                     key,
                                     &mut row,
-                                    candidates.get_mut(&doc_id).ok_or(ItemError::Schema)?,
+                                    candidate,
                                     next,
                                     &mut proj_ctx,
                                 )
@@ -665,17 +674,6 @@ impl Store {
                             }
                         }
                     }
-                    let accepted = records.len();
-                    for record in records {
-                        if matches!(order, ItemOrderTarget::End) {
-                            append
-                                .get_mut(&(record.parent, record.relation))
-                                .and_then(VecDeque::pop_front)
-                                .ok_or(ItemError::Schema)?;
-                        }
-                        created_edges.insert(record.temp_id.to_owned(), record.id);
-                    }
-                    skip = accepted - 1;
                 }
                 ItemMutation::SetTitle { item: r, .. }
                 | ItemMutation::SetProperty { item: r, .. }
@@ -689,17 +687,15 @@ impl Store {
                     let (doc_id, kind) = proj_ctx
                         .require_local_item_meta(tx, key, &target_id)
                         .await?;
-                    self.load_shard_with(
-                        tx,
-                        key,
-                        peer,
-                        &mut candidates,
-                        &doc_id,
-                        keep_committed,
-                    )
-                    .await?;
-                    let meta =
-                        crdt::entity(&candidates[&doc_id].root(), crdt::node_id(&target_id)?)?;
+                    self.load_shard_with(tx, key, peer, &mut candidates, &doc_id, keep_committed)
+                        .await?;
+                    let meta = crdt::entity(
+                        &candidates
+                            .get_mut(&doc_id)
+                            .ok_or(ItemError::Schema)?
+                            .watched_root(),
+                        crdt::node_id(&target_id)?,
+                    )?;
                     match mutation {
                         ItemMutation::SetTitle { title, .. } => {
                             crdt::validate_text(title, MAX_ITEM_TITLE_BYTES)?;
@@ -776,8 +772,13 @@ impl Store {
                         keep_committed,
                     )
                     .await?;
-                    let meta =
-                        crdt::entity(&candidates[&old.doc_id].root(), crdt::edge_id(edge_id)?)?;
+                    let meta = crdt::entity(
+                        &candidates
+                            .get_mut(&old.doc_id)
+                            .ok_or(ItemError::Schema)?
+                            .watched_root(),
+                        crdt::edge_id(edge_id)?,
+                    )?;
                     match mutation {
                         ItemMutation::SetEdgeName { name, .. } => {
                             crdt::rename(&meta, &crdt::edge_name(&relation, name)?)?;

@@ -456,6 +456,42 @@ pub(super) struct EdgeHeader {
     pub initial_name: String,
 }
 
+// Values shared by local append projection and validated CRDT readback.
+pub(super) struct EdgeProjection {
+    pub child: uuid::Uuid,
+    pub created_by: uuid::Uuid,
+    pub relation: String,
+    pub placement: Placement,
+    pub name: String,
+    pub types: Vec<String>,
+    pub properties: ItemProperties,
+    pub alive: bool,
+}
+
+impl EdgeProjection {
+    pub fn read(meta: &LoroMap) -> ItemResult<Self> {
+        let types = entity_types(meta, &[HEADER, NAME, PLACEMENT, DELETES])?;
+        let header = edge_header(meta)?;
+        let placement = placement(meta, header.initial_placement)?;
+        let name = current_name(meta, header.initial_name)?;
+        if identifier(&header.relation)? != header.relation
+            || edge_name(&header.relation, &name)? != name
+        {
+            return Err(ItemError::InvalidBatch);
+        }
+        Ok(Self {
+            child: header.child,
+            created_by: header.created_by,
+            relation: header.relation,
+            placement,
+            name,
+            types,
+            properties: read_properties(meta)?,
+            alive: alive(meta)?,
+        })
+    }
+}
+
 pub(super) fn set_edge_header(
     meta: &LoroMap,
     child: uuid::Uuid,

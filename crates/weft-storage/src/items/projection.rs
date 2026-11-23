@@ -104,8 +104,6 @@ pub(super) struct ProjectionContext {
     known_present_items: HashSet<uuid::Uuid>,
     local_item_alive: HashMap<uuid::Uuid, Option<bool>>,
     local_item_meta: HashMap<uuid::Uuid, Option<(String, String)>>,
-    local_unprojected_items: HashSet<uuid::Uuid>,
-    local_unprojected_edges: HashSet<uuid::Uuid>,
     next_item_local_id: Option<i64>,
     next_edge_local_id: Option<i64>,
 }
@@ -119,8 +117,6 @@ impl ProjectionContext {
             known_present_items: HashSet::new(),
             local_item_alive: HashMap::new(),
             local_item_meta: HashMap::new(),
-            local_unprojected_items: HashSet::new(),
-            local_unprojected_edges: HashSet::new(),
             next_item_local_id: None,
             next_edge_local_id: None,
         })
@@ -152,19 +148,9 @@ impl ProjectionContext {
         Ok(space_id)
     }
 
-    pub(super) fn note_local_created_item(&mut self, id: uuid::Uuid) {
-        self.local_unprojected_items.insert(id);
-        self.known_present_items.insert(id);
-        self.local_item_alive.insert(id, Some(true));
-    }
-
     pub(super) fn note_local_item_alive(&mut self, id: uuid::Uuid, alive: bool) {
         self.known_present_items.insert(id);
         self.local_item_alive.insert(id, Some(alive));
-    }
-
-    pub(super) fn note_local_created_edge(&mut self, id: uuid::Uuid) {
-        self.local_unprojected_edges.insert(id);
     }
 
     pub(super) async fn prefetch_local_endpoints(
@@ -740,9 +726,10 @@ pub(super) async fn project_one(
     next: i64,
     ctx: &mut ProjectionContext,
 ) -> ItemResult<()> {
+    let _timer = Timer::start(Phase::Projection);
     candidate.doc.try_commit().map_err(crdt::loro_error)?;
     candidate.validate_header()?;
-    let dirty = candidate.watch.take()?;
+    let dirty = candidate.take_dirty()?;
     if dirty.is_empty() {
         return Ok(());
     }
@@ -783,6 +770,7 @@ pub(super) async fn project_candidates(
     next: i64,
     ctx: &mut ProjectionContext,
 ) -> ItemResult<()> {
+    let _timer = Timer::start(Phase::Projection);
     {
         let mut items: Vec<(&mut Candidate, BTreeMap<uuid::Uuid, crdt::EntityDiff>)> = Vec::new();
         for candidate in candidates
@@ -791,7 +779,7 @@ pub(super) async fn project_candidates(
         {
             candidate.doc.try_commit().map_err(crdt::loro_error)?;
             candidate.validate_header()?;
-            let dirty = candidate.watch.take()?;
+            let dirty = candidate.take_dirty()?;
             if !dirty.is_empty() {
                 items.push((candidate, dirty));
             }
@@ -808,7 +796,7 @@ pub(super) async fn project_candidates(
         {
             candidate.doc.try_commit().map_err(crdt::loro_error)?;
             candidate.validate_header()?;
-            let dirty = candidate.watch.take()?;
+            let dirty = candidate.take_dirty()?;
             if !dirty.is_empty() {
                 entries.push((candidate, dirty));
             }
@@ -833,9 +821,9 @@ async fn project_items_batch(
         super::graph_index::Batch::new_with_retainers(tx, key, next, ctx.has_retainers).await?;
     let mut to_load = Vec::new();
     let mut seen_load = HashSet::new();
-    for (_, dirty) in batch_candidates.iter() {
+    for (candidate, dirty) in batch_candidates.iter() {
         for &id in dirty.keys() {
-            if !ctx.local_unprojected_items.contains(&id) && seen_load.insert(id) {
+            if !candidate.new_items.contains_key(&id) && seen_load.insert(id) {
                 to_load.push(id);
             }
         }
@@ -849,16 +837,18 @@ async fn project_items_batch(
         let owner = super::cache::writer(candidate.owner, &candidate.id);
         for (&id, diff) in dirty.iter() {
             let _timer = Timer::start(Phase::OwnerProjection);
-            let meta = crdt::entity(&root, id)?;
-            let (value, batch) = crdt::read_item(&meta, id)?;
-            let created_by = batch.to_string();
             let pk_bytes = *id.as_bytes();
-            let was_local_new = ctx.local_unprojected_items.remove(&id);
-            let old = if was_local_new {
-                None
-            } else {
-                existing.remove(&pk_bytes)
-            };
+            let (value, batch, registration, meta) =
+                if let Some((value, batch, raw)) = candidate.new_items.remove(&id) {
+                    (value, batch, raw, None)
+                } else {
+                    let meta = crdt::entity(&root, id)?;
+                    let (value, batch) = crdt::read_item(&meta, id)?;
+                    let raw = crdt::scalar_string(&meta, crdt::SCHEMA_REGISTRATION)?;
+                    (value, batch, raw, Some(meta))
+                };
+            let created_by = batch.to_string();
+            let old = existing.remove(&pk_bytes);
             if let Some(old) = &old
                 && (old.doc_id != candidate.id
                     || old.created_by != created_by
@@ -867,7 +857,9 @@ async fn project_items_batch(
             {
                 return Err(ItemError::Conflict);
             }
-            crdt::verify_entity_owner(&root, id, &meta, owner)?;
+            if let Some(meta) = meta {
+                crdt::verify_entity_owner(&root, id, &meta, owner)?;
+            }
             if old.is_none() {
                 if !seen_new.insert(pk_bytes) {
                     return Err(ItemError::Conflict);
@@ -883,7 +875,7 @@ async fn project_items_batch(
             super::graph_schema::project_item(
                 tx,
                 key,
-                &meta,
+                registration,
                 &value,
                 old.as_ref(),
                 &mut candidate.changes,
@@ -1016,7 +1008,11 @@ async fn project_entries_batch(
     for (candidate, dirty) in batch_candidates.iter() {
         let root = candidate.root();
         for &id in dirty.keys() {
-            if !ctx.local_unprojected_edges.contains(&id) && seen_load.insert(id) {
+            if candidate.new_edges.contains_key(&id) {
+                // Local mutations already required both endpoints in this transaction.
+                continue;
+            }
+            if seen_load.insert(id) {
                 to_load.push(id);
             }
             // Best-effort read-only prefetch of endpoints across the entire batch so
@@ -1046,37 +1042,31 @@ async fn project_entries_batch(
         for (&id, diff) in dirty.iter() {
             let _timer = Timer::start(Phase::OwnerProjection);
             let public_id = id.to_string();
-            let meta = crdt::entity(&root, id)?;
-            let types = crdt::entity_types(
-                &meta,
-                &[crdt::HEADER, crdt::NAME, crdt::PLACEMENT, crdt::DELETES],
-            )?;
-            let header = crdt::edge_header(&meta)?;
-            let created_by = header.created_by.to_string();
-            let child_uuid = header.child;
-            let placement = crdt::placement(&meta, header.initial_placement)?;
-            let alive = crdt::alive(&meta)?;
-            let relation = header.relation;
-            if crdt::identifier(&relation)? != relation {
-                return Err(ItemError::InvalidBatch);
-            }
-            let name = crdt::current_name(&meta, header.initial_name)?;
-            if crdt::edge_name(&relation, &name)? != name {
-                return Err(ItemError::InvalidBatch);
-            }
-            let property_values = crdt::read_properties(&meta)?;
+            let pk_bytes = *id.as_bytes();
+            let (value, meta) = if let Some(value) = candidate.new_edges.remove(&id) {
+                (value, None)
+            } else {
+                let meta = crdt::entity(&root, id)?;
+                let value = crdt::EdgeProjection::read(&meta)?;
+                (value, Some(meta))
+            };
+            let crdt::EdgeProjection {
+                child: child_uuid,
+                created_by,
+                relation,
+                placement,
+                name,
+                types,
+                properties: property_values,
+                alive,
+            } = value;
+            let created_by = created_by.to_string();
             let properties_json = crdt::properties_json(&property_values, MAX_ITEM_SHARD_BYTES)?;
             let relation_id = indexes.name_id(&relation).await?;
-            let pk_bytes = *id.as_bytes();
             let child_id_bytes = *child_uuid.as_bytes();
             let parent_uuid = crdt::node_id(&placement.parent_id)?;
             let parent_id_bytes = *parent_uuid.as_bytes();
-            let was_local_new = ctx.local_unprojected_edges.remove(&id);
-            let old = if was_local_new {
-                None
-            } else {
-                existing.remove(&pk_bytes)
-            };
+            let old = existing.remove(&pk_bytes);
             if let Some(old) = &old
                 && (old.doc_id != candidate.id
                     || old.created_by != created_by
@@ -1085,7 +1075,9 @@ async fn project_entries_batch(
             {
                 return Err(ItemError::Conflict);
             }
-            crdt::verify_entity_owner(&root, id, &meta, owner)?;
+            if let Some(meta) = meta {
+                crdt::verify_entity_owner(&root, id, &meta, owner)?;
+            }
             if old.is_none() {
                 if !seen_new.insert(pk_bytes) {
                     return Err(ItemError::Conflict);
@@ -1215,7 +1207,7 @@ async fn project_inner(
 ) -> ItemResult<()> {
     candidate.doc.try_commit().map_err(crdt::loro_error)?;
     candidate.validate_header()?;
-    let dirty = candidate.watch.take()?;
+    let dirty = candidate.take_dirty()?;
     if dirty.is_empty() {
         return Ok(());
     }
@@ -1268,7 +1260,7 @@ async fn project_inner(
                 super::graph_schema::project_item(
                     tx,
                     key,
-                    &meta,
+                    crdt::scalar_string(&meta, crdt::SCHEMA_REGISTRATION)?,
                     &value,
                     old.as_ref(),
                     &mut candidate.changes,
