@@ -12,7 +12,10 @@ use sea_orm::{
     ConnectionTrait, DatabaseTransaction, DbBackend,
     sea_query::{Alias, ColumnDef, Cond, Expr, ExprTrait, Func, Index, Query, Table},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 pub(super) mod auxiliary;
 
@@ -46,6 +49,29 @@ const BINARY_PROPERTY_COLUMNS: [&str; 4] = ["entry_id", "value_key", "value_hash
 const VALUE_PREFIX_BYTES: usize = 64;
 // At most 10,240 parameters per statement, within SQLite and PostgreSQL limits.
 const INSERT_ROWS: usize = 1024;
+const SORT_BUFFER_ROWS: usize = INSERT_ROWS * 8;
+
+struct TypeRow {
+    owner_kind: i64,
+    owner_key: i64,
+    type_id: i64,
+}
+
+struct PropertyRow {
+    owner_kind: i64,
+    owner_key: i64,
+    entry_id: [u8; 32],
+    path_id: i64,
+    value_kind: &'static str,
+    value_hash: [u8; 32],
+    value_data: Vec<u8>,
+}
+
+impl PropertyRow {
+    fn value_prefix(&self) -> &[u8] {
+        &self.value_data[..self.value_data.len().min(VALUE_PREFIX_BYTES)]
+    }
+}
 
 pub(super) async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
     auxiliary::create_schema(tx).await?;
@@ -88,6 +114,9 @@ pub(super) async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
             primary.col(Alias::new(*column));
         }
         create.primary_key(&mut primary);
+        if table == "weft_item_type" && tx.get_database_backend() == DbBackend::Sqlite {
+            create.extra("WITHOUT ROWID");
+        }
         db!(tx.execute(&create))?;
     }
     create_type_property_indexes(tx).await
@@ -151,11 +180,11 @@ pub(super) fn encode_indexed_values(
     }
     let mut encoded = Vec::with_capacity(rows.len());
     for (path, kind, value) in rows {
-        let entry = serde_json::to_vec(&(&path, &kind, &value)).map_err(|_| ItemError::Schema)?;
+        let entry_id = entry_id_hash(&path, kind, &value)?.to_vec();
         encoded.push(EncodedPropertyRow {
             path,
-            entry_id: value_hash_bytes(&entry),
-            value_kind: kind,
+            entry_id,
+            value_kind: kind.to_owned(),
             value_key: key_prefix(&value).to_vec(),
             value_hash: value_hash(&value),
             value_data: value.into_bytes(),
@@ -247,8 +276,8 @@ pub(super) struct Batch<'a> {
     space_id: i64,
     has_retainers: bool,
     dictionary: physical_keys::Dictionary<'a>,
-    types: Vec<[Expr; TYPE_COLUMNS.len()]>,
-    properties: Vec<[Expr; PROPERTY_COLUMNS.len()]>,
+    types: Vec<TypeRow>,
+    properties: Vec<PropertyRow>,
     indexed: BTreeSet<String>,
     auxiliary: auxiliary::Batch,
 }
@@ -297,18 +326,38 @@ impl<'a> Batch<'a> {
         has_retainers: bool,
     ) -> ItemResult<Self> {
         let space_id = physical_keys::ensure_space(tx, key).await?;
-        Ok(Self {
+        Ok(Self::with_policy_retainers_cached(
+            tx,
+            key,
+            space_id,
+            next,
+            indexed,
+            has_retainers,
+            physical_keys::DictionaryCache::default(),
+        ))
+    }
+
+    pub(super) fn with_policy_retainers_cached(
+        tx: &'a DatabaseTransaction,
+        key: &'a ItemSpaceKey,
+        space_id: i64,
+        next: i64,
+        indexed: BTreeSet<String>,
+        has_retainers: bool,
+        dict_cache: physical_keys::DictionaryCache,
+    ) -> Self {
+        Self {
             space_id,
             has_retainers,
-            dictionary: physical_keys::Dictionary::new(tx, space_id),
+            dictionary: physical_keys::Dictionary::with_cache(tx, space_id, dict_cache),
             tx,
             key,
             next,
             types: Vec::new(),
             properties: Vec::new(),
             indexed,
-            auxiliary: auxiliary::Batch::new(next),
-        })
+            auxiliary: auxiliary::Batch::new(space_id, next),
+        }
     }
 
     pub(super) async fn name_id(&mut self, name: &str) -> ItemResult<i64> {
@@ -340,24 +389,18 @@ impl<'a> Batch<'a> {
             }
         }
         self.auxiliary
-            .project_dependencies(
-                self.tx,
-                self.space_id,
-                &mut self.dictionary,
-                owner,
-                properties,
-            )
+            .project_dependencies(self.tx, &mut self.dictionary, owner, properties)
             .await?;
+        let owner_kind = owner.kind().as_i64();
+        let owner_key = owner.key();
         for name in types {
             let type_id = self.name_id(name).await?;
-            self.types.push([
-                self.space_id.into(),
-                owner.kind().as_i64().into(),
-                owner.key().into(),
-                type_id.into(),
-                self.next.into(),
-            ]);
-            if self.types.len() == INSERT_ROWS {
+            self.types.push(TypeRow {
+                owner_kind,
+                owner_key,
+                type_id,
+            });
+            if self.types.len() >= SORT_BUFFER_ROWS {
                 self.flush_types().await?;
             }
         }
@@ -433,14 +476,12 @@ impl<'a> Batch<'a> {
             }
             for name in new_set.difference(&old_set) {
                 let type_id = self.name_id(name).await?;
-                self.types.push([
-                    self.space_id.into(),
-                    owner.kind().as_i64().into(),
-                    owner.key().into(),
-                    type_id.into(),
-                    self.next.into(),
-                ]);
-                if self.types.len() == INSERT_ROWS {
+                self.types.push(TypeRow {
+                    owner_kind: owner.kind().as_i64(),
+                    owner_key: owner.key(),
+                    type_id,
+                });
+                if self.types.len() >= SORT_BUFFER_ROWS {
                     self.flush_types().await?;
                 }
             }
@@ -453,11 +494,11 @@ impl<'a> Batch<'a> {
         let mut removed_presence = Vec::new();
         let mut added_presence = Vec::new();
         let mut removed_refs: Vec<(i64, Vec<Vec<u8>>)> = Vec::new();
-        let mut added_refs: Vec<(i64, Vec<u8>)> = Vec::new();
+        let mut added_refs: Vec<(i64, [u8; 16])> = Vec::new();
         let mut removed_time_paths = Vec::new();
-        let mut added_times: Vec<(i64, i64)> = Vec::new();
+        let mut added_times = Vec::new();
         let mut removed_entry_ids: Vec<Vec<u8>> = Vec::new();
-        let mut added_prop_rows: Vec<(String, String, String)> = Vec::new();
+        let mut added_prop_rows: Vec<(i64, String, &'static str, String)> = Vec::new();
 
         for prop_name in &diff.properties {
             let old_val = old_properties.get(prop_name);
@@ -482,7 +523,7 @@ impl<'a> Batch<'a> {
                     removed_refs.push((prop_id, del_targets));
                 }
                 for target in new_refs.difference(&old_refs) {
-                    added_refs.push((prop_id, physical_keys::uuid_bytes(target)?));
+                    added_refs.push((prop_id, *crdt::node_id(target)?.as_bytes()));
                 }
             }
             if self.indexed.contains(prop_name) {
@@ -507,26 +548,27 @@ impl<'a> Batch<'a> {
                     )?;
                 }
                 for (path, old_t) in &old_times {
-                    if new_times.get(path) != Some(old_t) {
-                        let segments: Vec<String> =
-                            serde_json::from_str(path).map_err(|_| ItemError::Schema)?;
-                        removed_time_paths.push(self.dictionary.path_id(&segments).await?);
+                    let new_t = new_times.get(path);
+                    if new_t.is_none() || (self.has_retainers && new_t != Some(old_t)) {
+                        removed_time_paths
+                            .push(self.dictionary.path_id_encoded(path, prop_name).await?);
                     }
                 }
                 for (path, new_t) in &new_times {
                     if old_times.get(path) != Some(new_t) {
-                        let segments: Vec<String> =
-                            serde_json::from_str(path).map_err(|_| ItemError::Schema)?;
-                        added_times.push((self.dictionary.path_id(&segments).await?, *new_t));
+                        added_times.push((
+                            self.dictionary.path_id_encoded(path, prop_name).await?,
+                            *new_t,
+                            !self.has_retainers && old_times.contains_key(path),
+                        ));
                     }
                 }
                 for (path, kind, value) in old_rows.difference(&new_rows) {
-                    let entry =
-                        serde_json::to_vec(&(path, kind, value)).map_err(|_| ItemError::Schema)?;
-                    removed_entry_ids.push(value_hash_bytes(&entry));
+                    removed_entry_ids.push(entry_id_hash(path, kind, value)?.to_vec());
                 }
-                for row in new_rows.difference(&old_rows) {
-                    added_prop_rows.push(row.clone());
+                for (path, kind, value) in new_rows.difference(&old_rows) {
+                    let path_id = self.dictionary.path_id_encoded(path, prop_name).await?;
+                    added_prop_rows.push((path_id, path.clone(), *kind, value.clone()));
                 }
             }
         }
@@ -541,7 +583,7 @@ impl<'a> Batch<'a> {
         }
         for prop_id in added_presence {
             self.auxiliary
-                .push_presence(self.tx, self.space_id, owner, prop_id)
+                .push_presence(self.tx, owner, prop_id)
                 .await?;
         }
         for (prop_id, targets) in removed_refs {
@@ -560,7 +602,7 @@ impl<'a> Batch<'a> {
         }
         for (prop_id, target_id) in added_refs {
             self.auxiliary
-                .push_reference(self.tx, self.space_id, owner, prop_id, target_id)
+                .push_reference(self.tx, owner, prop_id, target_id)
                 .await?;
         }
         for chunk in removed_time_paths.chunks(INSERT_ROWS) {
@@ -571,9 +613,9 @@ impl<'a> Batch<'a> {
             )
             .await?;
         }
-        for (path_id, time_key) in added_times {
+        for (path_id, time_key, replace_existing) in added_times {
             self.auxiliary
-                .push_time(self.tx, self.space_id, owner, path_id, time_key)
+                .push_time(self.tx, owner, path_id, time_key, replace_existing)
                 .await?;
         }
         for chunk in removed_entry_ids.chunks(INSERT_ROWS) {
@@ -584,25 +626,21 @@ impl<'a> Batch<'a> {
             )
             .await?;
         }
-        for (path, kind, value) in added_prop_rows {
-            let entry =
-                serde_json::to_vec(&(&path, &kind, &value)).map_err(|_| ItemError::Schema)?;
-            let segments: Vec<String> =
-                serde_json::from_str(&path).map_err(|_| ItemError::Schema)?;
-            let path_id = self.dictionary.path_id(&segments).await?;
-            self.properties.push([
-                self.space_id.into(),
-                owner.kind().as_i64().into(),
-                owner.key().into(),
-                value_hash_bytes(&entry).into(),
-                path_id.into(),
-                kind.into(),
-                key_prefix(&value).into(),
-                value_hash(&value).into(),
-                value.into_bytes().into(),
-                self.next.into(),
-            ]);
-            if self.properties.len() == INSERT_ROWS {
+        let owner_kind = owner.kind().as_i64();
+        let owner_key = owner.key();
+        for (path_id, path, kind, value) in added_prop_rows {
+            let entry_id = entry_id_hash(&path, kind, &value)?;
+            let value_hash = *blake3::hash(value.as_bytes()).as_bytes();
+            self.properties.push(PropertyRow {
+                owner_kind,
+                owner_key,
+                entry_id,
+                path_id,
+                value_kind: kind,
+                value_hash,
+                value_data: value.into_bytes(),
+            });
+            if self.properties.len() >= SORT_BUFFER_ROWS {
                 self.flush_properties().await?;
             }
         }
@@ -625,36 +663,61 @@ impl<'a> Batch<'a> {
                 self.delete_owner(table, owner).await?;
             }
         }
-        let mut rows = BTreeSet::new();
-        let mut times = BTreeMap::new();
+        let owner_kind = owner.kind().as_i64();
+        let owner_key = owner.key();
         for (name, value) in properties {
-            if self.indexed.contains(name) {
-                collect(&mut vec![name.clone()], value, &mut rows, &mut times)?;
+            if !self.indexed.contains(name) {
+                continue;
             }
-        }
-        self.auxiliary
-            .project_times(self.tx, self.space_id, &mut self.dictionary, owner, &times)
-            .await?;
-        for (path, kind, value) in rows {
-            let entry =
-                serde_json::to_vec(&(&path, &kind, &value)).map_err(|_| ItemError::Schema)?;
-            let segments: Vec<String> =
-                serde_json::from_str(&path).map_err(|_| ItemError::Schema)?;
-            let path_id = self.dictionary.path_id(&segments).await?;
-            self.properties.push([
-                self.space_id.into(),
-                owner.kind().as_i64().into(),
-                owner.key().into(),
-                value_hash_bytes(&entry).into(),
-                path_id.into(),
-                kind.into(),
-                key_prefix(&value).into(),
-                value_hash(&value).into(),
-                value.into_bytes().into(),
-                self.next.into(),
-            ]);
-            if self.properties.len() == INSERT_ROWS {
-                self.flush_properties().await?;
+            match value {
+                serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
+                    let mut rows = BTreeSet::new();
+                    let mut times = BTreeMap::new();
+                    collect(&mut vec![name.clone()], value, &mut rows, &mut times)?;
+                    self.auxiliary
+                        .project_times(self.tx, &mut self.dictionary, owner, name, &times)
+                        .await?;
+                    for (path, kind, encoded) in rows {
+                        let path_id = self.dictionary.path_id_encoded(&path, name).await?;
+                        let entry_id = entry_id_hash(&path, kind, &encoded)?;
+                        let value_hash = *blake3::hash(encoded.as_bytes()).as_bytes();
+                        self.properties.push(PropertyRow {
+                            owner_kind,
+                            owner_key,
+                            entry_id,
+                            path_id,
+                            value_kind: kind,
+                            value_hash,
+                            value_data: encoded.into_bytes(),
+                        });
+                        if self.properties.len() >= SORT_BUFFER_ROWS {
+                            self.flush_properties().await?;
+                        }
+                    }
+                }
+                _ => {
+                    let (kind, encoded) = scalar_key_json(value)?;
+                    let (path_id, path_encoded) = self.dictionary.single_segment_path(name).await?;
+                    if let Some(timestamp) = value.as_i64() {
+                        self.auxiliary
+                            .push_time(self.tx, owner, path_id, timestamp, false)
+                            .await?;
+                    }
+                    let entry_id = entry_id_hash(&path_encoded, kind, &encoded)?;
+                    let value_hash = *blake3::hash(encoded.as_bytes()).as_bytes();
+                    self.properties.push(PropertyRow {
+                        owner_kind,
+                        owner_key,
+                        entry_id,
+                        path_id,
+                        value_kind: kind,
+                        value_hash,
+                        value_data: encoded.into_owned().into_bytes(),
+                    });
+                    if self.properties.len() >= SORT_BUFFER_ROWS {
+                        self.flush_properties().await?;
+                    }
+                }
             }
         }
         Ok(())
@@ -664,14 +727,31 @@ impl<'a> Batch<'a> {
         if self.types.is_empty() {
             return Ok(());
         }
-        let mut insert = Query::insert();
-        insert
-            .into_table(Alias::new("weft_item_type"))
-            .columns(TYPE_COLUMNS.map(Alias::new));
-        for values in self.types.drain(..) {
-            insert.values(values).map_err(|_| ItemError::Schema)?;
+        let mut rows = std::mem::take(&mut self.types);
+        rows.sort_unstable_by(|left, right| {
+            left.type_id
+                .cmp(&right.type_id)
+                .then_with(|| left.owner_kind.cmp(&right.owner_kind))
+                .then_with(|| left.owner_key.cmp(&right.owner_key))
+        });
+        for chunk in rows.chunks(INSERT_ROWS) {
+            let mut insert = Query::insert();
+            insert
+                .into_table(Alias::new("weft_item_type"))
+                .columns(TYPE_COLUMNS.map(Alias::new));
+            for row in chunk {
+                insert
+                    .values([
+                        self.space_id.into(),
+                        row.owner_kind.into(),
+                        row.owner_key.into(),
+                        row.type_id.into(),
+                        self.next.into(),
+                    ])
+                    .map_err(|_| ItemError::Schema)?;
+            }
+            timed!(IndexTypeInsert, db!(self.tx.execute(&insert)))?;
         }
-        timed!(IndexTypeInsert, db!(self.tx.execute(&insert)))?;
         Ok(())
     }
 
@@ -679,14 +759,44 @@ impl<'a> Batch<'a> {
         if self.properties.is_empty() {
             return Ok(());
         }
-        let mut insert = Query::insert();
-        insert
-            .into_table(Alias::new("weft_item_property"))
-            .columns(PROPERTY_COLUMNS.map(Alias::new));
-        for values in self.properties.drain(..) {
-            insert.values(values).map_err(|_| ItemError::Schema)?;
+        let mut rows = std::mem::take(&mut self.properties);
+        rows.sort_unstable_by(|left, right| {
+            left.path_id
+                .cmp(&right.path_id)
+                .then_with(|| left.value_kind.cmp(right.value_kind))
+                .then_with(|| left.value_prefix().cmp(right.value_prefix()))
+                .then_with(|| left.owner_kind.cmp(&right.owner_kind))
+                .then_with(|| left.owner_key.cmp(&right.owner_key))
+        });
+        let mut iter = rows.into_iter();
+        loop {
+            let mut chunk = iter.by_ref().take(INSERT_ROWS).peekable();
+            if chunk.peek().is_none() {
+                break;
+            }
+            let mut insert = Query::insert();
+            insert
+                .into_table(Alias::new("weft_item_property"))
+                .columns(PROPERTY_COLUMNS.map(Alias::new));
+            for row in chunk {
+                let value_key = row.value_prefix().to_vec();
+                insert
+                    .values([
+                        self.space_id.into(),
+                        row.owner_kind.into(),
+                        row.owner_key.into(),
+                        row.entry_id.to_vec().into(),
+                        row.path_id.into(),
+                        row.value_kind.into(),
+                        value_key.into(),
+                        row.value_hash.to_vec().into(),
+                        row.value_data.into(),
+                        self.next.into(),
+                    ])
+                    .map_err(|_| ItemError::Schema)?;
+            }
+            timed!(IndexPropertyInsert, db!(self.tx.execute(&insert)))?;
         }
-        timed!(IndexPropertyInsert, db!(self.tx.execute(&insert)))?;
         Ok(())
     }
 
@@ -694,6 +804,15 @@ impl<'a> Batch<'a> {
         self.flush_types().await?;
         self.flush_properties().await?;
         self.auxiliary.flush(self.tx).await
+    }
+
+    pub(super) async fn flush_returning_cache(
+        mut self,
+    ) -> ItemResult<physical_keys::DictionaryCache> {
+        self.flush_types().await?;
+        self.flush_properties().await?;
+        self.auxiliary.flush(self.tx).await?;
+        Ok(self.dictionary.into_cache())
     }
 }
 
@@ -705,6 +824,12 @@ fn value_hash_bytes(value: &[u8]) -> Vec<u8> {
     blake3::hash(value).as_bytes().to_vec()
 }
 
+fn entry_id_hash(path: &str, kind: &str, value: &str) -> ItemResult<[u8; 32]> {
+    let mut hasher = blake3::Hasher::new();
+    serde_json::to_writer(&mut hasher, &(path, kind, value)).map_err(|_| ItemError::Schema)?;
+    Ok(*hasher.finalize().as_bytes())
+}
+
 /// A bounded byte prefix narrows ranges without excluding ties. UTF-8 may split mid-character.
 pub(super) fn key_prefix(data: &str) -> &[u8] {
     &data.as_bytes()[..data.len().min(VALUE_PREFIX_BYTES)]
@@ -713,7 +838,7 @@ pub(super) fn key_prefix(data: &str) -> &[u8] {
 fn collect(
     path: &mut Vec<String>,
     value: &serde_json::Value,
-    rows: &mut BTreeSet<(String, String, String)>,
+    rows: &mut BTreeSet<(String, &'static str, String)>,
     times: &mut BTreeMap<String, i64>,
 ) -> ItemResult<()> {
     let (kind, key) = match value {
@@ -731,19 +856,7 @@ fn collect(
             }
             return Ok(());
         }
-        serde_json::Value::Null => scalar_key(&ItemScalar::Null)?,
-        serde_json::Value::Bool(value) => scalar_key(&ItemScalar::Bool(*value))?,
-        serde_json::Value::String(value) => ("string".to_owned(), value.clone()),
-        serde_json::Value::Number(value) => {
-            let scalar = if let Some(value) = value.as_i64() {
-                ItemScalar::Integer(value)
-            } else if let Some(value) = value.as_u64() {
-                ItemScalar::Unsigned(value)
-            } else {
-                ItemScalar::Float(value.as_f64().ok_or(ItemError::Schema)?)
-            };
-            scalar_key(&scalar)?
-        }
+        _ => scalar_key_json(value)?,
     };
     let path = serde_json::to_string(path).map_err(|_| ItemError::Schema)?;
     // Time is the earliest exact signed value at this path. Keep it native
@@ -754,10 +867,47 @@ fn collect(
             .and_modify(|old| *old = std::cmp::min(*old, value))
             .or_insert(value);
     }
-    rows.insert((path, kind, key));
+    rows.insert((path, kind, key.into_owned()));
     Ok(())
 }
 
+fn scalar_key_json(value: &serde_json::Value) -> ItemResult<(&'static str, Cow<'_, str>)> {
+    match value {
+        serde_json::Value::Null => Ok(("null", Cow::Borrowed(""))),
+        serde_json::Value::Bool(flag) => Ok(("bool", Cow::Borrowed(if *flag { "1" } else { "0" }))),
+        serde_json::Value::String(text) => Ok(("string", Cow::Borrowed(text.as_str()))),
+        serde_json::Value::Number(number) => {
+            if let Some(signed) = number.as_i64() {
+                Ok((
+                    "integer",
+                    Cow::Owned(format!("{:017x}", i128::from(signed) + (1_i128 << 63))),
+                ))
+            } else if let Some(unsigned) = number.as_u64() {
+                Ok((
+                    "integer",
+                    Cow::Owned(format!("{:017x}", i128::from(unsigned) + (1_i128 << 63))),
+                ))
+            } else {
+                let float = number.as_f64().ok_or(ItemError::Schema)?;
+                if !float.is_finite() {
+                    return Err(ItemError::InvalidPage);
+                }
+                let bits = if float == 0.0 {
+                    0.0_f64.to_bits()
+                } else {
+                    float.to_bits()
+                };
+                let ordered = if bits >> 63 == 0 {
+                    bits ^ (1_u64 << 63)
+                } else {
+                    !bits
+                };
+                Ok(("float", Cow::Owned(format!("{ordered:016x}"))))
+            }
+        }
+        _ => Err(ItemError::Schema),
+    }
+}
 /// Fixed-width integer/float keys preserve numeric order without a SQL numeric cast.
 /// Signed and unsigned integers share the range [-2^63, 2^64-1]; floats are separate.
 pub(super) fn scalar_key(value: &ItemScalar) -> ItemResult<(String, String)> {

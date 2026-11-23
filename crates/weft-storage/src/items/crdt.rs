@@ -350,7 +350,8 @@ pub(super) fn verify_entity_owner(
 // Every public Item and Edge uses a deterministic mergeable map keyed by its UUID.
 pub(super) fn create_entity(root: &LoroMap, id: uuid::Uuid) -> ItemResult<LoroMap> {
     let key = entity_key(id);
-    if root.get(&key).is_some() || root.get_last_editor(&key).is_some() {
+    // An attached map retains the last editor for both visible and deleted keys.
+    if root.get_last_editor(&key).is_some() {
         return Err(ItemError::Conflict);
     }
     root.ensure_mergeable_map(&key).map_err(loro_error)
@@ -613,8 +614,18 @@ pub(super) fn scalar_string(map: &LoroMap, key: &str) -> ItemResult<Option<Strin
         _ => Err(ItemError::Schema),
     }
 }
+#[cfg(test)]
 pub(super) fn initialize_properties(meta: &LoroMap, values: &ItemProperties) -> ItemResult<()> {
     super::properties::initialize(meta, values)
+}
+pub(super) fn validate_properties(values: &ItemProperties) -> ItemResult<()> {
+    super::properties::validate_map(values)
+}
+pub(super) fn initialize_validated_properties(
+    meta: &LoroMap,
+    values: &ItemProperties,
+) -> ItemResult<()> {
+    super::properties::initialize_validated(meta, values)
 }
 pub(super) fn read_properties(meta: &LoroMap) -> ItemResult<ItemProperties> {
     super::properties::read(meta)

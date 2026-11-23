@@ -204,104 +204,104 @@ pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
     create_standard_indexes(
         tx,
         &[
-        (
-            "weft_item_sequence",
-            "weft_item_operation",
-            &["app_id", "workspace_id", "sequence"],
-            true,
-        ),
-        (
-            "weft_item_change",
-            "weft_item_operation",
-            &["app_id", "workspace_id", "change_sequence"],
-            true,
-        ),
-        (
-            "weft_item_command",
-            "weft_item_operation",
-            &["app_id", "workspace_id", "command_id"],
-            true,
-        ),
-        (
-            "weft_item_writer",
-            "weft_item_operation",
-            &["app_id", "workspace_id", "writer", "counter"],
-            true,
-        ),
-        (
-            "weft_item_pending",
-            "weft_item_operation",
-            &["app_id", "workspace_id", "applied", "batch_id"],
-            false,
-        ),
-        (
-            "weft_item_allocate",
-            "weft_item_shard",
-            &[
-                "app_id",
-                "workspace_id",
-                "kind",
-                "allocation_owner",
-                "allocation_bucket",
-                "records",
-                "doc_id",
-            ],
-            false,
-        ),
-        (
-            "weft_item_fragment_doc",
-            "weft_item_fragment_chunk",
-            &["app_id", "workspace_id", "doc_id", "batch_id", "offset"],
-            false,
-        ),
-        (
-            "weft_item_local_hash_obligation",
-            "weft_item_local_file",
-            &["hash", "app_id", "workspace_id", "item_id"],
-            false,
-        ),
-        (
-            "weft_item_selected",
-            "weft_item_local_file",
-            &["selected", "app_id", "workspace_id"],
-            false,
-        ),
-        (
-            "weft_item_body_batch",
-            "weft_item_body_update",
-            &["app_id", "workspace_id", "item_id", "batch_id"],
-            true,
-        ),
-        (
-            "weft_item_body_command",
-            "weft_item_body_update",
-            &["app_id", "workspace_id", "item_id", "command_id"],
-            true,
-        ),
-        (
-            "weft_item_body_tail",
-            "weft_item_body_update",
-            &[
-                "app_id",
-                "workspace_id",
-                "item_id",
-                "checkpointed",
-                "sequence",
-            ],
-            false,
-        ),
-        (
-            "weft_item_body_selected",
-            "weft_item_body_state",
-            &["app_id", "workspace_id", "selected", "item_id"],
-            false,
-        ),
-        (
-            "weft_item_body_changes",
-            "weft_item_body_state",
-            &["app_id", "workspace_id", "change_position"],
-            false,
-        ),
+            (
+                "weft_item_sequence",
+                "weft_item_operation",
+                &["app_id", "workspace_id", "sequence"],
+                true,
+            ),
+            (
+                "weft_item_change",
+                "weft_item_operation",
+                &["app_id", "workspace_id", "change_sequence"],
+                true,
+            ),
+            (
+                "weft_item_command",
+                "weft_item_operation",
+                &["app_id", "workspace_id", "command_id"],
+                true,
+            ),
+            (
+                "weft_item_writer",
+                "weft_item_operation",
+                &["app_id", "workspace_id", "writer", "counter"],
+                true,
+            ),
+            (
+                "weft_item_pending",
+                "weft_item_operation",
+                &["app_id", "workspace_id", "applied", "batch_id"],
+                false,
+            ),
+            (
+                "weft_item_allocate",
+                "weft_item_shard",
+                &[
+                    "app_id",
+                    "workspace_id",
+                    "kind",
+                    "allocation_owner",
+                    "allocation_bucket",
+                    "records",
+                    "doc_id",
+                ],
+                false,
+            ),
+            (
+                "weft_item_fragment_doc",
+                "weft_item_fragment_chunk",
+                &["app_id", "workspace_id", "doc_id", "batch_id", "offset"],
+                false,
+            ),
+            (
+                "weft_item_local_hash_obligation",
+                "weft_item_local_file",
+                &["hash", "app_id", "workspace_id", "item_id"],
+                false,
+            ),
+            (
+                "weft_item_selected",
+                "weft_item_local_file",
+                &["selected", "app_id", "workspace_id"],
+                false,
+            ),
+            (
+                "weft_item_body_batch",
+                "weft_item_body_update",
+                &["app_id", "workspace_id", "item_id", "batch_id"],
+                true,
+            ),
+            (
+                "weft_item_body_command",
+                "weft_item_body_update",
+                &["app_id", "workspace_id", "item_id", "command_id"],
+                true,
+            ),
+            (
+                "weft_item_body_tail",
+                "weft_item_body_update",
+                &[
+                    "app_id",
+                    "workspace_id",
+                    "item_id",
+                    "checkpointed",
+                    "sequence",
+                ],
+                false,
+            ),
+            (
+                "weft_item_body_selected",
+                "weft_item_body_state",
+                &["app_id", "workspace_id", "selected", "item_id"],
+                false,
+            ),
+            (
+                "weft_item_body_changes",
+                "weft_item_body_state",
+                &["app_id", "workspace_id", "change_position"],
+                false,
+            ),
         ],
     )
     .await?;
@@ -371,6 +371,7 @@ fn query_accelerator_index(backend: DbBackend, table: &str, suffix: &str) -> sea
             backend,
             Expr::col(Alias::new("value_data")),
         ));
+        index.and_where(Expr::col(Alias::new("value_kind")).eq(Expr::Constant("string".into())));
     } else {
         index.col(Alias::new("value_key"));
     }
@@ -551,17 +552,19 @@ mod owner_layout_tests {
                 assert!(sql.contains(&format!("IF NOT EXISTS \"{name}\"")), "{sql}");
                 if name.ends_with("path_leaf") {
                     assert!(sql.contains(expression), "{sql}");
+                    assert!(sql.ends_with("WHERE \"value_kind\" = 'string'"), "{sql}");
                 } else {
                     assert!(
                         sql.contains("\"value_kind\", \"value_key\", \"owner_kind\""),
                         "{sql}"
                     );
+                    assert!(sql.ends_with("\"owner_kind\", \"owner_key\")"), "{sql}");
                 }
                 assert!(
                     sql.contains("\"space_id\", \"path_id\", \"value_kind\","),
                     "{sql}"
                 );
-                assert!(sql.ends_with("\"owner_kind\", \"owner_key\")"), "{sql}");
+                assert!(sql.contains("\"owner_kind\", \"owner_key\")"), "{sql}");
             }
         }
     }
@@ -631,7 +634,12 @@ mod owner_layout_tests {
             .await
             .unwrap()
             .into_iter()
-            .map(|r| (r.try_get("", "name").unwrap(), r.try_get("", "sql").unwrap()))
+            .map(|r| {
+                (
+                    r.try_get("", "name").unwrap(),
+                    r.try_get("", "sql").unwrap(),
+                )
+            })
             .collect();
         drop_rebuild_indexes(&tx).await.unwrap();
         let dropped: Vec<(String, String)> = tx
@@ -639,7 +647,12 @@ mod owner_layout_tests {
             .await
             .unwrap()
             .into_iter()
-            .map(|r| (r.try_get("", "name").unwrap(), r.try_get("", "sql").unwrap()))
+            .map(|r| {
+                (
+                    r.try_get("", "name").unwrap(),
+                    r.try_get("", "sql").unwrap(),
+                )
+            })
             .collect();
         assert_eq!(before.len() - dropped.len(), 18);
         recreate_rebuild_indexes(&tx).await.unwrap();
@@ -648,7 +661,12 @@ mod owner_layout_tests {
             .await
             .unwrap()
             .into_iter()
-            .map(|r| (r.try_get("", "name").unwrap(), r.try_get("", "sql").unwrap()))
+            .map(|r| {
+                (
+                    r.try_get("", "name").unwrap(),
+                    r.try_get("", "sql").unwrap(),
+                )
+            })
             .collect();
         assert_eq!(before, after);
         tx.rollback().await.unwrap();

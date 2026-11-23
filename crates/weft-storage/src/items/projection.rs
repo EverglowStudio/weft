@@ -104,6 +104,12 @@ pub(super) struct ProjectionContext {
     known_present_items: HashSet<uuid::Uuid>,
     local_item_alive: HashMap<uuid::Uuid, Option<bool>>,
     local_item_meta: HashMap<uuid::Uuid, Option<(String, String)>>,
+    known_endpoints: HashMap<uuid::Uuid, super::graph_schema::Endpoint>,
+    projected_items: BTreeMap<String, super::graph_schema::Owner>,
+    projected_edges: BTreeMap<String, super::graph_schema::Owner>,
+    dict_cache: physical_keys::DictionaryCache,
+    registry: Option<super::graph_schema::Registry>,
+    indexed_properties: Option<BTreeSet<String>>,
     next_item_local_id: Option<i64>,
     next_edge_local_id: Option<i64>,
 }
@@ -117,9 +123,117 @@ impl ProjectionContext {
             known_present_items: HashSet::new(),
             local_item_alive: HashMap::new(),
             local_item_meta: HashMap::new(),
+            known_endpoints: HashMap::new(),
+            projected_items: BTreeMap::new(),
+            projected_edges: BTreeMap::new(),
+            dict_cache: physical_keys::DictionaryCache::default(),
+            registry: None,
+            indexed_properties: None,
             next_item_local_id: None,
             next_edge_local_id: None,
         })
+    }
+
+    fn invalidate_registry(&mut self) {
+        self.registry = None;
+        self.indexed_properties = None;
+    }
+
+    async fn indexed_properties(
+        &mut self,
+        tx: &DatabaseTransaction,
+        key: &ItemSpaceKey,
+    ) -> ItemResult<BTreeSet<String>> {
+        if let Some(indexed) = &self.indexed_properties {
+            return Ok(indexed.clone());
+        }
+        let reg = super::graph_schema::load_registry(tx, key).await?;
+        let indexed = super::graph_schema::indexed_properties(&reg);
+        self.registry = Some(reg);
+        self.indexed_properties = Some(indexed.clone());
+        Ok(indexed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_projected_item(
+        &mut self,
+        uuid: uuid::Uuid,
+        id: String,
+        key: OwnerKey,
+        alive: bool,
+        types: Vec<String>,
+        properties: ItemProperties,
+        was_new: bool,
+    ) {
+        self.known_endpoints.insert(
+            uuid,
+            super::graph_schema::Endpoint {
+                alive,
+                types: types.clone(),
+            },
+        );
+        let is_new = self
+            .projected_items
+            .get(&id)
+            .map_or(was_new, |prev| prev.is_new);
+        self.projected_items.insert(
+            id.clone(),
+            super::graph_schema::Owner {
+                id,
+                key,
+                alive,
+                types,
+                properties,
+                relation: None,
+                is_new,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_projected_edge(
+        &mut self,
+        id: String,
+        key: OwnerKey,
+        alive: bool,
+        types: Vec<String>,
+        properties: ItemProperties,
+        relation: String,
+        source: String,
+        target: String,
+        was_new: bool,
+    ) {
+        let is_new = self
+            .projected_edges
+            .get(&id)
+            .map_or(was_new, |prev| prev.is_new);
+        self.projected_edges.insert(
+            id.clone(),
+            super::graph_schema::Owner {
+                id,
+                key,
+                alive,
+                types,
+                properties,
+                relation: Some(super::graph_schema::Relation {
+                    name: relation,
+                    source,
+                    target,
+                }),
+                is_new,
+            },
+        );
+    }
+
+    pub(super) fn reconcile_input(&mut self) -> super::graph_schema::ReconcileInput<'_> {
+        super::graph_schema::ReconcileInput {
+            space_id: self.space_id,
+            registry: self.registry.as_ref(),
+            projected_items: &self.projected_items,
+            projected_edges: &self.projected_edges,
+            known_endpoints: &self.known_endpoints,
+            dict_cache: &mut self.dict_cache,
+        }
     }
 
     async fn ensure_space(
@@ -189,13 +303,18 @@ impl ProjectionContext {
                     .select_only()
                     .column(item::Column::ItemId)
                     .column(item::Column::Alive)
-                    .into_tuple::<(Vec<u8>, bool)>()
+                    .column(item::Column::Types)
+                    .into_tuple::<(Vec<u8>, bool, String)>()
                     .all(tx))
             )?;
-            for (bytes, alive) in rows {
+            for (bytes, alive, types_raw) in rows {
                 let id = uuid::Uuid::from_slice(&bytes).map_err(|_| ItemError::Schema)?;
+                let types: Vec<String> =
+                    serde_json::from_str(&types_raw).map_err(|_| ItemError::Schema)?;
                 self.known_present_items.insert(id);
                 self.local_item_alive.insert(id, Some(alive));
+                self.known_endpoints
+                    .insert(id, super::graph_schema::Endpoint { alive, types });
             }
         }
         Ok(())
@@ -309,12 +428,18 @@ impl ProjectionContext {
                     )
                     .select_only()
                     .column(item::Column::ItemId)
-                    .into_tuple::<Vec<u8>>()
+                    .column(item::Column::Alive)
+                    .column(item::Column::Types)
+                    .into_tuple::<(Vec<u8>, bool, String)>()
                     .all(tx))
             )?;
-            for bytes in rows {
+            for (bytes, alive, types_raw) in rows {
                 let id = uuid::Uuid::from_slice(&bytes).map_err(|_| ItemError::Schema)?;
+                let types: Vec<String> =
+                    serde_json::from_str(&types_raw).map_err(|_| ItemError::Schema)?;
                 self.known_present_items.insert(id);
+                self.known_endpoints
+                    .insert(id, super::graph_schema::Endpoint { alive, types });
             }
         }
         Ok(())
@@ -374,10 +499,14 @@ struct PendingNewItem {
 
 struct PendingNewEdge {
     edge_id: [u8; 16],
+    public_id: String,
     doc_id: String,
     created_by: String,
     parent_id: [u8; 16],
+    parent_public_id: String,
     child_id: [u8; 16],
+    child_public_id: String,
+    relation: String,
     relation_id: i64,
     types_json: String,
     types: Vec<String>,
@@ -481,7 +610,7 @@ async fn flush_new_items(
         ids
     };
     let mut file_items: HashMap<&str, &ItemFile> = HashMap::new();
-    for (item, local_id) in batch.iter().zip(local_ids) {
+    for (item, &local_id) in batch.iter().zip(&local_ids) {
         indexes
             .project(
                 OwnerKey::Item(local_id),
@@ -511,6 +640,18 @@ async fn flush_new_items(
                 db!(active.update(tx))?;
             }
         }
+    }
+    drop(file_items);
+    for (item, local_id) in batch.into_iter().zip(local_ids) {
+        ctx.record_projected_item(
+            uuid::Uuid::from_bytes(item.item_id),
+            item.public_id,
+            OwnerKey::Item(local_id),
+            item.alive,
+            item.types,
+            item.properties,
+            true,
+        );
     }
     Ok(())
 }
@@ -599,7 +740,7 @@ async fn flush_new_edges(
         }
         ids
     };
-    for (edge, local_id) in batch.iter().zip(local_ids) {
+    for (edge, &local_id) in batch.iter().zip(&local_ids) {
         indexes
             .project(
                 OwnerKey::Edge(local_id),
@@ -608,6 +749,19 @@ async fn flush_new_edges(
                 &edge.properties,
             )
             .await?;
+    }
+    for (edge, local_id) in batch.into_iter().zip(local_ids) {
+        ctx.record_projected_edge(
+            edge.public_id,
+            OwnerKey::Edge(local_id),
+            edge.alive,
+            edge.types,
+            edge.properties,
+            edge.relation,
+            edge.parent_public_id,
+            edge.child_public_id,
+            true,
+        );
     }
     Ok(())
 }
@@ -727,8 +881,13 @@ pub(super) async fn project_one(
     ctx: &mut ProjectionContext,
 ) -> ItemResult<()> {
     let _timer = Timer::start(Phase::Projection);
-    candidate.doc.try_commit().map_err(crdt::loro_error)?;
-    candidate.validate_header()?;
+    if !candidate.has_pending_projection() {
+        return Ok(());
+    }
+    candidate.ensure_committed()?;
+    if candidate.has_watch() {
+        candidate.validate_header()?;
+    }
     let dirty = candidate.take_dirty()?;
     if dirty.is_empty() {
         return Ok(());
@@ -777,8 +936,13 @@ pub(super) async fn project_candidates(
             .values_mut()
             .filter(|c| c.kind == ItemShardKind::Items)
         {
-            candidate.doc.try_commit().map_err(crdt::loro_error)?;
-            candidate.validate_header()?;
+            if !candidate.has_pending_projection() {
+                continue;
+            }
+            candidate.ensure_committed()?;
+            if candidate.has_watch() {
+                candidate.validate_header()?;
+            }
             let dirty = candidate.take_dirty()?;
             if !dirty.is_empty() {
                 items.push((candidate, dirty));
@@ -794,8 +958,13 @@ pub(super) async fn project_candidates(
             .values_mut()
             .filter(|c| c.kind == ItemShardKind::Entries)
         {
-            candidate.doc.try_commit().map_err(crdt::loro_error)?;
-            candidate.validate_header()?;
+            if !candidate.has_pending_projection() {
+                continue;
+            }
+            candidate.ensure_committed()?;
+            if candidate.has_watch() {
+                candidate.validate_header()?;
+            }
             let dirty = candidate.take_dirty()?;
             if !dirty.is_empty() {
                 entries.push((candidate, dirty));
@@ -817,8 +986,17 @@ async fn project_items_batch(
     ctx: &mut ProjectionContext,
 ) -> ItemResult<()> {
     let space_id = ctx.ensure_space(tx, key).await?;
-    let mut indexes =
-        super::graph_index::Batch::new_with_retainers(tx, key, next, ctx.has_retainers).await?;
+    let indexed = ctx.indexed_properties(tx, key).await?;
+    let dict_cache = std::mem::take(&mut ctx.dict_cache);
+    let mut indexes = super::graph_index::Batch::with_policy_retainers_cached(
+        tx,
+        key,
+        space_id,
+        next,
+        indexed,
+        ctx.has_retainers,
+        dict_cache,
+    );
     let mut to_load = Vec::new();
     let mut seen_load = HashSet::new();
     for (candidate, dirty) in batch_candidates.iter() {
@@ -872,19 +1050,24 @@ async fn project_items_batch(
             }
             row.item_count +=
                 i64::from(value.summary.alive) - i64::from(old.as_ref().is_some_and(|v| v.alive));
-            super::graph_schema::project_item(
+            let types_json =
+                serde_json::to_string(&value.summary.types).map_err(|_| ItemError::Schema)?;
+            let def_changed = super::graph_schema::project_item(
                 tx,
                 key,
+                Some(space_id),
                 registration,
                 &value,
+                &types_json,
                 old.as_ref(),
                 &mut candidate.changes,
                 next,
                 ctx.has_retainers,
             )
             .await?;
-            let types_json =
-                serde_json::to_string(&value.summary.types).map_err(|_| ItemError::Schema)?;
+            if def_changed {
+                ctx.invalidate_registry();
+            }
             let properties_json = crdt::properties_json(&value.properties, MAX_ITEM_SHARD_BYTES)?;
             let file = value.summary.file.as_ref();
             let size = (properties_json.len()
@@ -957,6 +1140,15 @@ async fn project_items_batch(
                     active.verified_bytes = Set(0);
                     db!(active.update(tx))?;
                 }
+                ctx.record_projected_item(
+                    id,
+                    value.summary.id,
+                    OwnerKey::Item(old_row.local_id),
+                    value.summary.alive,
+                    value.summary.types,
+                    value.properties,
+                    false,
+                );
             } else {
                 let title_sort = value.summary.title.as_bytes().to_vec();
                 pending_new.push(PendingNewItem {
@@ -988,7 +1180,8 @@ async fn project_items_batch(
         }
     }
     flush_new_items(tx, key, space_id, next, ctx, &mut indexes, &mut pending_new).await?;
-    indexes.flush().await
+    ctx.dict_cache = indexes.flush_returning_cache().await?;
+    Ok(())
 }
 
 async fn project_entries_batch(
@@ -1000,8 +1193,17 @@ async fn project_entries_batch(
     ctx: &mut ProjectionContext,
 ) -> ItemResult<()> {
     let space_id = ctx.ensure_space(tx, key).await?;
-    let mut indexes =
-        super::graph_index::Batch::new_with_retainers(tx, key, next, ctx.has_retainers).await?;
+    let indexed = ctx.indexed_properties(tx, key).await?;
+    let dict_cache = std::mem::take(&mut ctx.dict_cache);
+    let mut indexes = super::graph_index::Batch::with_policy_retainers_cached(
+        tx,
+        key,
+        space_id,
+        next,
+        indexed,
+        ctx.has_retainers,
+        dict_cache,
+    );
     let mut to_load = Vec::new();
     let mut seen_load = HashSet::new();
     let mut candidate_endpoints = Vec::new();
@@ -1093,7 +1295,7 @@ async fn project_entries_batch(
             {
                 return Err(ItemError::InvalidBatch);
             }
-            candidate.changes.edges.insert(public_id);
+            candidate.changes.edges.insert(public_id.clone());
             candidate
                 .changes
                 .relation_sources
@@ -1152,13 +1354,28 @@ async fn project_entries_batch(
                         &property_values,
                     )
                     .await?;
+                ctx.record_projected_edge(
+                    public_id,
+                    OwnerKey::Edge(old_row.local_id),
+                    alive,
+                    types,
+                    property_values,
+                    relation,
+                    placement.parent_id,
+                    child_uuid.to_string(),
+                    false,
+                );
             } else {
                 pending_new.push(PendingNewEdge {
                     edge_id: pk_bytes,
+                    public_id,
                     doc_id: candidate.id.clone(),
                     created_by,
                     parent_id: parent_id_bytes,
+                    parent_public_id: placement.parent_id,
                     child_id: child_id_bytes,
+                    child_public_id: child_uuid.to_string(),
+                    relation,
                     relation_id,
                     types_json,
                     types,
@@ -1181,7 +1398,8 @@ async fn project_entries_batch(
         }
     }
     flush_new_edges(tx, space_id, next, ctx, &mut indexes, &mut pending_new).await?;
-    indexes.flush().await
+    ctx.dict_cache = indexes.flush_returning_cache().await?;
+    Ok(())
 }
 
 #[allow(dead_code)]
@@ -1257,19 +1475,21 @@ async fn project_inner(
                 }
                 row.item_count += i64::from(value.summary.alive)
                     - i64::from(old.as_ref().is_some_and(|v| v.alive));
+                let types =
+                    serde_json::to_string(&value.summary.types).map_err(|_| ItemError::Schema)?;
                 super::graph_schema::project_item(
                     tx,
                     key,
+                    None,
                     crdt::scalar_string(&meta, crdt::SCHEMA_REGISTRATION)?,
                     &value,
+                    &types,
                     old.as_ref(),
                     &mut candidate.changes,
                     next,
                     false,
                 )
                 .await?;
-                let types =
-                    serde_json::to_string(&value.summary.types).map_err(|_| ItemError::Schema)?;
                 let properties = crdt::properties_json(&value.properties, MAX_ITEM_SHARD_BYTES)?;
                 let file = value.summary.file.as_ref();
                 if old.is_some() {

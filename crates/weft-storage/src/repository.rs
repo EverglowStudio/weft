@@ -101,7 +101,14 @@ impl Store {
             options.map_sqlx_sqlite_opts(move |options| {
                 // Independent native Store owners retain read snapshots while
                 // another connection commits. Rollback journals block that writer.
-                let options = options.journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
+                // Give consecutive metadata batches a chance to reuse hot B-tree pages
+                // before SQLite copies their WAL frames back to the database file.
+                // Keep the normal 2 MiB read cache. A write transaction can retain
+                // up to 2,048 dirty pages before spilling and revisiting the same page.
+                let options = options
+                    .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+                    .pragma("wal_autocheckpoint", "16384")
+                    .pragma("cache_spill", "2048");
                 if create_sqlite {
                     options
                 } else {

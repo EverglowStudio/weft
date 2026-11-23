@@ -19,6 +19,7 @@ struct Creation<'a> {
     types: Vec<String>,
     title: &'a str,
     properties: &'a ItemProperties,
+    properties_valid: ItemResult<()>,
     file: Option<&'a ItemFile>,
     // Surface validation errors in the admission order of the original mutations.
     registration: ItemResult<Option<String>>,
@@ -33,6 +34,7 @@ struct Linking<'a> {
     types: Vec<String>,
     name: String,
     properties: &'a ItemProperties,
+    properties_valid: ItemResult<()>,
     id: uuid::Uuid,
     position: Vec<u8>,
 }
@@ -148,15 +150,9 @@ impl Store {
     ) -> ItemResult<ItemMutationResult> {
         let _timer = Timer::start(Phase::Apply);
         let tx = timed!(TransactionBegin, persistence::begin(self).await)?;
-        let result = Box::pin(self.mutate_items(
-            &tx,
-            key,
-            command_id,
-            expected_version,
-            mutations,
-            true,
-        ))
-        .await;
+        let result =
+            Box::pin(self.mutate_items(&tx, key, command_id, expected_version, mutations, true))
+                .await;
         self.finish_items(key, tx, result, false).await
     }
     /// The caller owns COMMIT/ROLLBACK and must roll back the entire transaction on
@@ -173,15 +169,9 @@ impl Store {
         mutations: &[ItemMutation],
     ) -> ItemResult<ItemMutationResult> {
         let _timer = Timer::start(Phase::ApplyInTransaction);
-        let (result, committed) = Box::pin(self.mutate_items(
-            tx,
-            key,
-            command_id,
-            expected_version,
-            mutations,
-            false,
-        ))
-        .await?;
+        let (result, committed) =
+            Box::pin(self.mutate_items(tx, key, command_id, expected_version, mutations, false))
+                .await?;
         self.record_pending_tx_dirty(key, &committed);
         Ok(result)
     }
@@ -202,13 +192,11 @@ impl Store {
             return Err(ItemError::Capacity);
         }
         let expected = expected_version.map(crdt::encode_version).transpose()?;
-        let payload = super::transport::bounded_json(
+        let digest = super::transport::bounded_json_blake3(
             &(key, command_id, expected_version, mutations),
             MAX_ITEM_COMMAND_BYTES,
+            "weft.items.command.v2",
         )?;
-        let mut hash = blake3::Hasher::new_derive_key("weft.items.command.v2");
-        hash.update(&payload);
-        let digest = hash.finalize().as_bytes().to_vec();
         let mut row = persistence::lock_space(tx, key).await?;
         if let Some(old) = db!(persistence::operations(key)
             .filter(operation::Column::CommandId.eq(command_id))
@@ -352,67 +340,83 @@ impl Store {
                             types,
                             title,
                             properties,
+                            properties_valid: crdt::validate_properties(properties),
                             file: file.as_ref(),
                             id: uuid::Uuid::now_v7(),
                         });
                     }
+                    // Admission can split a run across shards. Allocate each public ID and
+                    // validate each property tree once, keeping projection at the original
+                    // prefix boundaries so subsequent allocations see the projected record counts.
                     let estimates: Vec<usize> =
                         records.iter().map(estimate_creation_bytes).collect();
-                    let (doc_id, accepted) = self
-                        .allocate_shard(
-                            tx,
-                            key,
-                            peer,
-                            &mut candidates,
-                            if records.iter().any(|record| record.file.is_some()) {
-                                Allocation::Files
-                            } else {
-                                Allocation::Items
-                            },
-                            keep_committed,
-                            (&estimates, |root, count| {
-                                for record in records.iter().take(count) {
-                                    let meta = crdt::create_entity(root, record.id)?;
-                                    crdt::set_item_header(&meta, record.kind, batch_uuid)?;
-                                    crdt::set_string(&meta, crdt::TITLE, record.title)?;
-                                    crdt::write_types(&meta, &record.types)?;
-                                    if let Some(raw) =
-                                        record.registration.as_ref().map_err(Clone::clone)?
-                                    {
-                                        meta.insert(crdt::SCHEMA_REGISTRATION, raw.as_str())
-                                            .map_err(crdt::loro_error)?;
+                    let last_file = records.iter().rposition(|record| record.file.is_some());
+                    skip = records.len() - 1;
+                    let mut pending = records.into_iter();
+                    while !pending.as_slice().is_empty() {
+                        let consumed = estimates.len() - pending.len();
+                        let (doc_id, accepted) = self
+                            .allocate_shard(
+                                tx,
+                                key,
+                                peer,
+                                &mut candidates,
+                                if last_file.is_some_and(|index| index >= consumed) {
+                                    Allocation::Files
+                                } else {
+                                    Allocation::Items
+                                },
+                                keep_committed,
+                                (&estimates[consumed..], |root, count| {
+                                    for record in &pending.as_slice()[..count] {
+                                        let meta = crdt::create_entity(root, record.id)?;
+                                        crdt::set_item_header(&meta, record.kind, batch_uuid)?;
+                                        crdt::set_string(&meta, crdt::TITLE, record.title)?;
+                                        crdt::write_types(&meta, &record.types)?;
+                                        if let Some(raw) =
+                                            record.registration.as_ref().map_err(Clone::clone)?
+                                        {
+                                            meta.insert(crdt::SCHEMA_REGISTRATION, raw.as_str())
+                                                .map_err(crdt::loro_error)?;
+                                        }
+                                        record.properties_valid.as_ref().map_err(Clone::clone)?;
+                                        crdt::initialize_validated_properties(
+                                            &meta,
+                                            record.properties,
+                                        )?;
+                                        if let Some(file) = record.file {
+                                            crdt::set_file(&meta, file)?;
+                                        }
                                     }
-                                    crdt::initialize_properties(&meta, record.properties)?;
-                                    if let Some(file) = record.file {
-                                        crdt::set_file(&meta, file)?;
-                                    }
-                                }
-                                Ok(())
-                            }),
-                        )
-                        .await?;
-                    let candidate = candidates.get_mut(&doc_id).ok_or(ItemError::Schema)?;
-                    for record in records.into_iter().take(accepted) {
-                        let id = record.id.to_string();
-                        proj_ctx.note_local_item_alive(record.id, true);
-                        created_items.insert(record.temp_id.to_owned(), id.clone());
-                        let item = Item {
-                            body_ref: record.kind.has_body().then(|| id.clone()),
-                            summary: ItemSummary {
-                                id,
-                                kind: record.kind,
-                                types: record.types,
-                                title: record.title.to_owned(),
-                                file: record.file.cloned(),
-                                alive: true,
-                            },
-                            properties: record.properties.clone(),
-                        };
-                        candidate
-                            .new_items
-                            .insert(record.id, (item, batch_uuid, record.registration?));
+                                    Ok(())
+                                }),
+                            )
+                            .await?;
+                        let candidate = candidates.get_mut(&doc_id).ok_or(ItemError::Schema)?;
+                        for record in pending.by_ref().take(accepted) {
+                            let id = record.id.to_string();
+                            proj_ctx.note_local_item_alive(record.id, true);
+                            created_items.insert(record.temp_id.to_owned(), id.clone());
+                            let item = Item {
+                                body_ref: record.kind.has_body().then(|| id.clone()),
+                                summary: ItemSummary {
+                                    id,
+                                    kind: record.kind,
+                                    types: record.types,
+                                    title: record.title.to_owned(),
+                                    file: record.file.cloned(),
+                                    alive: true,
+                                },
+                                properties: record.properties.clone(),
+                            };
+                            candidate
+                                .new_items
+                                .insert(record.id, (item, batch_uuid, record.registration?));
+                        }
+                        if !pending.as_slice().is_empty() {
+                            flush(tx, key, &mut row, &mut candidates, next, &mut proj_ctx).await?;
+                        }
                     }
-                    skip = accepted - 1;
                 }
                 ItemMutation::Link {
                     temp_id,
@@ -485,6 +489,7 @@ impl Store {
                         )
                         .await?
                     };
+                    let first_properties_valid = crdt::validate_properties(properties);
                     let mut records = vec![Linking {
                         temp_id,
                         parent: parent.clone(),
@@ -493,6 +498,7 @@ impl Store {
                         types,
                         name: crdt::edge_name(&relation, name)?,
                         properties,
+                        properties_valid: first_properties_valid.clone(),
                         id: public_id,
                         position,
                     }];
@@ -502,9 +508,7 @@ impl Store {
                     // Stop before any invalid lookahead so its error is returned
                     // at its original mutation, after admitting and projecting earlier
                     // records: a prefix's Capacity error must still take precedence.
-                    if matches!(order, ItemOrderTarget::End)
-                        && crdt::properties_json(properties, MAX_ITEM_PROPERTIES_BYTES).is_ok()
-                    {
+                    if matches!(order, ItemOrderTarget::End) && first_properties_valid.is_ok() {
                         let mut names = BTreeSet::from([temp_id]);
                         let mut used = BTreeMap::from([(append_key, 1usize)]);
                         for value in &mutations[index + 1..] {
@@ -558,8 +562,7 @@ impl Store {
                             let Ok(name) = crdt::edge_name(&next_relation, name) else {
                                 break;
                             };
-                            if crdt::properties_json(properties, MAX_ITEM_PROPERTIES_BYTES).is_err()
-                            {
+                            if crdt::validate_properties(properties).is_err() {
                                 break;
                             }
                             let next_key = (next_parent.to_owned(), next_relation.clone());
@@ -579,6 +582,7 @@ impl Store {
                                 types: next_types,
                                 name,
                                 properties,
+                                properties_valid: Ok(()),
                                 id: uuid::Uuid::now_v7(),
                                 position,
                             });
@@ -636,7 +640,14 @@ impl Store {
                                                 &record.name,
                                             )?;
                                             crdt::write_types(&meta, &record.types)?;
-                                            crdt::initialize_properties(&meta, record.properties)?;
+                                            record
+                                                .properties_valid
+                                                .as_ref()
+                                                .map_err(Clone::clone)?;
+                                            crdt::initialize_validated_properties(
+                                                &meta,
+                                                record.properties,
+                                            )?;
                                         }
                                         Ok(())
                                     }),
@@ -875,8 +886,15 @@ impl Store {
         }
         timed!(
             SchemaReconcile,
-            graph_schema::reconcile(tx, key, candidates.values().map(|c| &c.changes), true, next)
-                .await
+            graph_schema::reconcile_with_context(
+                tx,
+                key,
+                candidates.values().map(|c| &c.changes),
+                true,
+                next,
+                Some(proj_ctx.reconcile_input()),
+            )
+            .await
         )?;
         candidates.retain(|_, candidate| candidate.doc.oplog_vv() != candidate.base);
         if candidates.is_empty() {
@@ -948,25 +966,9 @@ impl Store {
             });
             fragments.push(bytes);
         }
-        let (mut operation, _) = transport::stage_manifest(tx, key, &mut row, &manifest).await?;
-        for (part, raw) in manifest.parts.iter().zip(fragments) {
-            for (index, bytes) in raw.chunks(MAX_ITEM_FRAGMENT_CHUNK_BYTES).enumerate() {
-                transport::put_chunk(
-                    tx,
-                    key,
-                    &mut row,
-                    &ItemFragmentChunk {
-                        batch_id: batch_id.clone(),
-                        doc_id: part.doc_id.clone(),
-                        offset: (index * MAX_ITEM_FRAGMENT_CHUNK_BYTES) as u32,
-                        total_bytes: part.bytes,
-                        hash: part.hash.clone(),
-                        bytes: bytes.to_vec(),
-                    },
-                )
+        let mut operation =
+            transport::stage_local_operation_and_chunks(tx, key, &mut row, &manifest, fragments)
                 .await?;
-            }
-        }
         self.item_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())

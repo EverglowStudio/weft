@@ -472,7 +472,7 @@ fn list_value(list: &LoroList, index: usize, value: &ItemPropertyValue) -> ItemR
 
 /// Initialize a newly allocated entity. The input is the complete property
 /// tree, so its admission limits can be checked before writing any properties.
-pub(super) fn initialize(meta: &LoroMap, values: &ItemProperties) -> ItemResult<()> {
+pub(super) fn validate_map(values: &ItemProperties) -> ItemResult<()> {
     let mut budget = Budget::default();
     budget.collection(values.len())?;
     for (key, value) in values {
@@ -480,10 +480,20 @@ pub(super) fn initialize(meta: &LoroMap, values: &ItemProperties) -> ItemResult<
         budget.key(key)?;
         validate_json(value, 1, &mut budget)?;
     }
+    Ok(())
+}
+
+pub(super) fn initialize_validated(meta: &LoroMap, values: &ItemProperties) -> ItemResult<()> {
     for (key, value) in values {
         initialize_map_value(meta, &prefixed(key), value)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn initialize(meta: &LoroMap, values: &ItemProperties) -> ItemResult<()> {
+    validate_map(values)?;
+    initialize_validated(meta, values)
 }
 
 pub(super) fn set(meta: &LoroMap, key: &str, value: Option<&Value>) -> ItemResult<()> {

@@ -7,6 +7,36 @@ use loro::{ContainerTrait, LoroDoc};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[test]
+fn streamed_command_hash_preserves_wire_bytes_and_admission_limit() {
+    let key = ItemSpaceKey {
+        app_id: "test".into(),
+        workspace_id: "hash".into(),
+    };
+    let id = uuid::Uuid::now_v7().to_string();
+    let edits = vec![
+        ItemMutation::SetTitle {
+            item: ItemRef::Id(id),
+            title: "é\"\n".repeat(64),
+        };
+        64
+    ];
+    let context = "weft.items.command.v2";
+    for commands in [&edits[..1], &edits[..]] {
+        let payload = (&key, "command", None::<ItemVersion>, commands);
+        let bytes = transport::bounded_json(&payload, MAX_ITEM_COMMAND_BYTES).unwrap();
+        let digest = blake3::derive_key(context, &bytes);
+        assert_eq!(
+            transport::bounded_json_blake3(&payload, bytes.len(), context).unwrap(),
+            digest
+        );
+        assert_eq!(
+            transport::bounded_json_blake3(&payload, bytes.len() - 1, context),
+            Err(ItemError::Capacity)
+        );
+    }
+}
+
+#[test]
 fn entry_watch_round_trips_uuid_bytes_and_rejects_noncanonical_keys() {
     let doc = LoroDoc::new();
     let kind = ItemShardKind::Entries;
@@ -97,17 +127,17 @@ fn cache_eviction_obeys_document_and_encoded_byte_budgets() {
         let doc = LoroDoc::new();
         doc.get_map("shard").insert("n", n as i64).unwrap();
         let bytes = doc.export(loro::ExportMode::Snapshot).unwrap();
-        cache.insert(
-            key.clone(),
-            uuid::Uuid::now_v7().to_string(),
-            1,
-            1,
-            0,
-            0,
-            blake3::hash(&bytes).as_bytes().to_vec(),
-            bytes.len(),
+        cache.insert(super::cache::Resident {
+            key: key.clone(),
+            id: uuid::Uuid::now_v7().to_string(),
+            revision: 1,
+            checkpoint_sequence: 1,
+            tail_batches: 0,
+            tail_bytes: 0,
+            snapshot_hash: blake3::hash(&bytes).as_bytes().to_vec(),
+            bytes: bytes.len(),
             doc,
-        );
+        });
     }
     assert_eq!(cache.stats.resident_docs, MAX_ITEM_CACHE_DOCS);
     assert!(cache.stats.resident_encoded_bytes <= MAX_ITEM_CACHE_BYTES);

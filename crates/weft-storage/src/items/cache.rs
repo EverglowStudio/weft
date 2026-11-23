@@ -23,6 +23,7 @@ pub(super) struct Candidate {
     pub owner: u64,
     pub doc: LoroDoc,
     pub base: VersionVector,
+    pub uncommitted_ops: bool,
     watch: Option<crdt::Watch>,
     // Only the admitted prefix of a local create/link trial has projection data.
     pub new_items: BTreeMap<uuid::Uuid, (Item, uuid::Uuid, Option<String>)>,
@@ -90,7 +91,7 @@ impl Candidate {
             self.allocation_full = true;
             return Ok(0);
         }
-        self.doc.try_commit().map_err(crdt::loro_error)?;
+        self.ensure_committed()?;
         while count > 0 {
             let _timer = Timer::start(Phase::ShardAppendTrial);
             write(&self.root(), count)?;
@@ -104,6 +105,7 @@ impl Candidate {
                 }
                 return Err(crdt::loro_error(error));
             }
+            self.uncommitted_ops = false;
             let added = estimates[..count]
                 .iter()
                 .copied()
@@ -113,6 +115,22 @@ impl Candidate {
         }
         self.doc_budget_full = true;
         Ok(0)
+    }
+
+    pub fn ensure_committed(&mut self) -> ItemResult<()> {
+        if self.uncommitted_ops {
+            self.doc.try_commit().map_err(crdt::loro_error)?;
+            self.uncommitted_ops = false;
+        }
+        Ok(())
+    }
+
+    pub fn has_pending_projection(&self) -> bool {
+        self.watch.is_some() || !self.new_items.is_empty() || !self.new_edges.is_empty()
+    }
+
+    pub fn has_watch(&self) -> bool {
+        self.watch.is_some()
     }
 
     pub fn advance_heads(&mut self, manifest: &ItemManifest) {
@@ -133,6 +151,7 @@ impl Candidate {
 
     pub fn watched_root(&mut self) -> LoroMap {
         self.watch_changes();
+        self.uncommitted_ops = true;
         self.root()
     }
 
@@ -194,7 +213,9 @@ impl Candidate {
             .doc
             .export(ExportMode::updates(&self.base))
             .map_err(|_| ItemError::Crdt)?;
-        crdt::metadata(&bytes)?;
+        if bytes.is_empty() || bytes.len() > MAX_ITEM_SHARD_BYTES {
+            return Err(ItemError::Capacity);
+        }
         Ok(bytes)
     }
     pub fn validate_header(&self) -> ItemResult<()> {
@@ -211,16 +232,16 @@ impl Candidate {
         Ok(())
     }
 }
-struct Resident {
-    key: ItemSpaceKey,
-    id: String,
-    revision: i64,
-    checkpoint_sequence: i64,
-    tail_batches: i32,
-    tail_bytes: i32,
-    snapshot_hash: Vec<u8>,
-    bytes: usize,
-    doc: LoroDoc,
+pub(super) struct Resident {
+    pub key: ItemSpaceKey,
+    pub id: String,
+    pub revision: i64,
+    pub checkpoint_sequence: i64,
+    pub tail_batches: i32,
+    pub tail_bytes: i32,
+    pub snapshot_hash: Vec<u8>,
+    pub bytes: usize,
+    pub doc: LoroDoc,
 }
 #[derive(Default)]
 pub(crate) struct ItemCache {
@@ -271,46 +292,27 @@ impl ItemCache {
             self.pending_tx_dirty.remove(&dirty_key);
         }
     }
-    pub(super) fn insert(
-        &mut self,
-        key: ItemSpaceKey,
-        id: String,
-        revision: i64,
-        checkpoint_sequence: i64,
-        tail_batches: i32,
-        tail_bytes: i32,
-        snapshot_hash: Vec<u8>,
-        estimated_bytes: usize,
-        doc: LoroDoc,
-    ) {
-        self.note_tail_state(&key, &id, revision, tail_batches);
-        self.entries.retain(|e| e.key != key || e.id != id);
-        if estimated_bytes > MAX_ITEM_SHARD_BYTES {
+    pub(super) fn insert(&mut self, value: Resident) {
+        self.note_tail_state(&value.key, &value.id, value.revision, value.tail_batches);
+        self.entries
+            .retain(|e| e.key != value.key || e.id != value.id);
+        if value.bytes > MAX_ITEM_SHARD_BYTES {
             self.update_counts();
             return;
         }
         while self.entries.len() >= MAX_ITEM_CACHE_DOCS
-            || self.entries.iter().map(|e| e.bytes).sum::<usize>() + estimated_bytes
+            || self.entries.iter().map(|e| e.bytes).sum::<usize>() + value.bytes
                 > MAX_ITEM_CACHE_BYTES
         {
             if self.entries.pop_front().is_none() {
                 break;
             }
         }
-        if doc.memory_budget().max_kv_block_cache_bytes == Some(READ_SHARD_BLOCK_CACHE_BYTES) {
-            configure_shard(&doc, true);
+        if value.doc.memory_budget().max_kv_block_cache_bytes == Some(READ_SHARD_BLOCK_CACHE_BYTES)
+        {
+            configure_shard(&value.doc, true);
         }
-        self.entries.push_back(Resident {
-            key,
-            id,
-            revision,
-            checkpoint_sequence,
-            tail_batches,
-            tail_bytes,
-            snapshot_hash,
-            bytes: estimated_bytes,
-            doc,
-        });
+        self.entries.push_back(value);
         self.update_counts();
     }
     fn update_counts(&mut self) {
@@ -414,6 +416,7 @@ pub(super) fn fresh(
         owner,
         base: VersionVector::default(),
         doc,
+        uncommitted_ops: header,
         watch: None,
         new_items: BTreeMap::new(),
         new_edges: BTreeMap::new(),
@@ -496,10 +499,14 @@ async fn load_tail_fragments(
     };
 
     for row in rows {
-        let change_sequence: i64 = row.try_get("", "change_sequence").map_err(|_| ItemError::Schema)?;
+        let change_sequence: i64 = row
+            .try_get("", "change_sequence")
+            .map_err(|_| ItemError::Schema)?;
         let batch_id: String = row.try_get("", "batch_id").map_err(|_| ItemError::Schema)?;
         let offset: i32 = row.try_get("", "offset").map_err(|_| ItemError::Schema)?;
-        let total_bytes: i32 = row.try_get("", "total_bytes").map_err(|_| ItemError::Schema)?;
+        let total_bytes: i32 = row
+            .try_get("", "total_bytes")
+            .map_err(|_| ItemError::Schema)?;
         let hash: String = row.try_get("", "hash").map_err(|_| ItemError::Schema)?;
         let raw: Vec<u8> = row.try_get("", "raw").map_err(|_| ItemError::Schema)?;
         if offset < 0
@@ -631,7 +638,11 @@ impl Store {
         };
         let estimated_bytes = usize::try_from(row.snapshot_bytes)
             .unwrap_or(0)
-            .saturating_add(usize::try_from(row.tail_bytes).unwrap_or(0).saturating_mul(2));
+            .saturating_add(
+                usize::try_from(row.tail_bytes)
+                    .unwrap_or(0)
+                    .saturating_mul(2),
+            );
         if !valid_checkpoint
             || row.snapshot_bytes as usize > MAX_ITEM_SHARD_BYTES
             || row.tail_bytes as usize > MAX_ITEM_SHARD_BYTES
@@ -736,6 +747,7 @@ impl Store {
                 .parse()
                 .map_err(|_| ItemError::Schema)?,
             base: doc.oplog_vv(),
+            uncommitted_ops: false,
             watch: None,
             new_items: BTreeMap::new(),
             new_edges: BTreeMap::new(),

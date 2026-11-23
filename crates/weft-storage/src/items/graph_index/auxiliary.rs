@@ -76,6 +76,11 @@ pub(super) async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
             }
         }
         create.primary_key(&mut primary);
+        // These narrow projections are addressed exclusively by their composite keys.
+        // SQLite can store them directly in that B-tree without a duplicate rowid index.
+        if tx.get_database_backend() == DbBackend::Sqlite {
+            create.extra("WITHOUT ROWID");
+        }
         db!(tx.execute(&create))?;
     }
     create_rebuild_indexes(tx).await
@@ -190,26 +195,57 @@ pub(super) async fn clear(
 /// These candidate references deliberately do not depend on an active Ref definition.
 /// Only a top-level string or a direct array member can be a Ref One/Many value.
 pub(in crate::items) fn references(value: &serde_json::Value) -> BTreeSet<&str> {
-    let values = match value {
-        serde_json::Value::Array(values) => values.as_slice(),
-        value => std::slice::from_ref(value),
-    };
-    values
-        .iter()
-        .filter_map(serde_json::Value::as_str)
-        .filter(|value| crdt::node_id(value).is_ok())
-        .collect()
+    match value {
+        serde_json::Value::String(text) => {
+            let mut set = BTreeSet::new();
+            if text.len() == 36 && crdt::node_id(text).is_ok() {
+                set.insert(text.as_str());
+            }
+            set
+        }
+        serde_json::Value::Array(values) => values
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .filter(|text| text.len() == 36 && crdt::node_id(text).is_ok())
+            .collect(),
+        _ => BTreeSet::new(),
+    }
+}
+
+const SORT_BUFFER_ROWS: usize = INSERT_ROWS * 8;
+
+struct PresenceRow {
+    owner_kind: i64,
+    owner_key: i64,
+    property_id: i64,
+}
+
+struct ReferenceRow {
+    owner_kind: i64,
+    owner_key: i64,
+    property_id: i64,
+    target_id: [u8; 16],
+}
+
+struct TimeRow {
+    owner_kind: i64,
+    owner_key: i64,
+    path_id: i64,
+    time_key: i64,
+    replace_existing: bool,
 }
 
 pub(super) struct Batch {
+    space_id: i64,
     next: i64,
-    presence: Vec<[Expr; PRESENCE.len()]>,
-    references: Vec<[Expr; REFERENCES.len()]>,
-    times: Vec<[Expr; TIMES.len()]>,
+    presence: Vec<PresenceRow>,
+    references: Vec<ReferenceRow>,
+    times: Vec<TimeRow>,
 }
 impl Batch {
-    pub(super) fn new(next: i64) -> Self {
+    pub(super) fn new(space_id: i64, next: i64) -> Self {
         Self {
+            space_id,
             next,
             presence: Vec::new(),
             references: Vec::new(),
@@ -220,35 +256,59 @@ impl Batch {
     pub(super) async fn project_dependencies(
         &mut self,
         tx: &DatabaseTransaction,
-        space_id: i64,
         dictionary: &mut physical_keys::Dictionary<'_>,
         owner: OwnerKey,
         properties: &ItemProperties,
     ) -> ItemResult<()> {
+        let owner_kind = owner.kind().as_i64();
+        let owner_key = owner.key();
         for (name, value) in properties {
             let property_id = dictionary.name_id(name).await?;
-            self.presence.push([
-                space_id.into(),
-                owner.kind().as_i64().into(),
-                owner.key().into(),
-                property_id.into(),
-                self.next.into(),
-            ]);
-            if self.presence.len() == INSERT_ROWS {
+            self.presence.push(PresenceRow {
+                owner_kind,
+                owner_key,
+                property_id,
+            });
+            if self.presence.len() >= SORT_BUFFER_ROWS {
                 self.flush_presence(tx).await?;
             }
-            for target in references(value) {
-                self.references.push([
-                    space_id.into(),
-                    owner.kind().as_i64().into(),
-                    owner.key().into(),
-                    property_id.into(),
-                    physical_keys::uuid_bytes(target)?.into(),
-                    self.next.into(),
-                ]);
-                if self.references.len() == INSERT_ROWS {
-                    self.flush_references(tx).await?;
+            match value {
+                serde_json::Value::String(text) => {
+                    if text.len() == 36
+                        && let Ok(uuid) = crdt::node_id(text)
+                    {
+                        self.references.push(ReferenceRow {
+                            owner_kind,
+                            owner_key,
+                            property_id,
+                            target_id: *uuid.as_bytes(),
+                        });
+                        if self.references.len() >= SORT_BUFFER_ROWS {
+                            self.flush_references(tx).await?;
+                        }
+                    }
                 }
+                serde_json::Value::Array(values) => {
+                    let mut seen = BTreeSet::new();
+                    for member in values {
+                        if let Some(text) = member.as_str()
+                            && text.len() == 36
+                            && let Ok(uuid) = crdt::node_id(text)
+                            && seen.insert(*uuid.as_bytes())
+                        {
+                            self.references.push(ReferenceRow {
+                                owner_kind,
+                                owner_key,
+                                property_id,
+                                target_id: *uuid.as_bytes(),
+                            });
+                            if self.references.len() >= SORT_BUFFER_ROWS {
+                                self.flush_references(tx).await?;
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         Ok(())
@@ -257,24 +317,23 @@ impl Batch {
     pub(super) async fn project_times(
         &mut self,
         tx: &DatabaseTransaction,
-        space_id: i64,
         dictionary: &mut physical_keys::Dictionary<'_>,
         owner: OwnerKey,
+        root_name: &str,
         times: &BTreeMap<String, i64>,
     ) -> ItemResult<()> {
+        let owner_kind = owner.kind().as_i64();
+        let owner_key = owner.key();
         for (path, value) in times {
-            let segments: Vec<String> =
-                serde_json::from_str(path).map_err(|_| ItemError::Schema)?;
-            let path_id = dictionary.path_id(&segments).await?;
-            self.times.push([
-                space_id.into(),
-                owner.kind().as_i64().into(),
-                owner.key().into(),
-                path_id.into(),
-                (*value).into(),
-                self.next.into(),
-            ]);
-            if self.times.len() == INSERT_ROWS {
+            let path_id = dictionary.path_id_encoded(path, root_name).await?;
+            self.times.push(TimeRow {
+                owner_kind,
+                owner_key,
+                path_id,
+                time_key: *value,
+                replace_existing: false,
+            });
+            if self.times.len() >= SORT_BUFFER_ROWS {
                 self.flush_times(tx).await?;
             }
         }
@@ -284,18 +343,15 @@ impl Batch {
     pub(super) async fn push_presence(
         &mut self,
         tx: &DatabaseTransaction,
-        space_id: i64,
         owner: OwnerKey,
         property_id: i64,
     ) -> ItemResult<()> {
-        self.presence.push([
-            space_id.into(),
-            owner.kind().as_i64().into(),
-            owner.key().into(),
-            property_id.into(),
-            self.next.into(),
-        ]);
-        if self.presence.len() == INSERT_ROWS {
+        self.presence.push(PresenceRow {
+            owner_kind: owner.kind().as_i64(),
+            owner_key: owner.key(),
+            property_id,
+        });
+        if self.presence.len() >= SORT_BUFFER_ROWS {
             self.flush_presence(tx).await?;
         }
         Ok(())
@@ -304,20 +360,17 @@ impl Batch {
     pub(super) async fn push_reference(
         &mut self,
         tx: &DatabaseTransaction,
-        space_id: i64,
         owner: OwnerKey,
         property_id: i64,
-        target_id: Vec<u8>,
+        target_id: [u8; 16],
     ) -> ItemResult<()> {
-        self.references.push([
-            space_id.into(),
-            owner.kind().as_i64().into(),
-            owner.key().into(),
-            property_id.into(),
-            target_id.into(),
-            self.next.into(),
-        ]);
-        if self.references.len() == INSERT_ROWS {
+        self.references.push(ReferenceRow {
+            owner_kind: owner.kind().as_i64(),
+            owner_key: owner.key(),
+            property_id,
+            target_id,
+        });
+        if self.references.len() >= SORT_BUFFER_ROWS {
             self.flush_references(tx).await?;
         }
         Ok(())
@@ -326,57 +379,139 @@ impl Batch {
     pub(super) async fn push_time(
         &mut self,
         tx: &DatabaseTransaction,
-        space_id: i64,
         owner: OwnerKey,
         path_id: i64,
         time_key: i64,
+        replace_existing: bool,
     ) -> ItemResult<()> {
-        self.times.push([
-            space_id.into(),
-            owner.kind().as_i64().into(),
-            owner.key().into(),
-            path_id.into(),
-            time_key.into(),
-            self.next.into(),
-        ]);
-        if self.times.len() == INSERT_ROWS {
+        self.times.push(TimeRow {
+            owner_kind: owner.kind().as_i64(),
+            owner_key: owner.key(),
+            path_id,
+            time_key,
+            replace_existing,
+        });
+        if self.times.len() >= SORT_BUFFER_ROWS {
             self.flush_times(tx).await?;
         }
         Ok(())
     }
 
     async fn flush_presence(&mut self, tx: &DatabaseTransaction) -> ItemResult<()> {
-        insert(tx, "weft_item_presence", PRESENCE, &mut self.presence).await
+        if self.presence.is_empty() {
+            return Ok(());
+        }
+        let mut rows = std::mem::take(&mut self.presence);
+        rows.sort_unstable_by(|left, right| {
+            left.property_id
+                .cmp(&right.property_id)
+                .then_with(|| left.owner_kind.cmp(&right.owner_kind))
+                .then_with(|| left.owner_key.cmp(&right.owner_key))
+        });
+        for chunk in rows.chunks(INSERT_ROWS) {
+            let mut insert = Query::insert();
+            insert
+                .into_table(Alias::new("weft_item_presence"))
+                .columns(PRESENCE.map(Alias::new));
+            for row in chunk {
+                insert
+                    .values([
+                        self.space_id.into(),
+                        row.owner_kind.into(),
+                        row.owner_key.into(),
+                        row.property_id.into(),
+                        self.next.into(),
+                    ])
+                    .map_err(|_| ItemError::Schema)?;
+            }
+            timed!(IndexPropertyInsert, db!(tx.execute(&insert)))?;
+        }
+        Ok(())
     }
     async fn flush_references(&mut self, tx: &DatabaseTransaction) -> ItemResult<()> {
-        insert(tx, "weft_item_reference", REFERENCES, &mut self.references).await
+        if self.references.is_empty() {
+            return Ok(());
+        }
+        let mut rows = std::mem::take(&mut self.references);
+        rows.sort_unstable_by(|left, right| {
+            left.property_id
+                .cmp(&right.property_id)
+                .then_with(|| left.target_id.cmp(&right.target_id))
+                .then_with(|| left.owner_kind.cmp(&right.owner_kind))
+                .then_with(|| left.owner_key.cmp(&right.owner_key))
+        });
+        for chunk in rows.chunks(INSERT_ROWS) {
+            let mut insert = Query::insert();
+            insert
+                .into_table(Alias::new("weft_item_reference"))
+                .columns(REFERENCES.map(Alias::new));
+            for row in chunk {
+                insert
+                    .values([
+                        self.space_id.into(),
+                        row.owner_kind.into(),
+                        row.owner_key.into(),
+                        row.property_id.into(),
+                        row.target_id.to_vec().into(),
+                        self.next.into(),
+                    ])
+                    .map_err(|_| ItemError::Schema)?;
+            }
+            timed!(IndexPropertyInsert, db!(tx.execute(&insert)))?;
+        }
+        Ok(())
     }
     async fn flush_times(&mut self, tx: &DatabaseTransaction) -> ItemResult<()> {
-        insert(tx, "weft_item_time", TIMES, &mut self.times).await
+        if self.times.is_empty() {
+            return Ok(());
+        }
+        let mut rows = std::mem::take(&mut self.times);
+        rows.sort_unstable_by(|left, right| {
+            left.replace_existing
+                .cmp(&right.replace_existing)
+                .then_with(|| left.owner_kind.cmp(&right.owner_kind))
+                .then_with(|| left.path_id.cmp(&right.path_id))
+                .then_with(|| left.time_key.cmp(&right.time_key))
+                .then_with(|| left.owner_key.cmp(&right.owner_key))
+        });
+        let batches = rows
+            .chunk_by(|a, b| a.replace_existing == b.replace_existing)
+            .flat_map(|rows| rows.chunks(INSERT_ROWS));
+        for chunk in batches {
+            let mut insert = Query::insert();
+            insert
+                .into_table(Alias::new("weft_item_time"))
+                .columns(TIMES.map(Alias::new));
+            // A changed value keeps the same primary key. With no retained history
+            // to capture, update it in the batch that also writes its new validity.
+            if chunk[0].replace_existing {
+                insert.on_conflict(
+                    sea_orm::sea_query::OnConflict::columns(
+                        ["space_id", "owner_kind", "owner_key", "path_id"].map(Alias::new),
+                    )
+                    .update_columns(["time_key", "valid_from"].map(Alias::new))
+                    .to_owned(),
+                );
+            }
+            for row in chunk {
+                insert
+                    .values([
+                        self.space_id.into(),
+                        row.owner_kind.into(),
+                        row.owner_key.into(),
+                        row.path_id.into(),
+                        row.time_key.into(),
+                        self.next.into(),
+                    ])
+                    .map_err(|_| ItemError::Schema)?;
+            }
+            timed!(IndexPropertyInsert, db!(tx.execute(&insert)))?;
+        }
+        Ok(())
     }
     pub(super) async fn flush(&mut self, tx: &DatabaseTransaction) -> ItemResult<()> {
         self.flush_presence(tx).await?;
         self.flush_references(tx).await?;
         self.flush_times(tx).await
     }
-}
-
-async fn insert<const N: usize>(
-    tx: &DatabaseTransaction,
-    table: &str,
-    columns: [&str; N],
-    rows: &mut Vec<[Expr; N]>,
-) -> ItemResult<()> {
-    if rows.is_empty() {
-        return Ok(());
-    }
-    let mut insert = Query::insert();
-    insert
-        .into_table(Alias::new(table))
-        .columns(columns.map(Alias::new));
-    for values in rows.drain(..) {
-        insert.values(values).map_err(|_| ItemError::Schema)?;
-    }
-    timed!(IndexPropertyInsert, db!(tx.execute(&insert)))?;
-    Ok(())
 }

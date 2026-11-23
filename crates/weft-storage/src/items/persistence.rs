@@ -13,6 +13,8 @@ use sea_orm::{
 };
 use std::collections::BTreeMap;
 
+type DirtyShardRevisions = BTreeMap<String, (i64, u32)>;
+
 const CHECKPOINT_SAFETY_MARGIN_BYTES: usize = 64 * 1024;
 
 pub(super) fn key_of(row: &space::Model) -> ItemSpaceKey {
@@ -253,7 +255,8 @@ impl Committed {
         let growing = candidate.records > candidate.initial_records || candidate.allocation_full;
         // Match the allocator's checkpoint + tail estimate so a sealed shard
         // cannot retain a large decoded document solely for future allocations.
-        let byte_sealed = growing && candidate.encoded_bytes >= MAX_ITEM_SHARD_ALLOCATION_REUSE_BYTES;
+        let byte_sealed =
+            growing && candidate.encoded_bytes >= MAX_ITEM_SHARD_ALLOCATION_REUSE_BYTES;
         let cacheable = keep_doc
             && candidate.records < candidate.allocation_record_limit
             && !candidate.doc_budget_full
@@ -387,8 +390,15 @@ pub(super) async fn save_candidates(
             };
             timed!(
                 ShardSnapshotPersist,
-                persist_checkpoint_rows(tx, key, &candidate.id, candidate.had_tail_rows, checkpoint_model, model)
-                    .await
+                persist_checkpoint_rows(
+                    tx,
+                    key,
+                    &candidate.id,
+                    candidate.had_tail_rows,
+                    checkpoint_model,
+                    model
+                )
+                .await
             )?;
             candidate.had_tail_rows = false;
         } else {
@@ -447,17 +457,19 @@ async fn persist_checkpoint_rows(
     checkpoint_model: shard_checkpoint::Model,
     model: shard::Model,
 ) -> ItemResult<()> {
-    db!(shard_checkpoint::Entity::insert(checkpoint_model.into_active_model())
-        .on_conflict(
-            OnConflict::columns([
-                shard_checkpoint::Column::AppId,
-                shard_checkpoint::Column::WorkspaceId,
-                shard_checkpoint::Column::DocId
-            ])
-            .update_column(shard_checkpoint::Column::Snapshot)
-            .to_owned()
-        )
-        .exec_without_returning(tx))?;
+    db!(
+        shard_checkpoint::Entity::insert(checkpoint_model.into_active_model())
+            .on_conflict(
+                OnConflict::columns([
+                    shard_checkpoint::Column::AppId,
+                    shard_checkpoint::Column::WorkspaceId,
+                    shard_checkpoint::Column::DocId
+                ])
+                .update_column(shard_checkpoint::Column::Snapshot)
+                .to_owned()
+            )
+            .exec_without_returning(tx)
+    )?;
     if had_tail_rows {
         db!(shard_tail::Entity::delete_many()
             .filter(shard_tail::Column::AppId.eq(&key.app_id))
@@ -549,24 +561,21 @@ pub(super) async fn applied(
 impl Store {
     pub(crate) fn publish_items(&self, key: &ItemSpaceKey, values: Vec<Committed>) {
         let mut cache = self.item_cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache.candidate_bytes(
-            values.len(),
-            values.iter().map(|v| v.encoded_bytes).sum(),
-        );
+        cache.candidate_bytes(values.len(), values.iter().map(|v| v.encoded_bytes).sum());
         for value in values {
             cache.projected(value.projected_items, value.projected_edges);
             if let Some(doc) = value.doc {
-                cache.insert(
-                    key.clone(),
-                    value.id,
-                    value.revision,
-                    value.checkpoint_sequence,
-                    value.tail_batches as i32,
-                    value.tail_bytes as i32,
-                    value.snapshot_hash,
-                    value.encoded_bytes,
+                cache.insert(super::cache::Resident {
+                    key: key.clone(),
+                    id: value.id,
+                    revision: value.revision,
+                    checkpoint_sequence: value.checkpoint_sequence,
+                    tail_batches: value.tail_batches as i32,
+                    tail_bytes: value.tail_bytes as i32,
+                    snapshot_hash: value.snapshot_hash,
+                    bytes: value.encoded_bytes,
                     doc,
-                );
+                });
             } else {
                 cache.evict(key, &value.id);
                 cache.note_tail_state(key, &value.id, value.revision, value.tail_batches as i32);
@@ -626,10 +635,7 @@ impl Store {
         }
         let mut by_space: BTreeMap<ItemSpaceKey, BTreeMap<String, (bool, i64)>> = BTreeMap::new();
         for ((key, doc_id), rev) in pending {
-            by_space
-                .entry(key)
-                .or_default()
-                .insert(doc_id, (true, rev));
+            by_space.entry(key).or_default().insert(doc_id, (true, rev));
         }
         for ((key, doc_id), rev) in dirty {
             by_space
@@ -706,7 +712,8 @@ impl Store {
             let mut checkpointed = 0u64;
             for doc_id in doc_ids {
                 let mut loaded = Candidates::new();
-                self.load_shard(&tx, key, peer, &mut loaded, &doc_id).await?;
+                self.load_shard(&tx, key, peer, &mut loaded, &doc_id)
+                    .await?;
                 let mut candidate = loaded.remove(&doc_id).ok_or(ItemError::Schema)?;
                 let bytes = candidate.snapshot()?;
                 let snapshot_hash = blake3::hash(&bytes).as_bytes().to_vec();
@@ -807,7 +814,7 @@ impl Store {
         &self,
         key: &ItemSpaceKey,
         tx: DatabaseTransaction,
-        result: ItemResult<(T, Vec<Committed>, BTreeMap<String, (i64, u32)>)>,
+        result: ItemResult<(T, Vec<Committed>, DirtyShardRevisions)>,
     ) -> ItemResult<T> {
         match result {
             Ok((value, candidates, dirty)) => {
@@ -827,11 +834,10 @@ impl Store {
     }
     pub async fn item_rebuild_required(&self, key: &ItemSpaceKey) -> ItemResult<bool> {
         crdt::validate_key(key)?;
-        let row = db!(space::Entity::find_by_id((
-            key.app_id.clone(),
-            key.workspace_id.clone()
-        ))
-        .one(&self.connection))?;
+        let row = db!(
+            space::Entity::find_by_id((key.app_id.clone(), key.workspace_id.clone()))
+                .one(&self.connection)
+        )?;
         match row {
             Some(row) => {
                 state_for_rebuild(&row)?;
@@ -840,6 +846,10 @@ impl Store {
             None => Ok(false),
         }
     }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The allocation and write callback share the caller-owned transaction and candidate set."
+    )]
     pub(super) async fn allocate_shard(
         &self,
         tx: &DatabaseTransaction,
@@ -864,8 +874,8 @@ impl Store {
         let (estimates, write) = append;
         let append_to = |candidate: &mut Candidate| -> ItemResult<usize> {
             let room = limit.saturating_sub(candidate.records);
-            let added = candidate
-                .append_with_estimates(&estimates[..estimates.len().min(room)], &write)?;
+            let added =
+                candidate.append_with_estimates(&estimates[..estimates.len().min(room)], &write)?;
             if added > 0 && added == room {
                 candidate.allocation_record_limit = limit;
                 candidate.allocation_full = true;
@@ -889,9 +899,8 @@ impl Store {
             }
         }
         // A rejected cold candidate has no transaction changes to retain.
-        candidates.retain(|_, c| {
-            !(c.allocation_full || c.doc_budget_full) || c.doc.oplog_vv() != c.base
-        });
+        candidates
+            .retain(|_, c| !(c.allocation_full || c.doc_budget_full) || c.doc.oplog_vv() != c.base);
         {
             use shard::Column::*;
             let mut query = shards(key)

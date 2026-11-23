@@ -16,12 +16,17 @@ use sea_orm::{
     sea_query::{Alias, Cond, Expr, ExprTrait, Index, OnConflict, Order, Query, SelectStatement},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod additive;
 mod validation;
-pub(super) use validation::{EndpointLookup, EndpointView, compute_owner_issues};
-use validation::{IssueMode, owner_query, owner_rows, owner_table, validate_ids, validate_page};
+pub(super) use validation::{
+    Endpoint, EndpointLookup, EndpointView, Owner, Relation, compute_owner_issues,
+};
+use validation::{
+    IssueMode, owner_query, owner_rows, owner_table, validate_ids, validate_ids_with_known,
+    validate_page, validate_page_refs,
+};
 
 const MAX_DEFINITIONS: usize = 1024;
 #[derive(Default)]
@@ -248,19 +253,24 @@ pub(super) fn extract_definition(
     }))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The schema projection needs current and previous values under the same write transaction."
+)]
 pub(super) async fn project_item(
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,
+    space_id: Option<i64>,
     raw: Option<String>,
     value: &Item,
+    types_json: &str,
     old: Option<&item::Model>,
     changes: &mut Changes,
     next: i64,
     has_retainers: bool,
-) -> ItemResult<()> {
+) -> ItemResult<bool> {
     let id = &value.summary.id;
     changes.items.insert(id.clone());
-    let types_json = serde_json::to_string(&value.summary.types).map_err(|_| ItemError::Schema)?;
     if old.is_none_or(|v| v.types != types_json || v.alive != value.summary.alive) {
         // A missing Ref can predate its target. An Entry requires both endpoints
         // at projection time, so a new Item has no previous incident Entries.
@@ -277,7 +287,7 @@ pub(super) async fn project_item(
     let prior_kind = schema_kind(&old_types)?;
     let kind = schema_kind(&value.summary.types)?;
     if raw.is_none() && kind.is_none() && prior_kind.is_none() {
-        return Ok(());
+        return Ok(false);
     }
     let registration: Registration = serde_json::from_str(&raw.ok_or(ItemError::SchemaViolation)?)
         .map_err(|_| ItemError::Schema)?;
@@ -288,7 +298,10 @@ pub(super) async fn project_item(
     {
         return Err(ItemError::SchemaViolation);
     }
-    let space_id = physical_keys::ensure_space(tx, key).await?;
+    let space_id = match space_id {
+        Some(id) => id,
+        None => physical_keys::ensure_space(tx, key).await?,
+    };
     let name_id = physical_keys::intern_name(tx, space_id, &registration.name).await?;
     let item_id = physical_keys::uuid_bytes(id)?;
     let existing = db!(definition::Entity::find_by_id((space_id, item_id.clone())).one(tx))?;
@@ -317,7 +330,7 @@ pub(super) async fn project_item(
         .as_ref()
         .is_some_and(|old| old.active == model.active && old.definition == model.definition)
     {
-        return Ok(());
+        return Ok(false);
     }
     // Capture the prior rule while it is still available, before upserting
     // this definition. Reconcile checks the winner against the final registry.
@@ -345,7 +358,7 @@ pub(super) async fn project_item(
                 .to_owned()
         )
         .exec_without_returning(tx))?;
-    Ok(())
+    Ok(true)
 }
 
 enum Rule {
@@ -517,11 +530,11 @@ fn registry_rows(rows: Vec<RegisteredDefinition>) -> ItemResult<Registry> {
 pub(super) fn indexed_properties(reg: &Registry) -> BTreeSet<String> {
     reg.properties
         .iter()
-        .filter_map(|(name, selected)| {
-            (selected.active
-                && matches!(&selected.rule, Some(Rule::Property(rule)) if rule.value_index))
-            .then(|| name.clone())
+        .filter(|&(_name, selected)| {
+            selected.active
+                && matches!(&selected.rule, Some(Rule::Property(rule)) if rule.value_index)
         })
+        .map(|(name, _selected)| name.clone())
         .collect()
 }
 
@@ -813,6 +826,8 @@ async fn property_users(
 async fn reference_users(
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,
+    space_id: Option<i64>,
+    mut dict_cache: Option<&mut physical_keys::DictionaryCache>,
     targets: &BTreeSet<String>,
     reg: &Registry,
     reject_new: bool,
@@ -820,30 +835,48 @@ async fn reference_users(
     if targets.is_empty() {
         return Ok(());
     }
+    let ref_properties: Vec<&str> = reg
+        .properties
+        .iter()
+        .filter_map(|(name, selected)| {
+            matches!(&selected.rule, Some(Rule::Property(rule)) if rule.value_type == ItemSchemaValueType::Ref)
+                .then_some(name.as_str())
+        })
+        .collect();
+    if ref_properties.is_empty() {
+        return Ok(());
+    }
+    let space_id = match space_id {
+        Some(id) => id,
+        None => match physical_keys::find_space(tx, key).await? {
+            Some(id) => id,
+            None => return Ok(()),
+        },
+    };
     let targets = targets
         .iter()
         .map(|target| physical_keys::uuid_bytes(target))
         .collect::<ItemResult<Vec<_>>>()?;
-    let page_size = MAX_ITEM_PAGE as usize;
-    for (name, selected) in &reg.properties {
-        if !matches!(&selected.rule, Some(Rule::Property(rule)) if rule.value_type == ItemSchemaValueType::Ref)
-        {
+    let chunk_size = 512usize;
+    for name in ref_properties {
+        let property_id = match dict_cache.as_deref_mut() {
+            Some(cache) => cache.find_name(tx, space_id, name).await?,
+            None => physical_keys::find_name(tx, space_id, name).await?,
+        };
+        let Some(property_id) = property_id else {
             continue;
-        }
-        for targets in targets.chunks(page_size) {
+        };
+        for targets in targets.chunks(chunk_size) {
             let mut after = None;
             loop {
                 let mut q = Query::select();
                 let order = ["target_id", "owner_kind", "owner_key"];
                 q.columns(order.map(Alias::new))
                     .from_as(Alias::new("weft_item_reference"), Alias::new("r"));
-                scope(&mut q, "r", key);
-                q.and_where(col("r", "property_id").eq(physical_keys::name_expr(
-                    physical_keys::space_expr(key),
-                    name,
-                )))
-                .and_where(col("r", "target_id").is_in(targets.iter().cloned()))
-                .limit(MAX_ITEM_PAGE as u64);
+                q.and_where(col("r", "space_id").eq(space_id))
+                    .and_where(col("r", "property_id").eq(property_id))
+                    .and_where(col("r", "target_id").is_in(targets.iter().cloned()))
+                    .limit(MAX_ITEM_PAGE as u64);
                 // Seek in lookup-index order even when one target has many users.
                 // Both the returned page and the input parameter set stay bounded.
                 for column in order {
@@ -1031,17 +1064,23 @@ async fn relation_users(
     }
     Ok(())
 }
-pub(super) async fn reconcile<'a>(
+pub(super) struct ReconcileInput<'a> {
+    pub space_id: Option<i64>,
+    pub registry: Option<&'a Registry>,
+    pub projected_items: &'a BTreeMap<String, Owner>,
+    pub projected_edges: &'a BTreeMap<String, Owner>,
+    pub known_endpoints: &'a HashMap<uuid::Uuid, Endpoint>,
+    pub dict_cache: &'a mut physical_keys::DictionaryCache,
+}
+
+pub(super) async fn reconcile_with_context<'a>(
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,
     changes: impl Iterator<Item = &'a Changes>,
     reject_new: bool,
     next: i64,
+    input: Option<ReconcileInput<'_>>,
 ) -> ItemResult<()> {
-    let reg = registry(tx, key).await?;
-    if reg.types.is_empty() && reg.properties.is_empty() && reg.relations.is_empty() {
-        return Ok(());
-    }
     let mut all = Changes::default();
     for c in changes {
         all.items.extend(c.items.iter().cloned());
@@ -1056,31 +1095,82 @@ pub(super) async fn reconcile<'a>(
         all.relation_sources
             .extend(c.relation_sources.iter().cloned());
     }
-    validate_ids(
-        tx,
-        key,
-        "item",
-        all.items.iter().map(String::as_str),
-        &reg,
-        reject_new,
-    )
-    .await?;
-    validate_ids(
-        tx,
-        key,
-        "edge",
-        all.edges.iter().map(String::as_str),
-        &reg,
-        reject_new,
-    )
-    .await?;
+    let owned_reg;
+    let reg = match input
+        .as_ref()
+        .and_then(|ctx| all.definitions.is_empty().then_some(ctx.registry).flatten())
+    {
+        Some(reg) => reg,
+        None => {
+            owned_reg = registry(tx, key).await?;
+            &owned_reg
+        }
+    };
+    if reg.types.is_empty() && reg.properties.is_empty() && reg.relations.is_empty() {
+        return Ok(());
+    }
+    let empty_owners = BTreeMap::new();
+    let empty_endpoints = HashMap::new();
+    let (space_id, projected_items, projected_edges, known_endpoints, dict_cache) = match input {
+        Some(ctx) => (
+            ctx.space_id,
+            ctx.projected_items,
+            ctx.projected_edges,
+            ctx.known_endpoints,
+            Some(ctx.dict_cache),
+        ),
+        None => (None, &empty_owners, &empty_owners, &empty_endpoints, None),
+    };
+    for (kind, ids, projected) in [
+        ("item", &all.items, projected_items),
+        ("edge", &all.edges, projected_edges),
+    ] {
+        if ids.is_empty() {
+            continue;
+        }
+        let mut in_memory = Vec::new();
+        let mut missing = Vec::new();
+        for id in ids {
+            if let Some(owner) = projected.get(id) {
+                in_memory.push(owner);
+            } else {
+                missing.push(id.as_str());
+            }
+        }
+        for page in in_memory.chunks(MAX_ITEM_PAGE as usize) {
+            validate_page_refs(
+                tx,
+                key,
+                space_id,
+                kind,
+                page,
+                reg,
+                IssueMode::Reconcile { reject_new },
+                known_endpoints,
+            )
+            .await?;
+        }
+        if !missing.is_empty() {
+            validate_ids_with_known(
+                tx,
+                key,
+                space_id,
+                kind,
+                missing.into_iter(),
+                reg,
+                reject_new,
+                known_endpoints,
+            )
+            .await?;
+        }
+    }
     if !all.definitions.is_empty() {
         validate_ids(
             tx,
             key,
             "item",
             reg.definition_issues.keys().map(String::as_str),
-            &reg,
+            reg,
             reject_new,
         )
         .await?;
@@ -1090,26 +1180,35 @@ pub(super) async fn reconcile<'a>(
     let single_definition = all.definitions.len() == 1;
     for ((kind, name), enable) in all.definitions {
         if kind == "type" {
-            type_users(tx, key, &name, &reg, reject_new).await?;
+            type_users(tx, key, &name, reg, reject_new).await?;
         } else if kind == "property" {
             if single_definition
                 && enable
                     .as_deref()
-                    .is_some_and(|id| additive::is_winner(&reg, &name, id))
+                    .is_some_and(|id| additive::is_winner(reg, &name, id))
             {
-                additive::project(tx, key, &name, &reg, next).await?;
+                additive::project(tx, key, &name, reg, next).await?;
             } else {
-                property_users(tx, key, &name, &reg, reject_new, next).await?;
+                property_users(tx, key, &name, reg, reject_new, next).await?;
             }
         } else {
-            relation_users(tx, key, Some(&name), None, None, &reg, reject_new).await?;
+            relation_users(tx, key, Some(&name), None, None, reg, reject_new).await?;
         }
     }
-    reference_users(tx, key, &all.reference_targets, &reg, reject_new).await?;
+    reference_users(
+        tx,
+        key,
+        space_id,
+        dict_cache,
+        &all.reference_targets,
+        reg,
+        reject_new,
+    )
+    .await?;
     if !reg.relations.is_empty() {
         for id in all.relation_endpoints {
-            relation_users(tx, key, None, None, Some(&id), &reg, reject_new).await?;
-            one_target_users(tx, key, &id, &reg, reject_new).await?;
+            relation_users(tx, key, None, None, Some(&id), reg, reject_new).await?;
+            one_target_users(tx, key, &id, reg, reject_new).await?;
         }
     }
     for (relation, source) in all.relation_sources {
@@ -1121,7 +1220,7 @@ pub(super) async fn reconcile<'a>(
                 Some(&relation),
                 Some(&source),
                 None,
-                &reg,
+                reg,
                 reject_new,
             )
             .await?;

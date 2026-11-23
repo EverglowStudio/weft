@@ -8,7 +8,7 @@ use sea_orm::{
         SelectStatement, Table,
     },
 };
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 /// The persisted EAV kind is local to the SQL projection, never the wire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,56 +54,153 @@ const PATHS: &str = "weft_item_path";
 const MAX_CACHE_ENTRIES: usize = 1024;
 const MAX_CACHE_KEY_BYTES: usize = 1024 * 1024;
 
+#[derive(Default)]
+pub(super) struct DictionaryCache {
+    names: HashMap<String, i64>,
+    paths: HashMap<String, i64>,
+    single_paths: HashMap<String, (i64, Arc<str>)>,
+    key_bytes: usize,
+}
+
+impl DictionaryCache {
+    fn can_cache(&self, key_bytes: usize) -> bool {
+        self.names.len() + self.paths.len() + self.single_paths.len() < MAX_CACHE_ENTRIES
+            && key_bytes <= MAX_CACHE_KEY_BYTES - self.key_bytes
+    }
+
+    pub(super) async fn find_name(
+        &mut self,
+        tx: &DatabaseTransaction,
+        space_id: i64,
+        name: &str,
+    ) -> ItemResult<Option<i64>> {
+        if let Some(id) = self.names.get(name) {
+            return Ok(Some(*id));
+        }
+        let id = find_name(tx, space_id, name).await?;
+        if let Some(id) = id
+            && self.can_cache(name.len())
+        {
+            self.key_bytes += name.len();
+            self.names.insert(name.to_owned(), id);
+        }
+        Ok(id)
+    }
+}
+
 /// One projection batch's dictionary, bound to its locked transaction and space.
 /// Only successful interns are cached. Full values decide identity, and names
 /// and canonical path JSON share both limits. Overflow keeps using the database.
 pub(super) struct Dictionary<'tx> {
     tx: &'tx DatabaseTransaction,
     space_id: i64,
-    names: HashMap<String, i64>,
-    paths: HashMap<String, i64>,
-    key_bytes: usize,
+    cache: DictionaryCache,
 }
 
 impl<'tx> Dictionary<'tx> {
+    #[cfg(test)]
     pub(super) fn new(tx: &'tx DatabaseTransaction, space_id: i64) -> Self {
+        Self::with_cache(tx, space_id, DictionaryCache::default())
+    }
+
+    pub(super) fn with_cache(
+        tx: &'tx DatabaseTransaction,
+        space_id: i64,
+        cache: DictionaryCache,
+    ) -> Self {
         Self {
             tx,
             space_id,
-            names: HashMap::new(),
-            paths: HashMap::new(),
-            key_bytes: 0,
+            cache,
         }
     }
 
-    fn can_cache(&self, key_bytes: usize) -> bool {
-        self.names.len() + self.paths.len() < MAX_CACHE_ENTRIES
-            && key_bytes <= MAX_CACHE_KEY_BYTES - self.key_bytes
+    pub(super) fn into_cache(self) -> DictionaryCache {
+        self.cache
     }
 
     pub(super) async fn name_id(&mut self, name: &str) -> ItemResult<i64> {
-        if let Some(id) = self.names.get(name) {
+        if let Some(id) = self.cache.names.get(name) {
             return Ok(*id);
         }
         let id = intern_name(self.tx, self.space_id, name).await?;
-        if self.can_cache(name.len()) {
-            self.key_bytes += name.len();
-            self.names.insert(name.to_owned(), id);
+        if self.cache.can_cache(name.len()) {
+            self.cache.key_bytes += name.len();
+            self.cache.names.insert(name.to_owned(), id);
         }
         Ok(id)
     }
 
+    #[cfg(test)]
     pub(super) async fn path_id(&mut self, path: &[String]) -> ItemResult<i64> {
+        if let [root] = path {
+            return Ok(self.single_segment_path(root).await?.0);
+        }
+        let root = path.first().ok_or(ItemError::InvalidPage)?;
         let encoded = serde_json::to_string(path).map_err(|_| ItemError::InvalidPage)?;
-        if let Some(id) = self.paths.get(&encoded) {
+        self.path_id_encoded(&encoded, root).await
+    }
+
+    pub(super) async fn single_segment_path(&mut self, root: &str) -> ItemResult<(i64, Arc<str>)> {
+        if let Some((id, encoded)) = self.cache.single_paths.get(root) {
+            return Ok((*id, encoded.clone()));
+        }
+        let encoded = serde_json::to_string(&[root]).map_err(|_| ItemError::InvalidPage)?;
+        let id = self.path_id_encoded(&encoded, root).await?;
+        let shared: Arc<str> = Arc::from(encoded);
+        let extra = root.len().saturating_add(shared.len());
+        if self.cache.can_cache(extra) {
+            self.cache.key_bytes += extra;
+            self.cache
+                .single_paths
+                .insert(root.to_owned(), (id, shared.clone()));
+        }
+        Ok((id, shared))
+    }
+
+    pub(super) async fn path_id_encoded(&mut self, encoded: &str, root: &str) -> ItemResult<i64> {
+        if let Some(id) = self.cache.paths.get(encoded) {
             return Ok(*id);
         }
-        let id = intern_path(self.tx, self.space_id, path).await?;
-        if self.can_cache(encoded.len()) {
-            self.key_bytes += encoded.len();
-            self.paths.insert(encoded, id);
+        let id = self.intern_path_encoded(encoded, root).await?;
+        if self.cache.can_cache(encoded.len()) {
+            self.cache.key_bytes += encoded.len();
+            self.cache.paths.insert(encoded.to_owned(), id);
         }
         Ok(id)
+    }
+
+    async fn intern_path_encoded(&mut self, encoded: &str, root: &str) -> ItemResult<i64> {
+        if self.space_id <= 0 {
+            return Err(ItemError::Schema);
+        }
+        let hash = blake3::hash(encoded.as_bytes()).as_bytes().to_vec();
+        let query = Query::select()
+            .column(Alias::new("path_id"))
+            .from(Alias::new(PATHS))
+            .and_where(col("space_id").eq(self.space_id))
+            .and_where(col("path_hash").eq(hash.clone()))
+            .and_where(col("path").eq(encoded))
+            .to_owned();
+        if let Some(row) = db!(self.tx.query_one(&query))? {
+            return positive(&row, "path_id");
+        }
+        let root_name_id = self.name_id(root).await?;
+        let insert = Query::insert()
+            .into_table(Alias::new(PATHS))
+            .columns(["space_id", "path_hash", "path", "root_name_id"].map(Alias::new))
+            .values_panic([
+                self.space_id.into(),
+                hash.into(),
+                encoded.into(),
+                root_name_id.into(),
+            ])
+            .returning_col(Alias::new("path_id"))
+            .to_owned();
+        positive(
+            &db!(self.tx.query_one(&insert))?.ok_or(ItemError::Schema)?,
+            "path_id",
+        )
     }
 }
 
@@ -249,6 +346,25 @@ pub(crate) async fn ensure_space(tx: &DatabaseTransaction, key: &ItemSpaceKey) -
         .to_owned();
     db!(tx.execute(&insert))?;
     find_space(tx, key).await?.ok_or(ItemError::Schema)
+}
+
+pub(crate) async fn find_name(
+    tx: &DatabaseTransaction,
+    space_id: i64,
+    name: &str,
+) -> ItemResult<Option<i64>> {
+    if space_id <= 0 {
+        return Err(ItemError::Schema);
+    }
+    let query = Query::select()
+        .column(Alias::new("name_id"))
+        .from(Alias::new(NAMES))
+        .and_where(col("space_id").eq(space_id))
+        .and_where(col("name").eq(name))
+        .to_owned();
+    db!(tx.query_one(&query))?
+        .map(|row| positive(&row, "name_id"))
+        .transpose()
 }
 
 pub(crate) async fn intern_name(

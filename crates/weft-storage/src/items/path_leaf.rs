@@ -16,8 +16,11 @@ fn call(name: &str, args: impl IntoIterator<Item = Expr>) -> Expr {
 /// safely representing Unicode, backslashes and NUL without convert_from.
 pub(super) fn leaf(backend: DbBackend, value_data: Expr) -> Expr {
     let raw = match backend {
-        DbBackend::Postgres => call("encode", [value_data, Expr::Constant("escape".into())]),
-        DbBackend::Sqlite => value_data.cast_as("TEXT"),
+        DbBackend::Postgres => call(
+            "encode",
+            [value_data.clone(), Expr::Constant("escape".into())],
+        ),
+        DbBackend::Sqlite => value_data.clone().cast_as("TEXT"),
         _ => unreachable!("path-leaf expressions require SQLite or PostgreSQL"),
     };
     // Removing every non-slash character from the end leaves the last slash.
@@ -32,7 +35,22 @@ pub(super) fn leaf(backend: DbBackend, value_data: Expr) -> Expr {
     );
     let start =
         call("length", [call("rtrim", [raw.clone(), non_slash])]).add(Expr::Constant(1_i32.into()));
-    match backend {
+    let has_no_slash = match backend {
+        DbBackend::Postgres => call(
+            "pg_catalog.position",
+            [value_data.clone(), Expr::Constant(vec![b'/'].into())],
+        ),
+        DbBackend::Sqlite => call(
+            "instr",
+            [
+                value_data.clone(),
+                Expr::Constant("/".into()).cast_as("BLOB"),
+            ],
+        ),
+        _ => unreachable!("path-leaf expressions require SQLite or PostgreSQL"),
+    }
+    .eq(Expr::Constant(0_i32.into()));
+    let slow = match backend {
         // The ordinary substring(text, start) call is the same immutable
         // operation as SQL's substring(text FROM start) spelling.
         DbBackend::Postgres => call(
@@ -44,7 +62,8 @@ pub(super) fn leaf(backend: DbBackend, value_data: Expr) -> Expr {
         ),
         DbBackend::Sqlite => call("substr", [raw, start]).cast_as("BLOB"),
         _ => unreachable!("path-leaf expressions require SQLite or PostgreSQL"),
-    }
+    };
+    Expr::case(has_no_slash, value_data).finally(slow).into()
 }
 
 /// DDL and prepared queries must use the same expression, including literals.
@@ -121,7 +140,7 @@ pub(super) fn condition(
     .eq(Expr::Constant(0_i32.into()));
     let mut result = Cond::all()
         .add(column("path_id").eq(physical_keys::path_expr(space, path)?))
-        .add(column("value_kind").eq("string"))
+        .add(column("value_kind").eq(Expr::Constant("string".into())))
         .add(no_nul);
     if !prefix {
         return Ok(result.add(key.eq(key_bytes)).add(full.eq(bytes.to_vec())));

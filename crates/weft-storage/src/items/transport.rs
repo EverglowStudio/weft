@@ -34,10 +34,8 @@ impl AppliedShards {
             return;
         }
         for value in &values {
-            self.dirty.insert(
-                value.id.clone(),
-                (value.revision, value.tail_batches),
-            );
+            self.dirty
+                .insert(value.id.clone(), (value.revision, value.tail_batches));
         }
         self.latest = values;
     }
@@ -63,6 +61,44 @@ pub(super) fn bounded_json<T: Serialize + ?Sized>(value: &T, max: usize) -> Item
     let mut writer = Bounded { bytes: vec![], max };
     serde_json::to_writer(&mut writer, value).map_err(|_| ItemError::Capacity)?;
     Ok(writer.bytes)
+}
+
+pub(super) fn bounded_json_blake3<T: Serialize + ?Sized>(
+    value: &T,
+    max: usize,
+    context: &str,
+) -> ItemResult<Vec<u8>> {
+    struct BoundedHash {
+        hasher: blake3::Hasher,
+        written: usize,
+        max: usize,
+    }
+    impl Write for BoundedHash {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if buf.len() > self.max.saturating_sub(self.written) {
+                return Err(std::io::Error::other("JSON budget"));
+            }
+            self.hasher.update(buf);
+            self.written += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = BoundedHash {
+        hasher: blake3::Hasher::new_derive_key(context),
+        written: 0,
+        max,
+    };
+    // JSON emits many short tokens. Aggregate them before hashing while retaining
+    // the byte budget and the canonical serialized command used for replay.
+    {
+        let mut buffered = std::io::BufWriter::new(&mut writer);
+        serde_json::to_writer(&mut buffered, value).map_err(|_| ItemError::Capacity)?;
+        buffered.flush().map_err(|_| ItemError::Capacity)?;
+    }
+    Ok(writer.hasher.finalize().as_bytes().to_vec())
 }
 fn hash_valid(hash: &str) -> bool {
     hash.len() == 64
@@ -247,6 +283,88 @@ pub(super) async fn stage_manifest(
             .exec_without_returning(tx)
     )?;
     Ok((old, false))
+}
+
+pub(super) async fn stage_local_operation_and_chunks(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+    row: &mut super::entities::space::Model,
+    manifest: &ItemManifest,
+    fragments: Vec<Vec<u8>>,
+) -> ItemResult<operation::Model> {
+    let bytes = validate_manifest(key, manifest)?;
+    if manifest.parts.len() != fragments.len() {
+        return Err(ItemError::InvalidBatch);
+    }
+    let conflict = db!(persistence::operations(key)
+        .select_only()
+        .column(operation::Column::BatchId)
+        .filter(
+            Cond::any()
+                .add(operation::Column::BatchId.eq(&manifest.batch_id))
+                .add(operation::Column::CommandId.eq(&manifest.command_id))
+                .add(
+                    Cond::all()
+                        .add(operation::Column::Writer.eq(manifest.writer.peer_id.to_string()))
+                        .add(operation::Column::Counter.eq(manifest.writer.counter as i32))
+                )
+        )
+        .into_tuple::<String>()
+        .one(tx))?;
+    if conflict.is_some() {
+        return Err(ItemError::Conflict);
+    }
+    row.pending = row.pending.checked_add(1).ok_or(ItemError::Capacity)?;
+    row.head = row.head.checked_add(1).ok_or(ItemError::Capacity)?;
+    let model = operation::Model {
+        app_id: key.app_id.clone(),
+        workspace_id: key.workspace_id.clone(),
+        batch_id: manifest.batch_id.clone(),
+        sequence: Some(row.head),
+        change_sequence: None,
+        writer: Some(manifest.writer.peer_id.to_string()),
+        counter: Some(manifest.writer.counter as i32),
+        command_id: Some(manifest.command_id.clone()),
+        command_digest: Some(manifest.command_digest.clone()),
+        manifest_bytes: bytes.len() as i32,
+        doc_ids: serde_json::to_vec(&manifest.parts.iter().map(|p| &p.doc_id).collect::<Vec<_>>())
+            .map_err(|_| ItemError::Crdt)?,
+        durable: false,
+        applied: false,
+        manifest: Some(bytes),
+    };
+    db!(operation::Entity::insert(model.clone().into_active_model()).exec_without_returning(tx))?;
+    const CHUNK_INSERT_BATCH: usize = 16;
+    let mut batch = Vec::with_capacity(CHUNK_INSERT_BATCH);
+    for (part, raw) in manifest.parts.iter().zip(fragments) {
+        if raw.len() != part.bytes as usize {
+            return Err(ItemError::InvalidBatch);
+        }
+        row.raw_bytes = row
+            .raw_bytes
+            .checked_add(raw.len() as i64)
+            .ok_or(ItemError::Capacity)?;
+        for (index, chunk_bytes) in raw.chunks(MAX_ITEM_FRAGMENT_CHUNK_BYTES).enumerate() {
+            batch.push(chunk::ActiveModel {
+                app_id: Set(key.app_id.clone()),
+                workspace_id: Set(key.workspace_id.clone()),
+                batch_id: Set(manifest.batch_id.clone()),
+                doc_id: Set(part.doc_id.clone()),
+                offset: Set((index * MAX_ITEM_FRAGMENT_CHUNK_BYTES) as i32),
+                total_bytes: Set(part.bytes as i32),
+                hash: Set(part.hash.clone()),
+                raw: Set(chunk_bytes.to_vec()),
+            });
+            if batch.len() == CHUNK_INSERT_BATCH {
+                db!(chunk::Entity::insert_many(std::mem::take(&mut batch))
+                    .exec_without_returning(tx))?;
+            }
+        }
+    }
+    if !batch.is_empty() {
+        db!(chunk::Entity::insert_many(batch).exec_without_returning(tx))?;
+    }
+    Ok(model)
 }
 pub(super) async fn put_chunk(
     tx: &DatabaseTransaction,
@@ -501,12 +619,13 @@ impl Store {
         let next = row.change_head.checked_add(1).ok_or(ItemError::Capacity)?;
         let mut proj_ctx = projection::ProjectionContext::new(tx, key).await?;
         projection::project_candidates(tx, key, row, &mut candidates, next, &mut proj_ctx).await?;
-        graph_schema::reconcile(
+        graph_schema::reconcile_with_context(
             tx,
             key,
             candidates.values().map(|c| &c.changes),
             false,
             next,
+            Some(proj_ctx.reconcile_input()),
         )
         .await?;
         self.item_cache

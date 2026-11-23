@@ -1012,7 +1012,7 @@ async fn five_field_calendar_probes_all_ten_time_paths_by_owner_primary_key() {
     assert_eq!(probes.len(), 10, "{details:#?}");
     for probe in probes {
         assert!(
-            probe.starts_with("SEARCH dt USING INDEX sqlite_autoindex_weft_item_time_"),
+            probe.starts_with("SEARCH dt USING PRIMARY KEY ("),
             "{probe}"
         );
         for key in ["space_id=?", "owner_kind=?", "owner_key=?", "path_id=?"] {

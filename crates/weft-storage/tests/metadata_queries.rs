@@ -1251,7 +1251,11 @@ async fn dto_only_contract(store: &Store) {
     store.item_checkpoint(&key).await.unwrap();
     for (table, column, value) in [
         ("weft_item", "properties", Expr::val("not-json")),
-        ("weft_item_shard_checkpoint", "snapshot", Expr::val(vec![0_u8])),
+        (
+            "weft_item_shard_checkpoint",
+            "snapshot",
+            Expr::val(vec![0_u8]),
+        ),
     ] {
         let update = Query::update()
             .table(Alias::new(table))
@@ -1995,7 +1999,7 @@ async fn candidate_query_contract(store: &Store) {
                     "Item identity must precede its Type probe: {plan:?}"
                 );
                 assert!(
-                    line.contains("sqlite_autoindex_weft_item_type_1")
+                    line.contains(" USING PRIMARY KEY (")
                         && line.contains("space_id=?")
                         && line.contains("owner_kind=?")
                         && line.contains("owner_key=?")

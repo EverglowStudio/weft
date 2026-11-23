@@ -2,6 +2,7 @@
 use super::*;
 use crate::items::physical_keys::{OwnerKey, OwnerKind};
 use sea_orm::QueryResult;
+use std::collections::HashMap;
 
 #[derive(Clone, Copy)]
 pub(super) enum IssueMode {
@@ -10,24 +11,25 @@ pub(super) enum IssueMode {
     Cleared,
 }
 
-struct Relation {
-    name: String,
-    source: String,
-    target: String,
+pub(in crate::items) struct Relation {
+    pub name: String,
+    pub source: String,
+    pub target: String,
 }
 
-pub(super) struct Owner {
+pub(in crate::items) struct Owner {
     pub id: String,
-    pub(super) key: OwnerKey,
-    alive: bool,
-    types: String,
-    pub(super) properties: ItemProperties,
-    relation: Option<Relation>,
+    pub(in crate::items) key: OwnerKey,
+    pub alive: bool,
+    pub types: Vec<String>,
+    pub(in crate::items) properties: ItemProperties,
+    pub relation: Option<Relation>,
+    pub(in crate::items) is_new: bool,
 }
 
-struct Endpoint {
-    alive: bool,
-    types: String,
+pub(in crate::items) struct Endpoint {
+    pub alive: bool,
+    pub types: Vec<String>,
 }
 
 pub(in crate::items) struct EndpointView<'a> {
@@ -115,20 +117,33 @@ pub(in crate::items) fn compute_owner_issues(
             }
         }
     }
-    if let Some((relation_name, source_id, target_id)) = relation {
-        if let Some(selected) = reg.relations.get(relation_name) {
-            let source = endpoints.lookup_endpoint(source_id).ok_or(ItemError::Schema)?;
-            let target = endpoints.lookup_endpoint(target_id).ok_or(ItemError::Schema)?;
-            if source.alive && target.alive {
-                if let Some(Rule::Relation(rule)) = ready(selected, &mut issues) {
-                    for (item, required, code) in [
-                        (&source, &rule.source_types, ItemSchemaIssueCode::SourceTypes),
-                        (&target, &rule.target_types, ItemSchemaIssueCode::TargetTypes),
-                    ] {
-                        if !required.iter().all(|r| item.types.contains(r)) {
-                            issues.insert((selected.id.clone(), code));
-                        }
-                    }
+    if let Some((relation_name, source_id, target_id)) = relation
+        && let Some(selected) = reg.relations.get(relation_name)
+    {
+        let source = endpoints
+            .lookup_endpoint(source_id)
+            .ok_or(ItemError::Schema)?;
+        let target = endpoints
+            .lookup_endpoint(target_id)
+            .ok_or(ItemError::Schema)?;
+        if source.alive
+            && target.alive
+            && let Some(Rule::Relation(rule)) = ready(selected, &mut issues)
+        {
+            for (item, required, code) in [
+                (
+                    &source,
+                    &rule.source_types,
+                    ItemSchemaIssueCode::SourceTypes,
+                ),
+                (
+                    &target,
+                    &rule.target_types,
+                    ItemSchemaIssueCode::TargetTypes,
+                ),
+            ] {
+                if !required.iter().all(|r| item.types.contains(r)) {
+                    issues.insert((selected.id.clone(), code));
                 }
             }
         }
@@ -139,7 +154,18 @@ pub(in crate::items) fn compute_owner_issues(
         .collect()
 }
 
-type Endpoints = BTreeMap<String, Endpoint>;
+struct EndpointSet<'a> {
+    known: &'a HashMap<uuid::Uuid, Endpoint>,
+    fetched: HashMap<uuid::Uuid, Endpoint>,
+}
+
+impl<'a> EndpointSet<'a> {
+    fn get(&self, id: &str) -> Option<&Endpoint> {
+        let uuid = crdt::node_id(id).ok()?;
+        self.fetched.get(&uuid).or_else(|| self.known.get(&uuid))
+    }
+}
+
 type Issues = BTreeSet<(String, ItemSchemaIssueCode)>;
 
 pub(super) fn owner_table(kind: &str) -> ItemResult<(&'static str, &'static str)> {
@@ -187,11 +213,12 @@ pub(super) fn owner_rows(rows: Vec<QueryResult>, kind: &str) -> ItemResult<Vec<O
                 OwnerKind::Edge => OwnerKey::Edge(local_id),
             };
             let alive = row.try_get("", "alive")?;
+            let types_raw: String = row.try_get("", "types")?;
             Ok(Owner {
                 id: physical_keys::uuid_result(&row, "", "owner_id")?,
                 key,
                 alive,
-                types: row.try_get("", "types")?,
+                types: serde_json::from_str(&types_raw).map_err(|_| ItemError::Schema)?,
                 properties: serde_json::from_str(&row.try_get::<String>("", "properties")?)
                     .map_err(|_| ItemError::Schema)?,
                 relation: if kind == OwnerKind::Edge {
@@ -203,6 +230,7 @@ pub(super) fn owner_rows(rows: Vec<QueryResult>, kind: &str) -> ItemResult<Vec<O
                 } else {
                     None
                 },
+                is_new: false,
             })
         })
         .collect()
@@ -218,20 +246,28 @@ fn members<'a>(
     }
 }
 
-async fn endpoints(
+async fn endpoints<'a>(
     tx: &DatabaseTransaction,
+    space_id: Option<i64>,
     key: &ItemSpaceKey,
-    owners: &[Owner],
+    owners: &[&Owner],
     reg: &Registry,
-) -> ItemResult<Endpoints> {
+    known: &'a HashMap<uuid::Uuid, Endpoint>,
+) -> ItemResult<EndpointSet<'a>> {
     // This set lives for one owner page only. Ref fanout is bounded by each
     // owner's existing property-byte limit; SQL parameters are bounded below.
-    let mut ids = BTreeSet::new();
+    let mut missing = BTreeSet::new();
     for owner in owners.iter().filter(|owner| owner.alive) {
-        if let Some(relation) = &owner.relation {
-            if reg.relations.contains_key(&relation.name) {
-                ids.insert(relation.source.as_str());
-                ids.insert(relation.target.as_str());
+        if let Some(relation) = &owner.relation
+            && reg.relations.contains_key(&relation.name)
+        {
+            let source = crdt::node_id(&relation.source)?;
+            if !known.contains_key(&source) {
+                missing.insert(source);
+            }
+            let target = crdt::node_id(&relation.target)?;
+            if !known.contains_key(&target) {
+                missing.insert(target);
             }
         }
         for (name, value) in &owner.properties {
@@ -248,48 +284,50 @@ async fn endpoints(
                 continue;
             }
             for value in members(rule, value).into_iter().flatten() {
-                if let Some(id) = value.as_str().filter(|id| crdt::node_id(id).is_ok()) {
-                    ids.insert(id);
+                if let Some(id) = value.as_str()
+                    && let Ok(uuid) = crdt::node_id(id)
+                    && !known.contains_key(&uuid)
+                {
+                    missing.insert(uuid);
                 }
             }
         }
     }
-    let ids: Vec<_> = ids.into_iter().collect();
-    let mut result = Endpoints::new();
-    for ids in ids.chunks(MAX_ITEM_PAGE as usize) {
-        let rows = db!(item::Entity::find()
-            .select_only()
-            .columns([
-                item::Column::ItemId,
-                item::Column::Alive,
-                item::Column::Types
-            ])
-            .filter(
-                item::Column::SpaceId
-                    .into_expr()
-                    .eq(physical_keys::space_expr(key))
-            )
-            .filter(
-                item::Column::ItemId.is_in(
-                    ids.iter()
-                        .map(|id| physical_keys::uuid_bytes(id))
-                        .collect::<ItemResult<Vec<_>>>()?
-                )
-            )
-            .into_tuple::<(Vec<u8>, bool, String)>()
-            .all(tx))?;
-        for (id, alive, types) in rows {
-            result.insert(physical_keys::uuid_string(&id)?, Endpoint { alive, types });
+    let mut fetched = HashMap::new();
+    if !missing.is_empty() {
+        let space_filter = match space_id {
+            Some(id) => Expr::val(id),
+            None => physical_keys::space_expr(key),
+        };
+        let ids: Vec<_> = missing.into_iter().collect();
+        for ids in ids.chunks(MAX_ITEM_PAGE as usize) {
+            let rows = db!(item::Entity::find()
+                .select_only()
+                .columns([
+                    item::Column::ItemId,
+                    item::Column::Alive,
+                    item::Column::Types
+                ])
+                .filter(item::Column::SpaceId.into_expr().eq(space_filter.clone()))
+                .filter(item::Column::ItemId.is_in(ids.iter().map(|id| id.as_bytes().to_vec())))
+                .into_tuple::<(Vec<u8>, bool, String)>()
+                .all(tx))?;
+            for (id, alive, types_raw) in rows {
+                let uuid = uuid::Uuid::from_slice(&id).map_err(|_| ItemError::Schema)?;
+                let types = serde_json::from_str(&types_raw).map_err(|_| ItemError::Schema)?;
+                fetched.insert(uuid, Endpoint { alive, types });
+            }
         }
     }
-    Ok(result)
+    Ok(EndpointSet { known, fetched })
 }
 
 async fn multiple_relations(
     tx: &DatabaseTransaction,
+    space_id: Option<i64>,
     key: &ItemSpaceKey,
-    owners: &[Owner],
-    endpoints: &Endpoints,
+    owners: &[&Owner],
+    endpoints: &EndpointSet<'_>,
     reg: &Registry,
 ) -> ItemResult<BTreeSet<(String, String)>> {
     let mut sources = BTreeSet::new();
@@ -308,6 +346,13 @@ async fn multiple_relations(
         }
     }
     let mut multiple = BTreeSet::new();
+    if sources.is_empty() {
+        return Ok(multiple);
+    }
+    let space_filter = match space_id {
+        Some(id) => Expr::val(id),
+        None => physical_keys::space_expr(key),
+    };
     for (source, relation) in sources {
         // A live source is already established. Only live targets count, and
         // two visible edges suffice even when a source has many hidden edges.
@@ -321,19 +366,12 @@ async fn multiple_relations(
         let count = db!(edge::Entity::find()
             .select_only()
             .column(edge::Column::EdgeId)
-            .filter(
-                edge::Column::SpaceId
-                    .into_expr()
-                    .eq(physical_keys::space_expr(key))
-            )
+            .filter(edge::Column::SpaceId.into_expr().eq(space_filter.clone()))
             .filter(edge::Column::ParentId.eq(physical_keys::uuid_bytes(source)?))
             .filter(
                 edge::Column::RelationId
                     .into_expr()
-                    .eq(physical_keys::name_expr(
-                        physical_keys::space_expr(key),
-                        relation
-                    ))
+                    .eq(physical_keys::name_expr(space_filter.clone(), relation))
             )
             .filter(edge::Column::Alive.eq(true))
             .filter(Expr::exists(visible_target))
@@ -348,9 +386,8 @@ async fn multiple_relations(
     Ok(multiple)
 }
 
-fn has_types(encoded: &str, required: &[String]) -> ItemResult<bool> {
-    let values: Vec<String> = serde_json::from_str(encoded).map_err(|_| ItemError::Schema)?;
-    Ok(required.iter().all(|r| values.contains(r)))
+fn has_types(values: &[String], required: &[String]) -> bool {
+    required.iter().all(|r| values.contains(r))
 }
 
 fn ready<'a>(selected: &'a Selected, issues: &mut Issues) -> Option<&'a Rule> {
@@ -367,7 +404,7 @@ fn ready<'a>(selected: &'a Selected, issues: &mut Issues) -> Option<&'a Rule> {
 
 fn property_issues(
     values: &ItemProperties,
-    endpoints: &Endpoints,
+    endpoints: &EndpointSet<'_>,
     reg: &Registry,
     issues: &mut Issues,
 ) -> ItemResult<()> {
@@ -408,7 +445,7 @@ fn property_issues(
                 let id = value.as_str().ok_or(ItemError::Schema)?;
                 match endpoints.get(id) {
                     Some(row) if row.alive => {
-                        if !has_types(&row.types, &rule.ref_types)? {
+                        if !has_types(&row.types, &rule.ref_types) {
                             issues
                                 .insert((selected.id.clone(), ItemSchemaIssueCode::ReferenceTypes));
                         }
@@ -425,7 +462,7 @@ fn property_issues(
 
 fn relation_issues(
     relation: &Relation,
-    endpoints: &Endpoints,
+    endpoints: &EndpointSet<'_>,
     multiple: &BTreeSet<(String, String)>,
     reg: &Registry,
     issues: &mut Issues,
@@ -447,7 +484,7 @@ fn relation_issues(
         (source, &rule.source_types, ItemSchemaIssueCode::SourceTypes),
         (target, &rule.target_types, ItemSchemaIssueCode::TargetTypes),
     ] {
-        if !has_types(&item.types, required)? {
+        if !has_types(&item.types, required) {
             issues.insert((selected.id.clone(), code));
         }
     }
@@ -461,7 +498,7 @@ fn relation_issues(
 
 fn owner_issues(
     owner: &Owner,
-    endpoints: &Endpoints,
+    endpoints: &EndpointSet<'_>,
     multiple: &BTreeSet<(String, String)>,
     reg: &Registry,
 ) -> ItemResult<Issues> {
@@ -478,9 +515,8 @@ fn owner_issues(
                 .cloned(),
         );
     }
-    let types: Vec<String> = serde_json::from_str(&owner.types).map_err(|_| ItemError::Schema)?;
-    for type_id in types {
-        if let Some(selected) = reg.types.get(&type_id) {
+    for type_id in &owner.types {
+        if let Some(selected) = reg.types.get(type_id) {
             ready(selected, &mut issues);
         }
     }
@@ -499,42 +535,61 @@ pub(super) async fn validate_page(
     reg: &Registry,
     mode: IssueMode,
 ) -> ItemResult<()> {
+    let refs: Vec<&Owner> = owners.iter().collect();
+    let empty_known = HashMap::new();
+    validate_page_refs(tx, key, None, kind, &refs, reg, mode, &empty_known).await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Known endpoints and the space key belong to this transaction."
+)]
+pub(super) async fn validate_page_refs(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+    space_id: Option<i64>,
+    kind: &str,
+    owners: &[&Owner],
+    reg: &Registry,
+    mode: IssueMode,
+    known_endpoints: &HashMap<uuid::Uuid, Endpoint>,
+) -> ItemResult<()> {
     if owners.is_empty() {
         return Ok(());
     }
     if owners.len() > MAX_ITEM_PAGE as usize {
         return Err(ItemError::Capacity);
     }
-    let endpoints = endpoints(tx, key, owners, reg).await?;
-    let multiple = multiple_relations(tx, key, owners, &endpoints, reg).await?;
+    let endpoints = endpoints(tx, space_id, key, owners, reg, known_endpoints).await?;
+    let multiple = multiple_relations(tx, space_id, key, owners, &endpoints, reg).await?;
     let mut existing: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
     if matches!(mode, IssueMode::Reconcile { .. }) {
-        let rows = db!(issue::Entity::find()
-            .filter(
-                issue::Column::SpaceId
-                    .into_expr()
-                    .eq(physical_keys::space_expr(key))
-            )
-            .filter(issue::Column::OwnerKind.eq(kind))
-            .filter(
-                issue::Column::OwnerId.is_in(
-                    owners
-                        .iter()
-                        .map(|owner| physical_keys::uuid_bytes(&owner.id))
-                        .collect::<ItemResult<Vec<_>>>()?
-                )
-            )
-            .all(tx))?;
-        for row in rows {
-            existing
-                .entry(physical_keys::uuid_string(&row.owner_id)?)
-                .or_default()
-                .insert((physical_keys::uuid_string(&row.schema_id)?, row.code));
+        let check_existing = owners
+            .iter()
+            .filter(|owner| !owner.is_new)
+            .map(|owner| physical_keys::uuid_bytes(&owner.id))
+            .collect::<ItemResult<Vec<_>>>()?;
+        if !check_existing.is_empty() {
+            let space_filter = match space_id {
+                Some(id) => Expr::val(id),
+                None => physical_keys::space_expr(key),
+            };
+            let rows = db!(issue::Entity::find()
+                .filter(issue::Column::SpaceId.into_expr().eq(space_filter))
+                .filter(issue::Column::OwnerKind.eq(kind))
+                .filter(issue::Column::OwnerId.is_in(check_existing))
+                .all(tx))?;
+            for row in rows {
+                existing
+                    .entry(physical_keys::uuid_string(&row.owner_id)?)
+                    .or_default()
+                    .insert((physical_keys::uuid_string(&row.schema_id)?, row.code));
+            }
         }
     }
     let mut replaced = Vec::new();
     let mut updates = Vec::new();
-    for owner in owners {
+    for &owner in owners {
         let issues = owner_issues(owner, &endpoints, &multiple, reg)?;
         let before = existing.remove(&owner.id).unwrap_or_default();
         if matches!(mode, IssueMode::Reconcile { reject_new: true }) {
@@ -558,25 +613,27 @@ pub(super) async fn validate_page(
         }
         updates.push((&owner.id, after));
     }
+    if replaced.is_empty() && updates.is_empty() {
+        return Ok(());
+    }
+    let resolved_space_id = match space_id {
+        Some(id) => id,
+        None => physical_keys::ensure_space(tx, key).await?,
+    };
     if !replaced.is_empty() {
         db!(issue::Entity::delete_many()
-            .filter(
-                issue::Column::SpaceId
-                    .into_expr()
-                    .eq(physical_keys::space_expr(key))
-            )
+            .filter(issue::Column::SpaceId.eq(resolved_space_id))
             .filter(issue::Column::OwnerKind.eq(kind))
             .filter(issue::Column::OwnerId.is_in(replaced))
             .exec(tx))?;
     }
     // Five columns per issue keep each write below SQLite's 999-parameter floor.
-    let space_id = physical_keys::ensure_space(tx, key).await?;
     let mut batch = Vec::new();
     for (id, issues) in updates {
         for (schema_id, code) in issues {
             batch.push(
                 issue::Model {
-                    space_id,
+                    space_id: resolved_space_id,
                     owner_kind: kind.into(),
                     owner_id: physical_keys::uuid_bytes(id)?,
                     schema_id: physical_keys::uuid_bytes(&schema_id)?,
@@ -604,6 +661,24 @@ pub(super) async fn validate_ids<'a>(
     reg: &Registry,
     reject_new: bool,
 ) -> ItemResult<()> {
+    let empty_known = HashMap::new();
+    validate_ids_with_known(tx, key, None, kind, ids, reg, reject_new, &empty_known).await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Known endpoints and the space key belong to this transaction."
+)]
+pub(super) async fn validate_ids_with_known<'a>(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+    space_id: Option<i64>,
+    kind: &str,
+    ids: impl Iterator<Item = &'a str>,
+    reg: &Registry,
+    reject_new: bool,
+    known_endpoints: &HashMap<uuid::Uuid, Endpoint>,
+) -> ItemResult<()> {
     let (table, field) = owner_table(kind)?;
     let mut ids = ids.peekable();
     while ids.peek().is_some() {
@@ -620,13 +695,16 @@ pub(super) async fn validate_ids<'a>(
         if owners.len() != page.len() {
             return Err(ItemError::Schema);
         }
-        validate_page(
+        let refs: Vec<&Owner> = owners.iter().collect();
+        validate_page_refs(
             tx,
             key,
+            space_id,
             kind,
-            &owners,
+            &refs,
             reg,
             IssueMode::Reconcile { reject_new },
+            known_endpoints,
         )
         .await?;
     }
