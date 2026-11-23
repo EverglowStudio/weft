@@ -126,6 +126,7 @@ pub struct IngestRuntime {
 pub(crate) struct Inner {
     pub store: Arc<Store>,
     pub jobs: JobStore,
+    pub progress_writes: pipeline::ProgressWrites,
     pub files: Arc<ManagedFiles>,
     pub staging: Arc<Staging>,
     pub config: Config,
@@ -233,6 +234,7 @@ impl IngestRuntime {
         Ok(Self {
             inner: Arc::new(Inner {
                 store,
+                progress_writes: pipeline::ProgressWrites::new(jobs.clone()),
                 jobs,
                 files,
                 staging,

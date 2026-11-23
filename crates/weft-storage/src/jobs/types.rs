@@ -175,6 +175,13 @@ pub struct TransferCheckpoint {
     pub bytes: u64,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub struct JobCheckpoints<'a> {
+    pub claim: &'a JobClaim,
+    pub updates: &'a [TransferCheckpoint],
+    pub renew_ms: u32,
+}
+
 /// Durable byte and discovery counters for the whole job.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobTransfer {

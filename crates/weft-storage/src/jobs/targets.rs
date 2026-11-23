@@ -1,13 +1,13 @@
 use super::{
     entities::{job, placement, target},
-    store::{changed, finish, job_key, target_key},
+    store::{begin_metadata, changed, finish, finish_quiet, job_key, target_key},
     types::{decode, encode, validate_name},
     *,
 };
 use crate::items::ItemFile;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, Set,
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait, QueryFilter,
+    QueryOrder, QuerySelect, Set, TransactionTrait,
     sea_query::{Expr, ExprTrait, OnConflict},
 };
 use std::collections::{BTreeMap, btree_map::Entry};
@@ -454,13 +454,84 @@ impl JobStore {
         updates: &[TransferCheckpoint],
         renew_ms: Option<u32>,
     ) -> JobResult<()> {
-        let tx = super::store::begin_metadata(&self.connection).await?;
+        let tx = begin_metadata(&self.connection).await?;
         let result = async {
             self.guard_in_transaction(&tx, claim).await?;
             self.progress_locked(&tx, claim, updates, renew_ms).await
         }
         .await;
-        finish(tx, result).await
+        finish_quiet(tx, result).await
+    }
+
+    /// Commit checkpoints from independent jobs together. A job-specific error rolls back
+    /// its own savepoint. Results follow the input order and only return after settlement.
+    /// PostgreSQL may defer an unavailable row (`None`); retry that job independently with
+    /// `progress_batch`, which checks the live claim after acquiring the row lock.
+    pub async fn progress_for_jobs(
+        &self,
+        batch: &[JobCheckpoints<'_>],
+    ) -> JobResult<Vec<Option<JobResult<()>>>> {
+        if batch.is_empty() || batch.len() > MAX_PAGE as usize {
+            return Err(JobError::Invalid("invalid job checkpoint batch size"));
+        }
+        // Hold multiple job locks in one order, including across independent runtimes.
+        let mut order: Vec<_> = batch.iter().enumerate().collect();
+        order.sort_by_key(|(_, write)| {
+            let key = &write.claim.snapshot.request.key;
+            (&key.namespace, &key.command_id)
+        });
+        let tx = begin_metadata(&self.connection).await?;
+        let result = async {
+            let mut outcomes = vec![None; batch.len()];
+            for (index, write) in order {
+                let savepoint = tx.begin().await?;
+                let claim = write.claim;
+                let result = async {
+                    if self.backend() == DbBackend::Postgres {
+                        match Self::postgres_claim_live(&savepoint, claim, true).await? {
+                            Some(true) => {}
+                            Some(false) => return Err(JobError::LeaseLost),
+                            None => return Ok(None),
+                        }
+                    } else {
+                        self.guard_in_transaction(&savepoint, claim).await?;
+                    }
+                    self.progress_locked(&savepoint, claim, write.updates, Some(write.renew_ms))
+                        .await?;
+                    Ok(Some(()))
+                }
+                .await;
+                outcomes[index] = match result {
+                    Ok(Some(())) => {
+                        savepoint.commit().await?;
+                        Some(Ok(()))
+                    }
+                    Ok(None) => {
+                        savepoint.rollback().await?;
+                        None
+                    }
+                    Err(error) => {
+                        savepoint
+                            .rollback()
+                            .await
+                            .map_err(|rollback| JobError::Cleanup {
+                                primary: std::sync::Arc::new(error.clone()),
+                                cleanup: std::sync::Arc::new(rollback.into()),
+                            })?;
+                        Some(Err(error))
+                    }
+                };
+            }
+            Ok(outcomes)
+        }
+        .await;
+        if let Ok(outcomes) = &result
+            && !outcomes.iter().any(|entry| matches!(entry, Some(Ok(()))))
+        {
+            tx.rollback().await?;
+            return result;
+        }
+        finish_quiet(tx, result).await
     }
 
     async fn progress_locked(

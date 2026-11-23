@@ -7,7 +7,7 @@ use crate::Store;
 use sea_orm::{
     ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend,
     EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
-    sea_query::{Alias, Expr, ExprTrait, Func, OnConflict, Query},
+    sea_query::{Alias, Expr, ExprTrait, Func, LockBehavior, LockType, OnConflict, Query},
 };
 use std::sync::{
     Arc,
@@ -410,7 +410,7 @@ impl JobStore {
             super::records::record(row)?.into_full()
         }
         .await;
-        finish(tx, result).await
+        finish_quiet(tx, result).await
     }
 
     /// Validate and lock the claim until this transaction commits.
@@ -423,36 +423,16 @@ impl JobStore {
         tx: &DatabaseTransaction,
         claim: &JobClaim,
     ) -> JobResult<()> {
-        let current = job_key(&claim.snapshot.request.key)
-            .add(C::Attempt.eq(claim.snapshot.attempt as i64))
-            .add(C::ClaimToken.eq(&claim.token))
-            .add(C::State.eq("running"));
         let backend = tx.get_database_backend();
-        let valid_until = Expr::col(C::LeaseUntilMs).gt(now_ms(backend));
         let live = if backend == DbBackend::Postgres {
-            // Read the database clock after LockRows returns. A lease can expire
-            // while waiting for a transaction that merely holds a row lock.
-            let locked = Query::select()
-                .column(C::LeaseUntilMs)
-                .from(E)
-                .cond_where(current)
-                .lock_exclusive()
-                .to_owned();
-            let query = Query::select()
-                .expr_as(valid_until, Alias::new("live"))
-                .from_subquery(locked, Alias::new("locked_job"))
-                .to_owned();
-            match tx.query_one(&query).await? {
-                Some(row) => row.try_get::<Option<bool>>("", "live")? == Some(true),
-                None => false,
-            }
+            Self::postgres_claim_live(tx, claim, false).await? == Some(true)
         } else {
             // A caller can supply a deferred SQLite transaction. Acquire the
             // writer before authorizing changes on that same transaction.
             E::update_many()
                 .col_expr(C::Revision, Expr::col(C::Revision))
-                .filter(current)
-                .filter(valid_until)
+                .filter(claim_row(claim))
+                .filter(Expr::col(C::LeaseUntilMs).gt(now_ms(backend)))
                 .exec(tx)
                 .await?
                 .rows_affected
@@ -462,6 +442,36 @@ impl JobStore {
             return Err(JobError::LeaseLost);
         }
         Ok(())
+    }
+
+    pub(super) async fn postgres_claim_live(
+        tx: &DatabaseTransaction,
+        claim: &JobClaim,
+        skip_locked: bool,
+    ) -> JobResult<Option<bool>> {
+        // Read the database clock after LockRows returns. A lease can expire
+        // while waiting for a transaction that merely holds a row lock.
+        let mut locked = Query::select();
+        locked
+            .column(C::LeaseUntilMs)
+            .from(E)
+            .cond_where(claim_row(claim));
+        if skip_locked {
+            locked.lock_with_behavior(LockType::Update, LockBehavior::SkipLocked);
+        } else {
+            locked.lock_exclusive();
+        }
+        let query = Query::select()
+            .expr_as(
+                Expr::col(C::LeaseUntilMs).gt(now_ms(DbBackend::Postgres)),
+                Alias::new("live"),
+            )
+            .from_subquery(locked, Alias::new("locked_job"))
+            .to_owned();
+        match tx.query_one(&query).await? {
+            Some(row) => Ok(Some(row.try_get::<Option<bool>>("", "live")? == Some(true))),
+            None => Ok(None),
+        }
     }
 
     /// Durable withdrawal wins against later publication and never reopens this
@@ -666,6 +676,13 @@ pub(super) fn job_key(key: &JobKey) -> Condition {
         .add(C::Namespace.eq(&key.namespace))
         .add(C::CommandId.eq(&key.command_id))
 }
+
+fn claim_row(claim: &JobClaim) -> Condition {
+    job_key(&claim.snapshot.request.key)
+        .add(C::Attempt.eq(claim.snapshot.attempt as i64))
+        .add(C::ClaimToken.eq(&claim.token))
+        .add(C::State.eq("running"))
+}
 pub(super) fn target_key(key: &JobKey) -> Condition {
     Condition::all()
         .add(target::Column::Namespace.eq(&key.namespace))
@@ -695,6 +712,10 @@ pub(super) async fn finish<T>(tx: DatabaseTransaction, result: JobResult<T>) -> 
         },
         Err(error) => Err(error),
     };
+    finish_quiet(tx, result).await
+}
+
+pub(super) async fn finish_quiet<T>(tx: DatabaseTransaction, result: JobResult<T>) -> JobResult<T> {
     match result {
         Ok(value) => {
             tx.commit().await?;

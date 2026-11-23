@@ -1,4 +1,5 @@
 mod checkpoint;
+pub(crate) use checkpoint::ProgressWrites;
 
 use crate::{Error, Result, disk::Verified, progress::ProgressState, runtime::Inner};
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -55,7 +56,7 @@ pub(crate) async fn run(
             && (claim.snapshot().root_target.is_none()
                 || claim.transfer().directories_pending > 0));
     let (checkpoints, checkpoint_task) = checkpoint::Checkpoints::start(
-        inner.jobs.clone(),
+        &inner.progress_writes,
         claim.clone(),
         inner.config.lease_ms,
         renewed.clone(),

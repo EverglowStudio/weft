@@ -1,17 +1,129 @@
 use crate::{Error, Result};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc, oneshot, watch},
     task::JoinHandle,
-    time::{Instant, MissedTickBehavior},
+    time::{Instant, Interval, MissedTickBehavior},
 };
 use weft_storage::{
     items::ItemFile,
-    jobs::{JobClaim, JobStore, TargetSnapshot, TransferCheckpoint},
+    jobs::{JobCheckpoints, JobClaim, JobResult, JobStore, TargetSnapshot, TransferCheckpoint},
 };
 
 const INTERVAL: Duration = Duration::from_secs(2);
+const GROUP_WINDOW: Duration = Duration::from_millis(2);
 const MAX_LAG: usize = 64 * 1024 * 1024;
+
+struct ProgressWrite {
+    claim: Arc<JobClaim>,
+    updates: Vec<TransferCheckpoint>,
+    lease_ms: u32,
+    reply: oneshot::Sender<JobResult<()>>,
+}
+
+impl ProgressWrite {
+    async fn commit(self, jobs: &JobStore) {
+        let result = jobs
+            .progress_batch(&self.claim, &self.updates, Some(self.lease_ms))
+            .await;
+        let _ = self.reply.send(result);
+    }
+}
+
+/// Job workers share SQL commits but own their own prepare transactions and byte credits.
+#[derive(Clone)]
+pub(crate) struct ProgressWrites {
+    jobs: JobStore,
+    opened: Instant,
+    pending: Arc<Mutex<Vec<ProgressWrite>>>,
+}
+
+impl ProgressWrites {
+    pub(crate) fn new(jobs: JobStore) -> Self {
+        Self {
+            jobs,
+            opened: Instant::now(),
+            pending: Default::default(),
+        }
+    }
+
+    // All job timers land on the same clock boundaries, including jobs started later.
+    fn interval(&self) -> Interval {
+        let elapsed = self.opened.elapsed().as_secs();
+        let next = (elapsed / INTERVAL.as_secs() + 1) * INTERVAL.as_secs();
+        let mut interval =
+            tokio::time::interval_at(self.opened + Duration::from_secs(next), INTERVAL);
+        interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        interval
+    }
+
+    async fn write(
+        &self,
+        claim: &Arc<JobClaim>,
+        updates: Vec<TransferCheckpoint>,
+        lease_ms: u32,
+    ) -> Result<()> {
+        let (reply, receive) = oneshot::channel();
+        let start = {
+            let mut pending = self.pending.lock().expect("pending checkpoint writes");
+            let start = pending.is_empty();
+            pending.push(ProgressWrite {
+                claim: claim.clone(),
+                updates,
+                lease_ms,
+                reply,
+            });
+            start
+        };
+        if start {
+            let writer = self.clone();
+            tokio::spawn(async move { writer.commit().await });
+        }
+        Ok(receive
+            .await
+            .map_err(|_| Error::Invalid("progress writer ended"))??)
+    }
+
+    async fn commit(self) {
+        tokio::time::sleep(GROUP_WINDOW).await;
+        let mut writes =
+            std::mem::take(&mut *self.pending.lock().expect("pending checkpoint writes"));
+        if writes.len() == 1 {
+            writes.pop().expect("single write").commit(&self.jobs).await;
+            return;
+        }
+        let batch = writes
+            .iter()
+            .map(|write| JobCheckpoints {
+                claim: &write.claim,
+                updates: &write.updates,
+                renew_ms: write.lease_ms,
+            })
+            .collect::<Vec<_>>();
+        let outcomes = match self.jobs.progress_for_jobs(&batch).await {
+            Ok(outcomes) => outcomes,
+            Err(error) => {
+                for write in writes {
+                    let _ = write.reply.send(Err(error.clone()));
+                }
+                return;
+            }
+        };
+        for (write, outcome) in writes.into_iter().zip(outcomes) {
+            if let Some(result) = outcome {
+                let _ = write.reply.send(result);
+            } else {
+                // A locked or superseded row must not delay the other jobs' replies.
+                let jobs = self.jobs.clone();
+                tokio::spawn(async move { write.commit(&jobs).await });
+            }
+        }
+    }
+}
 
 enum Event {
     Received {
@@ -28,7 +140,7 @@ enum Event {
     Flush(Option<oneshot::Sender<Result<()>>>),
 }
 
-/// One SQL flusher and one outstanding byte budget for every target in the job.
+/// One outstanding byte budget for all targets in the job.
 /// Credits return after commit, even when several streams fill the budget together.
 pub(super) struct Checkpoints {
     tx: mpsc::Sender<Event>,
@@ -37,7 +149,7 @@ pub(super) struct Checkpoints {
 
 impl Checkpoints {
     pub fn start(
-        jobs: JobStore,
+        writes: &ProgressWrites,
         claim: JobClaim,
         lease_ms: u32,
         renewed: watch::Sender<Instant>,
@@ -45,8 +157,9 @@ impl Checkpoints {
         let (tx, rx) = mpsc::channel(super::TARGET_CONCURRENCY);
         let budget = Arc::new(Semaphore::new(MAX_LAG));
         let worker_budget = budget.clone();
+        let writes = writes.clone();
         let worker = tokio::spawn(async move {
-            let result = run(jobs, claim, rx, lease_ms, renewed).await;
+            let result = run(writes, Arc::new(claim), rx, lease_ms, renewed).await;
             worker_budget.close();
             result
         });
@@ -115,14 +228,13 @@ impl Checkpoints {
 }
 
 async fn run(
-    jobs: JobStore,
-    claim: JobClaim,
+    writes: ProgressWrites,
+    claim: Arc<JobClaim>,
     mut rx: mpsc::Receiver<Event>,
     lease_ms: u32,
     renewed: watch::Sender<Instant>,
 ) -> Result<()> {
-    let mut interval = tokio::time::interval_at(Instant::now() + INTERVAL, INTERVAL);
-    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut interval = writes.interval();
     let mut pending = BTreeMap::new();
     let mut credits: Option<OwnedSemaphorePermit> = None;
     loop {
@@ -170,37 +282,31 @@ async fn run(
             .collect::<Vec<_>>();
         // Use the start of the write as a conservative database-clock bound.
         let started = Instant::now();
+        let has_progress = !batch.is_empty();
         match event {
             Event::Prepare {
                 target,
                 file,
                 reply,
             } => {
-                let prepared =
-                    super::sql(jobs.prepare_with_progress(&claim, &target, file, &batch, lease_ms))
-                        .await;
+                let prepared = super::sql(
+                    writes
+                        .jobs
+                        .prepare_with_progress(&claim, &target, file, &batch, lease_ms),
+                )
+                .await;
                 if let Err(error) = prepared {
                     // Preparation rolled back. Retain received progress on errors just as at a
                     // failed provider EOF, while the current attempt is still authorized.
-                    let flush = if batch.is_empty() {
-                        Ok(())
-                    } else {
-                        super::sql(jobs.progress_batch(&claim, &batch, Some(lease_ms))).await
-                    };
-                    let error = super::with_cleanup(error.into(), flush.err().map(Error::from));
+                    let flush = flush_batch(&writes, &claim, batch, lease_ms).await;
+                    let error = super::with_cleanup(error.into(), flush.err());
                     let _ = reply.send(Err(error.clone()));
                     return Err(error);
                 }
                 let _ = reply.send(prepared.map_err(Error::from));
             }
             Event::Flush(reply) => {
-                let result = if batch.is_empty() {
-                    Ok(())
-                } else {
-                    super::sql(jobs.progress_batch(&claim, &batch, Some(lease_ms)))
-                        .await
-                        .map_err(Error::from)
-                };
+                let result = flush_batch(&writes, &claim, batch, lease_ms).await;
                 if let Some(reply) = reply {
                     let _ = reply.send(result.clone());
                 }
@@ -208,7 +314,7 @@ async fn run(
             }
             Event::Received { .. } => unreachable!(),
         }
-        if !batch.is_empty() {
+        if has_progress {
             renewed.send_replace(started);
         }
         drop(credits.take());
@@ -216,6 +322,18 @@ async fn run(
             return Ok(());
         }
     }
+}
+
+async fn flush_batch(
+    writes: &ProgressWrites,
+    claim: &Arc<JobClaim>,
+    batch: Vec<TransferCheckpoint>,
+    lease_ms: u32,
+) -> Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    super::sql(writes.write(claim, batch, lease_ms)).await
 }
 
 #[cfg(test)]
@@ -234,6 +352,7 @@ mod tests {
         const BYTES: usize = 4096;
         let store = Store::open(url).await.unwrap();
         let jobs = JobStore::new(&store);
+        let writes = ProgressWrites::new(jobs.clone());
         let node = store.identity().await.unwrap();
         let mut prepared = Vec::new();
         for _ in 0..JOBS {
@@ -293,9 +412,10 @@ mod tests {
             .into_iter()
             .map(|(request, claim, target, before)| {
                 let jobs = jobs.clone();
+                let writes = writes.clone();
                 async move {
                     let (checkpoints, worker) = Checkpoints::start(
-                        jobs.clone(),
+                        &writes,
                         claim.clone(),
                         60_000,
                         watch::channel(Instant::now()).0,

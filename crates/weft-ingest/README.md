@@ -152,9 +152,12 @@ enforces the pinned size, stops writing and syncs the scratch file, directory
 and manifest before returning an opaque candidate. For an unknown size, the
 writer reserves staging space as frames arrive, hashes the stream and syncs its
 scratch file at EOF. The regular CAS import verifies that candidate.
-One worker combines writer checkpoints across the job and flushes every two
-seconds, at 64 MiB of outstanding bytes, and when a transfer window ends.
-It releases outstanding byte credit after the database commits.
+Each job collects writer checkpoints and flushes every two seconds, at 64 MiB
+of outstanding bytes, and when a transfer window ends. The runtime batches
+concurrent jobs' checkpoints in a shared transaction. A rejected claim rolls
+back only its own write. A locked job is settled independently after the batch,
+and each job releases its own outstanding byte credit after its commit.
+Progress and heartbeat writes do not invalidate shared storage snapshots.
 Preparing a publication intent requires both the complete frame and clean
 Connect EOF. SDK ACK grants backpressure credit.
 

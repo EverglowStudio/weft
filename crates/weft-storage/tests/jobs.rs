@@ -551,6 +551,113 @@ async fn postgres_heartbeat_and_progress_commit_during_file_lifecycle_fence() {
     assert_eq!(target.staged_bytes, 7);
 }
 
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "requires an isolated WEFT_TEST_DATABASE_URL PostgreSQL fixture"]
+async fn postgres_checkpoint_batch_isolates_conflicted_expired_and_locked_jobs() {
+    use std::time::Duration;
+    use weft_storage::sea_orm::TransactionTrait;
+
+    let store = Store::open(&postgres_url().await).await.unwrap();
+    let jobs = JobStore::new(&store);
+    let mut claims = Vec::new();
+    let mut updates = Vec::new();
+    for _ in 0..5 {
+        let request = request(&store).await;
+        jobs.submit(request.clone()).await.unwrap();
+        let claim = jobs
+            .claim(&request.key, &request.target_node, "worker", 20_000)
+            .await
+            .unwrap();
+        let target = jobs
+            .record_root(
+                &claim,
+                SourceTarget {
+                    id: "root".into(),
+                    name: "file".into(),
+                    version: "1".into(),
+                    size: Some(10),
+                    directory: false,
+                },
+            )
+            .await
+            .unwrap();
+        jobs.pin_publication(&claim, &target.key).await.unwrap();
+        jobs.start_staging(&claim, &target.key, "data.part")
+            .await
+            .unwrap();
+        claims.push(claim);
+        updates.push(vec![TransferCheckpoint {
+            target: target.key,
+            stage: "data.part".into(),
+            bytes: 7,
+        }]);
+    }
+    let incorrect = TransferCheckpoint {
+        target: updates[0][0].target.clone(),
+        stage: "wrong.part".into(),
+        bytes: 8,
+    };
+    updates[0].push(incorrect);
+    expire(&store, &claims[1].snapshot().request.key).await;
+    let held = store.connection().begin().await.unwrap();
+    jobs.guard_in_transaction(&held, &claims[2]).await.unwrap();
+    let mut changes = store.changes().await.unwrap();
+    let writes: Vec<_> = claims
+        .iter()
+        .zip(&updates)
+        .map(|(claim, updates)| JobCheckpoints {
+            claim,
+            updates,
+            renew_ms: 60_000,
+        })
+        .collect();
+    let results = tokio::time::timeout(Duration::from_secs(3), jobs.progress_for_jobs(&writes))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        results.as_slice(),
+        [
+            Some(Err(JobError::Conflict)),
+            Some(Err(JobError::LeaseLost)),
+            None,
+            Some(Ok(())),
+            Some(Ok(()))
+        ]
+    ));
+    for (index, claim) in claims.iter().enumerate() {
+        let key = &claim.snapshot().request.key;
+        let (_, transfer) = jobs.query_with_transfer(key).await.unwrap();
+        let target = jobs.target(key, &updates[index][0].target).await.unwrap();
+        let expected = if index >= 3 { 7 } else { 0 };
+        assert_eq!(
+            (target.staged_bytes, transfer.bytes_done_total),
+            (expected, expected)
+        );
+    }
+    held.rollback().await.unwrap();
+    jobs.progress_batch(&claims[2], &updates[2], Some(60_000))
+        .await
+        .unwrap();
+    jobs.heartbeat(&claims[3], 60_000).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), changes.changed())
+            .await
+            .is_err()
+    );
+    jobs.cancel(&claims[3].snapshot().request.key)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), changes.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    drop(changes);
+    drop(jobs);
+    store.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn job_schema_requires_current_version_6() {
     use weft_storage::{StoreError, sea_orm::Database};
