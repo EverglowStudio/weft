@@ -207,7 +207,7 @@ Reordering a visible Entry before or after itself is a successful no-op. Command
 | --- | --- |
 | Canonical Item shard | 4096 Item maps, including tombstones |
 | Entry shard | 2048 Entry maps, including tombstones |
-| Cache | 8 documents / 64 MiB encoded checkpoint weight across spaces |
+| Cache | 40 documents / 64 MiB encoded checkpoint weight across spaces |
 | Transaction candidates / fragment assembly | 256 MiB candidate checkpoints / 64 MiB assembled Updates / 128 wire parts |
 | One fragment or checkpoint | 8 MiB; no shallow pruning, automatic rebalancing or history GC |
 | One command / manifest | 4 MiB command JSON / 1 MiB manifest JSON; at most 1024 mutations and created identities |
