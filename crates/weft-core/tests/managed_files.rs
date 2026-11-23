@@ -39,11 +39,21 @@ async fn owned_stream_reply_drop_keeps_publication_owned_and_close_rejects_live_
     let mut seal = Box::pin(files.seal_owned_stream_cancellable(owned, stop.clone()));
     assert!(poll!(seal.as_mut()).is_pending());
     drop(seal);
-    // FIFO query joins the abandoned operation before reading its published bytes.
-    let path = tokio::time::timeout(DEADLINE, files.ready_path(&expected.hash))
-        .await
-        .unwrap()
-        .unwrap();
+    // A read can reach its own queue before the detached seal publishes the object.
+    let path = tokio::time::timeout(DEADLINE, async {
+        loop {
+            match files.ready_path(&expected.hash).await {
+                Err(ManagedFileError::File(FileError::Io(error)))
+                    if error.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    tokio::task::yield_now().await;
+                }
+                result => break result.unwrap(),
+            }
+        }
+    })
+    .await
+    .expect("the worker must publish after its observer is dropped");
     assert_eq!(fs::read(path).unwrap(), b"content");
 
     let mut live = files

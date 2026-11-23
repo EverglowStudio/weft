@@ -1,5 +1,5 @@
 use super::*;
-use crate::{StoreError, items::ItemError, jobs::JobError};
+use crate::{StoreError, items::ItemError};
 use std::error::Error;
 
 const SECRET: &str = "postgres://private:credential@localhost/library?body=private-text";
@@ -56,7 +56,6 @@ fn public_formats_chains_and_item_serialization_never_visit_private_causes() {
         for public in [
             Box::new(StoreError::from(error.clone())) as Box<dyn Error>,
             Box::new(ItemError::from(error.clone())),
-            Box::new(JobError::from(error.clone())),
         ] {
             assert_safe_chain(public.as_ref());
         }
@@ -95,16 +94,6 @@ fn cleanup_keeps_separate_private_causes_behind_safe_boundaries() {
         assert_eq!(error.category(), expected);
         assert!(error.private_cause().is_some());
     }
-    let job = JobError::Cleanup {
-        primary: Arc::new(DbErr::Exec(RuntimeErr::Internal(SECRET.into())).into()),
-        cleanup: Arc::new(DbErr::Custom(SECRET.into()).into()),
-    };
-    assert_safe_chain(&job);
-    let JobError::Cleanup { primary, cleanup } = job else {
-        unreachable!()
-    };
-    assert_safe_chain(primary.as_ref());
-    assert_safe_chain(cleanup.as_ref());
 }
 
 #[test]

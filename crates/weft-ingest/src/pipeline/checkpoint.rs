@@ -1,3 +1,8 @@
+#[cfg(test)]
+use crate::fixture_store;
+use crate::jobs::{
+    JobCheckpoints, JobClaim, JobResult, JobStore, TargetSnapshot, TransferCheckpoint,
+};
 use crate::{Error, Result};
 use std::{
     collections::BTreeMap,
@@ -9,10 +14,7 @@ use tokio::{
     task::JoinHandle,
     time::{Instant, Interval, MissedTickBehavior},
 };
-use weft_storage::{
-    items::ItemFile,
-    jobs::{JobCheckpoints, JobClaim, JobResult, JobStore, TargetSnapshot, TransferCheckpoint},
-};
+use weft_storage::items::ItemFile;
 
 const INTERVAL: Duration = Duration::from_secs(2);
 const GROUP_WINDOW: Duration = Duration::from_millis(2);
@@ -368,18 +370,15 @@ async fn flush_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::jobs::{JobKey, SourceTarget, SubmitJob};
     use futures::future::join_all;
-    use weft_storage::{
-        Store,
-        items::ItemSpaceKey,
-        jobs::{JobKey, SourceTarget, SubmitJob},
-    };
+    use weft_storage::items::ItemSpaceKey;
 
     async fn measure_eight_jobs(url: &str) {
         const JOBS: usize = 8;
         const FRAMES: usize = 128;
         const BYTES: usize = 4096;
-        let store = Store::open(url).await.unwrap();
+        let store = fixture_store::open(url).await.unwrap();
         let jobs = JobStore::new(&store);
         let writes = ProgressWrites::new(jobs.clone());
         let node = store.identity().await.unwrap();
@@ -505,7 +504,7 @@ mod tests {
     #[ignore = "requires an isolated PostgreSQL database"]
     async fn postgres_coalesces_eight_jobs() {
         let url = std::env::var("WEFT_TEST_DATABASE_URL").unwrap();
-        Store::migrate(&url).await.unwrap();
+        fixture_store::migrate(&url).await.unwrap();
         measure_eight_jobs(&url).await;
     }
 }

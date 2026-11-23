@@ -9,6 +9,8 @@ mod context_preparation;
 mod events;
 #[path = "process_contract/file_io.rs"]
 mod file_io;
+#[path = "support/store.rs"]
+mod fixture_store;
 #[path = "process_contract/progress.rs"]
 mod progress;
 #[path = "process_contract/reclamation.rs"]
@@ -19,9 +21,10 @@ use events::until_event;
 
 use std::{sync::atomic::AtomicUsize, time::Duration};
 use support::*;
+use weft_ingest::jobs::FailureKind;
 use weft_ingest::{Config, IngestRuntime, JobState};
 use weft_plugin_sdk::{CancellationToken, Server};
-use weft_storage::{items::LocalFileStatus, jobs::FailureKind};
+use weft_storage::items::LocalFileStatus;
 
 async fn install_completion(h: &mut Harness, callback: weft_ingest::CompletionObserver) {
     h.runtime.close().await.unwrap();
@@ -129,7 +132,7 @@ async fn dropped_completion_observers_still_join_notification_after_commit() {
             );
             Box::pin(async move {
                 assert_eq!(
-                    weft_storage::jobs::JobStore::new(&store)
+                    weft_ingest::jobs::JobStore::new(&store)
                         .query(&key)
                         .await
                         .unwrap()
@@ -953,7 +956,7 @@ async fn dropped_submit_observer_keeps_close_waiting_for_occupied_connection() {
 
 #[tokio::test]
 async fn close_joins_each_admitted_command_when_a_batch_contains_a_conflict() {
-    use weft_storage::jobs::JobError;
+    use weft_ingest::jobs::JobError;
     let h = Harness::open("normal", WAIT, SIZE).await;
     let first = h.request("a").await;
     let second = h.request("b").await;
@@ -1003,13 +1006,13 @@ async fn dropped_submit_failure_survives_external_writer_lock_and_repeated_close
         .into_full()
         .unwrap();
     let pending = h.request("a").await;
-    let blocker = weft_storage::Store::open(&format!(
+    let blocker = fixture_store::open(&format!(
         "sqlite:{}",
         h.root.path().join("jobs.db").display()
     ))
     .await
     .unwrap();
-    let blocker_jobs = weft_storage::jobs::JobStore::new(&blocker);
+    let blocker_jobs = weft_ingest::jobs::JobStore::new(&blocker);
     let held = blocker_jobs.begin().await.unwrap();
     // Remove only this temporary database's quota table behind an independent
     // writer lock. The admitted submit cannot discover the real SQL error
@@ -1028,7 +1031,7 @@ async fn dropped_submit_failure_survives_external_writer_lock_and_repeated_close
         assert!(matches!(
             tokio::time::timeout(WAIT, h.runtime.close()).await.unwrap(),
             Err(weft_ingest::Error::Job(
-                weft_storage::jobs::JobError::Database(_)
+                weft_ingest::jobs::JobError::Database(_)
             ))
         ));
     }
@@ -1044,7 +1047,7 @@ async fn dropped_submit_failure_survives_external_writer_lock_and_repeated_close
     );
     assert!(matches!(
         h.runtime.jobs().query(&pending.key).await,
-        Err(weft_storage::jobs::JobError::NotFound)
+        Err(weft_ingest::jobs::JobError::NotFound)
     ));
     assert!(
         !h.marker.exists(),
@@ -1533,8 +1536,7 @@ fn ingest_worker_child() {
         .build()
         .unwrap()
         .block_on(async {
-            let store =
-                std::sync::Arc::new(weft_storage::Store::open(&database_url).await.unwrap());
+            let store = std::sync::Arc::new(fixture_store::open(&database_url).await.unwrap());
             let files = std::sync::Arc::new(weft_core::managed_files::ManagedFiles::new(
                 weft_core::files::FileStore::open(root.join("cas")).unwrap(),
             ));
@@ -1666,7 +1668,7 @@ async fn killed_ingest_process_reopens_durable_frontier_and_resumes_explicitly()
     // provider after this exact recorded PID is terminated.
     drop(orphan);
     let store = std::sync::Arc::new(
-        weft_storage::Store::open(&format!(
+        fixture_store::open(&format!(
             "sqlite:{}",
             root.path().join("state.db").display()
         ))
@@ -1725,7 +1727,7 @@ async fn killed_ingest_process_reopens_durable_frontier_and_resumes_explicitly()
                 .await;
             match result {
                 Ok(result) => break result,
-                Err(weft_ingest::Error::Job(weft_storage::jobs::JobError::LeaseLost)) => {
+                Err(weft_ingest::Error::Job(weft_ingest::jobs::JobError::LeaseLost)) => {
                     tokio::time::sleep(Duration::from_millis(20)).await
                 }
                 Err(error) => panic!("unexpected recovery error: {error}"),
@@ -1870,7 +1872,7 @@ async fn compact_joins_completion_and_survives_dropped_observer() {
 async fn expected_inspection_version_rejects_new_resolve_before_read_or_publication() {
     let h = Harness::open("changed-root", WAIT, SIZE * 4).await;
     let mut r = h.request("a").await;
-    r.expected_root = Some(weft_storage::jobs::SourceTarget {
+    r.expected_root = Some(weft_ingest::jobs::SourceTarget {
         id: "a".into(),
         name: "inspection label".into(),
         version: "v1".into(),
@@ -1888,7 +1890,7 @@ async fn expected_inspection_version_rejects_new_resolve_before_read_or_publicat
         .unwrap_err();
     assert!(matches!(
         failure,
-        weft_ingest::Error::Job(weft_storage::jobs::JobError::SourceChanged)
+        weft_ingest::Error::Job(weft_ingest::jobs::JobError::SourceChanged)
     ));
     assert!(
         h.runtime

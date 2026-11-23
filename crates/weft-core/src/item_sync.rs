@@ -18,6 +18,44 @@ use tokio::sync::watch;
 use uniffi_core::async_runtime::{CancellationToken, TaskHandle};
 use weft_storage::pairings::PairingRecord;
 
+/// An optional domain joins the existing authenticated organization connection.
+pub trait SyncRoundExtension: std::any::Any + Send + Sync {
+    fn start(
+        &self,
+        space: &ItemSpaceKey,
+        pairing: &str,
+        actual_node: Option<&str>,
+    ) -> Box<dyn SyncRoundParticipant>;
+}
+
+pub trait SyncRoundParticipant: Send {
+    fn step<'a>(
+        &'a mut self,
+        remote: &'a Client,
+    ) -> futures::future::BoxFuture<'a, Result<bool, ConnectError>>;
+}
+
+impl Owner {
+    /// Install once per owner. Existing and restored peer sessions see the registration.
+    pub fn register_sync_extension<E: SyncRoundExtension>(
+        &self,
+        extension: Arc<E>,
+    ) -> Result<(), ConnectError> {
+        self.ensure_open()?;
+        self.sync_extensions.send_if_modified(|current| {
+            if current
+                .iter()
+                .any(|entry| entry.as_ref().type_id() == std::any::TypeId::of::<E>())
+            {
+                return false;
+            }
+            current.push(extension);
+            true
+        });
+        Ok(())
+    }
+}
+
 pub(crate) struct ItemPeerSession {
     pub(crate) state: watch::Receiver<PeerStatus>,
     stop: CancellationToken,
@@ -119,16 +157,11 @@ pub(crate) async fn sync_client(
 ) -> Result<(), ConnectError> {
     let (organization, _) = watch::channel(PeerStatus::default());
     let (bodies, _) = watch::channel(PeerStatus::default());
-    let private = crate::account_private::sync::PrivateSync::new(
-        space.clone(),
-        pairing_id,
-        Some(actual_node),
-    );
     tokio::select! { biased;
         _ = stop.cancelled() => Ok(()),
         _ = access.stop.cancelled() => Ok(()),
         _ = remote.stop.cancelled() => Ok(()),
-        result = cycle_client(access.clone(), &remote, &space, &organization, &stop, private) => result,
+        result = cycle_client(access.clone(), &remote, &space, &organization, &stop, (&pairing_id, Some(&actual_node))) => result,
         result = crate::item_body_sync::cycle_client(access.clone(), &remote, &space, &bodies, &stop) => result,
     }
 }

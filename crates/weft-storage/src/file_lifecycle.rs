@@ -10,11 +10,11 @@ impl Store {
     /// Look up a verified local publication using the indexed content identity.
     /// The caller holds shared CAS use through the physical manifest check and publication.
     pub async fn has_ready_file(&self, hash: &str, size: u64) -> Result<bool, StoreError> {
-        Ok(ready_file(self.connection(), hash, size).await?)
+        Ok(has_ready_file_in(self.connection(), hash, size).await?)
     }
 }
 
-pub(crate) async fn ready_file(
+pub async fn has_ready_file_in(
     connection: &impl ConnectionTrait,
     hash: &str,
     size: u64,
@@ -53,20 +53,21 @@ pub(crate) async fn ready_file(
 /// and retain it through actual settlement. Connection loss releases SQL locks;
 /// it does not prove a filesystem operation stopped. No file operation is done here.
 pub async fn lock_file_lifecycle(tx: &DatabaseTransaction) -> Result<(), StoreError> {
-    lock(tx).await.map_err(|error| match error {
-        LockError::MetadataRowCount => StoreError::Schema,
-        LockError::Database(error) => error.into(),
-    })
+    lock_file_lifecycle_raw(tx)
+        .await
+        .map_err(|error| match error {
+            LockError::MetadataRowCount => StoreError::Schema,
+            LockError::Database(error) => error.into(),
+        })
 }
 
-// JobError retains the actual driver source. The public StoreError boundary and
-// ItemError deliberately sanitize it; do not invent a replacement driver error.
-pub(crate) enum LockError {
+/// The raw lock outcome lets a domain retain the original database error for diagnostics.
+pub enum LockError {
     MetadataRowCount,
     Database(sea_orm::DbErr),
 }
 
-pub(crate) async fn lock(tx: &DatabaseTransaction) -> Result<(), LockError> {
+pub async fn lock_file_lifecycle_raw(tx: &DatabaseTransaction) -> Result<(), LockError> {
     let updated = db!(metadata::Entity::update_many()
         .col_expr(
             metadata::Column::SchemaVersion,
@@ -78,5 +79,14 @@ pub(crate) async fn lock(tx: &DatabaseTransaction) -> Result<(), LockError> {
     if updated.rows_affected != 1 {
         return Err(LockError::MetadataRowCount);
     }
+    Ok(())
+}
+
+/// Hold the metadata row in shared mode before adding a file reference.
+pub async fn lock_metadata_shared(tx: &DatabaseTransaction) -> Result<(), LockError> {
+    use sea_orm::QuerySelect;
+    db!(metadata::Entity::find_by_id(1).lock_shared().one(tx))
+        .map_err(LockError::Database)?
+        .ok_or(LockError::MetadataRowCount)?;
     Ok(())
 }

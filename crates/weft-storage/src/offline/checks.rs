@@ -10,44 +10,14 @@ const SHARD_TAIL: &str = "weft_item_shard_tail";
 const OPERATION: &str = "weft_item_operation";
 const BODY: &str = "weft_item_body_state";
 const LOCAL: &str = "weft_item_local_file";
-const JOB: &str = "weft_ingest_job";
-const TARGET: &str = "weft_ingest_target";
-const PLACEMENT: &str = "weft_ingest_placement";
 const SPACE_KEY: &[(&str, &str)] = &[("app_id", "app_id"), ("workspace_id", "workspace_id")];
-const JOB_KEY: &[(&str, &str)] = &[("namespace", "namespace"), ("command_id", "command_id")];
 
-pub(super) async fn check(
-    connection: &impl ConnectionTrait,
-    recovery_node: Option<&str>,
-) -> Result<(), StoreError> {
-    // Normal route open checks the receipt count; offline format admission also checks
-    // every receipt column even when that table has no rows.
-    db!(connection.query_all(
-        Query::select()
-            .columns([
-                Alias::new("plugin_id"),
-                Alias::new("request_id"),
-                Alias::new("attempt")
-            ])
-            .from(Alias::new("weft_route_attempt"))
-            .limit(0)
-    ))
-    .map_err(|_| StoreError::Schema)?;
-    for table in [
-        "weft_metadata",
-        "weft_ingest_quota",
-        "weft_pairing_guard",
-        "weft_route_catalog",
-        "weft_relay_metadata",
-    ] {
+pub(super) async fn check(connection: &impl ConnectionTrait) -> Result<(), StoreError> {
+    for table in ["weft_metadata", "weft_pairing_guard", "weft_relay_metadata"] {
         reject(connection, table, col("r", "id").ne(1)).await?;
     }
     references(connection).await?;
     states(connection).await?;
-    job_references(connection).await?;
-    crate::jobs::offline::check(connection, recovery_node).await?;
-    // No expiry inference: a stale claim still needs explicit recovery under the old writer.
-    // A historical worker_id survives pause/complete and is not an active lease.
     for (table, condition) in [
         (SPACE, col("r", "pending").ne(0)),
         (SPACE, col("r", "rebuild_required").eq(true)),
@@ -84,9 +54,11 @@ async fn references(connection: &impl ConnectionTrait) -> Result<(), StoreError>
     reject(
         connection,
         SHARD,
-        col("r", "checkpoint_sequence")
-            .gt(0)
-            .and(missing(SHARD_CHECKPOINT, SPACE_KEY, &[("doc_id", "doc_id")])),
+        col("r", "checkpoint_sequence").gt(0).and(missing(
+            SHARD_CHECKPOINT,
+            SPACE_KEY,
+            &[("doc_id", "doc_id")],
+        )),
     )
     .await?;
     reject(
@@ -209,24 +181,6 @@ async fn references(connection: &impl ConnectionTrait) -> Result<(), StoreError>
         ),
     )
     .await?;
-    for table in [TARGET, PLACEMENT] {
-        reject(connection, table, missing(JOB, JOB_KEY, &[])).await?;
-    }
-    reject(
-        connection,
-        PLACEMENT,
-        missing(TARGET, JOB_KEY, &[("target_key", "target_key")]),
-    )
-    .await?;
-    reject(
-        connection,
-        JOB,
-        col("r", "details")
-            .eq("full")
-            .and(col("r", "root_target").is_not_null())
-            .and(missing(TARGET, JOB_KEY, &[("root_target", "target_key")])),
-    )
-    .await?;
     Ok(())
 }
 
@@ -340,26 +294,6 @@ async fn states(connection: &impl ConnectionTrait) -> Result<(), StoreError> {
     .await?;
     reject(
         connection,
-        JOB,
-        col("r", "state")
-            .is_not_in([
-                "pending",
-                "running",
-                "paused",
-                "completed",
-                "cancelled",
-                "failed",
-            ])
-            .or(col("r", "attempt").lt(0))
-            .or(col("r", "revision").lt(1))
-            .or(col("r", "targets").lt(0))
-            .or(col("r", "placements").lt(0))
-            .or(col("r", "published_files").lt(0))
-            .or(col("r", "published_bytes").lt(0)),
-    )
-    .await?;
-    reject(
-        connection,
         "weft_pairing",
         col("r", "route").is_not_in(["https", "ssh_loopback"]),
     )
@@ -375,7 +309,6 @@ async fn states(connection: &impl ConnectionTrait) -> Result<(), StoreError> {
         )
         .await?;
     }
-    reject(connection, "weft_route_attempt", col("r", "attempt").lt(1)).await?;
     reject(
         connection,
         "weft_relay_command",
@@ -391,74 +324,6 @@ async fn states(connection: &impl ConnectionTrait) -> Result<(), StoreError> {
     )
     .await?;
     Ok(())
-}
-
-/// The retained header binds the Item namespace even after detail compaction.
-/// Check one header at a time and use SQL anti-joins for target/placement references.
-async fn job_references(connection: &impl ConnectionTrait) -> Result<(), StoreError> {
-    let mut after: Option<(String, String)> = None;
-    loop {
-        let mut query = Query::select();
-        query.from(Alias::new(JOB)).limit(1);
-        for name in ["namespace", "command_id", "app_id", "workspace_id"] {
-            query.column(Alias::new(name));
-        }
-        query
-            .order_by(Alias::new("namespace"), Order::Asc)
-            .order_by(Alias::new("command_id"), Order::Asc);
-        if let Some((namespace, command)) = &after {
-            query.and_where(
-                Expr::col(Alias::new("namespace"))
-                    .gt(namespace)
-                    .or(Expr::col(Alias::new("namespace"))
-                        .eq(namespace)
-                        .and(Expr::col(Alias::new("command_id")).gt(command))),
-            );
-        }
-        let Some(row) = db!(connection.query_one(&query))? else {
-            return Ok(());
-        };
-        let namespace: String = row.try_get("", "namespace")?;
-        let command: String = row.try_get("", "command_id")?;
-        let app_id: String = row.try_get("", "app_id")?;
-        let workspace_id: String = row.try_get("", "workspace_id")?;
-        for (table, column, target, target_column) in [
-            (TARGET, "item_id", ITEM, "item_id"),
-            (TARGET, "edge_id", EDGE, "edge_id"),
-            (PLACEMENT, "parent_item_id", ITEM, "item_id"),
-            (PLACEMENT, "edge_id", EDGE, "edge_id"),
-        ] {
-            let present = Query::select()
-                .expr(Expr::val(1))
-                .from_as(Alias::new(target), Alias::new("p"))
-                .cond_where(physical_keys::scope(
-                    &crate::items::ItemSpaceKey {
-                        app_id: app_id.clone(),
-                        workspace_id: workspace_id.clone(),
-                    },
-                    "p",
-                ))
-                .and_where(
-                    physical_keys::uuid_text(
-                        connection.get_database_backend(),
-                        col("p", target_column),
-                    )
-                    .eq(col("r", column)),
-                )
-                .to_owned();
-            reject(
-                connection,
-                table,
-                col("r", "namespace")
-                    .eq(&namespace)
-                    .and(col("r", "command_id").eq(&command))
-                    .and(col("r", column).is_not_null())
-                    .and(Expr::exists(present).not()),
-            )
-            .await?;
-        }
-        after = Some((namespace, command));
-    }
 }
 
 /// Projection rows carry a local space ID; raw facts retain the natural namespace.

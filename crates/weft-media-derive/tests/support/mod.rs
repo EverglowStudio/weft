@@ -1,3 +1,4 @@
+use super::fixture_store;
 use sha2::{Digest, Sha256};
 use std::{
     io::Read,
@@ -113,7 +114,7 @@ impl Harness {
         let cas = FileStore::open(&config.cas_root).unwrap();
         let files = Arc::new(ManagedFiles::new(cas));
         let store = Arc::new(
-            Store::open(&format!("sqlite:{}", root.path().join("jobs.db").display()))
+            fixture_store::open(&format!("sqlite:{}", root.path().join("jobs.db").display()))
                 .await
                 .unwrap(),
         );

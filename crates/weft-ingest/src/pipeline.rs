@@ -1,6 +1,7 @@
 mod checkpoint;
 pub(crate) use checkpoint::ProgressWrites;
 
+use crate::jobs::{JobClaim, JobError, MAX_PAGE, SourceTarget, TargetSnapshot};
 use crate::{Error, Result, disk::Verified, progress::ProgressState, runtime::Inner};
 use futures::stream::{FuturesUnordered, StreamExt};
 use std::sync::Arc;
@@ -12,10 +13,7 @@ use weft_plugin_sdk::{
     CancellationToken, DiscoverRequest, ProgressPhase, ProgressStageState, ReadRequest,
     ResolveRequest, Target,
 };
-use weft_storage::{
-    items::{ItemError, ItemFile},
-    jobs::{JobClaim, JobError, MAX_PAGE, SourceTarget, TargetSnapshot},
-};
+use weft_storage::items::{ItemError, ItemFile};
 
 // Each Read keeps the existing per-call deadline, including provider work and
 // backpressure. Windowing bounds a call without limiting the whole-file duration.
@@ -98,7 +96,8 @@ pub(crate) async fn run(
         progress.target(Some(&placement.target_key));
         progress.phase(ProgressPhase::Publish, ProgressStageState::Running);
         file_io::phase(Phase::Publish, WaitReason::Database)
-            .observe(inner.store.publish_job_placement(
+            .observe(crate::jobs::publish_job_placement(
+                &inner.store,
                 claim,
                 &placement.parent_item_id,
                 &placement.target_key,
@@ -432,11 +431,11 @@ impl Pipeline<'_> {
                 .phase(ProgressPhase::Publish, ProgressStageState::Running);
         }
         file_io::phase(Phase::Publish, WaitReason::Database)
-            .observe(
-                self.inner
-                    .store
-                    .publish_sealed_job_targets(self.claim, targets),
-            )
+            .observe(crate::jobs::publish_sealed_job_targets(
+                &self.inner.store,
+                self.claim,
+                targets,
+            ))
             .await?;
         for target in targets {
             let progress = self.progress.for_target(&target.key);

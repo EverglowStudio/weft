@@ -126,6 +126,7 @@ pub(crate) fn error(value: ItemError) -> ConnectError {
 #[derive(Clone)]
 pub(crate) struct ItemAccess {
     tx: mpsc::Sender<Operation>,
+    pub(crate) sync_extensions: watch::Receiver<Vec<Arc<dyn crate::item_sync::SyncRoundExtension>>>,
     pub(crate) changed: watch::Receiver<u64>,
     pub(crate) stop: CancellationToken,
     stats: Arc<crate::stats::Stats>,
@@ -136,6 +137,7 @@ impl Owner {
     pub(crate) fn item_access(&self) -> ItemAccess {
         ItemAccess {
             tx: self.tx.clone(),
+            sync_extensions: self.sync_extensions.subscribe(),
             changed: self.change_version.clone(),
             stop: self.stop.clone(),
             stats: self.stats.clone(),
@@ -156,8 +158,7 @@ impl ItemAccess {
         .await
     }
 
-    /// A committed no-op does not publish a new wakeup. Private replication
-    /// uses the storage receipt's changed bit, avoiding an idle polling loop.
+    /// A committed no-op does not publish a new wakeup.
     pub(crate) async fn submit_changed<T, F>(&self, operation: F) -> Result<T, ConnectError>
     where
         T: Send + 'static,
@@ -802,52 +803,6 @@ macro_rules! handler_method {
 }
 #[allow(refining_impl_trait)]
 impl pb::ItemService for Handler {
-    async fn private_page(
-        &self,
-        ctx: RequestContext,
-        request: ServiceRequest<'_, pb::PrivatePageRequest>,
-    ) -> ServiceResult<pb::PrivatePage> {
-        let (owner, authorization) = self.private_context(&ctx)?;
-        let page = owner
-            .item_access()
-            .private_page_authorized(authorization, request.to_owned_message().try_into()?)
-            .await?;
-        Ok(Response::new(page.into()))
-    }
-    async fn private_receive(
-        &self,
-        ctx: RequestContext,
-        request: ServiceRequest<'_, pb::PrivateReceiveRequest>,
-    ) -> ServiceResult<pb::PrivateAcceptance> {
-        let (owner, authorization) = self.private_context(&ctx)?;
-        let page = request
-            .to_owned_message()
-            .page
-            .into_option()
-            .ok_or_else(|| ConnectError::invalid_argument("private page is required"))?
-            .try_into()?;
-        let receipt = owner
-            .item_access()
-            .private_receive_authorized(authorization, page)
-            .await?;
-        Ok(Response::new(crate::account_private::wire::receipt(
-            receipt,
-        )))
-    }
-    async fn private_ack(
-        &self,
-        ctx: RequestContext,
-        request: ServiceRequest<'_, pb::PrivateAckRequest>,
-    ) -> ServiceResult<pb::PrivateAckResult> {
-        let (owner, authorization) = self.private_context(&ctx)?;
-        let result = owner
-            .item_access()
-            .private_ack_authorized(authorization, request.to_owned_message().try_into()?)
-            .await?;
-        Ok(Response::new(crate::account_private::wire::ack_result(
-            result,
-        )))
-    }
     async fn file_state(
         &self,
         ctx: RequestContext,

@@ -1,10 +1,11 @@
+use super::fixture_store;
 use super::support::{WAIT, WINDOW_BYTES};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use weft_core::{files::FileStore, managed_files::ManagedFiles};
+use weft_ingest::jobs::JobStore;
 use weft_ingest::{Config, IngestRuntime, JobKey, JobState};
 use weft_plugin_host::{Endpoint, Executable, Host, Registration};
-use weft_storage::{Store, jobs::JobStore};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "kills a real worker during a 96 MiB transfer across two read windows"]
@@ -17,7 +18,7 @@ async fn persisted_job_progress_survives_sigkill_within_one_window() {
 #[ignore = "requires an isolated PostgreSQL database and the separately built protocol fixture"]
 async fn postgres_job_progress_survives_sigkill_within_one_window() {
     let url = std::env::var("WEFT_TEST_DATABASE_URL").unwrap();
-    Store::migrate(&url).await.unwrap();
+    fixture_store::migrate(&url).await.unwrap();
     verify_sigkill(Some(url)).await;
 }
 
@@ -91,7 +92,7 @@ async fn verify_sigkill(database_url: Option<String>) {
     .unwrap();
     provider.kill().await.unwrap();
 
-    let store = Arc::new(Store::open(&url).await.unwrap());
+    let store = Arc::new(fixture_store::open(&url).await.unwrap());
     let interrupted = JobStore::new(&store)
         .query(&key)
         .await

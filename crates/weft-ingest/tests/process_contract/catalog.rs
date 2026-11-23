@@ -1,9 +1,10 @@
+use super::fixture_store;
 use super::support::*;
 use std::{ffi::OsString, time::Instant};
 use weft_ingest::SubmitJob;
+use weft_ingest::jobs::SourceTarget;
 use weft_plugin_host::{Attempt, PluginHandle};
 use weft_plugin_sdk::{DiscoverRequest, Target};
-use weft_storage::jobs::SourceTarget;
 
 const FILES: u64 = 1000;
 
@@ -234,7 +235,9 @@ async fn persist_catalog(
     let root = jobs.record_root(&claim, source(&resolved)).await.unwrap();
     jobs.pin_publication(&claim, &root.key).await.unwrap();
     jobs.prepare(&claim, &root.key, None).await.unwrap();
-    h.store.publish_job_target(&claim, &root.key).await.unwrap();
+    weft_ingest::jobs::publish_job_target(&h.store, &claim, &root.key)
+        .await
+        .unwrap();
     let mut stream = plugin
         .discover_stream(
             &attempt,
@@ -277,7 +280,7 @@ async fn durable_catalog_cardinality() {
         .unwrap();
     let database = std::env::var("WEFT_RSS_TEST_DATABASE_URL").ok();
     if let Some(url) = &database {
-        weft_storage::Store::migrate(url).await.unwrap();
+        fixture_store::migrate(url).await.unwrap();
     }
     let (h, plugin, request, _, _signal) = setup(files, 0, database.as_deref(), false, "").await;
     let started = Instant::now();
@@ -442,7 +445,6 @@ async fn killed_at_page_five_recovers_unique_publications() {
     use weft_core::{files::FileStore, managed_files::ManagedFiles};
     use weft_ingest::{Config, IngestRuntime, JobKey, JobState};
     use weft_plugin_host::{Endpoint, Executable, Host, Registration};
-    use weft_storage::Store;
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -488,7 +490,7 @@ async fn killed_at_page_five_recovers_unique_publications() {
     worker.kill().await.unwrap();
     provider.kill().await.unwrap();
     let store = Arc::new(
-        Store::open(&format!("sqlite:{}", root.join("state.db").display()))
+        fixture_store::open(&format!("sqlite:{}", root.join("state.db").display()))
             .await
             .unwrap(),
     );
@@ -668,11 +670,11 @@ async fn four_postgres_transfers() {
     use weft_core::{files::FileStore, managed_files::ManagedFiles};
     use weft_ingest::{Config, IngestRuntime, JobKey};
     use weft_plugin_host::{Endpoint, Executable, Host, Registration};
-    use weft_storage::{Store, items::ItemSpaceKey};
+    use weft_storage::items::ItemSpaceKey;
 
     let database = std::env::var("WEFT_TEST_DATABASE_URL").unwrap();
-    Store::migrate(&database).await.unwrap();
-    let store = Store::open(&database).await.unwrap();
+    fixture_store::migrate(&database).await.unwrap();
+    let store = fixture_store::open(&database).await.unwrap();
     use weft_storage::sea_orm::{
         ConnectionTrait, Database,
         sea_query::{Alias, Func, Query},
@@ -723,7 +725,7 @@ async fn four_postgres_transfers() {
     .into_iter()
     .enumerate()
     {
-        let store = Arc::new(Store::open(&database).await.unwrap());
+        let store = Arc::new(fixture_store::open(&database).await.unwrap());
         let root = tempfile::Builder::new()
             .prefix("s1-pg-")
             .tempdir_in("/tmp")

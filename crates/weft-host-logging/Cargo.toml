@@ -26,4 +26,5 @@ sea-orm = { version = "=2.0.2", default-features = false, features = ["macros", 
 weft-storage = { path = "../weft-storage" }
 
 [target.'cfg(all(unix, not(target_arch = "wasm32")))'.dev-dependencies]
+weft-ingest = { path = "../weft-ingest" }
 weft-plugin-host = { path = "../weft-plugin-host" }

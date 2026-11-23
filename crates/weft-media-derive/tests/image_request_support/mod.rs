@@ -1,3 +1,5 @@
+#[path = "../../../weft-ingest/tests/support/store.rs"]
+mod fixture_store;
 use sha2::{Digest, Sha256};
 use std::{
     io::Read,
@@ -130,7 +132,7 @@ impl Harness {
             FileStore::open(&config.cas_root).unwrap(),
         ));
         let store = Arc::new(
-            Store::open(&format!("sqlite:{}", root.path().join("jobs.db").display()))
+            fixture_store::open(&format!("sqlite:{}", root.path().join("jobs.db").display()))
                 .await
                 .unwrap(),
         );

@@ -37,7 +37,7 @@ pub enum Error {
     #[error("plugin operation failed")]
     Host(#[source] Arc<weft_plugin_host::Error>),
     #[error("durable job operation failed")]
-    Job(#[source] Arc<weft_storage::jobs::JobError>),
+    Job(#[source] Arc<weft_ingest::jobs::JobError>),
     #[error("media cleanup also failed")]
     Cleanup {
         primary: Arc<Error>,
@@ -106,7 +106,7 @@ conversion!(std::io::Error, Io);
 conversion!(weft_core::files::FileError, Cas);
 conversion!(weft_ingest::Error, Ingest);
 conversion!(weft_plugin_host::Error, Host);
-conversion!(weft_storage::jobs::JobError, Job);
+conversion!(weft_ingest::jobs::JobError, Job);
 
 #[cfg(test)]
 mod tests {

@@ -1,0 +1,490 @@
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use weft_storage::items::{ItemBatchReceipt, ItemContentKind, ItemError, ItemFile, ItemSpaceKey};
+
+/// Structural limit for retained full jobs, independent of a handle's budget.
+pub const MAX_JOBS: u32 = 8192;
+/// Default admission budget for retained full jobs, including completed jobs.
+pub const DEFAULT_JOB_BUDGET: u32 = 4096;
+pub const MAX_TARGETS: u64 = 1_000_000;
+pub const MAX_PAGE: u32 = 128;
+pub const MAX_CONTROL_BYTES: usize = 1024 * 1024;
+pub const MIN_LEASE_MS: u32 = 100;
+pub const MAX_LEASE_MS: u32 = 60_000;
+
+/// Admission budget for retained full jobs across the database, not active workers.
+/// Completing a job does not release capacity; explicit compaction does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JobBudget(u32);
+
+impl JobBudget {
+    pub fn new(max_jobs: u32) -> JobResult<Self> {
+        if !(1..=MAX_JOBS).contains(&max_jobs) {
+            return Err(JobError::Invalid("invalid job budget"));
+        }
+        Ok(Self(max_jobs))
+    }
+
+    pub fn max_jobs(self) -> u32 {
+        self.0
+    }
+}
+
+impl Default for JobBudget {
+    fn default() -> Self {
+        Self(DEFAULT_JOB_BUDGET)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct JobKey {
+    pub namespace: String,
+    pub command_id: String,
+}
+
+/// Immutable import intent. Credentials and route context are supplied only to
+/// an explicit execution attempt and are never part of a stored request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubmitJob {
+    pub key: JobKey,
+    pub publication_scope: String,
+    pub target_node: String,
+    pub plugin_id: String,
+    pub artifact: String,
+    pub space: ItemSpaceKey,
+    pub parent_item_id: Option<String>,
+    pub source: String,
+    /// Optional exact provider root pinned by a prior explicit inspection.
+    pub expected_root: Option<SourceTarget>,
+    pub name: String,
+    pub max_file_bytes: u64,
+}
+
+impl SubmitJob {
+    pub fn validate(&self) -> JobResult<()> {
+        self.key.validate()?;
+        validate_text(&self.publication_scope, 128)?;
+        for value in [
+            &self.target_node,
+            &self.plugin_id,
+            &self.artifact,
+            &self.space.app_id,
+            &self.space.workspace_id,
+        ] {
+            validate_text(value, 256)?;
+        }
+        validate_text(&self.source, 4096)?;
+        validate_name(&self.name)?;
+        if let Some(root) = &self.expected_root {
+            root.validate()?;
+            if !root.directory && root.version.is_empty() {
+                return Err(JobError::Invalid("expected file root requires a version"));
+            }
+        }
+        if let Some(parent) = &self.parent_item_id {
+            validate_uuid(parent)?;
+        }
+        if self.max_file_bytes == 0 || self.max_file_bytes > i64::MAX as u64 {
+            return Err(JobError::Invalid("invalid per-file disk limit"));
+        }
+        Ok(())
+    }
+
+    pub fn digest(&self) -> JobResult<String> {
+        self.validate()?;
+        Ok(blake3::hash(&encode(self)?).to_hex().to_string())
+    }
+}
+
+impl JobKey {
+    pub fn validate(&self) -> JobResult<()> {
+        validate_text(&self.namespace, 128)?;
+        validate_text(&self.command_id, 128)
+    }
+
+    /// A bounded host request identity independent of user-facing names.
+    pub fn request_id(&self) -> JobResult<String> {
+        self.validate()?;
+        Ok(blake3::hash(&encode(self)?).to_hex().to_string())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobState {
+    Pending,
+    Running,
+    Paused,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+impl JobState {
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Cancelled | Self::Failed)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureKind {
+    Authentication,
+    Route,
+    Provider,
+    Protocol,
+    SourceChanged,
+    Disk,
+    Database,
+    Item,
+    Capacity,
+    Worker,
+}
+
+/// Queryable diagnostic data, never emitted to a log by the jobs store.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobFailure {
+    pub kind: FailureKind,
+    pub operation: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobSnapshot {
+    pub request: SubmitJob,
+    pub request_digest: String,
+    pub state: JobState,
+    pub paused_by_user: bool,
+    pub attempt: u64,
+    pub worker_id: Option<String>,
+    pub lease_until_ms: Option<i64>,
+    pub revision: u64,
+    pub root_target: Option<String>,
+    pub targets: u64,
+    pub placements: u64,
+    pub published_files: u64,
+    pub published_bytes: u64,
+    pub failure: Option<JobFailure>,
+}
+
+/// One absolute writer receipt for a specific target and staged file.
+pub struct TransferCheckpoint {
+    pub target: String,
+    pub stage: String,
+    pub bytes: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub struct JobCheckpoints<'a> {
+    pub claim: &'a JobClaim,
+    pub updates: &'a [TransferCheckpoint],
+    pub renew_ms: u32,
+}
+
+/// Durable byte and discovery counters for the whole job.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobTransfer {
+    pub bytes_done_total: u64,
+    pub bytes_retried: u64,
+    pub known_bytes: u64,
+    pub files_known: u64,
+    pub files_without_size: u64,
+    pub directories_pending: u64,
+}
+
+/// The private random token is not exposed through snapshots or Debug output.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub struct JobClaim {
+    pub(super) snapshot: JobSnapshot,
+    pub(super) transfer: JobTransfer,
+    pub(super) token: String,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl JobClaim {
+    pub fn snapshot(&self) -> &JobSnapshot {
+        &self.snapshot
+    }
+
+    pub fn transfer(&self) -> &JobTransfer {
+        &self.transfer
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceTarget {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub size: Option<u64>,
+    pub directory: bool,
+}
+
+impl SourceTarget {
+    pub fn key(&self) -> String {
+        blake3::hash(self.id.as_bytes()).to_hex().to_string()
+    }
+
+    pub fn validate(&self) -> JobResult<()> {
+        validate_text(&self.id, 4096)?;
+        validate_name(&self.name)?;
+        if self.version.len() > 4096 || self.size.is_some_and(|size| size > i64::MAX as u64) {
+            return Err(JobError::Invalid(
+                "source version or size exceeds its budget",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublishIntent {
+    pub file: Option<ItemFile>,
+    pub digest: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TargetSnapshot {
+    pub key: String,
+    pub source: SourceTarget,
+    pub parent_item_id: Option<String>,
+    pub name: String,
+    pub cursor: Vec<u8>,
+    pub enumerated: bool,
+    pub item_id: Option<String>,
+    pub edge_id: Option<String>,
+    pub stage_name: Option<String>,
+    pub staged_bytes: u64,
+    /// Maximum byte position durably reached across all attempts.
+    pub high_water_bytes: u64,
+    pub intent: Option<PublishIntent>,
+    pub sealed: bool,
+    pub publication: Option<PublicationReceipt>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlacementSnapshot {
+    pub parent_item_id: String,
+    pub target_key: String,
+    pub name: String,
+    pub publication: Option<PublicationPlacementReceipt>,
+    pub edge_id: Option<String>,
+}
+
+#[derive(Clone, Debug, thiserror::Error)]
+pub enum JobError {
+    #[error("invalid job request: {0}")]
+    Invalid(&'static str),
+    #[error("job identity or immutable intent conflicts")]
+    Conflict,
+    #[error("persistent job or target budget exhausted")]
+    Capacity,
+    #[error("reason=file_size_limit observed_bytes={observed} limit_bytes={limit}")]
+    FileSizeLimit { observed: u64, limit: u64 },
+    #[error("job or target not found")]
+    NotFound,
+    #[error("job claim is expired, cancelled, or superseded")]
+    LeaseLost,
+    #[error("job schema or durable intent is inconsistent")]
+    Schema,
+    #[error("pinned provider identity, version, or size changed")]
+    SourceChanged,
+    #[error(transparent)]
+    Item(#[from] ItemError),
+    #[error("{primary}; job cleanup also failed: {cleanup}")]
+    Cleanup {
+        #[source]
+        primary: Arc<JobError>,
+        cleanup: Arc<JobError>,
+    },
+    #[error("job database operation failed")]
+    Database(#[from] weft_storage::DatabaseError),
+}
+
+impl From<sea_orm::DbErr> for JobError {
+    fn from(error: sea_orm::DbErr) -> Self {
+        Self::Database(error.into())
+    }
+}
+
+pub type JobResult<T> = Result<T, JobError>;
+
+pub(super) fn validate_text(value: &str, limit: usize) -> JobResult<()> {
+    if value.is_empty() || value.len() > limit || value.contains('\0') {
+        Err(JobError::Invalid(
+            "empty, overlong, or NUL-containing identity",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+pub(super) fn validate_name(value: &str) -> JobResult<()> {
+    validate_text(value, weft_storage::items::MAX_ITEM_TITLE_BYTES)?;
+    if matches!(value, "." | "..") || value.contains('/') {
+        return Err(JobError::Invalid("invalid entry name"));
+    }
+    // The Item command validates and normalizes NFC using the shared rules.
+    Ok(())
+}
+
+pub(super) fn validate_uuid(value: &str) -> JobResult<()> {
+    let parsed =
+        uuid::Uuid::parse_str(value).map_err(|_| JobError::Invalid("invalid Item UUID"))?;
+    if parsed.to_string() != value {
+        return Err(JobError::Invalid("Item UUID is not canonical"));
+    }
+    Ok(())
+}
+
+pub(super) fn encode(value: &impl Serialize) -> JobResult<Vec<u8>> {
+    let bytes = serde_json::to_vec(value).map_err(|_| JobError::Schema)?;
+    if bytes.len() > MAX_CONTROL_BYTES {
+        return Err(JobError::Invalid("job record exceeds 1 MiB"));
+    }
+    Ok(bytes)
+}
+
+pub(super) fn decode<T: serde::de::DeserializeOwned + Serialize>(bytes: &[u8]) -> JobResult<T> {
+    if bytes.len() > MAX_CONTROL_BYTES {
+        return Err(JobError::Schema);
+    }
+    let value: T = serde_json::from_slice(bytes).map_err(|_| JobError::Schema)?;
+    // jobs2 writes one canonical encoding. Unknown fields or shapes must not be
+    // silently discarded by nested shared DTOs that allow unknown JSON fields.
+    if serde_json::to_vec(&value)
+        .map_err(|_| JobError::Schema)?
+        .as_slice()
+        != bytes
+    {
+        return Err(JobError::Schema);
+    }
+    Ok(value)
+}
+
+/// Stable publication identity, independent of a command or provider attempt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicationRef {
+    pub namespace: String,
+    pub publication_scope: String,
+    pub target_key: String,
+}
+
+impl PublicationRef {
+    pub fn validate(&self) -> JobResult<()> {
+        validate_text(&self.namespace, 128)?;
+        validate_text(&self.publication_scope, 128)?;
+        if !valid_digest(&self.target_key) {
+            return Err(JobError::Invalid("invalid target key"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicationObject {
+    pub reference: PublicationRef,
+    pub revision: u64,
+    pub item_id: String,
+    pub source_version: String,
+    pub kind: ItemContentKind,
+    pub file: Option<ItemFile>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PublicationEffect {
+    Created,
+    Updated,
+    Unchanged,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicationReceipt {
+    pub object: PublicationObject,
+    pub effect: PublicationEffect,
+    pub item_receipt: Option<ItemBatchReceipt>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicationPlacementReceipt {
+    pub object: PublicationRef,
+    pub item_id: String,
+    pub parent_item_id: String,
+    pub edge_id: String,
+    pub created: bool,
+    pub item_receipt: Option<ItemBatchReceipt>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompletedJobReceipt {
+    pub key: JobKey,
+    pub request_digest: String,
+    pub root: PublicationRef,
+    pub root_item_id: String,
+    pub root_object_revision: u64,
+    pub targets: u64,
+    pub placements: u64,
+    pub published_files: u64,
+    pub published_bytes: u64,
+}
+
+/// Compaction preserves a command's exact digest and result, not its full request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "details", content = "value", rename_all = "snake_case")]
+pub enum JobRecord {
+    Full(Box<JobSnapshot>),
+    Compacting(CompletedJobReceipt),
+    Compacted(CompletedJobReceipt),
+}
+
+impl JobRecord {
+    pub fn key(&self) -> &JobKey {
+        match self {
+            Self::Full(value) => &value.request.key,
+            Self::Compacting(value) | Self::Compacted(value) => &value.key,
+        }
+    }
+    pub fn request_digest(&self) -> &str {
+        match self {
+            Self::Full(value) => &value.request_digest,
+            Self::Compacting(value) | Self::Compacted(value) => &value.request_digest,
+        }
+    }
+    pub fn state(&self) -> JobState {
+        match self {
+            Self::Full(value) => value.state,
+            _ => JobState::Completed,
+        }
+    }
+    /// Explicitly require retained details; a compacted command never becomes a new job.
+    pub fn into_full(self) -> JobResult<JobSnapshot> {
+        match self {
+            Self::Full(value) => Ok(*value),
+            _ => Err(JobError::Invalid("job details are compacting or compacted")),
+        }
+    }
+}
+
+pub(super) fn valid_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfflineJobRecoveryPage {
+    pub jobs: Vec<JobKey>,
+    pub through: Option<JobKey>,
+    pub exhausted: bool,
+}

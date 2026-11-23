@@ -4,14 +4,11 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tokio::sync::Semaphore;
-use weft_core::{
-    ConnectError, ErrorCode,
-    routes::{AcquireRoute, RoutePermit, RouteSelection},
-    service::Owner,
-};
+use weft_core::{ConnectError, ErrorCode, service::Owner};
+use weft_ingest::jobs::FailureKind;
 use weft_ingest::{Config, ContextPreparation, Error, IngestRuntime, JobState, SubmitJob};
 use weft_plugin_sdk::{CancellationToken, MAX_CONTROL_BYTES};
-use weft_storage::jobs::FailureKind;
+use weft_route::{AcquireRoute, RoutePermit, RouteSelection};
 
 async fn entered(signal: &Semaphore) {
     tokio::time::timeout(WAIT, signal.acquire())
@@ -106,7 +103,7 @@ async fn lost_heartbeat_drains_preparation_and_preserves_durable_cancellation() 
     assert!(
         matches!(
             result,
-            Err(Error::Job(weft_storage::jobs::JobError::LeaseLost))
+            Err(Error::Job(weft_ingest::jobs::JobError::LeaseLost))
         ),
         "{result:?}"
     );
@@ -147,13 +144,16 @@ async fn reopened_claim_prepares_exact_route_attempt_keeps_heartbeat_and_skips_c
 
     // A real direct RouteLease is held by this caller through the original run.
     // The child fixture checks its request/attempt bytes on both Resolve and Read.
+    weft_route::ensure_schema(h.store.connection())
+        .await
+        .unwrap();
     let owner = Owner::open_existing(&format!(
         "sqlite:{}",
         h.root.path().join("jobs.db").display()
     ))
     .await
     .unwrap();
-    let routes = owner.attach_routes(None).await.unwrap();
+    let routes = weft_route::attach_routes(&owner, None).await.unwrap();
     let route: Arc<Mutex<Option<RoutePermit>>> = Arc::new(Mutex::new(None));
     let prepared = Arc::new(Semaphore::new(0));
     let release = Arc::new(Semaphore::new(0));

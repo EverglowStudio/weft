@@ -1,0 +1,918 @@
+use super::{
+    entities::{job, placement, target},
+    store::{begin_metadata, changed, finish, finish_quiet, job_key, target_key},
+    types::{decode, encode, validate_name},
+    *,
+};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait, QueryFilter,
+    QueryOrder, QuerySelect, Set, TransactionTrait,
+    sea_query::{Expr, ExprTrait, OnConflict},
+};
+use std::collections::{BTreeMap, btree_map::Entry};
+use target::{Column as C, Entity as E};
+use weft_storage::items::ItemFile;
+
+impl JobStore {
+    /// Used only while holding the node's exclusive staging-directory lock.
+    /// Published or withdrawn import scratch files are not pending dirty data.
+    pub async fn stage_recoverable(&self, name: &str) -> JobResult<bool> {
+        let Some(row) = E::find()
+            .filter(C::StageName.eq(name))
+            .one(&self.connection)
+            .await?
+        else {
+            return Ok(false);
+        };
+        if row.item_id.is_some() {
+            return Ok(false);
+        }
+        let job = self
+            .query(&JobKey {
+                namespace: row.namespace,
+                command_id: row.command_id,
+            })
+            .await?;
+        Ok(job.state() != JobState::Cancelled)
+    }
+
+    pub async fn target(&self, key: &JobKey, source_key: &str) -> JobResult<TargetSnapshot> {
+        Self::target_connection(&self.connection, key, source_key).await
+    }
+
+    /// Read one retained historical target using its stored SourceTarget::key().
+    /// Compaction removes target details; it never substitutes the latest ledger.
+    pub async fn target_connection(
+        connection: &impl ConnectionTrait,
+        key: &JobKey,
+        source_key: &str,
+    ) -> JobResult<TargetSnapshot> {
+        key.validate()?;
+        read(connection, key, source_key).await
+    }
+
+    pub async fn targets(
+        &self,
+        key: &JobKey,
+        after: &str,
+        limit: u32,
+    ) -> JobResult<Vec<TargetSnapshot>> {
+        key.validate()?;
+        if limit == 0 || limit > MAX_PAGE || after.len() > 64 {
+            return Err(JobError::Invalid("invalid target page"));
+        }
+        E::find()
+            .filter(target_key(key))
+            .filter(C::TargetKey.gt(after))
+            .order_by_asc(C::TargetKey)
+            .limit(u64::from(limit))
+            .all(&self.connection)
+            .await?
+            .into_iter()
+            .map(super::records::target)
+            .collect()
+    }
+
+    /// Replay unfinished files at startup in bounded keyset pages. Discovery runs
+    /// after this scan and enqueues only the files its transactions insert.
+    pub async fn pending_files(
+        &self,
+        key: &JobKey,
+        after: &str,
+        limit: u32,
+    ) -> JobResult<Vec<TargetSnapshot>> {
+        key.validate()?;
+        if limit == 0 || limit > MAX_PAGE || after.len() > 64 {
+            return Err(JobError::Invalid("invalid target page"));
+        }
+        E::find()
+            .filter(target_key(key))
+            .filter(C::ItemId.is_null())
+            .filter(C::Directory.eq(false))
+            .filter(C::TargetKey.gt(after))
+            .order_by_asc(C::TargetKey)
+            .limit(u64::from(limit))
+            .all(&self.connection)
+            .await?
+            .into_iter()
+            .map(super::records::target)
+            .collect()
+    }
+
+    pub async fn next_directory(&self, key: &JobKey) -> JobResult<Option<TargetSnapshot>> {
+        key.validate()?;
+        E::find()
+            .filter(target_key(key))
+            .filter(C::Directory.eq(true))
+            .filter(C::Enumerated.eq(false))
+            .order_by_asc(C::TargetKey)
+            .one(&self.connection)
+            .await?
+            .map(super::records::target)
+            .transpose()
+    }
+
+    pub async fn record_root(
+        &self,
+        claim: &JobClaim,
+        source: SourceTarget,
+    ) -> JobResult<TargetSnapshot> {
+        source.validate()?;
+        let tx = self.begin_reference_write().await?;
+        let result = async {
+            self.guard_in_transaction(&tx, claim).await?;
+            let request = &claim.snapshot().request;
+            if request.expected_root.as_ref().is_some_and(|root| {
+                root.id != source.id
+                    || root.version != source.version
+                    || root.directory != source.directory
+                    || root
+                        .size
+                        .zip(source.size)
+                        .is_some_and(|(pinned, announced)| pinned != announced)
+            }) {
+                return Err(JobError::SourceChanged);
+            }
+            let current = job::Entity::find_by_id((
+                request.key.namespace.clone(),
+                request.key.command_id.clone(),
+            ))
+            .one(&tx)
+            .await?
+            .ok_or(JobError::Schema)?;
+            if current
+                .root_target
+                .as_ref()
+                .is_some_and(|key| key != &source.key())
+            {
+                return Err(JobError::SourceChanged);
+            }
+            let (target, inserted) = insert(
+                &tx,
+                &request.key,
+                &source,
+                request.parent_item_id.as_deref(),
+                &request.name,
+            )
+            .await?;
+            job::Entity::update_many()
+                .col_expr(job::Column::RootTarget, Expr::val(source.key()))
+                .filter(job_key(&request.key))
+                .exec(&tx)
+                .await?;
+            let additions = if inserted {
+                std::slice::from_ref(&target)
+            } else {
+                &[]
+            };
+            count_discoveries(&tx, &request.key, additions, 0, false).await?;
+            Ok(target)
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    /// The page frontier advances only with all of its durable target/placement
+    /// records. Repeated IDs are checked against their pinned identity.
+    pub async fn record_page(
+        &self,
+        claim: &JobClaim,
+        directory: &str,
+        cursor: &[u8],
+        next: Vec<u8>,
+        sources: &[SourceTarget],
+    ) -> JobResult<Vec<TargetSnapshot>> {
+        if sources.len() > MAX_PAGE as usize
+            || next.len() > MAX_CONTROL_BYTES
+            || (!next.is_empty() && next == cursor)
+        {
+            return Err(JobError::Invalid("invalid discovery page"));
+        }
+        for source in sources {
+            source.validate()?;
+        }
+        // Direct native callers have the same aggregate page budget as the
+        // SDK path; bounded record count alone does not bound all strings.
+        let _ = encode(&sources)?;
+        let tx = self.begin_reference_write().await?;
+        let result = async {
+            self.guard_in_transaction(&tx, claim).await?;
+            let key = &claim.snapshot.request.key;
+            let parent = read(&tx, key, directory).await?;
+            if !parent.source.directory || parent.enumerated || parent.cursor != cursor {
+                return Err(JobError::Conflict);
+            }
+            let parent_id = parent.item_id.ok_or(JobError::Schema)?;
+            // RETURNING identifies exactly the newly inserted targets. Replayed
+            // targets retain their original source, parent and publication.
+            let keyed = sources.iter().map(|s| (s.key(), s)).collect::<Vec<_>>();
+            let mut candidates = BTreeMap::new();
+            for (id, source) in &keyed {
+                if let Entry::Vacant(slot) = candidates.entry(id) {
+                    slot.insert(new_target(key, id, source, Some(&parent_id), &source.name)?);
+                }
+            }
+            let added = E::insert_many(candidates.into_values())
+                .on_conflict(target_conflict())
+                .exec_with_returning(&tx)
+                .await?;
+            let mut fresh = BTreeMap::new();
+            for row in added {
+                let target = super::records::target(row)?;
+                fresh.insert(target.key.clone(), target);
+            }
+            let mut discovered = Vec::with_capacity(fresh.len());
+            let mut new_placements = 0;
+            for (id, source) in keyed {
+                let child = if let Some(child) = fresh.remove(&id) {
+                    discovered.push(child.clone());
+                    child
+                } else {
+                    read(&tx, key, &id).await?
+                };
+                same_source(&child.source, source)?;
+                if child.parent_item_id.as_ref() == Some(&parent_id) {
+                    if child.name != source.name {
+                        return Err(JobError::SourceChanged);
+                    }
+                    continue;
+                }
+                let inserted = placement::Entity::insert(placement::ActiveModel {
+                    namespace: Set(key.namespace.clone()),
+                    command_id: Set(key.command_id.clone()),
+                    parent_item_id: Set(parent_id.clone()),
+                    target_key: Set(child.key.clone()),
+                    name: Set(source.name.clone()),
+                    publication: Set(None),
+                    final_plan: Set(None),
+                    edge_id: Set(None),
+                })
+                .on_conflict(
+                    OnConflict::columns([
+                        placement::Column::Namespace,
+                        placement::Column::CommandId,
+                        placement::Column::ParentItemId,
+                        placement::Column::TargetKey,
+                    ])
+                    .do_nothing()
+                    .to_owned(),
+                )
+                .exec_without_returning(&tx)
+                .await?;
+                new_placements += inserted;
+                let row = placement::Entity::find_by_id((
+                    key.namespace.clone(),
+                    key.command_id.clone(),
+                    parent_id.clone(),
+                    child.key,
+                ))
+                .one(&tx)
+                .await?
+                .ok_or(JobError::Schema)?;
+                if row.name != source.name {
+                    return Err(JobError::SourceChanged);
+                }
+            }
+            let finished = next.is_empty();
+            E::update_many()
+                .col_expr(C::Enumerated, Expr::val(finished))
+                .col_expr(C::Cursor, Expr::val(next))
+                .filter(target_key(key))
+                .filter(C::TargetKey.eq(directory))
+                .exec(&tx)
+                .await?;
+            count_discoveries(&tx, key, &discovered, new_placements, finished).await?;
+            Ok(discovered)
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    /// Refreshing a download URL cannot change the content pinned by discovery
+    /// or the first resolution. Provider metadata/credentials are not retained.
+    pub async fn resolved(
+        &self,
+        claim: &JobClaim,
+        key: &str,
+        source: SourceTarget,
+    ) -> JobResult<TargetSnapshot> {
+        self.record_resolution(claim, key, source, None).await
+    }
+
+    /// Pin the resolved metadata and its private staging identity in one commit.
+    pub async fn resolve_for_staging(
+        &self,
+        claim: &JobClaim,
+        key: &str,
+        source: SourceTarget,
+        stage: &str,
+    ) -> JobResult<TargetSnapshot> {
+        validate_stage(stage)?;
+        if source.directory {
+            return Err(JobError::Invalid("only files can be staged"));
+        }
+        self.record_resolution(claim, key, source, Some(stage))
+            .await
+    }
+
+    async fn record_resolution(
+        &self,
+        claim: &JobClaim,
+        key: &str,
+        source: SourceTarget,
+        stage: Option<&str>,
+    ) -> JobResult<TargetSnapshot> {
+        source.validate()?;
+        if !source.directory && source.version.is_empty() {
+            return Err(JobError::Invalid("resolved file requires a version"));
+        }
+        if let Some(observed) = source.size
+            && observed > claim.snapshot.request.max_file_bytes
+        {
+            return Err(JobError::FileSizeLimit {
+                observed,
+                limit: claim.snapshot.request.max_file_bytes,
+            });
+        }
+        let tx = if stage.is_some() {
+            self.begin_reference_write().await?
+        } else {
+            super::store::begin_metadata(&self.connection).await?
+        };
+        let result = async {
+            self.guard_in_transaction(&tx, claim).await?;
+            let job = &claim.snapshot.request.key;
+            let previous = if stage.is_some() {
+                Self::pin_in_transaction(&tx, claim, key).await?
+            } else {
+                read(&tx, job, key).await?
+            };
+            same_source(&previous.source, &source)?;
+            let mut update = E::update_many()
+                .col_expr(C::Source, Expr::val(encode(&source)?))
+                .filter(target_key(job))
+                .filter(C::TargetKey.eq(key));
+            if let Some(name) = stage {
+                update = update
+                    .col_expr(C::StageName, Expr::val(name))
+                    .col_expr(C::StagedBytes, Expr::val(0_i64))
+                    .filter(C::PublicationBase.is_not_null())
+                    .filter(C::Intent.is_null())
+                    .filter(C::ItemId.is_null());
+            }
+            let row = update
+                .exec_with_returning(&tx)
+                .await?
+                .into_iter()
+                .next()
+                .ok_or(JobError::Conflict)?;
+            Self::count_resolved_size(&tx, job, &previous.source, &source).await?;
+            changed(&tx, job).await?;
+            super::records::target(row)
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    async fn count_resolved_size(
+        tx: &DatabaseTransaction,
+        job: &JobKey,
+        previous: &SourceTarget,
+        source: &SourceTarget,
+    ) -> JobResult<()> {
+        if !source.directory
+            && previous.size.is_none()
+            && let Some(size) = source.size
+        {
+            use job::Column as J;
+            let size = size as i64;
+            let updated = job::Entity::update_many()
+                .col_expr(J::FilesWithoutSize, Expr::col(J::FilesWithoutSize).sub(1))
+                .col_expr(J::KnownBytes, Expr::col(J::KnownBytes).add(size))
+                .filter(job_key(job))
+                .filter(J::FilesWithoutSize.gt(0))
+                .filter(J::KnownBytes.lte(i64::MAX - size))
+                .exec(tx)
+                .await?;
+            if updated.rows_affected != 1 {
+                return Err(JobError::Capacity);
+            }
+        }
+        Ok(())
+    }
+
+    /// An unsealed transfer restarts from zero in its new attempt's private
+    /// file. A prepared intent is immutable and must instead be recovered.
+    pub async fn start_staging(&self, claim: &JobClaim, key: &str, name: &str) -> JobResult<()> {
+        validate_stage(name)?;
+        let tx = super::store::begin_metadata(&self.connection).await?;
+        let result = async {
+            self.guard_in_transaction(&tx, claim).await?;
+            let changed_row = E::update_many()
+                .col_expr(C::StageName, Expr::val(name))
+                .col_expr(C::StagedBytes, Expr::val(0_i64))
+                .filter(target_key(&claim.snapshot.request.key))
+                .filter(C::TargetKey.eq(key))
+                .filter(C::PublicationBase.is_not_null())
+                .filter(C::Intent.is_null())
+                .filter(C::ItemId.is_null())
+                .exec(&tx)
+                .await?;
+            if changed_row.rows_affected != 1 {
+                return Err(JobError::Conflict);
+            }
+            changed(&tx, &claim.snapshot.request.key).await
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    pub async fn progress(
+        &self,
+        claim: &JobClaim,
+        key: &str,
+        stage: &str,
+        bytes: u64,
+    ) -> JobResult<()> {
+        self.progress_batch(
+            claim,
+            &[TransferCheckpoint {
+                target: key.into(),
+                stage: stage.into(),
+                bytes,
+            }],
+            None,
+        )
+        .await
+    }
+
+    /// Commit the latest byte positions under one job lock. A running worker can renew
+    /// its lease in the same write, using the database clock.
+    pub async fn progress_batch(
+        &self,
+        claim: &JobClaim,
+        updates: &[TransferCheckpoint],
+        renew_ms: Option<u32>,
+    ) -> JobResult<()> {
+        let tx = begin_metadata(&self.connection).await?;
+        let result = async {
+            self.guard_in_transaction(&tx, claim).await?;
+            self.progress_locked(&tx, claim, updates, renew_ms).await
+        }
+        .await;
+        finish_quiet(tx, result).await
+    }
+
+    /// Commit checkpoints from independent jobs together. A job-specific error rolls back
+    /// its own savepoint. Results follow the input order and only return after settlement.
+    /// PostgreSQL may defer an unavailable row (`None`); retry that job independently with
+    /// `progress_batch`, which checks the live claim after acquiring the row lock.
+    pub async fn progress_for_jobs(
+        &self,
+        batch: &[JobCheckpoints<'_>],
+    ) -> JobResult<Vec<Option<JobResult<()>>>> {
+        if batch.is_empty() || batch.len() > MAX_PAGE as usize {
+            return Err(JobError::Invalid("invalid job checkpoint batch size"));
+        }
+        // Hold multiple job locks in one order, including across independent runtimes.
+        let mut order: Vec<_> = batch.iter().enumerate().collect();
+        order.sort_by_key(|(_, write)| {
+            let key = &write.claim.snapshot.request.key;
+            (&key.namespace, &key.command_id)
+        });
+        let tx = begin_metadata(&self.connection).await?;
+        let result = async {
+            let mut outcomes = vec![None; batch.len()];
+            for (index, write) in order {
+                let savepoint = tx.begin().await?;
+                let claim = write.claim;
+                let result = async {
+                    if self.backend() == DbBackend::Postgres {
+                        match Self::postgres_claim_live(&savepoint, claim, true).await? {
+                            Some(true) => {}
+                            Some(false) => return Err(JobError::LeaseLost),
+                            None => return Ok(None),
+                        }
+                    } else {
+                        self.guard_in_transaction(&savepoint, claim).await?;
+                    }
+                    self.progress_locked(&savepoint, claim, write.updates, Some(write.renew_ms))
+                        .await?;
+                    Ok(Some(()))
+                }
+                .await;
+                outcomes[index] = match result {
+                    Ok(Some(())) => {
+                        savepoint.commit().await?;
+                        Some(Ok(()))
+                    }
+                    Ok(None) => {
+                        savepoint.rollback().await?;
+                        None
+                    }
+                    Err(error) => {
+                        savepoint
+                            .rollback()
+                            .await
+                            .map_err(|rollback| JobError::Cleanup {
+                                primary: std::sync::Arc::new(error.clone()),
+                                cleanup: std::sync::Arc::new(rollback.into()),
+                            })?;
+                        Some(Err(error))
+                    }
+                };
+            }
+            Ok(outcomes)
+        }
+        .await;
+        if let Ok(outcomes) = &result
+            && !outcomes.iter().any(|entry| matches!(entry, Some(Ok(()))))
+        {
+            tx.rollback().await?;
+            return result;
+        }
+        finish_quiet(tx, result).await
+    }
+
+    async fn progress_locked(
+        &self,
+        tx: &DatabaseTransaction,
+        claim: &JobClaim,
+        updates: &[TransferCheckpoint],
+        renew_ms: Option<u32>,
+    ) -> JobResult<()> {
+        if let Some(ms) = renew_ms {
+            validate_lease(ms)?;
+        }
+        if updates.is_empty()
+            || updates.len() > MAX_PAGE as usize
+            || updates
+                .iter()
+                .any(|update| update.bytes > claim.snapshot.request.max_file_bytes)
+        {
+            return Err(JobError::Capacity);
+        }
+        let job = &claim.snapshot.request.key;
+        let mut fresh = 0_i64;
+        let mut retried = 0_i64;
+        for update in updates {
+            let bytes = update.bytes;
+            let previous = read(tx, job, &update.target).await?;
+            if bytes < previous.staged_bytes {
+                return Err(JobError::Conflict);
+            }
+            let new = bytes.saturating_sub(previous.high_water_bytes) as i64;
+            fresh = fresh.checked_add(new).ok_or(JobError::Capacity)?;
+            retried = retried
+                .checked_add((bytes - previous.staged_bytes) as i64 - new)
+                .ok_or(JobError::Capacity)?;
+            let changed = E::update_many()
+                .col_expr(
+                    C::HighWaterBytes,
+                    Expr::val(std::cmp::max(bytes, previous.high_water_bytes) as i64),
+                )
+                .col_expr(C::StagedBytes, Expr::val(bytes as i64))
+                .filter(target_key(job))
+                .filter(C::TargetKey.eq(&update.target))
+                .filter(C::StageName.eq(&update.stage))
+                .filter(C::Intent.is_null())
+                .filter(C::ItemId.is_null())
+                .exec(tx)
+                .await?;
+            if changed.rows_affected != 1 {
+                return Err(JobError::Conflict);
+            }
+        }
+        use job::Column as J;
+        let mut update = job::Entity::update_many()
+            .col_expr(J::BytesDoneTotal, Expr::col(J::BytesDoneTotal).add(fresh))
+            .col_expr(J::BytesRetried, Expr::col(J::BytesRetried).add(retried))
+            .col_expr(J::Revision, Expr::col(J::Revision).add(1))
+            .filter(job_key(job))
+            .filter(J::BytesDoneTotal.lte(i64::MAX - fresh))
+            .filter(J::BytesRetried.lte(i64::MAX - retried));
+        if let Some(ms) = renew_ms {
+            update = update.col_expr(
+                J::LeaseUntilMs,
+                super::store::now_ms(self.connection.get_database_backend()).add(i64::from(ms)),
+            );
+        }
+        let updated = update.exec(tx).await?;
+        if updated.rows_affected != 1 {
+            return Err(JobError::Capacity);
+        }
+        Ok(())
+    }
+
+    pub async fn prepare(
+        &self,
+        claim: &JobClaim,
+        key: &str,
+        file: Option<ItemFile>,
+    ) -> JobResult<TargetSnapshot> {
+        let tx = self.begin_reference_write().await?;
+        let result = async {
+            self.guard_in_transaction(&tx, claim).await?;
+            Self::prepare_locked(&tx, claim, key, file, false).await
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    async fn prepare_locked(
+        tx: &DatabaseTransaction,
+        claim: &JobClaim,
+        key: &str,
+        file: Option<ItemFile>,
+        verified: bool,
+    ) -> JobResult<TargetSnapshot> {
+        let job = &claim.snapshot.request.key;
+        let raw = E::find_by_id((
+            job.namespace.clone(),
+            job.command_id.clone(),
+            key.to_owned(),
+        ))
+        .one(tx)
+        .await?
+        .ok_or(JobError::NotFound)?;
+        let base: super::records::PublicationBase =
+            decode(raw.publication_base.as_deref().ok_or(JobError::Invalid(
+                "publication must be pinned before download",
+            ))?)?;
+        let mut previous = super::records::target(raw)?;
+        if verified
+            && previous.source.size.is_none()
+            && let Some(file) = &file
+        {
+            if file.size > claim.snapshot.request.max_file_bytes {
+                return Err(JobError::FileSizeLimit {
+                    observed: file.size,
+                    limit: claim.snapshot.request.max_file_bytes,
+                });
+            }
+            let mut resolved = previous.source.clone();
+            resolved.size = Some(file.size);
+            Self::count_resolved_size(tx, job, &previous.source, &resolved).await?;
+            previous.source = resolved;
+        }
+        if let Some(file) = &file {
+            weft_storage::items::publication::validate_publication_file(file)?;
+        }
+        let intent = PublishIntent {
+            digest: super::records::intent_digest(
+                &previous.source,
+                &previous.parent_item_id,
+                &previous.name,
+                &base,
+                &file,
+            )?,
+            file,
+        };
+        if let Some(old) = &previous.intent {
+            return if old == &intent {
+                Ok(previous)
+            } else {
+                Err(JobError::Conflict)
+            };
+        }
+        match &intent.file {
+            Some(file)
+                if !previous.source.directory
+                    && previous.source.size == Some(file.size)
+                    && previous.staged_bytes == file.size
+                    && previous.stage_name.is_some() => {}
+            None if previous.source.directory => {}
+            _ => {
+                return Err(JobError::Invalid(
+                    "publication requires complete pinned bytes",
+                ));
+            }
+        }
+        E::update_many()
+            .col_expr(C::Source, Expr::val(encode(&previous.source)?))
+            .col_expr(C::Intent, Expr::val(encode(&intent)?))
+            .col_expr(
+                C::FileHash,
+                Expr::val(intent.file.as_ref().map(|file| file.hash.clone())),
+            )
+            .filter(target_key(job))
+            .filter(C::TargetKey.eq(key))
+            .exec(tx)
+            .await?;
+        changed(tx, job).await?;
+        read(tx, job, key).await
+    }
+
+    /// Persist the job's outstanding high-water marks, verified EOF and CAS intent together.
+    /// The caller retains the CAS use guard until the publication settles.
+    pub async fn prepare_with_progress(
+        &self,
+        claim: &JobClaim,
+        key: &str,
+        file: ItemFile,
+        updates: &[TransferCheckpoint],
+        lease_ms: u32,
+    ) -> JobResult<(TargetSnapshot, bool)> {
+        let tx = self.begin_reference_write().await?;
+        let result = async {
+            self.guard_in_transaction(&tx, claim).await?;
+            if !updates.is_empty() {
+                self.progress_locked(&tx, claim, updates, Some(lease_ms))
+                    .await?;
+            }
+            let ready =
+                weft_storage::file_lifecycle::has_ready_file_in(&tx, &file.hash, file.size).await?;
+            let target = Self::prepare_locked(&tx, claim, key, Some(file), true).await?;
+            Ok((target, ready))
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    pub async fn sealed(
+        &self,
+        claim: &JobClaim,
+        key: &str,
+        hash: &str,
+        size: u64,
+    ) -> JobResult<()> {
+        let tx = self.begin_reference_write().await?;
+        let result = async {
+            self.guard_in_transaction(&tx, claim).await?;
+            let job = &claim.snapshot.request.key;
+            let target = read(&tx, job, key).await?;
+            let file = target
+                .intent
+                .as_ref()
+                .and_then(|v| v.file.as_ref())
+                .ok_or(JobError::Schema)?;
+            if file.hash != hash || file.size != size {
+                return Err(JobError::SourceChanged);
+            }
+            E::update_many()
+                .col_expr(C::Sealed, Expr::val(true))
+                .filter(target_key(job))
+                .filter(C::TargetKey.eq(key))
+                .exec(&tx)
+                .await?;
+            changed(&tx, job).await
+        }
+        .await;
+        finish(tx, result).await
+    }
+}
+
+pub(super) async fn read(
+    connection: &impl ConnectionTrait,
+    key: &JobKey,
+    target: &str,
+) -> JobResult<TargetSnapshot> {
+    E::find_by_id((
+        key.namespace.clone(),
+        key.command_id.clone(),
+        target.to_owned(),
+    ))
+    .one(connection)
+    .await?
+    .ok_or(JobError::NotFound)
+    .and_then(super::records::target)
+}
+
+async fn insert(
+    tx: &DatabaseTransaction,
+    key: &JobKey,
+    source: &SourceTarget,
+    parent: Option<&str>,
+    name: &str,
+) -> JobResult<(TargetSnapshot, bool)> {
+    let id = source.key();
+    let inserted = E::insert_many([new_target(key, &id, source, parent, name)?])
+        .on_conflict(target_conflict())
+        .exec_with_returning(tx)
+        .await?;
+    match inserted.into_iter().next() {
+        Some(row) => Ok((super::records::target(row)?, true)),
+        None => {
+            let previous = read(tx, key, &id).await?;
+            same_source(&previous.source, source)?;
+            Ok((previous, false))
+        }
+    }
+}
+
+fn validate_stage(name: &str) -> JobResult<()> {
+    if name.is_empty()
+        || name.len() > 160
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+    {
+        return Err(JobError::Invalid("invalid staging file name"));
+    }
+    Ok(())
+}
+
+fn target_conflict() -> OnConflict {
+    OnConflict::columns([C::Namespace, C::CommandId, C::TargetKey])
+        .do_nothing()
+        .to_owned()
+}
+
+fn new_target(
+    key: &JobKey,
+    id: &str,
+    source: &SourceTarget,
+    parent: Option<&str>,
+    name: &str,
+) -> JobResult<target::ActiveModel> {
+    validate_name(name)?;
+    Ok(target::ActiveModel {
+        namespace: Set(key.namespace.clone()),
+        command_id: Set(key.command_id.clone()),
+        target_key: Set(id.to_owned()),
+        source: Set(encode(source)?),
+        parent_item_id: Set(parent.map(str::to_owned)),
+        name: Set(name.to_owned()),
+        directory: Set(source.directory),
+        cursor: Set(Vec::new()),
+        enumerated: Set(false),
+        item_id: Set(None),
+        edge_id: Set(None),
+        stage_name: Set(None),
+        staged_bytes: Set(0),
+        high_water_bytes: Set(0),
+        intent: Set(None),
+        file_hash: Set(None),
+        publication: Set(None),
+        final_plan: Set(None),
+        publication_base: Set(None),
+        sealed: Set(false),
+    })
+}
+
+async fn count_discoveries(
+    tx: &DatabaseTransaction,
+    key: &JobKey,
+    entries: &[TargetSnapshot],
+    placements: u64,
+    finished_directory: bool,
+) -> JobResult<()> {
+    use job::Column as J;
+    let targets = entries.len() as i64;
+    let files = entries.iter().filter(|target| !target.source.directory);
+    let mut known_bytes = 0_i64;
+    let mut files_known = 0_i64;
+    let mut unknown_sizes = 0_i64;
+    for file in files {
+        files_known += 1;
+        match file.source.size {
+            Some(size) => {
+                known_bytes = known_bytes
+                    .checked_add(size as i64)
+                    .ok_or(JobError::Capacity)?
+            }
+            None => unknown_sizes += 1,
+        }
+    }
+    let directories = targets - files_known - i64::from(finished_directory);
+    let updated = job::Entity::update_many()
+        .col_expr(J::Targets, Expr::col(J::Targets).add(targets))
+        .col_expr(
+            J::Placements,
+            Expr::col(J::Placements).add(placements as i64),
+        )
+        .col_expr(J::KnownBytes, Expr::col(J::KnownBytes).add(known_bytes))
+        .col_expr(J::FilesKnown, Expr::col(J::FilesKnown).add(files_known))
+        .col_expr(
+            J::FilesWithoutSize,
+            Expr::col(J::FilesWithoutSize).add(unknown_sizes),
+        )
+        .col_expr(
+            J::DirectoriesPending,
+            Expr::col(J::DirectoriesPending).add(directories),
+        )
+        .col_expr(J::Revision, Expr::col(J::Revision).add(1))
+        .filter(job_key(key))
+        .filter(J::Targets.lte(MAX_TARGETS as i64 - targets))
+        .filter(J::Placements.lte((MAX_TARGETS - placements) as i64))
+        .filter(J::KnownBytes.lte(i64::MAX - known_bytes))
+        .exec(tx)
+        .await?;
+    if updated.rows_affected != 1 {
+        return Err(JobError::Capacity);
+    }
+    Ok(())
+}
+
+fn same_source(previous: &SourceTarget, next: &SourceTarget) -> JobResult<()> {
+    if previous.id != next.id
+        || previous.directory != next.directory
+        || (!previous.version.is_empty()
+            && !next.version.is_empty()
+            && previous.version != next.version)
+        || previous.size.zip(next.size).is_some_and(|(a, b)| a != b)
+    {
+        return Err(JobError::SourceChanged);
+    }
+    Ok(())
+}

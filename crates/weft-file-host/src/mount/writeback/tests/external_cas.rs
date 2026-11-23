@@ -2,9 +2,10 @@
 use super::*;
 use std::fs;
 use weft_core::items::GetItem;
+use weft_ingest::jobs::SourceTarget;
 use weft_ingest::{JobKey, JobRecord, JobState, SubmitJob};
 use weft_plugin_host::Registration;
-use weft_storage::{items::LocalFileStatus, jobs::SourceTarget};
+use weft_storage::items::LocalFileStatus;
 
 fn cas(f: &Fixture) -> PathBuf {
     fs::canonicalize(f.directory.path().join("external-cas")).unwrap()

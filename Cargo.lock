@@ -4553,6 +4553,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "weft-account-private"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "buffa",
+ "bytes",
+ "connectrpc",
+ "connectrpc-build",
+ "futures",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "loro",
+ "sea-orm",
+ "sea-orm-macros",
+ "sea-orm-sync",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tower",
+ "uuid",
+ "weft-core",
+ "weft-storage",
+]
+
+[[package]]
 name = "weft-archive"
 version = "0.1.0"
 dependencies = [
@@ -4583,9 +4613,7 @@ dependencies = [
  "bytes",
  "connectrpc",
  "connectrpc-build",
- "flate2",
  "futures",
- "getrandom 0.2.17",
  "http",
  "http-body",
  "http-body-util",
@@ -4597,12 +4625,10 @@ dependencies = [
  "postcard",
  "proptest",
  "rcgen",
- "reqwest",
  "rustls",
  "sea-orm",
  "send_wrapper",
  "serde",
- "serde-saphyr",
  "serde_json",
  "sha2 0.10.9",
  "subtle",
@@ -4620,7 +4646,6 @@ dependencies = [
  "web-sys",
  "web-time",
  "webpki-roots",
- "weft-route-client",
  "weft-storage",
 ]
 
@@ -4708,6 +4733,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "weft-core",
+ "weft-ingest",
  "weft-plugin-host",
  "weft-storage",
 ]
@@ -4719,6 +4745,10 @@ dependencies = [
  "async-stream",
  "blake3",
  "futures",
+ "sea-orm",
+ "sea-orm-macros",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
@@ -4726,6 +4756,7 @@ dependencies = [
  "weft-core",
  "weft-plugin-host",
  "weft-plugin-sdk",
+ "weft-route",
  "weft-storage",
 ]
 
@@ -4878,6 +4909,45 @@ dependencies = [
  "tokio-socks",
  "tokio-util",
  "uuid",
+]
+
+[[package]]
+name = "weft-route"
+version = "0.1.0"
+dependencies = [
+ "async-stream",
+ "blake3",
+ "buffa",
+ "bytes",
+ "connectrpc",
+ "connectrpc-build",
+ "flate2",
+ "futures",
+ "getrandom 0.2.17",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "nix",
+ "proptest",
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "sea-orm",
+ "sea-orm-macros",
+ "serde",
+ "serde-saphyr",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-rustls",
+ "uuid",
+ "webpki-roots",
+ "weft-core",
+ "weft-route-client",
+ "weft-storage",
 ]
 
 [[package]]

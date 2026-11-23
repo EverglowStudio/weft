@@ -1,0 +1,1052 @@
+use super::{
+    CancellationToken, RouteCatalog, RouteCatalogState, RouteClient, RouteEndpoint,
+    RouteEngineConfig, RouteError, RouteLease,
+    engine::{Engine, EngineSource},
+};
+use crate::storage::RouteStore;
+use crate::storage::validate_route_id;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{Arc, Weak},
+    time::Duration,
+};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use weft_core::service::{Owner, OwnerCloseHook, StorageFuture};
+
+pub const MAX_ACTIVE_LEASES: usize = 8;
+pub const MAX_PLUGIN_LEASES: usize = 2;
+pub const MAX_NODE_LEASES: usize = 2;
+pub const MAX_QUEUED_LEASES: usize = 128;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RouteSelection {
+    Direct,
+    Node(String),
+    Pool(String),
+}
+#[derive(Clone, Debug)]
+pub struct AcquireRoute {
+    pub plugin_id: String,
+    pub request_id: String,
+    pub attempt: u64,
+    pub selection: RouteSelection,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RouteStatus {
+    /// Highest reserved generation; existing leases retain their original generation.
+    pub generation: u64,
+    pub active_leases: usize,
+    pub queued_leases: usize,
+    pub draining: bool,
+    pub closed: bool,
+    pub failure: Option<RouteError>,
+}
+
+/// Dropping a permit revokes its clients. Explicit proxy release also reaps its
+/// dedicated engine, including outbound handshakes absent from the controller tracker.
+pub struct RoutePermit {
+    lease: RouteLease,
+    cancellation: CancellationToken,
+    release: Option<mpsc::Sender<Command>>,
+}
+impl RoutePermit {
+    pub fn lease(&self) -> &RouteLease {
+        &self.lease
+    }
+    pub fn cancellation(&self) -> CancellationToken {
+        self.cancellation.clone()
+    }
+    pub fn client(&self) -> Result<RouteClient, weft_route_client::RouteClientError> {
+        RouteClient::new(self.lease.clone(), self.cancellation.clone())
+    }
+    pub async fn release(mut self) -> Result<(), RouteError> {
+        self.cancellation.cancel();
+        let Some(tx) = self.release.take() else {
+            return Ok(());
+        };
+        let (reply, receive) = oneshot::channel();
+        tx.send(Command::Release(self.lease.lease_id.clone(), Some(reply)))
+            .await
+            .map_err(|_| RouteError::Unavailable)?;
+        receive.await.map_err(|_| RouteError::Unavailable)?
+    }
+}
+impl Drop for RoutePermit {
+    fn drop(&mut self) {
+        if let Some(tx) = self.release.take() {
+            self.cancellation.cancel();
+            let _ = tx.try_send(Command::Release(self.lease.lease_id.clone(), None));
+        }
+    }
+}
+
+pub struct RouteRuntime {
+    tx: mpsc::Sender<Command>,
+    admission: Arc<Semaphore>,
+    stop: CancellationToken,
+    status: watch::Receiver<RouteStatus>,
+    done: watch::Receiver<Option<Result<(), RouteError>>>,
+}
+
+struct Pending {
+    request: AcquireRoute,
+    cancellation: CancellationToken,
+    reply: oneshot::Sender<Result<RoutePermit, RouteError>>,
+    _admission: OwnedSemaphorePermit,
+}
+struct Active {
+    lease: RouteLease,
+    cancellation: CancellationToken,
+    caller: CancellationToken,
+}
+enum Command {
+    Acquire(Pending),
+    Release(String, Option<oneshot::Sender<Result<(), RouteError>>>),
+    Stage(RouteCatalog, oneshot::Sender<Result<(), RouteError>>),
+    Import {
+        subscription_id: String,
+        url: String,
+        bytes: Vec<u8>,
+        first_port: u16,
+        reply: oneshot::Sender<Result<(), RouteError>>,
+    },
+    Pool(super::RoutePool, oneshot::Sender<Result<(), RouteError>>),
+    Enable(String, bool, oneshot::Sender<Result<(), RouteError>>),
+    Watch(
+        String,
+        oneshot::Sender<Result<CancellationToken, RouteError>>,
+    ),
+}
+
+impl RouteRuntime {
+    fn prepare(
+        owner: &Arc<Owner>,
+        options: Option<EngineSource>,
+    ) -> (
+        Arc<Self>,
+        oneshot::Receiver<Result<(), RouteError>>,
+        impl std::future::Future<Output = ()> + Send + use<>,
+    ) {
+        let (tx, rx) = mpsc::channel(MAX_QUEUED_LEASES);
+        let (status_tx, status) = watch::channel(RouteStatus {
+            generation: 0,
+            active_leases: 0,
+            queued_leases: 0,
+            draining: false,
+            closed: false,
+            failure: None,
+        });
+        let (done_tx, done) = watch::channel(None);
+        let (ready_tx, ready) = oneshot::channel();
+        let stop = CancellationToken::new();
+        let runtime = Arc::new(Self {
+            tx: tx.clone(),
+            admission: Arc::new(Semaphore::new(MAX_QUEUED_LEASES)),
+            stop: stop.clone(),
+            status,
+            done,
+        });
+        let owner = Arc::downgrade(owner);
+        let worker = async move {
+            let mut actor = Actor {
+                owner,
+                options,
+                tx: tx.downgrade(),
+                rx,
+                stop,
+                state: None,
+                validation: None,
+                engines: BTreeMap::new(),
+                failure: None,
+                finished: VecDeque::new(),
+                active: BTreeMap::new(),
+                pending: VecDeque::new(),
+                status: status_tx,
+            };
+            let initialized = actor.rebuild().await;
+            let _ = ready_tx.send(initialized.clone());
+            let result = match initialized {
+                Ok(()) => actor.run().await,
+                Err(error) => Err(error),
+            };
+            let result = match result {
+                Err(RouteError::Cancelled) if actor.stop.is_cancelled() => Ok(()),
+                result => result,
+            };
+            actor.stop.cancel();
+            for (_, lease) in std::mem::take(&mut actor.active) {
+                lease.cancellation.cancel();
+            }
+            for pending in actor.pending.drain(..) {
+                let _ = pending.reply.send(Err(RouteError::Cancelled));
+            }
+            actor.rx.close();
+            // Dropping queued commands releases admission and wakes every waiting response.
+            while actor.rx.try_recv().is_ok() {}
+            let shutdown = actor.close_engines().await;
+            let result = shutdown.and(result).and(actor.failure.map_or(Ok(()), Err));
+            actor.status.send_modify(|status| {
+                status.closed = true;
+                status.active_leases = 0;
+                status.queued_leases = 0;
+                status.failure = result.clone().err();
+            });
+            done_tx.send_replace(Some(result));
+        };
+        (runtime, ready, worker)
+    }
+
+    pub async fn acquire(
+        &self,
+        request: AcquireRoute,
+        cancellation: CancellationToken,
+    ) -> Result<RoutePermit, RouteError> {
+        let cancellation = cancellation.child_token();
+        let cancelled_on_drop = cancellation.clone().drop_guard();
+        validate_route_id(&request.plugin_id)?;
+        validate_route_id(&request.request_id)?;
+        if request.attempt == 0 || request.attempt > i64::MAX as u64 {
+            return Err(RouteError::Invalid);
+        }
+        match &request.selection {
+            RouteSelection::Direct => {}
+            RouteSelection::Node(id) | RouteSelection::Pool(id) => validate_route_id(id)?,
+        }
+        let admission = self
+            .admission
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| RouteError::Capacity)?;
+        let (reply, receive) = oneshot::channel();
+        let pending = Pending {
+            request,
+            cancellation: cancellation.clone(),
+            reply,
+            _admission: admission,
+        };
+        tokio::select! { biased;
+            _ = self.stop.cancelled() => return Err(RouteError::Unavailable),
+            _ = cancellation.cancelled() => return Err(RouteError::Cancelled),
+            result = self.tx.send(Command::Acquire(pending)) => result.map_err(|_| RouteError::Unavailable)?,
+        }
+        let result = tokio::select! { biased;
+            _ = self.stop.cancelled() => Err(RouteError::Unavailable),
+            _ = cancellation.cancelled() => Err(RouteError::Cancelled),
+            result = receive => result.map_err(|_| RouteError::Unavailable)?,
+        };
+        if result.is_ok() {
+            let _ = cancelled_on_drop.disarm();
+        }
+        result
+    }
+
+    pub async fn stage_catalog(&self, catalog: RouteCatalog) -> Result<(), RouteError> {
+        catalog.validate()?;
+        let (reply, receive) = oneshot::channel();
+        self.send(Command::Stage(catalog, reply)).await?;
+        receive.await.map_err(|_| RouteError::Unavailable)?
+    }
+
+    /// Parsing and catalog replacement are serialized with pool changes and stop operations.
+    pub async fn import_subscription(
+        &self,
+        subscription_id: String,
+        url: String,
+        bytes: Vec<u8>,
+        first_port: u16,
+    ) -> Result<(), RouteError> {
+        if bytes.len() > super::MAX_SUBSCRIPTION_BYTES {
+            return Err(RouteError::Invalid);
+        }
+        let (reply, receive) = oneshot::channel();
+        self.send(Command::Import {
+            subscription_id,
+            url,
+            bytes,
+            first_port,
+            reply,
+        })
+        .await?;
+        receive.await.map_err(|_| RouteError::Unavailable)?
+    }
+
+    pub async fn put_pool(&self, pool: super::RoutePool) -> Result<(), RouteError> {
+        let (reply, receive) = oneshot::channel();
+        self.send(Command::Pool(pool, reply)).await?;
+        receive.await.map_err(|_| RouteError::Unavailable)?
+    }
+
+    pub async fn set_enabled(&self, node_id: String, enabled: bool) -> Result<(), RouteError> {
+        validate_route_id(&node_id)?;
+        let (reply, receive) = oneshot::channel();
+        self.send(Command::Enable(node_id, enabled, reply)).await?;
+        receive.await.map_err(|_| RouteError::Unavailable)?
+    }
+
+    pub async fn release(&self, lease_id: String) -> Result<(), RouteError> {
+        let (reply, receive) = oneshot::channel();
+        self.send(Command::Release(lease_id, Some(reply))).await?;
+        receive.await.map_err(|_| RouteError::Unavailable)?
+    }
+
+    /// IPC consumers must forward this revocation to the RouteClient token.
+    pub async fn watch_lease(&self, lease_id: String) -> Result<CancellationToken, RouteError> {
+        let (reply, receive) = oneshot::channel();
+        self.send(Command::Watch(lease_id, reply)).await?;
+        receive.await.map_err(|_| RouteError::Unavailable)?
+    }
+
+    async fn send(&self, command: Command) -> Result<(), RouteError> {
+        tokio::select! { biased;
+            _ = self.stop.cancelled() => Err(RouteError::Unavailable),
+            result = self.tx.send(command) => result.map_err(|_| RouteError::Unavailable),
+        }
+    }
+    pub fn status(&self) -> watch::Receiver<RouteStatus> {
+        self.status.clone()
+    }
+    pub fn begin_close(&self) {
+        self.stop.cancel();
+    }
+    pub async fn close(&self) -> Result<(), RouteError> {
+        self.begin_close();
+        let mut done = self.done.clone();
+        loop {
+            if let Some(result) = done.borrow_and_update().clone() {
+                return result;
+            }
+            done.changed().await.map_err(|_| RouteError::Engine)?;
+        }
+    }
+    pub async fn failure(&self) -> RouteError {
+        let mut status = self.status.clone();
+        loop {
+            let snapshot = status.borrow_and_update().clone();
+            if let Some(error) = snapshot.failure {
+                return error;
+            }
+            if snapshot.closed {
+                return futures::future::pending().await;
+            }
+            if status.changed().await.is_err() {
+                return RouteError::Engine;
+            }
+        }
+    }
+}
+impl Drop for RouteRuntime {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+struct Actor {
+    owner: Weak<Owner>,
+    options: Option<EngineSource>,
+    tx: mpsc::WeakSender<Command>,
+    rx: mpsc::Receiver<Command>,
+    stop: CancellationToken,
+    state: Option<RouteCatalogState>,
+    validation: Option<Engine>,
+    engines: BTreeMap<String, Engine>,
+    failure: Option<RouteError>,
+    finished: VecDeque<(String, Result<(), RouteError>)>,
+    active: BTreeMap<String, Active>,
+    pending: VecDeque<Pending>,
+    status: watch::Sender<RouteStatus>,
+}
+impl Actor {
+    fn owner(&self) -> Result<Arc<Owner>, RouteError> {
+        self.owner.upgrade().ok_or(RouteError::Unavailable)
+    }
+
+    async fn rebuild(&mut self) -> Result<(), RouteError> {
+        if !self.active.is_empty() {
+            return Err(RouteError::Invalid);
+        }
+        if self.stop.is_cancelled() {
+            return Err(RouteError::Cancelled);
+        }
+        let state = self
+            .owner()?
+            .storage_write(|store| {
+                Box::pin(async move {
+                    store
+                        .route_reserve_generation()
+                        .await
+                        .map_err(|error| super::connect_error(error.into()))
+                })
+            })
+            .await
+            .map_err(|_| {
+                if self.stop.is_cancelled() {
+                    RouteError::Cancelled
+                } else {
+                    RouteError::Storage
+                }
+            })?;
+        self.state = Some(state.clone());
+        self.publish();
+        self.close_engines().await?;
+        // Validation runs only after every lease process has been reaped. It is
+        // not retained as a pool or used to serve a subsequent business request.
+        let catalog = state.candidate.as_ref().unwrap_or(&state.active);
+        if !catalog.nodes.is_empty() {
+            let options = self.options.as_ref().ok_or(RouteError::Unavailable)?;
+            self.validation = Some(options.start(catalog, &self.stop).await?);
+            self.close_engines().await?;
+        }
+        if self.stop.is_cancelled() {
+            return Err(RouteError::Cancelled);
+        }
+        let state = self
+            .owner()?
+            .storage_write(move |store| {
+                Box::pin(async move {
+                    store
+                        .route_activate_catalog(&state)
+                        .await
+                        .map_err(|error| super::connect_error(error.into()))
+                })
+            })
+            .await
+            .map_err(|_| {
+                if self.stop.is_cancelled() {
+                    RouteError::Cancelled
+                } else {
+                    RouteError::Storage
+                }
+            })?;
+        self.state = Some(state);
+        self.publish();
+        Ok(())
+    }
+
+    fn publish(&self) {
+        self.status.send_modify(|status| {
+            status.generation = self.state.as_ref().map_or(0, |state| state.generation);
+            status.draining = self
+                .state
+                .as_ref()
+                .is_some_and(|state| state.candidate.is_some());
+            status.active_leases = self.active.len();
+            status.queued_leases = self.pending.len();
+        });
+    }
+
+    async fn run(&mut self) -> Result<(), RouteError> {
+        let mut tick = tokio::time::interval(Duration::from_millis(25));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! { biased;
+                _ = self.stop.cancelled() => return Ok(()),
+                _ = tick.tick() => {},
+                command = self.rx.recv() => match command {
+                    Some(command) => self.handle(command).await?,
+                    None => return Ok(()),
+                },
+            }
+            if self.stop.is_cancelled() {
+                return Ok(());
+            }
+            let exited: Vec<_> = self
+                .engines
+                .iter_mut()
+                .filter_map(|(id, engine)| match engine.exited() {
+                    Ok(false) => None,
+                    _ => Some(id.clone()),
+                })
+                .collect();
+            for id in exited {
+                self.reap_lease(&id, false).await?;
+                self.record_failure(RouteError::Engine);
+            }
+            let cancelled: Vec<_> = self
+                .active
+                .iter()
+                .filter(|(_, active)| {
+                    active.cancellation.is_cancelled() || active.caller.is_cancelled()
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in cancelled {
+                if let Err(error) = self.release(&id).await {
+                    if error == RouteError::Shutdown {
+                        return Err(error);
+                    }
+                    self.record_failure(error);
+                }
+            }
+            self.pending.retain(|pending| {
+                !pending.reply.is_closed() && !pending.cancellation.is_cancelled()
+            });
+            if self
+                .state
+                .as_ref()
+                .is_some_and(|state| state.candidate.is_some())
+                && self.active.is_empty()
+            {
+                self.rebuild().await?;
+            }
+            if self
+                .state
+                .as_ref()
+                .is_some_and(|state| state.candidate.is_none())
+            {
+                self.schedule().await?;
+            }
+            self.publish();
+        }
+    }
+
+    async fn handle(&mut self, command: Command) -> Result<(), RouteError> {
+        match command {
+            Command::Acquire(pending) => self.pending.push_back(pending),
+            Command::Release(id, reply) => {
+                let result = self.release(&id).await;
+                let fatal = matches!(result, Err(RouteError::Shutdown | RouteError::Storage));
+                if let Err(error) = &result {
+                    self.record_failure(error.clone());
+                }
+                if fatal {
+                    self.fail_closed().await;
+                }
+                if let Some(reply) = reply {
+                    let _ = reply.send(result.clone());
+                }
+                if fatal {
+                    result?;
+                }
+            }
+            Command::Watch(id, reply) => {
+                let _ = reply.send(
+                    self.active
+                        .get(&id)
+                        .map(|active| active.cancellation.clone())
+                        .ok_or(RouteError::Unavailable),
+                );
+            }
+            Command::Stage(catalog, reply) => {
+                if reply.is_closed() {
+                    return Ok(());
+                }
+                let result = self.stage(catalog).await;
+                let _ = reply.send(result);
+            }
+            Command::Import {
+                subscription_id,
+                url,
+                bytes,
+                first_port,
+                reply,
+            } => {
+                if reply.is_closed() {
+                    return Ok(());
+                }
+                let state = self.state.as_ref().ok_or(RouteError::Storage)?;
+                let catalog = super::parse_subscription(
+                    state.candidate.as_ref().unwrap_or(&state.active),
+                    &subscription_id,
+                    &url,
+                    &bytes,
+                    first_port,
+                );
+                let result = match catalog {
+                    Ok(catalog) => self.stage(catalog).await,
+                    Err(error) => Err(error),
+                };
+                let _ = reply.send(result);
+            }
+            Command::Pool(pool, reply) => {
+                if reply.is_closed() {
+                    return Ok(());
+                }
+                let state = self.state.as_ref().ok_or(RouteError::Storage)?;
+                let mut catalog = state.candidate.as_ref().unwrap_or(&state.active).clone();
+                catalog.pools.retain(|prior| prior.id != pool.id);
+                catalog.pools.push(pool);
+                let result = self.stage(catalog).await;
+                let _ = reply.send(result);
+            }
+            Command::Enable(id, enabled, reply) => {
+                if reply.is_closed() {
+                    return Ok(());
+                }
+                let result = self.enable(&id, enabled).await;
+                let fatal = matches!(result, Err(RouteError::Shutdown | RouteError::Storage));
+                if let Err(
+                    error @ (RouteError::Controller
+                    | RouteError::Engine
+                    | RouteError::Shutdown
+                    | RouteError::Storage),
+                ) = &result
+                {
+                    self.record_failure(error.clone());
+                }
+                if fatal {
+                    self.fail_closed().await;
+                }
+                let _ = reply.send(result.clone());
+                if fatal {
+                    result?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn stage(&mut self, catalog: RouteCatalog) -> Result<(), RouteError> {
+        catalog.validate()?;
+        if let Some(source) = &self.options {
+            source.validate_catalog(&catalog)?;
+        } else if !catalog.nodes.is_empty() {
+            return Err(RouteError::Unavailable);
+        }
+        let copy = catalog.clone();
+        self.owner()?
+            .storage_write(move |store| {
+                Box::pin(async move {
+                    store
+                        .route_stage_catalog(copy)
+                        .await
+                        .map_err(|error| super::connect_error(error.into()))
+                })
+            })
+            .await
+            .map_err(|_| RouteError::Storage)?;
+        self.state.as_mut().ok_or(RouteError::Storage)?.candidate = Some(catalog);
+        Ok(())
+    }
+
+    async fn enable(&mut self, id: &str, enabled: bool) -> Result<(), RouteError> {
+        let state = self.state.as_mut().ok_or(RouteError::Storage)?;
+        if id != "direct" && !state.active.nodes.iter().any(|node| node.id == id) {
+            return Err(RouteError::Unavailable);
+        }
+        if !enabled {
+            if id == "direct" {
+                state.active.direct_enabled = false;
+            } else if let Some(node) = state.active.nodes.iter_mut().find(|node| node.id == id) {
+                node.enabled = false;
+            }
+            for active in self.active.values() {
+                if active.lease.node_id == id {
+                    active.cancellation.cancel();
+                }
+            }
+        }
+        let key = id.to_owned();
+        let state = self
+            .owner()?
+            .storage_write(move |store| {
+                Box::pin(async move { Ok(store.route_set_enabled(&key, enabled).await) })
+            })
+            .await
+            .map_err(|_| RouteError::Storage)??;
+        self.state = Some(state);
+        let mut result = Ok(());
+        if !enabled {
+            let ids: Vec<_> = self
+                .active
+                .iter()
+                .filter(|(_, active)| active.lease.node_id == id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in ids {
+                if let Err(error) = self.reap_lease(&id, true).await {
+                    // Reap every affected lease even if one controller is unavailable.
+                    if result.is_ok() || error == RouteError::Shutdown {
+                        result = Err(error);
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    async fn fail_closed(&mut self) {
+        self.stop.cancel();
+        for active in self.active.values() {
+            active.cancellation.cancel();
+        }
+        // The supervisor retries/reports shutdown failure before publishing terminal status.
+        let _ = self.close_engines().await;
+    }
+
+    fn record_failure(&mut self, error: RouteError) {
+        if self.failure.is_none() {
+            self.failure = Some(error);
+            self.status
+                .send_modify(|status| status.failure = self.failure.clone());
+        }
+    }
+
+    async fn close_engines(&mut self) -> Result<(), RouteError> {
+        let mut result = Ok(());
+        if let Some(engine) = self.validation.as_mut() {
+            match engine.close().await {
+                Ok(()) => self.validation = None,
+                Err(error) => result = Err(error),
+            }
+        }
+        let mut reaped = Vec::new();
+        for (id, engine) in &mut self.engines {
+            match engine.close().await {
+                Ok(()) => reaped.push(id.clone()),
+                Err(error) => result = Err(error),
+            }
+        }
+        for id in reaped {
+            self.engines.remove(&id);
+        }
+        result
+    }
+
+    async fn reap_lease(&mut self, id: &str, reject: bool) -> Result<(), RouteError> {
+        let Some(active) = self.active.get(id) else {
+            return Ok(());
+        };
+        active.cancellation.cancel();
+        if let RouteEndpoint::Mixed { address } = active.lease.endpoint {
+            let engine = self.engines.get_mut(id).ok_or(RouteError::Engine)?;
+            let control = if reject {
+                engine
+                    .controller
+                    .reject_tracked(&active.lease.node_id, address.port())
+                    .await
+            } else {
+                Ok(())
+            };
+            // Even an empty tracker misses in-flight dial/TLS. Only process exit
+            // establishes strong release, without touching another lease's engine.
+            engine.close().await?;
+            self.engines.remove(id);
+            self.active.remove(id);
+            self.remember_reaped(id, control.clone());
+            return control;
+        }
+        self.active.remove(id);
+        self.remember_reaped(id, Ok(()));
+        Ok(())
+    }
+
+    fn remember_reaped(&mut self, id: &str, result: Result<(), RouteError>) {
+        if self.finished.len() == MAX_QUEUED_LEASES {
+            self.finished.pop_front();
+        }
+        self.finished.push_back((id.to_owned(), result));
+    }
+
+    async fn release(&mut self, id: &str) -> Result<(), RouteError> {
+        if !self.active.contains_key(id) {
+            if let Some((_, result)) = self
+                .finished
+                .iter()
+                .rev()
+                .find(|(finished, _)| finished == id)
+            {
+                return result.clone();
+            }
+            // A prior asynchronous cleanup failure must not become an idempotent success.
+            return self.failure.clone().map_or(Ok(()), Err);
+        }
+        self.reap_lease(id, true).await
+    }
+
+    fn resolve(&self, selection: &RouteSelection) -> Result<(String, String), RouteError> {
+        let state = self.state.as_ref().ok_or(RouteError::Storage)?;
+        let id = match selection {
+            RouteSelection::Direct if state.active.direct_enabled => {
+                return Ok(("direct".into(), "direct-v1".into()));
+            }
+            RouteSelection::Direct => return Err(RouteError::Unavailable),
+            RouteSelection::Node(id) => id,
+            RouteSelection::Pool(id) => {
+                &state
+                    .active
+                    .pools
+                    .iter()
+                    .find(|pool| &pool.id == id)
+                    .ok_or(RouteError::Unavailable)?
+                    .selected_node
+            }
+        };
+        let node = state
+            .active
+            .nodes
+            .iter()
+            .find(|node| &node.id == id && node.enabled)
+            .ok_or(RouteError::Unavailable)?;
+        Ok((node.id.clone(), node.revision.clone()))
+    }
+
+    fn has_slot(&self, pending: &Pending) -> bool {
+        let Ok((node, _)) = self.resolve(&pending.request.selection) else {
+            return true;
+        };
+        let replaces = |active: &&Active| {
+            active.lease.plugin_id == pending.request.plugin_id
+                && active.lease.request_id == pending.request.request_id
+        };
+        if self
+            .active
+            .values()
+            .filter(replaces)
+            .any(|active| active.lease.attempt >= pending.request.attempt)
+        {
+            return true;
+        }
+        let remaining: Vec<_> = self
+            .active
+            .values()
+            .filter(|active| !replaces(active))
+            .collect();
+        remaining.len() < MAX_ACTIVE_LEASES
+            && remaining
+                .iter()
+                .filter(|active| active.lease.plugin_id == pending.request.plugin_id)
+                .count()
+                < MAX_PLUGIN_LEASES
+            && (node == "direct"
+                || remaining
+                    .iter()
+                    .filter(|active| active.lease.node_id == node)
+                    .count()
+                    < MAX_NODE_LEASES)
+    }
+
+    async fn schedule(&mut self) -> Result<(), RouteError> {
+        while let Some(index) = self
+            .pending
+            .iter()
+            .position(|pending| self.has_slot(pending))
+        {
+            let Some(pending) = self.pending.remove(index) else {
+                break;
+            };
+            if pending.reply.is_closed() || pending.cancellation.is_cancelled() {
+                continue;
+            }
+            let result = self.grant(&pending).await;
+            let fatal = matches!(result, Err(RouteError::Shutdown | RouteError::Storage));
+            if let Err(
+                error @ (RouteError::Controller
+                | RouteError::Engine
+                | RouteError::Artifact
+                | RouteError::Shutdown
+                | RouteError::Storage),
+            ) = &result
+            {
+                self.record_failure(error.clone());
+            }
+            if fatal {
+                let error = result.err().unwrap_or(RouteError::Engine);
+                self.fail_closed().await;
+                let _ = pending.reply.send(Err(error.clone()));
+                return Err(error);
+            }
+            let _ = pending.reply.send(result);
+            if self.stop.is_cancelled() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    async fn reserve_generation(&mut self) -> Result<u64, RouteError> {
+        let state = self
+            .owner()?
+            .storage_write(|store| {
+                Box::pin(async move {
+                    store
+                        .route_reserve_generation()
+                        .await
+                        .map_err(|error| super::connect_error(error.into()))
+                })
+            })
+            .await
+            .map_err(|_| {
+                if self.stop.is_cancelled() {
+                    RouteError::Cancelled
+                } else {
+                    RouteError::Storage
+                }
+            })?;
+        let current = self.state.as_ref().ok_or(RouteError::Storage)?;
+        if state.active != current.active || state.candidate != current.candidate {
+            return Err(RouteError::Storage);
+        }
+        let generation = state.generation;
+        self.state = Some(state);
+        Ok(generation)
+    }
+
+    async fn grant(&mut self, pending: &Pending) -> Result<RoutePermit, RouteError> {
+        let (node_id, revision) = self.resolve(&pending.request.selection)?;
+        let request = pending.request.clone();
+        let owner = self.owner()?;
+        let claim = owner.storage_write(move |store| {
+            Box::pin(async move {
+                // Preserve the typed fencing error without exposing database diagnostics.
+                Ok(store
+                    .route_claim_attempt(&request.plugin_id, &request.request_id, request.attempt)
+                    .await)
+            })
+        });
+        let result = tokio::select! { biased;
+            _ = self.stop.cancelled() => return Err(RouteError::Cancelled),
+            _ = pending.cancellation.cancelled() => return Err(RouteError::Cancelled),
+            result = claim => result.map_err(|_| RouteError::Storage)?,
+        };
+        result?;
+        let superseded: Vec<_> = self
+            .active
+            .iter()
+            .filter(|(_, active)| {
+                active.lease.plugin_id == pending.request.plugin_id
+                    && active.lease.request_id == pending.request.request_id
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in superseded {
+            self.release(&id).await?;
+        }
+        let cancellation = self.stop.child_token();
+        let cancelled_on_drop = cancellation.clone().drop_guard();
+        let caller = pending.cancellation.clone();
+        let linked = cancellation.clone();
+        tokio::spawn(async move {
+            tokio::select! { biased;
+                _ = caller.cancelled() => linked.cancel(),
+                _ = linked.cancelled() => {},
+            }
+        });
+        if cancellation.is_cancelled()
+            || pending.cancellation.is_cancelled()
+            || pending.reply.is_closed()
+        {
+            return Err(RouteError::Cancelled);
+        }
+        let lease_id = uuid::Uuid::now_v7().to_string();
+        let (endpoint, generation) = if node_id == "direct" {
+            (
+                RouteEndpoint::Direct,
+                self.state.as_ref().ok_or(RouteError::Storage)?.generation,
+            )
+        } else {
+            // Capacity is checked before spawn; a superseded process was already reaped.
+            // The single supervisor awaits -t, launch, readiness and cancellation cleanup.
+            let generation = self.reserve_generation().await?;
+            let catalog = &self.state.as_ref().ok_or(RouteError::Storage)?.active;
+            let source = self.options.as_ref().ok_or(RouteError::Unavailable)?;
+            let (engine, address) = source.start_lease(catalog, &node_id, &cancellation).await?;
+            self.engines.insert(lease_id.clone(), engine);
+            (RouteEndpoint::Mixed { address }, generation)
+        };
+        let lease = RouteLease {
+            plugin_id: pending.request.plugin_id.clone(),
+            request_id: pending.request.request_id.clone(),
+            attempt: pending.request.attempt,
+            lease_id,
+            node_id,
+            node_revision: revision,
+            engine_generation: generation,
+            endpoint,
+        };
+        self.active.insert(
+            lease.lease_id.clone(),
+            Active {
+                lease: lease.clone(),
+                cancellation: cancellation.clone(),
+                caller: pending.cancellation.clone(),
+            },
+        );
+        if let Some(engine) = self.engines.get(&lease.lease_id)
+            && let Err(error) = engine.controller.select(&lease.node_id, true).await
+        {
+            self.reap_lease(&lease.lease_id, false).await?;
+            return Err(error);
+        }
+        if cancellation.is_cancelled()
+            || pending.cancellation.is_cancelled()
+            || pending.reply.is_closed()
+        {
+            self.reap_lease(&lease.lease_id, false).await?;
+            return Err(RouteError::Cancelled);
+        }
+        let _ = cancelled_on_drop.disarm();
+        Ok(RoutePermit {
+            lease,
+            cancellation,
+            release: Some(self.tx.upgrade().ok_or(RouteError::Unavailable)?),
+        })
+    }
+}
+
+impl OwnerCloseHook for RouteRuntime {
+    fn begin_close(&self) {
+        self.begin_close();
+    }
+    fn close(&self) -> StorageFuture<'_, Result<(), weft_core::ConnectError>> {
+        Box::pin(async move {
+            self.close()
+                .await
+                .map_err(|error| weft_core::ConnectError::unavailable(error.to_string()))
+        })
+    }
+}
+
+pub async fn attach_routes(
+    owner: &Arc<Owner>,
+    options: Option<RouteEngineConfig>,
+) -> Result<Arc<RouteRuntime>, weft_core::ConnectError> {
+    attach_route_source(owner, options.map(EngineSource::Mihomo)).await
+}
+
+pub(super) async fn attach_route_source(
+    owner: &Arc<Owner>,
+    options: Option<EngineSource>,
+) -> Result<Arc<RouteRuntime>, weft_core::ConnectError> {
+    owner.ensure_open()?;
+    let (runtime, ready, worker) = RouteRuntime::prepare(owner, options);
+    owner.register_close_hook(runtime.clone())?;
+    weft_core::spawn(worker);
+    let cancelled_on_drop = runtime.stop.clone().drop_guard();
+    if let Err(error) = ready.await.unwrap_or(Err(RouteError::Engine)) {
+        let shutdown = runtime.close().await;
+        return Err(super::connect_error(shutdown.err().unwrap_or(error)));
+    }
+    if let Err(error) = owner.ensure_open() {
+        let _ = runtime.close().await;
+        return Err(error);
+    }
+    let _ = cancelled_on_drop.disarm();
+    Ok(runtime)
+}
+
+pub fn routes(owner: &Owner) -> Result<Arc<RouteRuntime>, weft_core::ConnectError> {
+    owner.ensure_open()?;
+    owner
+        .close_hook::<RouteRuntime>()
+        .ok_or_else(|| weft_core::ConnectError::failed_precondition("routes are not attached"))
+}
+
+pub async fn route_catalog(owner: &Owner) -> Result<RouteCatalogState, weft_core::ConnectError> {
+    owner
+        .storage(|store| {
+            Box::pin(async move {
+                store
+                    .route_catalog()
+                    .await
+                    .map_err(|error| super::connect_error(error.into()))
+            })
+        })
+        .await
+}
+
+pub async fn route_worker_failure(owner: &Owner) -> weft_core::ConnectError {
+    match owner.close_hook::<RouteRuntime>() {
+        Some(runtime) => super::connect_error(runtime.failure().await),
+        None => futures::future::pending().await,
+    }
+}

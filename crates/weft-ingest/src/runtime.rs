@@ -1,3 +1,7 @@
+use crate::jobs::{
+    ClaimInspection, CompletedJobReceipt, JobClaim, JobError, JobKey, JobRecord, JobResult,
+    JobSnapshot, JobState, JobStore, SubmitJob, validate_lease,
+};
 use crate::{
     Error, ProgressSnapshot, ProgressStream, Result, disk::Staging, pipeline,
     progress::ProgressState,
@@ -20,13 +24,7 @@ use weft_core::{
 };
 use weft_plugin_host::{Attempt, PluginHandle};
 use weft_plugin_sdk::{CancellationToken, HOST_SLOTS, MAX_QUEUED, PLUGIN_SLOTS};
-use weft_storage::{
-    Store,
-    jobs::{
-        ClaimInspection, CompletedJobReceipt, JobClaim, JobError, JobKey, JobRecord, JobResult,
-        JobSnapshot, JobState, JobStore, SubmitJob, validate_lease,
-    },
-};
+use weft_storage::Store;
 
 tokio::task_local! { static IN_COMPLETION_OBSERVER: (); }
 
@@ -220,6 +218,7 @@ impl IngestRuntime {
         completion: Option<CompletionObserver>,
     ) -> Result<Self> {
         config.validate()?;
+        JobStore::validate_schema(store.connection()).await?;
         let jobs = JobStore::new(&store);
         let staging = Staging::open(staging_root, config.max_staging_bytes, files.clone()).await?;
         for name in staging.names() {
@@ -895,7 +894,7 @@ impl Inner {
         loop {
             let page = self
                 .jobs
-                .targets(key, &after, weft_storage::jobs::MAX_PAGE)
+                .targets(key, &after, crate::jobs::MAX_PAGE)
                 .await?;
             if page.is_empty() {
                 return Ok(());

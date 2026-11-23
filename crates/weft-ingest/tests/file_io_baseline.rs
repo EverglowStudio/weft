@@ -2,6 +2,8 @@
 //! builds a plugin, changes cache policy, or reuses the HTTP transfer benchmark.
 #![cfg(unix)]
 
+#[path = "support/store.rs"]
+mod fixture_store;
 use std::{
     fs::File,
     io::{Read, Write},
@@ -13,14 +15,11 @@ use weft_core::{
     files::FileStore,
     managed_files::ManagedFiles,
 };
+use weft_ingest::jobs::SourceTarget;
 use weft_ingest::{Config, IngestRuntime, JobKey, JobState, SubmitJob};
 use weft_plugin_host::{Attempt, Host, Registration};
 use weft_plugin_sdk::ResolveRequest;
-use weft_storage::{
-    Store,
-    items::{ItemSpaceKey, LocalFileStatus},
-    jobs::SourceTarget,
-};
+use weft_storage::items::{ItemSpaceKey, LocalFileStatus};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(3600);
 
@@ -55,7 +54,7 @@ async fn local_import_new_object_baseline() {
     drop(input);
 
     let store = Arc::new(
-        Store::open(&format!(
+        fixture_store::open(&format!(
             "sqlite:{}",
             temporary.path().join("jobs.db").display()
         ))

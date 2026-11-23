@@ -14,16 +14,14 @@ use weft_core::{
     files::FileError,
     managed_files::ManagedFileError,
 };
+use weft_ingest::jobs::{FailureKind, TargetSnapshot};
 use weft_ingest::{
     Config, Error, IngestRuntime, JobState, ProgressOutcome, ProgressSnapshot, ProgressStream,
     SubmitJob,
 };
 use weft_plugin_host::Error as HostError;
 use weft_plugin_sdk::{CancellationToken, ErrorCode, MAX_CHUNK_BYTES, ProgressPhase, Server};
-use weft_storage::{
-    items::LocalFileStatus,
-    jobs::{FailureKind, TargetSnapshot},
-};
+use weft_storage::items::LocalFileStatus;
 
 #[test]
 #[ignore = "launched only by the existing process contract harness"]

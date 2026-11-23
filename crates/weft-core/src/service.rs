@@ -19,6 +19,13 @@ pub(crate) enum Operation {
     Storage(StorageOperation),
 }
 
+/// A host service that must stop admitting work and drain before storage closes.
+#[cfg(not(target_arch = "wasm32"))]
+pub trait OwnerCloseHook: std::any::Any + Send + Sync {
+    fn begin_close(&self);
+    fn close(&self) -> StorageFuture<'_, Result<(), ConnectError>>;
+}
+
 pub struct Owner {
     pub(crate) body_activities: Arc<crate::items::BodyActivities>,
     pub(crate) body_sync_queues: Arc<crate::item_body_sync::observation::BodySyncQueues>,
@@ -27,7 +34,8 @@ pub struct Owner {
     #[cfg(not(target_arch = "wasm32"))]
     item_file_runtime: Mutex<Option<Arc<crate::item_files::ItemFileRuntime>>>,
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) route_runtime: tokio::sync::Mutex<Option<Arc<crate::routes::RouteRuntime>>>,
+    close_hooks: Mutex<Vec<Arc<dyn OwnerCloseHook>>>,
+    pub(crate) sync_extensions: watch::Sender<Vec<Arc<dyn crate::item_sync::SyncRoundExtension>>>,
     pub(crate) tx: mpsc::Sender<Operation>,
     pub(crate) change_version: watch::Receiver<u64>,
     changes: watch::Receiver<Result<(), ConnectError>>,
@@ -148,7 +156,8 @@ impl Owner {
             #[cfg(not(target_arch = "wasm32"))]
             item_file_runtime: Mutex::new(None),
             #[cfg(not(target_arch = "wasm32"))]
-            route_runtime: Default::default(),
+            close_hooks: Default::default(),
+            sync_extensions: watch::channel(Vec::new()).0,
             tx,
             change_version,
             changes: notifications,
@@ -212,22 +221,62 @@ impl Owner {
             .map_err(|_| closed())?;
         receive.await.map_err(|_| closed())?
     }
-    pub(crate) fn ensure_open(&self) -> Result<(), ConnectError> {
+    pub fn ensure_open(&self) -> Result<(), ConnectError> {
         if self.stop.is_cancelled() || self.stats.closed.load(Ordering::Relaxed) {
             Err(closed())
         } else {
             Ok(())
         }
     }
+    /// Attach a host service before launching its worker. Registration is serialized with shutdown.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn register_close_hook<H: OwnerCloseHook>(&self, hook: Arc<H>) -> Result<(), ConnectError> {
+        let mut hooks = self.close_hooks.lock().unwrap();
+        self.ensure_open()?;
+        if hooks
+            .iter()
+            .any(|entry| entry.as_ref().type_id() == std::any::TypeId::of::<H>())
+        {
+            return Err(ConnectError::already_exists(
+                "host service already attached",
+            ));
+        }
+        hooks.push(hook);
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn close_hook<H: OwnerCloseHook>(&self) -> Option<Arc<H>> {
+        self.close_hooks.lock().unwrap().iter().find_map(|entry| {
+            let hook: Arc<dyn std::any::Any + Send + Sync> = entry.clone();
+            hook.downcast::<H>().ok()
+        })
+    }
+
+    /// Publish the actor wakeup only when the committed operation changed durable state.
+    pub async fn storage_changed<T, F>(&self, operation: F) -> Result<T, ConnectError>
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a Store) -> StorageFuture<'a, Result<(T, bool), ConnectError>>
+            + Send
+            + 'static,
+    {
+        self.item_access().submit_changed(operation).await
+    }
+
+    pub fn storage_error(error: StoreError) -> ConnectError {
+        storage_error(error)
+    }
+
     pub async fn close(&self) -> Result<(), ConnectError> {
         self.stats.closed.store(true, Ordering::Relaxed);
         #[cfg(not(target_arch = "wasm32"))]
-        let routes = {
-            let runtime = self.route_runtime.lock().await.clone();
-            if let Some(runtime) = &runtime {
-                runtime.begin_close();
+        let hooks = {
+            let hooks = self.close_hooks.lock().unwrap().clone();
+            for hook in &hooks {
+                hook.begin_close();
             }
-            runtime
+            hooks
         };
         #[cfg(not(target_arch = "wasm32"))]
         let selections = {
@@ -246,9 +295,14 @@ impl Owner {
             files
         };
         #[cfg(not(target_arch = "wasm32"))]
-        let route_error = match routes {
-            Some(runtime) => runtime.close().await.err(),
-            None => None,
+        let hook_error = {
+            let mut first = None;
+            for hook in hooks {
+                if let Err(error) = hook.close().await {
+                    first.get_or_insert(error);
+                }
+            }
+            first
         };
         #[cfg(not(target_arch = "wasm32"))]
         let selection_error = match selections {
@@ -275,8 +329,8 @@ impl Owner {
             let _ = task.wait().await;
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(error) = route_error {
-            return Err(ConnectError::unavailable(error.to_string()));
+        if let Some(error) = hook_error {
+            return Err(error);
         }
         #[cfg(not(target_arch = "wasm32"))]
         if file_error.is_some() {
@@ -292,8 +346,8 @@ impl Owner {
 impl Drop for Owner {
     fn drop(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(runtime) = self.route_runtime.get_mut().as_ref() {
-            runtime.begin_close();
+        for hook in self.close_hooks.get_mut().unwrap().iter() {
+            hook.begin_close();
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(runtime) = self.item_file_runtime.get_mut().unwrap().as_ref() {

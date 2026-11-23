@@ -3,7 +3,9 @@ use std::error::Error;
 #[cfg(unix)]
 use std::{fs, sync::Arc};
 use weft_host_logging::{Counts, ErrorId, Logging};
-use weft_storage::{DatabaseBackend, DatabaseError, StoreError, items::ItemError, jobs::JobError};
+#[cfg(unix)]
+use weft_ingest::jobs::JobError;
+use weft_storage::{DatabaseBackend, DatabaseError, StoreError, items::ItemError};
 
 mod row {
     use sea_orm::entity::prelude::*;
@@ -103,6 +105,7 @@ async fn a_real_sqlite_constraint_error_retains_driver_code_and_the_db_chain() {
     for error in [
         Box::new(StoreError::from(original.clone())) as Box<dyn Error>,
         Box::new(ItemError::from(original.clone())),
+        #[cfg(unix)]
         Box::new(JobError::from(original)),
     ] {
         let safe = error

@@ -141,8 +141,8 @@ async fn open_validation_failure_after_successful_bootstrap_still_closes() {
         .connection
         .execute(
             Query::update()
-                .table(Alias::new("weft_ingest_quota"))
-                .value(Alias::new("accepted"), -1),
+                .table(Alias::new("weft_relay_metadata"))
+                .value(Alias::new("head"), -1),
         )
         .await
         .unwrap();
@@ -159,19 +159,22 @@ async fn open_validation_failure_after_successful_bootstrap_still_closes() {
     assert_eq!(pool.size(), 0);
     assert!(matches!(Store::open(&url).await, Err(StoreError::Schema)));
     let connection = Database::connect(&url).await.unwrap();
-    let accepted: i32 = connection
+    let head: i64 = connection
         .query_one(
             Query::select()
-                .column(Alias::new("accepted"))
-                .from(Alias::new("weft_ingest_quota"))
+                .column(Alias::new("head"))
+                .from(Alias::new("weft_relay_metadata"))
                 .and_where(Expr::col(Alias::new("id")).eq(1)),
         )
         .await
         .unwrap()
         .unwrap()
-        .try_get("", "accepted")
+        .try_get("", "head")
         .unwrap();
-    assert_eq!(accepted, -1, "failed validation must not repair the quota");
+    assert_eq!(
+        head, -1,
+        "failed validation must not repair the relay counters"
+    );
     connection.close().await.unwrap();
 }
 

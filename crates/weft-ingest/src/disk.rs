@@ -14,7 +14,7 @@ use weft_core::{
 };
 use weft_plugin_sdk::CancellationToken;
 
-const MAX_STAGE_FILES: usize = weft_storage::jobs::MAX_JOBS as usize * 2;
+const MAX_STAGE_FILES: usize = crate::jobs::MAX_JOBS as usize * 2;
 
 /// One directory per node/runtime. Only import scratch files are reclaimed;
 /// CAS objects and upload/dirty data are outside this directory and untouched.

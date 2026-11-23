@@ -157,7 +157,7 @@ async fn five_files_with_an_unannounced_length_keep_byte_and_retry_totals() {
         .await
         .unwrap()
         .unwrap();
-    let unknown = weft_storage::jobs::SourceTarget {
+    let unknown = weft_ingest::jobs::SourceTarget {
         id: "unannounced".into(),
         name: "unannounced".into(),
         version: "v1".into(),

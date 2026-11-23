@@ -12,15 +12,15 @@ use sea_orm::{
     sea_query::{Alias, Expr, Query},
 };
 
-pub(crate) fn validate_publication_file(file: &ItemFile) -> ItemResult<()> {
+pub fn validate_publication_file(file: &ItemFile) -> ItemResult<()> {
     crdt::validate_file(file)
 }
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn publication_name(name: &str) -> ItemResult<String> {
+pub fn publication_name(name: &str) -> ItemResult<String> {
     crdt::name(name)
 }
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) async fn publication_state(
+pub async fn publication_state(
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,
 ) -> ItemResult<ItemSpaceState> {
@@ -29,7 +29,7 @@ pub(crate) async fn publication_state(
 }
 /// Only called after publication_state, on that same transaction.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) async fn publication_item(
+pub async fn publication_item(
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,
     id: &str,
@@ -46,7 +46,7 @@ pub(crate) async fn publication_item(
     .transpose()
 }
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) async fn publication_edge(
+pub async fn publication_edge(
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,
     id: &str,
@@ -91,4 +91,33 @@ pub(crate) async fn publication_edge(
             && child.is_some_and(|c| c.summary.alive),
         properties,
     }))
+}
+
+/// Cache updates produced by a caller-owned publication transaction.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub struct CommittedItems(Vec<persistence::Committed>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl crate::Store {
+    pub async fn item_mutate_for_publish(
+        &self,
+        tx: &DatabaseTransaction,
+        space: &ItemSpaceKey,
+        command_id: &str,
+        version: &[ItemPeerVersion],
+        mutations: &[ItemMutation],
+    ) -> ItemResult<(ItemMutationResult, CommittedItems)> {
+        let (result, committed) = self
+            .mutate_items(tx, space, command_id, Some(version), mutations, true)
+            .await?;
+        Ok((result, CommittedItems(committed)))
+    }
+
+    /// Publish cache entries only after the database commit has succeeded.
+    pub fn publish_committed_items(&self, space: &ItemSpaceKey, committed: CommittedItems) {
+        if !committed.0.is_empty() {
+            self.publish_items(space, committed.0);
+        }
+    }
 }

@@ -1,5 +1,7 @@
 #![cfg(unix)]
 //! Central-only owned-startup contracts with real `weft-media-derive`/libvips/SQLite/`weft-ingest`.
+#[path = "../../weft-ingest/tests/support/store.rs"]
+mod fixture_store;
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
@@ -70,7 +72,7 @@ impl Harness {
             FileStore::open(&config.cas_root).unwrap(),
         ));
         let store = Arc::new(
-            Store::open(&format!("sqlite:{}", root.path().join("jobs.db").display()))
+            fixture_store::open(&format!("sqlite:{}", root.path().join("jobs.db").display()))
                 .await
                 .unwrap(),
         );
@@ -244,7 +246,7 @@ os.execv(real,[real])
     async fn assert_unsubmitted(&self, submitted: &SubmitJob) {
         assert!(matches!(
             self.runtime.jobs().query(&submitted.key).await,
-            Err(weft_storage::jobs::JobError::NotFound)
+            Err(weft_ingest::jobs::JobError::NotFound)
         ));
     }
 

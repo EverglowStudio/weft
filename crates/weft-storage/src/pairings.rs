@@ -876,3 +876,18 @@ mod tests {
         persistence_and_namespace(&url).await;
     }
 }
+
+/// Return whether an existing pairing is enabled, on the caller's transaction.
+pub async fn require_enabled_in(
+    tx: &sea_orm::DatabaseTransaction,
+    space: &crate::items::ItemSpaceKey,
+    pairing_id: &str,
+) -> Result<Option<bool>, sea_orm::DbErr> {
+    Ok(db!(entity::Entity::find_by_id((
+        space.app_id.clone(),
+        space.workspace_id.clone(),
+        pairing_id.to_owned()
+    ))
+    .one(tx))?
+    .map(|row| row.enabled))
+}

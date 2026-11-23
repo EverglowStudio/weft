@@ -626,9 +626,7 @@ pub(super) async fn cycle(
         workspace_id: record.workspace_id.clone(),
     };
     let remote = crate::pairing::client(record)?;
-    let private =
-        crate::account_private::sync::PrivateSync::new(key.clone(), record.id.clone(), None);
-    let result = cycle_client(access, &remote, &key, publish, stop, private).await;
+    let result = cycle_client(access, &remote, &key, publish, stop, (&record.id, None)).await;
     remote.close().await;
     result
 }
@@ -640,13 +638,15 @@ pub(crate) async fn cycle_client(
     key: &ItemSpaceKey,
     publish: &watch::Sender<PeerStatus>,
     stop: &CancellationToken,
-    mut private: crate::account_private::sync::PrivateSync,
+    peer: (&str, Option<&str>),
 ) -> Result<(), ConnectError> {
     let mut incoming = remote.item_watch(key.clone());
     let mut outgoing = access.item_watch(key.clone());
     let source = SyncClient::Remote(remote.clone());
     let local = SyncClient::Local(access.clone());
-    let mut private_changed = access.changed.clone();
+    let mut extensions = access.sync_extensions.clone();
+    let mut participants: Vec<Box<dyn super::SyncRoundParticipant>> = Vec::new();
+    let mut changed = access.changed.clone();
     let work = async {
         validate_state(
             key,
@@ -668,8 +668,16 @@ pub(crate) async fn cycle_client(
             validate_state(key, &left)?;
             let (pushed, _) = direction(&local, &source, &left, &right, &mut push, publish).await?;
             progress |= pushed;
-            progress |= private.step(&access, remote).await?;
-            private_changed.borrow_and_update();
+            {
+                let registered = extensions.borrow_and_update();
+                for extension in &registered[participants.len()..] {
+                    participants.push(extension.start(key, peer.0, peer.1));
+                }
+            }
+            for participant in &mut participants {
+                progress |= participant.step(remote).await?;
+            }
+            changed.borrow_and_update();
             let (left, right, delay) = finish_round(
                 &local,
                 &source,
@@ -686,7 +694,11 @@ pub(crate) async fn cycle_client(
                     _ = stop.cancelled() => return Ok(()),
                     _ = access.stop.cancelled() => return Ok(()),
                     _ = crate::sleep(delay.saturating_sub(started.elapsed())) => break,
-                    changed = private_changed.changed() => {
+                    registered = extensions.changed() => {
+                        if registered.is_err() { return Ok(()); }
+                        break;
+                    },
+                    changed = changed.changed(), if !participants.is_empty() => {
                         if changed.is_err() { return Ok(()); }
                         break;
                     },

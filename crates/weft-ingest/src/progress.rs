@@ -1,3 +1,4 @@
+use crate::jobs::{JobTransfer, SourceTarget};
 use crate::{Error, JobKey, JobRecord, JobSnapshot, JobState, Result};
 use std::{future::Future, sync::Arc};
 use tokio::sync::watch;
@@ -7,7 +8,6 @@ use weft_plugin_host::{
 use weft_plugin_sdk::{
     Progress, ProgressPhase, ProgressStageState, ProgressTotalKind, ProgressUnit,
 };
-use weft_storage::jobs::{JobTransfer, SourceTarget};
 
 /// Result of the original `weft-ingest` owner, including its completion observer. Outer
 /// route/media owners must still await their own close before product success.

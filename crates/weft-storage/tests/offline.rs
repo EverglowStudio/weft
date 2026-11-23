@@ -7,7 +7,6 @@ use std::{collections::BTreeMap, fs, path::Path, time::SystemTime};
 use weft_storage::{
     OfflineFileCursor, OfflineReadyFile, Store, StoreError,
     items::*,
-    jobs::{JobKey, JobStore, SubmitJob},
     relay::{AcknowledgeRelay, RelayEnvelope, RelayTarget},
     sea_orm::{
         ConnectOptions, ConnectionTrait, Database, DatabaseConnection, TransactionTrait,
@@ -193,8 +192,6 @@ async fn old_schemas_and_half_missing_current_schema_are_rejected_without_writes
         "weft_metadata",
         "weft_item_space",
         "weft_item_body_state",
-        "weft_ingest_quota",
-        "weft_route_catalog",
         "weft_relay_metadata",
         "missing-body",
         "missing-pairing",
@@ -400,62 +397,6 @@ async fn ready_pages_cross_namespace_boundaries_without_offsets_or_losing_duplic
     ));
     connection.close().await.unwrap();
     assert_eq!(snapshot(dir.path()), before);
-}
-
-#[tokio::test]
-async fn stopped_jobs_keep_history_but_running_or_expired_claims_block_offline_admission() {
-    for state in ["pending", "paused", "running", "expired"] {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&format!("sqlite:{}", dir.path().join("store.db").display()))
-            .await
-            .unwrap();
-        let jobs = JobStore::new(&store);
-        let request = SubmitJob {
-            key: JobKey {
-                namespace: "offline".into(),
-                command_id: "job".into(),
-            },
-            publication_scope: "offline".into(),
-            expected_root: None,
-            target_node: store.identity().await.unwrap(),
-            plugin_id: "fixture".into(),
-            artifact: "v1".into(),
-            space: space("offline", "unstarted"),
-            parent_item_id: None,
-            source: "fixture".into(),
-            name: "source".into(),
-            max_file_bytes: 1024,
-        };
-        jobs.submit(request.clone()).await.unwrap();
-        if state != "pending" {
-            let claim = jobs
-                .claim(&request.key, &request.target_node, "old-worker", 10_000)
-                .await
-                .unwrap();
-            if state == "paused" {
-                jobs.pause(&claim).await.unwrap();
-            }
-            if state == "expired" {
-                store
-                    .connection()
-                    .execute(
-                        Query::update()
-                            .table(Alias::new("weft_ingest_job"))
-                            .value(Alias::new("lease_until_ms"), 0_i64),
-                    )
-                    .await
-                    .unwrap();
-            }
-        }
-        drop(jobs);
-        store.close().await.unwrap();
-        let result = unchanged_check(dir.path()).await;
-        if matches!(state, "pending" | "paused") {
-            result.unwrap();
-        } else {
-            assert!(matches!(result, Err(StoreError::Schema)), "{state}");
-        }
-    }
 }
 
 #[tokio::test]

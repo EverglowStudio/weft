@@ -108,7 +108,7 @@ Before file Resolve/Read, `JobStore::pin_publication` stores the current object
 revision and last published full Item projection (or Absent). No space version
 is held across IO. Preparing verified bytes binds source, pin, placement and full
 ItemFile into `PublishIntent { file, digest }`. Final authority lives in
-`Store::publish_job_target` and `publish_job_placement`, on the same Store:
+`weft_ingest::jobs::publish_job_target` and `publish_job_placement`, on the same Store.
 
 1. Guard/lock the job claim, then lock the scope/object/placement ledger.
 2. Lock the Item space and read the current borrowed SQL projection. Compare it
@@ -244,15 +244,16 @@ reopen continues deletion. No Item, CAS, stable mapping or writeback receipt is
 retired here.
 
 Offline recovery is separate from normal open/check. A host that holds its real
-writer/source/host exclusion may call the borrowed
-`Store::check_offline_for_job_recovery`, verify Ready CAS in borrowed pages, open
+writer/source/host exclusion first calls `Store::check_offline`, then passes the
+returned `node_id` to `weft_ingest::offline::check(connection, Some(&node_id))`.
+It can then verify Ready CAS in borrowed pages, open
 `Store::open_existing`, and explicitly page `recover_offline_job_claims` (1..=128).
 Only this node's format-valid Running claims are admissible. Recovery sets Paused,
 clears claim/worker/lease, increments revision once and preserves every other
 request/progress/result field. It does not infer owner death from time or start a
 provider/Owner. Await Store.close, then run the ordinary complete offline Check.
 The precheck does not prove exclusion or validate unreferenced CAS. Ordinary
-check_offline continues to reject every active claim and performs no recovery.
+`weft_ingest::offline::check(connection, None)` rejects every active claim and performs no recovery.
 
 Jobs layout 4 stores each target's greatest committed byte offset and aggregates
 the discovery and transfer counters on the job row. Startup validates this

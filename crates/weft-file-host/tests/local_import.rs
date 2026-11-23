@@ -1,13 +1,11 @@
 #![cfg(unix)]
 use std::{path::Path, time::Duration};
 use weft_file_host::{Config, FileHost, MAX_READ_BYTES};
+use weft_ingest::jobs::SourceTarget;
 use weft_ingest::{JobKey, JobRecord, JobState, SubmitJob};
 use weft_local_import::{ARTIFACT, LocalMetadata, SidecarStatus};
 use weft_plugin_host::{Attempt, PluginHandle, Registration};
-use weft_storage::{
-    items::{ItemSpaceKey, LocalFileStatus},
-    jobs::SourceTarget,
-};
+use weft_storage::items::{ItemSpaceKey, LocalFileStatus};
 
 const WAIT: Duration = Duration::from_secs(30);
 fn config(root: &Path) -> Config {

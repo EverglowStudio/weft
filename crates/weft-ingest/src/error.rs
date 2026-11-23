@@ -1,9 +1,7 @@
+use crate::jobs::{FailureKind, JobError, JobFailure};
 use std::sync::Arc;
 use weft_core::{files::FileError, managed_files::ManagedFileError};
-use weft_storage::{
-    items::ItemError,
-    jobs::{FailureKind, JobError, JobFailure},
-};
+use weft_storage::items::ItemError;
 
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum Error {

@@ -15,7 +15,6 @@ mod ordering;
 mod organization_types;
 mod path_leaf;
 mod persistence;
-pub(crate) use persistence::Committed;
 pub(crate) mod physical_keys;
 mod projection;
 mod properties;
@@ -28,10 +27,9 @@ mod query_source;
 mod retained_input_types;
 mod retained_inputs;
 pub use retained_input_types::*;
-mod publication;
-pub(crate) use publication::*;
 #[cfg(not(target_arch = "wasm32"))]
 mod file_obligations;
+pub mod publication;
 mod queries;
 #[cfg(not(target_arch = "wasm32"))]
 pub use file_obligations::*;
@@ -62,3 +60,16 @@ mod transport_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod idle_state_contracts;
+
+/// Validate a persisted external UUID and return its current projection key.
+pub fn validate_uuid_bytes(value: &str) -> ItemResult<Vec<u8>> {
+    physical_keys::uuid_bytes(value)
+}
+
+/// Return the local space key used by SQL projections, if the space exists.
+pub async fn space_exists_in(
+    db: &impl sea_orm::ConnectionTrait,
+    key: &ItemSpaceKey,
+) -> ItemResult<Option<i64>> {
+    physical_keys::find_space(db, key).await
+}

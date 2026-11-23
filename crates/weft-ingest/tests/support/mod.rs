@@ -1,3 +1,5 @@
+#[path = "store.rs"]
+mod fixture_store;
 use std::{
     io::Write,
     path::{Path, PathBuf},
@@ -378,7 +380,7 @@ impl Harness {
     pub async fn database_config(mode: &str, config: Config, url: Option<&str>) -> Self {
         let root = tempfile::tempdir().unwrap();
         let local = format!("sqlite:{}", root.path().join("jobs.db").display());
-        let store = Arc::new(Store::open(url.unwrap_or(&local)).await.unwrap());
+        let store = Arc::new(fixture_store::open(url.unwrap_or(&local)).await.unwrap());
         let cas = FileStore::open(root.path().join("cas")).unwrap();
         let files = Arc::new(ManagedFiles::new(cas));
         let host = Host::new();

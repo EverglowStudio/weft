@@ -228,8 +228,9 @@ async fn resumed_attempt_reuses_live_task_correlation_without_predicting_claims(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prepared_raw_scratch_after_reopen_is_reverified_without_a_live_owned_capability() {
     use weft_core::{CancellationToken, files::FileStore};
+    use weft_ingest::jobs::SourceTarget;
     use weft_ingest::{Config, IngestRuntime};
-    use weft_storage::{items::ItemFile, jobs::SourceTarget};
+    use weft_storage::items::ItemFile;
 
     let mut h = Harness::open("normal", WAIT, SIZE * 4).await;
     let request = h.request("a").await;

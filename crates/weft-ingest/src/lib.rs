@@ -1,7 +1,16 @@
+#![recursion_limit = "256"]
 //! Explicit native ingestion: provider bytes, bounded staging, verified CAS,
 //! then an Item/fact/result transaction fenced by the durable job claim.
 #![cfg(unix)]
+#[cfg(test)]
+#[path = "../tests/support/store.rs"]
+mod fixture_store;
 
+#[cfg(test)]
+extern crate self as weft_ingest;
+
+pub mod jobs;
+pub use jobs::offline;
 mod disk;
 mod error;
 mod pipeline;
@@ -9,13 +18,13 @@ mod progress;
 mod runtime;
 
 pub use error::{Error, Result};
-pub use progress::{ProgressOutcome, ProgressSnapshot, ProgressStream};
-pub use runtime::{CompletionObserver, Config, ContextPreparation, IngestRuntime, RunHandle};
-pub use weft_plugin_sdk::ProgressTotalKind;
-pub use weft_storage::jobs::{
+pub use jobs::{
     CompletedJobReceipt, FailureKind, JobFailure, JobKey, JobRecord, JobSnapshot, JobState,
     JobStore, SubmitJob,
 };
+pub use progress::{ProgressOutcome, ProgressSnapshot, ProgressStream};
+pub use runtime::{CompletionObserver, Config, ContextPreparation, IngestRuntime, RunHandle};
+pub use weft_plugin_sdk::ProgressTotalKind;
 
 #[cfg(test)]
 mod publication_contracts;

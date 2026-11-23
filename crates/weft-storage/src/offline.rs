@@ -42,24 +42,6 @@ impl Store {
     pub async fn check_offline(
         connection: &impl ConnectionTrait,
     ) -> Result<OfflineCheck, StoreError> {
-        Self::offline_admission(connection, false).await
-    }
-
-    /// Admit format-valid Running claims and interrupted Compacting commands
-    /// owned by this database's node. Retained terminal receipts and every
-    /// remaining detail row are checked; ordinary check still rejects both.
-    /// This does not establish that an owner died; the caller must hold all host
-    /// exclusion and verify Ready CAS and product proofs before explicit maintenance.
-    pub async fn check_offline_for_job_recovery(
-        connection: &impl ConnectionTrait,
-    ) -> Result<OfflineCheck, StoreError> {
-        Self::offline_admission(connection, true).await
-    }
-
-    async fn offline_admission(
-        connection: &impl ConnectionTrait,
-        recovery: bool,
-    ) -> Result<OfflineCheck, StoreError> {
         Self::validate_connection(connection).await?;
         let metadata =
             db!(metadata::Entity::find_by_id(1).one(connection))?.ok_or(StoreError::Schema)?;
@@ -74,7 +56,7 @@ impl Store {
         {
             return Err(StoreError::Schema);
         }
-        checks::check(connection, recovery.then_some(metadata.owner_id.as_str())).await?;
+        checks::check(connection).await?;
         Ok(OfflineCheck {
             node_id: metadata.owner_id,
         })

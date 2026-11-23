@@ -216,7 +216,7 @@ pub(super) fn uuid_check(backend: DbBackend, bytes: Expr) -> Expr {
 }
 
 pub(crate) async fn find_space(
-    tx: &DatabaseTransaction,
+    tx: &impl ConnectionTrait,
     key: &ItemSpaceKey,
 ) -> ItemResult<Option<i64>> {
     db!(tx.query_one(&space_query(key)))?

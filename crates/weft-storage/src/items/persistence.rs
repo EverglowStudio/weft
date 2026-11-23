@@ -51,7 +51,7 @@ pub(super) async fn begin(store: &Store) -> ItemResult<DatabaseTransaction> {
     let tx = begin_transaction(store).await?;
     // File-reference writers, recovery and projection retain the lifecycle fence
     // before taking any space/Item/body lock, including new body initialization.
-    if let Err(error) = crate::file_lifecycle::lock(&tx).await {
+    if let Err(error) = crate::file_lifecycle::lock_file_lifecycle_raw(&tx).await {
         let primary = match error {
             crate::file_lifecycle::LockError::MetadataRowCount => ItemError::Schema,
             crate::file_lifecycle::LockError::Database(error) => error.into(),

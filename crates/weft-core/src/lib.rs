@@ -2,7 +2,6 @@
 pub mod proto {
     include!(concat!(env!("OUT_DIR"), "/_connectrpc.rs"));
 }
-pub mod account_private;
 pub mod client;
 pub mod diagnostics;
 #[cfg(target_arch = "wasm32")]
@@ -23,8 +22,6 @@ pub mod managed_files;
 mod pairing;
 pub mod port;
 pub mod relay;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod routes;
 pub mod rpc;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod server;
@@ -36,17 +33,7 @@ pub mod transport;
 compile_error!("weft requires non-atomics single-realm WASM");
 
 #[cfg(not(target_arch = "wasm32"))]
-fn random_secret_hex() -> Result<String, getrandom::Error> {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut bytes = [0_u8; 32];
-    getrandom::getrandom(&mut bytes)?;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(HEX[usize::from(byte >> 4)] as char);
-        out.push(HEX[usize::from(byte & 0x0f)] as char);
-    }
-    Ok(out)
-}
+use weft_storage::random_secret_hex;
 
 pub fn sleep(duration: std::time::Duration) -> futures::future::BoxFuture<'static, ()> {
     #[cfg(not(target_arch = "wasm32"))]

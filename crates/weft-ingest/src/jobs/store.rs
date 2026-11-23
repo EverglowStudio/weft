@@ -1,0 +1,792 @@
+use super::{
+    entities::{job, quota, target},
+    types::{encode, validate_text},
+    *,
+};
+use sea_orm::{
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend,
+    EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
+    sea_query::{Alias, Expr, ExprTrait, Func, LockBehavior, LockType, OnConflict, Query},
+};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
+};
+use weft_storage::Store;
+
+use job::{Column as C, Entity as E};
+
+/// An independently usable handle to the platform pool. This type owns no
+/// worker or automatic recovery loop; taking over an expired job is explicit.
+/// Clones share admission policy; separately constructed handles do not.
+#[derive(Clone)]
+pub struct JobStore {
+    pub(super) connection: DatabaseConnection,
+    budget: Arc<AtomicU32>,
+}
+
+/// The database transaction stays reference-fenced from inspection until a ready worker
+/// claims this exact job. Dropping an unused inspection releases it without taking a claim.
+pub struct ClaimInspection {
+    tx: DatabaseTransaction,
+    key: JobKey,
+}
+
+impl JobStore {
+    pub fn new(store: &Store) -> Self {
+        Self::with_budget(store, JobBudget::default())
+    }
+
+    /// Create an independent admission policy without changing persisted jobs.
+    /// A lower budget still permits reads and matching command replays.
+    pub fn with_budget(store: &Store, budget: JobBudget) -> Self {
+        Self {
+            connection: store.connection().clone(),
+            budget: Arc::new(AtomicU32::new(budget.max_jobs())),
+        }
+    }
+
+    pub fn job_budget(&self) -> JobBudget {
+        JobBudget::new(self.budget.load(Ordering::Relaxed))
+            .expect("job budget is initialized and updated only from validated values")
+    }
+
+    /// Configure admission for this handle and its clones, not other handles
+    /// constructed from the same Store. Trusted hosts must configure this before
+    /// admitting jobs; an admission already in flight is not revoked.
+    /// This changes only in-memory policy, never persisted quota or receipts.
+    pub fn set_job_budget(&self, budget: JobBudget) {
+        // This single scalar does not publish any other state.
+        self.budget.store(budget.max_jobs(), Ordering::Relaxed);
+    }
+
+    pub async fn begin(&self) -> JobResult<DatabaseTransaction> {
+        begin(&self.connection).await
+    }
+
+    /// An ordinary job may add or remove references independently of other jobs.
+    /// PostgreSQL's shared row lock conflicts with the collector's exclusive fence.
+    /// Take it before the job, publication scope and Item space row locks.
+    pub(super) async fn begin_reference_write(&self) -> JobResult<DatabaseTransaction> {
+        if self.connection.get_database_backend() != DbBackend::Postgres {
+            return self.begin().await;
+        }
+        let tx = begin_metadata(&self.connection).await?;
+        if let Err(error) = weft_storage::file_lifecycle::lock_metadata_shared(&tx).await {
+            return finish(tx, Err(lock_error(error))).await;
+        }
+        Ok(tx)
+    }
+
+    /// Read a command and its retained transfer counters at the same revision,
+    /// including after target details have been compacted.
+    pub async fn query_with_transfer(&self, key: &JobKey) -> JobResult<(JobRecord, JobTransfer)> {
+        key.validate()?;
+        read_with_transfer(&self.connection, key).await
+    }
+
+    pub async fn query_for_claim(
+        &self,
+        key: &JobKey,
+    ) -> JobResult<(JobRecord, JobTransfer, ClaimInspection)> {
+        key.validate()?;
+        let tx = self.begin_reference_write().await?;
+        match read_with_transfer(&tx, key).await {
+            Ok((record, transfer)) => Ok((
+                record,
+                transfer,
+                ClaimInspection {
+                    tx,
+                    key: key.clone(),
+                },
+            )),
+            Err(error) => finish(tx, Err(error)).await,
+        }
+    }
+
+    pub async fn query(&self, key: &JobKey) -> JobResult<JobRecord> {
+        Self::query_connection(&self.connection, key).await
+    }
+
+    /// Read one original command through a caller-owned connection or transaction.
+    /// This does not open a pool, start a transaction or recover a claim.
+    pub async fn query_connection(
+        connection: &impl ConnectionTrait,
+        key: &JobKey,
+    ) -> JobResult<JobRecord> {
+        key.validate()?;
+        read(connection, key).await?.ok_or(JobError::NotFound)
+    }
+
+    pub async fn list(
+        &self,
+        namespace: &str,
+        after: &str,
+        limit: u32,
+    ) -> JobResult<Vec<JobRecord>> {
+        validate_text(namespace, 128)?;
+        if limit == 0 || limit > MAX_PAGE || after.len() > 128 || after.contains('\0') {
+            return Err(JobError::Invalid("invalid job page"));
+        }
+        E::find()
+            .filter(C::Namespace.eq(namespace))
+            .filter(C::CommandId.gt(after))
+            .order_by_asc(C::CommandId)
+            .limit(u64::from(limit))
+            .all(&self.connection)
+            .await?
+            .into_iter()
+            .map(super::records::record)
+            .collect()
+    }
+
+    pub async fn submit(&self, request: SubmitJob) -> JobResult<JobRecord> {
+        let tx = self.begin_reference_write().await?;
+        let result = Self::submit_in_transaction(&tx, &request, self.job_budget()).await;
+        finish(tx, result).await
+    }
+
+    /// Commit concurrently admitted commands together. An individual conflict or capacity
+    /// error rolls back just that command, including its quota reservation and scope.
+    /// The outer result reports transaction failures. Receipts retain the request order.
+    pub async fn submit_batch(
+        &self,
+        requests: &[SubmitJob],
+    ) -> JobResult<Vec<JobResult<JobRecord>>> {
+        if requests.is_empty() || requests.len() > MAX_PAGE as usize {
+            return Err(JobError::Invalid("invalid submission batch size"));
+        }
+        let tx = self.begin_reference_write().await?;
+        let budget = self.job_budget();
+        if let [request] = requests {
+            let result = Self::submit_in_transaction(&tx, request, budget).await;
+            return Ok(vec![finish(tx, result).await]);
+        }
+        let result = async {
+            let mut outcomes = Vec::with_capacity(requests.len());
+            for request in requests {
+                let savepoint = tx.begin().await?;
+                let result = Self::submit_in_transaction(&savepoint, request, budget).await;
+                match &result {
+                    Ok(_) => savepoint.commit().await?,
+                    Err(command) => {
+                        savepoint
+                            .rollback()
+                            .await
+                            .map_err(|rollback| JobError::Cleanup {
+                                primary: Arc::new(command.clone()),
+                                cleanup: Arc::new(rollback.into()),
+                            })?
+                    }
+                }
+                outcomes.push(result);
+            }
+            Ok(outcomes)
+        }
+        .await;
+        if let Ok(outcomes) = &result
+            && outcomes.iter().all(Result::is_err)
+        {
+            tx.rollback().await?;
+            return result;
+        }
+        finish(tx, result).await
+    }
+
+    /// Admit one job in the same transaction as its product launch intent.
+    /// The transaction owner acquires the file lifecycle fence before its other locks.
+    pub async fn submit_in_transaction(
+        tx: &DatabaseTransaction,
+        request: &SubmitJob,
+        budget: JobBudget,
+    ) -> JobResult<JobRecord> {
+        let digest = request.digest()?;
+        if let Some(previous) = read(tx, &request.key).await? {
+            return if previous.request_digest() == digest {
+                Ok(previous)
+            } else {
+                Err(JobError::Conflict)
+            };
+        }
+        let reserved = quota::Entity::update_many()
+            .col_expr(
+                quota::Column::Accepted,
+                Expr::col(quota::Column::Accepted).add(1),
+            )
+            .filter(quota::Column::Id.eq(1))
+            .filter(quota::Column::Accepted.lt(budget.max_jobs() as i32))
+            .exec(tx)
+            .await?;
+        if reserved.rows_affected != 1 {
+            // Another pool can have committed this same identity while
+            // this transaction waited for the final quota slot.
+            if let Some(previous) = read(tx, &request.key).await? {
+                return if previous.request_digest() == digest {
+                    Ok(previous)
+                } else {
+                    Err(JobError::Conflict)
+                };
+            }
+            return Err(JobError::Capacity);
+        }
+        let row = job::ActiveModel {
+            namespace: Set(request.key.namespace.clone()),
+            command_id: Set(request.key.command_id.clone()),
+            request: Set(Some(encode(request)?)),
+            publication_scope: Set(request.publication_scope.clone()),
+            plugin_id: Set(request.plugin_id.clone()),
+            app_id: Set(request.space.app_id.clone()),
+            workspace_id: Set(request.space.workspace_id.clone()),
+            details: Set("full".into()),
+            result: Set(None),
+            request_digest: Set(digest.clone()),
+            target_node: Set(request.target_node.clone()),
+            state: Set("pending".into()),
+            paused_by_user: Set(false),
+            attempt: Set(0),
+            claim_token: Set(None),
+            worker_id: Set(None),
+            lease_until_ms: Set(None),
+            revision: Set(1),
+            root_target: Set(None),
+            targets: Set(0),
+            placements: Set(0),
+            published_files: Set(0),
+            published_bytes: Set(0),
+            bytes_done_total: Set(0),
+            bytes_retried: Set(0),
+            known_bytes: Set(0),
+            files_known: Set(0),
+            files_without_size: Set(0),
+            directories_pending: Set(0),
+            failure: Set(None),
+        };
+        let inserted = E::insert_many([row])
+            .on_conflict(
+                OnConflict::columns([C::Namespace, C::CommandId])
+                    .do_nothing()
+                    .to_owned(),
+            )
+            .exec_with_returning(tx)
+            .await?;
+        let previous = match inserted.into_iter().next() {
+            Some(row) => super::records::record(row)?,
+            None => {
+                quota::Entity::update_many()
+                    .col_expr(
+                        quota::Column::Accepted,
+                        Expr::col(quota::Column::Accepted).sub(1),
+                    )
+                    .filter(quota::Column::Id.eq(1))
+                    .exec(tx)
+                    .await?;
+                read(tx, &request.key).await?.ok_or(JobError::Schema)?
+            }
+        };
+        if previous.request_digest() != digest {
+            return Err(JobError::Conflict);
+        }
+        super::ledger::ensure_scope(tx, request).await?;
+        Ok(previous)
+    }
+
+    /// Retire claims from a previous process after exclusively opening its persisted
+    /// staging identity. Other staging directories, workers and nodes retain their leases.
+    pub async fn recover_worker(&self, node: &str, worker: &str) -> JobResult<()> {
+        validate_text(node, 256)?;
+        super::types::validate_uuid(worker)?;
+        E::update_many()
+            .col_expr(C::State, Expr::val("paused"))
+            .col_expr(C::ClaimToken, Expr::val(Option::<String>::None))
+            .col_expr(C::LeaseUntilMs, Expr::val(Option::<i64>::None))
+            .col_expr(C::Revision, Expr::col(C::Revision).add(1))
+            .filter(C::State.eq("running"))
+            .filter(C::TargetNode.eq(node))
+            .filter(C::WorkerId.eq(worker))
+            .exec(&self.connection)
+            .await?;
+        Ok(())
+    }
+
+    /// Explicitly acquire or resume one job, using the database clock and a
+    /// random token. A live claim and a cancelled/completed job cannot be taken.
+    pub async fn claim(
+        &self,
+        key: &JobKey,
+        node: &str,
+        worker: &str,
+        lease_ms: u32,
+    ) -> JobResult<JobClaim> {
+        key.validate()?;
+        let tx = self.begin_reference_write().await?;
+        self.claim_inspected(
+            ClaimInspection {
+                tx,
+                key: key.clone(),
+            },
+            node,
+            worker,
+            lease_ms,
+        )
+        .await
+    }
+
+    pub async fn claim_inspected(
+        &self,
+        inspected: ClaimInspection,
+        node: &str,
+        worker: &str,
+        lease_ms: u32,
+    ) -> JobResult<JobClaim> {
+        let ClaimInspection { tx, key } = inspected;
+        let key = &key;
+        validate_text(node, 256)?;
+        validate_text(worker, 256)?;
+        validate_lease(lease_ms)?;
+        let token = weft_storage::random_secret_hex()
+            .map_err(|_| JobError::Invalid("claim randomness unavailable"))?;
+        let result = async {
+            let eligible = Condition::any()
+                .add(C::State.is_in(["pending", "paused", "failed"]))
+                .add(
+                    Condition::all()
+                        .add(C::State.eq("running"))
+                        .add(Expr::col(C::LeaseUntilMs).lte(now_ms(tx.get_database_backend()))),
+                );
+            let row = E::update_many()
+                .col_expr(C::State, Expr::val("running"))
+                .col_expr(C::Attempt, Expr::col(C::Attempt).add(1))
+                .col_expr(C::ClaimToken, Expr::val(token.clone()))
+                .col_expr(C::WorkerId, Expr::val(worker))
+                .col_expr(
+                    C::LeaseUntilMs,
+                    now_ms(tx.get_database_backend()).add(i64::from(lease_ms)),
+                )
+                .col_expr(C::Revision, Expr::col(C::Revision).add(1))
+                .filter(job_key(key))
+                .filter(C::TargetNode.eq(node))
+                .filter(C::PausedByUser.eq(false))
+                .filter(C::Attempt.lt(i64::MAX))
+                .filter(C::Revision.lt(i64::MAX))
+                .filter(eligible)
+                .exec_with_returning(&tx)
+                .await?
+                .into_iter()
+                .next()
+                .ok_or(JobError::LeaseLost)?;
+            let transfer = super::records::transfer(&row)?;
+            Ok(JobClaim {
+                snapshot: super::records::record(row)?.into_full()?,
+                transfer,
+                token,
+            })
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    pub async fn heartbeat(&self, claim: &JobClaim, lease_ms: u32) -> JobResult<JobSnapshot> {
+        validate_lease(lease_ms)?;
+        let tx = begin_metadata(&self.connection).await?;
+        let result = async {
+            self.guard_in_transaction(&tx, claim).await?;
+            let row = E::update_many()
+                .col_expr(
+                    C::LeaseUntilMs,
+                    now_ms(self.backend()).add(i64::from(lease_ms)),
+                )
+                .filter(job_key(&claim.snapshot.request.key))
+                .exec_with_returning(&tx)
+                .await?
+                .into_iter()
+                .next()
+                .ok_or(JobError::Schema)?;
+            super::records::record(row)?.into_full()
+        }
+        .await;
+        finish_quiet(tx, result).await
+    }
+
+    /// Validate and lock the claim until this transaction commits.
+    /// Transactions changing file obligations first take the file lifecycle
+    /// fence. Lease extensions and transfer counters only need this job row lock.
+    /// Acquire this claim guard before Item space/body locks. Never replace it
+    /// with a query performed on another connection or in another transaction.
+    pub async fn guard_in_transaction(
+        &self,
+        tx: &DatabaseTransaction,
+        claim: &JobClaim,
+    ) -> JobResult<()> {
+        let backend = tx.get_database_backend();
+        let live = if backend == DbBackend::Postgres {
+            Self::postgres_claim_live(tx, claim, false).await? == Some(true)
+        } else {
+            // A caller can supply a deferred SQLite transaction. Acquire the
+            // writer before authorizing changes on that same transaction.
+            E::update_many()
+                .col_expr(C::Revision, Expr::col(C::Revision))
+                .filter(claim_row(claim))
+                .filter(Expr::col(C::LeaseUntilMs).gt(now_ms(backend)))
+                .exec(tx)
+                .await?
+                .rows_affected
+                == 1
+        };
+        if !live {
+            return Err(JobError::LeaseLost);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn postgres_claim_live(
+        tx: &DatabaseTransaction,
+        claim: &JobClaim,
+        skip_locked: bool,
+    ) -> JobResult<Option<bool>> {
+        // Read the database clock after LockRows returns. A lease can expire
+        // while waiting for a transaction that merely holds a row lock.
+        let mut locked = Query::select();
+        locked
+            .column(C::LeaseUntilMs)
+            .from(E)
+            .cond_where(claim_row(claim));
+        if skip_locked {
+            locked.lock_with_behavior(LockType::Update, LockBehavior::SkipLocked);
+        } else {
+            locked.lock_exclusive();
+        }
+        let query = Query::select()
+            .expr_as(
+                Expr::col(C::LeaseUntilMs).gt(now_ms(DbBackend::Postgres)),
+                Alias::new("live"),
+            )
+            .from_subquery(locked, Alias::new("locked_job"))
+            .to_owned();
+        match tx.query_one(&query).await? {
+            Some(row) => Ok(Some(row.try_get::<Option<bool>>("", "live")? == Some(true))),
+            None => Ok(None),
+        }
+    }
+
+    /// Durable withdrawal wins against later publication and never reopens this
+    /// identity. The runtime separately joins local provider and disk cleanup.
+    pub async fn cancel(&self, key: &JobKey) -> JobResult<JobRecord> {
+        key.validate()?;
+        let tx = self.begin_reference_write().await?;
+        let result = async {
+            E::update_many()
+                .col_expr(C::State, Expr::val("cancelled"))
+                .col_expr(C::PausedByUser, Expr::val(false))
+                .col_expr(C::ClaimToken, Expr::val(Option::<String>::None))
+                .col_expr(C::LeaseUntilMs, Expr::val(Option::<i64>::None))
+                .col_expr(C::Revision, Expr::col(C::Revision).add(1))
+                .filter(job_key(key))
+                .filter(C::State.is_in(["pending", "running", "paused", "failed"]))
+                .exec(&tx)
+                .await?;
+            read(&tx, key).await?.ok_or(JobError::NotFound)
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    /// Withdraw the active claim and record manual pause before acknowledging it.
+    pub async fn pause_by_user(&self, key: &JobKey) -> JobResult<JobRecord> {
+        key.validate()?;
+        let tx = self.begin_reference_write().await?;
+        let result = async {
+            E::update_many()
+                .col_expr(C::State, Expr::val("paused"))
+                .col_expr(C::PausedByUser, Expr::val(true))
+                .col_expr(C::ClaimToken, Expr::val(Option::<String>::None))
+                .col_expr(C::LeaseUntilMs, Expr::val(Option::<i64>::None))
+                .col_expr(C::Revision, Expr::col(C::Revision).add(1))
+                .filter(job_key(key))
+                .filter(C::State.is_in(["pending", "running", "paused"]))
+                .filter(C::PausedByUser.eq(false))
+                .exec(&tx)
+                .await?;
+            read(&tx, key).await?.ok_or(JobError::NotFound)
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    pub async fn resume_by_user_in_transaction(
+        tx: &DatabaseTransaction,
+        key: &JobKey,
+    ) -> JobResult<()> {
+        key.validate()?;
+        E::update_many()
+            .col_expr(C::PausedByUser, Expr::val(false))
+            .col_expr(C::Revision, Expr::col(C::Revision).add(1))
+            .filter(job_key(key))
+            .filter(C::State.eq("paused"))
+            .filter(C::PausedByUser.eq(true))
+            .exec(tx)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn pause(&self, claim: &JobClaim) -> JobResult<JobSnapshot> {
+        self.stop_claim(claim, "paused", None).await
+    }
+
+    pub async fn fail(&self, claim: &JobClaim, failure: JobFailure) -> JobResult<JobSnapshot> {
+        if failure.operation.len() > 64 || failure.detail.len() > 4096 {
+            return Err(JobError::Invalid("failure diagnostic exceeds its budget"));
+        }
+        self.stop_claim(claim, "failed", Some(failure)).await
+    }
+
+    async fn stop_claim(
+        &self,
+        claim: &JobClaim,
+        state: &str,
+        failure: Option<JobFailure>,
+    ) -> JobResult<JobSnapshot> {
+        let tx = self.begin_reference_write().await?;
+        let result = async {
+            self.guard_in_transaction(&tx, claim).await?;
+            E::update_many()
+                .col_expr(C::State, Expr::val(state))
+                .col_expr(C::ClaimToken, Expr::val(Option::<String>::None))
+                .col_expr(C::LeaseUntilMs, Expr::val(Option::<i64>::None))
+                .col_expr(
+                    C::Failure,
+                    Expr::val(failure.as_ref().map(encode).transpose()?),
+                )
+                .col_expr(C::Revision, Expr::col(C::Revision).add(1))
+                .filter(job_key(&claim.snapshot.request.key))
+                .exec(&tx)
+                .await?;
+            read_full(&tx, &claim.snapshot.request.key).await
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    pub async fn complete(&self, claim: &JobClaim) -> JobResult<JobSnapshot> {
+        use super::entities::placement::{Column as P, Entity as PE};
+        use target::Column as T;
+        let tx = self.begin_reference_write().await?;
+        let result = async {
+            self.guard_in_transaction(&tx, claim).await?;
+            let key = &claim.snapshot.request.key;
+            let current = read_full(&tx, key).await?;
+            let unfinished = Condition::any().add(T::ItemId.is_null()).add(
+                Condition::all()
+                    .add(T::Directory.eq(true))
+                    .add(T::Enumerated.eq(false)),
+            );
+            if current.root_target.is_none()
+                || target::Entity::find()
+                    .filter(target_key(key))
+                    .filter(unfinished)
+                    .one(&tx)
+                    .await?
+                    .is_some()
+                || PE::find()
+                    .filter(placement_key(key))
+                    .filter(P::EdgeId.is_null())
+                    .one(&tx)
+                    .await?
+                    .is_some()
+            {
+                return Err(JobError::Invalid("job still has unpublished work"));
+            }
+            let root = super::targets::read(
+                &tx,
+                key,
+                current.root_target.as_deref().ok_or(JobError::Schema)?,
+            )
+            .await?
+            .publication
+            .ok_or(JobError::Schema)?
+            .object;
+            let receipt = CompletedJobReceipt {
+                key: key.clone(),
+                request_digest: current.request_digest,
+                root: root.reference,
+                root_item_id: root.item_id,
+                root_object_revision: root.revision,
+                targets: current.targets,
+                placements: current.placements,
+                published_files: current.published_files,
+                published_bytes: current.published_bytes,
+            };
+            E::update_many()
+                .col_expr(C::Result, Expr::val(encode(&receipt)?))
+                .col_expr(C::State, Expr::val("completed"))
+                .col_expr(C::ClaimToken, Expr::val(Option::<String>::None))
+                .col_expr(C::LeaseUntilMs, Expr::val(Option::<i64>::None))
+                .col_expr(C::Failure, Expr::val(Option::<Vec<u8>>::None))
+                .col_expr(C::Revision, Expr::col(C::Revision).add(1))
+                .filter(job_key(key))
+                .exec(&tx)
+                .await?;
+            read_full(&tx, key).await
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    pub(super) fn backend(&self) -> DbBackend {
+        self.connection.get_database_backend()
+    }
+}
+
+pub(super) async fn begin(connection: &DatabaseConnection) -> JobResult<DatabaseTransaction> {
+    let tx = begin_metadata(connection).await?;
+    // The database-wide fence precedes quota, claim and publication-scope locks.
+    if let Err(error) = weft_storage::file_lifecycle::lock_file_lifecycle_raw(&tx).await {
+        let primary = lock_error(error);
+        // Reuse the existing typed primary + rollback cleanup path.
+        return finish(tx, Err(primary)).await;
+    }
+    Ok(tx)
+}
+
+pub(super) async fn begin_metadata(
+    connection: &DatabaseConnection,
+) -> JobResult<DatabaseTransaction> {
+    let backend = connection.get_database_backend();
+    Ok(connection
+        .begin_with_options(sea_orm::TransactionOptions {
+            isolation_level: (backend == DbBackend::Postgres)
+                .then_some(sea_orm::IsolationLevel::ReadCommitted),
+            sqlite_transaction_mode: (backend == DbBackend::Sqlite)
+                .then_some(sea_orm::SqliteTransactionMode::Immediate),
+            ..Default::default()
+        })
+        .await?)
+}
+
+pub(super) fn job_key(key: &JobKey) -> Condition {
+    Condition::all()
+        .add(C::Namespace.eq(&key.namespace))
+        .add(C::CommandId.eq(&key.command_id))
+}
+
+fn claim_row(claim: &JobClaim) -> Condition {
+    job_key(&claim.snapshot.request.key)
+        .add(C::Attempt.eq(claim.snapshot.attempt as i64))
+        .add(C::ClaimToken.eq(&claim.token))
+        .add(C::State.eq("running"))
+}
+pub(super) fn target_key(key: &JobKey) -> Condition {
+    Condition::all()
+        .add(target::Column::Namespace.eq(&key.namespace))
+        .add(target::Column::CommandId.eq(&key.command_id))
+}
+pub(super) fn placement_key(key: &JobKey) -> Condition {
+    use super::entities::placement::Column as P;
+    Condition::all()
+        .add(P::Namespace.eq(&key.namespace))
+        .add(P::CommandId.eq(&key.command_id))
+}
+
+pub(super) async fn changed(tx: &DatabaseTransaction, key: &JobKey) -> JobResult<()> {
+    E::update_many()
+        .col_expr(C::Revision, Expr::col(C::Revision).add(1))
+        .filter(job_key(key))
+        .exec(tx)
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn finish<T>(tx: DatabaseTransaction, result: JobResult<T>) -> JobResult<T> {
+    let result = match result {
+        Ok(value) => match weft_storage::notify_changed(&tx).await {
+            Ok(()) => Ok(value),
+            Err(error) => Err(error.into()),
+        },
+        Err(error) => Err(error),
+    };
+    finish_quiet(tx, result).await
+}
+
+pub(super) async fn finish_quiet<T>(tx: DatabaseTransaction, result: JobResult<T>) -> JobResult<T> {
+    match result {
+        Ok(value) => {
+            tx.commit().await?;
+            Ok(value)
+        }
+        Err(error) => Err(match tx.rollback().await {
+            Ok(()) => error,
+            Err(cleanup) => JobError::Cleanup {
+                primary: std::sync::Arc::new(error),
+                cleanup: std::sync::Arc::new(cleanup.into()),
+            },
+        }),
+    }
+}
+
+pub(super) async fn read(
+    connection: &impl ConnectionTrait,
+    key: &JobKey,
+) -> JobResult<Option<JobRecord>> {
+    read_row(connection, key)
+        .await?
+        .map(super::records::record)
+        .transpose()
+}
+
+async fn read_with_transfer(
+    connection: &impl ConnectionTrait,
+    key: &JobKey,
+) -> JobResult<(JobRecord, JobTransfer)> {
+    let row = read_row(connection, key).await?.ok_or(JobError::NotFound)?;
+    let transfer = super::records::transfer(&row)?;
+    Ok((super::records::record(row)?, transfer))
+}
+
+async fn read_row(
+    connection: &impl ConnectionTrait,
+    key: &JobKey,
+) -> JobResult<Option<job::Model>> {
+    Ok(
+        E::find_by_id((key.namespace.clone(), key.command_id.clone()))
+            .one(connection)
+            .await?,
+    )
+}
+
+pub fn validate_lease(value: u32) -> JobResult<()> {
+    if !(MIN_LEASE_MS..=MAX_LEASE_MS).contains(&value) {
+        return Err(JobError::Invalid("invalid lease duration"));
+    }
+    Ok(())
+}
+
+pub(super) fn now_ms(backend: DbBackend) -> Expr {
+    let value = if backend == DbBackend::Postgres {
+        Expr::from(Func::cust(Alias::new("date_part")).args([
+            Expr::val("epoch"),
+            Expr::from(Func::cust(Alias::new("clock_timestamp"))),
+        ]))
+        .mul(1000)
+    } else {
+        Expr::from(Func::cust(Alias::new("julianday")).arg("now"))
+            .sub(2_440_587.5_f64)
+            .mul(86_400_000)
+    };
+    value.cast_as(Alias::new("bigint"))
+}
+
+pub(super) async fn read_full(
+    connection: &impl ConnectionTrait,
+    key: &JobKey,
+) -> JobResult<JobSnapshot> {
+    read(connection, key)
+        .await?
+        .ok_or(JobError::NotFound)?
+        .into_full()
+}
+
+fn lock_error(error: weft_storage::file_lifecycle::LockError) -> JobError {
+    match error {
+        weft_storage::file_lifecycle::LockError::MetadataRowCount => JobError::Schema,
+        weft_storage::file_lifecycle::LockError::Database(error) => error.into(),
+    }
+}

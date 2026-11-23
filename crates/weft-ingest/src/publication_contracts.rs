@@ -1,9 +1,10 @@
+use crate::fixture_store;
+use crate::jobs::*;
 use std::sync::Arc;
 use weft_core::{files::FileStore, managed_files::ManagedFiles};
 use weft_storage::{
     Store,
     items::*,
-    jobs::*,
     sea_orm::{
         ConnectionTrait,
         sea_query::{Alias, Expr, ExprTrait, Query},
@@ -24,7 +25,7 @@ impl Prepared {
     async fn new(url: Option<&str>) -> Self {
         let root = tempfile::tempdir().unwrap();
         let local = format!("sqlite:{}", root.path().join("state.db").display());
-        let store = Arc::new(Store::open(url.unwrap_or(&local)).await.unwrap());
+        let store = Arc::new(fixture_store::open(url.unwrap_or(&local)).await.unwrap());
         let files = Arc::new(ManagedFiles::new(
             FileStore::open(root.path().join("cas")).unwrap(),
         ));
@@ -196,12 +197,11 @@ async fn intent_before_cas_never_publishes_ready_and_can_resume() {
     p.claim = p.take_over().await;
     p.seal().await;
     assert!(matches!(
-        p.store.publish_job_target(&old, &p.target.key).await,
+        crate::jobs::publish_job_target(&p.store, &old, &p.target.key).await,
         Err(JobError::LeaseLost)
     ));
     p.assert_unpublished().await;
-    p.store
-        .publish_job_target(&p.claim, &p.target.key)
+    crate::jobs::publish_job_target(&p.store, &p.claim, &p.target.key)
         .await
         .unwrap();
     assert_eq!(
@@ -219,14 +219,12 @@ async fn buffered_bytes_cannot_publish_after_takeover(url: Option<&str>) {
     // All bytes, a verified CAS object and an old successful stream result may
     // already be buffered. Only the SQL claim guard decides publish authority.
     assert!(matches!(
-        p.store
-            .publish_job_target(&p.claim, &target_buffered_by_old_attempt.key)
+        crate::jobs::publish_job_target(&p.store, &p.claim, &target_buffered_by_old_attempt.key)
             .await,
         Err(JobError::LeaseLost)
     ));
     p.assert_unpublished().await;
-    p.store
-        .publish_job_target(&new_claim, &p.target.key)
+    crate::jobs::publish_job_target(&p.store, &new_claim, &p.target.key)
         .await
         .unwrap();
     let result = p.jobs.complete(&new_claim).await.unwrap();
@@ -247,14 +245,12 @@ async fn cas_sealed_before_sql_and_lost_commit_reply_replay_one_mapping() {
     let request = p.claim.snapshot().request.clone();
     // Treat the first successful return as a lost acknowledgement and replay
     // the same intent, including its post-write mapping and Ready observation.
-    p.store
-        .publish_job_target(&p.claim, &p.target.key)
+    crate::jobs::publish_job_target(&p.store, &p.claim, &p.target.key)
         .await
         .unwrap();
     let first = p.jobs.target(&request.key, &p.target.key).await.unwrap();
     let first_state = p.store.item_state(&request.space).await.unwrap();
-    p.store
-        .publish_job_target(&p.claim, &p.target.key)
+    crate::jobs::publish_job_target(&p.store, &p.claim, &p.target.key)
         .await
         .unwrap();
     assert_eq!(
@@ -356,8 +352,7 @@ async fn failed_ready_postwrite_rolls_back_item_and_command_receipt() {
     p.assert_unpublished().await;
     // This must also work after a cold external transaction was rolled back;
     // no uncommitted shard or command receipt may have escaped into the cache.
-    p.store
-        .publish_job_target(&p.claim, &p.target.key)
+    crate::jobs::publish_job_target(&p.store, &p.claim, &p.target.key)
         .await
         .unwrap();
     assert_eq!(p.jobs.complete(&p.claim).await.unwrap().published_files, 1);
@@ -375,7 +370,7 @@ async fn durable_withdrawal_between_cas_and_sql_leaves_only_unreferenced_cas() {
         .into_full()
         .unwrap();
     assert!(matches!(
-        p.store.publish_job_target(&p.claim, &p.target.key).await,
+        crate::jobs::publish_job_target(&p.store, &p.claim, &p.target.key).await,
         Err(JobError::LeaseLost)
     ));
     p.assert_unpublished().await;
@@ -393,7 +388,7 @@ async fn reopened_pool_recovers_sealed_intent_and_original_item_command() {
     p.seal().await;
     let original = p.target.intent.as_ref().unwrap().clone();
     let claim = p.take_over().await;
-    let reopened = Store::open(&format!(
+    let reopened = fixture_store::open(&format!(
         "sqlite:{}",
         p.root.path().join("state.db").display()
     ))
@@ -410,8 +405,7 @@ async fn reopened_pool_recovers_sealed_intent_and_original_item_command() {
         std::fs::read(p.files.ready_path(&hash).await.unwrap()).unwrap(),
         p.bytes
     );
-    reopened
-        .publish_job_target(&claim, &target.key)
+    crate::jobs::publish_job_target(&reopened, &claim, &target.key)
         .await
         .unwrap();
     let first = jobs
@@ -420,8 +414,7 @@ async fn reopened_pool_recovers_sealed_intent_and_original_item_command() {
         .unwrap();
     // Replay from another cold SQL pool after the durable commit; result and
     // Ready remain tied to the original command mapping rather than new UUIDs.
-    p.store
-        .publish_job_target(&claim, &target.key)
+    crate::jobs::publish_job_target(&p.store, &claim, &target.key)
         .await
         .unwrap();
     assert_eq!(
@@ -442,6 +435,6 @@ async fn reopened_pool_recovers_sealed_intent_and_original_item_command() {
 #[ignore = "requires an isolated WEFT_TEST_DATABASE_URL PostgreSQL fixture"]
 async fn postgres_buffered_old_attempt_is_rejected_inside_publication_transaction() {
     let url = std::env::var("WEFT_TEST_DATABASE_URL").expect("isolated PostgreSQL fixture");
-    Store::migrate(&url).await.unwrap();
+    fixture_store::migrate(&url).await.unwrap();
     buffered_bytes_cannot_publish_after_takeover(Some(&url)).await;
 }

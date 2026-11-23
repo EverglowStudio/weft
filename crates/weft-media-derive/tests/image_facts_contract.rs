@@ -1,5 +1,7 @@
 #![cfg(unix)]
 //! Central-only real libvips/Pillow/`weft-ingest` contracts. No synthetic Ready results.
+#[path = "../../weft-ingest/tests/support/store.rs"]
+mod fixture_store;
 use std::{
     fs, os::unix::fs::PermissionsExt, path::PathBuf, process::Command, sync::Arc, time::Duration,
 };
@@ -87,7 +89,7 @@ os.execv(real,[real]+args)
             FileStore::open(&config.cas_root).unwrap(),
         ));
         let store = Arc::new(
-            Store::open(&format!("sqlite:{}", root.path().join("jobs.db").display()))
+            fixture_store::open(&format!("sqlite:{}", root.path().join("jobs.db").display()))
                 .await
                 .unwrap(),
         );
@@ -660,7 +662,7 @@ async fn out_of_bounds_tile_fails_after_source_inspection_before_ingest_submit()
     assert!(
         matches!(
             h.runtime.jobs().query(&key).await,
-            Err(weft_storage::jobs::JobError::NotFound)
+            Err(weft_ingest::jobs::JobError::NotFound)
         ),
         "invalid ROI must not create an ingest job"
     );
@@ -716,7 +718,7 @@ async fn cancel_source_inspection_retains_one_permit_and_reaps_before_completion
     ));
     assert!(matches!(
         h.runtime.jobs().query(&submitted.key).await,
-        Err(weft_storage::jobs::JobError::NotFound)
+        Err(weft_ingest::jobs::JobError::NotFound)
     ));
     h.assert_drained();
     assert_reaped(pid);

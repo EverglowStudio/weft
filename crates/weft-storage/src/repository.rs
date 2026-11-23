@@ -10,6 +10,7 @@ pub(crate) mod shuffle;
 
 // The official async and sync packages share the same ORM API; only whether execution needs await varies by target.
 #[cfg(not(target_arch = "wasm32"))]
+#[macro_export]
 macro_rules! db {
     ($call:expr) => {
         $call.await
@@ -17,6 +18,7 @@ macro_rules! db {
 }
 
 #[cfg(target_arch = "wasm32")]
+#[macro_export]
 macro_rules! db {
     ($call:expr) => {
         $call
@@ -199,14 +201,11 @@ impl Store {
         if row.schema_version != SCHEMA_VERSION {
             return Err(StoreError::Schema);
         }
-        crate::jobs::validate_schema(connection).await?;
         crate::items::validate_schema(connection)
             .await
             .map_err(|_| StoreError::Schema)?;
         crate::pairings::check_schema(connection).await?;
-        crate::routes::validate_schema(connection).await?;
         crate::relay::validate_schema(connection).await?;
-        crate::account_private::check_schema(connection).await?;
         Ok(())
     }
 
@@ -275,7 +274,6 @@ impl Store {
                 .to_owned()
         )
         .exec_without_returning(&transaction))?;
-        crate::jobs::create_schema(&transaction).await?;
         crate::items::create_schema(&transaction)
             .await
             .map_err(|error| match error {
@@ -283,9 +281,7 @@ impl Store {
                 _ => StoreError::Schema,
             })?;
         crate::pairings::create_schema(&transaction).await?;
-        crate::routes::create_schema(&transaction).await?;
         crate::relay::create_schema(&transaction).await?;
-        crate::account_private::create_schema(&transaction).await?;
         db!(transaction.commit())?;
         Ok(())
     }
@@ -297,7 +293,12 @@ impl Store {
 
     /// The persistent identity shared by platform services and domain repositories.
     pub async fn identity(&self) -> Result<String, StoreError> {
-        let row = db!(metadata::Entity::find_by_id(METADATA_ID).one(&self.connection))?
+        Self::identity_in(&self.connection).await
+    }
+
+    /// Read the platform identity on the caller's connection or transaction.
+    pub async fn identity_in(connection: &impl ConnectionTrait) -> Result<String, StoreError> {
+        let row = db!(metadata::Entity::find_by_id(METADATA_ID).one(connection))?
             .ok_or(StoreError::Schema)?;
         if row.schema_version != SCHEMA_VERSION {
             return Err(StoreError::Schema);

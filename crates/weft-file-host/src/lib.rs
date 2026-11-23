@@ -251,7 +251,6 @@ impl FileHost {
         {
             tokio::select! {
                 error = owner.item_file_worker_failure() => error.into(),
-                error = owner.route_worker_failure() => error.into(),
                 error = self.read_failure() => error,
                 error = mount::wait_failure(&self.services) => error,
                 result = logs.wait_stopped() => result.err().map(Error::from).unwrap_or(Error::Closed),
@@ -262,7 +261,6 @@ impl FileHost {
         {
             tokio::select! {
                 error = owner.item_file_worker_failure() => error.into(),
-                error = owner.route_worker_failure() => error.into(),
                 error = self.read_failure() => error,
                 result = logs.wait_stopped() => result.err().map(Error::from).unwrap_or(Error::Closed),
                 _ = stop.cancelled() => Error::Closed,
@@ -383,6 +381,18 @@ impl Services {
         } else {
             Store::open_existing(&url).await?
         }));
+        let connection = self.platform.as_ref().expect("opened Store").connection();
+        if initialize {
+            use weft_storage::sea_orm::TransactionTrait;
+            let tx = connection
+                .begin()
+                .await
+                .map_err(weft_storage::StoreError::from)?;
+            weft_ingest::JobStore::ensure_schema(&tx).await?;
+            tx.commit().await.map_err(weft_storage::StoreError::from)?;
+        } else {
+            weft_ingest::JobStore::validate_schema(connection).await?;
+        }
         let cas = cas_root.unwrap_or_else(|| layout.root.join("cas"));
         let (files, cas) = tokio::task::spawn_blocking(move || {
             weft_core::files::FileStore::open(&cas).map(|files| (files, cas))

@@ -5,9 +5,7 @@ use sea_orm::{
     sea_query::{Alias, ColumnDef, Query, Table},
 };
 use std::error::Error;
-use weft_storage::{
-    DatabaseBackend, DatabaseCategory, StoreError, items::ItemError, jobs::JobError,
-};
+use weft_storage::{DatabaseBackend, DatabaseCategory, StoreError, items::ItemError};
 
 #[tokio::test]
 async fn real_sqlite_failure_retains_original_cause_and_safe_driver_code() {
@@ -34,8 +32,7 @@ async fn real_sqlite_failure_retains_original_cause_and_safe_driver_code() {
 
     for error in [
         Box::new(StoreError::from(cause.clone())) as Box<dyn Error>,
-        Box::new(ItemError::from(cause.clone())),
-        Box::new(JobError::from(cause)),
+        Box::new(ItemError::from(cause)),
     ] {
         let safe = error
             .source()

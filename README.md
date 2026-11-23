@@ -8,7 +8,7 @@ Weft supplies the storage and runtime used by [Trove](https://github.com/Everglo
 
 | Path | Responsibility |
 | --- | --- |
-| `crates/weft-storage` | SeaORM persistence for native SQLite/PostgreSQL and browser OPFS SQLite, platform identity, graph Items and independent Loro bodies, SQL projections, receipts, jobs, pairings, and opaque relay delivery. |
+| `crates/weft-storage` | SeaORM persistence for native SQLite/PostgreSQL and browser OPFS SQLite, platform identity, graph Items and independent Loro bodies, SQL projections, receipts, pairings, and opaque relay delivery. |
 | `crates/weft-ingest` | Native durable provider ingestion: fenced jobs, bounded disk staging, verified CAS and transactional Item/Ready publication. See its [API and recovery contract](crates/weft-ingest/README.md). |
 | `crates/weft-file-host` | Native local-library owner combining strict open-existing validation, CAS, plugins, ingest completion notifications, bounded pinned reads and owned shutdown. See its [lifetime contract](crates/weft-file-host/README.md). |
 | `crates/weft-mount-catalog` | Node-local lazy graph projection, stable file/occurrence identities, staged native publication and exact callback receipts. |
@@ -23,6 +23,8 @@ Weft supplies the storage and runtime used by [Trove](https://github.com/Everglo
 | `crates/weft-media-derive` | Explicit native libvips PNG previews/tiles and FFmpeg remux/playback proxies, with immutable CAS lineage and the existing durable ingest pipeline. See its [worker contract](crates/weft-media-derive/README.md). |
 | `crates/weft-plugin-sdk` | Independent plugin protocol, provider trait, bounded Connect/UDS transport and instance-bound call leases; no product storage. |
 | `crates/weft-plugin-host` | Native plugin process supervision, bounded scheduling, attempt fencing and streamed delivery. |
+| `crates/weft-route` | Optional native route catalog, lease supervisor and local Connect service. |
+| `crates/weft-account-private` | Optional capability-scoped storage, peer replication and Connect service. |
 | `crates/weft-route-client` | Native explicit direct/proxy transports that consume route leases; no ambient proxy fallback. |
 | `crates/weft-host-logging` | Native host-owned tracing output, bounded records/queue, file rotation, runtime target filters, and observable drain/failure; storage errors expose safe diagnostic causes for final host disposition. |
 | `plugins/protocol-fixture` | Separately built executable plugin workspace and real process/UDS contract tests; no business ingest. |
@@ -85,9 +87,9 @@ The database identity lives in `weft_metadata`, independently of application tab
 
 Native `Store::open_existing` and `Owner::open_existing` validate an existing database without creating or repairing its schema. SQLite connections also disable file creation, including when the supplied URL requests `mode=rwc`. `weft-file-host` uses this path for reopen; initialization is explicit. Its ingest completion observer runs inside owned work and awaits the existing `Owner::storage_write` wakeup, so dropping a result observer cannot lose the notification or release the Owner before cleanup finishes.
 
-Offline tools borrow their own read-only SeaORM connection through `Store::check_offline(&connection) -> Result<OfflineCheck, StoreError>`. The report contains the persistent `node_id`. This checks the current root7/Item14/body2, ingest, route, pairing and relay schemas, supported SQL states, organization/shard/journal/Entry endpoints, local file facts, body journal/clock references, and ingest job/target/placement references. Published ingest Item references are checked in the namespace of each validated immutable request. It starts no connection, transaction, DDL, recovery, or CRDT rebuild. Format, reference, pending-state and pagination admission failures use the existing `StoreError::Schema`; database execution failures remain `StoreError::Database`. Normal open and validation behavior is unchanged.
+Offline tools pass their read-only SeaORM connection to `Store::check_offline`. The returned `OfflineCheck` contains the persistent `node_id`. The check validates the platform metadata, Item, body, pairing and relay schemas, SQL states, graph endpoints, local file facts and body journal references. Pending organization/body headers, unapplied receipts, downloading file facts or a relay revision awaiting a durable ACK prevent admission. The host holds the offline exclusion and keeps the database view stable through the subsequent CAS checks.
 
-Offline admission requires zero organization/body pending headers, durable and applied organization receipts, applied body receipts, no `downloading` local file facts, no running ingest jobs or retained claim/lease fields (even expired), and no relay revision awaiting its durable ACK. Pending or paused ingest jobs without claims and historical `worker_id` values are allowed. Bodies may precede organization; no Item/space foreign key is invented for them. Deleted pairing choices may remain on local file facts, and tombstoned Item/Entry records remain valid endpoints. This is a SQL reference and offline-state check, not a replay, raw journal/checkpoint proof, or application-specific consistency audit. Route process leases are not persisted here. The host must separately establish exclusive offline ownership and a stable database view, including its SQLite WAL policy; a borrowed connection alone cannot prove that another process has stopped.
+Hosts check the domains they use on the same connection. `weft_ingest::offline::check(connection, None)` validates job, target and placement rows, their published Item references and claim state. Pending or paused jobs without claims and historical worker IDs are admissible. `weft_route::offline::check` validates the catalog and attempt receipts. `weft_account_private::validate_schema` verifies the private tables without reading payloads. These APIs perform read-only SQL checks.
 
 After admission, `Store::offline_ready_files(&connection, after, limit)` returns `OfflineReadyPage { files, next }`, with `OfflineReadyFile { hash, size }` and `OfflineFileCursor { app_id, workspace_id, item_id }`. Limits are strictly `1..=128`. SQL uses the full composite key, ascending order, and at most one lookahead row; there is no OFFSET or whole-library collection. `next` is the last included key only when another row exists. All persisted Ready references, including tombstoned Items and repeated hashes, must be verified. Keep the same offline exclusion through every page and CAS check.
 
@@ -95,10 +97,10 @@ After admission, `Store::offline_ready_files(&connection, after, limit)` returns
 
 Account-private state uses the existing Store and Pair synchronization session.
 It provides bounded causal candidates, explicit conflict/delete/restore semantics,
-durable current-state delivery and per-member acknowledgements. Hosts must opt
-into `Handler::AccountPrivateOwner` with their transport authorizer; ordinary
-Library access does not grant account access. See the [transaction API](crates/weft-storage/ACCOUNT-PRIVATE.md)
-and [Core transport contract](crates/weft-core/ACCOUNT-PRIVATE.md).
+durable current-state delivery and per-member acknowledgements. Hosts attach `PrivateSyncExtension` to their Owner and register
+`PrivateService` on the composed router with their transport authorizer. A private
+resource requires its own scoped grant. See the [transaction API](crates/weft-account-private/TRANSACTIONS.md)
+and [transport contract](crates/weft-account-private/README.md).
 
 The platform root schema is 7. Older roots are rejected without migration; use
 an explicitly initialized new store. Account-private payloads remain outside

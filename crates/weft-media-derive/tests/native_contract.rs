@@ -1,4 +1,6 @@
 #![cfg(unix)]
+#[path = "../../weft-ingest/tests/support/store.rs"]
+mod fixture_store;
 mod progress;
 mod remux_dts;
 mod support;
@@ -612,7 +614,7 @@ fn ingest_child_entry() {
         .unwrap()
         .block_on(async {
             let store = std::sync::Arc::new(
-                weft_storage::Store::open(&format!("sqlite:{}", root.join("jobs.db").display()))
+                fixture_store::open(&format!("sqlite:{}", root.join("jobs.db").display()))
                     .await
                     .unwrap(),
             );
@@ -661,9 +663,10 @@ fn ingest_child_entry() {
 async fn abrupt_ingest_stop_requires_explicit_reopen() {
     use std::sync::Arc;
     use weft_core::{files::FileStore, managed_files::ManagedFiles};
+    use weft_ingest::jobs::JobStore;
     use weft_ingest::{Config, IngestRuntime, JobState};
     use weft_plugin_sdk::{CancellationToken, Server};
-    use weft_storage::{Store, items::ItemSpaceKey, jobs::JobStore};
+    use weft_storage::items::ItemSpaceKey;
     let root = tempfile::tempdir().unwrap();
     let config = WorkerConfig {
         cas_root: root.path().join("cas"),
@@ -695,7 +698,7 @@ async fn abrupt_ingest_stop_requires_explicit_reopen() {
         operation: proxy(1920),
         tools: provider.tools().video.clone().unwrap(),
     };
-    let store = Store::open(&format!("sqlite:{}", root.path().join("jobs.db").display()))
+    let store = fixture_store::open(&format!("sqlite:{}", root.path().join("jobs.db").display()))
         .await
         .unwrap();
     let submitted = request
@@ -751,7 +754,7 @@ async fn abrupt_ingest_stop_requires_explicit_reopen() {
     );
     assert_eq!(std::fs::read_dir(&config.scratch_root).unwrap().count(), 1);
     let store = Arc::new(
-        Store::open(&format!("sqlite:{}", root.path().join("jobs.db").display()))
+        fixture_store::open(&format!("sqlite:{}", root.path().join("jobs.db").display()))
             .await
             .unwrap(),
     );
