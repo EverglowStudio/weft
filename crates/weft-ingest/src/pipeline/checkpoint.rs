@@ -40,6 +40,7 @@ pub(crate) struct ProgressWrites {
     jobs: JobStore,
     opened: Instant,
     pending: Arc<Mutex<Vec<ProgressWrite>>>,
+    pressure: watch::Sender<()>,
 }
 
 impl ProgressWrites {
@@ -48,6 +49,7 @@ impl ProgressWrites {
             jobs,
             opened: Instant::now(),
             pending: Default::default(),
+            pressure: watch::channel(()).0,
         }
     }
 
@@ -138,6 +140,7 @@ enum Event {
         reply: oneshot::Sender<Result<(TargetSnapshot, bool)>>,
     },
     Flush(Option<oneshot::Sender<Result<()>>>),
+    Pressure,
 }
 
 /// One outstanding byte budget for all targets in the job.
@@ -159,7 +162,15 @@ impl Checkpoints {
         let worker_budget = budget.clone();
         let writes = writes.clone();
         let worker = tokio::spawn(async move {
-            let result = run(writes, Arc::new(claim), rx, lease_ms, renewed).await;
+            let result = run(
+                writes,
+                Arc::new(claim),
+                rx,
+                lease_ms,
+                renewed,
+                &worker_budget,
+            )
+            .await;
             worker_budget.close();
             result
         });
@@ -172,7 +183,7 @@ impl Checkpoints {
             Ok(credit) => Ok(credit),
             Err(TryAcquireError::Closed) => Err(Error::Invalid("progress flusher ended")),
             Err(TryAcquireError::NoPermits) => {
-                self.send(Event::Flush(None)).await?;
+                self.send(Event::Pressure).await?;
                 self.budget
                     .clone()
                     .acquire_many_owned(bytes)
@@ -233,14 +244,17 @@ async fn run(
     mut rx: mpsc::Receiver<Event>,
     lease_ms: u32,
     renewed: watch::Sender<Instant>,
+    budget: &Semaphore,
 ) -> Result<()> {
     let mut interval = writes.interval();
+    let mut pressure = writes.pressure.subscribe();
     let mut pending = BTreeMap::new();
     let mut credits: Option<OwnedSemaphorePermit> = None;
     loop {
         let event = tokio::select! {
             biased;
             _ = interval.tick() => Some(Event::Flush(None)),
+            _ = pressure.changed() => Some(Event::Flush(None)),
             event = rx.recv() => event,
         };
         let closed = event.is_none();
@@ -263,14 +277,25 @@ async fn run(
                         held
                     }
                 };
-                // Every completed transfer window is a durable boundary.
-                if held < MAX_LAG && !end.is_multiple_of(MAX_LAG as u64) {
+                if held < MAX_LAG {
                     continue;
                 }
-                Event::Flush(None)
+                Event::Pressure
             }
             Some(event) => event,
             None => Event::Flush(None),
+        };
+        let event = if matches!(event, Event::Pressure) {
+            if pending.is_empty() {
+                continue;
+            }
+            // A job nearing its byte limit starts the next group write. Other jobs
+            // can commit their pending bytes before reaching their own limits.
+            writes.pressure.send_replace(());
+            pressure.mark_unchanged();
+            Event::Flush(None)
+        } else {
+            event
         };
         let batch = std::mem::take(&mut pending)
             .into_iter()
@@ -296,6 +321,7 @@ async fn run(
                 )
                 .await;
                 if let Err(error) = prepared {
+                    budget.close();
                     // Preparation rolled back. Retain received progress on errors just as at a
                     // failed provider EOF, while the current attempt is still authorized.
                     let flush = flush_batch(&writes, &claim, batch, lease_ms).await;
@@ -307,12 +333,15 @@ async fn run(
             }
             Event::Flush(reply) => {
                 let result = flush_batch(&writes, &claim, batch, lease_ms).await;
+                if result.is_err() {
+                    budget.close();
+                }
                 if let Some(reply) = reply {
                     let _ = reply.send(result.clone());
                 }
                 result?;
             }
-            Event::Received { .. } => unreachable!(),
+            Event::Received { .. } | Event::Pressure => unreachable!(),
         }
         if has_progress {
             renewed.send_replace(started);
