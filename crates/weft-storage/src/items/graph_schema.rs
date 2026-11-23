@@ -28,7 +28,8 @@ const MAX_DEFINITIONS: usize = 1024;
 pub(super) struct Changes {
     pub items: BTreeSet<String>,
     pub edges: BTreeSet<String>,
-    pub endpoints: BTreeSet<String>,
+    reference_targets: BTreeSet<String>,
+    relation_endpoints: BTreeSet<String>,
     // Some(id) is a single active property definition whose only edit enabled
     // its value index. None, including repeated edits to the same registration,
     // keeps the general reconciliation path.
@@ -265,7 +266,13 @@ pub(super) async fn project_item(
     changes.items.insert(id.clone());
     let types_json = serde_json::to_string(&value.summary.types).map_err(|_| ItemError::Schema)?;
     if old.is_none_or(|v| v.types != types_json || v.alive != value.summary.alive) {
-        changes.endpoints.insert(id.clone());
+        // A missing Ref can predate its target. An Entry requires both endpoints
+        // at projection time, so a new Item has no previous incident Entries.
+        // New Entries and their relation cardinalities are already tracked.
+        changes.reference_targets.insert(id.clone());
+        if old.is_some() {
+            changes.relation_endpoints.insert(id.clone());
+        }
     }
     let raw = crdt::scalar_string(meta, crdt::SCHEMA_REGISTRATION)?;
     let old_types: Vec<String> = old
@@ -754,7 +761,6 @@ async fn property_users(
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,
     path: &str,
-    reference: Option<&str>,
     reg: &Registry,
     reject_new: bool,
     next: i64,
@@ -764,15 +770,7 @@ async fn property_users(
         loop {
             let mut q = Query::select();
             q.column((Alias::new("p"), Alias::new("owner_key")))
-                .distinct()
-                .from_as(
-                    Alias::new(if reference.is_some() {
-                        "weft_item_reference"
-                    } else {
-                        "weft_item_presence"
-                    }),
-                    Alias::new("p"),
-                );
+                .from_as(Alias::new("weft_item_presence"), Alias::new("p"));
             scope(&mut q, "p", key);
             q.and_where(col("p", "owner_kind").eq(owner_kind.as_i64()))
                 .and_where(col("p", "property_id").eq(physical_keys::name_expr(
@@ -782,9 +780,6 @@ async fn property_users(
                 .and_where(col("p", "owner_key").gt(after))
                 .order_by((Alias::new("p"), Alias::new("owner_key")), Order::Asc)
                 .limit(MAX_ITEM_PAGE as u64);
-            if let Some(reference) = reference {
-                q.and_where(col("p", "target_id").eq(physical_keys::uuid_bytes(reference)?));
-            }
             let rows = db!(tx.query_all(&q))?;
             if rows.is_empty() {
                 break;
@@ -798,16 +793,14 @@ async fn property_users(
             let mut query = owner_query(key, kind)?;
             query.and_where(col(table, "local_id").is_in(keys));
             let owners = owner_rows(db!(tx.query_all(&query))?, kind)?;
-            if reference.is_none() {
-                let mut indexes =
-                    graph_index::Batch::with_policy(tx, key, next, indexed_properties(reg)).await?;
-                for owner in &owners {
-                    indexes
-                        .project_values(owner.key, true, &owner.properties)
-                        .await?;
-                }
-                indexes.flush().await?;
+            let mut indexes =
+                graph_index::Batch::with_policy(tx, key, next, indexed_properties(reg)).await?;
+            for owner in &owners {
+                indexes
+                    .project_values(owner.key, true, &owner.properties)
+                    .await?;
             }
+            indexes.flush().await?;
             validate_page(
                 tx,
                 key,
@@ -821,6 +814,95 @@ async fn property_users(
     }
     Ok(())
 }
+
+async fn reference_users(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+    targets: &BTreeSet<String>,
+    reg: &Registry,
+    reject_new: bool,
+) -> ItemResult<()> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let targets = targets
+        .iter()
+        .map(|target| physical_keys::uuid_bytes(target))
+        .collect::<ItemResult<Vec<_>>>()?;
+    let page_size = MAX_ITEM_PAGE as usize;
+    for (name, selected) in &reg.properties {
+        if !matches!(&selected.rule, Some(Rule::Property(rule)) if rule.value_type == ItemSchemaValueType::Ref)
+        {
+            continue;
+        }
+        for targets in targets.chunks(page_size) {
+            let mut after = None;
+            loop {
+                let mut q = Query::select();
+                let order = ["target_id", "owner_kind", "owner_key"];
+                q.columns(order.map(Alias::new))
+                    .from_as(Alias::new("weft_item_reference"), Alias::new("r"));
+                scope(&mut q, "r", key);
+                q.and_where(col("r", "property_id").eq(physical_keys::name_expr(
+                    physical_keys::space_expr(key),
+                    name,
+                )))
+                .and_where(col("r", "target_id").is_in(targets.iter().cloned()))
+                .limit(MAX_ITEM_PAGE as u64);
+                // Seek in lookup-index order even when one target has many users.
+                // Both the returned page and the input parameter set stay bounded.
+                for column in order {
+                    q.order_by((Alias::new("r"), Alias::new(column)), Order::Asc);
+                }
+                if let Some(after) = after {
+                    q.and_where(Expr::tuple(order.map(|name| col("r", name))).gt(after));
+                }
+                let rows = db!(tx.query_all(&q))?;
+                let Some(last) = rows.last() else {
+                    break;
+                };
+                after = Some(Expr::tuple([
+                    Expr::val(last.try_get::<Vec<u8>>("", "target_id")?),
+                    Expr::val(last.try_get::<i64>("", "owner_kind")?),
+                    Expr::val(last.try_get::<i64>("", "owner_key")?),
+                ]));
+                let mut items = BTreeSet::new();
+                let mut edges = BTreeSet::new();
+                for row in rows {
+                    let kind: i64 = row.try_get("", "owner_kind")?;
+                    let keys = if kind == OwnerKind::Item.as_i64() {
+                        &mut items
+                    } else if kind == OwnerKind::Edge.as_i64() {
+                        &mut edges
+                    } else {
+                        return Err(ItemError::Schema);
+                    };
+                    keys.insert(row.try_get::<i64>("", "owner_key")?);
+                }
+                for (kind, keys) in [("item", items), ("edge", edges)] {
+                    if keys.is_empty() {
+                        continue;
+                    }
+                    let (table, _) = owner_table(kind)?;
+                    let mut query = owner_query(key, kind)?;
+                    query.and_where(col(table, "local_id").is_in(keys));
+                    let owners = owner_rows(db!(tx.query_all(&query))?, kind)?;
+                    validate_page(
+                        tx,
+                        key,
+                        kind,
+                        &owners,
+                        reg,
+                        IssueMode::Reconcile { reject_new },
+                    )
+                    .await?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn endpoint_relation_users(
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,
@@ -969,7 +1051,10 @@ pub(super) async fn reconcile<'a>(
     for c in changes {
         all.items.extend(c.items.iter().cloned());
         all.edges.extend(c.edges.iter().cloned());
-        all.endpoints.extend(c.endpoints.iter().cloned());
+        all.reference_targets
+            .extend(c.reference_targets.iter().cloned());
+        all.relation_endpoints
+            .extend(c.relation_endpoints.iter().cloned());
         for (definition, enable) in &c.definitions {
             all.record_definition(definition.clone(), enable.clone());
         }
@@ -1019,20 +1104,15 @@ pub(super) async fn reconcile<'a>(
             {
                 additive::project(tx, key, &name, &reg, next).await?;
             } else {
-                property_users(tx, key, &name, None, &reg, reject_new, next).await?;
+                property_users(tx, key, &name, &reg, reject_new, next).await?;
             }
         } else {
             relation_users(tx, key, Some(&name), None, None, &reg, reject_new).await?;
         }
     }
-    for id in all.endpoints {
-        for (name, selected) in &reg.properties {
-            if matches!(&selected.rule, Some(Rule::Property(rule)) if rule.value_type == ItemSchemaValueType::Ref)
-            {
-                property_users(tx, key, name, Some(&id), &reg, reject_new, next).await?;
-            }
-        }
-        if !reg.relations.is_empty() {
+    reference_users(tx, key, &all.reference_targets, &reg, reject_new).await?;
+    if !reg.relations.is_empty() {
+        for id in all.relation_endpoints {
             relation_users(tx, key, None, None, Some(&id), &reg, reject_new).await?;
             one_target_users(tx, key, &id, &reg, reject_new).await?;
         }

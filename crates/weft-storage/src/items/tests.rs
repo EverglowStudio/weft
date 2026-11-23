@@ -43,7 +43,7 @@ fn nested_property_events_mark_only_the_owning_item() {
         let entity = crdt::create_entity(&root, id).unwrap();
         let unrelated = crdt::create_entity(&root, other).unwrap();
         crdt::write_types(&unrelated, &[]).unwrap();
-        crdt::write_properties(&unrelated, &Default::default()).unwrap();
+        crdt::initialize_properties(&unrelated, &Default::default()).unwrap();
         assert!(entity.id().is_mergeable());
         assert!(unrelated.get(crdt::DELETES).is_none());
         assert!(

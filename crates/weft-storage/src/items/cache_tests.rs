@@ -30,7 +30,7 @@ fn document_budget_admits_a_smaller_prefix() {
             for (id, bytes) in [(first, 1), (second, 14000)].into_iter().take(count) {
                 let meta = crdt::create_entity(root, id)?;
                 crdt::set_item_header(&meta, ItemContentKind::Metadata, id)?;
-                crdt::write_properties(
+                crdt::initialize_properties(
                     &meta,
                     &ItemProperties::from([("text".into(), "x".repeat(bytes).into())]),
                 )?;

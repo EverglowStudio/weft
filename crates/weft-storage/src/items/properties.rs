@@ -74,11 +74,6 @@ fn prefixed(key: &str) -> String {
     full
 }
 
-fn has_properties(meta: &LoroMap) -> bool {
-    meta.keys()
-        .any(|key| key.starts_with(crdt::PROPERTY_PREFIX))
-}
-
 fn validate_json(value: &Value, depth: usize, budget: &mut Budget) -> ItemResult<()> {
     budget.depth(depth)?;
     match value {
@@ -451,38 +446,26 @@ fn list_value(list: &LoroList, index: usize, value: &ItemPropertyValue) -> ItemR
     }
 }
 
-pub(super) fn write(meta: &LoroMap, values: &ItemProperties) -> ItemResult<()> {
-    if values.is_empty() && !has_properties(meta) {
-        return Ok(());
-    }
-    let limit = write_limit(meta, MAX_ITEM_SHARD_BYTES)?;
-    let mut budget = Budget(limit);
+/// Initialize a newly allocated entity. The input is the complete property
+/// tree, so its admission limits can be checked before writing any properties.
+pub(super) fn initialize(meta: &LoroMap, values: &ItemProperties) -> ItemResult<()> {
+    let mut budget = Budget::default();
     budget.collection(values.len())?;
     for (key, value) in values {
         validate_key(key)?;
         budget.key(key)?;
         validate_json(value, 1, &mut budget)?;
     }
-    if meta.len() > MAX_ITEM_SHARD_BYTES {
-        return Err(ItemError::Capacity);
-    }
-    let mut removed = BTreeSet::new();
-    let mut keys = Budget(MAX_ITEM_SHARD_BYTES);
-    for key in meta.keys() {
-        if let Some(prop_key) = key.strip_prefix(crdt::PROPERTY_PREFIX) {
-            keys.key(prop_key)?;
-            removed.insert(key.to_string());
-        }
+    if meta
+        .keys()
+        .any(|key| key.starts_with(crdt::PROPERTY_PREFIX))
+    {
+        return Err(ItemError::Conflict);
     }
     for (key, value) in values {
-        let full = prefixed(key);
-        removed.remove(&full);
-        map_json(meta, &full, value)?;
+        map_json(meta, &prefixed(key), value)?;
     }
-    for key in removed {
-        meta.delete(&key).map_err(|_| ItemError::Crdt)?;
-    }
-    write_limit(meta, limit).map(|_| ())
+    Ok(())
 }
 
 pub(super) fn set(meta: &LoroMap, key: &str, value: Option<&Value>) -> ItemResult<()> {

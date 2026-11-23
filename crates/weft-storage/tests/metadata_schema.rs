@@ -298,36 +298,38 @@ async fn paged_raw_rebuild_contract(store: &Store, key: &ItemSpaceKey) {
 
     let remote = Store::open("sqlite::memory:").await.unwrap();
     item_support::forward(store, &remote, key).await;
-    // Removing this type is legal before the concurrent Ref properties exist.
+    // Removing these types is legal before the concurrent Ref properties exist.
     // Relation endpoints retain their person/work types and remain visible.
     mutate(
         &remote,
         key,
         "offline-remove-ref-type",
-        &[ItemMutation::RemoveType {
-            item: ItemRef::Id(last_item.clone()),
+        &[first_item, last_item].map(|id| ItemMutation::RemoveType {
+            item: ItemRef::Id(id.clone()),
             type_id: "ref-target".into(),
-        }],
+        }),
     )
     .await;
     assert!(issues(&remote, key).await.is_empty());
-    let refs = json!([first_item, last_item]);
     // A single owner's ~5 KiB Many Ref value also crosses the 128-ID endpoint
-    // fetch boundary; all other owners need only the two cross-page references.
+    // fetch boundary. Other owners each reference one of the two edited
+    // targets, so validation has to visit both target ranges.
+    let targets = [first_item, last_item];
     let mut edits = vec![set(first_item, "owner", json!(&items))];
     edits.extend(
         items
             .iter()
             .skip(1)
-            .map(|id| set(id, "owner", refs.clone())),
+            .enumerate()
+            .map(|(i, id)| set(id, "owner", json!([targets[i % targets.len()]]))),
     );
-    for id in &edges {
+    for (i, id) in edges.iter().enumerate() {
         edits.push(ItemMutation::EditEdgeProperties {
             edge_id: id.clone(),
             mutations: vec![ItemPropertyMutation::MapSet {
                 path: vec![],
                 key: "owner".into(),
-                value: ItemPropertyValue::Json(refs.clone()),
+                value: ItemPropertyValue::Json(json!([targets[i % targets.len()]])),
             }],
         });
     }
@@ -366,10 +368,10 @@ async fn paged_raw_rebuild_contract(store: &Store, key: &ItemSpaceKey) {
         store,
         key,
         "repair-ref-type",
-        &[ItemMutation::AddType {
-            item: ItemRef::Id(last_item.clone()),
+        &targets.map(|id| ItemMutation::AddType {
+            item: ItemRef::Id(id.clone()),
             type_id: "ref-target".into(),
-        }],
+        }),
     )
     .await;
     assert_paged_schema_rebuild(store, key, &query, &[]).await;

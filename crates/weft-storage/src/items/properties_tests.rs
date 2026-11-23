@@ -41,7 +41,7 @@ fn sync(a: &LoroDoc, b: &LoroDoc) {
 fn pair(value: Value) -> (LoroDoc, LoroDoc) {
     let a = doc(1);
     let b = doc(2);
-    write(&a.get_map("meta"), &properties(value)).unwrap();
+    initialize(&a.get_map("meta"), &properties(value)).unwrap();
     sync(&a, &b);
     (a, b)
 }
@@ -76,7 +76,7 @@ fn json_initialization_uses_real_containers_and_preserves_all_scalar_kinds() {
         "empty_array": [],
         "empty_object": {},
     }));
-    write(&meta, &expected).unwrap();
+    initialize(&meta, &expected).unwrap();
     assert!(matches!(
         container(&meta, &path(&["object"])),
         Container::Map(_)
@@ -391,7 +391,17 @@ fn map_assignment_recursively_replaces_visible_content_and_keeps_identity() {
         converge(&a, &b),
         properties(json!({"profile": {"nested": {"keep": 3}}}))
     );
-    write(&meta, &properties(json!({"replacement": true}))).unwrap();
+    edit(
+        &meta,
+        &[
+            ItemPropertyMutation::MapDelete {
+                path: vec![],
+                key: "profile".into(),
+            },
+            map_set(vec![], "replacement", ItemPropertyValue::Json(json!(true))),
+        ],
+    )
+    .unwrap();
     assert_eq!(converge(&a, &b), properties(json!({"replacement": true})));
 }
 
@@ -662,7 +672,7 @@ fn exact_json_byte_budget_applies_to_local_writes_and_allows_concurrent_growth()
         serde_json::to_vec(&full).unwrap().len(),
         MAX_ITEM_PROPERTIES_BYTES
     );
-    write(&meta, &full).unwrap();
+    initialize(&meta, &full).unwrap();
     assert_eq!(read(&meta).unwrap(), full);
     assert_eq!(
         set(&meta, "another", Some(&json!(null))),
@@ -688,14 +698,14 @@ fn exact_json_byte_budget_applies_to_local_writes_and_allows_concurrent_growth()
     let fresh = doc(3);
     let meta = fresh.get_map("meta");
     assert_eq!(
-        write(
+        initialize(
             &meta,
             &properties(json!({"x": "\0".repeat(MAX_ITEM_PROPERTIES_BYTES / 6)}))
         ),
         Err(ItemError::Capacity)
     );
-    assert!(!has_properties(&meta));
-    write(&meta, &properties(json!({}))).unwrap();
+    assert!(read(&meta).unwrap().is_empty());
+    initialize(&meta, &properties(json!({}))).unwrap();
     assert_eq!(
         edit(
             &meta,
@@ -722,7 +732,7 @@ fn depth_and_batch_bounds_are_checked_before_recursive_writes() {
     for _ in 1..MAX_PROPERTY_DEPTH {
         value = Value::Array(vec![value]);
     }
-    write(&meta, &properties(json!({"nested": value.clone()}))).unwrap();
+    initialize(&meta, &properties(json!({"nested": value.clone()}))).unwrap();
     assert_eq!(read(&meta).unwrap()["nested"], value);
     let too_deep = Value::Array(vec![value]);
     for value in [

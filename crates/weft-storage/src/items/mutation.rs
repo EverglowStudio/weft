@@ -384,7 +384,7 @@ impl Store {
                                         &record.types,
                                         record.properties,
                                     )?;
-                                    crdt::write_properties(&meta, record.properties)?;
+                                    crdt::initialize_properties(&meta, record.properties)?;
                                     if let Some(file) = record.file {
                                         crdt::set_file(&meta, file)?;
                                     }
@@ -640,7 +640,7 @@ impl Store {
                                                 &crdt::edge_name(&record.relation, record.name)?,
                                             )?;
                                             crdt::write_types(&meta, &record.types)?;
-                                            crdt::write_properties(&meta, record.properties)?;
+                                            crdt::initialize_properties(&meta, record.properties)?;
                                         }
                                         Ok(())
                                     }),

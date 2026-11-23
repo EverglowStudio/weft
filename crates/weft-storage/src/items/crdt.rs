@@ -577,8 +577,8 @@ pub(super) fn scalar_string(map: &LoroMap, key: &str) -> ItemResult<Option<Strin
         _ => Err(ItemError::Schema),
     }
 }
-pub(super) fn write_properties(meta: &LoroMap, values: &ItemProperties) -> ItemResult<()> {
-    super::properties::write(meta, values)
+pub(super) fn initialize_properties(meta: &LoroMap, values: &ItemProperties) -> ItemResult<()> {
+    super::properties::initialize(meta, values)
 }
 pub(super) fn read_properties(meta: &LoroMap) -> ItemResult<ItemProperties> {
     super::properties::read(meta)
