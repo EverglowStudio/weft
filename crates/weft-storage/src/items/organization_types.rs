@@ -10,6 +10,10 @@ pub const MAX_ITEM_MANIFEST_PARTS: usize = 128;
 pub const MAX_ITEM_CANDIDATE_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_ITEM_ENTRY_SHARD_RECORDS: usize = 2_048;
 pub const MAX_ITEM_SHARD_BYTES: usize = 8 * 1024 * 1024;
+// New records leave room for edits. Reuse starts below the append ceiling so a
+// compressed checkpoint cannot trigger another checkpoint after just a few inserts.
+pub(super) const MAX_ITEM_SHARD_ALLOCATION_BYTES: usize = 6 * 1024 * 1024;
+pub(super) const MAX_ITEM_SHARD_ALLOCATION_REUSE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_ITEM_ASSEMBLY_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_ITEM_MANIFEST_BYTES: usize = 1024 * 1024;
 pub const MAX_ITEM_COMMAND_BYTES: usize = 4 * 1024 * 1024;

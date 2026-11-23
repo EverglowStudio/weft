@@ -249,7 +249,15 @@ pub(crate) struct Committed {
     pub(super) projected_edges: u64,
 }
 impl Committed {
-    fn from_candidate(candidate: Candidate, cacheable: bool) -> Self {
+    fn from_candidate(candidate: Candidate, keep_doc: bool) -> Self {
+        let growing = candidate.records > candidate.initial_records || candidate.allocation_full;
+        // Match the allocator's checkpoint + tail estimate so a sealed shard
+        // cannot retain a large decoded document solely for future allocations.
+        let byte_sealed = growing && candidate.encoded_bytes >= MAX_ITEM_SHARD_ALLOCATION_REUSE_BYTES;
+        let cacheable = keep_doc
+            && candidate.records < candidate.allocation_record_limit
+            && !candidate.doc_budget_full
+            && !byte_sealed;
         Self {
             id: candidate.id,
             revision: candidate.revision,
@@ -323,7 +331,8 @@ pub(super) async fn save_candidates(
         let became_full = (candidate.records >= candidate.kind.record_limit()
             && (candidate.initial_records < candidate.kind.record_limit()
                 || candidate.checkpoint_sequence == 0))
-            || candidate.allocation_full;
+            || candidate.allocation_full
+            || candidate.doc_budget_full;
         let should_checkpoint = next_tail_batches >= policy.max_tail_batches
             || next_tail_bytes >= policy.max_tail_bytes
             || became_full
@@ -424,10 +433,7 @@ pub(super) async fn save_candidates(
             candidate.had_tail_rows = true;
         }
         if keep_committed || candidate.tail_batches > 0 {
-            let cacheable = keep_committed
-                && candidate.records < candidate.kind.record_limit()
-                && !candidate.allocation_full;
-            result.push(Committed::from_candidate(candidate, cacheable));
+            result.push(Committed::from_candidate(candidate, keep_committed));
         }
     }
     Ok(result)
@@ -695,7 +701,8 @@ impl Store {
             if doc_ids.is_empty() {
                 return Ok((0u64, Vec::new()));
             }
-            let mut published = Vec::new();
+            let mut published: Vec<Committed> = Vec::new();
+            let mut published_bytes = 0usize;
             let mut checkpointed = 0u64;
             for doc_id in doc_ids {
                 let mut loaded = Candidates::new();
@@ -742,12 +749,13 @@ impl Store {
                 candidate.had_tail_rows = false;
                 checkpointed += 1;
                 if repopulate_cache {
-                    if published.len() >= MAX_ITEM_CACHE_DOCS {
-                        published.remove(0);
+                    while published.len() >= MAX_ITEM_CACHE_DOCS
+                        || published_bytes + candidate.encoded_bytes > MAX_ITEM_CACHE_BYTES
+                    {
+                        published_bytes -= published.remove(0).encoded_bytes;
                     }
-                    let cacheable = candidate.records < candidate.kind.record_limit()
-                        && !candidate.allocation_full;
-                    published.push(Committed::from_candidate(candidate, cacheable));
+                    published_bytes += candidate.encoded_bytes;
+                    published.push(Committed::from_candidate(candidate, true));
                 }
             }
             Ok((checkpointed, published))
@@ -859,6 +867,7 @@ impl Store {
             let added = candidate
                 .append_with_estimates(&estimates[..estimates.len().min(room)], &write)?;
             if added > 0 && added == room {
+                candidate.allocation_record_limit = limit;
                 candidate.allocation_full = true;
             }
             Ok(added)
@@ -869,6 +878,9 @@ impl Store {
             c.kind == kind
                 && c.owner == peer
                 && c.records < limit
+                && !c.doc_budget_full
+                && !c.allocation_full
+                && c.snapshot_bytes < MAX_ITEM_SHARD_ALLOCATION_REUSE_BYTES
                 && suffix.as_ref().is_none_or(|s| c.id.ends_with(s))
         }) {
             let accepted = append_to(candidate)?;
@@ -877,7 +889,9 @@ impl Store {
             }
         }
         // A rejected cold candidate has no transaction changes to retain.
-        candidates.retain(|_, c| !c.allocation_full || c.doc.oplog_vv() != c.base);
+        candidates.retain(|_, c| {
+            !(c.allocation_full || c.doc_budget_full) || c.doc.oplog_vv() != c.base
+        });
         {
             use shard::Column::*;
             let mut query = shards(key)
@@ -886,7 +900,15 @@ impl Store {
                 .filter(Kind.eq(kind.name()))
                 .filter(AllocationOwner.eq(peer.to_string()))
                 .filter(Records.lt(limit as i32))
-                .order_by_asc(Expr::col(SnapshotBytes).add(Expr::col(TailBytes)));
+                .filter(SnapshotBytes.lt(MAX_ITEM_SHARD_ALLOCATION_REUSE_BYTES as i32))
+                .filter(
+                    Expr::col(SnapshotBytes)
+                        .add(Expr::col(TailBytes).mul(2))
+                        .lt(MAX_ITEM_SHARD_ALLOCATION_REUSE_BYTES as i32),
+                )
+                // Fill one eligible UUIDv7 shard across transactions. Choosing the
+                // smallest instead spreads a bulk create across many decoded docs.
+                .order_by_desc(DocId);
             if let Some(bucket) = bucket {
                 query = query.filter(AllocationBucket.eq(i32::from(bucket)));
             }

@@ -421,6 +421,9 @@ fn decode_one_shard(
             genesis_doc
         }
     };
+    doc.set_memory_budget(
+        loro::MemoryBudget::new().with_max_kv_block_cache_bytes(cache::READ_SHARD_BLOCK_CACHE_BYTES),
+    );
     doc.try_commit().map_err(crdt::loro_error)?;
     validate_shard_header(&doc, key, &input.row.doc_id, kind, allocation_owner)?;
     let root = doc.get_map(kind.name());

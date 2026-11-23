@@ -560,7 +560,7 @@ async fn mixed_end_link_prefixes_cross_byte_shards_and_replay_after_reopen() {
     );
     let ordered = assert_mixed_links(&store, &expected, &ids).await;
     let stats = store.item_cache_stats();
-    assert!(stats.peak_docs <= 8 && stats.candidate_peak_docs <= 8);
+    assert!(stats.peak_docs <= MAX_ITEM_CACHE_DOCS && stats.candidate_peak_docs <= 8);
     assert!(stats.peak_encoded_bytes <= 64 * 1024 * 1024);
     assert!(stats.candidate_peak_encoded_bytes <= 64 * 1024 * 1024);
     store.close().await.unwrap();

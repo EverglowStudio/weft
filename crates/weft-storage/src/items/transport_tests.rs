@@ -247,7 +247,7 @@ async fn allocation_counts_tombstones_and_local_edits_project_only_changed_ident
     assert!(rows.contains(&4096));
     assert_eq!(store.item_state(&key).await.unwrap().item_count, 4096);
     let stats = store.item_cache_stats();
-    assert!(stats.peak_docs <= 8);
+    assert!(stats.peak_docs <= MAX_ITEM_CACHE_DOCS);
     assert!(stats.peak_encoded_bytes <= MAX_ITEM_CACHE_BYTES);
     assert!(stats.candidate_peak_docs <= 8);
     assert!(stats.candidate_peak_encoded_bytes <= MAX_ITEM_ASSEMBLY_BYTES);

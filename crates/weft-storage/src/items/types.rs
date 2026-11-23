@@ -15,7 +15,7 @@ pub const MAX_ITEM_PROPERTIES_BYTES: usize = 16 * 1024;
 /// This is a representation bound, not a product quota or a tested filesystem capacity.
 pub const MAX_ITEM_FILE_BYTES: u64 = i64::MAX as u64;
 pub const MAX_SPACE_PEERS: usize = 1024;
-pub const MAX_ITEM_CACHE_DOCS: usize = 8;
+pub const MAX_ITEM_CACHE_DOCS: usize = 40;
 pub const MAX_ITEM_CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// Recovery discovery fails with Capacity rather than silently omitting selected scopes.
 pub const MAX_SELECTED_ITEM_SPACES: usize = 256;

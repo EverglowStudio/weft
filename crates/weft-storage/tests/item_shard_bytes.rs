@@ -141,8 +141,8 @@ async fn snapshots(store: &Store, key: &ItemSpaceKey, expected_items: usize) -> 
 
 fn assert_cache_bounds(store: &Store) {
     let stats = store.item_cache_stats();
-    assert!(stats.resident_docs <= 8);
-    assert!(stats.peak_docs <= 8);
+    assert!(stats.resident_docs <= MAX_ITEM_CACHE_DOCS);
+    assert!(stats.peak_docs <= MAX_ITEM_CACHE_DOCS);
     assert!(stats.candidate_peak_docs <= 8);
     assert!(stats.resident_encoded_bytes <= 64 * 1024 * 1024);
     assert!(stats.peak_encoded_bytes <= 64 * 1024 * 1024);

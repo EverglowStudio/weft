@@ -27,6 +27,7 @@ pub(super) struct Candidate {
     pub heads: BTreeMap<String, ItemPeerVersion>,
     pub revision: i64,
     pub initial_records: usize,
+    pub allocation_record_limit: usize,
     pub records: usize,
     pub checkpoint_sequence: i64,
     pub checkpoint_version: Vec<u8>,
@@ -37,6 +38,7 @@ pub(super) struct Candidate {
     pub had_tail_rows: bool,
     pub encoded_bytes: usize,
     pub allocation_full: bool,
+    pub doc_budget_full: bool,
     pub created_items: BTreeMap<String, String>,
     pub created_edges: BTreeMap<String, String>,
     pub changes: super::graph_schema::Changes,
@@ -62,13 +64,13 @@ impl Candidate {
         estimates: &[usize],
         write: &impl Fn(&LoroMap, usize) -> ItemResult<()>,
     ) -> ItemResult<usize> {
-        if self.allocation_full {
+        if self.allocation_full || self.doc_budget_full {
             return Ok(0);
         }
         let max_records = estimates
             .len()
             .min(self.kind.record_limit().saturating_sub(self.records));
-        let remaining_bytes = MAX_ITEM_SHARD_BYTES.saturating_sub(self.encoded_bytes);
+        let remaining_bytes = MAX_ITEM_SHARD_ALLOCATION_BYTES.saturating_sub(self.encoded_bytes);
         let mut count = 0usize;
         let mut used_bytes = 0usize;
         for &size in &estimates[..max_records] {
@@ -106,7 +108,7 @@ impl Candidate {
             self.encoded_bytes = self.encoded_bytes.saturating_add(added);
             return Ok(count);
         }
-        self.allocation_full = true;
+        self.doc_budget_full = true;
         Ok(0)
     }
 
@@ -266,6 +268,9 @@ impl ItemCache {
                 break;
             }
         }
+        if doc.memory_budget().max_kv_block_cache_bytes == Some(READ_SHARD_BLOCK_CACHE_BYTES) {
+            configure_shard(&doc, true);
+        }
         self.entries.push_back(Resident {
             key,
             id,
@@ -321,27 +326,29 @@ pub(super) fn configure_global_budget() {
         loro::set_global_memory_budget(
             GlobalMemoryBudget::new()
                 .with_max_heap_bytes(512 * 1024 * 1024)
-                .with_max_kv_block_cache_bytes(16 * 1024 * 1024),
+                // Loro blocks borrow whole snapshot buffers. A process-wide
+                // cache would keep those buffers alive after their shards drop.
+                .with_max_kv_block_cache_bytes(0),
         );
     });
 }
 
 const MAX_SHARD_DOC_MEMORY_BYTES: usize = 128 * 1024 * 1024;
+// Only the current reader owns decoded blocks; dropping its document frees the cache.
+pub(super) const READ_SHARD_BLOCK_CACHE_BYTES: usize = 4 * 1024 * 1024;
 
 /// A document can expand well beyond its compressed snapshot during replay.
 fn configure_shard(doc: &LoroDoc, writable: bool) {
     let budget = MemoryBudget::new()
         .with_max_doc_bytes(MAX_SHARD_DOC_MEMORY_BYTES)
         .with_max_import_blob_bytes(MAX_ITEM_SHARD_BYTES);
-    // During sequential writes, a cached block can retain an entire superseded
-    // SSTable through a small borrowed slice. The next transaction already owns
-    // the warm document; only keep decoded blocks for read-only replay.
+    // Writers already retain the warm document; avoid pinning superseded SSTables.
     let budget = if writable {
         budget
             .with_max_kv_block_cache_bytes(0)
             .with_watermarks(2 * 1024 * 1024, 1024 * 1024)
     } else {
-        budget
+        budget.with_max_kv_block_cache_bytes(READ_SHARD_BLOCK_CACHE_BYTES)
     };
     doc.set_memory_budget(budget);
 }
@@ -383,6 +390,7 @@ pub(super) fn fresh(
         heads: BTreeMap::new(),
         revision: 0,
         initial_records: 0,
+        allocation_record_limit: kind.record_limit(),
         records: 0,
         checkpoint_sequence: 0,
         checkpoint_version: Vec::new(),
@@ -393,6 +401,7 @@ pub(super) fn fresh(
         had_tail_rows: false,
         encoded_bytes: 0,
         allocation_full: false,
+        doc_budget_full: false,
         created_items: BTreeMap::new(),
         created_edges: BTreeMap::new(),
         changes: super::graph_schema::Changes::default(),
@@ -702,6 +711,7 @@ impl Store {
             heads: serde_json::from_slice(&row.heads).map_err(|_| ItemError::Schema)?,
             revision: row.revision,
             initial_records: row.records as usize,
+            allocation_record_limit: kind.record_limit(),
             records: row.records as usize,
             checkpoint_sequence: row.checkpoint_sequence,
             checkpoint_version: row.checkpoint_version,
@@ -712,6 +722,7 @@ impl Store {
             had_tail_rows: row.tail_batches > 0,
             encoded_bytes: estimated_bytes,
             allocation_full: false,
+            doc_budget_full: false,
             created_items: BTreeMap::new(),
             created_edges: BTreeMap::new(),
             changes: super::graph_schema::Changes::default(),

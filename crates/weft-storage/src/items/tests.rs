@@ -93,9 +93,9 @@ fn cache_eviction_obeys_document_and_encoded_byte_budgets() {
         app_id: "cache".into(),
         workspace_id: "bounded".into(),
     };
-    for n in 0..16 {
+    for n in 0..(MAX_ITEM_CACHE_DOCS + 8) {
         let doc = LoroDoc::new();
-        doc.get_map("shard").insert("n", n).unwrap();
+        doc.get_map("shard").insert("n", n as i64).unwrap();
         let bytes = doc.export(loro::ExportMode::Snapshot).unwrap();
         cache.insert(
             key.clone(),

@@ -336,7 +336,7 @@ async fn production_store_million_shards_reopen_move_and_raw_audit() {
     let audit_ms = millis(start);
     assert_eq!(rebuilt, before);
     let cache = store.item_cache_stats();
-    assert!(cache.peak_docs <= 8 && cache.candidate_peak_docs <= 8);
+    assert!(cache.peak_docs <= MAX_ITEM_CACHE_DOCS && cache.candidate_peak_docs <= 8);
     assert!(
         cache.peak_encoded_bytes <= MAX_ITEM_CACHE_BYTES
             && cache.candidate_peak_encoded_bytes <= MAX_ITEM_ASSEMBLY_BYTES

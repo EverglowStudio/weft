@@ -51,6 +51,17 @@ fn create(name: &str, payload: usize) -> ItemMutation {
     }
 }
 
+fn metadata_seed(name: String) -> ItemMutation {
+    ItemMutation::Create {
+        temp_id: name.clone(),
+        kind: ItemContentKind::Metadata,
+        types: vec![],
+        title: name,
+        properties: ItemProperties::new(),
+        file: None,
+    }
+}
+
 fn small_page() -> Vec<ItemMutation> {
     let empty = serde_json::to_vec(&ItemProperties::from([("payload".into(), "".into())]))
         .unwrap()
@@ -95,7 +106,7 @@ fn command_bounds(key: &ItemSpaceKey, command: &str, mutations: &[ItemMutation])
 
 fn cache_bounds(store: &Store) {
     let stats = store.item_cache_stats();
-    assert!(stats.resident_docs <= SHARDS && stats.peak_docs <= SHARDS);
+    assert!(stats.resident_docs <= MAX_ITEM_CACHE_DOCS && stats.peak_docs <= MAX_ITEM_CACHE_DOCS);
     assert!(stats.candidate_peak_docs <= MAX_ITEM_MANIFEST_PARTS);
     assert!(stats.resident_encoded_bytes <= 64 * 1024 * 1024);
     assert!(stats.peak_encoded_bytes <= 64 * 1024 * 1024);
@@ -309,7 +320,7 @@ async fn fixture(store: &Store, key: &ItemSpaceKey, page: &[ItemMutation]) -> Ve
         while filled < target {
             let count = (target - filled).min(1024);
             let mutations: Vec<_> = (filled..filled + count)
-                .map(|i| create(&format!("seed-{index:02}-{i:04}"), 0))
+                .map(|i| metadata_seed(format!("seed-{index:02}-{i:04}")))
                 .collect();
             let command = format!("seed-{index}-{filled}");
             command_bounds(key, &command, &mutations);
@@ -335,8 +346,8 @@ async fn fixture(store: &Store, key: &ItemSpaceKey, page: &[ItemMutation]) -> Ve
         }
         pad(store, key, &anchor, index).await;
         let before = shards(store.connection(), key).await;
-        // Probe every payload-size class with the real public append path. Each
-        // old shard must accept a small create before the regression is exercised.
+        // Each size class must allocate away from this byte-sealed shard,
+        // including when the transaction already loaded it for an edit.
         for sample in [0, 1, PAGE - 1] {
             let tx = begin(store).await;
             let made = store
@@ -350,10 +361,8 @@ async fn fixture(store: &Store, key: &ItemSpaceKey, page: &[ItemMutation]) -> Ve
                 .await
                 .unwrap();
             assert_eq!(made.created_items.len(), 1);
-            assert_eq!(
-                item_doc(&tx, key, made.created_items.values().next().unwrap()).await,
-                anchor.doc
-            );
+            let allocated = item_doc(&tx, key, made.created_items.values().next().unwrap()).await;
+            assert!(!before.contains_key(&allocated));
             tx.rollback().await.unwrap();
         }
         assert_eq!(shards(store.connection(), key).await, before);
@@ -596,8 +605,8 @@ async fn cold_fragmented_shards_admit_a_complete_small_page_and_preserve_atomici
     assert_rollback(&store, &key, &anchors, &before, None).await;
 
     // The regression command contains ONLY 128 consecutive small Creates. Its
-    // eight eligible cold shards have just 36 record slots in total. Loading an
-    // eighth cold shard can exhaust the operation budget before allocating fresh.
+    // eight byte-sealed shards have just 36 physical record slots in total.
+    // The new records all go to a fresh shard.
     let tx = begin(&store).await;
     let prepared = store
         .item_mutate_in_transaction(&tx, &key, COMMAND, None, &page)
@@ -751,9 +760,9 @@ async fn cold_fragmented_shards_admit_a_complete_small_page_and_preserve_atomici
             .collect::<BTreeSet<_>>(),
         changed
     );
-    assert!(
-        store.item_cache_stats().imports > 0,
-        "the cold allocation must actually restore shard history"
+    assert_eq!(
+        store.item_cache_stats().imports, 0,
+        "new allocations must skip byte-sealed history"
     );
     cache_bounds(&store);
     store.item_checkpoint(&key).await.unwrap();
