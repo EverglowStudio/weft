@@ -395,6 +395,29 @@ async fn probe_admission_guard_survives_all_observers_until_owned_startup_reap()
 
 #[test]
 fn overlapping_media_checks_cancel_and_reap_both_tools_on_any_failure() {
+    // A fork in another test thread can temporarily inherit our locked descriptors.
+    // Open the CAS and scratch locks in a process that spawns only the two tools.
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "process::use_tests::overlap_child_entry",
+            "--ignored",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "isolated overlap contract exited {}\n{}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+#[ignore = "helper subprocess only: isolated CAS and scratch descriptor checks"]
+fn overlap_child_entry() {
     enum Check {
         Video,
         PublishedImage,
