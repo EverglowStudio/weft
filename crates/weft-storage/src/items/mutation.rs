@@ -188,7 +188,19 @@ impl Store {
         if !crdt::valid_id(command_id) || mutations.is_empty() {
             return Err(ItemError::InvalidMutation);
         }
-        if mutations.len() > MAX_ITEM_MUTATIONS {
+        let (atomic_keys, records) = match mutations.split_first() {
+            Some((ItemMutation::InitialAtomicProperties { keys }, records)) => {
+                if records.is_empty()
+                    || keys.is_empty()
+                    || keys.iter().any(|key| !crdt::valid_id(key))
+                {
+                    return Err(ItemError::InvalidMutation);
+                }
+                (Some(keys), records)
+            }
+            _ => (None, mutations),
+        };
+        if records.len() > MAX_ITEM_MUTATIONS {
             return Err(ItemError::Capacity);
         }
         let expected = expected_version.map(crdt::encode_version).transpose()?;
@@ -197,6 +209,7 @@ impl Store {
             MAX_ITEM_COMMAND_BYTES,
             "weft.items.command.v2",
         )?;
+        let mutations = records;
         let mut row = persistence::lock_space(tx, key).await?;
         if let Some(old) = db!(persistence::operations(key)
             .filter(operation::Column::CommandId.eq(command_id))
@@ -309,6 +322,9 @@ impl Store {
                 append.clear();
             }
             match mutation {
+                ItemMutation::InitialAtomicProperties { .. } => {
+                    return Err(ItemError::InvalidMutation);
+                }
                 ItemMutation::Create { .. } => {
                     let mut names = BTreeSet::new();
                     let mut records = Vec::new();
@@ -380,9 +396,10 @@ impl Store {
                                                 .map_err(crdt::loro_error)?;
                                         }
                                         record.properties_valid.as_ref().map_err(Clone::clone)?;
-                                        crdt::initialize_validated_properties(
+                                        super::properties::initialize_validated(
                                             &meta,
                                             record.properties,
+                                            atomic_keys,
                                         )?;
                                         if let Some(file) = record.file {
                                             crdt::set_file(&meta, file)?;
@@ -644,9 +661,10 @@ impl Store {
                                                 .properties_valid
                                                 .as_ref()
                                                 .map_err(Clone::clone)?;
-                                            crdt::initialize_validated_properties(
+                                            super::properties::initialize_validated(
                                                 &meta,
                                                 record.properties,
+                                                atomic_keys,
                                             )?;
                                         }
                                         Ok(())

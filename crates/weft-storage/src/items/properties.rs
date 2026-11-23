@@ -483,9 +483,19 @@ pub(super) fn validate_map(values: &ItemProperties) -> ItemResult<()> {
     Ok(())
 }
 
-pub(super) fn initialize_validated(meta: &LoroMap, values: &ItemProperties) -> ItemResult<()> {
+pub(super) fn initialize_validated(
+    meta: &LoroMap,
+    values: &ItemProperties,
+    atomic_keys: Option<&BTreeSet<String>>,
+) -> ItemResult<()> {
     for (key, value) in values {
-        initialize_map_value(meta, &prefixed(key), value)?;
+        let property = prefixed(key);
+        if atomic_keys.is_some_and(|keys| keys.contains(key)) {
+            meta.insert(&property, atomic(value)?)
+                .map_err(crdt::loro_error)?;
+        } else {
+            initialize_map_value(meta, &property, value)?;
+        }
     }
     Ok(())
 }
@@ -493,7 +503,7 @@ pub(super) fn initialize_validated(meta: &LoroMap, values: &ItemProperties) -> I
 #[cfg(test)]
 pub(super) fn initialize(meta: &LoroMap, values: &ItemProperties) -> ItemResult<()> {
     validate_map(values)?;
-    initialize_validated(meta, values)
+    initialize_validated(meta, values, None)
 }
 
 pub(super) fn set(meta: &LoroMap, key: &str, value: Option<&Value>) -> ItemResult<()> {

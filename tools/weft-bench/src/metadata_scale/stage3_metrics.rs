@@ -257,6 +257,7 @@ async fn measure_f_page(
     let local_collector = timing::Collector::default();
     let local_started = Instant::now();
     let mut local_batch_ms = Vec::with_capacity(4);
+    let mut local_endpoint_reads = Vec::with_capacity(4);
     async {
         for (cmd_id, mutations) in &batches {
             let batch_started = Instant::now();
@@ -268,6 +269,7 @@ async fn measure_f_page(
                 "f-page local batch failed to apply",
             )?;
             local_batch_ms.push(millis(batch_started));
+            local_endpoint_reads.push(local_collector.endpoint_reads());
         }
         Ok::<_, Box<dyn std::error::Error>>(())
     }
@@ -312,6 +314,7 @@ async fn measure_f_page(
     )?;
     let replica_before_stats = sqlite_stats_reset(&replica).await?;
     let sync_collector = timing::Collector::default();
+    let mut sync_endpoint_reads = Vec::with_capacity(4);
     let sync_started = Instant::now();
     async {
         for (manifest, chunks) in &wire_chunks {
@@ -330,6 +333,7 @@ async fn measure_f_page(
                 final_receipt.applied && final_receipt.durable,
                 "f-page replica batch stayed pending",
             )?;
+            sync_endpoint_reads.push(sync_collector.endpoint_reads());
         }
         Ok::<_, Box<dyn std::error::Error>>(())
     }
@@ -353,6 +357,7 @@ async fn measure_f_page(
         "local_apply": {
             "wall_ms": local_wall_ms,
             "batch_ms": local_batch_ms,
+            "endpoint_selects_cumulative_by_batch": local_endpoint_reads,
             "sqlite_cache_write_pages": local_stats.cache_write_pages,
             "sqlite_cache_spill_pages": local_stats.cache_spill_pages,
             "sqlite_total_changes": local_stats.total_changes - before_stats.total_changes,
@@ -360,6 +365,7 @@ async fn measure_f_page(
         },
         "sync_receive": {
             "wall_ms": sync_wall_ms,
+            "endpoint_selects_cumulative_by_batch": sync_endpoint_reads,
             "sqlite_cache_write_pages": sync_stats.cache_write_pages,
             "sqlite_cache_spill_pages": sync_stats.cache_spill_pages,
             "sqlite_total_changes": sync_stats.total_changes - replica_before_stats.total_changes,

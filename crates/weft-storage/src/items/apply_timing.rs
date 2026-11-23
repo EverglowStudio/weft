@@ -27,7 +27,11 @@
 //! | `index_delete` | One type/property owner DELETE |
 //! | `index_type_insert` | One bounded, possibly multi-owner type INSERT statement, including final flushes outside owner timers |
 //! | `index_property_insert` | One bounded, possibly multi-owner property INSERT statement, including final flushes outside owner timers |
-//! | `shard_append_trial` | One attempted prefix, including fork, write, commit, trial snapshot and admission |
+//! | `shard_append_trial` | One attempted prefix, including the write callback and Loro commit |
+//! | `shard_append_write` | Write callback for one attempted append prefix |
+//! | `shard_append_commit` | Loro `try_commit` for one attempted append prefix, including budget rejection |
+//! | `projection_items` / `projection_edges` | One batched projection for the corresponding owner kind, including indexes |
+//! | `projection_properties_json` | Serialize and bound the canonical properties for a projected owner |
 //! | `shard_trial_snapshot_encode` | The trial snapshot export inside `shard_append_trial` |
 //! | `shard_snapshot_encode` | Final `Candidate::snapshot` export and size check |
 //! | `shard_snapshot_persist` | One shard upsert; excludes snapshot encoding, hashing and outer COMMIT |
@@ -54,7 +58,7 @@
 pub const TARGET: &str = "weft.items.apply_timing";
 
 /// The complete, fixed set of phase labels. Counts are invocations, not rows.
-pub const PHASES: [&str; 20] = [
+pub const PHASES: [&str; 25] = [
     "apply",
     "apply_in_transaction",
     "endpoint_read",
@@ -75,6 +79,11 @@ pub const PHASES: [&str; 20] = [
     "transaction_rollback",
     "projection",
     "order_append",
+    "shard_append_write",
+    "shard_append_commit",
+    "projection_items",
+    "projection_edges",
+    "projection_properties_json",
 ];
 
 pub(super) enum Phase {
@@ -99,6 +108,11 @@ pub(super) enum Phase {
     TransactionRollback,
     Projection,
     OrderAppend,
+    ShardAppendWrite,
+    ShardAppendCommit,
+    ProjectionItems,
+    ProjectionEdges,
+    ProjectionPropertiesJson,
 }
 
 pub(super) struct Timer(Option<Active>);

@@ -621,12 +621,6 @@ pub(super) fn initialize_properties(meta: &LoroMap, values: &ItemProperties) -> 
 pub(super) fn validate_properties(values: &ItemProperties) -> ItemResult<()> {
     super::properties::validate_map(values)
 }
-pub(super) fn initialize_validated_properties(
-    meta: &LoroMap,
-    values: &ItemProperties,
-) -> ItemResult<()> {
-    super::properties::initialize_validated(meta, values)
-}
 pub(super) fn read_properties(meta: &LoroMap) -> ItemResult<ItemProperties> {
     super::properties::read(meta)
 }

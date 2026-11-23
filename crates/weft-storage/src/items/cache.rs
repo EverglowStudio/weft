@@ -1,6 +1,6 @@
 //! Only committed shard documents enter this bounded cache. Every hit checks SQL revision, checkpoint, and tail state.
 use super::{
-    apply_timing::{Phase, Timer},
+    apply_timing::{Phase, Timer, timed},
     crdt,
     entities::{shard, shard_checkpoint},
     *,
@@ -94,8 +94,8 @@ impl Candidate {
         self.ensure_committed()?;
         while count > 0 {
             let _timer = Timer::start(Phase::ShardAppendTrial);
-            write(&self.root(), count)?;
-            if let Err(error) = self.doc.try_commit() {
+            timed!(ShardAppendWrite, write(&self.root(), count))?;
+            if let Err(error) = timed!(ShardAppendCommit, self.doc.try_commit()) {
                 if error
                     .memory_limit_info()
                     .is_some_and(|limit| limit.kind == MemoryLimitKind::DocBudget)

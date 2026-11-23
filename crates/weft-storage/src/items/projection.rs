@@ -985,6 +985,7 @@ async fn project_items_batch(
     next: i64,
     ctx: &mut ProjectionContext,
 ) -> ItemResult<()> {
+    let _timer = Timer::start(Phase::ProjectionItems);
     let space_id = ctx.ensure_space(tx, key).await?;
     let indexed = ctx.indexed_properties(tx, key).await?;
     let dict_cache = std::mem::take(&mut ctx.dict_cache);
@@ -1068,7 +1069,10 @@ async fn project_items_batch(
             if def_changed {
                 ctx.invalidate_registry();
             }
-            let properties_json = crdt::properties_json(&value.properties, MAX_ITEM_SHARD_BYTES)?;
+            let properties_json = timed!(
+                ProjectionPropertiesJson,
+                crdt::properties_json(&value.properties, MAX_ITEM_SHARD_BYTES)
+            )?;
             let file = value.summary.file.as_ref();
             let size = (properties_json.len()
                 + types_json.len()
@@ -1192,6 +1196,7 @@ async fn project_entries_batch(
     next: i64,
     ctx: &mut ProjectionContext,
 ) -> ItemResult<()> {
+    let _timer = Timer::start(Phase::ProjectionEdges);
     let space_id = ctx.ensure_space(tx, key).await?;
     let indexed = ctx.indexed_properties(tx, key).await?;
     let dict_cache = std::mem::take(&mut ctx.dict_cache);
@@ -1263,7 +1268,10 @@ async fn project_entries_batch(
                 alive,
             } = value;
             let created_by = created_by.to_string();
-            let properties_json = crdt::properties_json(&property_values, MAX_ITEM_SHARD_BYTES)?;
+            let properties_json = timed!(
+                ProjectionPropertiesJson,
+                crdt::properties_json(&property_values, MAX_ITEM_SHARD_BYTES)
+            )?;
             let relation_id = indexes.name_id(&relation).await?;
             let child_id_bytes = *child_uuid.as_bytes();
             let parent_uuid = crdt::node_id(&placement.parent_id)?;
@@ -1490,7 +1498,10 @@ async fn project_inner(
                     false,
                 )
                 .await?;
-                let properties = crdt::properties_json(&value.properties, MAX_ITEM_SHARD_BYTES)?;
+                let properties = timed!(
+                    ProjectionPropertiesJson,
+                    crdt::properties_json(&value.properties, MAX_ITEM_SHARD_BYTES)
+                )?;
                 let file = value.summary.file.as_ref();
                 if old.is_some() {
                     retained_inputs::capture(
@@ -1614,7 +1625,10 @@ async fn project_inner(
                     return Err(ItemError::InvalidBatch);
                 }
                 let property_values = crdt::read_properties(&meta)?;
-                let properties = crdt::properties_json(&property_values, MAX_ITEM_SHARD_BYTES)?;
+                let properties = timed!(
+                    ProjectionPropertiesJson,
+                    crdt::properties_json(&property_values, MAX_ITEM_SHARD_BYTES)
+                )?;
                 let relation_id = indexes.name_id(&relation).await?;
                 let edge_id = physical_keys::uuid_bytes(&public_id)?;
                 let child_id_bytes = physical_keys::uuid_bytes(&child_id)?;

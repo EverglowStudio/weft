@@ -152,6 +152,11 @@ pub enum ItemOrderTarget {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ItemMutation {
+    /// A leading command option. Create and Link initialize the named top-level
+    /// properties as atomic registers. Other properties keep their editable trees.
+    InitialAtomicProperties {
+        keys: std::collections::BTreeSet<String>,
+    },
     Create {
         temp_id: String,
         kind: ItemContentKind,

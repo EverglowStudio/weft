@@ -869,3 +869,86 @@ async fn sqlite_failed_edge_edit_rolls_back_earlier_item_projection_and_raw_hist
     left.close().await.unwrap();
     right.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn explicit_initial_registers_preserve_editable_neighbors_and_command_identity() {
+    let directory = tempfile::tempdir().unwrap();
+    let left = Store::open(&sqlite_url(directory.path(), "source.db"))
+        .await
+        .unwrap();
+    let right = Store::open(&sqlite_url(directory.path(), "replica.db"))
+        .await
+        .unwrap();
+    let key = ItemSpaceKey {
+        app_id: "properties".into(),
+        workspace_id: "registers".into(),
+    };
+    let value = json!({"snapshot": {"value": [u64::MAX]}, "editable": {"value": 1}});
+    let records = [
+        ItemMutation::InitialAtomicProperties {
+            keys: ["snapshot".to_owned()].into(),
+        },
+        create("source", &[], value.clone()),
+        create("target", &[], json!({})),
+        link("edge", PRIMARY_RELATION, &[], value.clone()),
+    ];
+    let created = mutate(&left, &key, "seed", &records).await;
+    assert!(
+        left.item_mutate(&key, "seed", None, &records)
+            .await
+            .unwrap()
+            .receipt
+            .duplicate
+    );
+    assert!(matches!(
+        left.item_mutate(&key, "seed", None, &records[1..]).await,
+        Err(ItemError::Conflict)
+    ));
+    item_support::forward(&left, &right, &key).await;
+    let item_id = &created.created_items["source"];
+    let edge_id = &created.created_edges["edge"];
+    let edit = |name: &str| set(&[name], "value", ItemPropertyValue::Json(json!(2)));
+    for store in [&left, &right] {
+        let item = store.item_get(&key, item_id).await.unwrap().unwrap();
+        assert_eq!(item.properties, properties(value.clone()));
+        for mutation in [
+            ItemMutation::EditProperties {
+                item: ItemRef::Id(item_id.clone()),
+                mutations: vec![edit("snapshot")],
+            },
+            ItemMutation::EditEdgeProperties {
+                edge_id: edge_id.clone(),
+                mutations: vec![edit("snapshot")],
+            },
+        ] {
+            assert!(matches!(
+                store
+                    .item_mutate(&key, "edit-register-child", None, &[mutation])
+                    .await,
+                Err(ItemError::InvalidMutation)
+            ));
+        }
+    }
+    mutate(
+        &right,
+        &key,
+        "nested-edit",
+        &[
+            ItemMutation::EditProperties {
+                item: ItemRef::Id(item_id.clone()),
+                mutations: vec![edit("editable")],
+            },
+            ItemMutation::EditEdgeProperties {
+                edge_id: edge_id.clone(),
+                mutations: vec![edit("editable")],
+            },
+        ],
+    )
+    .await;
+    item_support::forward(&right, &left, &key).await;
+    let item = left.item_get(&key, item_id).await.unwrap().unwrap();
+    assert_eq!(item.properties["snapshot"], value["snapshot"]);
+    assert_eq!(item.properties["editable"], json!({"value":2}));
+    left.close().await.unwrap();
+    right.close().await.unwrap();
+}
