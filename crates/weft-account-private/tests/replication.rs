@@ -891,6 +891,11 @@ async fn pair_close_cancels_network_wait_without_fabricating_a_durable_ack() {
         view(&remote.owner, &key).await.ready_payload(),
         Some(br#"{"cookie":"owned-close"}"#.as_slice())
     );
+    assert_eq!(
+        Arc::strong_count(&local),
+        1,
+        "a private request waiting on the peer must release its owner"
+    );
     tokio::time::timeout(WAIT, local.close())
         .await
         .unwrap()

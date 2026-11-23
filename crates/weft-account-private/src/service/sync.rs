@@ -1,5 +1,5 @@
 //! One bounded private step inside the existing organization round.
-use super::*;
+use super::{transaction::private_transaction, *};
 use weft_core::{
     ErrorCode,
     client::Client,
@@ -45,20 +45,23 @@ impl SyncRoundParticipant for PrivateSync {
         &'a mut self,
         remote: &'a Client,
     ) -> futures::future::BoxFuture<'a, Result<bool, ConnectError>> {
-        Box::pin(async move {
-            let Some(owner) = self.owner.upgrade() else {
-                return Ok(false);
-            };
-            self.sync(&owner, remote).await
-        })
+        Box::pin(self.sync(remote))
     }
 }
 impl PrivateSync {
+    // A local transaction may retain the owner. Remote I/O must allow the final
+    // external owner to drop and cancel the peer session immediately.
+    fn live_owner(&self) -> Result<Arc<Owner>, ConnectError> {
+        self.owner
+            .upgrade()
+            .ok_or_else(|| ConnectError::failed_precondition("owner is closed"))
+    }
+
     /// Lists at most one page and transfers at most one binding per round. The
     /// binding cursor contains no payload; checkpoints/outbox/denial are SQL.
-    async fn sync(&mut self, owner: &Owner, remote: &Client) -> Result<bool, ConnectError> {
+    async fn sync(&mut self, remote: &Client) -> Result<bool, ConnectError> {
         let after = self.after_binding.clone();
-        let bindings = super::transaction::private_transaction(owner, move |tx| {
+        let bindings = private_transaction(self.live_owner()?.as_ref(), move |tx| {
             Box::pin(async move {
                 Ok((
                     private_pair_list_in(tx, after.as_deref(), MAX_PAGE_ENTRIES).await?,
@@ -81,7 +84,7 @@ impl PrivateSync {
                 self.after_binding = None;
             }
             let remaining = !end || index + 1 < count;
-            let result = self.transfer(owner, remote, &binding).await;
+            let result = self.transfer(remote, &binding).await;
             return match result {
                 Err(failure)
                     if matches!(
@@ -93,7 +96,7 @@ impl PrivateSync {
                 {
                     // A local revision replacement may have retired this binding
                     // already. Never let that race reconnect ordinary Library work.
-                    let result = super::transaction::private_transaction(owner, move |tx| {
+                    let result = private_transaction(self.live_owner()?.as_ref(), move |tx| {
                         Box::pin(async move {
                             private_pair_denied_in(tx, &binding).await?;
                             Ok(((), true))
@@ -117,12 +120,11 @@ impl PrivateSync {
 
     async fn transfer(
         &mut self,
-        owner: &Owner,
         remote: &Client,
         binding: &PrivatePairBinding,
     ) -> Result<bool, ConnectError> {
         let pinned = binding.clone();
-        let checkpoint = match super::transaction::private_transaction(owner, move |tx| {
+        let checkpoint = match private_transaction(self.live_owner()?.as_ref(), move |tx| {
             Box::pin(async move { Ok((private_pair_checkpoint_in(tx, &pinned).await?, false)) })
         })
         .await
@@ -156,7 +158,7 @@ impl PrivateSync {
         let page = private.page(checkpoint, MAX_PAGE_ENTRIES).await?;
         let mut progress = page.has_more;
         let pinned = binding.clone();
-        let receipt = super::transaction::private_transaction(owner, move |tx| {
+        let receipt = private_transaction(self.live_owner()?.as_ref(), move |tx| {
             Box::pin(async move {
                 let receipt = private_pull_in(tx, &pinned, &page).await?;
                 let changed = receipt.changed;
@@ -171,7 +173,7 @@ impl PrivateSync {
             private.acknowledge(receipt.acknowledgements).await?;
         }
         let pinned = binding.clone();
-        let page = match super::transaction::private_transaction(owner, move |tx| {
+        let page = match private_transaction(self.live_owner()?.as_ref(), move |tx| {
             Box::pin(async move {
                 Ok((
                     private_push_page_in(tx, &pinned, None, MAX_PAGE_ENTRIES).await?,
@@ -194,7 +196,7 @@ impl PrivateSync {
             progress = true;
             let receipt = private.receive(page).await?;
             let pinned = binding.clone();
-            super::transaction::private_transaction(owner, move |tx| {
+            private_transaction(self.live_owner()?.as_ref(), move |tx| {
                 Box::pin(async move {
                     private_push_ack_in(tx, &pinned, &receipt).await?;
                     Ok(((), true))
