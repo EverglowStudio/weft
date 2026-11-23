@@ -6,12 +6,13 @@ use std::{
     io::{Read, Write},
     os::{
         fd::{AsFd, AsRawFd},
+        unix::fs::MetadataExt,
         unix::process::CommandExt,
     },
     path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Stdio},
     sync::{
-        Arc,
+        Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -19,6 +20,93 @@ use std::{
 
 pub(crate) const CAPTURE_BYTES: usize = 8 * 1024 * 1024;
 const STDERR_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStat {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl FileStat {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct VerifiedFamily {
+    identity: ToolIdentity,
+    files: [(&'static str, FileStat); 2],
+}
+
+impl VerifiedFamily {
+    fn matches(&self, paths: &ToolPaths, expected: &ToolIdentity) -> bool {
+        if &self.identity != expected {
+            return false;
+        }
+        self.files.iter().all(|(name, expected_stat)| {
+            paths
+                .path(name)
+                .ok()
+                .and_then(|path| std::fs::metadata(path).ok())
+                .is_some_and(|meta| FileStat::from_metadata(&meta) == *expected_stat)
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct VerifiedTools {
+    pub identities: ToolIdentities,
+    video: Option<VerifiedFamily>,
+    image: Option<VerifiedFamily>,
+}
+
+impl VerifiedTools {
+    /// A prior hash can be reused for an unchanged executable. Linked libraries
+    /// and wrapper sidecars can change its full version output independently.
+    pub fn check_cached(
+        &self,
+        paths: &ToolPaths,
+        expected: &ToolIdentity,
+        stop: &Stop,
+    ) -> Result<bool> {
+        let (family, first, second) = match expected {
+            ToolIdentity::Ffmpeg { ffmpeg, ffprobe } => (self.video.as_ref(), ffmpeg, ffprobe),
+            ToolIdentity::Vips { vips, vipsheader } => (self.image.as_ref(), vips, vipsheader),
+        };
+        let Some(family) = family.filter(|family| family.matches(paths, expected)) else {
+            return Ok(false);
+        };
+        let check = |name, fingerprint: &ToolFingerprint, stop: &Stop| {
+            let output = version_output(paths, name, stop)?;
+            if blake3::hash(&output).to_hex().as_str() != fingerprint.version_output_blake3 {
+                return Err(Error::Changed);
+            }
+            Ok(())
+        };
+        stop.parallel(
+            |stop| check(family.files[0].0, first, stop),
+            |stop| check(family.files[1].0, second, stop),
+        )?;
+        if !family.matches(paths, expected) {
+            return Err(Error::Changed);
+        }
+        Ok(true)
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,39 +143,80 @@ pub fn inspect_tools(paths: &ToolPaths) -> Result<ToolIdentities> {
 }
 
 pub(crate) fn inspect_tools_using(paths: &ToolPaths, stop: &Stop) -> Result<ToolIdentities> {
-    let video = if paths.ffmpeg.is_some() || paths.ffprobe.is_some() {
-        Some(ToolIdentity::Ffmpeg {
-            ffmpeg: fingerprint(paths, "ffmpeg", stop)?,
-            ffprobe: fingerprint(paths, "ffprobe", stop)?,
-        })
-    } else {
-        None
-    };
-    let image = if paths.vips.is_some() || paths.vipsheader.is_some() {
-        Some(ToolIdentity::Vips {
-            vips: fingerprint(paths, "vips", stop)?,
-            vipsheader: fingerprint(paths, "vipsheader", stop)?,
-        })
-    } else {
-        None
-    };
-    if video.is_none() && image.is_none() {
-        return Err(Error::Invalid("configure at least one tool family"));
-    }
-    Ok(ToolIdentities { video, image })
+    Ok(inspect_tools_verified(paths, stop)?.identities)
 }
 
-fn fingerprint(paths: &ToolPaths, name: &'static str, stop: &Stop) -> Result<ToolFingerprint> {
-    let path = paths.path(name)?;
-    let before = file_hash(path, 512 * 1024 * 1024, stop)?;
-    let flag = if name.starts_with("vips") {
-        "--version"
-    } else {
-        "-version"
+pub(crate) fn inspect_tools_verified(paths: &ToolPaths, stop: &Stop) -> Result<VerifiedTools> {
+    stop.check()?;
+    let has_video = paths.ffmpeg.is_some() || paths.ffprobe.is_some();
+    let has_image = paths.vips.is_some() || paths.vipsheader.is_some();
+    if !has_video && !has_image {
+        return Err(Error::Invalid("configure at least one tool family"));
+    }
+    let (video, image) = match (has_video, has_image) {
+        (true, true) => {
+            let (video, image) = stop.parallel(
+                |stop| fingerprint_video(paths, stop),
+                |stop| fingerprint_image(paths, stop),
+            )?;
+            (Some(video), Some(image))
+        }
+        (true, false) => (Some(fingerprint_video(paths, stop)?), None),
+        (false, true) => (None, Some(fingerprint_image(paths, stop)?)),
+        (false, false) => unreachable!(),
     };
-    let output = run(paths, name, &[flag.into()], None, stop, CAPTURE_BYTES)?;
-    let after = file_hash(path, 512 * 1024 * 1024, stop)?;
-    if before != after {
+    Ok(VerifiedTools {
+        identities: ToolIdentities {
+            video: video.as_ref().map(|family| family.identity.clone()),
+            image: image.as_ref().map(|family| family.identity.clone()),
+        },
+        video,
+        image,
+    })
+}
+
+fn fingerprint_video(paths: &ToolPaths, stop: &Stop) -> Result<VerifiedFamily> {
+    let ((ffmpeg, ffmpeg_stat), (ffprobe, ffprobe_stat)) =
+        fingerprint_pair(paths, "ffmpeg", "ffprobe", stop)?;
+    Ok(VerifiedFamily {
+        identity: ToolIdentity::Ffmpeg { ffmpeg, ffprobe },
+        files: [("ffmpeg", ffmpeg_stat), ("ffprobe", ffprobe_stat)],
+    })
+}
+
+fn fingerprint_image(paths: &ToolPaths, stop: &Stop) -> Result<VerifiedFamily> {
+    let ((vips, vips_stat), (vipsheader, vipsheader_stat)) =
+        fingerprint_pair(paths, "vips", "vipsheader", stop)?;
+    Ok(VerifiedFamily {
+        identity: ToolIdentity::Vips { vips, vipsheader },
+        files: [("vips", vips_stat), ("vipsheader", vipsheader_stat)],
+    })
+}
+
+fn fingerprint_pair(
+    paths: &ToolPaths,
+    first: &'static str,
+    second: &'static str,
+    stop: &Stop,
+) -> Result<((ToolFingerprint, FileStat), (ToolFingerprint, FileStat))> {
+    stop.check()?;
+    paths.path(first)?;
+    stop.parallel(
+        |stop| fingerprint_with_stat(paths, first, stop),
+        |stop| fingerprint_with_stat(paths, second, stop),
+    )
+}
+
+fn fingerprint_with_stat(
+    paths: &ToolPaths,
+    name: &'static str,
+    stop: &Stop,
+) -> Result<(ToolFingerprint, FileStat)> {
+    let path = paths.path(name)?;
+    let (before, before_stat) = file_hash_and_stat(path, 512 * 1024 * 1024, stop)?;
+    let output = version_output(paths, name, stop)?;
+    let (after, after_stat) = file_hash_and_stat(path, 512 * 1024 * 1024, stop)?;
+    if before != after || before_stat != after_stat {
         return Err(Error::Changed);
     }
     let version = std::str::from_utf8(&output)
@@ -97,39 +226,75 @@ fn fingerprint(paths: &ToolPaths, name: &'static str, stop: &Stop) -> Result<Too
         .filter(|value| !value.is_empty() && value.len() <= 256)
         .ok_or(Error::Invalid("tool version line"))?
         .to_owned();
-    Ok(ToolFingerprint {
-        version,
-        executable_blake3: before,
-        version_output_blake3: blake3::hash(&output).to_hex().to_string(),
-    })
+    Ok((
+        ToolFingerprint {
+            version,
+            executable_blake3: before,
+            version_output_blake3: blake3::hash(&output).to_hex().to_string(),
+        },
+        after_stat,
+    ))
+}
+
+fn version_output(paths: &ToolPaths, name: &'static str, stop: &Stop) -> Result<Vec<u8>> {
+    let flag = if name.starts_with("vips") {
+        "--version"
+    } else {
+        "-version"
+    };
+    run(paths, name, &[flag.into()], None, stop, CAPTURE_BYTES)
 }
 
 pub(crate) fn verify_tools(paths: &ToolPaths, expected: &ToolIdentity, stop: &Stop) -> Result<()> {
-    let actual = match expected {
-        ToolIdentity::Ffmpeg { .. } => ToolIdentity::Ffmpeg {
-            ffmpeg: fingerprint(paths, "ffmpeg", stop)?,
-            ffprobe: fingerprint(paths, "ffprobe", stop)?,
-        },
-        ToolIdentity::Vips { .. } => ToolIdentity::Vips {
-            vips: fingerprint(paths, "vips", stop)?,
-            vipsheader: fingerprint(paths, "vipsheader", stop)?,
-        },
+    verify_tools_verified(paths, expected, stop).map(|_| ())
+}
+
+pub(crate) fn verify_tools_verified(
+    paths: &ToolPaths,
+    expected: &ToolIdentity,
+    stop: &Stop,
+) -> Result<VerifiedTools> {
+    let family = match expected {
+        ToolIdentity::Ffmpeg { .. } => fingerprint_video(paths, stop)?,
+        ToolIdentity::Vips { .. } => fingerprint_image(paths, stop)?,
     };
-    if &actual != expected {
+    if &family.identity != expected {
         return Err(Error::Changed);
     }
-    Ok(())
+    Ok(match expected {
+        ToolIdentity::Ffmpeg { .. } => VerifiedTools {
+            identities: ToolIdentities {
+                video: Some(family.identity.clone()),
+                image: None,
+            },
+            video: Some(family),
+            image: None,
+        },
+        ToolIdentity::Vips { .. } => VerifiedTools {
+            identities: ToolIdentities {
+                video: None,
+                image: Some(family.identity.clone()),
+            },
+            video: None,
+            image: Some(family),
+        },
+    })
 }
 
 pub(crate) fn file_hash(path: &Path, limit: u64, stop: &Stop) -> Result<String> {
+    Ok(file_hash_and_stat(path, limit, stop)?.0)
+}
+
+fn file_hash_and_stat(path: &Path, limit: u64, stop: &Stop) -> Result<(String, FileStat)> {
     let mut file = File::open(path)?;
     let before = file.metadata()?;
     if !before.is_file() || before.len() > limit {
         return Err(Error::Capacity);
     }
+    let before_stat = FileStat::from_metadata(&before);
     let mut hasher = blake3::Hasher::new();
     let mut bytes = 0_u64;
-    let mut buffer = [0_u8; weft_plugin_sdk::MAX_CHUNK_BYTES];
+    let mut buffer = vec![0_u8; weft_plugin_sdk::MAX_CHUNK_BYTES];
     loop {
         stop.check()?;
         let length = file.read(&mut buffer)?;
@@ -142,10 +307,16 @@ pub(crate) fn file_hash(path: &Path, limit: u64, stop: &Stop) -> Result<String> 
         }
         hasher.update(&buffer[..length]);
     }
-    if bytes != before.len() || file.metadata()?.len() != bytes {
+    let fd_after = file.metadata()?;
+    let path_after = std::fs::metadata(path)?;
+    if bytes != before.len()
+        || fd_after.len() != bytes
+        || FileStat::from_metadata(&fd_after) != before_stat
+        || FileStat::from_metadata(&path_after) != before_stat
+    {
         return Err(Error::Changed);
     }
-    Ok(hasher.finalize().to_hex().to_string())
+    Ok((hasher.finalize().to_hex().to_string(), before_stat))
 }
 
 /// The inherited stdin descriptor is an exclusive scratch flock, not source
@@ -154,6 +325,25 @@ pub(crate) fn file_hash(path: &Path, limit: u64, stop: &Stop) -> Result<String> 
 pub(crate) struct Directory<'a> {
     pub path: &'a Path,
     pub lock: &'a File,
+    pub pid_file: &'static str,
+}
+
+impl<'a> Directory<'a> {
+    pub fn new(path: &'a Path, lock: &'a File) -> Self {
+        Self {
+            path,
+            lock,
+            pid_file: "tool.pid",
+        }
+    }
+
+    pub fn with_pid_file(path: &'a Path, lock: &'a File, pid_file: &'static str) -> Self {
+        Self {
+            path,
+            lock,
+            pid_file,
+        }
+    }
 }
 
 struct Reap(Child);
@@ -163,6 +353,40 @@ impl Drop for Reap {
             let _ = self.0.kill();
             let _ = self.0.wait();
         }
+    }
+}
+
+struct Wakeup {
+    overflow: AtomicBool,
+    state: Mutex<(u8, bool)>,
+    condvar: Condvar,
+}
+
+impl Wakeup {
+    fn new() -> Self {
+        Self {
+            overflow: AtomicBool::new(false),
+            state: Mutex::new((0, false)),
+            condvar: Condvar::new(),
+        }
+    }
+
+    fn mark_overflow(&self) {
+        self.overflow.store(true, Ordering::Release);
+        let mut state = self.state.lock().expect("process wakeup lock");
+        state.1 = true;
+        self.condvar.notify_one();
+    }
+
+    fn mark_pipe_done(&self, errored: bool) {
+        let mut state = self.state.lock().expect("process wakeup lock");
+        state.0 = state.0.saturating_add(1);
+        state.1 |= errored;
+        self.condvar.notify_one();
+    }
+
+    fn is_overflow(&self) -> bool {
+        self.overflow.load(Ordering::Acquire)
     }
 }
 
@@ -176,8 +400,8 @@ pub(crate) fn run(
     stop: &Stop,
     capture_limit: usize,
 ) -> Result<Vec<u8>> {
-    run_with(paths, name, args, directory, stop, |pipe, failed| {
-        capture(pipe, capture_limit, failed)
+    run_with(paths, name, args, directory, stop, |pipe, wakeup| {
+        capture(pipe, capture_limit, wakeup)
     })
 }
 
@@ -188,23 +412,34 @@ pub(crate) fn run_progress(
     directory: Directory<'_>,
     stop: &Stop,
     phase: weft_plugin_sdk::ProgressPhase,
-) -> Result<()> {
+    defer_report: bool,
+) -> Result<bool> {
     use crate::ffmpeg_progress::{Parser, Stage};
     use weft_plugin_sdk::{ProgressTotalKind, ProgressUnit};
-    let mut stage = Stage::begin(
-        stop.progress.as_ref(),
-        phase,
-        ProgressUnit::MediaMicroseconds,
-        None,
-        ProgressTotalKind::Unknown,
-    )?;
+    let mut stage = if defer_report {
+        Stage::deferred(
+            stop.progress.as_ref(),
+            phase,
+            ProgressUnit::MediaMicroseconds,
+            None,
+            ProgressTotalKind::Unknown,
+        )
+    } else {
+        Stage::begin(
+            stop.progress.as_ref(),
+            phase,
+            ProgressUnit::MediaMicroseconds,
+            None,
+            ProgressTotalKind::Unknown,
+        )?
+    };
     run_with(
         paths,
         "ffmpeg",
         args,
         Some(directory),
         stop,
-        |mut pipe, failed| {
+        |mut pipe, wakeup| {
             let mut parser = Parser::new();
             let mut block = [0; 4096];
             let mut failure = None;
@@ -217,7 +452,7 @@ pub(crate) fn run_progress(
                     && let Err(error) = parser.push(&block[..count], |batch| stage.ffmpeg(batch))
                 {
                     failure = Some(error);
-                    failed.store(true, Ordering::Release);
+                    wakeup.mark_overflow();
                 }
             }
             failure
@@ -226,7 +461,7 @@ pub(crate) fn run_progress(
         },
     )?;
     stage.finish()?;
-    Ok(())
+    Ok(stage.reported())
 }
 
 fn run_with<T: Send>(
@@ -235,7 +470,7 @@ fn run_with<T: Send>(
     args: &[String],
     directory: Option<Directory<'_>>,
     stop: &Stop,
-    stdout_reader: impl FnOnce(ChildStdout, &AtomicBool) -> Result<T> + Send,
+    stdout_reader: impl FnOnce(ChildStdout, &Wakeup) -> Result<T> + Send,
 ) -> Result<T> {
     stop.check()?;
     let mut command = Command::new(paths.path(name)?);
@@ -266,7 +501,10 @@ fn run_with<T: Send>(
     } else {
         command.stdin(Stdio::null());
     }
-    let file_limit = if args.iter().any(|arg| arg == "output.png") {
+    let file_limit = if args
+        .iter()
+        .any(|arg| arg == "output.png" || arg.starts_with("output.png["))
+    {
         crate::MAX_IMAGE_OUTPUT_BYTES
     } else if args
         .iter()
@@ -302,39 +540,42 @@ fn run_with<T: Send>(
     let stdout = child.0.stdout.take().ok_or(Error::Worker)?;
     let stderr = child.0.stderr.take().ok_or(Error::Worker)?;
     if let Some(directory) = &directory {
-        let mut pid = File::create(directory.path.join("tool.pid"))?;
+        let mut pid = File::create(directory.path.join(directory.pid_file))?;
         writeln!(pid, "{name} {}", child.0.id())?;
     }
-    let overflow = Arc::new(AtomicBool::new(false));
+    let wakeup = Wakeup::new();
     let started = Instant::now();
     let result = std::thread::scope(|scope| {
         let out = scope.spawn(|| {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                stdout_reader(stdout, &overflow)
+                stdout_reader(stdout, &wakeup)
             }))
             .unwrap_or(Err(Error::Worker));
             if result.is_err() {
-                overflow.store(true, Ordering::Release);
+                wakeup.mark_overflow();
             }
+            wakeup.mark_pipe_done(result.is_err());
             result
         });
         let err = scope.spawn(|| {
-            let result = capture(stderr, STDERR_BYTES, &overflow);
+            let result = capture(stderr, STDERR_BYTES, &wakeup);
             if result.is_err() {
-                overflow.store(true, Ordering::Release);
+                wakeup.mark_overflow();
             }
+            wakeup.mark_pipe_done(result.is_err());
             result
         });
         let mut reader_terminated = false;
+        let mut post_eof_waits = 0_usize;
         let result = loop {
             let check = stop.check().and_then(|_| {
-                if overflow.load(Ordering::Acquire) && !matches!(child.0.try_wait(), Ok(Some(_))) {
+                if wakeup.is_overflow() && !matches!(child.0.try_wait(), Ok(Some(_))) {
                     reader_terminated = true;
                     Err(Error::Capacity)
                 } else if started.elapsed() > Duration::from_secs(180) {
                     Err(Error::Timeout)
                 } else if let Some(directory) = &directory {
-                    crate::scratch::tree_bytes(directory.path, 32).and_then(|bytes| {
+                    crate::scratch::live_tree_bytes(directory.path, 32).and_then(|bytes| {
                         if bytes > crate::MAX_WORK_BYTES {
                             Err(Error::Capacity)
                         } else {
@@ -382,7 +623,27 @@ fn run_with<T: Send>(
                         Err(cleanup) => Err(Error::combine(error.into(), cleanup.into())),
                     };
                 }
-                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Ok(None) => {
+                    let state = wakeup.state.lock().expect("process wakeup lock");
+                    if !(state.1 || wakeup.is_overflow()) {
+                        let delay = if state.0 >= 2 {
+                            const EXIT_BACKOFF: [Duration; 6] = [
+                                Duration::from_micros(200),
+                                Duration::from_micros(500),
+                                Duration::from_millis(1),
+                                Duration::from_millis(2),
+                                Duration::from_millis(5),
+                                Duration::from_millis(10),
+                            ];
+                            let step = EXIT_BACKOFF[post_eof_waits.min(EXIT_BACKOFF.len() - 1)];
+                            post_eof_waits = post_eof_waits.saturating_add(1);
+                            step
+                        } else {
+                            Duration::from_millis(10)
+                        };
+                        let _ = wakeup.condvar.wait_timeout(state, delay);
+                    }
+                }
             }
         };
         let stdout = out
@@ -418,14 +679,14 @@ fn run_with<T: Send>(
         if let Some(error) = failure {
             return Err(error);
         }
-        if overflow.load(Ordering::Acquire) {
+        if wakeup.is_overflow() {
             return Err(Error::Capacity);
         }
         stop.check()?;
         stdout
     });
     if let Some(directory) = directory {
-        let cleanup = std::fs::remove_file(directory.path.join("tool.pid"));
+        let cleanup = std::fs::remove_file(directory.path.join(directory.pid_file));
         if let Err(cleanup) = cleanup {
             return Err(match result {
                 Ok(_) => cleanup.into(),
@@ -459,7 +720,7 @@ fn inherit_file_use(command: &mut Command, file_use: &weft_core::files::FileUse)
     Ok(())
 }
 
-fn capture(mut input: impl Read, limit: usize, overflow: &AtomicBool) -> Result<Vec<u8>> {
+fn capture(mut input: impl Read, limit: usize, wakeup: &Wakeup) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut block = [0; 16 * 1024];
     let mut exceeded = false;
@@ -470,8 +731,10 @@ fn capture(mut input: impl Read, limit: usize, overflow: &AtomicBool) -> Result<
         }
         if exceeded || bytes.len().saturating_add(count) > limit {
             exceeded = true;
-            overflow.store(true, Ordering::Release);
-        } else if !overflow.load(Ordering::Acquire) {
+            if !wakeup.is_overflow() {
+                wakeup.mark_overflow();
+            }
+        } else if !wakeup.is_overflow() {
             bytes.extend_from_slice(&block[..count]);
         }
     }
@@ -519,12 +782,10 @@ mod tests {
         let result = run_progress(
             &paths,
             &["-c".into(), source.into()],
-            Directory {
-                path: root.path(),
-                lock: &lock,
-            },
+            Directory::new(root.path(), &lock),
             &stop,
             ProgressPhase::Transcode,
+            false,
         );
         assert!(
             matches!(result, Err(Error::Tool { code: Some(19), .. })),
@@ -539,12 +800,10 @@ mod tests {
         let result = run_progress(
             &paths,
             &["-c".into(), source.into()],
-            Directory {
-                path: root.path(),
-                lock: &lock,
-            },
+            Directory::new(root.path(), &lock),
             &stop,
             ProgressPhase::Transcode,
+            false,
         );
         assert!(
             matches!(result, Err(Error::Cleanup { ref primary, ref cleanup })
@@ -645,10 +904,7 @@ mod tests {
             &paths,
             "ffmpeg",
             &args,
-            Some(Directory {
-                path: root.path(),
-                lock: &lock,
-            }),
+            Some(Directory::new(root.path(), &lock)),
             &stop,
             64 * 1024,
         );
@@ -661,6 +917,55 @@ mod tests {
         drop(lock);
         // The tool inherited the same lock. No surviving child may hold it now.
         File::open(&lock_path).unwrap().try_lock().unwrap();
+    }
+
+    fn write_script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn inspect_tools_parallel_preserves_error_precedence_and_cancels_sibling() {
+        let root = tempfile::tempdir().unwrap();
+        let failing_ffmpeg = root.path().join("ffmpeg");
+        let slow_ffprobe = root.path().join("ffprobe");
+        let slow_vips = root.path().join("vips");
+        let slow_vipsheader = root.path().join("vipsheader");
+        write_script(&failing_ffmpeg, "exit 7");
+        write_script(&slow_ffprobe, "exec sleep 30");
+        write_script(&slow_vips, "exec sleep 30");
+        write_script(&slow_vipsheader, "exec sleep 30");
+
+        let paths = ToolPaths {
+            ffmpeg: Some(failing_ffmpeg),
+            ffprobe: Some(slow_ffprobe),
+            vips: Some(slow_vips),
+            vipsheader: Some(slow_vipsheader),
+        };
+        let stop = Stop::standalone(Duration::from_secs(15));
+        let started = Instant::now();
+        let error = inspect_tools_using(&paths, &stop).unwrap_err();
+        assert!(
+            matches!(error, Error::Tool { tool: "ffmpeg", .. }),
+            "expected ffmpeg error precedence, got {error:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "slow sibling should be cancelled promptly: {:?}",
+            started.elapsed()
+        );
+
+        let missing_first = ToolPaths {
+            ffmpeg: None,
+            ffprobe: Some(root.path().join("ffprobe")),
+            vips: None,
+            vipsheader: None,
+        };
+        assert!(matches!(
+            inspect_tools_using(&missing_first, &stop),
+            Err(Error::Invalid(_))
+        ));
     }
 }
 

@@ -62,7 +62,9 @@ impl MediaDerive {
         )?);
         let stop =
             Stop::standalone(std::time::Duration::from_secs(60)).with_file_use(scratch.file_use()?);
-        let tools = crate::process::inspect_tools_using(&scratch.tools, &stop)?;
+        let verified = crate::process::inspect_tools_verified(&scratch.tools, &stop)?;
+        let tools = verified.identities.clone();
+        scratch.seed_verified_tools(verified);
         Ok(Self {
             inner: Arc::new(Inner {
                 scratch,

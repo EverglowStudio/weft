@@ -53,6 +53,31 @@ impl Error {
         }
     }
 
+    pub(crate) fn combine_sibling<T, U>(
+        primary: Result<T>,
+        sibling: std::result::Result<Result<U>, Error>,
+    ) -> Result<(T, U)> {
+        match (primary, sibling) {
+            (Ok(left), Ok(Ok(right))) => Ok((left, right)),
+            (Ok(_), Ok(Err(error))) | (Ok(_), Err(error)) => Err(error),
+            (Err(Error::Cancelled), Ok(Err(cause))) => Err(cause),
+            (Err(Error::Cleanup { primary, cleanup }), Ok(Err(cause)))
+                if matches!(*primary, Error::Cancelled) =>
+            {
+                Err(Self::Cleanup {
+                    primary: Arc::new(cause),
+                    cleanup,
+                })
+            }
+            (Err(primary), Ok(Err(Error::Cleanup { cleanup, .. }))) => Err(Self::Cleanup {
+                primary: Arc::new(primary),
+                cleanup,
+            }),
+            (Err(primary), Err(worker)) => Err(Self::combine(primary, worker)),
+            (Err(primary), Ok(_)) => Err(primary),
+        }
+    }
+
     pub(crate) fn wire(self) -> ConnectError {
         match self {
             Self::Invalid(message) => ConnectError::invalid_argument(message),
@@ -82,3 +107,43 @@ conversion!(weft_core::files::FileError, Cas);
 conversion!(weft_ingest::Error, Ingest);
 conversion!(weft_plugin_host::Error, Host);
 conversion!(weft_storage::jobs::JobError, Job);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn combine_sibling_preserves_primary_and_cleanup_precedence() {
+        assert_eq!(Error::combine_sibling(Ok(1), Ok(Ok(2))).unwrap(), (1, 2));
+
+        let primary_over_cancel =
+            Error::combine_sibling::<(), ()>(Err(Error::Media("bad")), Ok(Err(Error::Cancelled)))
+                .unwrap_err();
+        assert!(matches!(primary_over_cancel, Error::Media("bad")));
+
+        let sibling_failure = Error::combine_sibling::<(), ()>(
+            Ok(()),
+            Ok(Err(Error::Tool {
+                tool: "ffmpeg",
+                code: Some(1),
+            })),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            sibling_failure,
+            Error::Tool { tool: "ffmpeg", .. }
+        ));
+
+        let cleanup_elevated = Error::combine_sibling::<(), ()>(
+            Err(Error::Media("bad")),
+            Ok(Err(Error::combine(Error::Cancelled, Error::Worker))),
+        )
+        .unwrap_err();
+        assert!(matches!(cleanup_elevated, Error::Cleanup { .. }));
+
+        let panic_combined =
+            Error::combine_sibling::<(), ()>(Err(Error::Media("bad")), Err(Error::Worker))
+                .unwrap_err();
+        assert!(matches!(panic_combined, Error::Cleanup { .. }));
+    }
+}

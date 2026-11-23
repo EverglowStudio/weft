@@ -49,6 +49,36 @@ impl Stop {
         self
     }
 
+    pub fn child(&self) -> (Self, CancellationToken) {
+        let token = self.abandoned.child_token();
+        let mut child = self.clone();
+        child.abandoned = token.clone();
+        (child, token)
+    }
+
+    /// Both operations must drain before the caller can drop their locks or scratch.
+    pub fn parallel<T, U: Send>(
+        &self,
+        first: impl FnOnce(&Self) -> Result<T>,
+        second: impl FnOnce(&Self) -> Result<U> + Send,
+    ) -> Result<(T, U)> {
+        let (group, _) = self.child();
+        std::thread::scope(|scope| {
+            let sibling = scope.spawn(|| group.cancel_group_on_error(second));
+            let primary = group.cancel_group_on_error(first);
+            Error::combine_sibling(primary, sibling.join().map_err(|_| Error::Worker))
+        })
+    }
+
+    fn cancel_group_on_error<T>(&self, operation: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| operation(self)))
+            .unwrap_or(Err(Error::Worker));
+        if result.is_err() {
+            self.abandoned.cancel();
+        }
+        result
+    }
+
     pub fn check(&self) -> Result<()> {
         if self.lifetime.is_cancelled() || self.call.is_cancelled() || self.abandoned.is_cancelled()
         {

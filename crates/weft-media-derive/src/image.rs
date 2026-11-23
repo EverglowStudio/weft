@@ -6,7 +6,12 @@ use crate::{
     work::Stop,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    path::Path,
+};
 
 // Internal to the one media worker, never an SDK or product metadata API.
 pub(crate) const IMAGE_INFO_CONTEXT: &[u8] = b"weft.media-derive.image-info.v1";
@@ -180,14 +185,22 @@ fn header(
     file: &str,
     stop: &Stop,
 ) -> Result<Header> {
+    header_with_pid(tools, lock, directory, file, "tool.pid", stop)
+}
+
+fn header_with_pid(
+    tools: &ToolPaths,
+    lock: &File,
+    directory: &Path,
+    file: &str,
+    pid_file: &'static str,
+    stop: &Stop,
+) -> Result<Header> {
     let bytes = process::run(
         tools,
         "vipsheader",
         &["-a".into(), file.into()],
-        Some(Directory {
-            path: directory,
-            lock,
-        }),
+        Some(Directory::with_pid_file(directory, lock, pid_file)),
         stop,
         64 * 1024,
     )?;
@@ -246,6 +259,17 @@ fn vips(
     args: Vec<String>,
     stop: &Stop,
 ) -> Result<()> {
+    vips_with_pid(tools, lock, directory, args, "tool.pid", stop)
+}
+
+fn vips_with_pid(
+    tools: &ToolPaths,
+    lock: &File,
+    directory: &Path,
+    args: Vec<String>,
+    pid_file: &'static str,
+    stop: &Stop,
+) -> Result<()> {
     let mut limited = vec![
         "--vips-concurrency=2".into(),
         "--vips-cache-max=0".into(),
@@ -257,14 +281,114 @@ fn vips(
         tools,
         "vips",
         &limited,
-        Some(Directory {
-            path: directory,
-            lock,
-        }),
+        Some(Directory::with_pid_file(directory, lock, pid_file)),
         stop,
         64 * 1024,
     )?;
     Ok(())
+}
+
+const PNG_TARGET_OPTIONS: &str = "output.png[bitdepth=8,compression=6,keep=icc]";
+const VIPS_MAGIC_INTEL: u32 = 0xb6a6_f208;
+const VIPS_MAGIC_SPARC: u32 = 0x08f2_a6b6;
+const MAX_VIPS_XML_BYTES: u64 = 256 * 1024;
+
+fn is_direct_rgba(source: &Header) -> bool {
+    source.bands == 4
+        && matches!(
+            source.fields.get("interpretation").map(String::as_str),
+            Some("srgb" | "rgb16")
+        )
+}
+
+fn read_png_dimensions(path: &Path) -> Option<(u32, u32)> {
+    let mut header_bytes = [0_u8; 24];
+    File::open(path).ok()?.read_exact(&mut header_bytes).ok()?;
+    if &header_bytes[0..8] != b"\x89PNG\r\n\x1a\n"
+        || header_bytes[8..12] != 13_u32.to_be_bytes()
+        || &header_bytes[12..16] != b"IHDR"
+    {
+        return None;
+    }
+    let width = u32::from_be_bytes(header_bytes[16..20].try_into().ok()?);
+    let height = u32::from_be_bytes(header_bytes[20..24].try_into().ok()?);
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_INPUT_PIXELS {
+        return None;
+    }
+    Some((width, height))
+}
+
+fn read_vips_preview(path: &Path) -> Option<(u32, u32, u32)> {
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len < 64 {
+        return None;
+    }
+    let mut raw = [0_u8; 64];
+    file.read_exact(&mut raw).ok()?;
+    let magic_be = u32::from_be_bytes(raw[0..4].try_into().ok()?);
+    let little_endian = match magic_be {
+        VIPS_MAGIC_INTEL => true,
+        VIPS_MAGIC_SPARC => false,
+        _ => return None,
+    };
+    let read_u32 = |offset: usize| -> Option<u32> {
+        let bytes: [u8; 4] = raw[offset..offset + 4].try_into().ok()?;
+        Some(if little_endian {
+            u32::from_le_bytes(bytes)
+        } else {
+            u32::from_be_bytes(bytes)
+        })
+    };
+    let read_i32 = |offset: usize| -> Option<i32> {
+        let bytes: [u8; 4] = raw[offset..offset + 4].try_into().ok()?;
+        Some(if little_endian {
+            i32::from_le_bytes(bytes)
+        } else {
+            i32::from_be_bytes(bytes)
+        })
+    };
+    let width = read_u32(4)?;
+    let height = read_u32(8)?;
+    let bands = read_u32(12)?;
+    let band_fmt = read_i32(20)?;
+    let coding = read_i32(24)?;
+    if coding != 0 || width == 0 || height == 0 || !matches!(bands, 3 | 4) {
+        return None;
+    }
+    let pixels = u64::from(width).checked_mul(u64::from(height))?;
+    if pixels > MAX_INPUT_PIXELS {
+        return None;
+    }
+    let sample_bytes = match band_fmt {
+        0 => 1_u64,
+        2 => 2_u64,
+        _ => return None,
+    };
+    let pixel_bytes = pixels
+        .checked_mul(u64::from(bands))?
+        .checked_mul(sample_bytes)?;
+    let xml_offset = 64_u64.checked_add(pixel_bytes)?;
+    let xml_len = file_len.checked_sub(xml_offset)?;
+    if xml_len > MAX_VIPS_XML_BYTES {
+        return None;
+    }
+    if xml_len > 0 {
+        file.seek(SeekFrom::Start(xml_offset)).ok()?;
+        let mut xml = vec![0_u8; xml_len as usize];
+        file.read_exact(&mut xml).ok()?;
+        let text = std::str::from_utf8(&xml).ok()?;
+        if text.contains("name=\"cicp-") || text.contains("name=\"gainmap\"") {
+            return None;
+        }
+        if let Some(rest) = text.split("name=\"orientation\">").nth(1) {
+            let value = rest.split('<').next()?.trim().parse::<u32>().ok()?;
+            if !(1..=8).contains(&value) {
+                return None;
+            }
+        }
+    }
+    Some((width, height, bands))
 }
 
 pub(crate) fn generate(
@@ -280,24 +404,29 @@ pub(crate) fn generate(
     let input = match &request.operation {
         Operation::Thumbnail { .. } => "input",
         Operation::Tile { region, .. } => {
-            vips(
-                tools,
-                lock,
-                directory,
-                vec![
-                    "autorot".into(),
-                    "input[fail_on=error]".into(),
-                    "oriented.v".into(),
-                ],
-                stop,
-            )?;
+            let extract_source = if source.orientation == 1 {
+                "input[fail_on=error]"
+            } else {
+                vips(
+                    tools,
+                    lock,
+                    directory,
+                    vec![
+                        "autorot".into(),
+                        "input[fail_on=error]".into(),
+                        "oriented.v".into(),
+                    ],
+                    stop,
+                )?;
+                "oriented.v"
+            };
             vips(
                 tools,
                 lock,
                 directory,
                 vec![
                     "extract_area".into(),
-                    "oriented.v".into(),
+                    extract_source.into(),
                     "region.v".into(),
                     region.x.to_string(),
                     region.y.to_string(),
@@ -310,6 +439,39 @@ pub(crate) fn generate(
         }
         _ => return Err(Error::Invalid("image operation required")),
     };
+    if is_direct_rgba(&source) {
+        vips(
+            tools,
+            lock,
+            directory,
+            vec![
+                "thumbnail".into(),
+                input.into(),
+                PNG_TARGET_OPTIONS.into(),
+                edge.to_string(),
+                "--size".into(),
+                "down".into(),
+                "--output-profile".into(),
+                "srgb".into(),
+                "--intent".into(),
+                "relative".into(),
+                "--fail-on".into(),
+                "error".into(),
+            ],
+            stop,
+        )?;
+        let (width, height) = match read_png_dimensions(&directory.join("output.png")) {
+            Some(dims) => dims,
+            None => {
+                let preview = header(tools, lock, directory, "output.png", stop)?;
+                (preview.width, preview.height)
+            }
+        };
+        if width > bounds.0 || height > bounds.1 || width.max(height) > edge {
+            return Err(Error::Media("thumbnail exceeded oriented fit bounds"));
+        }
+        return Ok(Some((width, height)));
+    }
     // vips_thumbnail applies EXIF once and exports ICC at depth 8; unlike
     // thumbnail_image, this file API can use loader shrink/pyramid facilities.
     vips(
@@ -332,14 +494,21 @@ pub(crate) fn generate(
         ],
         stop,
     )?;
-    let preview = header(tools, lock, directory, "thumb.v", stop)?;
-    if preview.width > bounds.0
-        || preview.height > bounds.1
-        || preview.width.max(preview.height) > edge
+    let (preview_width, preview_height, preview_bands) =
+        match read_vips_preview(&directory.join("thumb.v")) {
+            Some(preview) => preview,
+            None => {
+                let preview = header(tools, lock, directory, "thumb.v", stop)?;
+                (preview.width, preview.height, preview.bands)
+            }
+        };
+    if preview_width > bounds.0
+        || preview_height > bounds.1
+        || preview_width.max(preview_height) > edge
     {
         return Err(Error::Media("thumbnail exceeded oriented fit bounds"));
     }
-    let rgba = match preview.bands {
+    match preview_bands {
         3 => {
             vips(
                 tools,
@@ -348,34 +517,34 @@ pub(crate) fn generate(
                 vec![
                     "bandjoin_const".into(),
                     "thumb.v".into(),
-                    "rgba.v".into(),
+                    PNG_TARGET_OPTIONS.into(),
                     "255".into(),
                 ],
                 stop,
             )?;
-            "rgba.v"
         }
-        4 => "thumb.v",
+        4 => {
+            vips(
+                tools,
+                lock,
+                directory,
+                vec![
+                    "pngsave".into(),
+                    "thumb.v".into(),
+                    "output.png".into(),
+                    "--bitdepth".into(),
+                    "8".into(),
+                    "--compression".into(),
+                    "6".into(),
+                    "--keep".into(),
+                    "icc".into(),
+                ],
+                stop,
+            )?;
+        }
         _ => return Err(Error::Media("sRGB conversion did not produce RGB/RGBA")),
-    };
-    vips(
-        tools,
-        lock,
-        directory,
-        vec![
-            "pngsave".into(),
-            rgba.into(),
-            "output.png".into(),
-            "--bitdepth".into(),
-            "8".into(),
-            "--compression".into(),
-            "6".into(),
-            "--keep".into(),
-            "icc".into(),
-        ],
-        stop,
-    )?;
-    Ok(Some((preview.width, preview.height)))
+    }
+    Ok(Some((preview_width, preview_height)))
 }
 
 pub(crate) fn verify(
@@ -386,24 +555,51 @@ pub(crate) fn verify(
     dimensions: (u32, u32),
     stop: &Stop,
 ) -> Result<()> {
-    let output = header(tools, lock, directory, "output.png", stop)?;
-    if (output.width, output.height) != dimensions {
-        return Err(Error::Media("published image dimensions changed"));
-    }
     if std::fs::metadata(directory.join("output.png"))?.len() > request.operation.output_limit() {
         return Err(Error::Capacity);
     }
-    verify_png(tools, lock, directory, "output.png", &output, stop)
+    validate_and_decode_png(tools, lock, directory, "output.png", stop, |output| {
+        if (output.width, output.height) != dimensions {
+            return Err(Error::Media("published image dimensions changed"));
+        }
+        Ok(())
+    })
 }
 
-fn verify_png(
+fn validate_and_decode_png<T>(
     tools: &ToolPaths,
     lock: &File,
     directory: &Path,
     file: &str,
-    output: &Header,
     stop: &Stop,
-) -> Result<()> {
+    check: impl FnOnce(&Header) -> Result<T>,
+) -> Result<T> {
+    let validate = |stop: &Stop| {
+        let header = header_with_pid(tools, lock, directory, file, "probe.pid", stop)?;
+        let value = check(&header)?;
+        verify_png_header(directory, file, &header)?;
+        Ok(value)
+    };
+    // avg evaluates every pixel. Only start it early for a bounded PNG.
+    let decode = |stop: &Stop| {
+        vips(
+            tools,
+            lock,
+            directory,
+            vec!["avg".into(), format!("{file}[fail_on=error]")],
+            stop,
+        )
+    };
+    if read_png_dimensions(&directory.join(file)).is_some_and(|(w, h)| w.max(h) <= MAX_IMAGE_EDGE) {
+        stop.parallel(validate, decode).map(|(value, ())| value)
+    } else {
+        let value = validate(stop)?;
+        decode(stop)?;
+        Ok(value)
+    }
+}
+
+fn verify_png_header(directory: &Path, file: &str, output: &Header) -> Result<()> {
     let mut signature = [0; 8];
     File::open(directory.join(file))?.read_exact(&mut signature)?;
     if signature != *b"\x89PNG\r\n\x1a\n"
@@ -415,14 +611,7 @@ fn verify_png(
     {
         return Err(Error::Media("output is not upright RGBA8 sRGB PNG"));
     }
-    // avg evaluates the entire lazy PNG decode, exposing truncated pixel data.
-    vips(
-        tools,
-        lock,
-        directory,
-        vec!["avg".into(), format!("{file}[fail_on=error]")],
-        stop,
-    )
+    Ok(())
 }
 
 pub(crate) fn inspect(
@@ -432,9 +621,9 @@ pub(crate) fn inspect(
     request: &ImageInfoRequest,
     stop: &Stop,
 ) -> Result<ImageInfo> {
-    let actual = header(tools, lock, directory, "input", stop)?;
     match request.kind {
         ImageInfoKind::OriginalFrame0 => {
+            let actual = header(tools, lock, directory, "input", stop)?;
             let (oriented_width, oriented_height) =
                 oriented_size(actual.width, actual.height, actual.orientation);
             Ok(ImageInfo::OriginalFrame0(ImageSourceInfo {
@@ -447,14 +636,15 @@ pub(crate) fn inspect(
             }))
         }
         ImageInfoKind::PublishedPng => {
-            if actual.width.max(actual.height) > MAX_IMAGE_EDGE {
-                return Err(Error::Capacity);
-            }
-            verify_png(tools, lock, directory, "input", &actual, stop)?;
-            Ok(ImageInfo::PublishedPng(ImagePixelSize {
-                width: actual.width,
-                height: actual.height,
-            }))
+            validate_and_decode_png(tools, lock, directory, "input", stop, |actual| {
+                if actual.width.max(actual.height) > MAX_IMAGE_EDGE {
+                    return Err(Error::Capacity);
+                }
+                Ok(ImageInfo::PublishedPng(ImagePixelSize {
+                    width: actual.width,
+                    height: actual.height,
+                }))
+            })
         }
     }
 }
@@ -644,5 +834,43 @@ mod tests {
         ] {
             assert!(bounds(&tile(region), 400, 600).is_err());
         }
+    }
+
+    #[test]
+    fn png_ihdr_and_vips_preview_parsers_reject_malformed_or_hdr_headers() {
+        let root = tempfile::tempdir().unwrap();
+        let png = root.path().join("valid.png");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        bytes.extend_from_slice(&13_u32.to_be_bytes());
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&640_u32.to_be_bytes());
+        bytes.extend_from_slice(&480_u32.to_be_bytes());
+        std::fs::write(&png, &bytes).unwrap();
+        assert_eq!(read_png_dimensions(&png), Some((640, 480)));
+
+        let bad_png = root.path().join("bad.png");
+        std::fs::write(&bad_png, b"not-a-png-file-at-all-123456").unwrap();
+        assert_eq!(read_png_dimensions(&bad_png), None);
+
+        let vips_path = root.path().join("thumb.v");
+        let mut header_bytes = vec![0_u8; 64];
+        header_bytes[0..4].copy_from_slice(&VIPS_MAGIC_INTEL.to_be_bytes());
+        header_bytes[4..8].copy_from_slice(&4_u32.to_le_bytes());
+        header_bytes[8..12].copy_from_slice(&2_u32.to_le_bytes());
+        header_bytes[12..16].copy_from_slice(&3_u32.to_le_bytes());
+        header_bytes[20..24].copy_from_slice(&0_i32.to_le_bytes());
+        header_bytes[24..28].copy_from_slice(&0_i32.to_le_bytes());
+        header_bytes.extend_from_slice(&[0_u8; 4 * 2 * 3]);
+        header_bytes
+            .extend_from_slice(b"<root><field type=\"gint\" name=\"orientation\">1</field></root>");
+        std::fs::write(&vips_path, &header_bytes).unwrap();
+        assert_eq!(read_vips_preview(&vips_path), Some((4, 2, 3)));
+
+        let hdr_vips = root.path().join("hdr.v");
+        let mut hdr_bytes = header_bytes.clone();
+        hdr_bytes.extend_from_slice(b"<field name=\"cicp-transfer-characteristics\">16</field>");
+        std::fs::write(&hdr_vips, &hdr_bytes).unwrap();
+        assert_eq!(read_vips_preview(&hdr_vips), None);
     }
 }

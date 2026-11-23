@@ -12,7 +12,7 @@ use weft_plugin_sdk::ProgressPhase;
 const MAX_PACKETS: usize = 16_384;
 
 #[derive(Deserialize)]
-struct Probe {
+pub(crate) struct Probe {
     streams: Vec<Stream>,
     #[serde(default)]
     packets: Vec<Packet>,
@@ -51,6 +51,18 @@ fn probe(
     packets: bool,
     stop: &Stop,
 ) -> Result<Probe> {
+    probe_with_pid(tools, lock, directory, file, packets, "tool.pid", stop)
+}
+
+fn probe_with_pid(
+    tools: &ToolPaths,
+    lock: &File,
+    directory: &Path,
+    file: &str,
+    packets: bool,
+    pid_file: &'static str,
+    stop: &Stop,
+) -> Result<Probe> {
     let mut args: Vec<String> = [
         "-v",
         "error",
@@ -84,10 +96,7 @@ fn probe(
         tools,
         "ffprobe",
         &args,
-        Some(Directory {
-            path: directory,
-            lock,
-        }),
+        Some(Directory::with_pid_file(directory, lock, pid_file)),
         stop,
         process::CAPTURE_BYTES,
     )?;
@@ -227,9 +236,15 @@ pub(crate) fn generate(
     directory: &Path,
     request: &DerivationRequest,
     stop: &Stop,
-) -> Result<()> {
-    let mut probing = Stage::unknown(stop.progress.as_ref(), ProgressPhase::Probe)?;
-    let source = probe(tools, lock, directory, "input", false, stop)?;
+    defer_progress: bool,
+) -> Result<(Probe, bool)> {
+    let mut probing = Stage::unknown(
+        (!defer_progress)
+            .then_some(stop.progress.as_ref())
+            .flatten(),
+        ProgressPhase::Probe,
+    )?;
+    let source = probe(tools, lock, directory, "input", true, stop)?;
     probing.finish()?;
     let mut args = input_args();
     args.splice(0..0, FFMPEG_ARGS.into_iter().map(Into::into));
@@ -348,17 +363,26 @@ pub(crate) fn generate(
     } else {
         ProgressPhase::Transcode
     };
-    process::run_progress(
+    let reported = process::run_progress(
         tools,
         &args,
-        Directory {
-            path: directory,
-            lock,
-        },
+        Directory::new(directory, lock),
         stop,
         phase,
+        defer_progress,
     )?;
-    Ok(())
+    Ok((source, reported))
+}
+
+fn ffmpeg_supports_demux_time_base(tools: &crate::ToolIdentity) -> bool {
+    let crate::ToolIdentity::Ffmpeg { ffmpeg, .. } = tools else {
+        return false;
+    };
+    let Some(rest) = ffmpeg.version.strip_prefix("ffmpeg version ") else {
+        return false;
+    };
+    let major = rest.split(['.', '-', ' ']).next().unwrap_or("");
+    major.parse::<u32>().is_ok_and(|value| value >= 7)
 }
 
 pub(crate) fn verify(
@@ -366,18 +390,46 @@ pub(crate) fn verify(
     lock: &File,
     directory: &Path,
     request: &DerivationRequest,
+    source: &Probe,
     stop: &Stop,
 ) -> Result<()> {
     let file = format!("output.{}", request.operation.extension());
-    let source = probe(tools, lock, directory, "input", true, stop)?;
+    if ffmpeg_supports_demux_time_base(&request.tools) {
+        return stop
+            .parallel(
+                |stop| {
+                    let output =
+                        probe_with_pid(tools, lock, directory, &file, true, "probe.pid", stop)?;
+                    validate_output(request, source, &output)
+                },
+                |stop| decode_verify(tools, lock, directory, &file, None, stop),
+            )
+            .map(|_| ());
+    }
     let output = probe(tools, lock, directory, &file, true, stop)?;
+    validate_output(request, source, &output)?;
+    let mut videos: Vec<_> = output
+        .streams
+        .iter()
+        .filter(|stream| stream.codec_type == "video")
+        .collect();
+    // Match the video-only order selected by -map 0:v?.
+    videos.sort_by_key(|stream| stream.index);
+    let bases: Vec<_> = videos
+        .into_iter()
+        .map(|stream| stream.time_base.as_str())
+        .collect();
+    decode_verify(tools, lock, directory, &file, Some(&bases), stop)
+}
+
+fn validate_output(request: &DerivationRequest, source: &Probe, output: &Probe) -> Result<()> {
     match &request.operation {
         Operation::Remux { streams, .. } => {
             if output.streams.len() != streams.len() {
                 return Err(Error::Media("remux stream count changed"));
             }
             for (index, target) in streams.iter().zip(&output.streams) {
-                let original = stream(&source, *index)?;
+                let original = stream(source, *index)?;
                 if (
                     original.codec_name.as_str(),
                     original.codec_type.as_str(),
@@ -435,7 +487,7 @@ pub(crate) fn verify(
                 return Err(Error::Media("proxy codec, dimensions, tracks or rotation"));
             }
             if let Some(audio) = audio {
-                let original = stream(&source, audio.stream)?;
+                let original = stream(source, audio.stream)?;
                 let target = output
                     .streams
                     .get(1)
@@ -449,8 +501,8 @@ pub(crate) fn verify(
                         "proxy audio codec, rate or channel layout changed",
                     ));
                 }
-                let before = audio_span(&source, original.index)?;
-                let after = audio_span(&output, target.index)?;
+                let before = audio_span(source, original.index)?;
+                let after = audio_span(output, target.index)?;
                 // AAC uses 1024 samples of encoder priming and a final partial
                 // frame. Permit at most two AAC frames plus muxer tick rounding.
                 for (before, after) in [(before.0, after.0), (before.1, after.1)] {
@@ -466,7 +518,7 @@ pub(crate) fn verify(
             }
             // Preserve one packet/frame per source video picture with passthrough timing.
             // The actual decode below verifies the finished bitstream as well.
-            let original = stream(&source, *video_stream)?;
+            let original = stream(source, *video_stream)?;
             let before: Vec<_> = source
                 .packets
                 .iter()
@@ -491,6 +543,17 @@ pub(crate) fn verify(
         }
         _ => return Err(Error::Invalid("video verification operation")),
     }
+    Ok(())
+}
+
+fn decode_verify(
+    tools: &ToolPaths,
+    lock: &File,
+    directory: &Path,
+    file: &str,
+    time_bases: Option<&[&str]>,
+    stop: &Stop,
+) -> Result<()> {
     let mut args = [
         "-nostdin",
         "-v",
@@ -509,7 +572,7 @@ pub(crate) fn verify(
         "-threads",
         "2",
         "-i",
-        &file,
+        file,
         "-map",
         "0:v?",
         "-map",
@@ -524,28 +587,22 @@ pub(crate) fn verify(
     .into_iter()
     .map(Into::into)
     .collect::<Vec<_>>();
-    let mut videos: Vec<_> = output
-        .streams
-        .iter()
-        .filter(|stream| stream.codec_type == "video")
-        .collect();
-    // Match the video-only order selected by -map 0:v?.
-    videos.sort_by_key(|stream| stream.index);
-    for (ordinal, stream) in videos.into_iter().enumerate() {
-        args.extend([
-            format!("-enc_time_base:v:{ordinal}"),
-            stream.time_base.clone(),
-        ]);
+    match time_bases {
+        Some(bases) => {
+            for (ordinal, base) in bases.iter().enumerate() {
+                args.extend([format!("-enc_time_base:v:{ordinal}"), (*base).to_owned()]);
+            }
+        }
+        None => {
+            args.extend(["-enc_time_base:v".into(), "demux".into()]);
+        }
     }
     args.extend(["-f".into(), "null".into(), "-".into()]);
     process::run(
         tools,
         "ffmpeg",
         &args,
-        Some(Directory {
-            path: directory,
-            lock,
-        }),
+        Some(Directory::new(directory, lock)),
         stop,
         64 * 1024,
     )?;
@@ -802,5 +859,41 @@ mod probe_tests {
             stream_facts(probe),
             Err(Error::Media("stream sample rate"))
         ));
+    }
+
+    #[test]
+    fn demux_time_base_detection_matches_ffmpeg_7_plus() {
+        let make = |version: &str| {
+            let fp = crate::ToolFingerprint {
+                version: version.into(),
+                executable_blake3: "a".repeat(64),
+                version_output_blake3: "b".repeat(64),
+            };
+            crate::ToolIdentity::Ffmpeg {
+                ffmpeg: fp.clone(),
+                ffprobe: fp,
+            }
+        };
+        assert!(!ffmpeg_supports_demux_time_base(&make(
+            "ffmpeg version 5.1.9-0+deb12u1 Copyright (c) 2000-2026"
+        )));
+        assert!(!ffmpeg_supports_demux_time_base(&make(
+            "ffmpeg version 6.1.1 Copyright (c) 2000-2024"
+        )));
+        assert!(!ffmpeg_supports_demux_time_base(&make(
+            "ffmpeg version N-118000-gabcdef"
+        )));
+        assert!(ffmpeg_supports_demux_time_base(&make(
+            "ffmpeg version 7.0 Copyright (c) 2000-2024"
+        )));
+        assert!(ffmpeg_supports_demux_time_base(&make(
+            "ffmpeg version 7.1.1-Jellyfin Copyright (c) 2000-2024"
+        )));
+        assert!(ffmpeg_supports_demux_time_base(&make(
+            "ffmpeg version 8.1 Copyright (c) 2000-2026"
+        )));
+        assert!(ffmpeg_supports_demux_time_base(&make(
+            "ffmpeg version 9.0.2 Copyright (c) 2000-2026"
+        )));
     }
 }

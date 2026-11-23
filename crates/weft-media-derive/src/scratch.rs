@@ -15,12 +15,15 @@ use std::{
 use weft_core::files::{FileStore, FileUse};
 use weft_plugin_sdk::{ProgressPhase, ProgressTotalKind, ProgressUnit};
 
+const REMUX_EAGER_PROGRESS_BYTES: u64 = 4 * 1024 * 1024;
+
 pub(crate) struct Scratch {
     pub root: PathBuf,
     lock: Mutex<Option<File>>,
     pub cas: FileStore,
     pub tools: ToolPaths,
     file_use: Mutex<Option<Arc<FileUse>>>,
+    verified_tools: Mutex<Option<process::VerifiedTools>>,
 }
 
 impl Scratch {
@@ -76,6 +79,7 @@ impl Scratch {
             cas,
             tools,
             file_use: Mutex::new(Some(file_use)),
+            verified_tools: Mutex::new(None),
         };
         // A full-process stop cannot promote incomplete tool output. Only complete,
         // hash-validated candidates survive until explicit resumption/reclamation.
@@ -86,6 +90,80 @@ impl Scratch {
         }
         scratch.cache_usage()?;
         Ok(scratch)
+    }
+
+    pub(crate) fn seed_verified_tools(&self, verified: process::VerifiedTools) {
+        *self
+            .verified_tools
+            .lock()
+            .expect("media verified tools lock") = Some(verified);
+    }
+
+    fn verify_tools_pre(&self, expected: &crate::ToolIdentity, stop: &Stop) -> Result<()> {
+        let cached = self
+            .verified_tools
+            .lock()
+            .expect("media verified tools lock")
+            .take();
+        if let Some(verified) = cached
+            && verified.check_cached(&self.tools, expected, stop)?
+        {
+            return Ok(());
+        }
+        process::verify_tools(&self.tools, expected, stop)
+    }
+
+    fn verify_tools_post(&self, expected: &crate::ToolIdentity, stop: &Stop) -> Result<()> {
+        let verified = process::verify_tools_verified(&self.tools, expected, stop)?;
+        self.seed_verified_tools(verified);
+        Ok(())
+    }
+
+    fn verify_input_and_tools(
+        &self,
+        input: &Path,
+        expected_hash: &str,
+        tools: &crate::ToolIdentity,
+        stop: &Stop,
+    ) -> Result<()> {
+        stop.parallel(
+            |stop| verify_input(input, expected_hash, stop),
+            |stop| self.verify_tools_post(tools, stop),
+        )
+        .map(|_| ())
+    }
+
+    fn verify_probe_post(
+        &self,
+        input: &Path,
+        source: &CasSource,
+        tools: &crate::ToolIdentity,
+        stop: &Stop,
+    ) -> Result<()> {
+        stop.parallel(
+            |stop| self.verify_input_and_tools(input, &source.hash, tools, stop),
+            |stop| {
+                self.verify_probe_source(source, stop)
+                    .map_err(probe_source_error)
+            },
+        )
+        .map(|_| ())
+    }
+
+    fn verify_generated_post(
+        &self,
+        output: &Path,
+        output_limit: u64,
+        input: &Path,
+        expected_input_hash: &str,
+        tools: &crate::ToolIdentity,
+        stop: &Stop,
+    ) -> Result<String> {
+        stop.parallel(
+            |stop| process::file_hash(output, output_limit, stop),
+            |stop| self.verify_input_and_tools(input, expected_input_hash, tools, stop),
+        )
+        .map(|(hash, ())| hash)
     }
 
     pub fn file_use(&self) -> Result<Arc<FileUse>> {
@@ -156,11 +234,18 @@ impl Scratch {
         let stop = &stop.clone().with_file_use(self.file_use()?);
         stop.check()?;
         request.validate()?;
-        let mut probing = Stage::unknown(stop.progress.as_ref(), ProgressPhase::Probe)?;
-        process::verify_tools(&self.tools, &request.tools, stop)?;
-        probing.finish()?;
         let key = request.key()?;
         let candidate = self.root.join(&key);
+        let defer_progress = matches!(request.operation, crate::Operation::Remux { .. })
+            && request.source.size <= REMUX_EAGER_PROGRESS_BYTES;
+        let mut probing = Stage::unknown(
+            (!defer_progress)
+                .then_some(stop.progress.as_ref())
+                .flatten(),
+            ProgressPhase::Probe,
+        )?;
+        self.verify_tools_pre(&request.tools, stop)?;
+        probing.finish()?;
         if candidate.try_exists()? {
             let report = self.report(request, stop)?;
             let phase = if matches!(request.operation, crate::Operation::Remux { .. }) {
@@ -181,10 +266,15 @@ impl Scratch {
         }
         let partial = self.root.join(format!("{key}.partial"));
         fs::create_dir(&partial)?;
-        let result = self.generate(request, &partial, stop);
+        let result = self.generate(request, &partial, stop, defer_progress);
         match result {
-            Ok(report) => {
-                let mut progress = Stage::unknown(stop.progress.as_ref(), ProgressPhase::Publish)?;
+            Ok((report, reported_progress)) => {
+                let mut progress = Stage::unknown(
+                    reported_progress
+                        .then_some(stop.progress.as_ref())
+                        .flatten(),
+                    ProgressPhase::Publish,
+                )?;
                 let published = stop
                     .check()
                     .and_then(|_| fs::rename(&partial, &candidate).map_err(Error::from))
@@ -215,7 +305,7 @@ impl Scratch {
         let stop = &stop.clone().with_file_use(self.file_use()?);
         stop.check()?;
         let encoded = request.canonical()?;
-        process::verify_tools(&self.tools, &request.tools, stop)?;
+        self.verify_tools_pre(&request.tools, stop)?;
         if self.cache_usage()?.0 >= MAX_CANDIDATES {
             return Err(Error::Capacity);
         }
@@ -231,17 +321,12 @@ impl Scratch {
             let lock = self.lock()?;
             let mut progress = Stage::unknown(stop.progress.as_ref(), ProgressPhase::Probe)?;
             let info = crate::image::inspect(&self.tools, &lock, &partial, request, stop)?;
-            if process::file_hash(&input, MAX_SOURCE_BYTES, stop)? != request.source.hash {
-                return Err(Error::Changed);
-            }
-            process::verify_tools(&self.tools, &request.tools, stop)?;
+            self.verify_input_and_tools(&input, &request.source.hash, &request.tools, stop)?;
             stop.check()?;
             progress.finish()?;
             Ok(info)
         })();
-        let cleanup = fs::remove_dir_all(&partial)
-            .and_then(|_| File::open(&self.root)?.sync_all())
-            .map_err(Error::from);
+        let cleanup = fs::remove_dir_all(&partial).map_err(Error::from);
         match (result, cleanup) {
             (Ok(value), Ok(())) => Ok(value),
             (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
@@ -284,7 +369,6 @@ impl Scratch {
         if offset != source.size || hash.finalize().to_hex().as_str() != source.hash {
             return Err(Error::Changed);
         }
-        file.sync_all()?;
         progress.finish()?;
         Ok(())
     }
@@ -294,10 +378,14 @@ impl Scratch {
         request: &crate::video_probe::ProbeRequest,
         stop: &Stop,
     ) -> Result<crate::VideoSourceInfo> {
-        let stop = &stop.clone().with_file_use(self.file_use()?);
+        let mut stop = stop.clone().with_file_use(self.file_use()?);
+        if request.source.size <= REMUX_EAGER_PROGRESS_BYTES {
+            stop.progress = None;
+        }
+        let stop = &stop;
         stop.check()?;
         let encoded = request.canonical()?;
-        process::verify_tools(&self.tools, &request.tools, stop)?;
+        self.verify_tools_pre(&request.tools, stop)?;
         if self.cache_usage()?.0 >= MAX_CANDIDATES {
             return Err(Error::Capacity);
         }
@@ -314,14 +402,9 @@ impl Scratch {
             let lock = self.lock()?;
             let mut progress = Stage::unknown(stop.progress.as_ref(), ProgressPhase::Probe)?;
             let streams = crate::video::inspect(&self.tools, &lock, &partial, stop)?;
-            if process::file_hash(&input, MAX_SOURCE_BYTES, stop)? != request.source.hash {
-                return Err(Error::Changed);
-            }
             // Re-read the original CAS as well as the copy; a replaced/corrupt
             // source during probing must not be hidden by the private input.
-            self.verify_probe_source(&request.source, stop)
-                .map_err(probe_source_error)?;
-            process::verify_tools(&self.tools, &request.tools, stop)?;
+            self.verify_probe_post(&input, &request.source, &request.tools, stop)?;
             stop.check()?;
             progress.finish()?;
             Ok(crate::VideoSourceInfo {
@@ -330,9 +413,7 @@ impl Scratch {
                 streams,
             })
         })();
-        let cleanup = fs::remove_dir_all(&partial)
-            .and_then(|_| File::open(&self.root)?.sync_all())
-            .map_err(Error::from);
+        let cleanup = fs::remove_dir_all(&partial).map_err(Error::from);
         crate::run::combine(result, cleanup)
     }
 
@@ -363,25 +444,45 @@ impl Scratch {
         request: &DerivationRequest,
         directory: &Path,
         stop: &Stop,
-    ) -> Result<DerivationReport> {
+        defer_progress: bool,
+    ) -> Result<(DerivationReport, bool)> {
         let started = Instant::now();
         let input = directory.join("input");
         let output_name = format!("output.{}", request.operation.extension());
         let output = directory.join(&output_name);
-        self.copy_source(&request.source, &input, stop)?;
+        let copy_stop = if defer_progress {
+            let mut quiet = stop.clone();
+            quiet.progress = None;
+            quiet
+        } else {
+            stop.clone()
+        };
+        self.copy_source(&request.source, &input, &copy_stop)?;
         let source_copy_ms = millis(started.elapsed());
         let lock = self.lock()?;
-        let dimensions = if request.operation.is_image() {
+        let (dimensions, video_source, reported_progress) = if request.operation.is_image() {
             let mut progress = Stage::unknown(stop.progress.as_ref(), ProgressPhase::Transcode)?;
             let dimensions = crate::image::generate(&self.tools, &lock, directory, request, stop)?;
             progress.finish()?;
-            dimensions
+            (dimensions, None, true)
         } else {
-            crate::video::generate(&self.tools, &lock, directory, request, stop)?;
-            None
+            let (source, reported) = crate::video::generate(
+                &self.tools,
+                &lock,
+                directory,
+                request,
+                stop,
+                defer_progress,
+            )?;
+            (None, Some(source), reported || !defer_progress)
         };
         let validate = Instant::now();
-        let mut progress = Stage::unknown(stop.progress.as_ref(), ProgressPhase::Verify)?;
+        let mut progress = Stage::unknown(
+            reported_progress
+                .then_some(stop.progress.as_ref())
+                .flatten(),
+            ProgressPhase::Verify,
+        )?;
         if request.operation.is_image() {
             crate::image::verify(
                 &self.tools,
@@ -392,18 +493,28 @@ impl Scratch {
                 stop,
             )?;
         } else {
-            crate::video::verify(&self.tools, &lock, directory, request, stop)?;
+            crate::video::verify(
+                &self.tools,
+                &lock,
+                directory,
+                request,
+                video_source.as_ref().ok_or(Error::Worker)?,
+                stop,
+            )?;
         }
         let meta = output.symlink_metadata()?;
         if !meta.is_file() || meta.len() == 0 || meta.len() > request.operation.output_limit() {
             return Err(Error::Capacity);
         }
-        let output_hash = process::file_hash(&output, request.operation.output_limit(), stop)?;
         // Check the copied input after tools, too. Tools never receive a CAS path.
-        if process::file_hash(&input, MAX_SOURCE_BYTES, stop)? != request.source.hash {
-            return Err(Error::Changed);
-        }
-        process::verify_tools(&self.tools, &request.tools, stop)?;
+        let output_hash = self.verify_generated_post(
+            &output,
+            request.operation.output_limit(),
+            &input,
+            &request.source.hash,
+            &request.tools,
+            stop,
+        )?;
         progress.finish()?;
         let report = DerivationReport {
             request: request.clone(),
@@ -441,7 +552,7 @@ impl Scratch {
         report_file.sync_all()?;
         File::open(output)?.sync_all()?;
         File::open(directory)?.sync_all()?;
-        Ok(report)
+        Ok((report, reported_progress))
     }
 
     pub fn report(&self, request: &DerivationRequest, stop: &Stop) -> Result<DerivationReport> {
@@ -478,16 +589,26 @@ impl Scratch {
         if self.lock.lock().expect("media scratch lock").is_none() {
             return Ok(());
         }
-        for path in self.directories()? {
+        let directories = self.directories()?;
+        for path in &directories {
             fs::remove_dir_all(path)?;
         }
-        File::open(&self.root)?.sync_all()?;
+        if !directories.is_empty() {
+            File::open(&self.root)?.sync_all()?;
+        }
         self.lock.lock().expect("media scratch lock").take();
         // No explicit unlock: a surviving child owns a duplicate of this same
         // open description even if the worker is killed before close completes.
         self.file_use.lock().expect("media CAS use lock").take();
         Ok(())
     }
+}
+
+fn verify_input(input: &Path, expected_hash: &str, stop: &Stop) -> Result<()> {
+    if process::file_hash(input, MAX_SOURCE_BYTES, stop)? != expected_hash {
+        return Err(Error::Changed);
+    }
+    Ok(())
 }
 
 fn probe_source_error(error: Error) -> Error {
@@ -510,20 +631,56 @@ fn probe_source_error(error: Error) -> Error {
 }
 
 pub(crate) fn tree_bytes(root: &Path, limit: usize) -> Result<u64> {
-    fn visit(path: &Path, count: &mut usize, limit: usize, depth: u8) -> Result<u64> {
+    tree_bytes_with(root, limit, false)
+}
+
+pub(crate) fn live_tree_bytes(root: &Path, limit: usize) -> Result<u64> {
+    tree_bytes_with(root, limit, true)
+}
+
+fn tree_bytes_with(root: &Path, limit: usize, allow_vanishing: bool) -> Result<u64> {
+    fn visit(
+        path: &Path,
+        count: &mut usize,
+        limit: usize,
+        depth: u8,
+        allow_vanishing: bool,
+    ) -> Result<u64> {
         if depth > 4 {
             return Err(Error::Capacity);
         }
+        let entries = match fs::read_dir(path) {
+            Ok(entries) => entries,
+            Err(error)
+                if allow_vanishing && depth > 0 && error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                return Ok(0);
+            }
+            Err(error) => return Err(error.into()),
+        };
         let mut bytes = 0_u64;
-        for entry in fs::read_dir(path)? {
-            let entry = entry?;
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) if allow_vanishing && error.kind() == std::io::ErrorKind::NotFound => {
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
             *count += 1;
             if *count > limit {
                 return Err(Error::Capacity);
             }
-            let metadata = entry.path().symlink_metadata()?;
+            let entry_path = entry.path();
+            let metadata = match entry_path.symlink_metadata() {
+                Ok(metadata) => metadata,
+                Err(error) if allow_vanishing && error.kind() == std::io::ErrorKind::NotFound => {
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
             let size = if metadata.is_dir() {
-                visit(&entry.path(), count, limit, depth + 1)?
+                visit(&entry_path, count, limit, depth + 1, allow_vanishing)?
             } else if metadata.is_file() {
                 metadata.len()
             } else {
@@ -533,7 +690,10 @@ pub(crate) fn tree_bytes(root: &Path, limit: usize) -> Result<u64> {
         }
         Ok(bytes)
     }
-    visit(root, &mut 0, limit, 0)
+    if !root.symlink_metadata()?.is_dir() {
+        return Err(Error::Invalid("nonregular scratch entry"));
+    }
+    visit(root, &mut 0, limit, 0, allow_vanishing)
 }
 
 fn millis(duration: std::time::Duration) -> u64 {

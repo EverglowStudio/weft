@@ -44,9 +44,11 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Finishing a stage never implies worker, provider or product success.
 pub struct Stage {
     reporter: Option<ProgressReporter>,
+    pending_reporter: Option<ProgressReporter>,
     value: Progress,
     phase: ProgressPhase,
     unit: ProgressUnit,
+    total_kind: ProgressTotalKind,
 }
 
 impl Stage {
@@ -57,24 +59,32 @@ impl Stage {
         total: Option<u64>,
         total_kind: ProgressTotalKind,
     ) -> Result<Self> {
+        let mut stage = Self::deferred(reporter, phase, unit, total, total_kind);
+        stage.activate()?;
+        Ok(stage)
+    }
+
+    pub fn deferred(
+        reporter: Option<&ProgressReporter>,
+        phase: ProgressPhase,
+        unit: ProgressUnit,
+        total: Option<u64>,
+        total_kind: ProgressTotalKind,
+    ) -> Self {
         let total = total.filter(|value| *value > 0);
         let total_kind = if total.is_none() {
             ProgressTotalKind::Unknown
         } else {
             total_kind
         };
-        let stage_instance = match reporter {
-            Some(reporter) => reporter
-                .begin(phase, unit, total, total_kind)
-                .map_err(|_| Error::Report)?,
-            None => 1,
-        };
-        Ok(Self {
-            reporter: reporter.cloned(),
+        Self {
+            reporter: None,
+            pending_reporter: reporter.cloned(),
             phase,
             unit,
+            total_kind,
             value: Progress {
-                stage_instance,
+                stage_instance: 1,
                 phase: phase.into(),
                 unit: unit.into(),
                 total,
@@ -82,7 +92,24 @@ impl Stage {
                 stage_state: ProgressStageState::Running.into(),
                 ..Default::default()
             },
-        })
+        }
+    }
+
+    pub fn reported(&self) -> bool {
+        self.reporter.is_some()
+    }
+
+    fn activate(&mut self) -> Result<()> {
+        if self.reporter.is_none()
+            && let Some(reporter) = self.pending_reporter.take()
+        {
+            let stage_instance = reporter
+                .begin(self.phase, self.unit, self.value.total, self.total_kind)
+                .map_err(|_| Error::Report)?;
+            self.value.stage_instance = stage_instance;
+            self.reporter = Some(reporter);
+        }
+        Ok(())
     }
 
     pub fn unknown(reporter: Option<&ProgressReporter>, phase: ProgressPhase) -> Result<Self> {
@@ -137,6 +164,9 @@ impl Stage {
     /// Raw signed out_time_us is not a proven copyts-normalized percentage.
     /// N/A and negative startup times carry no nonnegative counter.
     pub fn ffmpeg(&mut self, batch: Batch) -> Result<()> {
+        if !batch.ended {
+            self.activate()?;
+        }
         if let Some(time) = batch
             .out_time_us
             .and_then(|value| u64::try_from(value).ok())
@@ -165,5 +195,74 @@ impl Stage {
                 .map_err(|_| Error::Report),
             None => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use weft_plugin_sdk::Invocation;
+
+    fn test_reporter() -> ProgressReporter {
+        ProgressReporter::new(Invocation {
+            instance_id: "test-instance".into(),
+            request_id: "test-request".into(),
+            attempt: 1,
+            lease_id: 1,
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn deferred_stage_stays_silent_on_end_only_and_activates_on_continue() {
+        let reporter = test_reporter();
+        let mut short = Stage::deferred(
+            Some(&reporter),
+            ProgressPhase::Remux,
+            ProgressUnit::MediaMicroseconds,
+            None,
+            ProgressTotalKind::Unknown,
+        );
+        short
+            .ffmpeg(Batch {
+                out_time_us: Some(500_000),
+                ended: true,
+            })
+            .unwrap();
+        assert!(!short.reported());
+        assert!(reporter.latest().is_none());
+        assert!(matches!(
+            short.ffmpeg(Batch {
+                out_time_us: Some(100_000),
+                ended: true,
+            }),
+            Err(Error::Counter)
+        ));
+        short.finish().unwrap();
+        assert!(reporter.latest().is_none());
+
+        let mut long = Stage::deferred(
+            Some(&reporter),
+            ProgressPhase::Remux,
+            ProgressUnit::MediaMicroseconds,
+            None,
+            ProgressTotalKind::Unknown,
+        );
+        long.ffmpeg(Batch {
+            out_time_us: Some(250_000),
+            ended: false,
+        })
+        .unwrap();
+        assert!(long.reported());
+        let latest = reporter.latest().unwrap();
+        assert_eq!(latest.phase, ProgressPhase::Remux);
+        assert_eq!(latest.completed, 250_000);
+        assert_eq!(latest.stage_state, ProgressStageState::Running);
+        long.finish().unwrap();
+        assert_eq!(
+            reporter.latest().unwrap().stage_state,
+            ProgressStageState::Finished
+        );
     }
 }

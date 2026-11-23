@@ -5,7 +5,7 @@ use std::{
         fs::PermissionsExt,
         net::{UnixListener, UnixStream},
     },
-    sync::mpsc,
+    sync::{Arc, mpsc},
 };
 use weft_core::files::{FileError, FileStore, Manifest};
 
@@ -92,6 +92,9 @@ fn controlled_child() {
     std::io::stderr().write_all(&[b'e'; 4096]).unwrap();
     std::io::stderr().flush().unwrap();
     stream.write_all(b"R").unwrap();
+    if std::env::var_os("WEFT_MEDIA_TEST_REPORT_PID").is_some() {
+        stream.write_all(&std::process::id().to_be_bytes()).unwrap();
+    }
     let mut byte = [0];
     stream.read_exact(&mut byte).unwrap();
     std::process::exit(match byte[0] {
@@ -128,13 +131,13 @@ fn child_retains_both_locks_after_every_parent_duplicate_closes() {
     stream.write_all(b"E").unwrap();
     let stdout = child.0.stdout.take().unwrap();
     let stderr = child.0.stderr.take().unwrap();
-    let failed = AtomicBool::new(false);
-    let out = capture(stdout, CAPTURE_BYTES, &failed).unwrap();
-    let err = capture(stderr, STDERR_BYTES, &failed).unwrap();
+    let wakeup = Wakeup::new();
+    let out = capture(stdout, CAPTURE_BYTES, &wakeup).unwrap();
+    let err = capture(stderr, STDERR_BYTES, &wakeup).unwrap();
     assert!(child.0.wait().unwrap().success());
     assert!(out.windows(4096).any(|bytes| bytes == [b'o'; 4096]));
     assert!(err.windows(4096).any(|bytes| bytes == [b'e'; 4096]));
-    assert!(!failed.load(Ordering::Acquire));
+    assert!(!wakeup.is_overflow());
     intact_and_unlocked(&store, &manifest, &work);
 }
 
@@ -161,10 +164,7 @@ fn production_runner_holds_use_through_child_exit_and_both_pipe_joins() {
                     &paths,
                     "ffmpeg",
                     &args,
-                    Some(Directory {
-                        path: &directory,
-                        lock: &lock,
-                    }),
+                    Some(Directory::new(&directory, &lock)),
                     &stop,
                     move |pipe, failed| {
                         let bytes = capture(pipe, CAPTURE_BYTES, failed)?;
@@ -217,10 +217,7 @@ fn failed_spawn_does_not_leak_a_cas_duplicate() {
         &paths,
         "ffmpeg",
         &[],
-        Some(Directory {
-            path: &work,
-            lock: &lock,
-        }),
+        Some(Directory::new(&work, &lock)),
         &stop,
         64,
     );
@@ -271,10 +268,7 @@ async fn cancelled_work_joins_child_and_pipes_before_releasing_use() {
                     &paths,
                     "ffmpeg",
                     &args,
-                    Some(Directory {
-                        path: &path,
-                        lock: &lock,
-                    }),
+                    Some(Directory::new(&path, &lock)),
                     &stop,
                     move |pipe, failed| {
                         let result = capture(pipe, CAPTURE_BYTES, failed);
@@ -397,4 +391,137 @@ async fn probe_admission_guard_survives_all_observers_until_owned_startup_reap()
         .unwrap();
     drop(store.try_release_exact(&manifest).unwrap());
     assert_eq!(store.manifest(&manifest.hash).unwrap(), manifest);
+}
+
+#[test]
+fn overlapping_media_checks_cancel_and_reap_both_tools_on_any_failure() {
+    enum Check {
+        Video,
+        PublishedImage,
+    }
+    for check in [Check::Video, Check::PublishedImage] {
+        // Fail the probe, fail the decoder, or cancel the caller while both run.
+        for fail in [Some(0), Some(1), None] {
+            let (root, work, store, manifest, lock) = fixture();
+            let make_tool = |name: &str| {
+                let home = root.path().join(name);
+                fs::create_dir(&home).unwrap();
+                let listener = UnixListener::bind(home.join("child.sock")).unwrap();
+                let path = home.join("tool");
+                let executable = std::env::current_exe().unwrap();
+                let quote = |path: &Path| {
+                    format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
+                };
+                fs::write(&path, format!(
+                    "#!/bin/sh\nexport WEFT_MEDIA_TEST_REPORT_PID=1 TMPDIR={}\nexec {} --exact {CHILD} --ignored --nocapture\n",
+                    quote(&home.join("child")), quote(&executable)
+                )).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+                (listener, path)
+            };
+            let (header, header_path) = make_tool("header");
+            let (decode, decode_path) = make_tool("decode");
+            let paths = ToolPaths {
+                ffmpeg: Some(decode_path.clone()),
+                ffprobe: Some(header_path.clone()),
+                vips: Some(decode_path),
+                vipsheader: Some(header_path),
+            };
+            let fp = ToolFingerprint {
+                version: "ffmpeg version 7.1.1-Jellyfin".into(),
+                executable_blake3: "a".repeat(64),
+                version_output_blake3: "b".repeat(64),
+            };
+            let source = crate::CasSource {
+                hash: manifest.hash.clone(),
+                size: manifest.size,
+                version: manifest.hash.clone(),
+            };
+            let identity = ToolIdentity::Ffmpeg {
+                ffmpeg: fp.clone(),
+                ffprobe: fp,
+            };
+            let video = crate::DerivationRequest {
+                recipe_version: crate::RECIPE_VERSION,
+                source: source.clone(),
+                tools: identity.clone(),
+                operation: crate::Operation::Remux {
+                    container: crate::Container::Mp4,
+                    streams: vec![0],
+                },
+            };
+            let probe = serde_json::from_str(r#"{"streams":[]}"#).unwrap();
+            let image = crate::image::ImageInfoRequest {
+                source,
+                tools: identity,
+                kind: crate::image::ImageInfoKind::PublishedPng,
+            };
+            fs::write(
+                work.join("input"),
+                b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01",
+            )
+            .unwrap();
+            let (stop, cancel) = Stop::standalone(BOUND).child();
+            let stop = stop.with_file_use(Arc::new(store.acquire_use().unwrap()));
+            std::thread::scope(|scope| {
+                let runner = scope.spawn(|| match check {
+                    Check::Video => {
+                        crate::video::verify(&paths, &lock, &work, &video, &probe, &stop)
+                    }
+                    Check::PublishedImage => {
+                        crate::image::inspect(&paths, &lock, &work, &image, &stop).map(|_| ())
+                    }
+                });
+                let mut streams = [accept(&header), accept(&decode)];
+                let pids: Vec<_> = streams
+                    .iter_mut()
+                    .map(|s| {
+                        ready(s);
+                        let mut pid = [0; 4];
+                        s.read_exact(&mut pid).unwrap();
+                        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                        u32::from_be_bytes(pid)
+                    })
+                    .collect();
+                busy(&store, &manifest, &work);
+                match fail {
+                    Some(index) => streams[index].write_all(b"F").unwrap(),
+                    None => cancel.cancel(),
+                }
+                for stream in &mut streams {
+                    assert_eq!(
+                        stream.read(&mut [0]).unwrap(),
+                        0,
+                        "child must close its gate promptly"
+                    );
+                }
+                let error = runner.join().unwrap().unwrap_err();
+                match (fail, &check) {
+                    (None, _) => assert!(matches!(error, Error::Cancelled), "{error:?}"),
+                    (Some(index), check) => {
+                        let tool = match check {
+                            Check::Video => ["ffprobe", "ffmpeg"][index],
+                            Check::PublishedImage => ["vipsheader", "vips"][index],
+                        };
+                        assert!(
+                            matches!(error, Error::Tool { tool: actual, code: Some(19) } if actual == tool),
+                            "{error:?}"
+                        );
+                    }
+                }
+                assert!(!work.join("tool.pid").exists() && !work.join("probe.pid").exists());
+                for pid in pids {
+                    // SAFETY: signal zero observes existence without sending a signal.
+                    assert_eq!(unsafe { nix::libc::kill(pid as i32, 0) }, -1);
+                    assert_eq!(
+                        std::io::Error::last_os_error().raw_os_error(),
+                        Some(nix::libc::ESRCH)
+                    );
+                }
+            });
+            drop(stop);
+            drop(lock);
+            intact_and_unlocked(&store, &manifest, &work);
+        }
+    }
 }

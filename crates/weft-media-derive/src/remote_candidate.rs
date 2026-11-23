@@ -47,18 +47,38 @@ pub fn render_remux(
         .create_new(true)
         .open(directory.join("render.lock"))?;
     lock.try_lock().map_err(|_| Error::Worker)?;
-    video::generate(tools, &lock, directory, &request, &stop)?;
+    let (source_probe, _) = video::generate(tools, &lock, directory, &request, &stop, false)?;
     let verify = Instant::now();
-    video::verify(tools, &lock, directory, &request, &stop)?;
-    process::verify_tools(tools, &request.tools, &stop)?;
+    video::verify(tools, &lock, directory, &request, &source_probe, &stop)?;
     let output = directory.join("output.mp4");
-    let size = output.symlink_metadata()?.len();
-    if size == 0 || size > request.operation.output_limit() {
-        return Err(Error::Capacity);
-    }
+    let output_limit = request.operation.output_limit();
+    let (((), ()), (size, output_hash)) = stop.parallel(
+        |stop| {
+            stop.parallel(
+                |stop| {
+                    if input.symlink_metadata()?.len() != request.source.size
+                        || process::file_hash(&input, crate::MAX_SOURCE_BYTES, stop)?
+                            != request.source.hash
+                    {
+                        return Err(Error::Changed);
+                    }
+                    Ok(())
+                },
+                |stop| process::verify_tools(tools, &request.tools, stop),
+            )
+        },
+        |stop| {
+            let metadata = output.symlink_metadata()?;
+            let size = metadata.len();
+            if !metadata.is_file() || size == 0 || size > output_limit {
+                return Err(Error::Capacity);
+            }
+            Ok((size, process::file_hash(&output, output_limit, stop)?))
+        },
+    )?;
     Ok(DerivationReport {
         key: request.key()?,
-        output_hash: process::file_hash(&output, request.operation.output_limit(), &stop)?,
+        output_hash,
         output_size: size,
         request,
         width: None,
@@ -67,4 +87,60 @@ pub fn render_remux(
         first_generation_ms: started.elapsed().as_millis() as u64,
         validation_ms: verify.elapsed().as_millis() as u64,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires real FFmpeg and FFprobe"]
+    fn audio_only_remux_passes_packet_and_decode_verification() {
+        let directory = tempfile::tempdir().unwrap();
+        let tools = ToolPaths {
+            ffmpeg: Some(std::env::var_os("WEFT_M10_FFMPEG").unwrap().into()),
+            ffprobe: Some(std::env::var_os("WEFT_M10_FFPROBE").unwrap().into()),
+            vips: None,
+            vipsheader: None,
+        };
+        let input = directory.path().join("input");
+        assert!(
+            std::process::Command::new(tools.path("ffmpeg").unwrap())
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:duration=0.5",
+                    "-c:a",
+                    "aac",
+                    "-f",
+                    "mp4"
+                ])
+                .arg(&input)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let bytes = std::fs::read(input).unwrap();
+        let hash = blake3::hash(&bytes).to_hex().to_string();
+        let source = CasSource {
+            hash: hash.clone(),
+            size: bytes.len() as u64,
+            version: hash,
+        };
+        let report = render_remux(
+            directory.path(),
+            source,
+            vec![0],
+            &tools,
+            CancellationToken::new(),
+        )
+        .unwrap();
+        let output = std::fs::read(directory.path().join("output.mp4")).unwrap();
+        assert_eq!(report.output_size, output.len() as u64);
+        assert_eq!(report.output_hash, blake3::hash(&output).to_hex().as_str());
+    }
 }
