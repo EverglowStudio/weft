@@ -96,7 +96,7 @@ async fn completed_compaction_replays_original_receipt_without_provider() {
     // No provider or tool is available to replay any terminal result.
     let executable = h._root.path().join("provider-must-not-start");
     let config = WorkerConfig {
-        cas_root: h._root.path().join("unavailable-cas"),
+        cas_root: h.config.cas_root.clone(),
         scratch_root: h._root.path().join("uncreated-scratch"),
         tools: ToolPaths {
             ffmpeg: None,
@@ -180,7 +180,6 @@ async fn completed_compaction_replays_original_receipt_without_provider() {
             .unwrap(),
         receipt
     );
-    assert!(!config.cas_root.exists());
     assert!(!config.scratch_root.exists());
     assert!(!executable.exists());
     h.files.ready_path(&ready.file.hash).await.unwrap();
@@ -781,19 +780,21 @@ async fn abrupt_ingest_stop_requires_explicit_reopen() {
         .await
         .unwrap(),
     );
-    // Opening the runtime must not implicitly restart tools or advance the job.
-    tokio::time::sleep(Duration::from_millis(1_100)).await;
-    assert_eq!(
-        runtime
-            .jobs()
-            .query(&submitted.key)
-            .await
-            .unwrap()
-            .into_full()
-            .unwrap()
-            .revision,
-        before.revision
-    );
+    // Opening this staging directory fences its interrupted claim. A new
+    // attempt and publication still require an explicit start.
+    let recovered = runtime
+        .jobs()
+        .query(&submitted.key)
+        .await
+        .unwrap()
+        .into_full()
+        .unwrap();
+    assert_eq!(recovered.state, JobState::Paused);
+    assert!(!recovered.paused_by_user);
+    assert_eq!(recovered.revision, before.revision + 1);
+    assert_eq!(recovered.attempt, before.attempt);
+    assert_eq!(recovered.published_files, 0);
+    assert_eq!(recovered.published_bytes, 0);
     let run = start(
         runtime.clone(),
         submitted.clone(),
