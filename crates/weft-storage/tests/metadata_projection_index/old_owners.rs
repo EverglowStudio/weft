@@ -59,8 +59,7 @@ async fn empty_uuid_owner_layout(url: &str, table: &str) {
         old.col(&mut column);
     }
     let mut primary = Index::create();
-    let owner = table.strip_suffix("_history").unwrap_or(table);
-    let keys: &[&str] = match owner {
+    let keys: &[&str] = match table {
         "weft_item" => &["space_id", "item_id"],
         "weft_item_edge" => &["space_id", "edge_id"],
         "weft_item_eav_int" => &[
@@ -75,11 +74,6 @@ async fn empty_uuid_owner_layout(url: &str, table: &str) {
     };
     for name in keys {
         primary.col(Alias::new(*name));
-    }
-    if table.ends_with("_history") {
-        primary
-            .col(Alias::new("input_epoch"))
-            .col(Alias::new("valid_from"));
     }
     old.primary_key(&mut primary);
     store.connection().execute(&old).await.unwrap();
@@ -111,12 +105,7 @@ async fn empty_uuid_owner_layout(url: &str, table: &str) {
 
 #[tokio::test]
 async fn sqlite_empty_uuid_owner_layouts_are_rejected_without_migration() {
-    for table in [
-        "weft_item",
-        "weft_item_edge",
-        "weft_item_eav_int",
-        "weft_item_eav_int_history",
-    ] {
+    for table in ["weft_item", "weft_item_edge", "weft_item_eav_int"] {
         let dir = tempfile::tempdir().unwrap();
         let url = format!(
             "sqlite://{}?mode=rwc",

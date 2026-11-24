@@ -10,11 +10,7 @@ use super::{
 };
 use serde_json::{Value, json};
 use std::{path::Path, time::Instant};
-use weft_storage::{
-    Store,
-    items::*,
-    sea_orm::{SqliteTransactionMode, TransactionOptions, TransactionTrait},
-};
+use weft_storage::{Store, items::*};
 
 pub(super) use view_input::{
     SettledViews, close, guard, input, settled, summary, verify_settled_duplicates,
@@ -181,7 +177,7 @@ impl Call {
         }
     }
 
-    async fn execute(&self, store: &Store, point: &ItemReadPoint) -> Result<Page> {
+    async fn execute(&self, store: &Store) -> Result<Page> {
         let duration_ms;
         macro_rules! timed {
             ($future:expr) => {{
@@ -193,19 +189,19 @@ impl Call {
         }
         let (value, through, more) = match self {
             Self::DateGroups(r) => {
-                let p = timed!(store.item_date_groups_at(&space(), point, r));
+                let p = timed!(store.item_date_groups(&space(), r));
                 (json!(p.entries), p.through, p.has_more)
             }
             Self::DateMembers(r) => {
-                let p = timed!(store.item_date_members_at(&space(), point, r));
+                let p = timed!(store.item_date_members(&space(), r));
                 (json!(p.entries.iter().map(|r| json!({"id": r.item.id, "field_used": r.field_used, "family": r.family})).collect::<Vec<_>>()), p.through, p.has_more)
             }
             Self::DateCount(r) => {
-                let p = timed!(store.item_date_count_at(&space(), point, r));
+                let p = timed!(store.item_date_count(&space(), r));
                 (json!(p), String::new(), false)
             }
             Self::Members(r) => {
-                let p = timed!(store.item_selection_members_at(&space(), point, r));
+                let p = timed!(store.item_selection_members(&space(), r));
                 (
                     json!(p.entries.iter().map(|r| &r.id).collect::<Vec<_>>()),
                     p.through,
@@ -213,15 +209,15 @@ impl Call {
                 )
             }
             Self::Count(r) => {
-                let p = timed!(store.item_selection_count_at(&space(), point, r));
+                let p = timed!(store.item_selection_count(&space(), r));
                 (json!(p), String::new(), false)
             }
             Self::Groups(r) => {
-                let p = timed!(store.item_selection_groups_at(&space(), point, r));
+                let p = timed!(store.item_selection_groups(&space(), r));
                 (json!(p.entries), p.through, p.has_more)
             }
             Self::Calendar(r) => {
-                let p = timed!(store.item_selection_date_groups_at(&space(), point, r));
+                let p = timed!(store.item_selection_date_groups(&space(), r));
                 require(
                     p.version == r.expected,
                     "calendar returned a different input version",
@@ -229,7 +225,7 @@ impl Call {
                 (json!(p.entries), p.through, p.has_more)
             }
             Self::Lookup(r) => {
-                let p = timed!(store.item_selection_group_lookup_at(&space(), point, r));
+                let p = timed!(store.item_selection_group_lookup(&space(), r));
                 require(
                     p.version == r.expected,
                     "group lookup returned a different input version",
@@ -245,58 +241,46 @@ impl Call {
         })
     }
 
-    async fn plan(&self, store: &Store, point: &ItemReadPoint) -> Result<Value> {
+    async fn plan(&self, store: &Store) -> Result<Value> {
         let rows = match self {
             Self::DateGroups(r) => {
                 store
-                    .item_date_explain_at(
-                        &space(),
-                        point,
-                        &DateExplainRequest::Groups { request: r.clone() },
-                    )
+                    .item_date_explain(&space(), &DateExplainRequest::Groups { request: r.clone() })
                     .await?
             }
             Self::DateMembers(r) => {
                 store
-                    .item_date_explain_at(
+                    .item_date_explain(
                         &space(),
-                        point,
                         &DateExplainRequest::Members { request: r.clone() },
                     )
                     .await?
             }
             Self::DateCount(r) => {
                 store
-                    .item_date_explain_at(
-                        &space(),
-                        point,
-                        &DateExplainRequest::Count { request: r.clone() },
-                    )
+                    .item_date_explain(&space(), &DateExplainRequest::Count { request: r.clone() })
                     .await?
             }
             Self::Members(r) => {
                 store
-                    .item_selection_explain_at(
+                    .item_selection_explain(
                         &space(),
-                        point,
                         &ItemSelectionExplainRequest::Members { request: r.clone() },
                     )
                     .await?
             }
             Self::Count(r) => {
                 store
-                    .item_selection_explain_at(
+                    .item_selection_explain(
                         &space(),
-                        point,
                         &ItemSelectionExplainRequest::Count { request: r.clone() },
                     )
                     .await?
             }
             Self::Groups(r) => {
                 store
-                    .item_selection_explain_at(
+                    .item_selection_explain(
                         &space(),
-                        point,
                         &ItemSelectionExplainRequest::Groups { request: r.clone() },
                     )
                     .await?
@@ -420,7 +404,7 @@ fn stats(
 
 async fn measure(
     store: &Store,
-    point: &ItemReadPoint,
+
     call: &Call,
     expected: &Expected<'_>,
     offset: usize,
@@ -432,7 +416,7 @@ async fn measure(
     eprintln!("view_probe case={name} position={position} phase=measure_begin");
     // First access is an N1 boundary, not an OS-cache claim. Plans and oracle
     // preparation are excluded, and exact counts are never hidden in group reads.
-    let first = call.execute(store, point).await?;
+    let first = call.execute(store).await?;
     let initial_ms = first.duration_ms;
     expected.verify(&first, offset)?;
     reports.push(stats(
@@ -444,11 +428,11 @@ async fn measure(
         Value::Null,
     ));
     for _ in 0..options.warmup {
-        expected.verify(&call.execute(store, point).await?, offset)?;
+        expected.verify(&call.execute(store).await?, offset)?;
     }
     let mut times = Vec::with_capacity(options.samples);
     for _ in 0..options.samples {
-        let page = call.execute(store, point).await?;
+        let page = call.execute(store).await?;
         times.push(page.duration_ms);
         expected.verify(&page, offset)?;
         require(
@@ -466,7 +450,7 @@ async fn measure(
         position,
         &times,
         options.warmup,
-        call.plan(store, point).await?,
+        call.plan(store).await?,
     ));
     eprintln!("view_probe case={name} position={position} phase=measure_end");
     Ok(first)
@@ -474,7 +458,7 @@ async fn measure(
 
 async fn pages(
     store: &Store,
-    point: &ItemReadPoint,
+
     mut call: Call,
     expected: &Expected<'_>,
     name: &str,
@@ -483,14 +467,14 @@ async fn pages(
     reports: &mut Vec<Value>,
 ) -> Result<()> {
     eprintln!("view_probe case={name} phase=pages_begin");
-    let first = call.execute(store, point).await?;
+    let first = call.execute(store).await?;
     let first_end = expected.verify(&first, 0)?;
     let mut calls = vec![call.clone()];
     let mut initial = vec![first];
     let mut offsets = vec![0];
     if initial[0].more {
         call.after(initial[0].through.clone());
-        let second = call.execute(store, point).await?;
+        let second = call.execute(store).await?;
         expected.verify(&second, first_end)?;
         require(
             second.through != initial[0].through,
@@ -516,7 +500,7 @@ async fn pages(
     for round in 0..options.warmup + options.samples {
         for slot in 0..calls.len() {
             let index = (round + slot) % calls.len();
-            let page = calls[index].execute(store, point).await?;
+            let page = calls[index].execute(store).await?;
             expected.verify(&page, offsets[index])?;
             require(
                 page.through == initial[index].through && page.more == initial[index].more,
@@ -538,7 +522,7 @@ async fn pages(
             positions[index],
             &times[index],
             options.warmup,
-            calls[index].plan(store, point).await?,
+            calls[index].plan(store).await?,
         );
         report["repeat_order"] =
             json!("first/continuation rotate each round; each position is a separate population");
@@ -556,7 +540,7 @@ async fn pages(
                 "view traversal exceeded source bound",
             )?;
             call.after(previous.clone());
-            let page = call.execute(store, point).await?;
+            let page = call.execute(store).await?;
             require(page.through != previous, "view traversal cursor stalled")?;
             offset = expected.verify(&page, offset)?;
             previous = page.through;
@@ -578,7 +562,6 @@ async fn hierarchy(
     options: &Options,
     reports: &mut Vec<Value>,
 ) -> Result<()> {
-    let point = &ItemReadPoint::Current;
     let years = oracle.groups(zone, State::default(), None);
     reports.push(
         json!({"case": format!("date/{}/year-siblings", zone.name()),
@@ -589,7 +572,6 @@ async fn hierarchy(
         let call = Call::DateGroups(group_request(dates(zone, false, false), None, limit));
         pages(
             store,
-            point,
             call,
             &Expected::Rows(years.iter().map(|k| json!(k)).collect()),
             &format!("date/{}/year/limit{limit}", zone.name()),
@@ -614,7 +596,6 @@ async fn hierarchy(
         let name = format!("date/{}/{parent:?}/limit4", zone.name());
         pages(
             store,
-            point,
             Call::DateGroups(request.clone()),
             &Expected::Rows(keys.iter().map(|k| json!(k)).collect()),
             &name,
@@ -634,7 +615,6 @@ async fn hierarchy(
         };
         pages(
             store,
-            point,
             Call::Calendar(selected),
             &Expected::Rows(keys.iter().map(|k| json!(k)).collect()),
             &format!("selection/{}/{parent:?}/limit4", zone.name()),
@@ -664,7 +644,7 @@ async fn hierarchy(
                 );
                 let call =
                     Call::DateGroups(group_request(dates(zone, false, false), Some(parent), 128));
-                let page = call.execute(store, point).await?;
+                let page = call.execute(store).await?;
                 groups += expected.verify(&page, 0)?;
                 require(
                     !page.more,
@@ -716,7 +696,6 @@ async fn readonly(
             let name = format!("date/{}/members-{index}/page128", zone.name());
             pages(
                 store,
-                &ItemReadPoint::Current,
                 Call::DateMembers(DateMemberRequest {
                     selection: selection.clone(),
                     filter: filter.clone(),
@@ -734,7 +713,6 @@ async fn readonly(
             let count = oracle.members(zone, State::default(), &filter, false).len();
             measure(
                 store,
-                &ItemReadPoint::Current,
                 &Call::DateCount(DateCountRequest {
                     selection: selection.clone(),
                     filter: filter.clone(),
@@ -751,7 +729,6 @@ async fn readonly(
             if index == 0 {
                 pages(
                     store,
-                    &ItemReadPoint::Current,
                     Call::Members(ItemSelectionMemberRequest {
                         scope: scope(selection, filter.clone()),
                         order: vec![],
@@ -778,7 +755,6 @@ async fn readonly(
         });
         measure(
             store,
-            &ItemReadPoint::Current,
             &Call::DateCount(DateCountRequest {
                 selection: strict.clone(),
                 filter: DateMemberFilter::All,
@@ -794,7 +770,6 @@ async fn readonly(
         .await?;
         measure(
             store,
-            &ItemReadPoint::Current,
             &Call::DateMembers(DateMemberRequest {
                 selection: strict,
                 filter: DateMemberFilter::All,
@@ -829,7 +804,6 @@ async fn readonly(
     );
     pages(
         store,
-        &ItemReadPoint::Current,
         Call::Groups(ItemGroupRequest {
             scope: group_scope.clone(),
             selector: selector.clone(),
@@ -867,7 +841,6 @@ async fn readonly(
         });
         measure(
             store,
-            &ItemReadPoint::Current,
             &Call::Lookup(request),
             &expected,
             0,
@@ -895,7 +868,7 @@ fn threshold_scope() -> ItemSelectionScope {
 
 async fn threshold(
     store: &Store,
-    point: &ItemReadPoint,
+
     count: u64,
     name: &str,
     options: &Options,
@@ -911,7 +884,6 @@ async fn threshold(
     ] {
         measure(
             store,
-            point,
             &Call::Count(ItemSelectionCountRequest {
                 scope: threshold_scope(),
                 mode,
@@ -956,134 +928,8 @@ fn file_bytes(fixture: &Fixture) -> Result<Value> {
         };
         files.insert(name.into(), value);
     }
-    Ok(
-        json!({"files": files, "retained_table_bytes": "unknown", "temporary_peak_bytes": "unknown",
-        "boundary": "live file stat outside query timers; no attribution of total DB/WAL bytes to retained rows"}),
-    )
-}
-
-fn empty_members() -> ItemSelectionMemberRequest {
-    let mut scope = threshold_scope();
-    scope.unit_predicate = ItemPredicate::Ids { ids: vec![] };
-    ItemSelectionMemberRequest {
-        scope,
-        order: vec![],
-        after: String::new(),
-        limit: 1,
-    }
-}
-
-async fn acquire(store: &Store, fixture: &Fixture, edits: &mut Edits) -> Result<f64> {
-    let started = Instant::now();
-    // The existing borrowed Store API lets the token be fsynced before commit.
-    // This avoids an unidentifiable owner if the process dies after acquisition.
-    // It uses the normal lifecycle fence and no application SQL writes.
-    require(
-        store.connection().get_database_backend() == weft_storage::sea_orm::DbBackend::Sqlite,
-        "view scale is the native SQLite fixture",
-    )?;
-    let tx = store
-        .connection()
-        .begin_with_options(TransactionOptions {
-            sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
-            ..Default::default()
-        })
-        .await?;
-    let intent: Result<()> = async {
-        weft_storage::lock_file_lifecycle(&tx).await?;
-        let token = Store::item_retain_current_in_transaction(
-            &tx,
-            &space(),
-            &format!("vq4-{}", edits.attempt_id),
-        )
-        .await?;
-        require(
-            token.version == ItemReadVersion::from(&edits.state),
-            "retained acquisition changed its source version",
-        )?;
-        super::successor::check_token(fixture, &token)?;
-        edits.token = Some(token);
-        edits.acquisition_committed = false;
-        edits.save(fixture)?;
-        Ok(())
-    }
-    .await;
-    if let Err(error) = intent {
-        let rollback = tx.rollback().await;
-        return Err(format!("retained intent: {error}; rollback: {:?}", rollback.err()).into());
-    }
-    tx.commit().await?;
-    edits.acquisition_committed = true;
-    edits.save(fixture)?;
-    Ok(millis(started))
-}
-
-async fn release(store: &Store, fixture: &Fixture, edits: &mut Edits) -> Result<Value> {
-    let Some(token) = edits.token.clone() else {
-        return Ok(json!({"owned": false}));
-    };
-    let was_releasing = edits.releasing;
-    edits.releasing = true;
-    let intent = edits.save(fixture);
-    let start = Instant::now();
-    let result = store.item_release_retained(&token).await;
-    let elapsed = millis(start);
-    let already_absent = matches!(result, Err(ItemError::StaleVersion))
-        && (was_releasing || !edits.acquisition_committed);
-    if !already_absent {
-        result.map_err(|error| {
-            format!(
-                "retained release: {error}; intent: {:?}",
-                intent.as_ref().err().map(ToString::to_string)
-            )
-        })?;
-    }
-    // Keep the independently observed release result even if an intent fsync
-    // failed; ordinary failures still attempt release rather than leak an owner.
-    edits.token = None;
-    edits.releasing = false;
-    let invalid = store
-        .item_selection_members_at(&space(), &ItemReadPoint::Retained(token), &empty_members())
-        .await;
-    require(
-        matches!(invalid, Err(ItemError::StaleVersion)),
-        "released retained token remained readable",
-    )?;
-    let saved = edits.save(fixture);
-    if intent.is_err() || saved.is_err() {
-        return Err(format!(
-            "retained owner released, but witness save failed: intent={:?}; final={:?}",
-            intent.err().map(|e| e.to_string()),
-            saved.err().map(|e| e.to_string())
-        )
-        .into());
-    }
-    Ok(
-        json!({"owned": true, "released": true, "already_absent_after_interrupted_release": already_absent,
-        "released_token_rejected": true, "duration_ms": elapsed}),
-    )
-}
-
-async fn recover_token(store: &Store, fixture: &Fixture, edits: &mut Edits) -> Result<()> {
-    let Some(token) = edits.token.clone() else {
-        return Ok(());
-    };
-    match store
-        .item_selection_members_at(&space(), &ItemReadPoint::Retained(token), &empty_members())
-        .await
-    {
-        Ok(_) => {
-            edits.acquisition_committed = true;
-            edits.save(fixture)?;
-        }
-        Err(ItemError::StaleVersion) if !edits.acquisition_committed || edits.releasing => {
-            edits.token = None;
-            edits.releasing = false;
-            edits.save(fixture)?;
-        }
-        Err(error) => return Err(error.into()),
-    }
-    Ok(())
+    Ok(json!({"files": files, "temporary_peak_bytes": "unknown",
+        "boundary": "live file stat outside query timers; total live database and WAL file bytes"}))
 }
 
 async fn cold_members(
@@ -1092,7 +938,6 @@ async fn cold_members(
     edits: &Edits,
     oracle: &Oracle,
 ) -> Result<Value> {
-    let point = ItemReadPoint::Retained(edits.token.clone().ok_or("retained token missing")?);
     let ids = vec![
         fixture.id(oracle::FIRST_TAIL)?,
         fixture.id(oracle::SECOND_TAIL)?,
@@ -1105,9 +950,7 @@ async fn cold_members(
         after: String::new(),
         limit: 128,
     });
-    let old = request.execute(store, &point).await?;
-    Expected::Rows(vec![]).verify(&old, 0)?;
-    let new = request.execute(store, &ItemReadPoint::Current).await?;
+    let new = request.execute(store).await?;
     Expected::Rows(ids.iter().map(|id| json!(id)).collect()).verify(&new, 0)?;
     let group = ItemSelectionDateGroupRequest {
         scope,
@@ -1116,24 +959,17 @@ async fn cold_members(
         direction: ItemSortDirection::Asc,
         after: String::new(),
         limit: 4,
-        expected: ItemReadVersion::from(&edits.initial_state),
+        expected: ItemReadVersion::from(&edits.state),
     };
-    let old_calendar = Call::Calendar(group.clone());
-    let old_group = old_calendar.execute(store, &point).await?;
-    Expected::Rows(vec![]).verify(&old_group, 0)?;
-    let mut current_group = group;
-    current_group.expected = ItemReadVersion::from(&edits.state);
-    let new_calendar = Call::Calendar(current_group);
-    let new_group = new_calendar.execute(store, &ItemReadPoint::Current).await?;
+    let new_calendar = Call::Calendar(group);
+    let new_group = new_calendar.execute(store).await?;
     // Both tails are kind0/1, hence their only calendar group is Unknown.
     Expected::Rows(vec![json!(DateGroupKey::Unknown)]).verify(&new_group, 0)?;
     let count = Call::Count(ItemSelectionCountRequest {
         scope: threshold_scope(),
         mode: DateCountMode::Exact,
     });
-    let old_count = count.execute(store, &point).await?;
-    Expected::Exact(json!({"value": 799, "exact": true})).verify(&old_count, 0)?;
-    let now_count = count.execute(store, &ItemReadPoint::Current).await?;
+    let now_count = count.execute(store).await?;
     Expected::Exact(json!({"value": 801, "exact": true})).verify(&now_count, 0)?;
     require(
         oracle
@@ -1151,24 +987,14 @@ async fn cold_members(
         "threshold source oracle differs",
     )?;
     Ok(
-        json!({"old_count": 799, "current_count": 801, "cold_member_ids": ids,
-        "old_members": old.value, "current_members": new.value, "old_groups": old_group.value, "current_groups": new_group.value,
-        "old_member_ms": old.duration_ms, "current_member_ms": new.duration_ms,
-        "old_group_ms": old_group.duration_ms, "current_group_ms": new_group.duration_ms,
-        "old_exact_count_ms": old_count.duration_ms, "current_exact_count_ms": now_count.duration_ms,
-        "plans": {"retained/cold-members": request.plan(store, &point).await?,
-            "current/cold-members": request.plan(store, &ItemReadPoint::Current).await?,
-            "retained/cold-exact-count": count.plan(store, &point).await?,
-            "current/cold-exact-count": count.plan(store, &ItemReadPoint::Current).await?,
-            "retained/cold-selection-calendar": old_calendar.plan(store, &point).await?,
-            "current/cold-selection-calendar": new_calendar.plan(store, &ItemReadPoint::Current).await?},
-        "initial_retained_reads": "one ordinal-ordered page of two members; no count/group prefetch"}),
+        json!({"current_count": 801, "member_ids": ids, "members": new.value, "groups": new_group.value,
+        "member_ms": new.duration_ms, "group_ms": new_group.duration_ms, "exact_count_ms": now_count.duration_ms,
+        "plans": {"members": request.plan(store).await?, "count": count.plan(store).await?, "calendar": new_calendar.plan(store).await?}}),
     )
 }
 
-async fn date_refresh(store: &Store, fixture: &mut Fixture, edits: &Edits) -> Result<Value> {
+async fn date_refresh(store: &Store, fixture: &mut Fixture) -> Result<Value> {
     let id = fixture.id(super::model::WORK_START + oracle::DATE_EDIT_WORK)?;
-    let point = ItemReadPoint::Retained(edits.token.clone().ok_or("retained date token missing")?);
     let mut rows = vec![];
     for (key, old_present) in [
         (
@@ -1204,14 +1030,7 @@ async fn date_refresh(store: &Store, fixture: &mut Fixture, edits: &Edits) -> Re
         });
         let expected_row =
             json!({"id": id, "field_used": "vq_date", "family": DateFamily::Instant});
-        let old = request.execute(store, &point).await?;
-        Expected::Rows(if old_present {
-            vec![expected_row.clone()]
-        } else {
-            vec![]
-        })
-        .verify(&old, 0)?;
-        let new = request.execute(store, &ItemReadPoint::Current).await?;
+        let new = request.execute(store).await?;
         Expected::Rows(if old_present {
             vec![]
         } else {
@@ -1219,10 +1038,7 @@ async fn date_refresh(store: &Store, fixture: &mut Fixture, edits: &Edits) -> Re
         })
         .verify(&new, 0)?;
         rows.push(
-            json!({"group": key, "retained_ms": old.duration_ms, "current_ms": new.duration_ms,
-            "retained_members": old.value, "current_members": new.value,
-            "retained_plan": request.plan(store, &point).await?,
-            "current_plan": request.plan(store, &ItemReadPoint::Current).await?}),
+            json!({"group": key, "current_ms": new.duration_ms, "members": new.value, "plan": request.plan(store).await?}),
         );
     }
     Ok(
@@ -1269,29 +1085,13 @@ async fn restored(store: &Store, fixture: &mut Fixture) -> Result<()> {
 }
 
 async fn cleanup(store: &Store, fixture: &mut Fixture, edits: &mut Edits) -> Result<Value> {
-    let restore_result: Result<Vec<Value>> = async {
-        let mut steps = vec![];
-        while edits.completed < 6 {
-            steps.push(edits.step(store, fixture).await?);
-        }
-        restored(store, fixture).await?;
-        Ok(steps)
+    let mut steps = Vec::new();
+    while edits.completed < 6 {
+        steps.push(edits.step(store, fixture).await?);
     }
-    .await;
-    // Release is attempted independently even when restoration fails.
-    let released = release(store, fixture, edits).await;
-    match (restore_result, released) {
-        (Ok(steps), Ok(release)) => {
-            edits.done(fixture)?;
-            Ok(json!({"restore_steps": steps, "release": release}))
-        }
-        (restore, release) => Err(format!(
-            "view cleanup: restore={:?}; release={:?}",
-            restore.err().map(|e| e.to_string()),
-            release.err().map(|e| e.to_string())
-        )
-        .into()),
-    }
+    restored(store, fixture).await?;
+    edits.done(fixture)?;
+    Ok(json!({"restore_steps": steps}))
 }
 
 async fn cycle(
@@ -1304,35 +1104,8 @@ async fn cycle(
     resumed: bool,
 ) -> Result<Value> {
     let initial_bytes = file_bytes(fixture)?;
-    if resumed {
-        recover_token(store, fixture, edits).await?;
-    }
-    // Resuming a previously restored failed attempt proves its settlement; it
-    // does not manufacture a new cold-retained observation from an old token.
-    if edits.completed > 0 && edits.token.is_none() {
-        let cleanup = cleanup(store, fixture, edits).await?;
-        let mut result = json!({"status": "resumed_cleanup_only", "cold_boundary": "unknown_after_resume", "cleanup": cleanup});
-        if fixture.successor.is_some() {
-            let mut proofs = vec![];
-            for applied in &edits.applied {
-                proofs.push(view_input::duplicate(store, applied).await?);
-            }
-            result["duplicate_proofs"] = json!(proofs);
-        }
-        return Ok(result);
-    }
-    let acquire_ms = if edits.token.is_none() {
-        Some(acquire(store, fixture, edits).await?)
-    } else {
-        None
-    };
-    let point = ItemReadPoint::Retained(edits.token.clone().ok_or("retained owner missing")?);
     let mut evidence = edits.evidence.clone().unwrap_or_else(|| json!({}));
     evidence["resumed"] = json!(resumed);
-    if fixture.successor.is_some() && evidence.get("input").is_none() {
-        evidence["input"] = json!(edits.token);
-        evidence["owner"] = json!(format!("vq4-{}", edits.attempt_id));
-    }
     if edits.completed == 0 {
         let request = Call::Members(ItemSelectionMemberRequest {
             scope: threshold_scope(),
@@ -1340,9 +1113,9 @@ async fn cycle(
             after: String::new(),
             limit: 2,
         });
-        eprintln!("view_probe case=retained_initial phase=begin");
-        let small = request.execute(store, &point).await?;
-        eprintln!("view_probe case=retained_initial phase=end");
+        eprintln!("view_probe case=initial phase=begin");
+        let small = request.execute(store).await?;
+        eprintln!("view_probe case=initial phase=end");
         expected_members(
             oracle,
             Zone::Utc,
@@ -1357,33 +1130,17 @@ async fn cycle(
         .verify(&small, 0)?;
         require(
             small.value.as_array().is_some_and(|v| v.len() == 2) && small.more,
-            "retained initial page is not exactly two members",
+            "initial page is not exactly two members",
         )?;
         evidence["initial_page"] =
             json!({"rows": small.value, "duration_ms": small.duration_ms, "limit": 2});
-        threshold(
-            store,
-            &ItemReadPoint::Current,
-            799,
-            "initial-799",
-            options,
-            reports,
-        )
-        .await?;
+        threshold(store, 799, "initial-799", options, reports).await?;
     }
     let mut writes = vec![];
     while edits.completed < 2 {
         writes.push(edits.step(store, fixture).await?);
         let count = 799 + u64::from(edits.completed);
-        threshold(
-            store,
-            &ItemReadPoint::Current,
-            count,
-            &format!("rise-{count}"),
-            options,
-            reports,
-        )
-        .await?;
+        threshold(store, count, &format!("rise-{count}"), options, reports).await?;
     }
     if edits.completed == 2 {
         evidence["cold"] = cold_members(store, fixture, edits, oracle).await?;
@@ -1394,7 +1151,7 @@ async fn cycle(
                 after: String::new(),
                 limit: 2,
             })
-            .plan(store, &point)
+            .plan(store)
             .await?;
         evidence["held_bytes"] = file_bytes(fixture)?;
         edits.evidence = Some(evidence.clone());
@@ -1402,7 +1159,7 @@ async fn cycle(
         writes.push(edits.step(store, fixture).await?);
     }
     if edits.completed == 3 {
-        evidence["date_refresh"] = date_refresh(store, fixture, edits).await?;
+        evidence["date_refresh"] = date_refresh(store, fixture).await?;
         edits.evidence = Some(evidence.clone());
         edits.save(fixture)?;
         writes.push(edits.step(store, fixture).await?);
@@ -1410,107 +1167,21 @@ async fn cycle(
     while edits.completed < 6 {
         writes.push(edits.step(store, fixture).await?);
         let count = if edits.completed == 5 { 800 } else { 799 };
-        threshold(
-            store,
-            &ItemReadPoint::Current,
-            count,
-            &format!("fall-{count}"),
-            options,
-            reports,
-        )
-        .await?;
+        threshold(store, count, &format!("fall-{count}"), options, reports).await?;
     }
     restored(store, fixture).await?;
     let mut duplicate_proofs = vec![];
     for applied in &edits.applied {
         duplicate_proofs.push(view_input::duplicate(store, applied).await?);
     }
-    let released = release(store, fixture, edits).await?;
     evidence["status"] = json!("passed");
-    evidence["cold_boundary"] = json!(if resumed {
-        "unknown_after_resume"
-    } else {
-        "first access to these members/groups through this retained input after mutation; OS caches retained"
-    });
-    evidence["acquire_ms"] = json!(acquire_ms);
     evidence["writes"] = json!(writes);
     evidence["initial_bytes"] = initial_bytes;
-    evidence["released_bytes"] = file_bytes(fixture)?;
-    evidence["release"] = released;
+    evidence["final_bytes"] = file_bytes(fixture)?;
     evidence["duplicate_proofs"] = json!(duplicate_proofs);
     edits.evidence = Some(evidence.clone());
     edits.done(fixture)?;
     Ok(evidence)
-}
-
-async fn settle_only(store: &Store, fixture: &mut Fixture, mut edits: Edits) -> Result<Value> {
-    require(
-        edits.completed == 6
-            && edits.finished
-            && edits.token.is_none()
-            && !view_input::edit_next(fixture).try_exists()?,
-        "settle-only only supports the fully restored stopped cycle",
-    )?;
-    let initial = fixture.state(store).await?;
-    let expected = fixture
-        .successor
-        .as_ref()
-        .ok_or("successor context missing")?
-        .expected_after
-        .clone();
-    require(
-        initial == expected && edits.state == expected,
-        "settlement state differs from durable parent chain",
-    )?;
-    let evidence = edits
-        .evidence
-        .as_ref()
-        .ok_or("stopped retained evidence missing")?;
-    let token: RetainedItemInput = serde_json::from_value(evidence["input"].clone())?;
-    let prior_release = evidence["release"].clone();
-    require(
-        prior_release["released"] == true && prior_release["released_token_rejected"] == true,
-        "stopped parent did not durably record release",
-    )?;
-    edits.begin_recovery(fixture)?;
-    // Three fixed Items only; no readonly oracle or Unknown members scan.
-    restored(store, fixture).await?;
-    let mut proofs = vec![];
-    for applied in &edits.applied {
-        proofs.push(view_input::duplicate(store, applied).await?);
-    }
-    let start = Instant::now();
-    let released = store.item_release_retained(&token).await;
-    let duration_ms = millis(start);
-    require(
-        matches!(released, Err(ItemError::StaleVersion)),
-        "settlement parent token was not already released as its durable evidence states",
-    )?;
-    let rejected = store
-        .item_selection_members_at(
-            &space(),
-            &ItemReadPoint::Retained(token.clone()),
-            &empty_members(),
-        )
-        .await;
-    require(
-        matches!(rejected, Err(ItemError::StaleVersion)),
-        "settled parent token remains readable",
-    )?;
-    edits.done(fixture)?;
-    let state = fixture.state(store).await?;
-    require(
-        state == initial,
-        "settlement duplicates/release changed logical state",
-    )?;
-    Ok(
-        json!({"settlement": super::successor::settlement_provenance(fixture)?,
-        "initial_state": initial, "state": state, "new_batches": 0, "duplicate_batches": proofs.len(),
-        "duplicate_proofs": proofs, "cases": [], "views": summary(fixture)?,
-        "retained": {"prior_input": token, "prior_release": prior_release,
-            "current_token_rejected": true, "release": {"attempted": true, "released": false,
-                "already_absent": true, "released_token_rejected": true, "duration_ms": duration_ms}}}),
-    )
 }
 
 pub(super) async fn run(
@@ -1527,21 +1198,12 @@ pub(super) async fn run(
     let prior = Edits::load(fixture, false)?;
     let needs_resume = prior.as_ref().is_some_and(Edits::needs_resume)
         || view_input::edit_next(fixture).try_exists()?;
-    super::successor::check_view_action(fixture, prior.as_ref(), needs_resume)?;
-    if super::successor::is_settlement(fixture) {
-        require(
-            resume_from.is_none(),
-            "settle-only has an explicit stopped parent, not an implicit resume",
-        )?;
-        return settle_only(store, fixture, prior.ok_or("settlement copy missing")?).await;
-    }
     let resume = view_input::resume(fixture, "view-probe", resume_from, needs_resume)?;
     let initial_state = fixture.state(store).await?;
     let oracle = Oracle::new(fixture)?;
     let mut prior = Edits::load(fixture, resume.is_some())?;
     view_input::admit_transfer_probe(fixture, &initial_state, prior.as_ref())?;
-    if prior.as_ref().is_some_and(|v| !v.needs_resume()) && !super::successor::is_recovery(fixture)
-    {
+    if prior.as_ref().is_some_and(|v| !v.needs_resume()) {
         let edits = prior.take().ok_or("settled edits missing")?;
         let views = view_input::settled_for_repeat(fixture)?;
         let expected = super::grow::expected_after_views(fixture, &views)?;
@@ -1554,8 +1216,8 @@ pub(super) async fn run(
         return Ok(
             json!({"views": summary(fixture)?, "initial_state": initial_state, "state": expected,
             "cases": cases, "new_batches": 0, "duplicate_batches": proofs["duplicate_batches"], "duplicate_proofs": proofs,
-            "threshold_transitions": {"execution": "prior_evidence", "witness": view_input::edit_name(fixture)},
-            "retained": {"execution": "prior_evidence_not_repeated", "evidence": edits.evidence},
+            "threshold_transitions": {"execution": "prior_evidence", "witness": view_input::EDIT},
+            "edit_cycle": {"execution": "prior_evidence_not_repeated", "evidence": edits.evidence},
             "date_refresh": {"execution": "prior_evidence_not_repeated"}, "source_distribution": oracle.distribution(),
             "measurement": measurement()}),
         );
@@ -1617,7 +1279,7 @@ pub(super) async fn run(
         json!({"views": summary(fixture)?, "initial_state": initial_state, "state": fixture.state(store).await?,
         "cases": reports, "new_batches": new_batches, "duplicate_batches": duplicate_batches,
         "threshold_transitions": {"expected": [799, 800, 801, 800, 799], "writes": evidence["writes"], "resumed": resume.is_some()},
-        "date_refresh": evidence["date_refresh"], "retained": evidence, "resume_from": resume,
+        "date_refresh": evidence["date_refresh"], "edit_cycle": evidence, "resume_from": resume,
         "source_distribution": oracle.distribution(), "projection_delta": view_input::projection_delta(fixture.work_count()),
         "measurement": measurement()}),
     )
@@ -1627,6 +1289,5 @@ fn measurement() -> Value {
     json!({"timing": "only awaited public Store calls; source oracle/request construction/validation/EXPLAIN/file stat excluded; process CPU/RSS includes them",
         "formal": "100 samples +5 warmup; first/continuation rotate each round and remain separate; N1 has no quantiles; existing 37 cases untouched",
         "calendar": "page128 first screen, separately named limit4 first/continuation; Month requires Year, Day requires Month; no implicit counts",
-        "cold": "first access within a retained input, not OS-cold; resumed attempts mark this boundary unknown",
         "scope": "synthetic Metadata Items only; no Trove source mapping, native mount/FD, NAS, PG or OPFS claim"})
 }

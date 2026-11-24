@@ -108,10 +108,6 @@ async fn incoming_creator_first_related_preserves_missing_and_uuid_ties_at_both_
     let mut choices = [("a", "a1"), ("a", "a2"), ("b", "b1"), ("b", "b2")]
         .map(|(parent, edge)| (&made.created_items[parent], &made.created_edges[edge]));
     choices.sort_unstable(); // target UUID first, terminal edge UUID second
-    let retained = store
-        .item_retain_current(&key, &uuid::Uuid::now_v7().to_string())
-        .await
-        .unwrap();
     let change = store
         .item_mutate(
             &key,
@@ -123,26 +119,14 @@ async fn incoming_creator_first_related_preserves_missing_and_uuid_ties_at_both_
         )
         .await
         .unwrap();
-    for (point, expected, (target, edge)) in [
-        (
-            ItemReadPoint::Retained(retained.clone()),
-            request.expected.clone(),
-            choices[0],
-        ),
-        (
-            ItemReadPoint::Current,
-            ItemReadVersion::from(&change.state),
-            choices[1],
-        ),
-    ] {
+    {
+        let expected = ItemReadVersion::from(&change.state);
+        let (target, edge) = choices[1];
         let request = ItemFirstRelatedRequest {
             expected,
             ..request.clone()
         };
-        let page = store
-            .item_first_related_at(&key, &point, &request)
-            .await
-            .unwrap();
+        let page = store.item_first_related(&key, &request).await.unwrap();
         assert_eq!(page.version, request.expected);
         assert_eq!(
             page.entries
@@ -159,18 +143,16 @@ async fn incoming_creator_first_related_preserves_missing_and_uuid_ties_at_both_
         assert_eq!(hit.target.as_ref().map(|item| &item.id), Some(target));
         assert_eq!(hit.edge_id.as_ref(), Some(edge));
     }
-    store.item_release_retained(&retained).await.unwrap();
     store.close().await.unwrap();
 }
 
 async fn explain_first_related(
     store: &Store,
     key: &ItemSpaceKey,
-    point: &ItemReadPoint,
     request: &ItemFirstRelatedRequest,
 ) -> Vec<String> {
     let tx = store.item_query_snapshot().await.unwrap();
-    let input = QuerySource::resolve(&tx, key, point).await.unwrap();
+    let input = QuerySource::resolve(&tx, key).await.unwrap();
     assert_eq!(input.version(), &request.expected);
     let scope = ItemSelectionScope {
         selection: ItemSelection::Query {
@@ -212,7 +194,7 @@ async fn explain_first_related(
 #[tokio::test]
 async fn incoming_creator_first_related_seeks_child_edges_before_target_uuid() {
     let (store, key, _, request) = fixture().await;
-    let details = explain_first_related(&store, &key, &ItemReadPoint::Current, &request).await;
+    let details = explain_first_related(&store, &key, &request).await;
     let edge_pos = details
         .iter()
         .position(|line| {
@@ -230,75 +212,5 @@ async fn incoming_creator_first_related_seeks_child_edges_before_target_uuid() {
             .any(|line| line.starts_with("SEARCH related_t0 ") && line.contains("rowid=?")),
         "expected a target local-key point lookup after the incoming edge: {details:#?}"
     );
-    store.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn retained_first_related_seeks_both_edge_arms_by_child() {
-    let (store, key, made, request) = fixture().await;
-    let retained = store
-        .item_retain_current(&key, &uuid::Uuid::now_v7().to_string())
-        .await
-        .unwrap();
-    let change = store
-        .item_mutate(
-            &key,
-            "unlink-candidate",
-            None,
-            &[ItemMutation::Unlink {
-                edge_id: made.created_edges["a1"].clone(),
-            }],
-        )
-        .await
-        .unwrap();
-    assert_ne!(ItemReadVersion::from(&change.state), request.expected);
-    let details = explain_first_related(
-        &store,
-        &key,
-        &ItemReadPoint::Retained(retained.clone()),
-        &request,
-    )
-    .await;
-    for cte in ["MATERIALIZE related_step_0", "MATERIALIZE related_winners"] {
-        assert!(details.iter().any(|line| line == cte), "{details:#?}");
-    }
-    for index in ["weft_item_parents", "weft_item_edge_history_query_1"] {
-        assert!(
-            details
-                .iter()
-                .any(|line| line.starts_with("SEARCH related_e0 ")
-                    && line.split_whitespace().any(|word| word == index)
-                    && line.contains("child_key=?")),
-            "missing child-bound {index} search: {details:#?}"
-        );
-    }
-    // Check both physical Item inputs. A lookup on the final bounded LEFT JOIN alone
-    // would not catch an earlier scan/materialization of every target in the space.
-    for history in [false, true] {
-        assert!(
-            details.iter().any(|line| {
-                line.starts_with("SEARCH target ")
-                    && line.contains("space_id=?")
-                    && line.contains("item_id=?")
-                    && !line.contains("LEFT-JOIN")
-                    && if history {
-                        line.contains("weft_item_history_")
-                    } else {
-                        line.split_whitespace()
-                            .any(|word| matches!(word, "weft_item_natural" | "weft_item_visible"))
-                    }
-            }),
-            "missing target UUID lookup (history={history}): {details:#?}"
-        );
-    }
-    for alias in ["chosen", "target"] {
-        assert!(
-            !details
-                .iter()
-                .any(|line| line.split_whitespace().take(2).eq(["MATERIALIZE", alias])),
-            "global {alias} materialization: {details:#?}"
-        );
-    }
-    store.item_release_retained(&retained).await.unwrap();
     store.close().await.unwrap();
 }

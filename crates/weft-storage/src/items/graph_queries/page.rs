@@ -9,19 +9,16 @@ const PAGE: &str = "query_page_rows";
 fn selection(
     input: &QuerySource,
     key: &ItemSpaceKey,
-    point: &ItemReadPoint,
+
     request: &ItemQueryPageRequest,
     query: &ItemQuery,
     backend: DbBackend,
 ) -> ItemResult<(SelectStatement, String)> {
-    let binding = queries::read_point_binding(
-        point,
-        &(
-            "item-query-page-v2",
-            normalize::fingerprint(key, query)?,
-            &request.paths,
-        ),
-    )?;
+    let binding = queries::cursor_binding(&(
+        "item-query-page-v2",
+        normalize::fingerprint(key, query)?,
+        &request.paths,
+    ))?;
     let cursor = ordering::decode(&request.after, &binding, query)?;
     let shuffle = match query.order.as_slice() {
         [ItemQueryOrder::Shuffle { seed }] => Some(*seed),
@@ -175,19 +172,11 @@ fn selection(
 impl Store {
     /// Query one node page, its requested properties and the exact full count.
     /// Admission, summaries and selected properties still use this read snapshot.
+
     pub async fn item_query_page(
         &self,
         key: &ItemSpaceKey,
-        request: &ItemQueryPageRequest,
-    ) -> ItemResult<ItemQueryPage> {
-        self.item_query_page_at(key, &ItemReadPoint::Current, request)
-            .await
-    }
 
-    pub async fn item_query_page_at(
-        &self,
-        key: &ItemSpaceKey,
-        point: &ItemReadPoint,
         request: &ItemQueryPageRequest,
     ) -> ItemResult<ItemQueryPage> {
         crdt::validate_key(key)?;
@@ -195,16 +184,10 @@ impl Store {
         let query = request.query.normalized()?;
         let tx = self.item_query_snapshot().await?;
         let result = async {
-            let input = QuerySource::resolve(&tx, key, point).await?;
-            graph_schema::require_value_indexes_at(&tx, key, &query, &input).await?;
-            let (select, binding) = selection(
-                &input,
-                key,
-                point,
-                request,
-                &query,
-                tx.get_database_backend(),
-            )?;
+            let input = QuerySource::resolve(&tx, key).await?;
+            graph_schema::require_value_indexes(&tx, key, &query, &input).await?;
+            let (select, binding) =
+                selection(&input, key, request, &query, tx.get_database_backend())?;
             let rows = db!(tx.query_all(&select))?;
             let total = u64::try_from(
                 rows.first()

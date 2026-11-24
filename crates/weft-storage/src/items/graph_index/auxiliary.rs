@@ -3,29 +3,17 @@ use super::*;
 use crate::items::bulk_insert::{INDEX_LADDER, InsertLadder, build_insert, build_upsert};
 use std::collections::BTreeMap;
 
-pub(in crate::items) const PRESENCE: [&str; 5] = [
-    "space_id",
-    "owner_kind",
-    "owner_key",
-    "property_id",
-    "valid_from",
-];
-pub(in crate::items) const REFERENCES: [&str; 6] = [
+pub(in crate::items) const PRESENCE: [&str; 4] =
+    ["space_id", "owner_kind", "owner_key", "property_id"];
+pub(in crate::items) const REFERENCES: [&str; 5] = [
     "space_id",
     "owner_kind",
     "owner_key",
     "property_id",
     "target_id",
-    "valid_from",
 ];
-pub(in crate::items) const TIMES: [&str; 6] = [
-    "space_id",
-    "owner_kind",
-    "owner_key",
-    "path_id",
-    "time_key",
-    "valid_from",
-];
+pub(in crate::items) const TIMES: [&str; 5] =
+    ["space_id", "owner_kind", "owner_key", "path_id", "time_key"];
 const TABLES: [(&str, &[&str]); 3] = [
     ("weft_item_presence", &PRESENCE),
     ("weft_item_eav_ref", &REFERENCES),
@@ -46,7 +34,7 @@ static TIME_UPSERT: InsertLadder<6> = InsertLadder::new(INDEX_LADDER, |rows| {
         "weft_item_eav_date",
         TIMES,
         ["space_id", "owner_kind", "owner_key", "path_id"],
-        ["time_key", "valid_from"],
+        ["time_key"],
         rows,
     )
 });
@@ -63,9 +51,7 @@ pub(super) async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
         let mut primary = Index::create();
         for column in columns {
             let mut definition = ColumnDef::new(Alias::new(*column));
-            if *column == "valid_from" {
-                definition.big_integer().default(0);
-            } else if matches!(
+            if matches!(
                 *column,
                 "space_id" | "owner_kind" | "owner_key" | "property_id" | "path_id" | "time_key"
             ) {
@@ -86,7 +72,7 @@ pub(super) async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
                 ));
             }
             create.col(definition.not_null());
-            if !matches!(*column, "time_key" | "valid_from") {
+            if *column != "time_key" {
                 primary.col(Alias::new(*column));
             }
         }
@@ -170,16 +156,14 @@ struct TimeRow {
 
 pub(super) struct Batch {
     space_id: i64,
-    next: i64,
     presence: Vec<PresenceRow>,
     references: Vec<ReferenceRow>,
     times: Vec<TimeRow>,
 }
 impl Batch {
-    pub(super) fn new(space_id: i64, next: i64) -> Self {
+    pub(super) fn new(space_id: i64) -> Self {
         Self {
             space_id,
-            next,
             presence: Vec::new(),
             references: Vec::new(),
             times: Vec::new(),
@@ -342,7 +326,7 @@ impl Batch {
                 .then_with(|| left.owner_key.cmp(&right.owner_key))
         });
         let space_id = self.space_id;
-        let next = self.next;
+
         PRESENCE_INSERT
             .execute(
                 tx,
@@ -355,7 +339,6 @@ impl Batch {
                         row.owner_kind.into(),
                         row.owner_key.into(),
                         row.property_id.into(),
-                        next.into(),
                     ]);
                 },
             )
@@ -374,7 +357,7 @@ impl Batch {
                 .then_with(|| left.owner_key.cmp(&right.owner_key))
         });
         let space_id = self.space_id;
-        let next = self.next;
+
         REFERENCE_INSERT
             .execute(
                 tx,
@@ -388,7 +371,6 @@ impl Batch {
                         row.owner_key.into(),
                         row.property_id.into(),
                         row.target_id.to_vec().into(),
-                        next.into(),
                     ]);
                 },
             )
@@ -408,10 +390,9 @@ impl Batch {
                 .then_with(|| left.owner_key.cmp(&right.owner_key))
         });
         let space_id = self.space_id;
-        let next = self.next;
+
         for group in rows.chunk_by(|a, b| a.replace_existing == b.replace_existing) {
-            // A changed value keeps the same primary key. With no retained history
-            // to capture, update it in the batch that also writes its new validity.
+            // Changed dates retain their primary keys and can be updated in a batch.
             let ladder = if group[0].replace_existing {
                 &TIME_UPSERT
             } else {
@@ -430,7 +411,6 @@ impl Batch {
                             row.owner_key.into(),
                             row.path_id.into(),
                             row.time_key.into(),
-                            next.into(),
                         ]);
                     },
                 )

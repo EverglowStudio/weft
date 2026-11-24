@@ -356,9 +356,6 @@ async fn attempt(
 ) -> Attempt {
     let tx = persistence::begin(store).await.unwrap();
     let mut row = persistence::lock_space(&tx, &fixture.key).await.unwrap();
-    retained_inputs::require_unretained(&tx, &fixture.key)
-        .await
-        .unwrap();
     if clear {
         db!(edge::Entity::delete_many()
             .filter(
@@ -402,7 +399,7 @@ async fn attempt(
         )
         .await
     } else {
-        let mut ctx = ProjectionContext::new(&tx, &fixture.key).await.unwrap();
+        let mut ctx = ProjectionContext::new();
         project_one(&tx, &fixture.key, &mut row, &mut candidate, next, &mut ctx).await
     };
     let loads = endpoints

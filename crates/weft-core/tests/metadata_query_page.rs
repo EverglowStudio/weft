@@ -123,7 +123,7 @@ fn wire(request: &QueryItemPage) -> pb::QueryPageRequest {
         })
         .into(),
         request_json: serde_json::to_vec(&request.request).unwrap(),
-        point_json: serde_json::to_vec(&request.point).unwrap(),
+
         ..Default::default()
     }
 }
@@ -175,7 +175,7 @@ async fn combined_page_properties_total_and_version_match_direct_and_connect() {
     let first_id = made.created_items["a"].clone();
     let request = QueryItemPage {
         space: space.clone(),
-        point: ItemReadPoint::Current,
+
         request: ItemQueryPageRequest {
             query: ItemQuery {
                 scope: ItemQueryScope::All,
@@ -242,27 +242,6 @@ async fn combined_page_properties_total_and_version_match_direct_and_connect() {
     assert_eq!(empty.total, 2);
     assert_eq!(empty.version, first.version);
 
-    // Retainers are acquired locally; the query protocol only transports the read point.
-    let retain_space = space.clone();
-    let retained = node
-        .owner
-        .storage(move |store| {
-            Box::pin(async move {
-                Ok(store
-                    .item_retain_current(&retain_space, "query-page-reader")
-                    .await
-                    .unwrap())
-            })
-        })
-        .await
-        .unwrap();
-    let mut retained_request = request.clone();
-    retained_request.point = ItemReadPoint::Retained(retained.clone());
-    let retained_page = node.page(&retained_request).await;
-    assert_eq!(retained_page.page.entries, first.page.entries);
-    assert_eq!(retained_page.properties, first.properties);
-    assert_eq!(retained_page.total, first.total);
-    assert_eq!(retained_page.version, first.version);
     let changed = node
         .direct
         .item_apply(apply(
@@ -282,9 +261,8 @@ async fn combined_page_properties_total_and_version_match_direct_and_connect() {
     let current = node.page(&request).await;
     assert_eq!(current.total, 3);
     assert_eq!(current.version, ItemReadVersion::from(&changed.state));
-    assert_ne!(current.version, retained_page.version);
+    assert_ne!(current.version, first.version);
     assert_eq!(current.properties[0].values[0].value, Some(json!(95)));
-    assert_eq!(node.page(&retained_request).await, retained_page);
 
     let mut scoped = request.clone();
     scoped.request.query.scope = ItemQueryScope::Reachable {
@@ -313,14 +291,5 @@ async fn combined_page_properties_total_and_version_match_direct_and_connect() {
         scoped.request.query.scope = scope;
         node.reject_scope(&scoped).await;
     }
-    node.owner
-        .storage(move |store| {
-            Box::pin(async move {
-                store.item_release_retained(&retained).await.unwrap();
-                Ok(())
-            })
-        })
-        .await
-        .unwrap();
     node.close().await;
 }

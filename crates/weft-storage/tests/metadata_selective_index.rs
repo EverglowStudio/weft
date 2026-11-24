@@ -189,33 +189,30 @@ async fn snapshot_current_tables(
             "weft_item_edge",
             "space_id local_id edge_id doc_id created_by parent_id child_id relation_id types position alive projected_bytes valid_from name properties",
         ),
-        (
-            "weft_item_type",
-            "space_id owner_kind owner_key type_id valid_from",
-        ),
+        ("weft_item_type", "space_id owner_kind owner_key type_id"),
         (
             "weft_item_eav_int",
-            "space_id owner_kind owner_key path_id value_hi value_int valid_from",
+            "space_id owner_kind owner_key path_id value_hi value_int",
         ),
         (
             "weft_item_eav_real",
-            "space_id owner_kind owner_key path_id value_real valid_from",
+            "space_id owner_kind owner_key path_id value_real",
         ),
         (
             "weft_item_eav_str",
-            "space_id owner_kind owner_key path_id value_key value_rest slot valid_from",
+            "space_id owner_kind owner_key path_id value_key value_rest slot",
         ),
         (
             "weft_item_presence",
-            "space_id owner_kind owner_key property_id valid_from",
+            "space_id owner_kind owner_key property_id",
         ),
         (
             "weft_item_eav_ref",
-            "space_id owner_kind owner_key property_id target_id valid_from",
+            "space_id owner_kind owner_key property_id target_id",
         ),
         (
             "weft_item_eav_date",
-            "space_id owner_kind owner_key path_id time_key valid_from",
+            "space_id owner_kind owner_key path_id time_key",
         ),
         (
             "weft_item_definition",
@@ -883,11 +880,6 @@ async fn rebuild_space_isolation_contract(store: &Store) -> (ItemSpaceKey, ItemS
     assert_eq!(current_tables(store, &key, true).await, before);
 
     let other = references_contract(store).await;
-    let retained = store
-        .item_retain_current(&other, "other-space-reader")
-        .await
-        .unwrap();
-    let point = ItemReadPoint::Retained(retained.clone());
     let query = ItemQuery {
         scope: ItemQueryScope::All,
         predicate: ItemFilter::default().into(),
@@ -895,10 +887,7 @@ async fn rebuild_space_isolation_contract(store: &Store) -> (ItemSpaceKey, ItemS
     };
     let other_state = store.item_state(&other).await.unwrap();
     let other_tables = current_tables(store, &other, true).await;
-    let other_page = store
-        .item_query_at(&other, &point, &query, "", 128)
-        .await
-        .unwrap();
+    let other_page = store.item_query(&other, &query, "", 128).await.unwrap();
     assert!(!other_page.has_more);
     // This space was already rebuilt at this head while it was the sole key.
     // The scoped rebuild must match every non-key column of that full clear
@@ -913,13 +902,9 @@ async fn rebuild_space_isolation_contract(store: &Store) -> (ItemSpaceKey, ItemS
     assert_eq!(store.item_state(&other).await.unwrap(), other_state);
     assert_eq!(current_tables(store, &other, true).await, other_tables);
     assert_eq!(
-        store
-            .item_query_at(&other, &point, &query, "", 128)
-            .await
-            .unwrap(),
+        store.item_query(&other, &query, "", 128).await.unwrap(),
         other_page
     );
-    store.item_release_retained(&retained).await.unwrap();
     (key, other)
 }
 

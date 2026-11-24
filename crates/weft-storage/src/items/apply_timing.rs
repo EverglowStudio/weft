@@ -163,8 +163,8 @@ macro_rules! timed {
 pub(super) use timed;
 
 /// Fixed coarse rebuild boundaries; a successful call emits 30 begin/end events.
-/// `admission` includes validation, transaction/lifecycle/space locks and the
-/// retained-reader fence. Clear phases include their actual SQL await. Replay
+/// `admission` includes validation and transaction, lifecycle and space locks.
+/// Clear phases include their actual SQL await. Replay
 /// covers every shard of one kind; registry includes its final value/issue pass.
 /// Save includes state conversion and notification. Commit/rollback cover the
 /// actual transaction await, before cache publication, just like the apply timers.

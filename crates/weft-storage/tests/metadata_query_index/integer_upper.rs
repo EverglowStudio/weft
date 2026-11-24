@@ -30,20 +30,11 @@ fn shuffle_case(query: &ItemQuery, ids: &[String], seed: u64) -> (ItemQuery, Vec
     (query, ids)
 }
 
-async fn check_items(
-    store: &Store,
-    key: &ItemSpaceKey,
-    point: &ItemReadPoint,
-    query: &ItemQuery,
-    expected: &[String],
-) {
+async fn check_items(store: &Store, key: &ItemSpaceKey, query: &ItemQuery, expected: &[String]) {
     let mut actual = Vec::new();
     let mut after = String::new();
     for limit in [1, 3, 2].into_iter().cycle().take(32) {
-        let page = store
-            .item_query_at(key, point, query, &after, limit)
-            .await
-            .unwrap();
+        let page = store.item_query(key, query, &after, limit).await.unwrap();
         assert!(page.entries.len() <= limit as usize);
         assert!(page.entries.iter().all(|entry| entry.edge.is_none()));
         if !page.entries.is_empty() {
@@ -52,11 +43,8 @@ async fn check_items(
         actual.extend(page.entries.into_iter().map(|entry| entry.item.id));
         after = page.through;
         if !page.has_more {
-            assert_eq!(actual, expected, "{query:?} at {point:?}");
-            let tail = store
-                .item_query_at(key, point, query, &after, 1)
-                .await
-                .unwrap();
+            assert_eq!(actual, expected, "{query:?}");
+            let tail = store.item_query(key, query, &after, 1).await.unwrap();
             assert!(tail.entries.is_empty());
             assert!(!tail.has_more);
             assert_eq!(tail.through, after);
@@ -66,13 +54,7 @@ async fn check_items(
     panic!("integer upper fixture did not finish pagination");
 }
 
-async fn check_views(
-    store: &Store,
-    key: &ItemSpaceKey,
-    point: &ItemReadPoint,
-    query: &ItemQuery,
-    expected: &[String],
-) {
+async fn check_views(store: &Store, key: &ItemSpaceKey, query: &ItemQuery, expected: &[String]) {
     let mut query = query.clone();
     // Matching-only callers discard this unindexed presentation path. Their
     // own member order stays UUID, independently of the Time candidate.
@@ -120,9 +102,8 @@ async fn check_views(
     ] {
         assert_eq!(
             store
-                .item_selection_count_at(
+                .item_selection_count(
                     key,
-                    point,
                     &ItemSelectionCountRequest {
                         scope: scope.clone(),
                         mode,
@@ -134,9 +115,8 @@ async fn check_views(
         );
         assert_eq!(
             store
-                .item_date_count_at(
+                .item_date_count(
                     key,
-                    point,
                     &DateCountRequest {
                         selection: date.clone(),
                         filter: DateMemberFilter::All,
@@ -156,10 +136,7 @@ async fn check_views(
     };
     let mut actual = Vec::new();
     for _ in 0..32 {
-        let page = store
-            .item_selection_members_at(key, point, &request)
-            .await
-            .unwrap();
+        let page = store.item_selection_members(key, &request).await.unwrap();
         assert!(page.entries.len() <= 2);
         actual.extend(page.entries.into_iter().map(|item| item.id));
         request.after = page.through;
@@ -478,13 +455,12 @@ async fn contract(url: &str) {
         .collect();
     cases.extend(shuffled);
     for (query, ids) in &cases {
-        check_items(&store, &key, &ItemReadPoint::Current, query, ids).await;
+        check_items(&store, &key, query, ids).await;
     }
-    check_views(&store, &key, &ItemReadPoint::Current, &cross, &old_members).await;
+    check_views(&store, &key, &cross, &old_members).await;
     check_views(
         &store,
         &key,
-        &ItemReadPoint::Current,
         &matching(vec![bound(Lte, Integer(i64::MIN))]),
         &expected(&["min", "extremes"]),
     )
@@ -492,25 +468,16 @@ async fn contract(url: &str) {
     check_views(
         &store,
         &key,
-        &ItemReadPoint::Current,
         &matching(vec![bound(Lt, Integer(i64::MIN))]),
         &[],
     )
     .await;
-    let input = store
-        .item_retain_current(&key, "integer-upper")
-        .await
-        .unwrap();
-    let point = ItemReadPoint::Retained(input.clone());
-    let first = store
-        .item_query_at(&key, &point, &cross, "", 1)
-        .await
-        .unwrap();
+    let first = store.item_query(&key, &cross, "", 1).await.unwrap();
     assert!(first.has_more);
     assert_eq!(first.entries[0].item.id, old_members[0]);
     let (shuffled_cross, shuffled_old) = shuffle_case(&cross, &old_members, u64::MAX);
     let shuffled_first = store
-        .item_query_at(&key, &point, &shuffled_cross, "", 1)
+        .item_query(&key, &shuffled_cross, "", 1)
         .await
         .unwrap();
     assert!(shuffled_first.has_more);
@@ -537,95 +504,22 @@ async fn contract(url: &str) {
         )
         .await
         .unwrap();
-    assert!(store.item_state(&key).await.unwrap().change_head > input.version.change_head);
     let current_members = expected(&["extremes", "repeated", "mixed-unsigned", "missing"]);
-    check_items(
-        &store,
-        &key,
-        &ItemReadPoint::Current,
-        &cross,
-        &current_members,
-    )
-    .await;
-    // Same durable-store reopen path as the retained lifecycle fixture. The
-    // pinned version is genuinely historical: both values and liveness changed.
+    check_items(&store, &key, &cross, &current_members).await;
     store.close().await.unwrap();
     let store = Store::open(url).await.unwrap();
-    for (query, ids) in &cases {
-        check_items(&store, &key, &point, query, ids).await;
-    }
     let (shuffled_current_query, shuffled_current) =
         shuffle_case(&cross, &current_members, u64::MAX);
-    check_items(
-        &store,
-        &key,
-        &ItemReadPoint::Current,
-        &shuffled_current_query,
-        &shuffled_current,
-    )
-    .await;
-    let rest = store
-        .item_query_at(&key, &point, &shuffled_cross, &shuffled_first.through, 128)
-        .await
-        .unwrap();
-    assert!(!rest.has_more);
-    assert_eq!(
-        rest.entries
-            .into_iter()
-            .map(|entry| entry.item.id)
-            .collect::<Vec<_>>(),
-        shuffled_old[1..]
-    );
+    check_items(&store, &key, &shuffled_current_query, &shuffled_current).await;
     let (other_seed, _) = shuffle_case(&cross, &old_members, 0);
     assert_eq!(
         store
-            .item_query_at(&key, &point, &other_seed, &shuffled_first.through, 1)
+            .item_query(&key, &other_seed, &shuffled_first.through, 1)
             .await,
         Err(ItemError::InvalidPage)
     );
-    assert_eq!(
-        store
-            .item_query_at(
-                &key,
-                &ItemReadPoint::Current,
-                &shuffled_cross,
-                &shuffled_first.through,
-                1
-            )
-            .await,
-        Err(ItemError::InvalidPage)
-    );
-    check_items(
-        &store,
-        &key,
-        &ItemReadPoint::Current,
-        &cross,
-        &current_members,
-    )
-    .await;
-    check_views(&store, &key, &point, &cross, &old_members).await;
-    check_views(
-        &store,
-        &key,
-        &ItemReadPoint::Current,
-        &cross,
-        &current_members,
-    )
-    .await;
-    let rest = store
-        .item_query_at(&key, &point, &cross, &first.through, 128)
-        .await
-        .unwrap();
-    assert!(!rest.has_more);
-    assert_eq!(
-        rest.entries
-            .into_iter()
-            .map(|entry| entry.item.id)
-            .collect::<Vec<_>>(),
-        old_members[1..]
-    );
-    // Disabling the index clears current values, but retained admission and both
-    // historical projections must still describe the original indexed input.
+    check_items(&store, &key, &cross, &current_members).await;
+    check_views(&store, &key, &cross, &current_members).await;
     store.item_mutate(&key, "disable-index", None, &[ItemMutation::SetProperty {
         item: ItemRef::Id(made.created_items["schema-ordinal"].clone()),
         key: SCHEMA_DEFINITION_PROPERTY.into(),
@@ -637,21 +531,12 @@ async fn contract(url: &str) {
             property: "ordinal".into()
         })
     );
-    check_items(&store, &key, &point, &cross, &old_members).await;
-    check_items(&store, &key, &point, &shuffled_cross, &shuffled_old).await;
-    check_views(&store, &key, &point, &cross, &old_members).await;
-    store.item_release_retained(&input).await.unwrap();
-    assert_eq!(
-        store.item_query_at(&key, &point, &cross, "", 1).await,
-        Err(ItemError::StaleVersion)
-    );
     store.close().await.unwrap();
 }
 
 async fn check_complete_range(
     store: &Store,
     key: &ItemSpaceKey,
-    point: &ItemReadPoint,
     query: &ItemQuery,
     expected: &[String],
 ) {
@@ -680,9 +565,8 @@ async fn check_complete_range(
         };
         assert_eq!(
             store
-                .item_selection_count_at(
+                .item_selection_count(
                     key,
-                    point,
                     &ItemSelectionCountRequest {
                         scope: scope.clone(),
                         mode
@@ -701,10 +585,7 @@ async fn check_complete_range(
         let mut after = String::new();
         let mut complete = false;
         for _ in 0..=expected.len().div_ceil(128) {
-            let page = store
-                .item_query_at(key, point, &query, &after, 128)
-                .await
-                .unwrap();
+            let page = store.item_query(key, &query, &after, 128).await.unwrap();
             assert!(page.entries.len() <= 128);
             if !page.entries.is_empty() {
                 assert_ne!(after, page.through);
@@ -783,7 +664,6 @@ async fn cardinality_contract(url: &str) {
         check_complete_range(
             &store,
             &key,
-            &ItemReadPoint::Current,
             &query("cap-work", size as i64 - 1),
             &sorted((0..size).collect()),
         )
@@ -792,15 +672,10 @@ async fn cardinality_contract(url: &str) {
     check_complete_range(
         &store,
         &key,
-        &ItemReadPoint::Current,
         &query("cap-sparse", i64::MAX),
         &sorted((0..4100).step_by(1000).collect()),
     )
     .await;
-    let retained = store
-        .item_retain_current(&key, "upper-boundary")
-        .await
-        .unwrap();
     store
         .item_mutate(
             &key,
@@ -821,30 +696,18 @@ async fn cardinality_contract(url: &str) {
         .unwrap();
     store.close().await.unwrap();
     let store = Store::open(url).await.unwrap();
-    // Current now has 4096 range owners; Retained still has 4097 and uses the
-    // other complete arm, including the deleted Item and its original Type.
     check_complete_range(
         &store,
         &key,
-        &ItemReadPoint::Current,
         &query("cap-work", 4096),
         &sorted((1..4097).collect()),
     )
     .await;
-    check_complete_range(
-        &store,
-        &key,
-        &ItemReadPoint::Retained(retained.clone()),
-        &query("cap-work", 4096),
-        &sorted((0..4097).collect()),
-    )
-    .await;
-    store.item_release_retained(&retained).await.unwrap();
     store.close().await.unwrap();
 }
 
 #[tokio::test]
-async fn sqlite_integer_upper_membership_and_retained_reopen() {
+async fn sqlite_integer_upper_membership_after_reopen() {
     let directory = tempfile::tempdir().unwrap();
     let url = format!(
         "sqlite://{}?mode=rwc",
@@ -857,7 +720,7 @@ async fn sqlite_integer_upper_membership_and_retained_reopen() {
 #[cfg(feature = "postgres")]
 #[tokio::test]
 #[ignore = "requires an isolated WEFT_TEST_DATABASE_URL PostgreSQL fixture"]
-async fn postgres_integer_upper_membership_and_retained_reopen() {
+async fn postgres_integer_upper_membership_after_reopen() {
     let url = std::env::var("WEFT_TEST_DATABASE_URL").expect("isolated PostgreSQL fixture");
     assert!(url.starts_with("postgres://") || url.starts_with("postgresql://"));
     Store::migrate(&url).await.unwrap();

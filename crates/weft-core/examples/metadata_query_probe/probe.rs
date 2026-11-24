@@ -11,10 +11,7 @@ use std::{
 };
 use weft_storage::{
     Store, StoreError,
-    items::{
-        ItemError, ItemList, ItemQuery, ItemReadPoint, ItemReadVersion, ItemSpaceKey,
-        ItemSpaceState,
-    },
+    items::{ItemError, ItemList, ItemQuery, ItemReadVersion, ItemSpaceKey, ItemSpaceState},
 };
 
 type Result<T> = std::result::Result<T, &'static str>;
@@ -26,7 +23,7 @@ const RUN_SECONDS: u64 = 3600;
 
 const HELP: &str = r#"metadata_query_probe
   --database ABS --requests ABS --output NEW --samples N --warmup W
-  --read-point current|retained
+  --read-point current
 
 All paths must be absolute; NEW must not exist. N=1..1000, W=0..100.
 Requests are a regular UTF-8 JSON file, at most 1 MiB, with this shape:
@@ -47,8 +44,8 @@ item_snapshot supplies state without recovery or initialization. This probe
 never obtains fixture expectations or replacement IDs from the database.
 
 Each warmup/sample calls the first page, then a continuation ONLY if has_more.
-W is separate from N. Successful raw_ns contains only public item_query_at wall
-time, excluding JSON, hashing, state checks, retain/release and close. Failures
+W is separate from N. Successful raw_ns contains only public item_query wall
+time, excluding JSON, hashing, state checks and close. Failures
 have separate elapsed_ns; failed observations never fill a sample slot. There
 are no percentiles, including for N=1. The continuation may be absent.
 
@@ -59,10 +56,7 @@ they do not promise to interrupt SQLite's worker. Owned cleanup is drained,
 without a timeout or forced exit, and may outlast the measurement deadline.
 Hitting any limit is failure, never a successful truncated traversal.
 
-Current uses the ordinary public Current path, with no retained owner. Retained
-fixes ALL queries to one actual input and releases it before Store::close.
-Retention acquisition/release are CONTROL WRITES, including lifecycle fences.
-The database/WAL is NOT promised byte-identical in either mode. No recovery,
+The probe reads the current Item state. No recovery,
 initialization, business mutation, CAS, marker or transfer-journal operation is
 requested. Initial/final full state must match locally and pending must be zero.
 Current observations are accepted only when that full-state equality holds. Local
@@ -91,14 +85,6 @@ struct Options {
     output: PathBuf,
     samples: usize,
     warmup: usize,
-    read_point: ReadMode,
-}
-
-#[derive(Clone, Copy, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum ReadMode {
-    Current,
-    Retained,
 }
 
 #[derive(Deserialize)]
@@ -159,7 +145,6 @@ struct QueryRun<'a> {
     store: &'a Store,
     space: &'a ItemSpaceKey,
     spec: &'a NamedQuery,
-    point: &'a ItemReadPoint,
     deadline: Instant,
 }
 
@@ -216,11 +201,7 @@ fn options() -> Result<Option<Options>> {
     let output = absolute(take("--output")?)?;
     let samples: usize = take("--samples")?.parse().map_err(|_| "invalid_samples")?;
     let warmup: usize = take("--warmup")?.parse().map_err(|_| "invalid_warmup")?;
-    let read_point = match take("--read-point")?.as_str() {
-        "current" => ReadMode::Current,
-        "retained" => ReadMode::Retained,
-        _ => return Err("invalid_read_point"),
-    };
+    require(take("--read-point")? == "current", "invalid_read_point")?;
     require(
         (1..=1000).contains(&samples) && warmup <= 100,
         "invalid_sample_limits",
@@ -250,7 +231,6 @@ fn options() -> Result<Option<Options>> {
         output,
         samples,
         warmup,
-        read_point,
     }))
 }
 
@@ -389,13 +369,7 @@ async fn query_page(
         let start = Instant::now();
         let result = run
             .store
-            .item_query_at(
-                run.space,
-                run.point,
-                &run.spec.query,
-                after,
-                run.spec.page_size,
-            )
+            .item_query(run.space, &run.spec.query, after, run.spec.page_size)
             .await;
         (result, start.elapsed().as_nanos() as u64)
     };
@@ -534,7 +508,6 @@ async fn measure(
     store: &Store,
     requests: &Requests,
     spec: &NamedQuery,
-    point: &ItemReadPoint,
     options: &Options,
     run_deadline: Instant,
 ) -> QueryReport {
@@ -551,7 +524,6 @@ async fn measure(
         store,
         space: &requests.space,
         spec,
-        point,
         deadline: run_deadline.min(Instant::now() + Duration::from_secs(QUERY_SECONDS)),
     };
     let result: Result<()> = async {
@@ -595,7 +567,6 @@ async fn probe(options: &Options, requests: &Requests, report: &mut Value) {
             }
         };
     let mut before = None;
-    let mut retained = None;
     let outcome: Result<()> = async {
         let state = read_state(&store, requests).await?;
         report["state_before"] = state_summary(&state)?;
@@ -604,32 +575,9 @@ async fn probe(options: &Options, requests: &Requests, report: &mut Value) {
             before.as_ref().is_some_and(|state| state.pending == 0),
             "initial_pending_nonzero",
         )?;
-        let point = match options.read_point {
-            ReadMode::Current => ItemReadPoint::Current,
-            ReadMode::Retained => {
-                report["controlled_writes"]["retain_attempted"] = json!(true);
-                retained = Some(
-                    store
-                        .item_retain_current(
-                            &requests.space,
-                            &format!("query-probe-{}", uuid::Uuid::now_v7()),
-                        )
-                        .await
-                        .map_err(item_error)?,
-                );
-                report["controlled_writes"]["retained"] = json!(true);
-                let input = retained.as_ref().ok_or("retained_input_missing")?;
-                let matched = before
-                    .as_ref()
-                    .is_some_and(|state| input.version == ItemReadVersion::from(state));
-                report["retained_matches_initial"] = json!(matched);
-                require(matched, "state_changed_before_retain")?;
-                ItemReadPoint::Retained(input.clone())
-            }
-        };
         let deadline = Instant::now() + Duration::from_secs(RUN_SECONDS);
         for spec in &requests.queries {
-            let measured = measure(&store, requests, spec, &point, options, deadline).await;
+            let measured = measure(&store, requests, spec, options, deadline).await;
             let passed = measured.passed;
             if let Some(queries) = report["queries"].as_array_mut() {
                 queries.push(json!(measured));
@@ -641,15 +589,6 @@ async fn probe(options: &Options, requests: &Requests, report: &mut Value) {
     .await;
     if let Err(error) = outcome {
         failure(report, "measurement", error);
-    }
-    // No early returns after open: release, final state and close are independent.
-    if let Some(input) = &retained {
-        report["controlled_writes"]["release_attempted"] = json!(true);
-        let release = store.item_release_retained(input).await;
-        report["cleanup"]["retained_released"] = json!(release.is_ok());
-        if let Err(error) = release {
-            failure(report, "release_retained", item_error(error));
-        }
     }
     match read_state(&store, requests).await {
         Ok(after) => {
@@ -699,16 +638,15 @@ pub(super) async fn run() -> bool {
     let mut report = json!({
         "schema": 1, "passed": false, "requests_sha256": null,
         "samples": options.samples, "warmup": options.warmup, "percentiles": null,
-        "read_point": options.read_point,
+        "read_point": "current",
         "sample_kind": if options.samples == 1 { "single_observation" } else { "raw_observations" },
         "limits": {"request_bytes": MAX_REQUEST_BYTES, "queries": MAX_QUERIES,
             "traversal_pages": MAX_TRAVERSAL_PAGES, "query_seconds": QUERY_SECONDS, "run_seconds": RUN_SECONDS},
         "query_count": null, "queries": [], "failures": [],
-        "state_before": null, "state_after": null, "same_state": null, "retained_matches_initial": null,
+        "state_before": null, "state_after": null, "same_state": null,
         "state_hashes_are_local_only": true, "external_expectations_checked": false,
         "business_writes_requested": false, "database_bytes_unchanged_claimed": false,
-        "controlled_writes": {"retain_attempted": false, "retained": false, "release_attempted": false},
-        "cleanup": {"requests_closed": null, "retained_released": null, "store_closed": null},
+        "cleanup": {"requests_closed": null, "store_closed": null},
         "output_file_cleanup": "see_final_stdout_exit_receipt"
     });
     match load_requests(&options.requests, &mut report) {

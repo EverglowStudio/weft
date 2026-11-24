@@ -141,7 +141,7 @@ fn order(query: &mut SelectStatement, alias: &str) {
 
 /// Hydrate only the already-qualified page. These UUID constraints belong
 /// inside both native current/history arms: an outer LEFT JOIN cannot prevent
-/// SQLite from materializing an unconstrained retained view first.
+/// SQLite from scanning unrelated rows first.
 fn hydration(input: &QuerySource, key: &ItemSpaceKey, with: &mut WithClause) {
     let edge_ids = field("source_child_page", "edge_id")
         .and_where(Expr::col("child_kind").eq(2_i32))

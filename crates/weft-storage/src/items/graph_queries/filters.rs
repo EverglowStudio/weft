@@ -631,7 +631,6 @@ mod tests {
         let plan = super::super::candidate_plan(&query);
         let prepared = super::super::prepare_query(
             &QuerySource::current(),
-            &ItemReadPoint::Current,
             backend,
             &key(),
             &query,
@@ -660,7 +659,6 @@ mod tests {
             for backend in [DbBackend::Sqlite, DbBackend::Postgres] {
                 let prepared = super::super::prepare_query(
                     &QuerySource::current(),
-                    &ItemReadPoint::Current,
                     backend,
                     &key(),
                     &query,
@@ -705,11 +703,7 @@ mod tests {
             filter: equality_candidate(&query.predicate),
             ..Default::default()
         };
-        let binding = queries::read_point_binding(
-            &ItemReadPoint::Current,
-            &normalize::fingerprint(&key(), &query).unwrap(),
-        )
-        .unwrap();
+        let binding = normalize::fingerprint(&key(), &query).unwrap();
         let cursor = serde_json::json!({
             "version": 6,
             "fingerprint": binding,
@@ -720,7 +714,6 @@ mod tests {
         for backend in [DbBackend::Sqlite, DbBackend::Postgres] {
             let prepared = super::super::prepare_query(
                 &QuerySource::current(),
-                &ItemReadPoint::Current,
                 backend,
                 &key(),
                 &query,

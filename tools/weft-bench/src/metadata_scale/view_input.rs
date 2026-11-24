@@ -17,7 +17,7 @@ use std::{
 use weft_storage::{Store, items::*};
 
 const INPUT: &str = "views-input.json";
-const EDIT: &str = "views-edit.json";
+pub(super) const EDIT: &str = "views-edit.json";
 const RECEIPTS: &str = "views-input-receipts.jsonl";
 const MAX_WITNESS_BYTES: u64 = (MAX_ITEM_COMMAND_BYTES * 3) as u64;
 
@@ -61,10 +61,7 @@ fn binding(fixture: &Fixture) -> Result<Binding> {
     Ok(Binding {
         format: 1,
         formula_id: source::FORMULA.into(),
-        formula_sha256: fixture.successor.as_ref().map_or_else(
-            || format!("{:x}", digest.finalize()),
-            |context| context.historical_view_formula.clone(),
-        ),
+        formula_sha256: format!("{:x}", digest.finalize()),
         fixture_sha256: sha(&std::fs::read(fixture.root().join("fixture.json"))?),
         input_fingerprint: fixture.manifest.input_fingerprint.clone(),
         identity_blake3: fixture
@@ -78,34 +75,8 @@ fn binding(fixture: &Fixture) -> Result<Binding> {
     })
 }
 
-pub(super) fn edit_name(fixture: &Fixture) -> &'static str {
-    if fixture.successor.is_some() {
-        "million-successor-edit.json"
-    } else {
-        EDIT
-    }
-}
-
 pub(super) fn edit_next(fixture: &Fixture) -> PathBuf {
-    temporary(super::successor::witness_root(fixture), edit_name(fixture))
-}
-
-fn edit_binding(fixture: &Fixture) -> Result<Binding> {
-    if let Some(binding) = super::successor::continuation_binding(fixture)? {
-        return Ok(serde_json::from_value(binding)?);
-    }
-    if let Some(binding) = super::successor::settlement_binding(fixture) {
-        return Ok(serde_json::from_value(binding.clone())?);
-    }
-    let mut result = binding(fixture)?;
-    if fixture.successor.is_some() {
-        let mut digest = Sha256::new();
-        digest.update(include_bytes!("view_input.rs"));
-        digest.update(include_bytes!("view_oracle.rs"));
-        result.formula_sha256 = format!("{:x}", digest.finalize());
-        result.transfer_origin = Some(super::grow::execution_origin(fixture)?);
-    }
-    Ok(result)
+    temporary(fixture.root(), EDIT)
 }
 
 fn bytes(path: &Path) -> Result<Vec<u8>> {
@@ -777,8 +748,6 @@ pub(super) struct Edits {
     #[serde(flatten)]
     stamp: Stamp,
     binding: Binding,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    successor_input: Option<super::grow::Anchor>,
     pub attempt_id: String,
     close_id: String,
     invocation_id: String,
@@ -789,9 +758,6 @@ pub(super) struct Edits {
     pub last: Option<Applied>,
     pub applied: Vec<Applied>,
     pub evidence: Option<Value>,
-    pub token: Option<RetainedItemInput>,
-    pub acquisition_committed: bool,
-    pub releasing: bool,
     pub finished: bool,
     closed: bool,
     successful: bool,
@@ -799,11 +765,7 @@ pub(super) struct Edits {
 
 impl Edits {
     pub fn save(&self, fixture: &Fixture) -> Result<()> {
-        save(
-            super::successor::witness_root(fixture),
-            edit_name(fixture),
-            self,
-        )
+        save(fixture.root(), EDIT, self)
     }
 
     pub fn create(fixture: &Fixture, state: ItemSpaceState) -> Result<Self> {
@@ -812,25 +774,14 @@ impl Edits {
             "the first view edit cycle must precede growth",
         )?;
         let input: Input = load(fixture.root(), INPUT)?.ok_or("view input witness missing")?;
-        let expected = fixture
-            .successor
-            .as_ref()
-            .map_or(&input.state, |c| &c.expected_initial);
         require(
-            input.complete && input.closed && input.successful && *expected == state,
+            input.complete && input.closed && input.successful && input.state == state,
             "view probe must start immediately after its settled view input; unknown intervening writer",
         )?;
         let result = Self {
             stamp: Stamp::default(),
-            binding: edit_binding(fixture)?,
-            successor_input: fixture
-                .successor
-                .as_ref()
-                .map(|c| c.invocation.input_anchor.clone()),
-            attempt_id: fixture.successor.as_ref().map_or_else(
-                || uuid::Uuid::now_v7().to_string(),
-                |c| c.invocation.input.attempt_id.clone(),
-            ),
+            binding: binding(fixture)?,
+            attempt_id: uuid::Uuid::now_v7().to_string(),
             close_id: uuid::Uuid::now_v7().to_string(),
             invocation_id: invocation_id().into(),
             initial_state: state.clone(),
@@ -840,9 +791,6 @@ impl Edits {
             last: None,
             applied: vec![],
             evidence: None,
-            token: None,
-            acquisition_committed: false,
-            releasing: false,
             finished: false,
             closed: false,
             successful: false,
@@ -853,22 +801,12 @@ impl Edits {
 
     pub fn load(fixture: &Fixture, resumed: bool) -> Result<Option<Self>> {
         if resumed {
-            settle_next(
-                super::successor::witness_root(fixture),
-                edit_name(fixture),
-                &edit_binding(fixture)?,
-            )?;
+            settle_next(fixture.root(), EDIT, &binding(fixture)?)?;
         }
-        let result: Option<Self> =
-            load(super::successor::witness_root(fixture), edit_name(fixture))?;
+        let result: Option<Self> = load(fixture.root(), EDIT)?;
         if let Some(value) = &result {
             require(
-                value.binding == edit_binding(fixture)?
-                    && value.successor_input
-                        == super::successor::edit_identity(fixture)
-                            .map(|(anchor, _)| anchor.clone())
-                    && super::successor::edit_identity(fixture)
-                        .is_none_or(|(_, attempt)| value.attempt_id == attempt)
+                value.binding == binding(fixture)?
                     && value.completed <= 6
                     && value.applied.len() == usize::from(value.completed),
                 "view edit input or step differs",
@@ -885,12 +823,7 @@ impl Edits {
     }
 
     fn command_name(&self, index: usize) -> String {
-        let prefix = if self.successor_input.is_some() {
-            "million-query-successor-v1"
-        } else {
-            "views-edit-v1"
-        };
-        format!("{prefix}-{}-{index}", self.attempt_id)
+        format!("views-edit-v1-{}-{index}", self.attempt_id)
     }
 
     pub fn needs_resume(&self) -> bool {
@@ -967,7 +900,7 @@ impl Edits {
 
     pub fn done(&mut self, fixture: &Fixture) -> Result<()> {
         require(
-            self.completed == 6 && self.pending.is_none() && self.token.is_none(),
+            self.completed == 6 && self.pending.is_none(),
             "view cleanup is incomplete",
         )?;
         self.finished = true;
@@ -1014,7 +947,7 @@ pub(super) fn guard(fixture: &Fixture, phase: &str) -> Result<()> {
 
 pub(super) fn summary(fixture: &Fixture) -> Result<Value> {
     let input: Option<Input> = load(fixture.root(), INPUT)?;
-    let edits: Option<Edits> = load(super::successor::witness_root(fixture), edit_name(fixture))?;
+    let edits: Option<Edits> = load(fixture.root(), EDIT)?;
     Ok(
         json!({"formula_id": source::FORMULA, "input_complete": input.as_ref().is_some_and(|v| v.complete),
         "committed_works": input.as_ref().map(|v| v.committed).unwrap_or(0), "total_works": fixture.work_count(),
@@ -1024,8 +957,6 @@ pub(super) fn summary(fixture: &Fixture) -> Result<Value> {
         "attempt_id": edits.as_ref().map(|v| &v.attempt_id).or_else(|| input.as_ref().map(|v| &v.attempt_id)),
         "invocation_attempt_id": edits.as_ref().filter(|v| v.invocation_id == invocation_id()).map(|v| &v.close_id)
             .or_else(|| input.as_ref().filter(|v| v.invocation_id == invocation_id()).map(|v| &v.attempt_id)),
-        "successor_input": fixture.successor.as_ref().map(|c| &c.invocation.input_anchor),
-        "retained_token": edits.as_ref().and_then(|v| v.token.as_ref()),
         "input_witness_sha256": if fixture.root().join(INPUT).try_exists()? { Some(sha(&bytes(&fixture.root().join(INPUT))?)) } else { None }}),
     )
 }
@@ -1051,9 +982,7 @@ pub(super) fn close(
             None
         }
     } else if phase == "view-probe" {
-        if let Some(mut edits) =
-            load::<Edits>(super::successor::witness_root(fixture), edit_name(fixture))?
-        {
+        if let Some(mut edits) = load::<Edits>(fixture.root(), EDIT)? {
             if edits.invocation_id != invocation_id() {
                 return summary(fixture);
             }
@@ -1072,17 +1001,8 @@ pub(super) fn close(
     };
     let summary = summary(fixture)?;
     if let Some(attempt) = attempt.filter(|id| !id.is_empty()) {
-        let prefix = if fixture.successor.is_some() {
-            "million-successor-view-attempt"
-        } else {
-            "views-attempt"
-        };
-        let root = if phase == "view-probe" {
-            super::successor::witness_root(fixture)
-        } else {
-            fixture.root()
-        };
-        let path = root.join(format!("{prefix}-{attempt}.json"));
+        let root = fixture.root();
+        let path = root.join(format!("views-attempt-{attempt}.json"));
         let file = OpenOptions::new().write(true).create_new(true).open(path)?;
         serde_json::to_writer(
             &file,
@@ -1271,7 +1191,7 @@ fn validate_input_chain(
     Ok(chain)
 }
 
-pub(super) fn historical_settled(
+pub(super) fn settled(
     fixture: &Fixture,
     expected_start: &ItemSpaceState,
 ) -> Result<Option<SettledViews>> {
@@ -1299,7 +1219,7 @@ pub(super) fn historical_settled(
     let edits: Edits = load(fixture.root(), EDIT)?
         .ok_or("view probe must restore and close its fixed edit cycle before growth")?;
     require(
-        edits.binding == binding(fixture)? && edits.successor_input.is_none(),
+        edits.binding == binding(fixture)?,
         "historical edit binding differs",
     )?;
     require(
@@ -1307,7 +1227,6 @@ pub(super) fn historical_settled(
             && edits.completed == 6
             && edits.applied.len() == 6
             && edits.pending.is_none()
-            && edits.token.is_none()
             && edits.initial_state == current,
         "view probe has not settled from the completed input state",
     )?;
@@ -1320,51 +1239,6 @@ pub(super) fn historical_settled(
         edit_batches: 6,
         receipt_chain_sha256: chain,
         projection_delta: projection_delta(fixture.work_count()),
-    }))
-}
-
-pub(super) fn settled(
-    fixture: &Fixture,
-    expected_start: &ItemSpaceState,
-) -> Result<Option<SettledViews>> {
-    let Some(context) = &fixture.successor else {
-        return historical_settled(fixture, expected_start);
-    };
-    let history = context
-        .history
-        .as_ref()
-        .ok_or("successor history not admitted")?;
-    require(
-        history.initial_state == *expected_start,
-        "successor legacy start differs",
-    )?;
-    let edits = Edits::load(fixture, false)?.ok_or("successor edit witness missing")?;
-    require(
-        !edits.needs_resume()
-            && edits.completed == 6
-            && edits.pending.is_none()
-            && edits.token.is_none()
-            && !edit_next(fixture).try_exists()?,
-        "successor edits must restore, release and close before growth",
-    )?;
-    let (state, chain) = validate_edit_chain(
-        fixture,
-        &edits,
-        history.state.clone(),
-        history.receipt_chain_sha256.clone(),
-    )?;
-    require(
-        state == context.expected_after,
-        "successor must settle exactly six new batches",
-    )?;
-    Ok(Some(SettledViews {
-        initial_state: history.initial_state.clone(),
-        state,
-        new_batches: history.new_batches + 6,
-        input_batches: history.input_batches,
-        edit_batches: history.edit_batches + 6,
-        receipt_chain_sha256: chain,
-        projection_delta: history.projection_delta.clone(),
     }))
 }
 
@@ -1447,37 +1321,6 @@ pub(super) fn admit_transfer_probe(
     let Some(start) = super::grow::legacy_start(fixture)? else {
         return Ok(());
     };
-    if let Some(context) = &fixture.successor {
-        let initial = context.expected_initial.clone();
-        let chain = context
-            .history
-            .as_ref()
-            .ok_or("successor history missing")?
-            .receipt_chain_sha256
-            .clone();
-        if let Some(edits) = prior {
-            let (current, _) = validate_edit_chain(fixture, edits, initial, chain)?;
-            if edits.needs_resume() {
-                require(
-                    *actual == current
-                        || (edits.pending.is_some()
-                            && *actual == super::grow::advanced(&current, 0, 1)?),
-                    "successor recovery is outside its durable receipts/pending intent",
-                )?;
-            } else {
-                require(
-                    Some(actual.clone()) == super::grow::known_transfer_state(fixture)?,
-                    "successor repeat state differs",
-                )?;
-            }
-        } else {
-            require(
-                *actual == initial,
-                "fresh successor must begin at the exact derived parent state",
-            )?;
-        }
-        return Ok(());
-    }
     let input: Input = load(fixture.root(), INPUT)?.ok_or("view input witness missing")?;
     require(
         input.complete && input.closed && input.successful && input.pending.is_none(),
@@ -1541,143 +1384,19 @@ pub(super) async fn verify_settled_duplicates(
     Ok(json!({"proofs": proofs, "new_batches": 0, "duplicate_batches": 7, "state_unchanged": true}))
 }
 
-pub(super) fn historical_successor_binding(
-    fixture: &Fixture,
-    origin: super::grow::Origin,
-    formula_sha256: String,
-) -> Result<Value> {
-    let mut result = binding(fixture)?;
-    result.transfer_origin = Some(origin);
-    result.formula_sha256 = formula_sha256;
-    Ok(serde_json::to_value(result)?)
-}
-
-pub(super) fn fold_parent(
-    raw: &Value,
-    expected_binding: &Value,
-    input: &super::grow::Anchor,
-    attempt: &str,
-    history: &SettledViews,
-) -> Result<SettledViews> {
-    let edits: Edits = serde_json::from_value(raw.clone())?;
-    require(
-        serde_json::to_value(&edits.binding)? == *expected_binding
-            && edits.successor_input.as_ref() == Some(input)
-            && edits.attempt_id == attempt
-            && edits.initial_state == history.state
-            && edits.completed == 6
-            && edits.applied.len() == 6
-            && edits.finished
-            && !edits.closed
-            && !edits.successful
-            && edits.pending.is_none()
-            && edits.token.is_none()
-            && edits.acquisition_committed
-            && !edits.releasing,
-        "parent is not the exact restored but unclosed six-command attempt",
-    )?;
-    let mut state = history.state.clone();
-    let mut chain = history.receipt_chain_sha256.clone();
-    for (index, applied) in edits.applied.iter().enumerate() {
-        applied.command.validate()?;
-        let next = super::grow::advanced(&state, 0, 1)?;
-        require(
-            applied.command.name == edits.command_name(index)
-                && applied.command.before == state
-                && applied.command.end == index as u64 + 1
-                && applied.command.mutations.len() == 1
-                && applied.result.receipt.applied
-                && applied.result.receipt.durable
-                && !applied.result.receipt.duplicate
-                && applied.result.receipt.sequence == next.head
-                && applied.result.state == next
-                && applied.result.created_items.is_empty()
-                && applied.result.created_edges.is_empty(),
-            "parent durable payload/receipt does not advance the original source chain",
-        )?;
-        state = next;
-        chain = receipt_chain(&chain, &serde_json::to_vec(applied)?);
-    }
-    require(
-        state == edits.state
-            && serde_json::to_value(&edits.last)? == serde_json::to_value(edits.applied.last())?,
-        "parent terminal state/last differs from its durable commands",
-    )?;
-    let count = u64::from(edits.completed);
-    Ok(SettledViews {
-        initial_state: history.initial_state.clone(),
-        state,
-        new_batches: history
-            .new_batches
-            .checked_add(count)
-            .ok_or("parent count overflow")?,
-        input_batches: history.input_batches,
-        edit_batches: history
-            .edit_batches
-            .checked_add(count)
-            .ok_or("parent count overflow")?,
-        receipt_chain_sha256: chain,
-        projection_delta: history.projection_delta.clone(),
-    })
-}
-
-pub(super) fn verify_settlement_copy(original: &Value, settled: &Value) -> Result<()> {
-    let edits: Edits = serde_json::from_value(settled.clone())?;
-    require(
-        !edits.needs_resume()
-            && edits.completed == 6
-            && edits.pending.is_none()
-            && edits.token.is_none(),
-        "parent settlement copy has not actually restored and closed",
-    )?;
-    let mut original = original
-        .as_object()
-        .ok_or("original edit object missing")?
-        .clone();
-    let mut settled = settled
-        .as_object()
-        .ok_or("settled edit object missing")?
-        .clone();
-    for name in [
-        "revision",
-        "previous_sha256",
-        "close_id",
-        "invocation_id",
-        "closed",
-        "successful",
-    ] {
-        require(
-            original.remove(name).is_some() && settled.remove(name).is_some(),
-            "settlement field missing",
-        )?;
-    }
-    require(
-        original == settled,
-        "settlement changed historical edit payload, source or evidence",
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     // Same bounded in-memory vector as test_applied_encoding.py; never a run receipt.
-    fn parent_cycle() -> Result<(Edits, SettledViews)> {
+    #[test]
+    fn typed_applied_matches_python_and_not_sorted_raw_json() -> Result<()> {
         let initial: ItemSpaceState = serde_json::from_value(json!({
             "key": {"app_id": "metadata-scale", "workspace_id": "single-library"},
             "epoch": "mock-epoch", "peer_id": 7, "head": 41, "change_head": 41,
             "applied_version": [{"peer_id": 7, "counter": 4},
                 {"peer_id": 9007199254740993_u64, "counter": 19}],
             "pending": 0, "item_count": 17, "edge_count": 23}))?;
-        let history = SettledViews {
-            initial_state: initial.clone(),
-            state: initial.clone(),
-            new_batches: 11,
-            input_batches: 5,
-            edit_batches: 6,
-            receipt_chain_sha256: "a".repeat(64),
-            projection_delta: json!({"mock": true}),
-        };
         let mut state = initial.clone();
         let mut applied = vec![];
         let attempt = "11111111-2222-4333-8444-555555555555";
@@ -1715,50 +1434,7 @@ mod tests {
                 },
             });
         }
-        let edits = Edits {
-            stamp: Stamp {
-                revision: 10,
-                previous_sha256: Some("b".repeat(64)),
-            },
-            binding: Binding {
-                format: 1,
-                formula_id: "mock".into(),
-                formula_sha256: "c".repeat(64),
-                fixture_sha256: "d".repeat(64),
-                input_fingerprint: "mock".into(),
-                identity_blake3: "mock".into(),
-                count: 1000000,
-                batch: 1024,
-                transfer_origin: None,
-            },
-            successor_input: Some(super::super::grow::Anchor {
-                path: PathBuf::from("/mock/stopped-input"),
-                sha256: "e".repeat(64),
-            }),
-            attempt_id: attempt.into(),
-            close_id: "old-close".into(),
-            invocation_id: "old-invocation".into(),
-            initial_state: initial,
-            state,
-            completed: 6,
-            pending: None,
-            last: applied.last().cloned(),
-            applied,
-            evidence: Some(json!({"mock": true})),
-            token: None,
-            acquisition_committed: true,
-            releasing: false,
-            finished: true,
-            closed: false,
-            successful: false,
-        };
-        Ok((edits, history))
-    }
-
-    #[test]
-    fn typed_applied_matches_python_and_not_sorted_raw_json() -> Result<()> {
-        let (edits, _) = parent_cycle()?;
-        let raw = serde_json::to_value(&edits.applied[0])?;
+        let raw = serde_json::to_value(&applied[0])?;
         let restored: Applied = serde_json::from_value(raw.clone())?;
         let typed = serde_json::to_vec(&restored)?;
         assert_eq!(typed.len(), 1070);
@@ -1768,8 +1444,8 @@ mod tests {
         );
         assert_ne!(typed, serde_json::to_vec(&raw)?);
         let mut chain = "a".repeat(64);
-        for applied in &edits.applied {
-            chain = receipt_chain(&chain, &serde_json::to_vec(applied)?);
+        for applied in applied {
+            chain = receipt_chain(&chain, &serde_json::to_vec(&applied)?);
         }
         assert_eq!(
             chain,
@@ -1779,100 +1455,7 @@ mod tests {
     }
 
     #[test]
-    fn parent_fold_uses_durable_chain_and_preserves_counts_and_projection() -> Result<()> {
-        let (edits, history) = parent_cycle()?;
-        let result = fold_parent(
-            &serde_json::to_value(&edits)?,
-            &serde_json::to_value(&edits.binding)?,
-            edits.successor_input.as_ref().unwrap(),
-            &edits.attempt_id,
-            &history,
-        )?;
-        assert_eq!(
-            result.state,
-            super::super::grow::advanced(&history.state, 0, 6)?
-        );
-        assert_eq!(
-            result.new_batches,
-            history.new_batches + edits.applied.len() as u64
-        );
-        assert_eq!(
-            result.edit_batches,
-            history.edit_batches + edits.applied.len() as u64
-        );
-        assert_eq!(result.input_batches, history.input_batches);
-        assert_eq!(result.projection_delta, history.projection_delta);
-        assert_eq!(
-            result.receipt_chain_sha256,
-            "a13c5e5f5c7d280bb28f34c3ad632bd4f884f69009f176220d396dc3fd7d72aa"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn parent_fold_rejects_changed_intent_receipt_state_or_lifecycle() -> Result<()> {
-        let (edits, history) = parent_cycle()?;
-        let raw = serde_json::to_value(&edits)?;
-        for (pointer, changed) in [
-            ("/closed", json!(true)),
-            ("/successful", json!(true)),
-            ("/acquisition_committed", json!(false)),
-            ("/completed", json!(5)),
-            ("/applied/0/command/name", json!("another-attempt")),
-            ("/applied/0/command/payload_sha256", json!("0".repeat(64))),
-            ("/applied/0/result/receipt/duplicate", json!(true)),
-            ("/applied/0/result/receipt/durable", json!(false)),
-            ("/applied/0/result/state/head", json!(999)),
-            ("/state/head", json!(999)),
-        ] {
-            let mut value = raw.clone();
-            *value.pointer_mut(pointer).unwrap() = changed;
-            assert!(
-                fold_parent(
-                    &value,
-                    &serde_json::to_value(&edits.binding)?,
-                    edits.successor_input.as_ref().unwrap(),
-                    &edits.attempt_id,
-                    &history
-                )
-                .is_err(),
-                "{pointer}"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn settlement_copy_only_changes_its_six_lifecycle_fields() -> Result<()> {
-        let (edits, _) = parent_cycle()?;
-        let original = serde_json::to_value(&edits)?;
-        let mut copy = original.clone();
-        copy["revision"] = json!(13);
-        copy["previous_sha256"] = json!("f".repeat(64));
-        copy["close_id"] = json!("new-close");
-        copy["invocation_id"] = json!("new-invocation");
-        copy["closed"] = json!(true);
-        copy["successful"] = json!(true);
-        verify_settlement_copy(&original, &copy)?;
-        for (pointer, changed) in [
-            ("/successor_input/sha256", json!("0".repeat(64))),
-            ("/attempt_id", json!("new-attempt")),
-            ("/evidence/mock", json!(false)),
-            ("/binding/formula_sha256", json!("0".repeat(64))),
-            ("/closed", json!(false)),
-        ] {
-            let mut value = copy.clone();
-            *value.pointer_mut(pointer).unwrap() = changed;
-            assert!(
-                verify_settlement_copy(&original, &value).is_err(),
-                "{pointer}"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn successor_command_payload_binds_attempt_and_expected_version() -> Result<()> {
+    fn edit_command_payload_binds_attempt_and_expected_version() -> Result<()> {
         let state: ItemSpaceState = serde_json::from_value(json!({
             "key": {"app_id": "metadata-scale", "workspace_id": "single-library"},
             "peer_id": 7, "epoch": "mock-epoch", "head": 7097, "change_head": 7097,
@@ -1881,7 +1464,7 @@ mod tests {
         }))?;
         let mutation = map_set("mock-item".into(), "vq_visible", json!(true));
         let first = Command::new(
-            "million-query-successor-v1-attempt-a-0".into(),
+            "views-edit-v1-attempt-a-0".into(),
             state.clone(),
             1,
             vec![mutation.clone()],
@@ -1889,7 +1472,7 @@ mod tests {
         let retry = Command::new(first.name.clone(), state.clone(), 1, vec![mutation.clone()])?;
         assert_eq!(first.payload_sha256, retry.payload_sha256);
         let another = Command::new(
-            "million-query-successor-v1-attempt-b-0".into(),
+            "views-edit-v1-attempt-b-0".into(),
             state.clone(),
             1,
             vec![mutation.clone()],

@@ -26,12 +26,7 @@ fn range(civil: bool, start: i64, end: i64) -> DateMemberFilter {
     }
 }
 
-async fn pages_at(
-    store: &Store,
-    space: &ItemSpaceKey,
-    point: &ItemReadPoint,
-    selection: DateQuery,
-) -> Vec<DateMemberPage> {
+async fn pages(store: &Store, space: &ItemSpaceKey, selection: DateQuery) -> Vec<DateMemberPage> {
     let path = selection.fields[0]
         .instant_path
         .as_ref()
@@ -50,10 +45,7 @@ async fn pages_at(
     };
     let mut pages = Vec::new();
     for _ in 0..16 {
-        let page = store
-            .item_date_members_at(space, point, &request)
-            .await
-            .unwrap();
+        let page = store.item_date_members(space, &request).await.unwrap();
         let more = page.has_more;
         if more {
             assert_ne!(page.through, request.after);
@@ -67,7 +59,7 @@ async fn pages_at(
     panic!("single-unit fixture did not finish");
 }
 
-async fn values_and_history(store: &Store, civil: bool) {
+async fn values_across_mutations(store: &Store, civil: bool) {
     let space = key(if civil { "unit-civil" } else { "unit-instant" });
     let path = if civil { "when_day" } else { "when_ms" };
     let mut seed = vec![
@@ -177,24 +169,14 @@ async fn values_and_history(store: &Store, civil: bool) {
     }
 
     let selection = single("work", civil);
-    let old = store.item_retain_current(&space, "unit-old").await.unwrap();
-    let old_point = ItemReadPoint::Retained(old.clone());
-    let old_pages = pages_at(store, &space, &old_point, selection.clone()).await;
-    let groups = root(selection.clone(), 128);
-    let old_groups = store
-        .item_date_groups_at(&space, &old_point, &groups)
-        .await
-        .unwrap();
+    let old_pages = pages(store, &space, selection.clone()).await;
     let count = DateCountRequest {
         selection: selection.clone(),
         filter: range(civil, 0, 1),
         mode: DateCountMode::Exact,
     };
     assert_eq!(
-        store
-            .item_date_count_at(&space, &old_point, &count)
-            .await
-            .unwrap(),
+        store.item_date_count(&space, &count).await.unwrap(),
         DateCount {
             value: 1,
             exact: true
@@ -218,13 +200,19 @@ async fn values_and_history(store: &Store, civil: bool) {
         )
         .await
         .unwrap();
-    assert!(changed.state.change_head > old.version.change_head);
-    let middle = store
-        .item_retain_current(&space, "unit-middle")
+    let member_request = DateMemberRequest {
+        selection: selection.clone(),
+        filter: DateMemberFilter::All,
+        order: vec![],
+        after: String::new(),
+        limit: 2,
+    };
+    let middle_version = ItemReadVersion::from(&changed.state);
+    store
+        .item_date_members_checked(&space, &middle_version, &member_request)
         .await
         .unwrap();
-    let middle_point = ItemReadPoint::Retained(middle.clone());
-    let middle_pages = pages_at(store, &space, &middle_point, selection.clone()).await;
+    let middle_pages = pages(store, &space, selection.clone()).await;
     assert_ne!(middle_pages, old_pages);
     store
         .item_mutate(
@@ -238,33 +226,12 @@ async fn values_and_history(store: &Store, civil: bool) {
         )
         .await
         .unwrap();
-    // Both tokens now genuinely need history. Unchanged end stays in Current;
-    // old start/missing values and removed array Time come from disjoint intervals.
-    assert_eq!(
-        pages_at(store, &space, &old_point, selection.clone()).await,
-        old_pages
-    );
-    assert_eq!(
-        pages_at(store, &space, &middle_point, selection.clone()).await,
-        middle_pages
-    );
-    assert_eq!(
+    assert!(matches!(
         store
-            .item_date_groups_at(&space, &old_point, &groups)
-            .await
-            .unwrap(),
-        old_groups
-    );
-    assert_eq!(
-        store
-            .item_date_count_at(&space, &old_point, &count)
-            .await
-            .unwrap(),
-        DateCount {
-            value: 1,
-            exact: true
-        }
-    );
+            .item_date_members_checked(&space, &middle_version, &member_request)
+            .await,
+        Err(ItemError::StaleVersion)
+    ));
     assert_eq!(
         store.item_date_count(&space, &count).await.unwrap(),
         DateCount {
@@ -272,12 +239,7 @@ async fn values_and_history(store: &Store, civil: bool) {
             exact: true
         }
     );
-    assert_ne!(
-        pages_at(store, &space, &ItemReadPoint::Current, selection).await,
-        middle_pages
-    );
-    store.item_release_retained(&middle).await.unwrap();
-    store.item_release_retained(&old).await.unwrap();
+    assert_ne!(pages(store, &space, selection).await, middle_pages);
 }
 
 async fn projection_and_boundaries(store: &Store) {
@@ -453,7 +415,7 @@ async fn projection_and_boundaries(store: &Store) {
 }
 
 pub(super) async fn all(store: &Store) {
-    values_and_history(store, false).await;
-    values_and_history(store, true).await;
+    values_across_mutations(store, false).await;
+    values_across_mutations(store, true).await;
     projection_and_boundaries(store).await;
 }

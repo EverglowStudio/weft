@@ -12,8 +12,8 @@ use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, FromQueryResult, QueryFilter,
     QueryOrder, QueryResult, QuerySelect, Set,
     sea_query::{
-        Alias, Cond, Expr, ExprTrait, IntoIden, JoinType, OnConflict, Order, Query,
-        SelectStatement, SimpleExpr, TableRef,
+        Alias, Cond, Expr, ExprTrait, JoinType, OnConflict, Order, Query, SelectStatement,
+        SimpleExpr,
     },
 };
 
@@ -24,14 +24,9 @@ fn eq_col(left_table: &str, left: &str, right_table: &str, right: &str) -> Simpl
     col(left_table, left).eq(col(right_table, right))
 }
 
-/// Query identity binds the explicit read point, including the durable owner token.
-/// Current cursors retain live keyset semantics rather than binding a moving head.
-pub(super) fn read_point_binding(
-    point: &ItemReadPoint,
-    context: &impl serde::Serialize,
-) -> ItemResult<String> {
-    let bytes = serde_json::to_vec(&("weft-item-read-point-v2", point, context))
-        .map_err(|_| ItemError::InvalidPage)?;
+/// Cursor identity binds the operation, its space and its normalized request.
+pub(super) fn cursor_binding(context: &impl serde::Serialize) -> ItemResult<String> {
+    let bytes = serde_json::to_vec(context).map_err(|_| ItemError::InvalidPage)?;
     Ok(blake3::hash(&bytes).to_hex().to_string())
 }
 
@@ -61,16 +56,6 @@ fn encode_cursor(
     serde_json::to_string(&(2_u8, key, direction, anchor, id)).map_err(|_| ItemError::InvalidPage)
 }
 
-fn encode_cursor_at(
-    point: &ItemReadPoint,
-    key: &ItemSpaceKey,
-    direction: &str,
-    anchor: Option<&str>,
-    id: &str,
-) -> ItemResult<String> {
-    serde_json::to_string(&(read_point_binding(point, &())?, key, direction, anchor, id))
-        .map_err(|_| ItemError::InvalidPage)
-}
 fn decode_cursor(
     key: &ItemSpaceKey,
     direction: &str,
@@ -106,41 +91,6 @@ fn decode_cursor(
     Ok(id)
 }
 
-fn decode_cursor_at(
-    point: &ItemReadPoint,
-    key: &ItemSpaceKey,
-    direction: &str,
-    anchor: Option<&str>,
-    after: &str,
-) -> ItemResult<String> {
-    if after.is_empty() {
-        return Ok(String::new());
-    }
-    // Allow JSON escaping of both bounded scope strings plus the anchor and row ID.
-    if after.len() > 2048 {
-        return Err(ItemError::InvalidPage);
-    }
-    let (binding, scope, saved_direction, saved_anchor, id): (
-        String,
-        ItemSpaceKey,
-        String,
-        Option<String>,
-        String,
-    ) = serde_json::from_str(after).map_err(|_| ItemError::InvalidPage)?;
-    if binding != read_point_binding(point, &())?
-        || &scope != key
-        || saved_direction != direction
-        || saved_anchor.as_deref() != anchor
-    {
-        return Err(ItemError::InvalidPage);
-    }
-    if anchor.is_some() && direction != "local" {
-        crdt::edge_id(&id).map_err(|_| ItemError::InvalidPage)?;
-    } else {
-        crdt::node_id(&id).map_err(|_| ItemError::InvalidPage)?;
-    }
-    Ok(id)
-}
 fn validate_page(key: &ItemSpaceKey, limit: u32) -> ItemResult<()> {
     crdt::validate_key(key)?;
     if !(1..=MAX_ITEM_PAGE).contains(&limit) {
@@ -150,26 +100,17 @@ fn validate_page(key: &ItemSpaceKey, limit: u32) -> ItemResult<()> {
     }
 }
 
-fn ordered_cursor_at(
-    point: &ItemReadPoint,
+fn ordered_cursor(
     key: &ItemSpaceKey,
     parent: &str,
     position: &str,
     id: &str,
 ) -> ItemResult<String> {
-    serde_json::to_string(&(
-        read_point_binding(point, &())?,
-        key,
-        "ordered_children",
-        parent,
-        position,
-        id,
-    ))
-    .map_err(|_| ItemError::InvalidPage)
+    serde_json::to_string(&(3_u8, key, "ordered_children", parent, position, id))
+        .map_err(|_| ItemError::InvalidPage)
 }
 
-fn decode_ordered_cursor_at(
-    point: &ItemReadPoint,
+fn decode_ordered_cursor(
     key: &ItemSpaceKey,
     parent: &str,
     after: &str,
@@ -182,17 +123,14 @@ fn decode_ordered_cursor_at(
         return Err(ItemError::InvalidPage);
     }
     let (binding, scope, direction, saved_parent, position, id): (
-        String,
+        u8,
         ItemSpaceKey,
         String,
         String,
         String,
         String,
     ) = serde_json::from_str(after).map_err(|_| ItemError::InvalidPage)?;
-    if binding != read_point_binding(point, &())?
-        || &scope != key
-        || direction != "ordered_children"
-        || saved_parent != parent
+    if binding != 3_u8 || &scope != key || direction != "ordered_children" || saved_parent != parent
     {
         return Err(ItemError::InvalidPage);
     }
@@ -306,7 +244,7 @@ fn list_query_at(
 pub(super) fn list_page_query(
     input: &QuerySource,
     key: &ItemSpaceKey,
-    point: &ItemReadPoint,
+
     direction: &str,
     anchor: Option<&str>,
     after: &str,
@@ -314,15 +252,9 @@ pub(super) fn list_page_query(
 ) -> ItemResult<SelectStatement> {
     let ordered = direction == "children" && anchor.is_some();
     let (after_id, after_order) = if let Some(parent) = anchor.filter(|_| ordered) {
-        (
-            String::new(),
-            decode_ordered_cursor_at(point, key, parent, after)?,
-        )
+        (String::new(), decode_ordered_cursor(key, parent, after)?)
     } else {
-        (
-            decode_cursor_at(point, key, direction, anchor, after)?,
-            None,
-        )
+        (decode_cursor(key, direction, anchor, after)?, None)
     };
     let mut query = list_query_at(input, key, direction, anchor, limit)?;
     if ordered {
@@ -399,22 +331,8 @@ pub(super) fn scope_query(
                 relation.as_str(),
             )))
             .add(col("e", "alive").eq(true));
-        let edges = if input.uses_history() {
-            // Seek the endpoint in both arms before checking version validity. Using
-            // the retirement range as the access path can visit unrelated edges.
-            let candidates = Query::select()
-                .columns(QueryTable::Edge.columns().iter().copied().map(Alias::new))
-                .cond_where(input.scope(key, "e"))
-                .cond_where(edge_scope)
-                .to_owned();
-            TableRef::SubQuery(
-                Box::new(input.indexed_select(QueryTable::Edge, "e", candidates)),
-                Alias::new("e").into_iden(),
-            )
-        } else {
-            query.cond_where(edge_scope);
-            input.table_as(QueryTable::Edge, "e")
-        };
+        query.cond_where(edge_scope);
+        let edges = input.table_as(QueryTable::Edge, "e");
         query
             .join(
                 JoinType::InnerJoin,
@@ -536,26 +454,6 @@ pub(super) fn select_query(
 }
 
 fn decode_list(
-    rows: Vec<QueryResult>,
-    key: &ItemSpaceKey,
-    direction: &str,
-    anchor: Option<&str>,
-    after: &str,
-    limit: u32,
-) -> ItemResult<ItemList> {
-    decode_list_at(
-        &ItemReadPoint::Current,
-        rows,
-        key,
-        direction,
-        anchor,
-        after,
-        limit,
-    )
-}
-
-fn decode_list_at(
-    point: &ItemReadPoint,
     mut rows: Vec<QueryResult>,
     key: &ItemSpaceKey,
     direction: &str,
@@ -576,19 +474,13 @@ fn decode_list_at(
                 .map_err(|_| ItemError::Schema)?
                 .to_string();
             through = if ordered {
-                ordered_cursor_at(
-                    point,
-                    key,
-                    anchor.ok_or(ItemError::InvalidPage)?,
-                    &position,
-                    &id,
-                )?
+                ordered_cursor(key, anchor.ok_or(ItemError::InvalidPage)?, &position, &id)?
             } else {
-                encode_cursor_at(point, key, direction, anchor, &id)?
+                encode_cursor(key, direction, anchor, &id)?
             };
             Some(edge_value(&row)?)
         } else {
-            through = encode_cursor_at(point, key, direction, anchor, &item.id)?;
+            through = encode_cursor(key, direction, anchor, &item.id)?;
             None
         };
         entries.push(ItemEntry { item, edge });
@@ -660,21 +552,11 @@ impl Store {
     }
 
     pub async fn item_get(&self, key: &ItemSpaceKey, item_id: &str) -> ItemResult<Option<Item>> {
-        self.item_get_at(key, &ItemReadPoint::Current, item_id)
-            .await
-    }
-
-    pub async fn item_get_at(
-        &self,
-        key: &ItemSpaceKey,
-        point: &ItemReadPoint,
-        item_id: &str,
-    ) -> ItemResult<Option<Item>> {
         crdt::validate_key(key)?;
         crdt::node_id(item_id)?;
         let tx = self.item_query_snapshot().await?;
         let result = async {
-            let input = QuerySource::resolve(&tx, key, point).await?;
+            let input = QuerySource::resolve(&tx, key).await?;
             let query = Query::select()
                 .columns(
                     QueryTable::Item
@@ -695,26 +577,18 @@ impl Store {
     }
 
     /// Read only the metadata header, including the retained file identity.
+
     pub async fn item_summary(
         &self,
         key: &ItemSpaceKey,
-        item_id: &str,
-    ) -> ItemResult<Option<ItemSummary>> {
-        self.item_summary_at(key, &ItemReadPoint::Current, item_id)
-            .await
-    }
 
-    pub async fn item_summary_at(
-        &self,
-        key: &ItemSpaceKey,
-        point: &ItemReadPoint,
         item_id: &str,
     ) -> ItemResult<Option<ItemSummary>> {
         crdt::validate_key(key)?;
         crdt::node_id(item_id)?;
         let tx = self.item_query_snapshot().await?;
         let result = async {
-            let input = QuerySource::resolve(&tx, key, point).await?;
+            let input = QuerySource::resolve(&tx, key).await?;
             let query = Query::select()
                 .columns(
                     [
@@ -799,24 +673,12 @@ impl Store {
     pub async fn item_children(
         &self,
         key: &ItemSpaceKey,
-        parent: Option<&str>,
-        after: &str,
-        limit: u32,
-    ) -> ItemResult<ItemList> {
-        self.item_children_at(key, &ItemReadPoint::Current, parent, after, limit)
-            .await
-    }
 
-    pub async fn item_children_at(
-        &self,
-        key: &ItemSpaceKey,
-        point: &ItemReadPoint,
         parent: Option<&str>,
         after: &str,
         limit: u32,
     ) -> ItemResult<ItemList> {
-        self.item_list_at(key, point, "children", parent, after, limit)
-            .await
+        self.item_list(key, "children", parent, after, limit).await
     }
 
     /// List distinct visible parents in public UUID order. Pass the last returned
@@ -832,7 +694,7 @@ impl Store {
         validate_page(key, limit)?;
         let tx = self.item_query_snapshot().await?;
         let result = async {
-            let input = QuerySource::resolve(&tx, key, &ItemReadPoint::Current).await?;
+            let input = QuerySource::resolve(&tx, key).await?;
             let query = parent_ids_query(&input, key, child, relation, after, limit)?;
             db!(tx.query_all(&query))?
                 .iter()
@@ -846,30 +708,19 @@ impl Store {
     pub async fn item_parents(
         &self,
         key: &ItemSpaceKey,
+
         child: &str,
         after: &str,
         limit: u32,
     ) -> ItemResult<ItemList> {
-        self.item_parents_at(key, &ItemReadPoint::Current, child, after, limit)
+        self.item_list(key, "parents", Some(child), after, limit)
             .await
     }
 
-    pub async fn item_parents_at(
+    async fn item_list(
         &self,
         key: &ItemSpaceKey,
-        point: &ItemReadPoint,
-        child: &str,
-        after: &str,
-        limit: u32,
-    ) -> ItemResult<ItemList> {
-        self.item_list_at(key, point, "parents", Some(child), after, limit)
-            .await
-    }
 
-    async fn item_list_at(
-        &self,
-        key: &ItemSpaceKey,
-        point: &ItemReadPoint,
         direction: &str,
         anchor: Option<&str>,
         after: &str,
@@ -881,10 +732,10 @@ impl Store {
         }
         let tx = self.item_query_snapshot().await?;
         let result = async {
-            let input = QuerySource::resolve(&tx, key, point).await?;
-            let query = list_page_query(&input, key, point, direction, anchor, after, limit)?;
+            let input = QuerySource::resolve(&tx, key).await?;
+            let query = list_page_query(&input, key, direction, anchor, after, limit)?;
             let rows = db!(tx.query_all(&query))?;
-            decode_list_at(point, rows, key, direction, anchor, after, limit)
+            decode_list(rows, key, direction, anchor, after, limit)
         }
         .await;
         finish_read(tx, result).await
@@ -1288,55 +1139,4 @@ pub(super) fn item_value(row: item::Model) -> ItemResult<Item> {
         properties,
         body_ref: row.body_ref,
     })
-}
-
-#[cfg(test)]
-mod read_point_cursor_tests {
-    use super::*;
-
-    #[test]
-    fn directory_pages_reject_other_read_points_and_retained_owners() {
-        let key = ItemSpaceKey {
-            app_id: "cursor-test".into(),
-            workspace_id: "space".into(),
-        };
-        let parent = "00000000-0000-4000-8000-000000000001";
-        let id = "00000000-0000-4000-8000-000000000002";
-        let retained = |owner: &str| {
-            ItemReadPoint::Retained(RetainedItemInput {
-                database_id: "00000000-0000-4000-8000-000000000003".into(),
-                space: key.clone(),
-                version: ItemReadVersion {
-                    epoch: "00000000-0000-4000-8000-000000000004".into(),
-                    change_head: 7,
-                },
-                retention_id: owner.into(),
-            })
-        };
-        // Two owners may retain the same revision, but a page belongs to its owner.
-        let points = [
-            ItemReadPoint::Current,
-            retained("00000000-0000-4000-8000-000000000005"),
-            retained("00000000-0000-4000-8000-000000000006"),
-        ];
-        let position = crdt::position_bytes(vec![0x80]).unwrap().to_string();
-        for point in &points {
-            let ordered = ordered_cursor_at(point, &key, parent, &position, id).unwrap();
-            for other in &points {
-                assert_eq!(
-                    decode_ordered_cursor_at(other, &key, parent, &ordered).is_ok(),
-                    point == other,
-                );
-            }
-            for (direction, anchor) in [("children", None), ("parents", Some(parent))] {
-                let cursor = encode_cursor_at(point, &key, direction, anchor, id).unwrap();
-                for other in &points {
-                    assert_eq!(
-                        decode_cursor_at(other, &key, direction, anchor, &cursor).is_ok(),
-                        point == other,
-                    );
-                }
-            }
-        }
-    }
 }

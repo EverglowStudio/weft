@@ -90,9 +90,8 @@ message ListRequest { ItemSpaceKey space = 1; string item_id = 2; string after =
 // SQL applies every filter before LIMIT; after is scoped to this exact query.
 message QueryRequest { ItemSpaceKey space = 1; string query_json = 2; string after = 3; uint32 limit = 4; }
 // One snapshot supplies the member page, selected properties, exact total and version.
-// point_json is an explicit Current or Retained ItemReadPoint; this does not acquire a retainer.
 // Typed JSON bytes keep the complete 4 MiB result usable in both Connect codecs.
-message QueryPageRequest { ItemSpaceKey space = 1; bytes request_json = 2; bytes point_json = 3; }
+message QueryPageRequest { ItemSpaceKey space = 1; bytes request_json = 2; reserved 3; }
 message QueryPageResult { bytes result_json = 1; }
 // Bounded UTF-8 typed JSON; bytes preserve the 4 MiB budget in both codecs.
 message SelectionGroupsRequest { ItemSpaceKey space = 1; bytes request_json = 2; }

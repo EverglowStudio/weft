@@ -4,7 +4,6 @@ use super::*;
 #[derive(Clone, Debug)]
 pub struct QueryItemPage {
     pub space: ItemSpaceKey,
-    pub point: ItemReadPoint,
     pub request: ItemQueryPageRequest,
 }
 
@@ -16,7 +15,7 @@ impl ItemAccess {
         self.submit(false, move |store| {
             Box::pin(async move {
                 store
-                    .item_query_page_at(&request.space, &request.point, &request.request)
+                    .item_query_page(&request.space, &request.request)
                     .await
                     .map_err(error)
             })

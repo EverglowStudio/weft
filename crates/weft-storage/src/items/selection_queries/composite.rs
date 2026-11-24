@@ -176,12 +176,12 @@ impl<'a> Scope<'a> {
 
 impl Store {
     query_dsl::snapshot_reads! {
-        item_selection_assertion_count => item_selection_assertion_count_at(ItemAssertionCountRequest) -> DateCount: read, selection.expected;
-        item_assertion_groups => item_assertion_groups_at(ItemAssertionGroupRequest) -> ItemGroupPage: read, selection.expected;
-        item_assertion_group_lookup => item_assertion_group_lookup_at(ItemAssertionGroupLookupRequest) -> ItemGroupLookupResult: read, selection.expected;
-        item_assertion_date_groups => item_assertion_date_groups_at(ItemAssertionDateGroupRequest) -> ItemSelectionDateGroupPage: read, selection.expected;
-        item_selection_date_groups => item_selection_date_groups_at(ItemSelectionDateGroupRequest) -> ItemSelectionDateGroupPage: read, expected;
-        item_selection_group_lookup => item_selection_group_lookup_at(ItemGroupLookupRequest) -> ItemGroupLookupResult: read, expected;
+        item_selection_assertion_count(ItemAssertionCountRequest) -> DateCount: read, selection.expected;
+        item_assertion_groups(ItemAssertionGroupRequest) -> ItemGroupPage: read, selection.expected;
+        item_assertion_group_lookup(ItemAssertionGroupLookupRequest) -> ItemGroupLookupResult: read, selection.expected;
+        item_assertion_date_groups(ItemAssertionDateGroupRequest) -> ItemSelectionDateGroupPage: read, selection.expected;
+        item_selection_date_groups(ItemSelectionDateGroupRequest) -> ItemSelectionDateGroupPage: read, expected;
+        item_selection_group_lookup(ItemGroupLookupRequest) -> ItemGroupLookupResult: read, expected;
     }
 }
 

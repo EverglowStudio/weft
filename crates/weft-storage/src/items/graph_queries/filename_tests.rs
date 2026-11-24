@@ -1,4 +1,4 @@
-//! Indexed filename/hash matching, including retained witnesses and byte ties.
+//! Indexed filename/hash matching, including occurrence witnesses and byte ties.
 use super::*;
 use serde_json::json;
 
@@ -54,14 +54,9 @@ fn create(name: &str, path: serde_json::Value, file_hash: Option<&str>) -> ItemM
     }
 }
 
-async fn ids(
-    store: &Store,
-    key: &ItemSpaceKey,
-    point: &ItemReadPoint,
-    predicate: ItemPredicate,
-) -> Vec<String> {
+async fn ids(store: &Store, key: &ItemSpaceKey, predicate: ItemPredicate) -> Vec<String> {
     let page = store
-        .item_query_at(key, point, &query(predicate), "", 128)
+        .item_query(key, &query(predicate), "", 128)
         .await
         .unwrap();
     assert!(!page.has_more);
@@ -139,7 +134,7 @@ fn filename_admission_and_driver_scope_are_bounded() {
 }
 
 #[tokio::test]
-async fn filename_queries_use_literal_values_and_retained_native_indexes() {
+async fn filename_queries_use_literal_values_and_native_indexes() {
     let directory = tempfile::tempdir().unwrap();
     let url = format!(
         "sqlite://{}?mode=rwc",
@@ -151,7 +146,7 @@ async fn filename_queries_use_literal_values_and_retained_native_indexes() {
 #[cfg(feature = "postgres")]
 #[tokio::test]
 #[ignore = "requires an isolated WEFT_TEST_DATABASE_URL PostgreSQL fixture"]
-async fn postgres_filename_queries_use_literal_values_and_retained_native_indexes() {
+async fn postgres_filename_queries_use_literal_values_and_native_indexes() {
     let url = std::env::var("WEFT_TEST_DATABASE_URL").expect("isolated PostgreSQL fixture");
     assert!(url.starts_with("postgres://") || url.starts_with("postgresql://"));
     verified_filename_contract(&url).await;
@@ -235,11 +230,6 @@ async fn filename_contract(store: &Store) {
         )
         .await
         .unwrap();
-    let retained = store
-        .item_retain_current(&key, "filename-test")
-        .await
-        .unwrap();
-    let old = ItemReadPoint::Retained(retained.clone());
     let expected = |names: &[&str]| {
         let mut values: Vec<_> = names
             .iter()
@@ -266,22 +256,22 @@ async fn filename_contract(store: &Store) {
     ];
     for (value, prefix, names) in &literal_cases {
         assert_eq!(
-            ids(store, &key, &ItemReadPoint::Current, leaf(value, *prefix)).await,
+            ids(store, &key, leaf(value, *prefix)).await,
             expected(names)
         );
     }
     for prefix_len in [63, 64, 65] {
         assert_eq!(
-            ids(store, &key, &old, leaf(&long_a[..prefix_len], true)).await,
+            ids(store, &key, leaf(&long_a[..prefix_len], true)).await,
             expected(&["long-a", "long-b"])
         );
     }
     assert_eq!(
-        ids(store, &key, &old, hash(&a_hash, false)).await,
+        ids(store, &key, hash(&a_hash, false)).await,
         expected(&["file-a"])
     );
     assert_eq!(
-        ids(store, &key, &old, hash("ab", true)).await,
+        ids(store, &key, hash("ab", true)).await,
         expected(&["file-a"])
     );
     let not_hash = ItemPredicate::And {
@@ -295,7 +285,7 @@ async fn filename_contract(store: &Store) {
         ],
     };
     assert_eq!(
-        ids(store, &key, &old, not_hash).await,
+        ids(store, &key, not_hash).await,
         expected(&["missing", "file-b"])
     );
     let not_leaf = ItemPredicate::And {
@@ -308,30 +298,22 @@ async fn filename_contract(store: &Store) {
             },
         ],
     };
-    assert_eq!(
-        ids(store, &key, &old, not_leaf).await,
-        expected(&["missing"])
-    );
+    assert_eq!(ids(store, &key, not_leaf).await, expected(&["missing"]));
     let target = |predicate| ItemPredicate::Exists {
         relation: "contains".into(),
         direction: ItemRelationDirection::Outgoing,
         edge_predicate: ItemEdgePredicate::default(),
         target_predicate: Box::new(predicate),
     };
-    assert!(
-        ids(store, &key, &old, target(hash("ab", true)))
-            .await
-            .is_empty()
-    );
+    assert!(ids(store, &key, target(hash("ab", true))).await.is_empty());
     assert_eq!(
-        ids(store, &key, &old, target(hash("cd", true))).await,
+        ids(store, &key, target(hash("cd", true))).await,
         expected(&["missing"])
     );
     assert_eq!(
         ids(
             store,
             &key,
-            &old,
             ItemPredicate::Or {
                 predicates: vec![leaf("shared", false), leaf("shared", true)]
             }
@@ -393,49 +375,13 @@ async fn filename_contract(store: &Store) {
         )
         .await
         .unwrap();
-    // Exercise historical expression evaluation on the original escaped,
-    // decomposed Unicode, NUL-containing and long values after replacement.
-    for (value, prefix, names) in &literal_cases {
-        assert_eq!(
-            ids(store, &key, &old, leaf(value, *prefix)).await,
-            expected(names)
-        );
-    }
-    assert!(
-        ids(store, &key, &ItemReadPoint::Current, leaf(&long_b, false))
-            .await
-            .is_empty()
-    );
-    assert!(
-        ids(store, &key, &ItemReadPoint::Current, leaf("", false))
-            .await
-            .is_empty()
-    );
-    assert_eq!(
-        ids(store, &key, &old, leaf(&long_b, false)).await,
-        expected(&["long-b"])
-    );
-    assert_eq!(
-        ids(store, &key, &old, leaf(&long_b, true)).await,
-        expected(&["long-b"])
-    );
-    assert!(
-        ids(store, &key, &ItemReadPoint::Current, hash("ab", true))
-            .await
-            .is_empty()
-    );
-    assert_eq!(
-        ids(store, &key, &old, hash("ab", true)).await,
-        expected(&["file-a"])
-    );
-    assert_eq!(
-        ids(store, &key, &old, hash(&a_hash, false)).await,
-        expected(&["file-a"])
-    );
+    assert!(ids(store, &key, leaf(&long_b, false)).await.is_empty());
+    assert!(ids(store, &key, leaf("", false)).await.is_empty());
+    assert!(ids(store, &key, hash("ab", true)).await.is_empty());
 
     // An ID-bounded query must probe each owner's property rows, even when a
     // global string-prefix index could serve the same range. Missing values
-    // remain nonmatches, and the renamed NFD value comes from retained input.
+    // remain nonmatches.
     let owner_range = ItemPredicate::And {
         predicates: vec![
             ItemPredicate::Ids {
@@ -452,32 +398,26 @@ async fn filename_contract(store: &Store) {
             .into(),
         ],
     };
-    for (point, names) in [
-        (ItemReadPoint::Current, vec!["nfc"]),
-        (old.clone(), vec!["nfc", "nfd"]),
-    ] {
+    {
+        let names = ["nfc"];
         assert_eq!(
-            ids(store, &key, &point, owner_range.clone()).await,
+            ids(store, &key, owner_range.clone()).await,
             expected(&names)
         );
         let plan = store
-            .item_query_explain_at(&key, &point, &query(owner_range.clone()), "", 1)
+            .item_query_explain(&key, &query(owner_range.clone()), "", 1)
             .await
             .unwrap();
         if store.connection.get_database_backend() == DbBackend::Sqlite {
             let probes: Vec<_> = plan
                 .iter()
                 .filter(|line| {
-                    [
-                        "SEARCH fp ",
-                        "SEARCH weft_item_eav_str ",
-                        "SEARCH weft_item_eav_str_history ",
-                    ]
-                    .iter()
-                    .any(|prefix| line.starts_with(*prefix))
+                    ["SEARCH fp ", "SEARCH weft_item_eav_str "]
+                        .iter()
+                        .any(|prefix| line.starts_with(*prefix))
                 })
                 .collect();
-            assert_eq!(probes.len(), if point == old { 2 } else { 1 }, "{plan:#?}");
+            assert_eq!(probes.len(), 1, "{plan:#?}");
             for probe in probes {
                 assert!(
                     probe.contains("space_id=?") && probe.contains("owner_key=?"),
@@ -487,31 +427,19 @@ async fn filename_contract(store: &Store) {
         }
     }
 
-    for (predicate, current_index, history_index) in [
-        (
-            leaf(&long_b, false),
-            "weft_item_eav_str_path_leaf",
-            "weft_item_eav_str_history_path_leaf",
-        ),
-        (
-            leaf("", false),
-            "weft_item_eav_str_path_leaf",
-            "weft_item_eav_str_history_path_leaf",
-        ),
-        (
-            hash("ab", true),
-            "weft_item_hash_obligation",
-            "weft_item_history_query_2",
-        ),
+    for (predicate, current_index) in [
+        (leaf(&long_b, false), "weft_item_eav_str_path_leaf"),
+        (leaf("", false), "weft_item_eav_str_path_leaf"),
+        (hash("ab", true), "weft_item_hash_obligation"),
     ] {
         let indexed_bound = if matches!(&predicate, ItemPredicate::FileHash { .. }) {
             "file_hash>? AND file_hash<?"
         } else {
             "leaf_key=?"
         };
-        for point in [&ItemReadPoint::Current, &old] {
+        {
             let plan = store
-                .item_query_explain_at(&key, point, &query(predicate.clone()), "", 1)
+                .item_query_explain(&key, &query(predicate.clone()), "", 1)
                 .await
                 .unwrap();
             if store.connection.get_database_backend() == DbBackend::Sqlite {
@@ -521,24 +449,7 @@ async fn filename_contract(store: &Store) {
                         && row.contains(indexed_bound)),
                     "{plan:?}"
                 );
-                if point == &old {
-                    assert!(
-                        plan.iter().any(|row| row.contains(history_index)
-                            && row.starts_with("SEARCH filename_value ")
-                            && row.contains(indexed_bound)),
-                        "{plan:?}"
-                    );
-                }
             }
         }
     }
-    // Residual equality is applied before the requested page limit.
-    let page = store
-        .item_query_at(&key, &old, &query(leaf(&long_b, false)), "", 1)
-        .await
-        .unwrap();
-    assert_eq!(page.entries.len(), 1);
-    assert_eq!(page.entries[0].item.id, made.created_items["long-b"]);
-    assert!(!page.has_more);
-    store.item_release_retained(&retained).await.unwrap();
 }

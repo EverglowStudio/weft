@@ -2,7 +2,7 @@
 use super::*;
 use sea_orm::{
     QueryResult,
-    sea_query::{CommonTableExpression, Func, JoinType, WithClause},
+    sea_query::{CommonTableExpression, JoinType, WithClause},
 };
 
 const CURSOR_VERSION: u8 = 6;
@@ -471,36 +471,12 @@ pub(in crate::items) fn ordered_terms<T: PageOrder>(
                     col(&alias, "path_id")
                         .eq(physical_keys::path_expr(input.dictionary_space(key), path)?),
                 );
-                let key = if input.uses_history() {
-                    let head = input.version().change_head as i64;
-                    let arm = |table: &str| {
-                        Query::select()
-                            .expr(col(&alias, "time_key"))
-                            .from_as(Alias::new(table), Alias::new(&alias))
-                            .cond_where(matching.clone())
-                            .and_where(col(&alias, "valid_from").lte(head))
-                            .to_owned()
-                    };
-                    let current = arm(QueryTable::Time.name());
-                    let mut history = arm(&QueryTable::Time.history());
-                    history
-                        .and_where(col(&alias, "valid_to").gt(head))
-                        .and_where(col(&alias, "input_epoch").eq(&input.version().epoch));
-                    // Validity intervals are disjoint and stored time keys are
-                    // non-null. Two missing scalar rows still produce NULL.
-                    Func::coalesce([
-                        Expr::SubQuery(None, Box::new(current.into())),
-                        Expr::SubQuery(None, Box::new(history.into())),
-                    ])
-                    .into()
-                } else {
-                    select.join(
-                        JoinType::LeftJoin,
-                        input.table_as(QueryTable::Time, &alias),
-                        matching,
-                    );
-                    col(&alias, "time_key")
-                };
+                select.join(
+                    JoinType::LeftJoin,
+                    input.table_as(QueryTable::Time, &alias),
+                    matching,
+                );
+                let key = col(&alias, "time_key");
                 select.order_by_expr(
                     Expr::case(key.clone().is_null(), 1_i32)
                         .finally(0_i32)
@@ -563,123 +539,4 @@ pub(super) fn encode(
         return Err(ItemError::InvalidPage);
     }
     Ok(encoded)
-}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[tokio::test]
-    async fn retained_time_order_survives_changed_removed_and_added_values() {
-        let store = Store::open("sqlite::memory:").await.unwrap();
-        let space = ItemSpaceKey {
-            app_id: "retained-time-order".into(),
-            workspace_id: "lookup".into(),
-        };
-        let create = |title: &str, kind: &str, properties| ItemMutation::Create {
-            temp_id: title.into(),
-            kind: ItemContentKind::Metadata,
-            types: vec![kind.into()],
-            title: title.into(),
-            properties: serde_json::from_value(properties).unwrap(),
-            file: None,
-        };
-        let seed = store
-            .item_mutate(
-                &space,
-                "seed",
-                None,
-                &[
-                    create(
-                        "rank-index",
-                        PROPERTY_SCHEMA_TYPE,
-                        json!({"definition": ItemPropertyDefinition {
-                            name: "rank".into(),
-                            value_index: true,
-                            value_type: ItemSchemaValueType::Any,
-                            cardinality: ItemSchemaCardinality::One,
-                            ref_types: vec![],
-                        }}),
-                    ),
-                    create("changed", "work", json!({"rank": 1})),
-                    create("removed", "work", json!({"rank": 2})),
-                    create("missing", "work", json!({})),
-                ],
-            )
-            .await
-            .unwrap();
-        let retained = store.item_retain_current(&space, "reader").await.unwrap();
-        let changes = [
-            ("changed", Some(json!(10))),
-            ("removed", None),
-            ("missing", Some(json!(3))),
-        ]
-        .into_iter()
-        .map(|(name, value)| ItemMutation::SetProperty {
-            item: ItemRef::Id(seed.created_items[name].clone()),
-            key: "rank".into(),
-            value,
-        })
-        .collect::<Vec<_>>();
-        store
-            .item_mutate(&space, "change", None, &changes)
-            .await
-            .unwrap();
-        for (direction, expected) in [
-            (ItemSortDirection::Asc, ["changed", "removed", "missing"]),
-            (ItemSortDirection::Desc, ["removed", "changed", "missing"]),
-        ] {
-            let query = ItemQuery {
-                scope: ItemQueryScope::All,
-                predicate: ItemFilter {
-                    types: vec!["work".into()],
-                    properties: vec![],
-                }
-                .into(),
-                // A secondary key exercises the canonical scalar lookup path.
-                order: vec![
-                    ItemQueryOrder::Time {
-                        path: vec!["rank".into()],
-                        direction,
-                    },
-                    ItemQueryOrder::Title {
-                        direction: ItemSortDirection::Asc,
-                    },
-                ],
-            };
-            let mut after = String::new();
-            for (index, title) in expected.into_iter().enumerate() {
-                let page = store
-                    .item_query_at(
-                        &space,
-                        &ItemReadPoint::Retained(retained.clone()),
-                        &query,
-                        &after,
-                        1,
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(page.entries.len(), 1);
-                assert_eq!(page.entries[0].item.title, title);
-                assert_eq!(page.entries[0].item.file, None);
-                assert_eq!(page.has_more, index < 2);
-                after = page.through;
-            }
-            let end = store
-                .item_query_at(
-                    &space,
-                    &ItemReadPoint::Retained(retained.clone()),
-                    &query,
-                    &after,
-                    1,
-                )
-                .await
-                .unwrap();
-            assert!(end.entries.is_empty());
-            assert!(!end.has_more);
-        }
-        store.item_release_retained(&retained).await.unwrap();
-        store.close().await.unwrap();
-    }
 }

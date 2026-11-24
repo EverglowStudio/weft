@@ -1,4 +1,4 @@
-//! Pair identity, explicit owners and retained closure on both native backends.
+//! Pair identity, explicit owners and closure on both native backends.
 use super::*;
 
 fn owner(owner: AssertionOwner) -> DateSourceSelector {
@@ -27,16 +27,12 @@ fn request(selection: ItemAssertionSelection, limit: u32) -> ItemAssertionReques
 async fn pairs(
     store: &Store,
     key: &ItemSpaceKey,
-    point: &ItemReadPoint,
     selection: &ItemAssertionSelection,
 ) -> Vec<ItemAssertion> {
     let mut next = request(selection.clone(), 1);
     let mut result = vec![];
     loop {
-        let page = store
-            .item_selection_assertions_at(key, point, &next)
-            .await
-            .unwrap();
+        let page = store.item_selection_assertions(key, &next).await.unwrap();
         assert_eq!(page.version, selection.expected);
         assert!(page.entries.len() <= 1);
         result.extend(page.entries);
@@ -53,7 +49,7 @@ async fn pairs(
     assert_eq!(identities.len(), result.len());
     assert!(
         store
-            .item_selection_assertions_at(key, point, &next)
+            .item_selection_assertions(key, &next)
             .await
             .unwrap()
             .entries
@@ -64,7 +60,6 @@ async fn pairs(
 async fn count(
     store: &Store,
     key: &ItemSpaceKey,
-    point: &ItemReadPoint,
     selection: &ItemAssertionSelection,
     expected: u64,
 ) {
@@ -82,9 +77,8 @@ async fn count(
         };
         assert_eq!(
             store
-                .item_selection_assertion_count_at(
+                .item_selection_assertion_count(
                     key,
-                    point,
                     &ItemAssertionCountRequest {
                         selection: selection.clone(),
                         mode
@@ -99,7 +93,6 @@ async fn count(
 async fn group_keys(
     store: &Store,
     key: &ItemSpaceKey,
-    point: &ItemReadPoint,
     selection: &ItemAssertionSelection,
     selector: ItemGroupSelector,
 ) -> Vec<ItemGroupKey> {
@@ -112,10 +105,7 @@ async fn group_keys(
     };
     let mut result = vec![];
     loop {
-        let page = store
-            .item_assertion_groups_at(key, point, &request)
-            .await
-            .unwrap();
+        let page = store.item_assertion_groups(key, &request).await.unwrap();
         assert_eq!(page.version, selection.expected);
         result.extend(page.entries);
         request.after = page.through;
@@ -129,7 +119,6 @@ async fn group_keys(
 async fn calendar(
     store: &Store,
     key: &ItemSpaceKey,
-    point: &ItemReadPoint,
     selection: &ItemAssertionSelection,
 ) -> Vec<DateGroupKey> {
     let mut request = ItemAssertionDateGroupRequest {
@@ -143,7 +132,7 @@ async fn calendar(
     let mut result = vec![];
     loop {
         let page = store
-            .item_assertion_date_groups_at(key, point, &request)
+            .item_assertion_date_groups(key, &request)
             .await
             .unwrap();
         assert_eq!(page.version, selection.expected);
@@ -162,7 +151,7 @@ fn year(year: i16) -> DateMemberFilter {
     }
 }
 
-pub async fn representations_and_retained(store: &Store) {
+pub async fn representations(store: &Store) {
     let key = space("composite-bindings");
     let made = store
         .item_mutate(
@@ -215,8 +204,8 @@ pub async fn representations_and_retained(store: &Store) {
         .fields
         .push(field("fallback", owner(AssertionOwner::TerminalEdge)));
     selection.dates = Some(edge_dates.clone());
-    let current = ItemReadPoint::Current;
-    let all = pairs(store, &key, &current, &selection).await;
+
+    let all = pairs(store, &key, &selection).await;
     assert_eq!(all.len(), 4);
     assert!(
         all.iter()
@@ -232,14 +221,14 @@ pub async fn representations_and_retained(store: &Store) {
         };
         assert_eq!((entry.field_used.as_deref(), entry.family), (field, family));
     }
-    count(store, &key, &current, &selection, 4).await;
+    count(store, &key, &selection, 4).await;
     let years = vec![
         DateGroupKey::Year { year: 1970 },
         DateGroupKey::Year { year: 1972 },
         DateGroupKey::Year { year: 1974 },
         DateGroupKey::Unknown,
     ];
-    assert_eq!(calendar(store, &key, &current, &selection).await, years);
+    assert_eq!(calendar(store, &key, &selection).await, years);
     let role = property(owner(AssertionOwner::TerminalEdge), "role");
     let roles = vec![
         ItemGroupKey::Scalar {
@@ -250,7 +239,7 @@ pub async fn representations_and_retained(store: &Store) {
         ItemGroupKey::Missing,
     ];
     assert_eq!(
-        group_keys(store, &key, &current, &selection, role.clone()).await,
+        group_keys(store, &key, &selection, role.clone()).await,
         roles
     );
     for (filter, id) in [
@@ -266,18 +255,15 @@ pub async fn representations_and_retained(store: &Store) {
     ] {
         let mut filtered = selection.clone();
         filtered.dates.as_mut().unwrap().filter = filter;
-        let entries = pairs(store, &key, &current, &filtered).await;
+        let entries = pairs(store, &key, &filtered).await;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].edge.id, made.created_edges[id]);
-        count(store, &key, &current, &filtered, 1).await;
+        count(store, &key, &filtered, 1).await;
         let DateMemberFilter::Group { key: date_key } = &filtered.dates.as_ref().unwrap().filter
         else {
             unreachable!()
         };
-        assert_eq!(
-            calendar(store, &key, &current, &filtered).await,
-            [*date_key]
-        );
+        assert_eq!(calendar(store, &key, &filtered).await, [*date_key]);
     }
     for key_value in &roles {
         let mut filtered = selection.clone();
@@ -285,8 +271,8 @@ pub async fn representations_and_retained(store: &Store) {
             selector: role.clone(),
             key: key_value.clone(),
         });
-        assert_eq!(pairs(store, &key, &current, &filtered).await.len(), 1);
-        count(store, &key, &current, &filtered, 1).await;
+        assert_eq!(pairs(store, &key, &filtered).await.len(), 1);
+        count(store, &key, &filtered, 1).await;
     }
     let mut point_selection = selection.clone();
     point_selection.dates.as_mut().unwrap().filter = year(1970);
@@ -335,29 +321,29 @@ pub async fn representations_and_retained(store: &Store) {
                 end_day: 150,
             },
         });
-    count(store, &key, &current, &strict, 3).await;
+    count(store, &key, &strict, 3).await;
     assert_eq!(
-        calendar(store, &key, &current, &strict).await,
+        calendar(store, &key, &strict).await,
         [years[0], years[2], years[3]]
     );
     strict.dates.as_mut().unwrap().filter = year(1972);
-    count(store, &key, &current, &strict, 0).await;
-    assert!(calendar(store, &key, &current, &strict).await.is_empty());
+    count(store, &key, &strict, 0).await;
+    assert!(calendar(store, &key, &strict).await.is_empty());
     // Unit remains an Item, even while terminal results are assertions.
     let mut unit_dates = selection.clone();
     unit_dates.dates = Some(dates(DateSourceSelector::Unit));
     assert_eq!(
-        calendar(store, &key, &current, &unit_dates).await,
+        calendar(store, &key, &unit_dates).await,
         [DateGroupKey::Year { year: 1971 }]
     );
     unit_dates.dates = Some(dates(owner(AssertionOwner::TerminalSourceItem)));
     assert_eq!(
-        calendar(store, &key, &current, &unit_dates).await,
+        calendar(store, &key, &unit_dates).await,
         [DateGroupKey::Year { year: 1971 }]
     );
     unit_dates.dates = Some(dates(owner(AssertionOwner::TerminalTargetItem)));
     assert_eq!(
-        calendar(store, &key, &current, &unit_dates).await,
+        calendar(store, &key, &unit_dates).await,
         [DateGroupKey::Unknown]
     );
     assert!(matches!(
@@ -395,17 +381,8 @@ pub async fn representations_and_retained(store: &Store) {
         Err(ItemError::InvalidPage)
     ));
 
-    let retained = store
-        .item_retain_current(&key, "pair-retained")
-        .await
-        .unwrap();
-    let sibling = store
-        .item_retain_existing(&retained, "pair-sibling")
-        .await
-        .unwrap();
-    let point = ItemReadPoint::Retained(retained.clone());
     let first = store
-        .item_selection_assertions_at(&key, &point, &request(selection.clone(), 1))
+        .item_selection_assertions(&key, &request(selection.clone(), 1))
         .await
         .unwrap();
     let unvisited = all
@@ -439,51 +416,15 @@ pub async fn representations_and_retained(store: &Store) {
         )
         .await
         .unwrap();
-    let mut resume = request(selection.clone(), 1);
-    resume.after = first.through;
-    assert!(matches!(
-        store
-            .item_selection_assertions_at(&key, &ItemReadPoint::Retained(sibling.clone()), &resume)
-            .await,
-        Err(ItemError::StaleVersion)
-    ));
-    let mut remaining = vec![];
-    loop {
-        let page = store
-            .item_selection_assertions_at(&key, &point, &resume)
-            .await
-            .unwrap();
-        remaining.extend(page.entries);
-        resume.after = page.through;
-        if !page.has_more {
-            break;
-        }
-    }
-    assert_eq!(remaining.len(), 3);
-    assert!(remaining.iter().any(|r| r.edge.id == unvisited.edge.id));
-    count(store, &key, &point, &selection, 4).await;
-    assert_eq!(calendar(store, &key, &point, &selection).await, years);
-    assert_eq!(
-        group_keys(store, &key, &point, &selection, role.clone()).await,
-        roles
-    );
     let lookup = ItemAssertionGroupLookupRequest {
         selection: selection.clone(),
         selector: role.clone(),
         value_kind: "string".into(),
         value_hash: blake3::hash(b"primary").to_hex().to_string(),
     };
-    assert_eq!(
-        store
-            .item_assertion_group_lookup_at(&key, &point, &lookup)
-            .await
-            .unwrap()
-            .entries,
-        [scalar("primary")]
-    );
     let mut latest = selection.clone();
     latest.expected = ItemReadVersion::from(&changed.state);
-    count(store, &key, &current, &latest, 3).await;
+    count(store, &key, &latest, 3).await;
     assert!(matches!(
         store
             .item_selection_assertions(&key, &request(selection.clone(), 1))
@@ -504,66 +445,6 @@ pub async fn representations_and_retained(store: &Store) {
             property: "role".into()
         })
     );
-    store.item_release_retained(&retained).await.unwrap();
-    assert!(matches!(
-        store
-            .item_selection_assertions_at(&key, &point, &resume)
-            .await,
-        Err(ItemError::StaleVersion)
-    ));
-    assert!(matches!(
-        store
-            .item_selection_assertion_count_at(
-                &key,
-                &point,
-                &ItemAssertionCountRequest {
-                    selection: selection.clone(),
-                    mode: DateCountMode::Exact
-                }
-            )
-            .await,
-        Err(ItemError::StaleVersion)
-    ));
-    assert!(matches!(
-        store
-            .item_assertion_groups_at(
-                &key,
-                &point,
-                &ItemAssertionGroupRequest {
-                    selection: selection.clone(),
-                    selector: role,
-                    direction: ItemSortDirection::Asc,
-                    after: String::new(),
-                    limit: 1
-                }
-            )
-            .await,
-        Err(ItemError::StaleVersion)
-    ));
-    assert!(matches!(
-        store
-            .item_assertion_group_lookup_at(&key, &point, &lookup)
-            .await,
-        Err(ItemError::StaleVersion)
-    ));
-    assert!(matches!(
-        store
-            .item_assertion_date_groups_at(
-                &key,
-                &point,
-                &ItemAssertionDateGroupRequest {
-                    selection,
-                    granularity: DateGranularity::Year,
-                    parent: None,
-                    direction: ItemSortDirection::Asc,
-                    after: String::new(),
-                    limit: 1
-                }
-            )
-            .await,
-        Err(ItemError::StaleVersion)
-    ));
-    store.item_release_retained(&sibling).await.unwrap();
 }
 
 pub async fn occurrences_and_same_source(store: &Store) {
@@ -598,7 +479,7 @@ pub async fn occurrences_and_same_source(store: &Store) {
         )
         .await
         .unwrap();
-    let current = ItemReadPoint::Current;
+
     let mut selection = assertion_selection(
         store,
         &key,
@@ -607,7 +488,7 @@ pub async fn occurrences_and_same_source(store: &Store) {
     )
     .await;
     selection.dates = Some(dates(owner(AssertionOwner::AnchorItem)));
-    let entries = pairs(store, &key, &current, &selection).await;
+    let entries = pairs(store, &key, &selection).await;
     assert_eq!(entries.len(), 3);
     assert!(
         entries
@@ -635,16 +516,16 @@ pub async fn occurrences_and_same_source(store: &Store) {
             )
         ])
     );
-    count(store, &key, &current, &selection, 3).await;
+    count(store, &key, &selection, 3).await;
     assert_eq!(
-        calendar(store, &key, &current, &selection).await,
+        calendar(store, &key, &selection).await,
         [
             DateGroupKey::Year { year: 1970 },
             DateGroupKey::Year { year: 1972 }
         ]
     );
     selection.dates.as_mut().unwrap().filter = year(1970);
-    count(store, &key, &current, &selection, 2).await;
+    count(store, &key, &selection, 2).await;
     // Property dates start on the proven Path endpoint, not another Path of A.
     selection.dates = Some(dates(owner(AssertionOwner::TerminalSourceItem)));
     selection
@@ -660,9 +541,9 @@ pub async fn occurrences_and_same_source(store: &Store) {
                 end_day: 150,
             },
         });
-    count(store, &key, &current, &selection, 2).await;
+    count(store, &key, &selection, 2).await;
     assert!(
-        pairs(store, &key, &current, &selection)
+        pairs(store, &key, &selection)
             .await
             .iter()
             .all(|r| r.edge.id == made.created_edges["pf"])
@@ -671,14 +552,14 @@ pub async fn occurrences_and_same_source(store: &Store) {
     selection.dates.as_mut().unwrap().filter = year(1972);
     let path_provider = property(owner(AssertionOwner::TerminalSourceItem), "provider");
     assert_eq!(
-        group_keys(store, &key, &current, &selection, path_provider.clone()).await,
+        group_keys(store, &key, &selection, path_provider.clone()).await,
         [scalar("Q")]
     );
     let path_targets = ItemGroupSelector::Target {
         steps: vec![step("path")],
     };
     assert_eq!(
-        group_keys(store, &key, &current, &selection, path_targets).await,
+        group_keys(store, &key, &selection, path_targets).await,
         [ItemGroupKey::Target {
             id: made.created_items["q"].clone()
         }]
@@ -688,7 +569,7 @@ pub async fn occurrences_and_same_source(store: &Store) {
         selector: path_provider.clone(),
         key: scalar("P"),
     });
-    count(store, &key, &current, &wrong, 0).await;
+    count(store, &key, &wrong, 0).await;
     // AssertionRelated starts at the actual terminal source and follows its
     // selected outgoing binding. Shared File targets never replace the pair.
     let mut related = selection.clone();
@@ -702,7 +583,7 @@ pub async fn occurrences_and_same_source(store: &Store) {
         "role",
     );
     assert_eq!(
-        group_keys(store, &key, &current, &related, related_role).await,
+        group_keys(store, &key, &related, related_role).await,
         [scalar("primary"), scalar("secondary")]
     );
     // The anchor can itself be a dated selection; its admission and groups stay
@@ -722,11 +603,11 @@ pub async fn occurrences_and_same_source(store: &Store) {
         },
         filter: year(1970),
     };
-    count(store, &key, &current, &related, 2).await;
+    count(store, &key, &related, 2).await;
     related.dates = Some(dates(owner(AssertionOwner::TerminalSourceItem)));
     related.dates.as_mut().unwrap().filter = year(1972);
-    assert_eq!(pairs(store, &key, &current, &related).await.len(), 1);
-    count(store, &key, &current, &related, 1).await;
+    assert_eq!(pairs(store, &key, &related).await.len(), 1);
+    count(store, &key, &related, 1).await;
 }
 
 pub async fn threshold_and_collision(store: &Store) {
@@ -796,7 +677,7 @@ pub async fn threshold_and_collision(store: &Store) {
             vec![step("artifact"), step("blob")],
         )
         .await;
-        count(store, &key, &ItemReadPoint::Current, &selection, total).await;
+        count(store, &key, &selection, total).await;
         let mut next = request(selection.clone(), 128);
         let mut identities = BTreeSet::new();
         loop {
@@ -840,5 +721,5 @@ pub async fn threshold_and_collision(store: &Store) {
         selector,
         key: scalar("A"),
     });
-    count(store, &key, &ItemReadPoint::Current, &exact, 402).await;
+    count(store, &key, &exact, 402).await;
 }

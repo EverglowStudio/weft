@@ -114,16 +114,10 @@ fn request(
     }
 }
 
-async fn endpoint_searches(
-    store: &Store,
-    key: &ItemSpaceKey,
-    point: &ItemReadPoint,
-    request: &ItemAssertionRequest,
-) {
+async fn endpoint_searches(store: &Store, key: &ItemSpaceKey, request: &ItemAssertionRequest) {
     let plan = store
-        .item_selection_explain_at(
+        .item_selection_explain(
             key,
-            point,
             &ItemSelectionExplainRequest::Assertions {
                 request: request.clone(),
             },
@@ -159,14 +153,12 @@ async fn endpoint_searches(
 async fn pages_and_points(
     store: &Store,
     key: &ItemSpaceKey,
-    point: &ItemReadPoint,
     request: &ItemAssertionRequest,
     expected: &[(&String, &String)],
 ) -> Vec<ItemAssertion> {
     let all = store
-        .item_selection_assertions_at(
+        .item_selection_assertions(
             key,
-            point,
             &ItemAssertionRequest {
                 limit: 128,
                 ..request.clone()
@@ -186,19 +178,15 @@ async fn pages_and_points(
     );
     let mut next = request.clone();
     for (index, row) in all.entries.iter().enumerate() {
-        let page = store
-            .item_selection_assertions_at(key, point, &next)
-            .await
-            .unwrap();
+        let page = store.item_selection_assertions(key, &next).await.unwrap();
         assert_eq!(page.entries, std::slice::from_ref(row));
         assert_eq!(page.version, all.version);
         assert_eq!(page.has_more, index + 1 < all.entries.len());
         assert_ne!(page.through, next.after);
         next.after = page.through;
         let exact = store
-            .item_selection_assertions_at(
+            .item_selection_assertions(
                 key,
-                point,
                 &ItemAssertionRequest {
                     identity: Some(ItemAssertionIdentity {
                         unit_id: row.unit_id.clone(),
@@ -212,10 +200,7 @@ async fn pages_and_points(
         assert_eq!(exact.entries, std::slice::from_ref(row));
         assert!(!exact.has_more);
     }
-    let done = store
-        .item_selection_assertions_at(key, point, &next)
-        .await
-        .unwrap();
+    let done = store.item_selection_assertions(key, &next).await.unwrap();
     assert!(done.entries.is_empty());
     assert!(!done.has_more);
     assert_eq!(done.through, next.after);
@@ -268,15 +253,9 @@ async fn direct_ids_keep_residual_filters_and_endpoint_searches() {
         (&items["selected"], &edges["primary"]),
         (&items["selected"], &edges["attachment"]),
     ];
-    let retained = store
-        .item_retain_current(&key, "ordered-reader")
-        .await
-        .unwrap();
-    let old = ItemReadPoint::Retained(retained.clone());
-    let mut before = Vec::new();
-    for point in [&ItemReadPoint::Current, &old] {
-        endpoint_searches(&store, &key, point, &request).await;
-        let rows = pages_and_points(&store, &key, point, &request, &expected).await;
+    {
+        endpoint_searches(&store, &key, &request).await;
+        let rows = pages_and_points(&store, &key, &request, &expected).await;
         for row in &rows {
             assert_eq!(row.item.id, items["image"]);
             assert_eq!(row.item.title, "image");
@@ -296,9 +275,8 @@ async fn direct_ids_keep_residual_filters_and_endpoint_searches() {
             ("outside", "outside-edge"),
         ] {
             let page = store
-                .item_selection_assertions_at(
+                .item_selection_assertions(
                     &key,
-                    point,
                     &ItemAssertionRequest {
                         identity: Some(ItemAssertionIdentity {
                             unit_id: items[unit].clone(),
@@ -312,14 +290,7 @@ async fn direct_ids_keep_residual_filters_and_endpoint_searches() {
             assert!(page.entries.is_empty(), "point lookup bypassed {edge}");
             assert!(!page.has_more);
         }
-        if before.is_empty() {
-            before = rows;
-        } else {
-            assert_eq!(rows, before);
-        }
     }
-    // Advance both Item and Edge history; retained reads must keep full rows,
-    // filters and continuation from the original input.
     let changed = store
         .item_mutate(
             &key,
@@ -345,10 +316,6 @@ async fn direct_ids_keep_residual_filters_and_endpoint_searches() {
         )
         .await
         .unwrap();
-    assert_eq!(
-        pages_and_points(&store, &key, &old, &request, &expected).await,
-        before
-    );
     let mut current = request;
     current.selection.expected = ItemReadVersion::from(&changed.state);
     assert!(
@@ -359,7 +326,6 @@ async fn direct_ids_keep_residual_filters_and_endpoint_searches() {
             .entries
             .is_empty()
     );
-    store.item_release_retained(&retained).await.unwrap();
     store.close().await.unwrap();
 }
 
@@ -407,8 +373,8 @@ async fn converging_two_hop_witnesses_keep_pairs_and_incoming_endpoint_searches(
         (&items["b"], &edges["terminal-one"]),
         (&items["b"], &edges["terminal-two"]),
     ];
-    endpoint_searches(&store, &key, &ItemReadPoint::Current, &request).await;
-    let rows = pages_and_points(&store, &key, &ItemReadPoint::Current, &request, &expected).await;
+    endpoint_searches(&store, &key, &request).await;
+    let rows = pages_and_points(&store, &key, &request, &expected).await;
     for row in rows {
         assert_eq!(row.item.id, items["image"]);
         assert_eq!(row.edge.parent, items["image"]);

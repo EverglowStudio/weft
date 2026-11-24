@@ -22,7 +22,6 @@ fn compare(a: Option<i64>, b: Option<i64>, direction: ItemSortDirection) -> std:
 async fn item_pages(
     store: &Store,
     key: &ItemSpaceKey,
-    point: &ItemReadPoint,
     base: &ItemQuery,
     values: &BTreeMap<String, Option<i64>>,
 ) {
@@ -43,10 +42,7 @@ async fn item_pages(
             let mut after = String::new();
             let mut actual = Vec::new();
             for limit in [1, 2, 3].into_iter().cycle().take(values.len() + 1) {
-                let page = store
-                    .item_query_at(key, point, &q, &after, limit)
-                    .await
-                    .unwrap();
+                let page = store.item_query(key, &q, &after, limit).await.unwrap();
                 assert!(page.entries.len() <= limit as usize);
                 if let Some(last) = page.entries.last() {
                     assert_ne!(after, page.through);
@@ -59,19 +55,14 @@ async fn item_pages(
                     let mut old = cursor;
                     old["version"] = json!(5);
                     assert_eq!(
-                        store
-                            .item_query_at(key, point, &q, &old.to_string(), 1)
-                            .await,
+                        store.item_query(key, &q, &old.to_string(), 1).await,
                         Err(ItemError::InvalidPage)
                     );
                 }
                 actual.extend(page.entries.into_iter().map(|entry| entry.item.id));
                 after = page.through;
                 if !page.has_more {
-                    let end = store
-                        .item_query_at(key, point, &q, &after, 1)
-                        .await
-                        .unwrap();
+                    let end = store.item_query(key, &q, &after, 1).await.unwrap();
                     assert!(end.entries.is_empty());
                     assert!(!end.has_more);
                     break;
@@ -85,7 +76,6 @@ async fn item_pages(
 async fn assertion_pages(
     store: &Store,
     key: &ItemSpaceKey,
-    point: &ItemReadPoint,
     selection: &ItemAssertionSelection,
     values: &BTreeMap<(String, String), Option<i64>>,
 ) {
@@ -108,7 +98,7 @@ async fn assertion_pages(
         let mut actual = Vec::new();
         for _ in 0..=values.len() {
             let page = store
-                .item_selection_assertions_at(key, point, &request)
+                .item_selection_assertions(key, &request)
                 .await
                 .unwrap();
             assert!(page.entries.len() <= 1);
@@ -127,9 +117,7 @@ async fn assertion_pages(
                     ..request.clone()
                 };
                 assert_eq!(
-                    store
-                        .item_selection_assertions_at(key, point, &obsolete)
-                        .await,
+                    store.item_selection_assertions(key, &obsolete).await,
                     Err(ItemError::StaleVersion)
                 );
             }
@@ -141,7 +129,7 @@ async fn assertion_pages(
             request.after = page.through;
             if !page.has_more {
                 let end = store
-                    .item_selection_assertions_at(key, point, &request)
+                    .item_selection_assertions(key, &request)
                     .await
                     .unwrap();
                 assert!(end.entries.is_empty());
@@ -153,11 +141,7 @@ async fn assertion_pages(
     }
 }
 
-async fn physical_times(
-    store: &Store,
-    key: &ItemSpaceKey,
-    history: bool,
-) -> BTreeMap<(String, String), i64> {
+async fn physical_times(store: &Store, key: &ItemSpaceKey) -> BTreeMap<(String, String), i64> {
     let native_type = match store.connection().get_database_backend() {
         DbBackend::Sqlite => {
             Expr::from(Func::cust(Alias::new("typeof")).arg(Expr::col(Alias::new("time_key"))))
@@ -168,11 +152,7 @@ async fn physical_times(
         }
         other => panic!("unsupported fixture backend: {other:?}"),
     };
-    let table = if history {
-        "weft_item_eav_date_history"
-    } else {
-        "weft_item_eav_date"
-    };
+    let table = "weft_item_eav_date";
     let mut select = Query::select();
     select
         .columns(["owner_kind", "time_key"].map(Alias::new))
@@ -180,9 +160,6 @@ async fn physical_times(
         .expr_as(native_type, Alias::new("storage_type"))
         .from(Alias::new(table))
         .and_where(physical::scope(key));
-    if history {
-        select.column(Alias::new("history_bytes"));
-    }
     store
         .connection()
         .query_all(&select)
@@ -208,14 +185,6 @@ async fn physical_times(
                 row.try_get::<String>("", "storage_type").unwrap(),
                 expected_type
             );
-            if history {
-                // Row overhead + space + owner kind + UUID16 + path + Time + valid_from.
-                let expected_charge = 128 + 8 + 4 * kind.len() as i64 + 16 + 8 + 8 + 8;
-                assert_eq!(
-                    row.try_get::<i64>("", "history_bytes").unwrap(),
-                    expected_charge
-                );
-            }
             ((kind, id), value)
         })
         .collect()
@@ -300,7 +269,7 @@ pub(super) async fn native_signed_retained_contract(store: &Store) {
                 .collect::<BTreeMap<_, _>>()
         };
     assert_eq!(
-        physical_times(store, &key, false).await,
+        physical_times(store, &key).await,
         expected_rows(&items, &assertions)
     );
     // Native integer keys preserve the full signed and unsigned domain.
@@ -346,19 +315,8 @@ pub(super) async fn native_signed_retained_contract(store: &Store) {
         dates: None,
         expected: (&made.state).into(),
     };
-    item_pages(store, &key, &ItemReadPoint::Current, &base, &items).await;
-    assertion_pages(
-        store,
-        &key,
-        &ItemReadPoint::Current,
-        &selection,
-        &assertions,
-    )
-    .await;
-    let retained = store
-        .item_retain_current(&key, "native-time-reader")
-        .await
-        .unwrap();
+    item_pages(store, &key, &base, &items).await;
+    assertion_pages(store, &key, &selection, &assertions).await;
     let mut changes = Vec::new();
     let mut current_items = items.clone();
     let mut current_assertions = assertions.clone();
@@ -395,68 +353,21 @@ pub(super) async fn native_signed_retained_contract(store: &Store) {
         .item_mutate(&key, "change", None, &changes)
         .await
         .unwrap();
-    let point = ItemReadPoint::Retained(retained.clone());
-    item_pages(store, &key, &point, &base, &items).await;
-    assertion_pages(store, &key, &point, &selection, &assertions).await;
-    item_pages(store, &key, &ItemReadPoint::Current, &base, &current_items).await;
+    item_pages(store, &key, &base, &current_items).await;
     let current_selection = ItemAssertionSelection {
         expected: (&changed.state).into(),
         ..selection.clone()
     };
-    assertion_pages(
-        store,
-        &key,
-        &ItemReadPoint::Current,
-        &current_selection,
-        &current_assertions,
-    )
-    .await;
+    assertion_pages(store, &key, &current_selection, &current_assertions).await;
     assert_eq!(
-        physical_times(store, &key, false).await,
+        physical_times(store, &key).await,
         expected_rows(&current_items, &current_assertions)
     );
-    let history = physical_times(store, &key, true).await;
-    assert_eq!(
-        history,
-        ["min", "max"]
-            .into_iter()
-            .flat_map(|name| [
-                (
-                    ("item".into(), made.created_items[name].clone()),
-                    items[&made.created_items[name]].unwrap()
-                ),
-                (
-                    ("edge".into(), made.created_edges[name].clone()),
-                    assertions[&(
-                        made.created_items[name].clone(),
-                        made.created_edges[name].clone()
-                    )]
-                        .unwrap()
-                ),
-            ])
-            .collect()
-    );
-    // Rebuild may allocate different local keys only after all readers drain.
-    assert_eq!(store.item_rebuild(&key).await, Err(ItemError::Conflict));
-    item_pages(store, &key, &point, &base, &items).await;
-    assertion_pages(store, &key, &point, &selection, &assertions).await;
-    store.item_release_retained(&retained).await.unwrap();
     store.item_rebuild(&key).await.unwrap();
-    item_pages(store, &key, &ItemReadPoint::Current, &base, &current_items).await;
-    assertion_pages(
-        store,
-        &key,
-        &ItemReadPoint::Current,
-        &current_selection,
-        &current_assertions,
-    )
-    .await;
+    item_pages(store, &key, &base, &current_items).await;
+    assertion_pages(store, &key, &current_selection, &current_assertions).await;
     assert_eq!(
-        physical_times(store, &key, false).await,
+        physical_times(store, &key).await,
         expected_rows(&current_items, &current_assertions)
-    );
-    assert_eq!(
-        store.item_query_at(&key, &point, &base, "", 1).await,
-        Err(ItemError::StaleVersion)
     );
 }

@@ -4,13 +4,6 @@ use crate::items::physical_keys::{OwnerKey, OwnerKind};
 use sea_orm::QueryResult;
 use std::collections::HashMap;
 
-#[derive(Clone, Copy)]
-pub(super) enum IssueMode {
-    Reconcile { reject_new: bool },
-    // Rebuild clears the space's issue projection before visiting each owner once.
-    Cleared,
-}
-
 pub(in crate::items) struct Relation {
     pub name: String,
     pub source: String,
@@ -540,11 +533,11 @@ pub(super) async fn validate_page(
     kind: &str,
     owners: &[Owner],
     reg: &Registry,
-    mode: IssueMode,
+    reject_new: bool,
 ) -> ItemResult<()> {
     let refs: Vec<&Owner> = owners.iter().collect();
     let empty_known = HashMap::new();
-    validate_page_refs(tx, key, None, kind, &refs, reg, mode, &empty_known).await
+    validate_page_refs(tx, key, None, kind, &refs, reg, reject_new, &empty_known).await
 }
 
 #[expect(
@@ -558,7 +551,7 @@ pub(super) async fn validate_page_refs(
     kind: &str,
     owners: &[&Owner],
     reg: &Registry,
-    mode: IssueMode,
+    reject_new: bool,
     known_endpoints: &HashMap<uuid::Uuid, Endpoint>,
 ) -> ItemResult<()> {
     if owners.is_empty() {
@@ -570,7 +563,7 @@ pub(super) async fn validate_page_refs(
     let endpoints = endpoints(tx, space_id, key, owners, reg, known_endpoints).await?;
     let multiple = multiple_relations(tx, space_id, key, owners, &endpoints, reg).await?;
     let mut existing: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
-    if matches!(mode, IssueMode::Reconcile { .. }) {
+    {
         let check_existing = owners
             .iter()
             .filter(|owner| !owner.is_new)
@@ -599,7 +592,7 @@ pub(super) async fn validate_page_refs(
     for &owner in owners {
         let issues = owner_issues(owner, &endpoints, &multiple, reg)?;
         let before = existing.remove(&owner.id).unwrap_or_default();
-        if matches!(mode, IssueMode::Reconcile { reject_new: true }) {
+        if reject_new {
             let prior = before
                 .iter()
                 .map(|(schema, code)| Ok((schema.clone(), parse_code(code)?)))
@@ -710,7 +703,7 @@ pub(super) async fn validate_ids_with_known<'a>(
             kind,
             &refs,
             reg,
-            IssueMode::Reconcile { reject_new },
+            reject_new,
             known_endpoints,
         )
         .await?;

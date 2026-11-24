@@ -6,20 +6,15 @@ use sea_orm::{
 
 // Read actual projection intervals only from this fixture's space. Dictionary
 // paths are canonical JSON text; Time keys and the row-count marker are bigint.
-async fn values(
-    store: &Store,
-    key: &ItemSpaceKey,
-    table: &str,
-    path: &str,
-) -> Vec<(i64, i64, i64)> {
+async fn values(store: &Store, key: &ItemSpaceKey, table: &str, path: &str) -> Vec<(i64, i64)> {
     let col = |alias: &str, name: &str| Expr::col((Alias::new(alias), Alias::new(name)));
     let value = match table {
-        "weft_item_eav_date" | "weft_item_eav_date_history" => col("p", "time_key"),
-        "weft_item_eav_int" | "weft_item_eav_int_history" => Expr::val(1_i64).cast_as("bigint"),
+        "weft_item_eav_date" => col("p", "time_key"),
+        "weft_item_eav_int" => Expr::val(1_i64).cast_as("bigint"),
         _ => unreachable!("unexpected projection table"),
     };
     let query = Query::select()
-        .columns(["owner_kind", "valid_from"].map(|name| (Alias::new("p"), Alias::new(name))))
+        .expr(col("p", "owner_kind"))
         .expr_as(value, Alias::new("v"))
         .from_as(Alias::new(table), Alias::new("p"))
         .join_as(
@@ -40,7 +35,6 @@ async fn values(
         .and_where(col("s", "workspace_id").eq(&key.workspace_id))
         .and_where(col("d", "path").eq(path))
         .order_by_expr(col("p", "owner_kind"), Order::Asc)
-        .order_by_expr(col("p", "valid_from"), Order::Asc)
         .order_by(Alias::new("v"), Order::Asc)
         .to_owned();
     store
@@ -52,7 +46,6 @@ async fn values(
         .map(|row| {
             (
                 row.try_get("", "owner_kind").unwrap(),
-                row.try_get("", "valid_from").unwrap(),
                 row.try_get("", "v").unwrap(),
             )
         })
@@ -88,7 +81,7 @@ fn matching(path: &[&str], value: ItemScalar, edge_from: Option<&str>) -> ItemQu
 }
 
 #[tokio::test]
-async fn pure_enable_preserves_retained_owner_intervals() {
+async fn pure_enable_preserves_existing_values_and_updates_overlapping_owners() {
     let store = Store::open("sqlite::memory:").await.unwrap();
     additive_contract(&store).await;
     store.close().await.unwrap();
@@ -97,7 +90,7 @@ async fn pure_enable_preserves_retained_owner_intervals() {
 #[cfg(feature = "postgres")]
 #[tokio::test]
 #[ignore = "requires a fresh isolated WEFT_TEST_DATABASE_URL PostgreSQL database"]
-async fn postgres_pure_enable_preserves_retained_owner_intervals() {
+async fn postgres_pure_enable_preserves_existing_values_and_updates_overlapping_owners() {
     let url = std::env::var("WEFT_TEST_DATABASE_URL").expect("isolated PostgreSQL fixture");
     assert!(url.starts_with("postgres://") || url.starts_with("postgresql://"));
     Store::migrate(&url).await.unwrap();
@@ -140,16 +133,11 @@ async fn additive_contract(store: &Store) {
         *properties = serde_json::from_value(json!({"facts":facts,"stable":42})).unwrap();
     }
     mutate(store, &key, "edge", &[edge]).await;
-    let pin = store
-        .item_retain_current(&key, "before-enable")
-        .await
-        .unwrap();
-    let old = ItemReadPoint::Retained(pin.clone());
     let stable = r#"["stable"]"#;
     let prop = values(store, &key, "weft_item_eav_int", stable).await;
     let time = values(store, &key, "weft_item_eav_date", stable).await;
     assert_eq!(prop.iter().map(|r| r.0).collect::<Vec<_>>(), [0, 1]);
-    assert_eq!(time.iter().map(|r| r.2).collect::<Vec<_>>(), [31, 42]);
+    assert_eq!(time.iter().map(|r| r.1).collect::<Vec<_>>(), [31, 42]);
     let edits = [
         set(
             &made.created_items["facts"],
@@ -158,8 +146,7 @@ async fn additive_contract(store: &Store) {
         ),
         set(overlap, "facts", json!({"nested":{"names":["after"]}})),
     ];
-    let changed = mutate(store, &key, "enable", &edits).await;
-    let head = changed.state.change_head as i64;
+    mutate(store, &key, "enable", &edits).await;
     assert!(
         mutate(store, &key, "enable", &edits)
             .await
@@ -171,30 +158,17 @@ async fn additive_contract(store: &Store) {
         values(store, &key, "weft_item_eav_date", stable).await,
         time
     );
-    for table in ["weft_item_eav_int_history", "weft_item_eav_date_history"] {
-        assert!(values(store, &key, table, stable).await.is_empty());
-    }
     for (parent, id, kept) in [(None, one, 31), (Some(one.as_str()), overlap, 42)] {
         let q = matching(
             &["facts", "nested", "names"],
             ItemScalar::String("shared".into()),
             parent,
         );
-        assert_eq!(
-            store.item_query_at(&key, &old, &q, "", 8).await,
-            Err(ItemError::PropertyNotIndexed {
-                property: "facts".into()
-            })
-        );
         let rows = store.item_query(&key, &q, "", 8).await.unwrap().entries;
         assert_eq!(rows.len(), 1);
         assert_eq!(&rows[0].item.id, id);
         let q = matching(&["stable"], ItemScalar::Integer(kept), parent);
-        let prior = store
-            .item_query_at(&key, &old, &q, "", 8)
-            .await
-            .unwrap()
-            .entries;
+        let prior = store.item_query(&key, &q, "", 8).await.unwrap().entries;
         assert_eq!(prior.len(), 1);
         assert_eq!(&prior[0].item.id, id);
     }
@@ -213,11 +187,10 @@ async fn additive_contract(store: &Store) {
     let ticks = r#"["facts","nested","ticks"]"#;
     assert_eq!(
         values(store, &key, "weft_item_eav_date", ticks).await,
-        [(0, head, -7), (1, head, -7)]
+        [(0, -7), (1, -7)]
     );
     assert_eq!(
         values(store, &key, "weft_item_eav_int", ticks).await,
-        [(0, head, 1), (0, head, 1), (1, head, 1), (1, head, 1)]
+        [(0, 1), (0, 1), (1, 1), (1, 1)]
     );
-    store.item_release_retained(&pin).await.unwrap();
 }

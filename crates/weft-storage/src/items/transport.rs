@@ -617,7 +617,7 @@ impl Store {
         // Recovery may apply multiple operations in one transaction; each uses
         // the head advanced by the preceding successful operation.
         let next = row.change_head.checked_add(1).ok_or(ItemError::Capacity)?;
-        let mut proj_ctx = projection::ProjectionContext::new(tx, key).await?;
+        let mut proj_ctx = projection::ProjectionContext::new();
         projection::project_candidates(tx, key, row, &mut candidates, next, &mut proj_ctx).await?;
         graph_schema::reconcile_with_context(
             tx,

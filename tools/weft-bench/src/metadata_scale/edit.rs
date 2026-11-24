@@ -277,16 +277,6 @@ pub(super) async fn local_edit(store: &Store, fixture: &mut Fixture, sync: bool)
     let id = fixture.id(WORK_START)?;
     let phase = usize::from(sync);
     let mut witnesses = load_witnesses(fixture, &id)?;
-    let continuation = super::successor::is_continuation(fixture);
-    if continuation {
-        require(
-            witnesses
-                .iter()
-                .all(|w| w.as_ref().is_some_and(|w| w.receipt.is_some())),
-            "continuation requires both original successful legacy witnesses",
-        )?;
-    }
-    let original = witnesses[phase].clone();
     let state_before = store.item_state(&space()).await?;
     require(
         witnesses[1 - phase]
@@ -447,15 +437,7 @@ pub(super) async fn local_edit(store: &Store, fixture: &mut Fixture, sync: bool)
     let indexed = verify_witnesses(store, &id, &witnesses).await?;
     // A crash before this save leaves a pending intent. Reads reject it even if
     // the mutation did not apply; replay retrieves the original durable receipt.
-    if continuation {
-        require(
-            result.receipt.duplicate
-                && serde_json::to_value(&original)? == serde_json::to_value(Some(&witness))?,
-            "continuation cannot replace or recreate a legacy witness",
-        )?;
-    } else {
-        save_witness(fixture, phase, &witness)?;
-    }
+    save_witness(fixture, phase, &witness)?;
     Ok(
         json!({"duration_ms": elapsed, "duplicate": result.receipt.duplicate, "durable": true,
             "receipt": result.receipt, "state_before": state_before, "state_after": expected_after,

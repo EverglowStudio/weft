@@ -12,7 +12,7 @@ use sea_orm::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) const INT: [&str; 8] = [
+pub(super) const INT: [&str; 7] = [
     "space_id",
     "path_id",
     "value_hi",
@@ -20,18 +20,16 @@ pub(super) const INT: [&str; 8] = [
     "address",
     "owner_kind",
     "owner_key",
-    "valid_from",
 ];
-pub(super) const REAL: [&str; 7] = [
+pub(super) const REAL: [&str; 6] = [
     "space_id",
     "path_id",
     "value_real",
     "address",
     "owner_kind",
     "owner_key",
-    "valid_from",
 ];
-pub(super) const STR: [&str; 8] = [
+pub(super) const STR: [&str; 7] = [
     "space_id",
     "path_id",
     "value_key",
@@ -39,7 +37,6 @@ pub(super) const STR: [&str; 8] = [
     "owner_key",
     "slot",
     "value_rest",
-    "valid_from",
 ];
 pub(super) const OWNER: &[&str] = &["space_id", "owner_kind", "owner_key", "path_id"];
 pub(super) const INT_ADDRESS: &[&str] =
@@ -307,7 +304,6 @@ impl Batch {
         &mut self,
         tx: &DatabaseTransaction,
         space: i64,
-        next: i64,
         owner: OwnerKey,
         path: i64,
         value: Value,
@@ -333,19 +329,14 @@ impl Batch {
             }
         };
         if count >= 8192 {
-            self.flush(tx, space, next).await?;
+            self.flush(tx, space).await?;
         }
         Ok(())
     }
 
-    pub(super) async fn flush(
-        &mut self,
-        tx: &DatabaseTransaction,
-        space: i64,
-        next: i64,
-    ) -> ItemResult<()> {
+    pub(super) async fn flush(&mut self, tx: &DatabaseTransaction, space: i64) -> ItemResult<()> {
         let phase = Phase::IndexPropertyInsert;
-        self.routes.add(tx, space, next).await?;
+        self.routes.add(tx, space).await?;
         self.integers.sort_unstable();
         INTEGER_INSERT
             .execute_owned(
@@ -362,7 +353,6 @@ impl Batch {
                         address.into(),
                         kind.into(),
                         owner.into(),
-                        next.into(),
                     ]);
                 },
             )
@@ -382,7 +372,6 @@ impl Batch {
                         address.into(),
                         kind.into(),
                         owner.into(),
-                        next.into(),
                     ]);
                 },
             )
@@ -403,7 +392,6 @@ impl Batch {
                         owner.into(),
                         slot.into(),
                         rest.into(),
-                        next.into(),
                     ]);
                 },
             )

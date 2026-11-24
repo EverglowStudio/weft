@@ -355,8 +355,7 @@ impl Selection {
     /// On this input the reverse seek already has the live Item in its space.
     /// Its original matching query is the entire admission proof.
     pub(super) fn can_probe_year_unit(&self) -> bool {
-        !self.input.uses_history()
-            && !self.supplied_units
+        !self.supplied_units
             && !self.correlated
             && matches!(self.unit_key, UnitKey::Item)
             && matches!(self.value.unit, DateUnitSelector::Identity)
@@ -406,7 +405,7 @@ impl Selection {
         )
         .await?;
         if let DateUnitSelector::Ref { path, .. } = &self.value.unit {
-            graph_schema::require_ref_value_index_at(tx, &self.key, &path[0], &self.input).await?;
+            graph_schema::require_ref_value_index(tx, &self.key, &path[0], &self.input).await?;
         }
         Ok(())
     }

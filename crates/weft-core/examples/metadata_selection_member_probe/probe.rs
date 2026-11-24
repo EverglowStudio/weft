@@ -12,8 +12,8 @@ use std::{
 use weft_storage::{
     Store, StoreError,
     items::{
-        ItemError, ItemReadPoint, ItemReadVersion, ItemSelectionExplainRequest,
-        ItemSelectionMemberPage, ItemSelectionMemberRequest, ItemSpaceState,
+        ItemError, ItemReadVersion, ItemSelectionExplainRequest, ItemSelectionMemberPage,
+        ItemSelectionMemberRequest, ItemSpaceState,
     },
 };
 
@@ -22,7 +22,7 @@ const MAX_INPUT_BYTES: u64 = 1024 * 1024;
 const QUERY_SECONDS: u64 = 30;
 const TOTAL_QUERY_SECONDS: u64 = 120;
 const HELP: &str = r#"metadata_selection_member_probe
-  --database ABS --input ABS --output NEW --read-point current|retained
+  --database ABS --input ABS --output NEW --read-point current
   --samples 1|100 --warmup 0|5
 
 All six options are required. Paths must be absolute; NEW must not exist.
@@ -36,8 +36,7 @@ requests and binds expected's provenance externally. No case is built into Rust.
 
 Each warmup/sample reads the first page, then one continuation only if has_more.
 No traversal, counts, business edits, recovery or migration. Both actual states
-must equal saved expected. Retained mode really acquires and releases one owner;
-these are control writes, and database/WAL byte identity is not claimed.
+must equal the expected state.
 
 raw_ns covers only awaited public members calls. Hashing/validation and actual
 public Members EXPLAIN (once for each observed page after sampling) are separate.
@@ -46,9 +45,8 @@ sorted object keys. No titles, bodies, IDs, request data or cursors are emitted.
 No percentiles. Failed observations never fill a successful timing slot.
 
 All reads share 120 seconds, including intervening hashing; each read gets at
-most 30 seconds. Retain acquisition is paused out of that budget and is awaited
-fully. Timeout stops measurement; the final state check uses remaining budget.
-Release and Store::close are always awaited fully, outside query timing, without
+most 30 seconds. Timeout stops measurement; the final state check uses remaining budget.
+Store::close is always awaited fully, outside query timing, without
 timeouts. Read cancellation need not interrupt SQLite immediately. The owner
 and runtime drain normally; no forced process exit is used.
 
@@ -64,16 +62,8 @@ struct Options {
     database: PathBuf,
     input: PathBuf,
     output: PathBuf,
-    read_point: ReadMode,
     samples: usize,
     warmup: usize,
-}
-
-#[derive(Clone, Copy, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum ReadMode {
-    Current,
-    Retained,
 }
 
 #[derive(Deserialize)]
@@ -158,11 +148,7 @@ fn options() -> Result<Option<Options>> {
         .canonicalize()
         .map_err(|_| "input_unavailable")?;
     let output = absolute(take("--output")?)?;
-    let read_point = match take("--read-point")?.as_str() {
-        "current" => ReadMode::Current,
-        "retained" => ReadMode::Retained,
-        _ => return Err("invalid_read_point"),
-    };
+    require(take("--read-point")? == "current", "invalid_read_point")?;
     let samples = take("--samples")?.parse().map_err(|_| "invalid_samples")?;
     let warmup = take("--warmup")?.parse().map_err(|_| "invalid_warmup")?;
     require([1, 100].contains(&samples), "invalid_samples")?;
@@ -195,7 +181,6 @@ fn options() -> Result<Option<Options>> {
         database,
         input,
         output,
-        read_point,
         samples,
         warmup,
     }))
@@ -417,7 +402,6 @@ async fn measure(
     store: &Store,
     input: &Input,
     request_index: usize,
-    point: &ItemReadPoint,
     options: &Options,
     deadline: Instant,
     report: &mut Value,
@@ -441,7 +425,7 @@ async fn measure(
                 };
                 let (page, raw_ns) = match bounded_read(
                     deadline,
-                    store.item_selection_members_at(&input.expected.key, point, &request),
+                    store.item_selection_members(&input.expected.key, &request),
                 )
                 .await
                 {
@@ -512,7 +496,7 @@ async fn measure(
             };
             match bounded_read(
                 deadline,
-                store.item_selection_explain_at(&input.expected.key, point, &explain),
+                store.item_selection_explain(&input.expected.key, &explain),
             )
             .await
             {
@@ -558,36 +542,14 @@ async fn probe(options: &Options, input: &Input, report: &mut Value) {
             }
         };
     report["lifecycle"]["store_opened"] = json!(true);
-    let mut deadline = Instant::now() + Duration::from_secs(TOTAL_QUERY_SECONDS);
-    let mut retained = None;
+    let deadline = Instant::now() + Duration::from_secs(TOTAL_QUERY_SECONDS);
     let outcome: Result<()> = async {
         require(
             check_state(&store, input, deadline, "state_before", report).await,
             "initial_state_not_verified",
         )?;
-        let point = match options.read_point {
-            ReadMode::Current => ItemReadPoint::Current,
-            ReadMode::Retained => {
-                report["lifecycle"]["retain_attempted"] = json!(true);
-                let started = Instant::now();
-                let acquired = store
-                    .item_retain_current(
-                        &input.expected.key,
-                        &format!("selection-probe-{}", uuid::Uuid::now_v7()),
-                    )
-                    .await;
-                deadline += started.elapsed();
-                retained = Some(acquired.map_err(item_error)?);
-                report["lifecycle"]["retained"] = json!(true);
-                let token = retained.as_ref().ok_or("retained_input_missing")?;
-                let matches = token.version == ItemReadVersion::from(&input.expected);
-                report["retained_matches_expected"] = json!(matches);
-                require(matches, "retained_version_differs_from_saved_expected")?;
-                ItemReadPoint::Retained(token.clone())
-            }
-        };
         for index in 0..input.requests.len() {
-            let measured = measure(&store, input, index, &point, options, deadline, report).await;
+            let measured = measure(&store, input, index, options, deadline, report).await;
             let passed = measured.passed;
             if let Some(requests) = report["requests"].as_array_mut() {
                 requests.push(json!(measured));
@@ -599,17 +561,6 @@ async fn probe(options: &Options, input: &Input, report: &mut Value) {
     .await;
     if let Err(error) = outcome {
         failure(report, "probe", error);
-    }
-    // Release, final state and close remain independent after every opened-Store path.
-    if let Some(token) = retained {
-        report["lifecycle"]["release_attempted"] = json!(true);
-        let started = Instant::now();
-        let released = store.item_release_retained(&token).await;
-        deadline += started.elapsed();
-        report["lifecycle"]["retained_released"] = json!(released.is_ok());
-        if let Err(error) = released {
-            failure(report, "release_retained", item_error(error));
-        }
     }
     check_state(&store, input, deadline, "state_after", report).await;
     report["lifecycle"]["store_close_attempted"] = json!(true);
@@ -661,14 +612,13 @@ pub(super) async fn run() -> bool {
     };
     output_status["opened"] = json!(true);
     let (mut output, temporary_path) = temporary.into_parts();
-    let mut report = json!({"schema": 1, "probe_passed": false, "read_point": options.read_point,
+    let mut report = json!({"schema": 1, "probe_passed": false, "read_point": "current",
         "samples": options.samples, "warmup": options.warmup, "expected_state_sha256": null,
-        "state_before": null, "state_after": null, "retained_matches_expected": null,
+        "state_before": null, "state_after": null,
         "requests": [], "failures": [],
         "limits": {"query_seconds": QUERY_SECONDS, "total_query_seconds": TOTAL_QUERY_SECONDS, "input_bytes": MAX_INPUT_BYTES},
         "lifecycle": {"input_opened": false, "input_closed": null, "store_open_attempted": false,
-            "store_opened": false, "store_close_attempted": false, "store_closed": null,
-            "retain_attempted": false, "retained": false, "release_attempted": false, "retained_released": null}});
+            "store_opened": false, "store_close_attempted": false, "store_closed": null}});
     match load_input(&options.input, &mut report) {
         Ok(input) => probe(&options, &input, &mut report).await,
         Err(error) => failure(&mut report, "input", error),

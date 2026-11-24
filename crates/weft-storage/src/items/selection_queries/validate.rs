@@ -230,10 +230,10 @@ pub(in crate::items) async fn indexed(
     required: &std::collections::BTreeSet<String>,
 ) -> ItemResult<()> {
     for q in queries {
-        graph_schema::require_value_indexes_at(tx, key, q, input).await?;
+        graph_schema::require_value_indexes(tx, key, q, input).await?;
     }
     if !required.is_empty() {
-        let available = graph_schema::value_indexes_at(tx, key, input).await?;
+        let available = graph_schema::value_indexes(tx, key, input).await?;
         if let Some(name) = required.iter().find(|name| !available.contains(*name)) {
             return Err(ItemError::PropertyNotIndexed {
                 property: name.clone(),

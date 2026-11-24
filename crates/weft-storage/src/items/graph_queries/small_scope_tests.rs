@@ -80,7 +80,7 @@ async fn title_candidates_contract(store: &Store) {
             .iter()
             .map(|i| (titles[*i].to_string(), ids[&i.to_string()].clone()))
             .collect();
-        pages(store, &key, &ItemReadPoint::Current, &query, expected).await;
+        pages(store, &key, &query, expected).await;
         let plan = store
             .item_query_explain(&key, &query, "", 128)
             .await
@@ -218,14 +218,13 @@ fn gallery_ids_query(ids: Vec<String>, target: &str) -> ItemQuery {
 async fn gallery_eligible(
     store: &Store,
     key: &ItemSpaceKey,
-    point: &ItemReadPoint,
     query: &ItemQuery,
 ) -> (Vec<String>, String, Vec<String>) {
     let tx = store.item_query_snapshot().await.unwrap();
-    let input = QuerySource::resolve(&tx, key, point).await.unwrap();
+    let input = QuerySource::resolve(&tx, key).await.unwrap();
     let mut matching = query.normalized().unwrap();
     matching.order.clear();
-    graph_schema::require_value_indexes_at(&tx, key, &matching, &input)
+    graph_schema::require_value_indexes(&tx, key, &matching, &input)
         .await
         .unwrap();
     let select = eligible_item_select(&input, key, &matching).unwrap();
@@ -304,14 +303,7 @@ async fn mandatory_ids_drive_before_type_snapshot_and_rating() {
             .await
             .unwrap();
         let (tx, prepared) = store
-            .item_query_prepared(
-                &key,
-                &ItemReadPoint::Current,
-                &query,
-                "",
-                128,
-                QueryMode::Page,
-            )
+            .item_query_prepared(&key, None, &query, "", 128, QueryMode::Page)
             .await
             .unwrap();
         assert_public_id_lookup(&DbBackend::Sqlite.build(&prepared.select).sql, &plan);
@@ -325,8 +317,7 @@ async fn mandatory_ids_drive_before_type_snapshot_and_rating() {
             vec![&ids["a"]]
         );
         assert!(!page.has_more);
-        let (actual, sql, plan) =
-            gallery_eligible(&store, &key, &ItemReadPoint::Current, &query).await;
+        let (actual, sql, plan) = gallery_eligible(&store, &key, &query).await;
         assert_eq!(actual, vec![ids["a"].clone()]);
         assert_public_id_lookup(&sql, &plan);
     }
@@ -334,7 +325,7 @@ async fn mandatory_ids_drive_before_type_snapshot_and_rating() {
 }
 
 #[tokio::test]
-async fn mandatory_ids_intersect_and_preserve_pages_and_retained_filters() {
+async fn mandatory_ids_intersect_and_preserve_pages_and_filters() {
     let (store, key, made) = gallery_ids_fixture().await;
     let ids = &made.created_items;
     let unknown = uuid::Uuid::now_v7().to_string();
@@ -359,15 +350,8 @@ async fn mandatory_ids_intersect_and_preserve_pages_and_retained_filters() {
             .map(|name| (name.to_string(), ids[*name].clone()))
             .collect()
     };
-    pages(
-        &store,
-        &key,
-        &ItemReadPoint::Current,
-        &query,
-        expected(&["a", "b"]),
-    )
-    .await;
-    let (actual, sql, plan) = gallery_eligible(&store, &key, &ItemReadPoint::Current, &query).await;
+    pages(&store, &key, &query, expected(&["a", "b"])).await;
+    let (actual, sql, plan) = gallery_eligible(&store, &key, &query).await;
     let mut old_ids = vec![ids["a"].clone(), ids["b"].clone()];
     old_ids.sort();
     assert_eq!(actual, old_ids);
@@ -381,15 +365,9 @@ async fn mandatory_ids_intersect_and_preserve_pages_and_retained_filters() {
         predicates.push(ItemPredicate::Ids {
             ids: vec![requested],
         });
-        pages(&store, &key, &ItemReadPoint::Current, &empty, vec![]).await;
-        assert!(
-            gallery_eligible(&store, &key, &ItemReadPoint::Current, &empty)
-                .await
-                .0
-                .is_empty()
-        );
+        pages(&store, &key, &empty, vec![]).await;
+        assert!(gallery_eligible(&store, &key, &empty).await.0.is_empty());
     }
-    let retained = store.item_retain_current(&key, "reader").await.unwrap();
     store
         .item_mutate(
             &key,
@@ -418,19 +396,13 @@ async fn mandatory_ids_intersect_and_preserve_pages_and_retained_filters() {
     query.order = vec![ItemQueryOrder::Title {
         direction: ItemSortDirection::Desc,
     }];
-    for (point, names) in [
-        (ItemReadPoint::Current, vec!["low"]),
-        (ItemReadPoint::Retained(retained.clone()), vec!["a", "b"]),
-    ] {
-        pages(&store, &key, &point, &query, expected(&names)).await;
+    {
+        let names = vec!["low"];
+        pages(&store, &key, &query, expected(&names)).await;
         let mut expected_ids: Vec<_> = names.iter().map(|name| ids[*name].clone()).collect();
         expected_ids.sort();
-        assert_eq!(
-            gallery_eligible(&store, &key, &point, &query).await.0,
-            expected_ids
-        );
+        assert_eq!(gallery_eligible(&store, &key, &query).await.0, expected_ids);
     }
-    store.item_release_retained(&retained).await.unwrap();
     store.close().await.unwrap();
 }
 
@@ -481,7 +453,6 @@ async fn optional_and_target_ids_stay_inside_or_not_and_exists() {
         pages(
             &store,
             &key,
-            &ItemReadPoint::Current,
             &query,
             names
                 .iter()
@@ -491,8 +462,7 @@ async fn optional_and_target_ids_stay_inside_or_not_and_exists() {
         .await;
         let mut expected: Vec<_> = names.iter().map(|name| ids[*name].clone()).collect();
         expected.sort();
-        let (actual, sql, _) =
-            gallery_eligible(&store, &key, &ItemReadPoint::Current, &query).await;
+        let (actual, sql, _) = gallery_eligible(&store, &key, &query).await;
         assert_eq!(actual, expected);
         assert!(sql.contains(" AS \"candidate\""), "{sql}");
         assert!(
@@ -540,13 +510,12 @@ fn descendants(root: &str, kind: &str, direction: ItemSortDirection) -> ItemQuer
 async fn admission(
     store: &Store,
     key: &ItemSpaceKey,
-    point: &ItemReadPoint,
     query: &ItemQuery,
     after: &str,
     expected: bool,
 ) {
     let (tx, prepared) = store
-        .item_query_prepared(key, point, query, after, 128, QueryMode::Page)
+        .item_query_prepared(key, None, query, after, 128, QueryMode::Page)
         .await
         .unwrap();
     let sql = tx.get_database_backend().build(&prepared.select).sql;
@@ -562,7 +531,6 @@ async fn admission(
 async fn pages(
     store: &Store,
     key: &ItemSpaceKey,
-    point: &ItemReadPoint,
     query: &ItemQuery,
     mut expected: Vec<(String, String)>,
 ) -> String {
@@ -581,10 +549,7 @@ async fn pages(
     let mut after = String::new();
     let mut first_cursor = String::new();
     for (index, (title, id)) in expected.iter().enumerate() {
-        let page = store
-            .item_query_at(key, point, query, &after, 1)
-            .await
-            .unwrap();
+        let page = store.item_query(key, query, &after, 1).await.unwrap();
         assert_eq!(page.entries.len(), 1);
         assert_eq!(&page.entries[0].item.id, id);
         assert_eq!(&page.entries[0].item.title, title);
@@ -595,10 +560,7 @@ async fn pages(
             first_cursor = after.clone();
         }
     }
-    let end = store
-        .item_query_at(key, point, query, &after, 1)
-        .await
-        .unwrap();
+    let end = store.item_query(key, query, &after, 1).await.unwrap();
     assert!(end.entries.is_empty());
     assert!(!end.has_more);
     first_cursor
@@ -669,26 +631,10 @@ async fn complete_scope_boundary_is_before_filters_and_cursor() {
             .iter()
             .map(|id| ("same".into(), id.clone()))
             .collect();
-        admission(
-            &store,
-            &key,
-            &ItemReadPoint::Current,
-            &query,
-            "",
-            size == 4096,
-        )
-        .await;
-        let after = pages(&store, &key, &ItemReadPoint::Current, &query, expected).await;
+        admission(&store, &key, &query, "", size == 4096).await;
+        let after = pages(&store, &key, &query, expected).await;
         // A small filtered result or a cursor suffix cannot admit a wide scope.
-        admission(
-            &store,
-            &key,
-            &ItemReadPoint::Current,
-            &query,
-            &after,
-            size == 4096,
-        )
-        .await;
+        admission(&store, &key, &query, &after, size == 4096).await;
         // Missing Time keys still count the complete scope before filters and
         // resume by UUID; a small result never admits the 4097-member scope.
         let mut expected_ids = ids[..2].to_vec();
@@ -699,29 +645,13 @@ async fn complete_scope_boundary_is_before_filters_and_cursor() {
                 path: vec!["at".into()],
                 direction,
             }];
-            admission(
-                &store,
-                &key,
-                &ItemReadPoint::Current,
-                &timed,
-                "",
-                size == 4096,
-            )
-            .await;
+            admission(&store, &key, &timed, "", size == 4096).await;
             let first = store.item_query(&key, &timed, "", 1).await.unwrap();
             assert_eq!(first.entries[0].item.id, expected_ids[0]);
             assert!(first.has_more);
             let cursor: serde_json::Value = serde_json::from_str(&first.through).unwrap();
             assert_eq!(cursor["keys"], json!([{"kind":"time","value":null}]));
-            admission(
-                &store,
-                &key,
-                &ItemReadPoint::Current,
-                &timed,
-                &first.through,
-                size == 4096,
-            )
-            .await;
+            admission(&store, &key, &timed, &first.through, size == 4096).await;
             let last = store
                 .item_query(&key, &timed, &first.through, 128)
                 .await
@@ -764,19 +694,19 @@ async fn complete_scope_boundary_is_before_filters_and_cursor() {
         .unwrap();
     for direction in [ItemSortDirection::Asc, ItemSortDirection::Desc] {
         let query = descendants(&root, "selected", direction);
-        admission(&store, &key, &ItemReadPoint::Current, &query, "", false).await;
+        admission(&store, &key, &query, "", false).await;
         let expected = ids[..2]
             .iter()
             .map(|id| ("same".into(), id.clone()))
             .collect();
-        let after = pages(&store, &key, &ItemReadPoint::Current, &query, expected).await;
-        admission(&store, &key, &ItemReadPoint::Current, &query, &after, false).await;
+        let after = pages(&store, &key, &query, expected).await;
+        admission(&store, &key, &query, &after, false).await;
     }
     store.close().await.unwrap();
 }
 
 #[tokio::test]
-async fn small_scope_pages_keep_uuid_ties_same_edge_and_retained_membership() {
+async fn small_scope_pages_keep_uuid_ties_same_edge_and_membership() {
     let store = Store::open("sqlite::memory:").await.unwrap();
     let key = ItemSpaceKey {
         app_id: "small-scope-history".into(),
@@ -910,18 +840,10 @@ async fn small_scope_pages_keep_uuid_ties_same_edge_and_retained_membership() {
     for direction in [ItemSortDirection::Asc, ItemSortDirection::Desc] {
         for evidence in [false, true] {
             let query = selected(direction, evidence);
-            admission(&store, &key, &ItemReadPoint::Current, &query, "", true).await;
-            pages(
-                &store,
-                &key,
-                &ItemReadPoint::Current,
-                &query,
-                old_rows(evidence),
-            )
-            .await;
+            admission(&store, &key, &query, "", true).await;
+            pages(&store, &key, &query, old_rows(evidence)).await;
         }
     }
-    let retained = store.item_retain_current(&key, "reader").await.unwrap();
     store
         .item_mutate(
             &key,
@@ -951,28 +873,17 @@ async fn small_scope_pages_keep_uuid_ties_same_edge_and_retained_membership() {
         )
         .await
         .unwrap();
-    let point = ItemReadPoint::Retained(retained.clone());
     for direction in [ItemSortDirection::Asc, ItemSortDirection::Desc] {
         for evidence in [false, true] {
             let query = selected(direction, evidence);
-            admission(&store, &key, &point, &query, "", true).await;
-            let retained_cursor = pages(&store, &key, &point, &query, old_rows(evidence)).await;
             let current = if evidence {
                 vec![]
             } else {
                 vec![("changed".into(), made.created_items["b"].clone())]
             };
-            pages(&store, &key, &ItemReadPoint::Current, &query, current).await;
-            assert_eq!(
-                store
-                    .item_query_at(&key, &ItemReadPoint::Current, &query, &retained_cursor, 1)
-                    .await,
-                Err(ItemError::InvalidPage)
-            );
+            pages(&store, &key, &query, current).await;
         }
     }
-    // Equality keeps the existing small equality driver; a threshold remains
-    // an exact residual on the complete scope, including retained EAV values.
     for operator in [ItemPropertyOperator::Eq, ItemPropertyOperator::Gte] {
         let exact = operator == ItemPropertyOperator::Eq;
         let mut query = selected(ItemSortDirection::Asc, false);
@@ -985,29 +896,13 @@ async fn small_scope_pages_keep_uuid_ties_same_edge_and_retained_membership() {
             }],
         }
         .into();
-        for (read_point, expected) in [
-            (
-                point.clone(),
-                if exact {
-                    vec![("same".into(), made.created_items["b"].clone())]
-                } else {
-                    vec![
-                        ("same".into(), made.created_items["b"].clone()),
-                        ("0".into(), made.created_items["c"].clone()),
-                    ]
-                },
-            ),
-            (
-                ItemReadPoint::Current,
-                if exact {
-                    vec![]
-                } else {
-                    vec![("changed".into(), made.created_items["b"].clone())]
-                },
-            ),
-        ] {
-            admission(&store, &key, &read_point, &query, "", !exact).await;
-            pages(&store, &key, &read_point, &query, expected).await;
+        {
+            let expected = if exact {
+                vec![]
+            } else {
+                vec![("changed".into(), made.created_items["b"].clone())]
+            };
+            pages(&store, &key, &query, expected).await;
         }
     }
     // Unsupported scopes still use the existing builders, even when empty.
@@ -1048,18 +943,18 @@ async fn small_scope_pages_keep_uuid_ties_same_edge_and_retained_membership() {
                 direction: ItemSortDirection::Asc,
             }]
         };
-        admission(&store, &key, &ItemReadPoint::Current, &query, "", false).await;
+        admission(&store, &key, &query, "", false).await;
     }
     // The live target has no outgoing contains edges; a missing root is also
-    // an empty complete scope, for both current and retained inputs.
+    // an empty complete scope, across mutations.
     for empty_root in [
         made.created_items["target"].clone(),
         uuid::Uuid::now_v7().to_string(),
     ] {
         let query = descendants(&empty_root, "work", ItemSortDirection::Asc);
-        for read_point in [ItemReadPoint::Current, point.clone()] {
-            admission(&store, &key, &read_point, &query, "", true).await;
-            pages(&store, &key, &read_point, &query, vec![]).await;
+        {
+            admission(&store, &key, &query, "", true).await;
+            pages(&store, &key, &query, vec![]).await;
         }
     }
     store
@@ -1074,17 +969,14 @@ async fn small_scope_pages_keep_uuid_ties_same_edge_and_retained_membership() {
         .await
         .unwrap();
     let query = selected(ItemSortDirection::Asc, false);
-    admission(&store, &key, &ItemReadPoint::Current, &query, "", true).await;
-    pages(&store, &key, &ItemReadPoint::Current, &query, vec![]).await;
-    pages(&store, &key, &point, &query, old_rows(false)).await;
-    store.item_release_retained(&retained).await.unwrap();
+    admission(&store, &key, &query, "", true).await;
+    pages(&store, &key, &query, vec![]).await;
     store.close().await.unwrap();
 }
 
 async fn shuffle_relation_pages(
     store: &Store,
     key: &ItemSpaceKey,
-    point: &ItemReadPoint,
     query: &ItemQuery,
     mut expected: Vec<String>,
     relation_driver: bool,
@@ -1099,7 +991,7 @@ async fn shuffle_relation_pages(
     // Inspect the real async planner on first, continuation and exhausted pages.
     for index in 0..=expected.len() {
         let (tx, prepared) = store
-            .item_query_prepared(key, point, query, &after, 1, QueryMode::Page)
+            .item_query_prepared(key, None, query, &after, 1, QueryMode::Page)
             .await
             .unwrap();
         let sql = tx.get_database_backend().build(&prepared.select).sql;
@@ -1120,10 +1012,7 @@ async fn shuffle_relation_pages(
             assert!(!sql.contains("\"rn\".\"item_id\" = \"i\".\"item_id\""));
         }
         tx.commit().await.unwrap();
-        let page = store
-            .item_query_at(key, point, query, &after, 1)
-            .await
-            .unwrap();
+        let page = store.item_query(key, query, &after, 1).await.unwrap();
         if let Some(id) = expected.get(index) {
             assert_eq!(page.entries.len(), 1);
             assert_eq!(&page.entries[0].item.id, id);
@@ -1314,8 +1203,6 @@ async fn shuffle_relation_overflow_contract(store: &Store) {
             .len();
     }
     assert_eq!(parallel_edges, 4097);
-    let retained = store.item_retain_current(&key, "reader").await.unwrap();
-    // Current loses b's complete All proof; Retained keeps that exact edge.
     store
         .item_mutate(
             &key,
@@ -1416,13 +1303,10 @@ async fn shuffle_relation_overflow_contract(store: &Store) {
         filter.direction = ItemRelationDirection::Incoming;
         query
     };
-    for point in [
-        ItemReadPoint::Current,
-        ItemReadPoint::Retained(retained.clone()),
-    ] {
+    {
         let query = selected(false, &["t1", "t2"], None).normalized().unwrap();
         let tx = store.item_query_snapshot().await.unwrap();
-        let input = QuerySource::resolve(&tx, &key, &point).await.unwrap();
+        let input = QuerySource::resolve(&tx, &key).await.unwrap();
         assert!(
             !relations::small_candidate(
                 &input,
@@ -1455,18 +1339,13 @@ async fn shuffle_relation_overflow_contract(store: &Store) {
                 let expected = names
                     .into_iter()
                     .filter(|name| !(reachable && *name == "outside"))
-                    .filter(|name| {
-                        !(matches!(point, ItemReadPoint::Current)
-                            && *name == "b"
-                            && targets.contains(&"t2"))
-                    })
+                    .filter(|name| !(*name == "b" && targets.contains(&"t2")))
                     .map(|name| ids[name].clone())
                     .collect();
                 let query = selected(reachable, &targets, property);
                 let cursor = shuffle_relation_pages(
                     store,
                     &key,
-                    &point,
                     &query,
                     expected,
                     !matches!(property, Some(Eq | Lt | Gt)),
@@ -1477,28 +1356,14 @@ async fn shuffle_relation_overflow_contract(store: &Store) {
                     let mut changed = query.clone();
                     changed.order = vec![ItemQueryOrder::Shuffle { seed: 43 }];
                     assert_eq!(
-                        store
-                            .item_query_at(&key, &point, &changed, &cursor, 1)
-                            .await,
+                        store.item_query(&key, &changed, &cursor, 1).await,
                         Err(ItemError::InvalidPage)
                     );
-                    if matches!(point, ItemReadPoint::Retained(_)) {
-                        assert_eq!(
-                            store
-                                .item_query_at(&key, &ItemReadPoint::Current, &query, &cursor, 1)
-                                .await,
-                            Err(ItemError::InvalidPage)
-                        );
-                    }
                 }
             }
         }
         // Reverse the existing parallel, split and dead-endpoint witnesses.
-        for (target, current, retained) in [
-            ("b", vec!["t1"], vec!["t1", "t2"]),
-            ("split", vec![], vec![]),
-            ("dead-work", vec![], vec![]),
-        ] {
+        for (target, current) in [("b", vec!["t1"]), ("split", vec![]), ("dead-work", vec![])] {
             let mut query = incoming(&["a", target]);
             if target == "split" {
                 // t2 has a complete split-t2 edge; only t1 has split evidence.
@@ -1509,15 +1374,10 @@ async fn shuffle_relation_overflow_contract(store: &Store) {
                     ids: vec![ids["t1"].clone()],
                 });
             }
-            let expected = if matches!(point, ItemReadPoint::Current) {
-                current
-            } else {
-                retained
-            };
+            let expected = current;
             shuffle_relation_pages(
                 store,
                 &key,
-                &point,
                 &query,
                 expected.into_iter().map(|name| ids[name].clone()).collect(),
                 target != "split",
@@ -1546,14 +1406,9 @@ async fn shuffle_relation_overflow_contract(store: &Store) {
             },
             order: vec![ItemQueryOrder::Shuffle { seed: 42 }],
         };
-        let expected = if matches!(point, ItemReadPoint::Current) {
-            vec![ids["a"].clone()]
-        } else {
-            vec![ids["a"].clone(), ids["b"].clone()]
-        };
-        shuffle_relation_pages(store, &key, &point, &nested, expected, false, false).await;
+        let expected = vec![ids["a"].clone()];
+        shuffle_relation_pages(store, &key, &nested, expected, false, false).await;
     }
-    store.item_release_retained(&retained).await.unwrap();
 }
 
 #[tokio::test]

@@ -7,7 +7,6 @@ use super::{
     bulk_insert::{INDEX_LADDER, InsertLadder, build_insert},
     eav, graph_index, physical_keys,
     query_source::{QuerySource, QueryTable},
-    retained_inputs,
 };
 use crate::repository::db;
 use sea_orm::{
@@ -18,14 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const NAME: &str = "weft_item_value_route";
 pub(super) const KEYS: [&str; 4] = ["space_id", "path_id", "address", "hint"];
-pub(super) const COLUMNS: [&str; 6] = [
-    "space_id",
-    "path_id",
-    "address",
-    "hint",
-    "occurrences",
-    "valid_from",
-];
+pub(super) const COLUMNS: [&str; 5] = ["space_id", "path_id", "address", "hint", "occurrences"];
 
 static ADD: InsertLadder<6> = InsertLadder::new(INDEX_LADDER, |rows| {
     let mut insert = build_insert(NAME, COLUMNS, rows);
@@ -114,12 +106,7 @@ impl Routes {
             .or_default() += 1;
         Ok(())
     }
-    pub(super) async fn add(
-        &mut self,
-        tx: &DatabaseTransaction,
-        space: i64,
-        next: i64,
-    ) -> ItemResult<()> {
+    pub(super) async fn add(&mut self, tx: &DatabaseTransaction, space: i64) -> ItemResult<()> {
         ADD.execute_owned(
             tx,
             std::mem::take(&mut self.0).into_iter().collect(),
@@ -132,7 +119,6 @@ impl Routes {
                     r.address.into(),
                     r.hint.into(),
                     n.into(),
-                    next.into(),
                 ]);
             },
         )
@@ -140,11 +126,8 @@ impl Routes {
     }
     pub(super) async fn remove(
         tx: &DatabaseTransaction,
-        key: &ItemSpaceKey,
         space: i64,
         rows: Vec<QueryResult>,
-        retained: bool,
-        next: i64,
     ) -> ItemResult<()> {
         let mut routes = Self::default();
         for row in rows {
@@ -156,18 +139,8 @@ impl Routes {
         }
         for (r, n) in routes.0 {
             let condition = r.condition();
-            let scope = condition.clone().add(Expr::col("space_id").eq(space));
+            let scope = condition.add(Expr::col("space_id").eq(space));
             let last = Expr::col("occurrences").eq(n);
-            if retained {
-                retained_inputs::capture(
-                    tx,
-                    key,
-                    QueryTable::ValueRoute,
-                    condition.add(last.clone()),
-                    next,
-                )
-                .await?;
-            }
             let delete = Query::delete()
                 .from_table(NAME)
                 .cond_where(scope.clone().add(last))

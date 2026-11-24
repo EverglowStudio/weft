@@ -57,7 +57,8 @@ async fn schema_rejection(store: &Store, key: &ItemSpaceKey) {
         Err(ItemError::Schema)
     ));
     tx.rollback().await.unwrap();
-    for table in ["weft_item_edge", "weft_item_edge_history"] {
+    {
+        let table = "weft_item_edge";
         for column in ["parent_key", "child_key"] {
             let tx = store.connection.begin().await.unwrap();
             tx.execute(
@@ -104,35 +105,20 @@ async fn endpoint_digest(store: &Store, space_id: i64) -> String {
     digest.finalize().to_hex().to_string()
 }
 
-async fn check_parent_pages(
-    store: &Store,
-    key: &ItemSpaceKey,
-    point: &ItemReadPoint,
-    child: &str,
-    edges: &[String],
-) {
-    let is_retained = matches!(point, ItemReadPoint::Retained(_));
+async fn check_parent_pages(store: &Store, key: &ItemSpaceKey, child: &str, edges: &[String]) {
     let mut cursor = String::new();
     for (page_index, expected_edge) in edges.iter().take(2).enumerate() {
         let tx = store.item_query_snapshot().await.unwrap();
-        let input = QuerySource::resolve(&tx, key, point).await.unwrap();
-        assert_eq!(input.uses_history(), is_retained);
+        let input = QuerySource::resolve(&tx, key).await.unwrap();
         let plan = explain(
             &tx,
-            queries::list_page_query(&input, key, point, "parents", Some(child), &cursor, 1)
-                .unwrap(),
+            queries::list_page_query(&input, key, "parents", Some(child), &cursor, 1).unwrap(),
         )
         .await;
         let backend = tx.get_database_backend();
         tx.rollback().await.unwrap();
-        eprintln!(
-            "item_parents: backend={backend:?} retained={is_retained} page={page_index}\n{plan}"
-        );
-        assert!(
-            !plan.contains("weft_item_edge_natural")
-                && !plan.contains("weft_item_edge_history_retirement"),
-            "{plan}"
-        );
+        eprintln!("item_parents: backend={backend:?} page={page_index}\n{plan}");
+        assert!(!plan.contains("weft_item_edge_natural"), "{plan}");
         assert!(
             !plan.lines().any(|line| {
                 line.starts_with("SCAN e ")
@@ -141,11 +127,8 @@ async fn check_parent_pages(
             }),
             "{plan}"
         );
-        let mut indexes = vec!["weft_item_parents"];
-        if is_retained {
-            indexes.push("weft_item_edge_history_query_1");
-        }
-        for index in indexes {
+        {
+            let index = "weft_item_parents";
             let mut lines = plan.lines();
             let seek = lines
                 .find(|line| line.contains(index))
@@ -172,26 +155,14 @@ async fn check_parent_pages(
         let mut next_cursor = String::new();
         for _ in 0..40 {
             let started = Instant::now();
-            let page = if is_retained {
-                store.item_parents_at(key, point, child, &cursor, 1).await
-            } else {
-                store.item_parents(key, child, &cursor, 1).await
-            }
-            .unwrap();
+            let page = { store.item_parents(key, child, &cursor, 1).await }.unwrap();
             times.push(started.elapsed());
             assert_eq!(page.entries.len(), 1);
             assert!(page.has_more);
             let edge = page.entries[0].edge.as_ref().unwrap();
             assert_eq!(&edge.id, expected_edge);
             if page_index == 1 {
-                assert_eq!(
-                    edge.name,
-                    if is_retained {
-                        "entry"
-                    } else {
-                        "new entry name"
-                    }
-                );
+                assert_eq!(edge.name, "new entry name");
             }
             next_cursor = page.through;
         }
@@ -199,7 +170,7 @@ async fn check_parent_pages(
         times.sort();
         let p95 = times[times.len() * 95 / 100 - 1];
         eprintln!(
-            "item_parents latency: backend={backend:?} edges=50009 retained={is_retained} page={page_index} samples={} p95_us={}",
+            "item_parents latency: backend={backend:?} edges=50009 page={page_index} samples={} p95_us={}",
             times.len(),
             p95.as_micros()
         );
@@ -390,10 +361,6 @@ async fn contract(store: &Store, url: &str) {
         .item_mutate(&key, "late-parents", None, &links)
         .await
         .unwrap();
-    let retained = store
-        .item_retain_current(&key, &uuid::Uuid::now_v7().to_string())
-        .await
-        .unwrap();
     let mut directory_edges =
         vec![made.created_edges[&format!("6-4-{DIRECTORY_RELATION}")].clone()];
     directory_edges.extend(linked.created_edges.values().cloned());
@@ -410,57 +377,18 @@ async fn contract(store: &Store, url: &str) {
         )
         .await
         .unwrap();
-    // Model expired versions for unrelated edges as well. Both live and retained
-    // input tables then require selective seeks under ordinary backend statistics.
     let tx = store.connection.begin().await.unwrap();
-    let table = QueryTable::Edge;
-    let mut versions = Query::select();
-    for column in table.columns() {
-        if *column == "valid_from" {
-            versions.expr(Expr::val(0_i64));
-        } else {
-            versions.column(Alias::new(*column));
-        }
-    }
-    versions
-        .expr(Expr::val(retained.version.epoch.clone()))
-        .column(Alias::new("valid_from"))
-        .expr(Expr::val(0_i64))
-        .from(Alias::new(table.name()))
-        .and_where(Expr::col(Alias::new("space_id")).eq(space_id))
-        .and_where(Expr::col(Alias::new("relation_id")).eq(template.relation_id));
-    let mut history = Query::insert();
-    history
-        .into_table(Alias::new(table.history()))
-        .columns(
-            table
-                .columns()
-                .iter()
-                .copied()
-                .chain(["input_epoch", "valid_to", "history_bytes"])
-                .map(Alias::new),
-        )
-        .select_from(versions)
-        .unwrap();
-    tx.execute(&history).await.unwrap();
-    for table in [
-        "weft_item_edge",
-        "weft_item_edge_history",
-        "weft_item",
-        "weft_item_name",
-    ] {
+    for table in ["weft_item_edge", "weft_item", "weft_item_name"] {
         tx.execute_unprepared(&format!("ANALYZE {table}"))
             .await
             .unwrap();
     }
     tx.commit().await.unwrap();
-    for point in [ItemReadPoint::Current, ItemReadPoint::Retained(retained)] {
-        check_parent_pages(store, &key, &point, directory_child, &directory_edges).await;
+    {
+        check_parent_pages(store, &key, directory_child, &directory_edges).await;
     }
     let tx = store.item_query_snapshot().await.unwrap();
-    let input = QuerySource::resolve(&tx, &key, &ItemReadPoint::Current)
-        .await
-        .unwrap();
+    let input = QuerySource::resolve(&tx, &key).await.unwrap();
     let relation = input.name_id(&tx, "namespace").await.unwrap();
     let request = super::plan_tests::request();
     let plan = selection::plan(&input, &key, &request).unwrap();

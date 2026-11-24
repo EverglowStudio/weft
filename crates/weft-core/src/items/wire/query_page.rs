@@ -1,4 +1,4 @@
-//! Byte-encoded typed JSON preserves the explicit read point and complete page.
+//! Byte-encoded typed JSON carries the request and complete page.
 use super::*;
 
 pub fn query_page(value: QueryItemPage) -> Result<pb::QueryPageRequest, ConnectError> {
@@ -7,7 +7,6 @@ pub fn query_page(value: QueryItemPage) -> Result<pb::QueryPageRequest, ConnectE
         space: Some(space(value.space)?).into(),
         request_json: serde_json::to_vec(&value.request)
             .map_err(|_| error(ItemError::InvalidPage))?,
-        point_json: serde_json::to_vec(&value.point).map_err(|_| error(ItemError::InvalidPage))?,
         ..Default::default()
     })
 }
@@ -15,19 +14,14 @@ pub fn query_page(value: QueryItemPage) -> Result<pb::QueryPageRequest, ConnectE
 impl TryFrom<pb::QueryPageRequest> for QueryItemPage {
     type Error = ConnectError;
     fn try_from(value: pb::QueryPageRequest) -> Result<Self, Self::Error> {
-        if value.request_json.len() > MAX_ITEM_COMMAND_BYTES
-            || value.point_json.len() > MAX_ITEM_COMMAND_BYTES
-        {
+        if value.request_json.len() > MAX_ITEM_COMMAND_BYTES {
             return Err(error(ItemError::Capacity));
         }
         let request: ItemQueryPageRequest = serde_json::from_slice(&value.request_json)
             .map_err(|_| error(ItemError::InvalidPage))?;
         request.validate().map_err(error)?;
-        let point =
-            serde_json::from_slice(&value.point_json).map_err(|_| error(ItemError::InvalidPage))?;
         Ok(Self {
             space: value.space.into_option().ok_or_else(missing)?.try_into()?,
-            point,
             request,
         })
     }

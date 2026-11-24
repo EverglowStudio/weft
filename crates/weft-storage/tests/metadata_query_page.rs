@@ -264,15 +264,6 @@ async fn query_contract(store: &Store) {
         before_next
     );
 
-    let token = store
-        .item_retain_current(&key, "combined-reader")
-        .await
-        .unwrap();
-    let point = ItemReadPoint::Retained(token.clone());
-    let retained = store
-        .item_query_page_at(&key, &point, &request())
-        .await
-        .unwrap();
     store
         .item_mutate(
             &key,
@@ -291,13 +282,6 @@ async fn query_contract(store: &Store) {
         )
         .await
         .unwrap();
-    assert_eq!(
-        store
-            .item_query_page_at(&key, &point, &request())
-            .await
-            .unwrap(),
-        retained
-    );
     assert_eq!(
         store.item_query_page(&key, &request()).await.unwrap().total,
         1
@@ -372,65 +356,7 @@ async fn query_contract(store: &Store) {
             store.item_query_page(&key, &request()).await.unwrap(),
             current
         );
-        assert_eq!(
-            store
-                .item_query_page_at(&key, &point, &request())
-                .await
-                .unwrap(),
-            retained
-        );
     }
-    // Historical rows supply both summaries and properties after narrow paging.
-    let mut retained_request = request();
-    let mut retained_seen = BTreeSet::new();
-    loop {
-        let result = store
-            .item_query_page_at(&key, &point, &retained_request)
-            .await
-            .unwrap();
-        assert_eq!(result.total, 3);
-        let original_properties = store
-            .item_properties_at(
-                &key,
-                &point,
-                &ItemPropertyReadRequest {
-                    owners: result
-                        .page
-                        .entries
-                        .iter()
-                        .map(|entry| ItemPropertyOwner::Item {
-                            id: entry.item.id.clone(),
-                        })
-                        .collect(),
-                    paths: retained_request.paths.clone(),
-                    expected: result.version.clone(),
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(result.properties, original_properties.entries);
-        for entry in &result.page.entries {
-            assert!(retained_seen.insert(entry.item.id.clone()));
-        }
-        if result.page.entries.is_empty() {
-            assert!(!result.page.has_more);
-            assert_eq!(result.page.through, retained_request.after);
-            break;
-        }
-        retained_request.after = result.page.through;
-    }
-    assert_eq!(retained_seen, seen);
-    let mut wrong_point = request();
-    wrong_point.after = retained.page.through;
-    assert_eq!(
-        store.item_query_page(&key, &wrong_point).await,
-        Err(ItemError::InvalidPage)
-    );
-    store.item_release_retained(&token).await.unwrap();
-    assert_eq!(
-        store.item_query_page_at(&key, &point, &request()).await,
-        Err(ItemError::StaleVersion)
-    );
     store
         .item_mutate(
             &key,
@@ -508,10 +434,6 @@ async fn scope_contract(store: &Store) {
     let result = store.item_query_page(&key, &req).await.unwrap();
     assert_eq!(result.total, 1);
     assert_eq!(result.page.entries[0].item.id, seed.created_items["child"]);
-    let token = store
-        .item_retain_current(&key, "scope-reader")
-        .await
-        .unwrap();
     store
         .item_mutate(
             &key,
@@ -526,20 +448,6 @@ async fn scope_contract(store: &Store) {
         .await
         .unwrap();
     assert_eq!(store.item_query_page(&key, &req).await.unwrap().total, 0);
-    let point = ItemReadPoint::Retained(token.clone());
-    let historical = store.item_query_page_at(&key, &point, &req).await.unwrap();
-    assert_eq!(historical.page.entries, result.page.entries);
-    assert_eq!(historical.properties, result.properties);
-    assert_eq!(historical.total, 1);
-    let mut retained_next = req.clone();
-    retained_next.after = historical.page.through;
-    let retained_empty = store
-        .item_query_page_at(&key, &point, &retained_next)
-        .await
-        .unwrap();
-    assert_eq!(retained_empty.total, 1);
-    assert!(retained_empty.page.entries.is_empty());
-    store.item_release_retained(&token).await.unwrap();
     req.after = result.page.through;
     let empty = store.item_query_page(&key, &req).await.unwrap();
     assert_eq!(empty.total, 0);
@@ -563,139 +471,6 @@ async fn scope_contract(store: &Store) {
             store.item_query_page(&key, &invalid).await,
             Err(ItemError::InvalidPage)
         );
-    }
-}
-
-async fn retained_matching_budget_contract(url: &str) {
-    // Both read points share a matching-cache identity while V is current.
-    // Run them independently so either can be the only source of a warm entry.
-    for warm_current in [true, false] {
-        let store = Store::open(url).await.unwrap();
-        let key = space();
-        let seed = store
-            .item_mutate(
-                &key,
-                "seed-budget",
-                None,
-                &[index("rank"), create("matched", &[], json!({"rank":1000}))],
-            )
-            .await
-            .unwrap();
-        let token = store
-            .item_retain_current(&key, "matching-budget-reader")
-            .await
-            .unwrap();
-        let point = ItemReadPoint::Retained(token.clone());
-        // Distinct bounds survive normalization. Each Filter stays below 64
-        // properties and the entire tree stays below 128 predicates. Current
-        // SQL fits 900 bindings; historical witnesses alone need at least 1100.
-        let high = ItemQueryPageRequest {
-            query: ItemQuery {
-                scope: ItemQueryScope::All,
-                predicate: ItemPredicate::And {
-                    predicates: [0, 50]
-                        .into_iter()
-                        .map(|start| {
-                            ItemFilter {
-                                types: vec![],
-                                properties: (start..start + 50)
-                                    .map(|lower| ItemPropertyFilter {
-                                        path: vec!["rank".into()],
-                                        operator: ItemPropertyOperator::Gte,
-                                        value: ItemScalar::Integer(lower),
-                                    })
-                                    .collect(),
-                            }
-                            .into()
-                        })
-                        .collect(),
-                },
-                order: vec![ItemQueryOrder::Shuffle { seed: 26819649 }],
-            },
-            after: String::new(),
-            limit: 2,
-            paths: vec![vec!["rank".into()]],
-        };
-        let warm_point = if warm_current {
-            ItemReadPoint::Current
-        } else {
-            point.clone()
-        };
-        let warmed = store
-            .item_query_page_at(&key, &warm_point, &high)
-            .await
-            .unwrap();
-        assert_eq!(warmed.total, 1);
-        assert_eq!(warmed.page.entries.len(), 1);
-        assert_eq!(
-            warmed.page.entries[0].item.id,
-            seed.created_items["matched"]
-        );
-        assert_eq!(warmed.properties[0].values[0].value, Some(json!(1000)));
-        assert_eq!(
-            store.item_query_page_at(&key, &warm_point, &high).await,
-            Ok(warmed.clone())
-        );
-        let mut low = high.clone();
-        low.query.predicate = ItemFilter {
-            types: vec![],
-            properties: vec![ItemPropertyFilter {
-                path: vec!["rank".into()],
-                operator: ItemPropertyOperator::Gte,
-                value: ItemScalar::Integer(99),
-            }],
-        }
-        .into();
-        let retained = store.item_query_page_at(&key, &point, &low).await.unwrap();
-        assert_eq!(retained.version, warmed.version);
-        assert_eq!(retained.total, 1);
-        assert_eq!(retained.page.entries, warmed.page.entries);
-        assert_eq!(retained.properties, warmed.properties);
-        store
-            .item_mutate(
-                &key,
-                "advance-budget",
-                None,
-                &[ItemMutation::SetProperty {
-                    item: ItemRef::Id(seed.created_items["matched"].clone()),
-                    key: "rank".into(),
-                    value: Some(json!(0)),
-                }],
-            )
-            .await
-            .unwrap();
-        let current = store.item_query_page(&key, &high).await.unwrap();
-        assert_ne!(current.version, retained.version);
-        assert_eq!(current.total, 0);
-        assert!(current.page.entries.is_empty());
-
-        // The unchanged retained token now resolves to historical SQL. Neither
-        // a warm matching set nor a separate Store may change its admission.
-        let cold = Store::open_existing(url).await.unwrap();
-        for reader in [&store, &cold] {
-            assert_eq!(
-                reader.item_query_page_at(&key, &point, &high).await,
-                Err(ItemError::InvalidPage),
-                "historical SQL budget after warming {warm_point:?}"
-            );
-            assert_eq!(
-                reader.item_query_page_at(&key, &point, &low).await,
-                Ok(retained.clone())
-            );
-        }
-        cold.close().await.unwrap();
-        store.close().await.unwrap();
-        let reopened = Store::open_existing(url).await.unwrap();
-        assert_eq!(
-            reopened.item_query_page_at(&key, &point, &high).await,
-            Err(ItemError::InvalidPage)
-        );
-        assert_eq!(
-            reopened.item_query_page_at(&key, &point, &low).await,
-            Ok(retained)
-        );
-        reopened.item_release_retained(&token).await.unwrap();
-        reopened.close().await.unwrap();
     }
 }
 
@@ -747,18 +522,12 @@ async fn budgets(store: &Store) {
 }
 
 #[tokio::test]
-async fn sqlite_page_count_properties_cursor_and_retained_share_the_query_contract() {
+async fn sqlite_page_count_properties_and_cursor_share_the_query_contract() {
     let store = Store::open("sqlite::memory:").await.unwrap();
     query_contract(&store).await;
     scope_contract(&store).await;
     budgets(&store).await;
     store.close().await.unwrap();
-    let directory = tempfile::tempdir().unwrap();
-    retained_matching_budget_contract(&format!(
-        "sqlite://{}?mode=rwc",
-        directory.path().join("retained-budget.sqlite").display()
-    ))
-    .await;
 }
 
 #[cfg(feature = "postgres")]
@@ -773,5 +542,4 @@ async fn postgres_combined_query_contract() {
     scope_contract(&store).await;
     budgets(&store).await;
     store.close().await.unwrap();
-    retained_matching_budget_contract(&url).await;
 }

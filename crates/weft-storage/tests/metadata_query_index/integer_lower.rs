@@ -66,9 +66,8 @@ async fn check_result(
         };
         assert_eq!(
             store
-                .item_selection_count_at(
+                .item_selection_count(
                     key,
-                    &ItemReadPoint::Current,
                     &ItemSelectionCountRequest {
                         scope: scope.clone(),
                         mode,
@@ -112,9 +111,8 @@ async fn check_result(
                 )
             } else if selection == 1 {
                 let page = store
-                    .item_selection_members_at(
+                    .item_selection_members(
                         key,
-                        &ItemReadPoint::Current,
                         &ItemSelectionMemberRequest {
                             scope: scope.clone(),
                             order: query.order.clone(),
@@ -363,10 +361,6 @@ async fn sqlite_selected_rating_range_uses_owner_keys_at_both_read_points() {
         )
         .await
         .unwrap();
-    let retained = store
-        .item_retain_current(&key, "before-rating")
-        .await
-        .unwrap();
     let ids = &made.created_items;
     store
         .item_mutate(
@@ -383,17 +377,9 @@ async fn sqlite_selected_rating_range_uses_owner_keys_at_both_read_points() {
         .unwrap();
 
     let query = matching(vec![bound(ItemPropertyOperator::Gte, 60)]);
-    for (point, expected) in [
-        (ItemReadPoint::Current, vec![ids["boundary"].clone()]),
-        (
-            ItemReadPoint::Retained(retained.clone()),
-            vec![ids["boundary"].clone(), ids["split"].clone()],
-        ),
-    ] {
-        let page = store
-            .item_query_at(&key, &point, &query, "", 2)
-            .await
-            .unwrap();
+    {
+        let expected = vec![ids["boundary"].clone()];
+        let page = store.item_query(&key, &query, "", 2).await.unwrap();
         assert!(!page.has_more);
         assert_eq!(
             page.entries
@@ -402,16 +388,10 @@ async fn sqlite_selected_rating_range_uses_owner_keys_at_both_read_points() {
                 .collect::<Vec<_>>(),
             shuffled(expected),
         );
-        let plan = store
-            .item_query_explain_at(&key, &point, &query, "", 2)
-            .await
-            .unwrap();
-        let current = matches!(point, ItemReadPoint::Current);
-        if current {
-            assert!(plan.iter().any(|row| row.starts_with("SEARCH range_property ")
+        let plan = store.item_query_explain(&key, &query, "", 2).await.unwrap();
+        assert!(plan.iter().any(|row| row.starts_with("SEARCH range_property ")
                 && row.contains("USING PRIMARY KEY (space_id=? AND path_id=? AND (value_hi,value_int)>(?,?))")),
                 "global lower bound: {plan:#?}");
-        }
         // Both equality and range use fp. A good equality seek cannot excuse
         // a scan or a value-only seek for the range in either native table.
         let probes: Vec<_> = plan
@@ -424,22 +404,12 @@ async fn sqlite_selected_rating_range_uses_owner_keys_at_both_read_points() {
                 && row.contains("owner_key=?")),
             "correlated witnesses must seek the owner: {plan:#?}"
         );
-        let history = probes
-            .iter()
-            .filter(|row| row.contains("weft_item_eav_") && row.contains("_history_"))
-            .count();
         assert_eq!(
-            probes.len() - history,
+            probes.len(),
             2,
             "missing current equality or range witness: {plan:#?}"
         );
-        assert_eq!(
-            history,
-            if current { 0 } else { 2 },
-            "missing retained equality or range witness: {plan:#?}"
-        );
     }
-    store.item_release_retained(&retained).await.unwrap();
     store.close().await.unwrap();
 }
 

@@ -749,7 +749,7 @@ async fn edge_projection_counts(store: &Store, fixture: &Fixture) -> Result<Valu
 
 async fn time_column_types(store: &Store) -> Result<Value> {
     let mut result = BTreeMap::new();
-    for table in ["weft_item_eav_date", "weft_item_eav_date_history"] {
+    for table in ["weft_item_eav_date"] {
         let mut query = Query::select();
         let expected = match store.connection().get_database_backend() {
             DbBackend::Sqlite => {
@@ -1120,13 +1120,6 @@ async fn synchronize(
     };
     let mut checks = BTreeMap::new();
     let outcome: Result<()> = async {
-        if super::successor::isolated_database(fixture).is_some() {
-            super::successor::check_sync_target(
-                fixture,
-                root,
-                &target.item_state(&space()).await?,
-            )?;
-        }
         let mut full = catch_up(
             source,
             &target,

@@ -22,48 +22,9 @@ impl ItemFirstRelatedRequest {
     }
 }
 
-fn select(plan: &plan::Plan, steps: &[DateRelationStep]) -> ItemResult<SelectStatement> {
-    let (input, key) = (&plan.input, &plan.key);
-    let graph = plan.graph(true);
-    let query = batch(plan, steps)?;
-    if !input.uses_history() || graph_queries::require_bindings(input.backend(), &query).is_ok() {
-        return Ok(query);
-    }
-    // At the bind limit, a single correlated traversal still admits requests
-    // whose repeated native current/history arm parameters would exceed it.
-    let mut first = graph.rows(QueryTable::Item, "related_start");
-    first.and_where(col("related_start", "item_id").eq(col("u", "unit_id")));
-    let (target, edge) = graph.follow(&mut first, "related_start", steps, "related")?;
-    first
-        .expr(col(&edge, "edge_id"))
-        .order_by_expr(col(&target, "item_id"), Order::Asc)
-        .order_by_expr(col(&edge, "edge_id"), Order::Asc)
-        .limit(1);
-    let mut winners = plan::units();
-    let (_, endpoint) = steps.last().ok_or(ItemError::InvalidPage)?.endpoints();
-    winners
-        .join(
-            JoinType::LeftJoin,
-            input.table_as(QueryTable::Edge, "chosen"),
-            input
-                .scope(key, "chosen")
-                .add(col("chosen", "edge_id").eq(Expr::from(first))),
-        )
-        .expr_as(col("chosen", "edge_id"), "related_edge_id")
-        .join(
-            JoinType::LeftJoin,
-            input.table_as(QueryTable::Item, "target"),
-            graph
-                .live("target")
-                .add(col("target", "local_id").eq(col("chosen", endpoint))),
-        );
-    plan::summaries(&mut winners, "target");
-    Ok(plan.finish(winners))
-}
-
 /// Both read points expand the bounded unit frontier and hydrate its winners.
 /// Historical UNION arms receive the same native edge restriction as live.
-fn batch(plan: &plan::Plan, steps: &[DateRelationStep]) -> ItemResult<SelectStatement> {
+fn select(plan: &plan::Plan, steps: &[DateRelationStep]) -> ItemResult<SelectStatement> {
     let (input, key) = (&plan.input, &plan.key);
     let graph = plan.graph(true);
     let mut with = plan.with.clone();
@@ -121,8 +82,7 @@ fn batch(plan: &plan::Plan, steps: &[DateRelationStep]) -> ItemResult<SelectStat
         .expr_as(col("chosen", "edge_id"), "related_edge_id")
         .column(("chosen", "target_id"));
     with.materialize("related_winners", winners);
-    // An outer LEFT JOIN cannot push these winner IDs into the retained Item
-    // view. Hydrate only the (at most one per requested unit) winning targets.
+    // Hydrate at most one winning target per requested unit.
     let target_ids = field("related_winners", "target_id");
     let mut targets = Query::select();
     plan::summaries(&mut targets, "target");
@@ -151,7 +111,7 @@ fn batch(plan: &plan::Plan, steps: &[DateRelationStep]) -> ItemResult<SelectStat
 impl Store {
     query_dsl::snapshot_reads! {
         /// Choose the first (target UUID, terminal edge UUID) for each requested unit.
-        item_first_related => item_first_related_at(ItemFirstRelatedRequest) -> ItemFirstRelatedPage: read, expected;
+        item_first_related(ItemFirstRelatedRequest) -> ItemFirstRelatedPage: read, expected;
     }
 }
 impl ItemFirstRelatedRequest {

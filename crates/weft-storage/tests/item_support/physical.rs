@@ -42,7 +42,7 @@ pub fn owner(key: &ItemSpaceKey, kind: &str, id: &str) -> Expr {
 
 pub fn is_eav(table: &str) -> bool {
     matches!(
-        table.strip_suffix("_history").unwrap_or(table),
+        table,
         "weft_item_type"
             | "weft_item_eav_int"
             | "weft_item_eav_real"
@@ -58,26 +58,12 @@ fn owner_uuid(table: &str) -> Expr {
     let col = |name: &str| Expr::col((Alias::new(table), Alias::new(name)));
     let lookup = |owner_table: &str, identity: &str| {
         let owner = |name: &str| Expr::col((Alias::new("owner"), Alias::new(name)));
-        let history = table.ends_with("_history");
         let mut select = Query::select();
         select
             .column((Alias::new("owner"), Alias::new(identity)))
-            .from_as(
-                Alias::new(if history {
-                    format!("{owner_table}_history")
-                } else {
-                    owner_table.to_owned()
-                }),
-                Alias::new("owner"),
-            )
+            .from_as(Alias::new(owner_table), Alias::new("owner"))
             .and_where(owner("space_id").eq(col("space_id")))
             .and_where(owner("local_id").eq(col("owner_key")));
-        if history {
-            select
-                .and_where(owner("input_epoch").eq(col("input_epoch")))
-                .and_where(owner("valid_from").lte(col("valid_from")))
-                .and_where(owner("valid_to").gt(col("valid_from")));
-        }
         Expr::SubQuery(None, Box::new(select.into()))
     };
     Expr::case(col("owner_kind").eq(0_i64), lookup("weft_item", "item_id"))
@@ -100,7 +86,7 @@ pub fn scope(key: &ItemSpaceKey) -> Expr {
 }
 
 pub fn namespace(table: &str, key: &ItemSpaceKey) -> Expr {
-    match table.strip_suffix("_history").unwrap_or(table) {
+    match table {
         "weft_item"
         | "weft_item_edge"
         | "weft_item_type"

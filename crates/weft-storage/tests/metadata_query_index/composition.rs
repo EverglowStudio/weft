@@ -1758,8 +1758,8 @@ async fn forward_time_contract(
     assert_eq!(cursor["keys"], json!([{"kind":"time","value":-1}]));
 
     // Exercise the short present stream before filling one real 128-row page.
-    forward_time_pages(store, key, &ItemReadPoint::Current, &query, &values, 3).await;
-    forward_time_pages(store, key, &ItemReadPoint::Current, &query, &values, 128).await;
+    forward_time_pages(store, key, &query, &values, 3).await;
+    forward_time_pages(store, key, &query, &values, 128).await;
     let extra: Vec<_> = (0..125)
         .map(|index| {
             create(
@@ -1806,16 +1806,11 @@ async fn forward_time_contract(
         .item_mutate(key, "forward-time-edges", None, &edges)
         .await
         .unwrap();
-    let retained = store
-        .item_retain_current(key, "forward-time")
-        .await
-        .unwrap();
-    let point = ItemReadPoint::Retained(retained.clone());
-    for read in [&ItemReadPoint::Current, &point] {
+    {
         // Exactly 129 present matches now prove a full 128-row C3 page. The
         // final present row and both missing works must survive continuation.
-        forward_time_pages(store, key, read, &query, &values, 3).await;
-        forward_time_pages(store, key, read, &query, &values, 128).await;
+        forward_time_pages(store, key, &query, &values, 3).await;
+        forward_time_pages(store, key, &query, &values, 128).await;
     }
     // A second order key remains canonical. Titles tie, so its full listing
     // must equal the fixture oracle without changing the single-key cursor.
@@ -1872,45 +1867,28 @@ async fn forward_time_contract(
     current.insert(item["a"].clone(), None);
     current.insert(item["d"].clone(), Some(i64::MAX));
     current.insert(item["missing"].clone(), Some(i64::MIN));
-    // Historical Time/Item/Edge/Type sources must still select the original C3
-    // page. Current has exactly 128 present matches and must keep its tail.
-    forward_time_pages(store, key, &point, &query, &values, 3).await;
-    forward_time_pages(store, key, &point, &query, &values, 128).await;
-    forward_time_pages(store, key, &ItemReadPoint::Current, &query, &current, 3).await;
-    forward_time_pages(store, key, &ItemReadPoint::Current, &query, &current, 128).await;
-    store.item_release_retained(&retained).await.unwrap();
-    assert_eq!(
-        store.item_query_at(key, &point, &query, "", 3).await,
-        Err(ItemError::StaleVersion)
-    );
-    assert_eq!(
-        store
-            .item_query_explain_at(key, &point, &query, "", 3)
-            .await,
-        Err(ItemError::StaleVersion)
-    );
+    forward_time_pages(store, key, &query, &current, 3).await;
+    forward_time_pages(store, key, &query, &current, 128).await;
 }
 
 async fn forward_time_pages(
     store: &Store,
     key: &ItemSpaceKey,
-    point: &ItemReadPoint,
     query: &ItemQuery,
     values: &std::collections::BTreeMap<String, Option<i64>>,
     first_limit: u32,
 ) {
-    forward_time_pages_one(store, key, point, query, values, first_limit).await;
+    forward_time_pages_one(store, key, query, values, first_limit).await;
     let mut complete = query.clone();
     if let ItemQueryScope::Reachable { include_self, .. } = &mut complete.scope {
         *include_self = false;
     }
-    forward_time_pages_one(store, key, point, &complete, values, first_limit).await;
+    forward_time_pages_one(store, key, &complete, values, first_limit).await;
 }
 
 async fn forward_time_pages_one(
     store: &Store,
     key: &ItemSpaceKey,
-    point: &ItemReadPoint,
     query: &ItemQuery,
     values: &std::collections::BTreeMap<String, Option<i64>>,
     first_limit: u32,
@@ -1947,7 +1925,7 @@ async fn forward_time_pages_one(
         .take(expected.len() + 1)
     {
         let plan = store
-            .item_query_explain_at(key, point, query, &after, limit)
+            .item_query_explain(key, query, &after, limit)
             .await
             .unwrap();
         let small_scope = matches!(
@@ -1958,25 +1936,11 @@ async fn forward_time_pages_one(
             }
         );
         if small_scope {
-            if matches!(point, ItemReadPoint::Current) {
-                assert_small_descendants_plan(
-                    &plan,
-                    store.connection().get_database_backend(),
-                    "complete small Time scope",
-                );
-            } else {
-                assert!(
-                    plan.iter().any(|line| line.contains("small_descendants")),
-                    "{plan:#?}"
-                );
-                assert!(
-                    !plan
-                        .iter()
-                        .any(|line| line.contains("ordered_prefix")
-                            || line.starts_with("WEFT PLAN:")),
-                    "{plan:#?}"
-                );
-            }
+            assert_small_descendants_plan(
+                &plan,
+                store.connection().get_database_backend(),
+                "complete small Time scope",
+            );
         } else if offset == 0 {
             let sufficient =
                 values.values().filter(|value| value.is_some()).count() > limit as usize;
@@ -2009,10 +1973,7 @@ async fn forward_time_pages_one(
                 );
             }
         }
-        let page = store
-            .item_query_at(key, point, query, &after, limit)
-            .await
-            .unwrap();
+        let page = store.item_query(key, query, &after, limit).await.unwrap();
         let end = (offset + limit as usize).min(expected.len());
         assert_eq!(page.entries, expected[offset..end]);
         assert_eq!(page.has_more, end < expected.len());
@@ -2029,15 +1990,12 @@ async fn forward_time_pages_one(
         after = page.through;
         offset = end;
         if !page.has_more {
-            let tail = store
-                .item_query_at(key, point, query, &after, 1)
-                .await
-                .unwrap();
+            let tail = store.item_query(key, query, &after, 1).await.unwrap();
             assert!(tail.entries.is_empty() && !tail.has_more);
             assert_eq!(tail.through, after);
             // A missing-time cursor never enters either present-only candidate.
             let plan = store
-                .item_query_explain_at(key, point, query, &after, 1)
+                .item_query_explain(key, query, &after, 1)
                 .await
                 .unwrap();
             assert!(

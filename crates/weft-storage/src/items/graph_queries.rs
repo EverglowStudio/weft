@@ -320,7 +320,7 @@ fn page_candidate_plan(query: &ItemQuery) -> CandidatePlan<'_> {
 /// In a narrow shuffle, SQLite otherwise prices a primary-rowid probe below
 /// the covering owner lookup. Its large Item payload is needed only after LIMIT.
 fn prefer_shuffle_cover(input: &QuerySource, matching: &mut SelectStatement, alias: &str) {
-    if input.backend() == DbBackend::Sqlite && !input.uses_history() {
+    if input.backend() == DbBackend::Sqlite {
         matching.and_where(
             sea_orm::sea_query::Func::cust("likelihood")
                 .arg(col(alias, "alive").eq(Expr::Constant(true.into())))
@@ -330,13 +330,8 @@ fn prefer_shuffle_cover(input: &QuerySource, matching: &mut SelectStatement, ali
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Keep the independent query inputs explicit at this private SQL builder."
-)]
 fn prepare_query(
     input: &QuerySource,
-    point: &ItemReadPoint,
     backend: DbBackend,
     key: &ItemSpaceKey,
     query: &ItemQuery,
@@ -349,7 +344,7 @@ fn prepare_query(
         return Err(ItemError::InvalidPage);
     }
     // The shared async planner normalizes once before selecting any candidate.
-    let binding = queries::read_point_binding(point, &normalize::fingerprint(key, query)?)?;
+    let binding = normalize::fingerprint(key, query)?;
     let cursor = ordering::decode(after, &binding, query)?;
     let has_edge = matches!(
         &query.scope,
@@ -572,7 +567,7 @@ impl Store {
     async fn item_query_prepared(
         &self,
         key: &ItemSpaceKey,
-        point: &ItemReadPoint,
+        expected: Option<&ItemReadVersion>,
         query: &ItemQuery,
         after: &str,
         limit: u32,
@@ -582,11 +577,13 @@ impl Store {
         let query = normalize::query(query)?;
         let tx = self.item_query_snapshot().await?;
         let prepared = async {
-            let input = QuerySource::resolve(&tx, key, point).await?;
+            let input = QuerySource::resolve(&tx, key).await?;
+            if expected.is_some_and(|expected| input.version() != expected) {
+                return Err(ItemError::StaleVersion);
+            }
             let mut plan = page_candidate_plan(&query);
-            let mut prepared =
-                prepare_query(&input, point, backend, key, &query, after, limit, &plan)?;
-            graph_schema::require_value_indexes_at(&tx, key, &query, &input).await?;
+            let mut prepared = prepare_query(&input, backend, key, &query, after, limit, &plan)?;
+            graph_schema::require_value_indexes(&tx, key, &query, &input).await?;
             let mut replan = false;
             let probe = if prepared.has_edge
                 || plan.filename.is_some()
@@ -652,7 +649,7 @@ impl Store {
                 replan = true;
             }
             if replan {
-                prepared = prepare_query(&input, point, backend, key, &query, after, limit, &plan)?;
+                prepared = prepare_query(&input, backend, key, &query, after, limit, &plan)?;
             }
             if plan.filter.is_none()
                 && plan.filename.is_none()
@@ -726,20 +723,32 @@ impl Store {
         after: &str,
         limit: u32,
     ) -> ItemResult<ItemList> {
-        self.item_query_at(key, &ItemReadPoint::Current, query, after, limit)
+        self.query_live(key, None, query, after, limit).await
+    }
+
+    /// Resolve the expected version and execute the query inside the same read snapshot.
+    pub async fn item_query_checked(
+        &self,
+        key: &ItemSpaceKey,
+        expected: &ItemReadVersion,
+        query: &ItemQuery,
+        after: &str,
+        limit: u32,
+    ) -> ItemResult<ItemList> {
+        self.query_live(key, Some(expected), query, after, limit)
             .await
     }
 
-    pub async fn item_query_at(
+    async fn query_live(
         &self,
         key: &ItemSpaceKey,
-        point: &ItemReadPoint,
+        expected: Option<&ItemReadVersion>,
         query: &ItemQuery,
         after: &str,
         limit: u32,
     ) -> ItemResult<ItemList> {
         let (tx, prepared) = self
-            .item_query_prepared(key, point, query, after, limit, QueryMode::Page)
+            .item_query_prepared(key, expected, query, after, limit, QueryMode::Page)
             .await?;
         let result = async {
             let mut rows = match prepared.ordered_rows {
@@ -777,6 +786,7 @@ impl Store {
     /// the same selected SELECT (never ANALYZE). Ordered-prefix and forward-time
     /// decisions are labelled separately from backend plan rows. Logs neither
     /// SQL nor parameters.
+
     pub async fn item_query_explain(
         &self,
         key: &ItemSpaceKey,
@@ -784,21 +794,9 @@ impl Store {
         after: &str,
         limit: u32,
     ) -> ItemResult<Vec<String>> {
-        self.item_query_explain_at(key, &ItemReadPoint::Current, query, after, limit)
-            .await
-    }
-
-    pub async fn item_query_explain_at(
-        &self,
-        key: &ItemSpaceKey,
-        point: &ItemReadPoint,
-        query: &ItemQuery,
-        after: &str,
-        limit: u32,
-    ) -> ItemResult<Vec<String>> {
         let backend = self.connection.get_database_backend();
         let (tx, prepared) = self
-            .item_query_prepared(key, point, query, after, limit, QueryMode::Explain)
+            .item_query_prepared(key, None, query, after, limit, QueryMode::Explain)
             .await?;
         let result = async {
             let explain = ExplainStatement::new().statement(prepared.select);

@@ -549,30 +549,17 @@ impl<P, const V: u8> PageCursor<P, V> {
     }
 }
 
-/// Public convenience calls consistently select the live snapshot. The
-/// corresponding read-point methods implement both live and historical reads.
-macro_rules! current_item_reads {
-    ($($(#[$attr:meta])* $name:ident => $read:ident($request:ty) -> $result:ty;)+) => {$(
-        $(#[$attr])*
-        pub async fn $name(&self, key: &ItemSpaceKey, request: &$request) -> ItemResult<$result> {
-            self.$read(key, &ItemReadPoint::Current, request).await
-        }
-    )+}
-}
-pub(super) use current_item_reads;
-
 /// Bound all phases of one query to the same read transaction and dictionary.
 #[derive(Clone, Copy)]
 pub(super) struct Snapshot<'a> {
     pub tx: &'a DatabaseTransaction,
     pub input: &'a QuerySource,
     pub key: &'a ItemSpaceKey,
-    pub point: &'a super::ItemReadPoint,
 }
 
 impl Snapshot<'_> {
     pub fn binding(self, identity: &impl serde::Serialize) -> ItemResult<String> {
-        super::queries::read_point_binding(self.point, identity)
+        super::queries::cursor_binding(identity)
     }
 
     pub async fn all(self, query: &SelectStatement) -> ItemResult<Vec<sea_orm::QueryResult>> {
@@ -581,9 +568,9 @@ impl Snapshot<'_> {
     }
 }
 
-/// Current and historical APIs share one request admission, expected stamp,
-/// transaction and typed execution method. Only the declared request fields
-/// can supply an expected version; queries without one validate their cursor.
+/// Live reads share one request admission, expected stamp,
+/// transaction and typed execution method. Checked variants accept the caller's
+/// expected version when the request itself carries none.
 macro_rules! snapshot_reads {
     (@request $request:ident, $check:ident($field:ident)) => {{ $check($request.$field)?; $request }};
     (@request $request:ident, in_snapshot) => { $request };
@@ -591,18 +578,25 @@ macro_rules! snapshot_reads {
     (@request $request:ident) => {{ $request.validate()?; $request }};
     (@version $request:ident) => { None };
     (@version $request:ident, $($field:ident).+) => { Some(&$request.$($field).+) };
-    ($($(#[$attr:meta])* $name:ident => $at:ident($ty:ty) -> $reply:ty : $handler:ident $(, $($field:ident).+)? $(=> $normalize:ident $(($checked:ident))?)? ;)+) => {$(
-        query_dsl::current_item_reads! { $(#[$attr])* $name => $at($ty) -> $reply; }
-        pub async fn $at(
+    (@checked [] $($unused:tt)*) => {};
+    (@checked [$name:ident] ($ty:ty, $reply:ty, $handler:ident) $($admit:tt)*) => {
+        pub async fn $name(&self, key: &ItemSpaceKey, expected: &ItemReadVersion, request: &$ty) -> ItemResult<$reply> {
+            let request = query_dsl::snapshot_reads!(@request request $($admit)*);
+            self.read_item_query(key, Some(expected), async |read| request.$handler(read).await).await
+        }
+    };
+    ($($(#[$attr:meta])* $name:ident $(/ $checked_read:ident)? ($ty:ty) -> $reply:ty : $handler:ident $(, $($field:ident).+)? $(=> $normalize:ident $(($checked:ident))?)? ;)+) => {$(
+        $(#[$attr])*
+        pub async fn $name(
             &self,
             key: &ItemSpaceKey,
-            point: &ItemReadPoint,
             request: &$ty,
         ) -> ItemResult<$reply> {
             let request = query_dsl::snapshot_reads!(@request request $(, $normalize $(($checked))?)?);
             let expected = query_dsl::snapshot_reads!(@version request $(, $($field).+)?);
-            self.read_item_query(key, point, expected, async |read| request.$handler(read).await).await
+            self.read_item_query(key, expected, async |read| request.$handler(read).await).await
         }
+        query_dsl::snapshot_reads!(@checked [$($checked_read)?] ($ty, $reply, $handler) $(, $normalize $(($checked))?)?);
     )+};
 }
 pub(super) use snapshot_reads;
@@ -613,13 +607,13 @@ impl crate::Store {
     pub(in crate::items) async fn read_item_query<T>(
         &self,
         key: &ItemSpaceKey,
-        point: &super::ItemReadPoint,
+
         expected: Option<&super::ItemReadVersion>,
         operation: impl AsyncFnOnce(Snapshot<'_>) -> ItemResult<T>,
     ) -> ItemResult<T> {
         let tx = self.item_query_snapshot().await?;
         let result = async {
-            let source = QuerySource::resolve(&tx, key, point).await?;
+            let source = QuerySource::resolve(&tx, key).await?;
             if expected.is_some_and(|expected| source.version() != expected) {
                 return Err(ItemError::StaleVersion);
             }
@@ -628,7 +622,7 @@ impl crate::Store {
             Box::pin(operation(Snapshot {
                 tx: &tx,
                 input: &source,
-                point,
+
                 key,
             }))
             .await

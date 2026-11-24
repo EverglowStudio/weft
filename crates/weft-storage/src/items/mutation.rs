@@ -279,7 +279,7 @@ impl Store {
         let mut candidates = Candidates::new();
         let mut created_items = BTreeMap::new();
         let mut created_edges = BTreeMap::new();
-        let mut proj_ctx = projection::ProjectionContext::new(tx, key).await?;
+        let mut proj_ctx = projection::ProjectionContext::new();
         {
             let mut prefetch = Vec::new();
             let mut prefetch_meta = Vec::new();

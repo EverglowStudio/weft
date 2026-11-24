@@ -6,7 +6,7 @@ use super::{
     apply_timing::{RebuildDetail, RebuildDetails, RebuildPhase, RebuildTimer},
     crdt,
     entities::{edge, item, local_file, operation, shard, shard_checkpoint},
-    graph_schema, persistence, physical_keys, retained_inputs, schema, *,
+    graph_schema, persistence, physical_keys, schema, *,
 };
 use crate::{Store, repository::db};
 use bulk::{BulkWriter, CardinalityOneTracker, ItemDirectory};
@@ -380,7 +380,6 @@ impl Store {
             let mark_tx = admission.check(persistence::begin(self).await)?;
             let marked = async {
                 let mut row = persistence::lock_space_for_rebuild(&mark_tx, key).await?;
-                retained_inputs::require_unretained(&mark_tx, key).await?;
                 let was = row.rebuild_required;
                 if !was {
                     row.rebuild_required = true;
@@ -409,10 +408,9 @@ impl Store {
         let tx = admission.check(persistence::begin(self).await)?;
         let result = async {
             let mut row = admission.check(persistence::lock_space_for_rebuild(&tx, key).await)?;
-            admission.check(retained_inputs::require_unretained(&tx, key).await)?;
             let all = admission.check(can_clear_all(&tx, key).await)?;
             // Maintenance reconstructs the committed input without applying an
-            // operation or advancing its head. No retained reader can observe it.
+            // operation or advancing its head. The exclusive transaction fences readers.
             let next = row.change_head;
             let _peer: u64 = admission.check(row.peer_id.parse().map_err(|_| ItemError::Schema))?;
             if all {
@@ -777,9 +775,6 @@ mod single_space_tests {
         };
         let tx = persistence::begin(&store).await.unwrap();
         persistence::lock_space(&tx, &key).await.unwrap();
-        retained_inputs::require_unretained(&tx, &key)
-            .await
-            .unwrap();
         assert!(!can_clear_all(&tx, &key).await.unwrap());
         assert_eq!(physical_keys::find_space(&tx, &key).await.unwrap(), None);
 

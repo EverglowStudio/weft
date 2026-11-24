@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     Store,
-    items::{ItemReadPoint, persistence, query_source::QuerySource},
+    items::{persistence, query_source::QuerySource},
 };
 use sea_orm::sea_query::{InsertStatement, JoinType, Order};
 
@@ -71,9 +71,7 @@ async fn contract(store: &Store) {
     let key = fresh_key();
     let tx = persistence::begin(store).await.unwrap();
     assert_eq!(find_space(&tx, &key).await.unwrap(), None);
-    let source = QuerySource::resolve(&tx, &key, &ItemReadPoint::Current)
-        .await
-        .unwrap();
+    let source = QuerySource::resolve(&tx, &key).await.unwrap();
     let unknown = Query::select()
         .expr_as(source.space(&key), Alias::new("space"))
         .expr_as(name_expr(space_expr(&key), "absent"), Alias::new("name"))
@@ -226,16 +224,9 @@ async fn contract(store: &Store) {
         "80000000-0000-0000-0000-000000000000",
     ];
     let mut insert = Query::insert();
-    insert.into_table(Alias::new("weft_item_type")).columns(
-        [
-            "space_id",
-            "owner_kind",
-            "owner_key",
-            "type_id",
-            "valid_from",
-        ]
-        .map(Alias::new),
-    );
+    insert
+        .into_table(Alias::new("weft_item_type"))
+        .columns(["space_id", "owner_kind", "owner_key", "type_id"].map(Alias::new));
     let mut owners = HashMap::new();
     for id in ids {
         let bytes = uuid_bytes(id).unwrap();
@@ -254,7 +245,6 @@ async fn contract(store: &Store) {
             OwnerKind::Item.as_i64().into(),
             local_id.into(),
             type_id.into(),
-            0_i64.into(),
         ]);
     }
     db!(tx.execute(&insert)).unwrap();

@@ -1,4 +1,4 @@
-//! Complete File buckets preserve occurrence witnesses at current/retained points.
+//! Complete File buckets preserve occurrence witnesses in one live snapshot.
 use super::*;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -58,38 +58,26 @@ struct Fixture {
     request: ItemSourceChildrenRequest,
 }
 
-fn hydration_seeks(plan: &[String], retained: bool) {
+fn hydration_seeks(plan: &[String]) {
     let edge_probes: Vec<_> = plan
         .iter()
         .filter(|line| line.starts_with("SEARCH hydration_edge "))
         .collect();
-    assert_eq!(edge_probes.len(), if retained { 2 } else { 1 }, "{plan:#?}");
+    assert_eq!(edge_probes.len(), 1, "{plan:#?}");
     for probe in edge_probes {
         assert!(probe.contains("space_id=? AND edge_id=?"), "{plan:#?}");
     }
-    // Use the bounded page's local keys as the outer loop. At a retained head
-    // only the version check reads the corresponding Item before-image by UUID.
+    // Use the bounded page's local keys as the outer loop.
     let start = plan
         .iter()
         .position(|line| line == "SCAN page_keys")
         .unwrap();
     let probes = &plan[start + 1..];
-    let current = if retained {
-        "retained_current"
-    } else {
-        "hydration_item"
-    };
+    let current = "hydration_item";
     assert!(
         probes[0].starts_with(&format!("SEARCH {current} ")) && probes[0].contains("rowid=?"),
         "{plan:#?}"
     );
-    if retained {
-        assert!(
-            probes[1].starts_with("SEARCH retained_history ")
-                && probes[1].contains("space_id=? AND item_id=?"),
-            "{plan:#?}"
-        );
-    }
     for relation in [
         "source_child_page",
         "source_page_edges",
@@ -226,7 +214,7 @@ async fn seed(store: &Store) -> Fixture {
 }
 
 #[tokio::test]
-async fn files_keep_every_bound_occurrence_and_retained_graph() {
+async fn files_keep_every_bound_occurrence_after_changes() {
     let store = Store::open("sqlite::memory:").await.unwrap();
     bound_occurrences_contract(&store).await;
     store.close().await.unwrap();
@@ -291,7 +279,7 @@ async fn bound_occurrences_contract(store: &Store) {
             .item_source_children_explain(&f.key, &hash_only)
             .await
             .unwrap();
-        hydration_seeks(&hash_plan, false);
+        hydration_seeks(&hash_plan);
         assert!(
             hash_plan
                 .iter()
@@ -351,18 +339,6 @@ async fn bound_occurrences_contract(store: &Store) {
             .len(),
         2
     );
-    let retained = store
-        .item_retain_current(&f.key, "files-retained")
-        .await
-        .unwrap();
-    let point = ItemReadPoint::Retained(retained.clone());
-    assert_eq!(
-        store
-            .item_source_children_at(&f.key, &point, &f.request)
-            .await
-            .unwrap(),
-        current
-    );
     let changed = store
         .item_mutate(
             &f.key,
@@ -398,18 +374,10 @@ async fn bound_occurrences_contract(store: &Store) {
         matches!(&now.entries[..], [ItemSourceChild::File { identity, item, .. }]
         if identity.source_id == f.items["source-b"] && item.id == f.items["file-b"] && item.title == "changed")
     );
-    assert_eq!(
-        store
-            .item_source_children_at(&f.key, &point, &f.request)
-            .await
-            .unwrap(),
-        current
-    );
-    store.item_release_retained(&retained).await.unwrap();
 }
 
 #[tokio::test]
-async fn full_path_or_filters_use_indexes_and_preserve_retained_source_witnesses() {
+async fn full_path_or_filters_use_indexes_and_preserve_source_witnesses() {
     let store = Store::open("sqlite::memory:").await.unwrap();
     full_path_or_contract(&store).await;
     store.close().await.unwrap();
@@ -417,10 +385,6 @@ async fn full_path_or_filters_use_indexes_and_preserve_retained_source_witnesses
 
 async fn full_path_or_contract(store: &Store) {
     let f = seed(store).await;
-    let retained = store
-        .item_retain_current(&f.key, "full-path-or")
-        .await
-        .unwrap();
     let changed = store
         .item_mutate(
             &f.key,
@@ -435,18 +399,9 @@ async fn full_path_or_contract(store: &Store) {
         .await
         .unwrap();
     for (_prefix, source_predicate) in super::plan_tests::full_path_candidates() {
-        for (point, version, expected_sources) in [
-            (
-                ItemReadPoint::Current,
-                ItemReadVersion::from(&changed.state),
-                vec!["source-b"],
-            ),
-            (
-                ItemReadPoint::Retained(retained.clone()),
-                f.request.expected.clone(),
-                vec!["source-a", "source-b"],
-            ),
-        ] {
+        {
+            let version = ItemReadVersion::from(&changed.state);
+            let expected_sources = vec!["source-b"];
             let mut request = f.request.clone();
             request.expected = version;
             request.identity = Some(ItemSourceChildIdentity::Files {
@@ -457,10 +412,7 @@ async fn full_path_or_contract(store: &Store) {
                     predicates: vec![ItemPredicate::default()],
                 },
             });
-            let page = store
-                .item_source_children_at(&f.key, &point, &request)
-                .await
-                .unwrap();
+            let page = store.item_source_children(&f.key, &request).await.unwrap();
             assert_eq!(
                 page.entries.len(),
                 expected_sources.len() * 3,
@@ -487,10 +439,10 @@ async fn full_path_or_contract(store: &Store) {
             );
             if store.connection.get_database_backend() == DbBackend::Sqlite {
                 let plan = store
-                    .item_source_children_explain_at(&f.key, &point, &request)
+                    .item_source_children_explain(&f.key, &request)
                     .await
                     .unwrap();
-                hydration_seeks(&plan, matches!(point, ItemReadPoint::Retained(_)));
+                hydration_seeks(&plan);
                 let probes = plan.iter().filter(|line| {
                     line.starts_with("SEARCH filename_value ")
                         && line.contains("path_id=?")
@@ -501,14 +453,6 @@ async fn full_path_or_contract(store: &Store) {
                     seeks.iter().any(|line| line.contains("USING PRIMARY KEY")),
                     "{plan:#?}"
                 );
-                if matches!(point, ItemReadPoint::Retained(_)) {
-                    assert!(
-                        seeks
-                            .iter()
-                            .any(|line| line.contains("weft_item_eav_str_history")),
-                        "{plan:#?}"
-                    );
-                }
                 for alias in ["i", "source_path_t0", "path_unit"] {
                     assert!(
                         !plan
@@ -521,7 +465,6 @@ async fn full_path_or_contract(store: &Store) {
             }
         }
     }
-    store.item_release_retained(&retained).await.unwrap();
 }
 
 #[tokio::test]
@@ -565,7 +508,6 @@ async fn overflow_contract(store: &Store) {
         .unwrap();
     assert_eq!(page.entries.len(), 128);
     assert!(page.through.is_empty() && !page.has_more);
-    let retained = store.item_retain_current(&f.key, "at-limit").await.unwrap();
     let changed = store
         .item_mutate(
             &f.key,
@@ -588,24 +530,12 @@ async fn overflow_contract(store: &Store) {
         store.item_source_children(&f.key, &overflow).await,
         Err(ItemError::Capacity)
     ));
-    assert_eq!(
-        store
-            .item_source_children_at(
-                &f.key,
-                &ItemReadPoint::Retained(retained.clone()),
-                &f.request
-            )
-            .await
-            .unwrap(),
-        page
-    );
-    store.item_release_retained(&retained).await.unwrap();
 }
 
 #[cfg(feature = "postgres")]
 #[tokio::test]
 #[ignore = "requires an isolated WEFT_TEST_DATABASE_URL PostgreSQL fixture"]
-async fn postgres_source_files_semantics_retained_and_overflow() {
+async fn postgres_source_files_semantics_and_overflow() {
     let url = std::env::var("WEFT_TEST_DATABASE_URL").expect("isolated PostgreSQL fixture");
     assert!(url.starts_with("postgres://") || url.starts_with("postgresql://"));
     Store::migrate(&url).await.unwrap();

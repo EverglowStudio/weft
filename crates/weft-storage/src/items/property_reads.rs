@@ -177,7 +177,7 @@ pub(super) fn from_item_rows(
 }
 
 /// Hydrate on the caller's admitted snapshot without opening another transaction
-/// or resolving its Current/Retained source again.
+/// or resolving its read snapshot again.
 pub(super) async fn read_at(
     input: &QuerySource,
     tx: &DatabaseTransaction,
@@ -214,26 +214,18 @@ pub(super) async fn read_at(
 impl Store {
     /// Read exact owners at one publication generation. Stale selections must be
     /// refreshed, never hydrated into a later visible generation by the caller.
+
     pub async fn item_properties(
         &self,
         key: &ItemSpaceKey,
-        request: &ItemPropertyReadRequest,
-    ) -> ItemResult<ItemPropertiesPage> {
-        self.item_properties_at(key, &ItemReadPoint::Current, request)
-            .await
-    }
 
-    pub async fn item_properties_at(
-        &self,
-        key: &ItemSpaceKey,
-        point: &ItemReadPoint,
         request: &ItemPropertyReadRequest,
     ) -> ItemResult<ItemPropertiesPage> {
         crdt::validate_key(key)?;
         request.validate()?;
         let tx = self.item_query_snapshot().await?;
         let result = async {
-            let input = QuerySource::resolve(&tx, key, point).await?;
+            let input = QuerySource::resolve(&tx, key).await?;
             read_at(&input, &tx, key, request).await
         }
         .await;

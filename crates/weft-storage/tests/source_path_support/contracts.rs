@@ -2,9 +2,9 @@ use super::*;
 
 pub async fn all(store: &Store) {
     let f = seed(store, "children").await;
-    let current = ItemReadPoint::Current;
+
     let root = f.request(None);
-    let namespaces = pages(store, &f.key, &current, root.clone()).await;
+    let namespaces = pages(store, &f.key, root.clone()).await;
     let mut expected = vec![f.id("namespace-a"), f.id("namespace-b")];
     expected.sort();
     assert_eq!(
@@ -25,7 +25,7 @@ pub async fn all(store: &Store) {
             .is_empty()
     );
     let base = f.request(Some(f.position("namespace-a", &[])));
-    let roots = pages(store, &f.key, &current, base.clone()).await;
+    let roots = pages(store, &f.key, base.clone()).await;
     let components: Vec<_> = roots
         .iter()
         .map(|entry| match entry {
@@ -50,7 +50,7 @@ pub async fn all(store: &Store) {
     assert!(matches!(&roots[1], ItemSourceChild::File { .. }));
     assert_eq!(components.iter().filter(|p| p.as_str() == "abc").count(), 2);
     let abc = f.request(Some(f.position("namespace-a", &["abc"])));
-    let files = pages(store, &f.key, &current, abc.clone()).await;
+    let files = pages(store, &f.key, abc.clone()).await;
     let mut expected = vec![
         f.id("first-a").to_owned(),
         f.id("first-b").to_owned(),
@@ -75,7 +75,7 @@ pub async fn all(store: &Store) {
     assert_eq!(shared[0].path_id, shared[1].path_id);
     assert_eq!(shared[0].edge_id, shared[1].edge_id);
     let other = f.request(Some(f.position("namespace-b", &["abc"])));
-    let other_files = pages(store, &f.key, &current, other.clone()).await;
+    let other_files = pages(store, &f.key, other.clone()).await;
     assert_eq!(source_ids(&other_files), [f.id("other-namespace")]);
 
     for (request, entries) in [
@@ -118,26 +118,26 @@ pub async fn all(store: &Store) {
             .is_empty()
     );
     let empty = f.request(Some(f.position("namespace-a", &["ab"])));
-    assert!(pages(store, &f.key, &current, empty).await.is_empty());
+    assert!(pages(store, &f.key, empty).await.is_empty());
     let unicode = f.request(Some(f.position("namespace-a", &["猫", "e\u{301}"])));
     assert!(
-        matches!(&pages(store, &f.key, &current, unicode).await[0], ItemSourceChild::File { component, .. } if component == "🙂.jpg")
+        matches!(&pages(store, &f.key, unicode).await[0], ItemSourceChild::File { component, .. } if component == "🙂.jpg")
     );
     let precomposed = f.request(Some(f.position("namespace-a", &["猫", "é"])));
-    assert!(pages(store, &f.key, &current, precomposed).await.is_empty());
+    assert!(pages(store, &f.key, precomposed).await.is_empty());
     let deep = ItemSourcePathPosition {
         namespace_id: f.id("namespace-a").into(),
         components: deep_components(),
     };
     assert!(
-        matches!(&pages(store, &f.key, &current, f.request(Some(deep))).await[0], ItemSourceChild::File { component, .. } if component == "leaf")
+        matches!(&pages(store, &f.key, f.request(Some(deep))).await[0], ItemSourceChild::File { component, .. } if component == "leaf")
     );
     let long = ItemSourcePathPosition {
         namespace_id: f.id("namespace-a").into(),
         components: vec![long_component("2")],
     };
     assert_eq!(
-        source_ids(&pages(store, &f.key, &current, f.request(Some(long))).await),
+        source_ids(&pages(store, &f.key, f.request(Some(long))).await),
         [f.id("long-2")]
     );
     dated_and_grouped(store, &f, &abc).await;
@@ -341,8 +341,8 @@ pub(super) async fn qualification_fixture(
 
 async fn qualified_sources(store: &Store) {
     let (f, request) = qualification_fixture(store, "current").await;
-    let current = ItemReadPoint::Current;
-    let files = pages(store, &f.key, &current, request.clone()).await;
+
+    let files = pages(store, &f.key, request.clone()).await;
     let mut expected = vec![
         f.id("source-accepted").to_owned(),
         f.id("source-alternate").to_owned(),
@@ -360,11 +360,11 @@ async fn qualified_sources(store: &Store) {
         },
     });
     assert_eq!(
-        source_ids(&pages(store, &f.key, &current, unit_group.clone()).await),
+        source_ids(&pages(store, &f.key, unit_group.clone()).await),
         [f.id("source-accepted")]
     );
     unit_group.scope.groups[0].key = ItemGroupKey::Missing;
-    assert!(pages(store, &f.key, &current, unit_group).await.is_empty());
+    assert!(pages(store, &f.key, unit_group).await.is_empty());
     for entry in &files {
         let exact = ItemSourceChildrenRequest {
             identity: Some(identity(entry)),
@@ -382,7 +382,6 @@ async fn qualified_sources(store: &Store) {
     let namespaces = pages(
         store,
         &f.key,
-        &current,
         ItemSourceChildrenRequest {
             position: None,
             ..request.clone()
@@ -397,7 +396,7 @@ async fn qualified_sources(store: &Store) {
             position: Some(f.position(namespace, &["pick"])),
             ..request.clone()
         };
-        let children = pages(store, &f.key, &current, known).await;
+        let children = pages(store, &f.key, known).await;
         assert_eq!(children, if accepted { files.clone() } else { vec![] });
         let exact = ItemSourceChildrenRequest {
             position: None,
@@ -567,18 +566,14 @@ async fn projected_dated_units(store: &Store, f: &Fixture, base: &ItemSourceChil
         // Query predicates belong to origins, unit_predicate to projected units,
         // and the constraint to this Source, despite its day-zero sibling.
         assert_eq!(
-            source_ids(&pages(store, &f.key, &ItemReadPoint::Current, selected.clone()).await),
+            source_ids(&pages(store, &f.key, selected.clone()).await),
             [made.created_items["projected-late"].clone()]
         );
         let rejected = ItemSourceChildrenRequest {
             position: Some(f.position("namespace-rejected", &["pick"])),
             ..selected.clone()
         };
-        assert!(
-            pages(store, &f.key, &ItemReadPoint::Current, rejected.clone())
-                .await
-                .is_empty()
-        );
+        assert!(pages(store, &f.key, rejected.clone()).await.is_empty());
         for lookup in [
             directory_hash(f, "namespace-a", &[], "pick"),
             hash::directory_prefix(f, "namespace-a", &[], "pi"),
@@ -606,13 +601,13 @@ async fn projected_dated_units(store: &Store, f: &Fixture, base: &ItemSourceChil
             selection.query.predicate = origin_predicate("rejected");
         }
         assert_eq!(
-            source_ids(&pages(store, &f.key, &ItemReadPoint::Current, other_origin).await),
+            source_ids(&pages(store, &f.key, other_origin).await),
             [f.id("source-alternate")]
         );
         let mut waiting = rejected.clone();
         waiting.scope.unit_predicate = equal("unit_state", "waiting");
         assert_eq!(
-            source_ids(&pages(store, &f.key, &ItemReadPoint::Current, waiting).await),
+            source_ids(&pages(store, &f.key, waiting).await),
             [f.id("source-unit")]
         );
         let mut untyped = rejected;
@@ -628,7 +623,7 @@ async fn projected_dated_units(store: &Store, f: &Fixture, base: &ItemSourceChil
             }
         }
         assert_eq!(
-            source_ids(&pages(store, &f.key, &ItemReadPoint::Current, untyped).await),
+            source_ids(&pages(store, &f.key, untyped).await),
             [f.id("source-query-type")]
         );
         if let ItemSelection::Dated { selection, .. } = &selected.scope.selection
@@ -645,11 +640,7 @@ async fn projected_dated_units(store: &Store, f: &Fixture, base: &ItemSourceChil
                         steps[0].edge_predicate = edge_filter("other");
                     }
                 }
-                assert!(
-                    pages(store, &f.key, &ItemReadPoint::Current, invalid_path)
-                        .await
-                        .is_empty()
-                );
+                assert!(pages(store, &f.key, invalid_path).await.is_empty());
             }
         }
     }
@@ -1075,7 +1066,6 @@ async fn directory_anchor_fallback(store: &Store) {
     let files = pages(
         store,
         &f.key,
-        &ItemReadPoint::Current,
         ItemSourceChildrenRequest {
             position: Some(f.position("namespace-a", &["unselected"])),
             ..root
@@ -1155,7 +1145,7 @@ async fn dated_and_grouped(store: &Store, f: &Fixture, abc: &ItemSourceChildrenR
     // Earliest is reduced AFTER selecting this Source: the day-zero sibling
     // must neither hide day 1000 nor lend it to another source occurrence.
     assert_eq!(
-        source_ids(&pages(store, &f.key, &ItemReadPoint::Current, dates.clone()).await),
+        source_ids(&pages(store, &f.key, dates.clone()).await),
         [f.id("first-b")]
     );
     let mut strict = dated(abc, source.clone(), DateMemberFilter::All);
@@ -1170,7 +1160,7 @@ async fn dated_and_grouped(store: &Store, f: &Fixture, abc: &ItemSourceChildrenR
         });
     }
     assert_eq!(
-        source_ids(&pages(store, &f.key, &ItemReadPoint::Current, strict).await),
+        source_ids(&pages(store, &f.key, strict).await),
         [f.id("first-b")]
     );
     let mut group = dates;
@@ -1183,11 +1173,7 @@ async fn dated_and_grouped(store: &Store, f: &Fixture, abc: &ItemSourceChildrenR
             value: ItemScalar::String("A".into()),
         },
     });
-    assert!(
-        pages(store, &f.key, &ItemReadPoint::Current, group)
-            .await
-            .is_empty()
-    );
+    assert!(pages(store, &f.key, group).await.is_empty());
     let mut filtered = abc.clone();
     let mut group_step = step("source");
     group_step.target_predicate = equal("provider", "A");
@@ -1205,10 +1191,7 @@ async fn dated_and_grouped(store: &Store, f: &Fixture, abc: &ItemSourceChildrenR
     });
     let mut expected = vec![f.id("first-a").to_owned(), f.id("second").to_owned()];
     expected.sort();
-    assert_eq!(
-        source_ids(&pages(store, &f.key, &ItemReadPoint::Current, filtered).await),
-        expected
-    );
+    assert_eq!(source_ids(&pages(store, &f.key, filtered).await), expected);
     let sibling = DateSourceSelector::Related {
         steps: vec![step("sibling")],
         owner: DateSourceOwner::Target,
@@ -1221,11 +1204,7 @@ async fn dated_and_grouped(store: &Store, f: &Fixture, abc: &ItemSourceChildrenR
             end_day: 1001,
         },
     );
-    assert!(
-        pages(store, &f.key, &ItemReadPoint::Current, bad)
-            .await
-            .is_empty()
-    );
+    assert!(pages(store, &f.key, bad).await.is_empty());
     let unknown = dated(
         abc,
         sibling,
@@ -1233,12 +1212,7 @@ async fn dated_and_grouped(store: &Store, f: &Fixture, abc: &ItemSourceChildrenR
             key: DateGroupKey::Unknown,
         },
     );
-    assert_eq!(
-        pages(store, &f.key, &ItemReadPoint::Current, unknown)
-            .await
-            .len(),
-        3
-    );
+    assert_eq!(pages(store, &f.key, unknown).await.len(), 3);
 }
 
 async fn missing_source_group(store: &Store) {
@@ -1272,7 +1246,7 @@ async fn missing_source_group(store: &Store) {
     // The same unit's first-a has provider A. It cannot erase first-b's own
     // missing provider or lend first-a a date from first-b.
     assert_eq!(
-        source_ids(&pages(store, &f.key, &ItemReadPoint::Current, request.clone()).await),
+        source_ids(&pages(store, &f.key, request.clone()).await),
         [f.id("first-b")]
     );
     let date = dated(
@@ -1284,7 +1258,7 @@ async fn missing_source_group(store: &Store) {
         },
     );
     assert_eq!(
-        source_ids(&pages(store, &f.key, &ItemReadPoint::Current, date).await),
+        source_ids(&pages(store, &f.key, date).await),
         [f.id("first-b")]
     );
 }
@@ -1328,14 +1302,10 @@ async fn source_group_suffix(store: &Store) {
         group("day", ItemScalar::Integer(1000)),
     ];
     // Even under one Source, two tag witnesses cannot satisfy one common path.
-    assert!(
-        pages(store, &f.key, &ItemReadPoint::Current, request.clone())
-            .await
-            .is_empty()
-    );
+    assert!(pages(store, &f.key, request.clone()).await.is_empty());
     request.scope.groups[1] = group("day", ItemScalar::Integer(0));
     assert_eq!(
-        source_ids(&pages(store, &f.key, &ItemReadPoint::Current, request).await),
+        source_ids(&pages(store, &f.key, request).await),
         [f.id("first-a")]
     );
 }
@@ -1437,11 +1407,7 @@ async fn liveness(store: &Store, f: &Fixture, request: &ItemSourceChildrenReques
             expected: ItemReadVersion::from(&result.state),
             ..request.clone()
         };
-        assert!(
-            pages(store, &f.key, &ItemReadPoint::Current, current)
-                .await
-                .is_empty()
-        );
+        assert!(pages(store, &f.key, current).await.is_empty());
     }
     for (command, mutation, remaining) in [
         (
@@ -1478,11 +1444,6 @@ async fn liveness(store: &Store, f: &Fixture, request: &ItemSourceChildrenReques
             expected: ItemReadVersion::from(&result.state),
             ..request.clone()
         };
-        assert_eq!(
-            pages(store, &f.key, &ItemReadPoint::Current, current)
-                .await
-                .len(),
-            remaining
-        );
+        assert_eq!(pages(store, &f.key, current).await.len(), remaining);
     }
 }

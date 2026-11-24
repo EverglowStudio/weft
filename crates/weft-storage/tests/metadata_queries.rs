@@ -120,6 +120,57 @@ async fn assert_titles(store: &Store, key: &ItemSpaceKey, query: &ItemQuery, exp
     assert_eq!(rows.len(), expected.len());
 }
 
+async fn checked_query_contract(store: &Store) {
+    let key = space("checked-live");
+    let make = |name| create(name, ItemContentKind::Metadata, &[], json!({}));
+    let first = store
+        .item_mutate(&key, "seed", None, &[make("a"), make("b")])
+        .await
+        .unwrap();
+    let expected = ItemReadVersion::from(&first.state);
+    let all = query(ItemQueryScope::All);
+    let page = store
+        .item_query_checked(&key, &expected, &all, "", 1)
+        .await
+        .unwrap();
+    assert!(page.has_more);
+    store
+        .item_mutate(&key, "advance", None, &[make("c")])
+        .await
+        .unwrap();
+    for (q, cursor) in [
+        (all, page.through.as_str()),
+        (
+            query(ItemQueryScope::Children {
+                parent: first.created_items["a"].clone(),
+                relation: "contains".into(),
+            }),
+            "",
+        ),
+        (
+            query(ItemQueryScope::Parents {
+                child: first.created_items["b"].clone(),
+                relation: "contains".into(),
+            }),
+            "",
+        ),
+    ] {
+        assert!(matches!(
+            store
+                .item_query_checked(&key, &expected, &q, cursor, 1)
+                .await,
+            Err(ItemError::StaleVersion)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn sqlite_checked_queries_verify_the_live_version_in_all_scopes() {
+    let store = Store::open("sqlite::memory:").await.unwrap();
+    checked_query_contract(&store).await;
+    store.close().await.unwrap();
+}
+
 async fn scalar_contract(store: &Store) {
     let key = space("scalar");
     let values = [
@@ -1031,16 +1082,7 @@ async fn projection_contract(store: &Store) {
     };
     *query_filter(&mut original) = original_filter.clone();
     *query_edge_filter(&mut original) = original_filter;
-    let retained = store
-        .item_retain_current(&key, "property-owner-projection")
-        .await
-        .unwrap();
-    assert_eq!(retained.version, ItemReadVersion::from(&created.state));
-    let retained_point = ItemReadPoint::Retained(retained.clone());
-    let original_page = store
-        .item_query_at(&key, &retained_point, &original, "", 10)
-        .await
-        .unwrap();
+    let original_page = store.item_query(&key, &original, "", 10).await.unwrap();
     assert_eq!(original_page.entries.len(), 1);
     assert_eq!(original_page.entries[0].item.id, *item_id);
     store
@@ -1154,14 +1196,6 @@ async fn projection_contract(store: &Store) {
     assert_titles(store, &key, &item_only, &["item"]).await;
     assert_titles(store, &key, &edge_only, &[]).await;
     assert_titles(store, &key, &current, &[]).await;
-    assert_eq!(
-        store
-            .item_query_at(&key, &retained_point, &original, "", 10)
-            .await
-            .unwrap(),
-        original_page
-    );
-    store.item_release_retained(&retained).await.unwrap();
     store
         .item_mutate(
             &key,
@@ -2110,6 +2144,7 @@ async fn postgres_metadata_query_contract() {
     Store::migrate(&url).await.unwrap();
     float_roundtrip_contract(&url).await;
     let store = Store::open(&url).await.unwrap();
+    checked_query_contract(&store).await;
     scalar_contract(&store).await;
     relation_contract(&store).await;
     projection_contract(&store).await;

@@ -1,6 +1,6 @@
-//! Read-only checks for every current Item table, including empty retained inputs.
+//! Read-only checks for every current Item table, including empty spaces.
 use super::*;
-use crate::items::{eav, graph_index, graph_schema, path_leaf, physical_keys, retained_inputs};
+use crate::items::{eav, graph_index, graph_schema, path_leaf, physical_keys};
 use sea_orm::{
     IdenStatic, Iterable, PrimaryKeyToColumn, Statement,
     sea_query::{PostgresQueryBuilder, SqliteQueryBuilder, TableBuilder, token::Tokenizer},
@@ -62,9 +62,6 @@ fn layouts(backend: DbBackend) -> BTreeMap<String, TableLayout> {
     for &(table, columns) in physical_keys::TABLES {
         layouts.insert(table.into(), TableLayout::new(columns, &columns[..1]));
     }
-    for &(table, columns, primary) in retained_inputs::TABLES {
-        layouts.insert(table.into(), TableLayout::new(columns, primary));
-    }
     for table in QueryTable::ALL {
         let mut live = TableLayout::new(table.columns(), table.primary());
         live.native_keys = match table {
@@ -74,39 +71,12 @@ fn layouts(backend: DbBackend) -> BTreeMap<String, TableLayout> {
             QueryTable::Definition => &[],
             _ => table.columns(),
         };
-        let mut history = live.clone();
-        let history_name = table.history();
-        history
-            .columns
-            .extend(["input_epoch", "valid_to", "history_bytes"]);
-        history.primary.extend(["input_epoch", "valid_from"]);
-        for (ordinal, &keys) in table.indexes().iter().enumerate() {
-            history.index(
-                format!("{history_name}_query_{ordinal}"),
-                &[keys, &HISTORY_VALIDITY_KEYS].concat(),
-                false,
-            );
-        }
-        history.index(
-            format!("{history_name}_retirement"),
-            &["space_id", "valid_to", "input_epoch", "valid_from"],
-            false,
-        );
-        if matches!(table, QueryTable::Item | QueryTable::Edge) {
-            live.primary = vec!["local_id"];
-        }
         if table == QueryTable::String {
-            for (name, layout) in [
-                (table.name(), &mut live),
-                (history_name.as_str(), &mut history),
-            ] {
-                layout.columns.insert("leaf_key");
-                layout.generated_column = Some("leaf_key");
-                layout.index(format!("{name}_path_leaf"), eav::LEAF, false);
-            }
+            live.columns.insert("leaf_key");
+            live.generated_column = Some("leaf_key");
+            live.index("weft_item_eav_str_path_leaf", eav::LEAF, false);
         }
         layouts.insert(table.name().into(), live);
-        layouts.insert(history_name, history);
     }
     let mut index = |table: &str, name: &str, keys: &[&'static str], unique| {
         layouts
@@ -128,9 +98,6 @@ fn layouts(backend: DbBackend) -> BTreeMap<String, TableLayout> {
     index("weft_item", endpoint, &["space_id", "local_id"], true);
     for &(name, table, keys, unique) in physical_keys::INDEXES {
         index(table, name, &keys, unique);
-    }
-    for &(name, keys, unique) in retained_inputs::INDEXES {
-        index(retained_inputs::OWNERS, name, keys, unique);
     }
     for &(name, table, ordinal) in graph_index::rebuild_indexes() {
         index(table.name(), name, table.indexes()[ordinal], false);
@@ -172,17 +139,15 @@ pub(super) async fn validate(conn: &impl ConnectionTrait) -> ItemResult<()> {
             WHERE t.type='table' AND (t.name='weft_item' OR t.name GLOB 'weft_item_*')",
         DbBackend::Postgres => "SELECT t.relname::text AS tbl, a.attname::text AS name, 0::bigint AS pk, format_type(a.atttypid,NULL) AS kind, a.attnotnull AS required,
             a.attgenerated<>'' AS is_generated, a.atttypid='bytea'::regtype AS is_binary
-            FROM pg_class t JOIN pg_attribute a ON a.attrelid=t.oid
-            WHERE t.relnamespace=current_schema()::regnamespace AND t.relkind='r'
-            AND (t.relname='weft_item' OR starts_with(t.relname::text,'weft_item_')) AND a.attnum>0 AND NOT a.attisdropped",
+            FROM pg_class t LEFT JOIN pg_attribute a ON a.attrelid=t.oid AND a.attnum>0 AND NOT a.attisdropped
+            WHERE t.relnamespace=current_schema()::regnamespace AND t.relkind IN ('r','p','f')
+            AND (t.relname='weft_item' OR starts_with(t.relname::text,'weft_item_'))",
         _ => return Err(ItemError::Schema),
     };
     let mut sqlite_pk = BTreeMap::new();
     for row in db!(conn.query_all_raw(Statement::from_string(backend, columns)))? {
         let name: String = row.try_get("", "tbl")?;
-        let Some(table) = tables.get_mut(&name) else {
-            continue;
-        };
+        let table = tables.get_mut(&name).ok_or(ItemError::Schema)?;
         let col: String = row.try_get("", "name")?;
         let expected_generated = table.generated_column == Some(col.as_str());
         if !table.columns.remove(col.as_str())
@@ -323,18 +288,15 @@ fn sqlite_has_leaf(ddl: &str, canonical: &str) -> bool {
 
 async fn validate_leaf_columns(conn: &impl ConnectionTrait) -> ItemResult<()> {
     let backend = conn.get_database_backend();
-    let tables = [
-        QueryTable::String.name().to_owned(),
-        QueryTable::String.history(),
-    ];
+    let table = QueryTable::String.name();
     if backend == DbBackend::Sqlite {
         let mut canonical = String::new();
         SqliteQueryBuilder.prepare_column_def(&eav::leaf_column(backend), &mut canonical);
-        for name in tables {
+        {
             let query = Query::select()
                 .column("sql")
                 .from("sqlite_schema")
-                .and_where(Expr::col("name").eq(name))
+                .and_where(Expr::col("name").eq(table))
                 .to_owned();
             let row = db!(conn.query_one(&query))?.ok_or(ItemError::Schema)?;
             if !sqlite_has_leaf(&row.try_get::<String>("", "sql")?, &canonical) {
@@ -363,7 +325,7 @@ async fn validate_leaf_columns(conn: &impl ConnectionTrait) -> ItemResult<()> {
         })
         .ok_or(ItemError::Schema)?;
     let expected = tokens(&canonical);
-    for table in tables {
+    {
         let sql = "SELECT pg_get_expr(x.indexprs,t.oid) AS index_expr, pg_get_expr(d.adbin,t.oid) AS column_expr
             FROM pg_index x JOIN pg_class i ON i.oid=x.indexrelid JOIN pg_class t ON t.oid=x.indrelid
             JOIN pg_am am ON am.oid=i.relam
@@ -378,7 +340,7 @@ async fn validate_leaf_columns(conn: &impl ConnectionTrait) -> ItemResult<()> {
         let query = Statement::from_sql_and_values(
             backend,
             sql,
-            [table.clone().into(), format!("{table}_path_leaf").into()],
+            [table.into(), format!("{table}_path_leaf").into()],
         );
         let row = db!(conn.query_one_raw(query))?.ok_or(ItemError::Schema)?;
         for column in ["index_expr", "column_expr"] {

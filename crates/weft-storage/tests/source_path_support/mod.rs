@@ -2,14 +2,12 @@
 #![allow(dead_code)]
 mod contracts;
 mod hash;
-mod retained;
 
 pub use contracts::all;
 pub use hash::{
     COLLISION_PREFIX, collision_capacity, directory_hash, directory_prefix, hash_capacity,
-    hash_collisions, hash_lookup, hash_retained,
+    hash_collisions, hash_lookup,
 };
-pub use retained::retained_closure;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use weft_storage::{Store, items::*};
@@ -376,15 +374,11 @@ impl Fixture {
 pub async fn pages(
     store: &Store,
     key: &ItemSpaceKey,
-    point: &ItemReadPoint,
     mut request: ItemSourceChildrenRequest,
 ) -> Vec<ItemSourceChild> {
     let mut entries = vec![];
     for _ in 0..256 {
-        let page = store
-            .item_source_children_at(key, point, &request)
-            .await
-            .unwrap();
+        let page = store.item_source_children(key, &request).await.unwrap();
         assert!(page.entries.len() <= request.limit as usize);
         assert!(page.through.len() <= 4096);
         assert_eq!(page.version, request.expected);
@@ -393,10 +387,7 @@ pub async fn pages(
         request.after = page.through;
         request.limit = 2; // A cursor does not bind page size.
         if !page.has_more {
-            let done = store
-                .item_source_children_at(key, point, &request)
-                .await
-                .unwrap();
+            let done = store.item_source_children(key, &request).await.unwrap();
             assert!(done.entries.is_empty());
             assert!(!done.has_more);
             assert_eq!(done.through, request.after);

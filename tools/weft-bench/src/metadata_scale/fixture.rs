@@ -39,7 +39,6 @@ pub(super) struct Fixture {
     pub growth_attempt_id: Option<String>,
     pub growth_initial_extra_edges: Option<u64>,
     pub transfer_origin: Option<super::grow::Origin>,
-    pub successor: Option<super::successor::Context>,
 }
 
 pub(super) fn space() -> ItemSpaceKey {
@@ -474,7 +473,6 @@ impl Fixture {
             growth_attempt_id: None,
             growth_initial_extra_edges: None,
             transfer_origin: None,
-            successor: None,
         };
         if fixture.manifest.complete {
             require(
@@ -486,9 +484,6 @@ impl Fixture {
     }
 
     pub fn database_path(&self) -> PathBuf {
-        if let Some(path) = super::successor::isolated_database(self) {
-            return path.to_path_buf();
-        }
         self.transfer_origin
             .as_ref()
             .and_then(|origin| origin.transfer.as_ref())

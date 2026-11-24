@@ -73,9 +73,7 @@ async fn group_window_shrinks_against_actual_final_backend_bindings() {
     crate::items::physical_keys::ensure_space(&tx, &key)
         .await
         .unwrap();
-    let input = QuerySource::resolve(&tx, &key, &ItemReadPoint::Current)
-        .await
-        .unwrap();
+    let input = QuerySource::resolve(&tx, &key).await.unwrap();
     assert!(input.is_resolved());
     let mut value = selection();
     value.fields = (0..8)
@@ -738,23 +736,22 @@ mod unit_unknown {
     async fn old_page(
         store: &Store,
         key: &ItemSpaceKey,
-        point: &ItemReadPoint,
         request: &DateMemberRequest,
     ) -> ItemResult<DateMemberPage> {
         page_limit(request.limit)?;
         let order_query = graph_queries::date_order_query(&request.order)?;
         let tx = store.item_query_snapshot().await?;
         let result = async {
-            let input = QuerySource::resolve(&tx, key, point).await?;
+            let input = QuerySource::resolve(&tx, key).await?;
             let plan = selection::Selection::new(&input, key, &request.selection)?;
             plan.admit(&tx).await?;
-            graph_schema::require_value_indexes_at(&tx, key, &order_query, &input).await?;
+            graph_schema::require_value_indexes(&tx, key, &order_query, &input).await?;
             let binding = fingerprint(
                 key,
                 &plan,
                 &("members", &request.filter, &order_query.order),
             )?;
-            let binding = queries::read_point_binding(point, &binding)?;
+            let binding = queries::cursor_binding(&binding)?;
             let mut cursor = MemberCursor::new(&request.after, binding, stamp(&input)?)?;
             let ordering = graph_queries::DateOrdering::new(
                 order_query,
@@ -834,12 +831,11 @@ mod unit_unknown {
     async fn old_count(
         store: &Store,
         key: &ItemSpaceKey,
-        point: &ItemReadPoint,
         request: &DateCountRequest,
     ) -> ItemResult<DateCount> {
         let tx = store.item_query_snapshot().await?;
         let result = async {
-            let input = QuerySource::resolve(&tx, key, point).await?;
+            let input = QuerySource::resolve(&tx, key).await?;
             let plan = selection::Selection::new(&input, key, &request.selection)?;
             let select = old_count_sql(&plan, request)?;
             plan.admit(&tx).await?;
@@ -870,7 +866,6 @@ mod unit_unknown {
     async fn parity_counts(
         store: &Store,
         key: &ItemSpaceKey,
-        point: &ItemReadPoint,
         member: &DateMemberRequest,
         expected: u64,
     ) {
@@ -892,11 +887,8 @@ mod unit_unknown {
                     exact: expected <= u64::from(threshold),
                 },
             };
-            let old = old_count(store, key, point, &request).await.unwrap();
-            let actual = store
-                .item_date_count_at(key, point, &request)
-                .await
-                .unwrap();
+            let old = old_count(store, key, &request).await.unwrap();
+            let actual = store.item_date_count(key, &request).await.unwrap();
             assert_eq!(
                 old, wanted,
                 "source fixture oracle for the frozen Count builder"
@@ -905,7 +897,7 @@ mod unit_unknown {
             if mode == DateCountMode::Exact {
                 assert!(
                     !store
-                        .item_date_explain_at(key, point, &DateExplainRequest::Count { request },)
+                        .item_date_explain(key, &DateExplainRequest::Count { request },)
                         .await
                         .unwrap()
                         .is_empty()
@@ -1002,17 +994,13 @@ mod unit_unknown {
     async fn parity_pages(
         store: &Store,
         key: &ItemSpaceKey,
-        point: &ItemReadPoint,
         mut request: DateMemberRequest,
     ) -> Vec<DateMemberPage> {
         let mut pages = Vec::new();
         // Also finish the 4097-owner sentinel fixture at the public 128-row page size.
         for _ in 0..34 {
-            let old = old_page(store, key, point, &request).await.unwrap();
-            let actual = store
-                .item_date_members_at(key, point, &request)
-                .await
-                .unwrap();
+            let old = old_page(store, key, &request).await.unwrap();
+            let actual = store.item_date_members(key, &request).await.unwrap();
             assert_eq!(
                 actual, old,
                 "whole page: entries, annotations, through and has_more"
@@ -1024,11 +1012,8 @@ mod unit_unknown {
             request.after = actual.through.clone();
             pages.push(actual);
             if !more {
-                let ended = store
-                    .item_date_members_at(key, point, &request)
-                    .await
-                    .unwrap();
-                assert_eq!(ended, old_page(store, key, point, &request).await.unwrap());
+                let ended = store.item_date_members(key, &request).await.unwrap();
+                assert_eq!(ended, old_page(store, key, &request).await.unwrap());
                 assert!(ended.entries.is_empty());
                 assert!(!ended.has_more);
                 assert_eq!(ended.through, request.after);
@@ -1055,14 +1040,14 @@ mod unit_unknown {
         // Admission remains mandatory even for the specialized Unknown predicate.
         for result in [
             store.item_date_members(&key, &request).await,
-            old_page(store, &key, &ItemReadPoint::Current, &request).await,
+            old_page(store, &key, &request).await,
         ] {
             assert!(matches!(result, Err(ItemError::PropertyNotIndexed { .. })));
         }
         let no_index = count_request(&request, DateCountMode::Exact);
         for result in [
             store.item_date_count(&key, &no_index).await,
-            old_count(store, &key, &ItemReadPoint::Current, &no_index).await,
+            old_count(store, &key, &no_index).await,
         ] {
             assert!(matches!(result, Err(ItemError::PropertyNotIndexed { .. })));
         }
@@ -1142,14 +1127,7 @@ mod unit_unknown {
                 let mut counted = request.clone();
                 counted.selection.group_tz = zone.clone();
                 counted.selection.reduce = reduce;
-                parity_counts(
-                    store,
-                    &key,
-                    &ItemReadPoint::Current,
-                    &counted,
-                    expected_unknown.len() as u64,
-                )
-                .await;
+                parity_counts(store, &key, &counted, expected_unknown.len() as u64).await;
                 for order in [
                     vec![],
                     vec![ItemQueryOrder::Title {
@@ -1160,7 +1138,7 @@ mod unit_unknown {
                     check.selection.group_tz = zone.clone();
                     check.selection.reduce = reduce;
                     check.order = order;
-                    let pages = parity_pages(store, &key, &ItemReadPoint::Current, check).await;
+                    let pages = parity_pages(store, &key, check).await;
                     assert!(pages.len() > 1, "exercise first and continuation pages");
                     assert_eq!(titles(&pages), expected_unknown);
                     assert!(
@@ -1212,19 +1190,11 @@ mod unit_unknown {
                         }],
                     ] {
                         known.order = order;
-                        let pages =
-                            parity_pages(store, &key, &ItemReadPoint::Current, known.clone()).await;
+                        let pages = parity_pages(store, &key, known.clone()).await;
                         assert!(pages.len() > 1, "Known first and continuation pages");
                         assert_eq!(titles(&pages), expected);
                     }
-                    parity_counts(
-                        store,
-                        &key,
-                        &ItemReadPoint::Current,
-                        &known,
-                        expected.len() as u64,
-                    )
-                    .await;
+                    parity_counts(store, &key, &known, expected.len() as u64).await;
                 }
             }
         }
@@ -1256,16 +1226,9 @@ mod unit_unknown {
         ] {
             let mut known = request.clone();
             known.filter = filter;
-            let pages = parity_pages(store, &key, &ItemReadPoint::Current, known.clone()).await;
+            let pages = parity_pages(store, &key, known.clone()).await;
             assert_eq!(titles(&pages), expected);
-            parity_counts(
-                store,
-                &key,
-                &ItemReadPoint::Current,
-                &known,
-                expected.len() as u64,
-            )
-            .await;
+            parity_counts(store, &key, &known, expected.len() as u64).await;
         }
         let mut empty = request.clone();
         empty.selection.query.predicate = ItemFilter {
@@ -1273,17 +1236,17 @@ mod unit_unknown {
             properties: vec![],
         }
         .into();
-        parity_counts(store, &key, &ItemReadPoint::Current, &empty, 0).await;
+        parity_counts(store, &key, &empty, 0).await;
         for filter in known_filters() {
             empty.filter = filter;
-            parity_counts(store, &key, &ItemReadPoint::Current, &empty, 0).await;
-            let pages = parity_pages(store, &key, &ItemReadPoint::Current, empty.clone()).await;
+            parity_counts(store, &key, &empty, 0).await;
+            let pages = parity_pages(store, &key, empty.clone()).await;
             assert!(titles(&pages).is_empty());
         }
         let mut all = request.clone();
         all.filter = DateMemberFilter::All;
-        parity_counts(store, &key, &ItemReadPoint::Current, &all, expected_all).await;
-        let all_pages = parity_pages(store, &key, &ItemReadPoint::Current, all).await;
+        parity_counts(store, &key, &all, expected_all).await;
+        let all_pages = parity_pages(store, &key, all).await;
         for entry in all_pages.iter().flat_map(|page| &page.entries) {
             let known = !expected_unknown.contains(entry.item.title.as_str());
             assert_eq!(entry.field_used.as_deref(), known.then_some("when"));
@@ -1324,14 +1287,14 @@ mod unit_unknown {
         };
         for result in [
             store.item_date_members(&key, &invalid).await,
-            old_page(store, &key, &ItemReadPoint::Current, &invalid).await,
+            old_page(store, &key, &invalid).await,
         ] {
             assert!(matches!(result, Err(ItemError::InvalidPage)));
         }
         let invalid_count = count_request(&invalid, DateCountMode::Exact);
         for result in [
             store.item_date_count(&key, &invalid_count).await,
-            old_count(store, &key, &ItemReadPoint::Current, &invalid_count).await,
+            old_count(store, &key, &invalid_count).await,
         ] {
             assert!(matches!(result, Err(ItemError::InvalidPage)));
         }
@@ -1355,29 +1318,25 @@ mod unit_unknown {
             invalid.filter = filter;
             for result in [
                 store.item_date_members(&key, &invalid).await,
-                old_page(store, &key, &ItemReadPoint::Current, &invalid).await,
+                old_page(store, &key, &invalid).await,
             ] {
                 assert!(matches!(result, Err(ItemError::InvalidPage)));
             }
             let count = count_request(&invalid, DateCountMode::Exact);
             for result in [
                 store.item_date_count(&key, &count).await,
-                old_count(store, &key, &ItemReadPoint::Current, &count).await,
+                old_count(store, &key, &count).await,
             ] {
                 assert!(matches!(result, Err(ItemError::InvalidPage)));
             }
         }
-        let retained = store.item_retain_current(&key, "old").await.unwrap();
-        let point = ItemReadPoint::Retained(retained.clone());
-        let old_pages = parity_pages(store, &key, &point, request.clone()).await;
-        parity_counts(store, &key, &point, &request, expected_unknown.len() as u64).await;
-        let mut retained_known = Vec::new();
+        let mut known_groups = Vec::new();
         for filter in known_filters() {
             let mut known = request.clone();
             known.filter = filter;
-            let pages = parity_pages(store, &key, &point, known.clone()).await;
-            parity_counts(store, &key, &point, &known, titles(&pages).len() as u64).await;
-            retained_known.push((known, pages));
+            let pages = parity_pages(store, &key, known.clone()).await;
+            parity_counts(store, &key, &known, titles(&pages).len() as u64).await;
+            known_groups.push((known, pages));
         }
         let change = |name: &str, value: Value| ItemMutation::SetProperty {
             item: ItemRef::Id(made.created_items[name].clone()),
@@ -1397,18 +1356,8 @@ mod unit_unknown {
             )
             .await
             .unwrap();
-        // Changed Time rows now need history; unchanged rows still come from Current.
-        assert_eq!(
-            parity_pages(store, &key, &point, request.clone()).await,
-            old_pages
-        );
-        for (known, pages) in &retained_known {
-            assert_eq!(
-                parity_pages(store, &key, &point, known.clone()).await,
-                *pages
-            );
-            parity_counts(store, &key, &point, known, titles(pages).len() as u64).await;
-            let current = parity_pages(store, &key, &ItemReadPoint::Current, known.clone()).await;
+        for (known, pages) in &known_groups {
+            let current = parity_pages(store, &key, known.clone()).await;
             let mut expected = titles(pages);
             expected.remove("known");
             expected.insert("missing");
@@ -1416,30 +1365,15 @@ mod unit_unknown {
                 expected.insert("null");
             }
             assert_eq!(titles(&current), expected);
-            parity_counts(
-                store,
-                &key,
-                &ItemReadPoint::Current,
-                known,
-                expected.len() as u64,
-            )
-            .await;
+            parity_counts(store, &key, known, expected.len() as u64).await;
         }
-        let current = parity_pages(store, &key, &ItemReadPoint::Current, request.clone()).await;
+        let current = parity_pages(store, &key, request.clone()).await;
         let mut changed_unknown = expected_unknown.clone();
         changed_unknown.remove("missing");
         changed_unknown.remove("null");
         changed_unknown.insert("known");
         assert_eq!(titles(&current), changed_unknown);
-        parity_counts(store, &key, &point, &request, expected_unknown.len() as u64).await;
-        parity_counts(
-            store,
-            &key,
-            &ItemReadPoint::Current,
-            &request,
-            changed_unknown.len() as u64,
-        )
-        .await;
+        parity_counts(store, &key, &request, changed_unknown.len() as u64).await;
         store
             .item_mutate(
                 &key,
@@ -1455,80 +1389,41 @@ mod unit_unknown {
             .unwrap();
         for result in [
             store.item_date_members(&key, &request).await,
-            old_page(store, &key, &ItemReadPoint::Current, &request).await,
+            old_page(store, &key, &request).await,
         ] {
             assert!(matches!(result, Err(ItemError::PropertyNotIndexed { .. })));
         }
-        assert_eq!(
-            parity_pages(store, &key, &point, request.clone()).await,
-            old_pages
-        );
         let counted = count_request(&request, DateCountMode::Exact);
         for result in [
             store.item_date_count(&key, &counted).await,
-            old_count(store, &key, &ItemReadPoint::Current, &counted).await,
+            old_count(store, &key, &counted).await,
         ] {
             assert!(matches!(result, Err(ItemError::PropertyNotIndexed { .. })));
         }
-        parity_counts(store, &key, &point, &request, expected_unknown.len() as u64).await;
-        for (known, pages) in &retained_known {
+        for (known, _) in &known_groups {
             for result in [
                 store.item_date_members(&key, known).await,
-                old_page(store, &key, &ItemReadPoint::Current, known).await,
+                old_page(store, &key, known).await,
             ] {
                 assert!(matches!(result, Err(ItemError::PropertyNotIndexed { .. })));
             }
             let count = count_request(known, DateCountMode::Exact);
             for result in [
                 store.item_date_count(&key, &count).await,
-                old_count(store, &key, &ItemReadPoint::Current, &count).await,
+                old_count(store, &key, &count).await,
             ] {
                 assert!(matches!(result, Err(ItemError::PropertyNotIndexed { .. })));
             }
-            assert_eq!(
-                parity_pages(store, &key, &point, known.clone()).await,
-                *pages
-            );
-            parity_counts(store, &key, &point, known, titles(pages).len() as u64).await;
-        }
-        store.item_release_retained(&retained).await.unwrap();
-        for (known, _) in &retained_known {
-            for result in [
-                store.item_date_members_at(&key, &point, known).await,
-                old_page(store, &key, &point, known).await,
-            ] {
-                assert!(matches!(result, Err(ItemError::StaleVersion)));
-            }
-            let count = count_request(known, DateCountMode::Exact);
-            for result in [
-                store.item_date_count_at(&key, &point, &count).await,
-                old_count(store, &key, &point, &count).await,
-            ] {
-                assert!(matches!(result, Err(ItemError::StaleVersion)));
-            }
-        }
-        for result in [
-            store.item_date_members_at(&key, &point, &request).await,
-            old_page(store, &key, &point, &request).await,
-        ] {
-            assert!(matches!(result, Err(ItemError::StaleVersion)));
-        }
-        for result in [
-            store.item_date_count_at(&key, &point, &counted).await,
-            old_count(store, &key, &point, &counted).await,
-        ] {
-            assert!(matches!(result, Err(ItemError::StaleVersion)));
         }
     }
 
     async fn complete_known(
         store: &Store,
         key: &ItemSpaceKey,
-        point: &ItemReadPoint,
         request: &DateMemberRequest,
         expected: &BTreeSet<String>,
     ) {
-        let pages = parity_pages(store, key, point, request.clone()).await;
+        let pages = parity_pages(store, key, request.clone()).await;
         let names = titles(&pages);
         assert_eq!(names, expected.iter().map(String::as_str).collect());
         assert_eq!(
@@ -1536,7 +1431,7 @@ mod unit_unknown {
             names.len(),
             "one result per owner, even for repeated/multiple Time source values"
         );
-        parity_counts(store, key, point, request, expected.len() as u64).await;
+        parity_counts(store, key, request, expected.len() as u64).await;
     }
 
     // One shared real-Store fixture exercises both complete arms. Calendar and
@@ -1602,7 +1497,7 @@ mod unit_unknown {
                     direction: ItemSortDirection::Desc,
                 }];
             }
-            complete_known(store, &key, &ItemReadPoint::Current, &member, &expected).await;
+            complete_known(store, &key, &member, &expected).await;
             // At 4095 and 4096 this qualifies bounded owners; at 4097 it must
             // preserve the sparse Type driver, including owners past the sentinel.
             member.selection.query.predicate = ItemFilter {
@@ -1614,14 +1509,8 @@ mod unit_unknown {
                 .step_by(1000)
                 .map(|i| format!("cap-{i:04}"))
                 .collect();
-            complete_known(store, &key, &ItemReadPoint::Current, &member, &sparse).await;
+            complete_known(store, &key, &member, &sparse).await;
         }
-        let retained = store
-            .item_retain_current(&key, "candidate-boundary")
-            .await
-            .unwrap();
-        // Item, Type and Time must all use the same read point. Current drops
-        // below the sentinel, while Retained still has all 4097 original owners.
         store
             .item_mutate(
                 &key,
@@ -1640,13 +1529,11 @@ mod unit_unknown {
             )
             .await
             .unwrap();
-        let point = ItemReadPoint::Retained(retained.clone());
         let mut member = request(false);
         member.limit = 128;
         member.filter = known_filters()[1].clone();
-        complete_known(store, &key, &point, &member, &expected).await;
         expected.remove("cap-0000");
-        complete_known(store, &key, &ItemReadPoint::Current, &member, &expected).await;
+        complete_known(store, &key, &member, &expected).await;
         // An open, wide range remains complete and still qualifies the sparse Type.
         member.filter = DateMemberFilter::CalendarRange {
             start_day: Some(0),
@@ -1661,16 +1548,8 @@ mod unit_unknown {
             .step_by(1000)
             .map(|i| format!("cap-{i:04}"))
             .collect();
-        complete_known(store, &key, &point, &member, &sparse).await;
         sparse.remove("cap-0000");
-        complete_known(store, &key, &ItemReadPoint::Current, &member, &sparse).await;
-        store.item_release_retained(&retained).await.unwrap();
-        assert!(matches!(
-            store
-                .item_date_count_at(&key, &point, &count_request(&member, DateCountMode::Exact))
-                .await,
-            Err(ItemError::StaleVersion)
-        ));
+        complete_known(store, &key, &member, &sparse).await;
 
         // A different indexed path keeps this small candidate selective even in
         // the large fixture. A min/max envelope or any source value is not the
@@ -1705,7 +1584,7 @@ mod unit_unknown {
             member.selection.reduce = reduce;
             for filter in known_filters() {
                 member.filter = filter;
-                complete_known(store, &key, &ItemReadPoint::Current, &member, &expected).await;
+                complete_known(store, &key, &member, &expected).await;
             }
         }
     }

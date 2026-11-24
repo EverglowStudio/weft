@@ -129,9 +129,7 @@ async fn seek_five_fields_preserve_priority_family_nulls_and_exact_i64_extents()
         .await
         .unwrap();
     let tx = store.item_query_snapshot().await.unwrap();
-    let input = QuerySource::resolve(&tx, &key, &ItemReadPoint::Current)
-        .await
-        .unwrap();
+    let input = QuerySource::resolve(&tx, &key).await.unwrap();
     for reduce in [
         DateSourceReduce::Earliest,
         DateSourceReduce::Latest,
@@ -175,9 +173,7 @@ async fn seek_five_fields_preserve_priority_family_nulls_and_exact_i64_extents()
 async fn seek_mixed_three_related_two_unit_fields_match_general_and_use_time_order() {
     let (store, key) = related_fixture().await;
     let tx = store.item_query_snapshot().await.unwrap();
-    let input = QuerySource::resolve(&tx, &key, &ItemReadPoint::Current)
-        .await
-        .unwrap();
+    let input = QuerySource::resolve(&tx, &key).await.unwrap();
     // Retain the real supplied-unit shape, opting in via the normalized setter.
     let mut plan = related_calendar_plan(&input, &key).clone();
     plan.set_calendar_filter(&DateMemberFilter::All).unwrap();
@@ -276,9 +272,7 @@ async fn seek_related_target_and_edge_ties_reduce_before_calendar_membership() {
         .await
         .unwrap();
     let tx = store.item_query_snapshot().await.unwrap();
-    let input = QuerySource::resolve(&tx, &key, &ItemReadPoint::Current)
-        .await
-        .unwrap();
+    let input = QuerySource::resolve(&tx, &key).await.unwrap();
     for owner in [DateSourceOwner::Target, DateSourceOwner::Edge] {
         let offset = if owner == DateSourceOwner::Edge {
             86_400_000
@@ -400,9 +394,7 @@ async fn seek_mixed_direction_two_hop_sources_match_general_target_and_terminal_
         .await
         .unwrap();
     let tx = store.item_query_snapshot().await.unwrap();
-    let input = QuerySource::resolve(&tx, &key, &ItemReadPoint::Current)
-        .await
-        .unwrap();
+    let input = QuerySource::resolve(&tx, &key).await.unwrap();
     for (owner, expected, year) in [
         (DateSourceOwner::Target, target_time, 2024),
         (DateSourceOwner::Edge, edge_time, 2025),
@@ -483,9 +475,7 @@ async fn seek_higher_path_pruning_requires_the_same_owner_and_normalized_source(
         .await
         .unwrap();
     let tx = store.item_query_snapshot().await.unwrap();
-    let input = QuerySource::resolve(&tx, &key, &ItemReadPoint::Current)
-        .await
-        .unwrap();
+    let input = QuerySource::resolve(&tx, &key).await.unwrap();
     let mut restricted = seek_related_source(DateSourceOwner::Target);
     if let DateSourceSelector::Related { steps, .. } = &mut restricted {
         steps[0].target_predicate = ItemFilter {
@@ -554,9 +544,7 @@ async fn seek_higher_path_pruning_requires_the_same_owner_and_normalized_source(
 async fn seek_constraints_and_calendar_year_month_filters_match_general() {
     let (store, key) = fixture().await;
     let tx = store.item_query_snapshot().await.unwrap();
-    let input = QuerySource::resolve(&tx, &key, &ItemReadPoint::Current)
-        .await
-        .unwrap();
+    let input = QuerySource::resolve(&tx, &key).await.unwrap();
     let mut value = query("work");
     value.constraints.push(DateConstraint {
         field: DateField {
@@ -684,9 +672,7 @@ async fn seek_constraints_and_calendar_year_month_filters_match_general() {
 async fn seek_supplied_units_remain_the_membership_authority() {
     let (store, key) = fixture().await;
     let tx = store.item_query_snapshot().await.unwrap();
-    let input = QuerySource::resolve(&tx, &key, &ItemReadPoint::Current)
-        .await
-        .unwrap();
+    let input = QuerySource::resolve(&tx, &key).await.unwrap();
     let mut plan = selection::Selection::new(&input, &key, &query("work")).unwrap();
     let units = Query::select()
         .expr_as(col("i", "item_id"), Alias::new("unit_id"))
@@ -748,10 +734,6 @@ async fn seek_retained_extents_and_groups_survive_date_changes_and_owner_deletio
         )
         .await
         .unwrap();
-    let retained = store
-        .item_retain_current(&key, "seek-retained")
-        .await
-        .unwrap();
     store
         .item_mutate(
             &key,
@@ -776,25 +758,11 @@ async fn seek_retained_extents_and_groups_survive_date_changes_and_owner_deletio
         .await
         .unwrap();
     let tx = store.item_query_snapshot().await.unwrap();
-    for (point, expected, unknown, days) in [
-        (
-            ItemReadPoint::Retained(retained.clone()),
-            [None, None, Some(-1), Some(10)],
-            true,
-            vec![-1, 0, 10],
-        ),
-        (
-            ItemReadPoint::Current,
-            [None, None, Some(1), Some(32)],
-            false,
-            vec![1, 10, 32],
-        ),
-    ] {
-        let input = QuerySource::resolve(&tx, &key, &point).await.unwrap();
-        assert_eq!(
-            input.uses_history(),
-            matches!(point, ItemReadPoint::Retained(_))
-        );
+    {
+        let expected = [None, None, Some(1), Some(32)];
+        let unknown = false;
+        let days = vec![1, 10, 32];
+        let input = QuerySource::resolve(&tx, &key).await.unwrap();
         let mut plan = selection::Selection::new(&input, &key, &query("seek-retained")).unwrap();
         plan.set_calendar_filter(&DateMemberFilter::All).unwrap();
         plan.admit(&tx).await.unwrap();
@@ -802,7 +770,7 @@ async fn seek_retained_extents_and_groups_survive_date_changes_and_owner_deletio
             .unwrap()
             .unwrap()
             .to_string(SqliteQueryBuilder);
-        assert_eq!(sql.contains("\"date_seek_units\""), input.uses_history());
+        assert!(!sql.contains("\"date_seek_units\""));
         assert_eq!(seek_extent_parity(&tx, &plan).await, (expected, unknown));
         let buckets: Vec<_> = [-1, 0, 1, 10, 32]
             .into_iter()
@@ -818,7 +786,6 @@ async fn seek_retained_extents_and_groups_survive_date_changes_and_owner_deletio
         );
     }
     tx.rollback().await.unwrap();
-    store.item_release_retained(&retained).await.unwrap();
     store.close().await.unwrap();
 }
 
@@ -999,9 +966,7 @@ async fn fixture_at(url: &str) -> (Store, ItemSpaceKey) {
 async fn five_field_calendar_probes_all_ten_time_paths_by_owner_primary_key() {
     let (store, key) = fixture().await;
     let tx = store.item_query_snapshot().await.unwrap();
-    let input = QuerySource::resolve(&tx, &key, &ItemReadPoint::Current)
-        .await
-        .unwrap();
+    let input = QuerySource::resolve(&tx, &key).await.unwrap();
     let plan = selection::Selection::new(&input, &key, &query("work")).unwrap();
     plan.admit(&tx).await.unwrap();
     let select = sql::extent(&plan);
@@ -1098,9 +1063,7 @@ async fn boundaries(tx: &DatabaseTransaction, extent: SelectStatement) -> [Optio
 async fn extent_matches_limit_one_with_integer_null_priority_and_membership_semantics() {
     let (store, key) = fixture().await;
     let tx = store.item_query_snapshot().await.unwrap();
-    let input = QuerySource::resolve(&tx, &key, &ItemReadPoint::Current)
-        .await
-        .unwrap();
+    let input = QuerySource::resolve(&tx, &key).await.unwrap();
     let membership = DateMemberFilter::CalendarRange {
         start_day: Some(-1),
         end_day: Some(1),
@@ -1355,9 +1318,7 @@ fn related_calendar_plan(input: &QuerySource, key: &ItemSpaceKey) -> selection::
 async fn related_calendar_extent_groups_and_unknown_probe_targets_after_edges() {
     let (store, key) = related_fixture().await;
     let tx = store.item_query_snapshot().await.unwrap();
-    let input = QuerySource::resolve(&tx, &key, &ItemReadPoint::Current)
-        .await
-        .unwrap();
+    let input = QuerySource::resolve(&tx, &key).await.unwrap();
     let plan = related_calendar_plan(&input, &key);
     plan.admit(&tx).await.unwrap();
     let buckets: Vec<_> = (2020..=2028)
@@ -1444,9 +1405,7 @@ async fn combined_extent_confirms_unknown_before_paging_without_a_tail_read() {
         .await
         .unwrap();
     let tx = store.item_query_snapshot().await.unwrap();
-    let input = QuerySource::resolve(&tx, &key, &ItemReadPoint::Current)
-        .await
-        .unwrap();
+    let input = QuerySource::resolve(&tx, &key).await.unwrap();
     let stamp = stamp(&input).unwrap();
     // Exercise both the generic selected-date CTE and its single-path form.
     for single_path in [false, true] {
@@ -1593,15 +1552,11 @@ fn year_root_request(
 }
 
 #[tokio::test]
-async fn year_root_current_and_same_head_retained_seek_only_matching_items() {
+async fn year_root_live_seek_only_matching_items() {
     let (store, key) = related_fixture().await;
-    let retained = store.item_retain_current(&key, "year-root").await.unwrap();
     let tx = store.item_query_snapshot().await.unwrap();
-    for point in [
-        ItemReadPoint::Current,
-        ItemReadPoint::Retained(retained.clone()),
-    ] {
-        let input = QuerySource::resolve(&tx, &key, &point).await.unwrap();
+    {
+        let input = QuerySource::resolve(&tx, &key).await.unwrap();
         let request = year_root_request(related_query(), input.version().clone());
         let outer = Plan::new(&input, &key, &request.scope).unwrap();
         outer.admit(&tx).await.unwrap();
@@ -1678,7 +1633,6 @@ async fn year_root_current_and_same_head_retained_seek_only_matching_items() {
         );
     }
     tx.rollback().await.unwrap();
-    store.item_release_retained(&retained).await.unwrap();
     store.close().await.unwrap();
 }
 
@@ -1790,9 +1744,7 @@ fn year_root_wide_predicate_keeps_shared_seek_within_budget() {
 async fn related_calendar_preserves_fallback_earliest_drill_and_unknown_tail() {
     let (store, key) = related_fixture().await;
     let tx = store.item_query_snapshot().await.unwrap();
-    let input = QuerySource::resolve(&tx, &key, &ItemReadPoint::Current)
-        .await
-        .unwrap();
+    let input = QuerySource::resolve(&tx, &key).await.unwrap();
     let root = year_root_request(related_query(), input.version().clone());
     tx.rollback().await.unwrap();
     for (granularity, parent, expected) in [
@@ -2003,9 +1955,7 @@ mod incremental_members {
         request: &DateMemberRequest,
     ) -> Vec<String> {
         let tx = store.item_query_snapshot().await.unwrap();
-        let input = QuerySource::resolve(&tx, key, &ItemReadPoint::Current)
-            .await
-            .unwrap();
+        let input = QuerySource::resolve(&tx, key).await.unwrap();
         let date = DateUnitPlan::new(&input, key, &request.selection, &request.filter).unwrap();
         date.admit(&tx).await.unwrap();
         let selected = date.select();
@@ -2083,9 +2033,7 @@ mod incremental_members {
             .unwrap();
         let mut direct = request();
         let tx = store.item_query_snapshot().await.unwrap();
-        let input = QuerySource::resolve(&tx, &key, &ItemReadPoint::Current)
-            .await
-            .unwrap();
+        let input = QuerySource::resolve(&tx, &key).await.unwrap();
         let date = DateUnitPlan::new(&input, &key, &direct.selection, &direct.filter).unwrap();
         date.admit(&tx).await.unwrap();
         let candidates = date
@@ -2303,9 +2251,7 @@ mod incremental_members {
     async fn supplied_units_remain_authoritative_for_member_pages() {
         let (store, key) = fixture().await;
         let tx = store.item_query_snapshot().await.unwrap();
-        let input = QuerySource::resolve(&tx, &key, &ItemReadPoint::Current)
-            .await
-            .unwrap();
+        let input = QuerySource::resolve(&tx, &key).await.unwrap();
         let mut plan = selection::Selection::new(&input, &key, &selection()).unwrap();
         assert!(plan.member_candidates(&day_filter()).unwrap().is_some());
         let units = Query::select()
@@ -2586,9 +2532,7 @@ mod ordered_unknown_members {
         cold: bool,
     ) -> Vec<String> {
         let tx = store.item_query_snapshot().await.unwrap();
-        let input = QuerySource::resolve(&tx, key, &ItemReadPoint::Current)
-            .await
-            .unwrap();
+        let input = QuerySource::resolve(&tx, key).await.unwrap();
         let date = date_plan(&input, key, request);
         date.admit(&tx).await.unwrap();
         let expected = general_ids(&tx, &input, key, &date, request).await;
@@ -2716,59 +2660,6 @@ mod ordered_unknown_members {
             assert_ne!(page.through, request.after);
             request.after = page.through;
         }
-        store.close().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn stale_retained_unknown_page_uses_general_fallback() {
-        let (store, key, made) = fixture().await;
-        let retained = store
-            .item_retain_current(&key, &uuid::Uuid::now_v7().to_string())
-            .await
-            .unwrap();
-        let changed = store
-            .item_mutate(
-                &key,
-                "date-one-match",
-                None,
-                &[ItemMutation::SetProperty {
-                    item: ItemRef::Id(made.created_items["row-38"].clone()),
-                    key: "published".into(),
-                    value: Some(json!({"day":0})),
-                }],
-            )
-            .await
-            .unwrap();
-        assert_ne!(ItemReadVersion::from(&changed.state), retained.version);
-        let point = ItemReadPoint::Retained(retained.clone());
-        let request = request(true);
-        let tx = store.item_query_snapshot().await.unwrap();
-        let input = QuerySource::resolve(&tx, &key, &point).await.unwrap();
-        let date = date_plan(&input, &key, &request);
-        assert!(
-            date.ordered_unknown_page(&request, &ordering(&request), DbBackend::Sqlite)
-                .unwrap()
-                .is_none()
-        );
-        tx.rollback().await.unwrap();
-        let old = store
-            .item_selection_members_at(&key, &point, &request)
-            .await
-            .unwrap();
-        let now = store.item_selection_members(&key, &request).await.unwrap();
-        assert_eq!(old.entries.len(), 3);
-        assert_eq!(now.entries.len(), 2);
-        assert!(
-            old.entries
-                .iter()
-                .any(|item| item.id == made.created_items["row-38"])
-        );
-        assert!(
-            now.entries
-                .iter()
-                .all(|item| item.id != made.created_items["row-38"])
-        );
-        store.item_release_retained(&retained).await.unwrap();
         store.close().await.unwrap();
     }
 }

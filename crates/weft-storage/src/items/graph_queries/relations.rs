@@ -123,7 +123,7 @@ const DESCENDANT_PROOF_EDGES: usize = 4096;
 const DESCENDANT_PROOF_BATCH: usize = 128;
 
 /// Limit raw live adjacency before endpoint checks or deduplication. This bounds
-/// returned rows, not backend scans or the cost of a retained QuerySource.
+/// returned rows rather than backend scans.
 fn descendant_adjacency(
     input: &QuerySource,
     key: &ItemSpaceKey,

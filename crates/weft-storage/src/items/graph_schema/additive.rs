@@ -49,10 +49,8 @@ pub(super) async fn project(
     let property = physical_keys::intern_name(tx, space, root).await?;
     // Reuse the ordinary recursive Property/Time encoders, bounded insert
     // buffers and path dictionary for the whole backfill, including tombstones.
-    let mut add =
-        graph_index::Batch::with_policy(tx, key, next, BTreeSet::from([root.into()])).await?;
-    let mut replace =
-        graph_index::Batch::with_policy(tx, key, next, indexed_properties(reg)).await?;
+    let mut add = graph_index::Batch::with_policy(tx, key, BTreeSet::from([root.into()])).await?;
+    let mut replace = graph_index::Batch::with_policy(tx, key, indexed_properties(reg)).await?;
     for (table, kind) in [
         ("weft_item", OwnerKind::Item),
         ("weft_item_edge", OwnerKind::Edge),

@@ -6,7 +6,6 @@ use super::{
     crdt, eav, physical_keys,
     physical_keys::OwnerKey,
     query_source::QueryTable,
-    retained_inputs,
 };
 use crate::repository::db;
 use sea_orm::{
@@ -17,13 +16,7 @@ use std::collections::BTreeSet;
 
 pub(super) mod auxiliary;
 
-pub(super) const TYPE_COLUMNS: [&str; 5] = [
-    "space_id",
-    "owner_kind",
-    "owner_key",
-    "type_id",
-    "valid_from",
-];
+pub(super) const TYPE_COLUMNS: [&str; 4] = ["space_id", "owner_kind", "owner_key", "type_id"];
 pub(super) use eav::{EncodedPropertyRow, encode_indexed_values};
 type SearchIndex = (&'static str, QueryTable, usize);
 const OWNER_INDEXES: &[SearchIndex] = &[
@@ -104,9 +97,6 @@ pub(super) async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
                 }
                 "owner_key" => {
                     column.check(Expr::col(Alias::new(name)).gt(0_i64));
-                }
-                "valid_from" => {
-                    column.default(0_i64);
                 }
                 _ => {}
             }
@@ -192,10 +182,7 @@ pub(super) async fn clear(
 /// abandon the buffers and require the same transaction rollback as projection.
 pub(super) struct Batch<'a> {
     tx: &'a DatabaseTransaction,
-    key: &'a ItemSpaceKey,
-    next: i64,
     space_id: i64,
-    has_retainers: bool,
     dictionary: physical_keys::Dictionary<'a>,
     types: Vec<TypeRow>,
     properties: eav::Batch,
@@ -207,52 +194,31 @@ impl<'a> Batch<'a> {
     pub(super) async fn with_policy(
         tx: &'a DatabaseTransaction,
         key: &'a ItemSpaceKey,
-        next: i64,
         indexed: BTreeSet<String>,
-    ) -> ItemResult<Self> {
-        let has_retainers = retained_inputs::has_active_retainers(tx, key).await?;
-        Self::with_policy_retainers(tx, key, next, indexed, has_retainers).await
-    }
-
-    pub(super) async fn with_policy_retainers(
-        tx: &'a DatabaseTransaction,
-        key: &'a ItemSpaceKey,
-        next: i64,
-        indexed: BTreeSet<String>,
-        has_retainers: bool,
     ) -> ItemResult<Self> {
         let space_id = physical_keys::ensure_space(tx, key).await?;
-        Ok(Self::with_policy_retainers_cached(
+        Ok(Self::with_dictionary(
             tx,
-            key,
             space_id,
-            next,
             indexed,
-            has_retainers,
             physical_keys::DictionaryCache::default(),
         ))
     }
 
-    pub(super) fn with_policy_retainers_cached(
+    pub(super) fn with_dictionary(
         tx: &'a DatabaseTransaction,
-        key: &'a ItemSpaceKey,
         space_id: i64,
-        next: i64,
         indexed: BTreeSet<String>,
-        has_retainers: bool,
         dict_cache: physical_keys::DictionaryCache,
     ) -> Self {
         Self {
             space_id,
-            has_retainers,
             dictionary: physical_keys::Dictionary::with_cache(tx, space_id, dict_cache),
             tx,
-            key,
-            next,
             types: Vec::new(),
             properties: eav::Batch::default(),
             indexed,
-            auxiliary: auxiliary::Batch::new(space_id, next),
+            auxiliary: auxiliary::Batch::new(space_id),
         }
     }
 
@@ -320,9 +286,6 @@ impl<'a> Batch<'a> {
         if let Some(extra) = extra {
             filter = filter.add(extra);
         }
-        if self.has_retainers {
-            retained_inputs::capture(self.tx, self.key, table, filter.clone(), self.next).await?;
-        }
         let mut delete = Query::delete()
             .from_table(Alias::new(table.name()))
             .and_where(Expr::col(Alias::new("space_id")).eq(self.space_id))
@@ -331,15 +294,7 @@ impl<'a> Batch<'a> {
         if table == QueryTable::String {
             delete.returning(Query::returning().columns(["path_id", "value_key", "value_rest"]));
             let rows = timed!(IndexDelete, db!(self.tx.query_all(&delete)))?;
-            super::value_lookup::Routes::remove(
-                self.tx,
-                self.key,
-                self.space_id,
-                rows,
-                self.has_retainers,
-                self.next,
-            )
-            .await?;
+            super::value_lookup::Routes::remove(self.tx, self.space_id, rows).await?;
         } else {
             timed!(IndexDelete, db!(self.tx.execute(&delete)))?;
         }
@@ -445,9 +400,9 @@ impl<'a> Batch<'a> {
                 let (new_rows, new_times) = values(new_val)?;
                 let old_rows: BTreeSet<_> = old_rows.into_iter().collect();
                 let new_rows: BTreeSet<_> = new_rows.into_iter().collect();
-                for (path, old_t) in &old_times {
+                for path in old_times.keys() {
                     let new_t = new_times.get(path);
-                    if new_t.is_none() || (self.has_retainers && new_t != Some(old_t)) {
+                    if new_t.is_none() {
                         removed_time_paths
                             .push(self.dictionary.path_id_encoded(path, prop_name).await?);
                     }
@@ -457,7 +412,7 @@ impl<'a> Batch<'a> {
                         added_times.push((
                             self.dictionary.path_id_encoded(path, prop_name).await?,
                             *new_t,
-                            !self.has_retainers && old_times.contains_key(path),
+                            old_times.contains_key(path),
                         ));
                     }
                 }
@@ -532,7 +487,7 @@ impl<'a> Batch<'a> {
         }
         for (path, value) in added_values {
             self.properties
-                .push(self.tx, self.space_id, self.next, owner, path, value)
+                .push(self.tx, self.space_id, owner, path, value)
                 .await?;
         }
         Ok(())
@@ -566,7 +521,7 @@ impl<'a> Batch<'a> {
                         .await?;
                 }
                 self.properties
-                    .push(self.tx, self.space_id, self.next, owner, path, atom)
+                    .push(self.tx, self.space_id, owner, path, atom)
                     .await?;
                 continue;
             }
@@ -577,7 +532,7 @@ impl<'a> Batch<'a> {
             for row in rows {
                 let path = self.dictionary.path_id_encoded(&row.path, name).await?;
                 self.properties
-                    .push(self.tx, self.space_id, self.next, owner, path, row.value)
+                    .push(self.tx, self.space_id, owner, path, row.value)
                     .await?;
             }
         }
@@ -596,7 +551,7 @@ impl<'a> Batch<'a> {
                 .then_with(|| left.owner_key.cmp(&right.owner_key))
         });
         let space_id = self.space_id;
-        let next = self.next;
+
         TYPE_INSERT
             .execute(
                 self.tx,
@@ -609,7 +564,6 @@ impl<'a> Batch<'a> {
                         row.owner_kind.into(),
                         row.owner_key.into(),
                         row.type_id.into(),
-                        next.into(),
                     ]);
                 },
             )
@@ -618,9 +572,7 @@ impl<'a> Batch<'a> {
 
     pub(super) async fn flush(mut self) -> ItemResult<()> {
         self.flush_types().await?;
-        self.properties
-            .flush(self.tx, self.space_id, self.next)
-            .await?;
+        self.properties.flush(self.tx, self.space_id).await?;
         self.auxiliary.flush(self.tx).await
     }
 
@@ -628,9 +580,7 @@ impl<'a> Batch<'a> {
         mut self,
     ) -> ItemResult<physical_keys::DictionaryCache> {
         self.flush_types().await?;
-        self.properties
-            .flush(self.tx, self.space_id, self.next)
-            .await?;
+        self.properties.flush(self.tx, self.space_id).await?;
         self.auxiliary.flush(self.tx).await?;
         Ok(self.dictionary.into_cache())
     }

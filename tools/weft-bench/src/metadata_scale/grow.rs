@@ -266,56 +266,10 @@ impl Origin {
 }
 
 pub(super) fn execution_origin(fixture: &Fixture) -> Result<Origin> {
-    if let Some(origin) = super::successor::continuation_origin(fixture) {
-        return Ok(origin.clone());
-    }
-    let mut origin = fixture
+    fixture
         .transfer_origin
         .clone()
-        .ok_or("missing transfer origin")?;
-    if let Some(context) = &fixture.successor {
-        origin.build_report = context.invocation.input.execution_build.clone();
-        origin.executable_sha256 = context.executable_sha256.clone();
-        origin.formula_sha256 = formula_hash();
-        if let Some(database) = super::successor::isolated_database(fixture) {
-            origin.root = fixture.root().canonicalize()?;
-            origin
-                .transfer
-                .as_mut()
-                .ok_or("isolated transfer provenance missing")?
-                .database = database.to_path_buf();
-        }
-    }
-    Ok(origin)
-}
-
-fn witness_root(fixture: &Fixture) -> &Path {
-    super::successor::witness_root(fixture)
-}
-
-fn manifest_name(fixture: &Fixture) -> &'static str {
-    if fixture.successor.is_some() {
-        "million-successor-growth.json"
-    } else {
-        MANIFEST
-    }
-}
-
-fn next_name(fixture: &Fixture) -> &'static str {
-    if fixture.successor.is_some() {
-        "million-successor-growth.next.json"
-    } else {
-        NEXT
-    }
-}
-
-fn attempt_name(fixture: &Fixture, id: &str) -> String {
-    let prefix = if fixture.successor.is_some() {
-        "million-successor-growth-attempt"
-    } else {
-        "growth-attempt"
-    };
-    format!("{prefix}-{id}.json")
+        .ok_or_else(|| "missing transfer origin".into())
 }
 
 pub(super) fn read_origin(fixture: &Fixture, options: &Options) -> Result<Origin> {
@@ -435,10 +389,7 @@ impl Growth {
         require(
             self.format == 1
                 && self.origin.formula_id == FORMULA_ID
-                && self.origin.formula_sha256
-                    == super::successor::continuation_formula(fixture)
-                        .map(str::to_owned)
-                        .unwrap_or_else(formula_hash)
+                && self.origin.formula_sha256 == formula_hash()
                 && self.origin.boundary_version == BOUNDARY
                 && self.origin.count == fixture.manifest.count
                 && self.origin.seed == fixture.manifest.seed
@@ -559,7 +510,7 @@ pub(super) fn expected_after_views(
 
 /// Called after the map is open, so all failures still reach explicit map close.
 pub(super) fn load(fixture: &mut Fixture, options: &Options) -> Result<()> {
-    let path = witness_root(fixture).join(manifest_name(fixture));
+    let path = fixture.root().join(MANIFEST);
     if path.try_exists()? {
         let bytes = read_limited(&path, MAX_MANIFEST_BYTES)?;
         let growth: Growth = serde_json::from_slice(&bytes)?;
@@ -569,9 +520,7 @@ pub(super) fn load(fixture: &mut Fixture, options: &Options) -> Result<()> {
     }
     if options.phase != "grow" {
         require(
-            !witness_root(fixture)
-                .join(next_name(fixture))
-                .try_exists()?,
+            !fixture.root().join(NEXT).try_exists()?,
             "unsettled growth replacement; explicit grow resume required",
         )?;
         if let Some(growth) = &fixture.growth {
@@ -765,7 +714,7 @@ fn next_batch(
 }
 
 fn persist(fixture: &mut Fixture, mut next: Growth) -> Result<()> {
-    let path = witness_root(fixture).join(manifest_name(fixture));
+    let path = fixture.root().join(MANIFEST);
     let disk = if path.try_exists()? {
         Some(file_digest(&path)?)
     } else {
@@ -782,7 +731,7 @@ fn persist(fixture: &mut Fixture, mut next: Growth) -> Result<()> {
         bytes.len() as u64 <= MAX_MANIFEST_BYTES,
         "growth manifest exceeds bounded intent budget",
     )?;
-    let temporary = witness_root(fixture).join(next_name(fixture));
+    let temporary = fixture.root().join(NEXT);
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -791,7 +740,7 @@ fn persist(fixture: &mut Fixture, mut next: Growth) -> Result<()> {
     file.sync_all()?;
     drop(file);
     std::fs::rename(&temporary, path)?;
-    File::open(witness_root(fixture))?.sync_all()?;
+    File::open(fixture.root())?.sync_all()?;
     fixture.growth_disk_sha256 = Some(digest(&bytes));
     fixture.growth = Some(next);
     Ok(())
@@ -814,17 +763,17 @@ fn resume_bindings(fixture: &Fixture, value: &Value) -> Result<Vec<AttemptBindin
     let mut names = BTreeSet::new();
     for binding in &bindings {
         require(
-            [manifest_name(fixture), next_name(fixture)].contains(&binding.file.as_str())
+            [MANIFEST, NEXT].contains(&binding.file.as_str())
                 && names.insert(binding.file.as_str()),
             "growth file binding is unknown or duplicated",
         )?;
     }
-    for name in [manifest_name(fixture), next_name(fixture)] {
+    for name in [MANIFEST, NEXT] {
         let snapshot = value["files_after"]
             .get(name)
             .ok_or("resume report omits growth file existence")?;
         let binding = bindings.iter().find(|binding| binding.file == name);
-        let path = witness_root(fixture).join(name);
+        let path = fixture.root().join(name);
         require(
             path.try_exists()? == binding.is_some() && snapshot.is_null() == binding.is_none(),
             "growth file existence differs from the original exited attempt",
@@ -840,7 +789,7 @@ fn resume_bindings(fixture: &Fixture, value: &Value) -> Result<Vec<AttemptBindin
                         == Some(binding.attempt_id.as_str()),
                 "growth file SHA/attempt differs from its exact original binding",
             )?;
-            if name == manifest_name(fixture) {
+            if name == MANIFEST {
                 require(
                     fixture.growth_disk_sha256.as_deref() == Some(binding.sha256.as_str()),
                     "growth manifest changed since admission",
@@ -868,7 +817,7 @@ fn resume_anchor(fixture: &Fixture, options: &Options) -> Result<Option<Anchor>>
 }
 
 fn recover_replacement(fixture: &mut Fixture, resume: Option<&Anchor>) -> Result<()> {
-    let temporary = witness_root(fixture).join(next_name(fixture));
+    let temporary = fixture.root().join(NEXT);
     if !temporary.try_exists()? {
         return Ok(());
     }
@@ -878,7 +827,7 @@ fn recover_replacement(fixture: &mut Fixture, resume: Option<&Anchor>) -> Result
     let bindings = resume_bindings(fixture, &value)?;
     let binding = bindings
         .iter()
-        .find(|binding| binding.file == next_name(fixture))
+        .find(|binding| binding.file == NEXT)
         .ok_or("resume report does not bind growth.next.json")?;
     let bytes = read_limited(&temporary, MAX_MANIFEST_BYTES)?;
     require(
@@ -939,23 +888,20 @@ fn recover_replacement(fixture: &mut Fixture, resume: Option<&Anchor>) -> Result
     }
     // This exact, complete replacement is now durably admitted; malformed/unknown files stay put.
     File::open(&temporary)?.sync_all()?;
-    std::fs::rename(
-        temporary,
-        witness_root(fixture).join(manifest_name(fixture)),
-    )?;
-    File::open(witness_root(fixture))?.sync_all()?;
+    std::fs::rename(temporary, fixture.root().join(MANIFEST))?;
+    File::open(fixture.root())?.sync_all()?;
     fixture.growth_disk_sha256 = Some(digest(&bytes));
     fixture.growth = Some(next);
     Ok(())
 }
 
 fn write_attempt(fixture: &Fixture, id: &str, value: &Value) -> Result<()> {
-    let path = witness_root(fixture).join(attempt_name(fixture, id));
+    let path = fixture.root().join(format!("growth-attempt-{}.json", id));
     let file = OpenOptions::new().write(true).create_new(true).open(path)?;
     serde_json::to_writer(&file, value)?;
     file.sync_all()?;
     drop(file);
-    File::open(witness_root(fixture))?.sync_all()?;
+    File::open(fixture.root())?.sync_all()?;
     Ok(())
 }
 
@@ -1150,9 +1096,7 @@ async fn replay_last(
 }
 
 pub(super) async fn run(store: &Store, fixture: &mut Fixture, options: &Options) -> Result<Value> {
-    if fixture.successor.is_none() {
-        fixture.lock_growth()?;
-    }
+    fixture.lock_growth()?;
     fixture.growth_initial_extra_edges = Some(
         fixture
             .growth
@@ -1195,17 +1139,7 @@ pub(super) async fn run(store: &Store, fixture: &mut Fixture, options: &Options)
                 .all(|receipt| receipt.sequence <= expected_start.head)
                 && views.initial_state == expected_start
                 && Some(views.new_batches) == views.input_batches.checked_add(views.edit_batches)
-                && views.edit_batches
-                    == fixture.successor.as_ref().map_or(Ok(6), |c| {
-                        c.history
-                            .as_ref()
-                            .ok_or("successor history missing")
-                            .and_then(|h| {
-                                h.edit_batches
-                                    .checked_add(6)
-                                    .ok_or("view cycle count overflow")
-                            })
-                    })?
+                && views.edit_batches == 6
                 && views.state == advanced(&expected_start, 0, views.new_batches)?,
             "views must follow settled legacy edits with exactly the declared historical/successor cycles",
         )?;
@@ -1245,7 +1179,9 @@ pub(super) async fn run(store: &Store, fixture: &mut Fixture, options: &Options)
                 "growth state changed outside declared writes",
             )?;
         }
-        let prior = witness_root(fixture).join(attempt_name(fixture, &growth.attempt_id));
+        let prior = fixture
+            .root()
+            .join(format!("growth-attempt-{}.json", &growth.attempt_id));
         if !prior.try_exists()? {
             write_attempt(
                 fixture,
@@ -1395,7 +1331,9 @@ pub(super) fn finish(
     }
     let normal_closed =
         resources["store_closed"] == true && resources["identity_map_closed"] == true;
-    let path = witness_root(fixture).join(attempt_name(fixture, &growth.attempt_id));
+    let path = fixture
+        .root()
+        .join(format!("growth-attempt-{}.json", &growth.attempt_id));
     // Failure before this invocation established a new attempt must leave its predecessor alone.
     if path.try_exists()? {
         return Ok(());

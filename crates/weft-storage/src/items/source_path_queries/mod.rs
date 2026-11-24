@@ -40,12 +40,7 @@ struct Prepared {
 
 impl ItemSourceChildrenRequest {
     async fn prepared(&self, read: Snapshot<'_>) -> ItemResult<Prepared> {
-        let Snapshot {
-            tx,
-            input,
-            key,
-            point,
-        } = read;
+        let Snapshot { tx, input, key } = read;
         let request = self;
         let mut plan = selection::plan(input, key, request)?;
         plan.add_steps(&request.source_steps)?;
@@ -65,21 +60,18 @@ impl ItemSourceChildrenRequest {
         }
         plan.admit(tx).await?;
         // Page size is deliberately not an identity; a caller may change it on resume.
-        let context = queries::read_point_binding(
-            point,
-            &(
-                "source_children_v3",
-                &request.scope,
-                &request.source_steps,
-                &request.namespace_relation,
-                &request.path_relation,
-                &request.file_relation,
-                &request.path,
-                &request.position,
-                &request.identity,
-                &request.expected,
-            ),
-        )?;
+        let context = queries::cursor_binding(&(
+            "source_children_v3",
+            &request.scope,
+            &request.source_steps,
+            &request.namespace_relation,
+            &request.path_relation,
+            &request.file_relation,
+            &request.path,
+            &request.position,
+            &request.identity,
+            &request.expected,
+        ))?;
         let binding = plan.binding(key, &context)?;
         let cursor = cursor::Cursor::new(&request.after, binding, input.version().clone())?;
         if let Some(position) = &cursor.position {
@@ -120,8 +112,8 @@ impl ItemSourceChildrenRequest {
 
 impl Store {
     query_dsl::snapshot_reads! {
-        item_source_children => item_source_children_at(ItemSourceChildrenRequest) -> ItemSourceChildrenPage: read_page, expected => normalized;
-        item_source_children_explain => item_source_children_explain_at(ItemSourceChildrenRequest) -> Vec<String>: explain_page, expected => normalized;
+        item_source_children(ItemSourceChildrenRequest) -> ItemSourceChildrenPage: read_page, expected => normalized;
+        item_source_children_explain(ItemSourceChildrenRequest) -> Vec<String>: explain_page, expected => normalized;
     }
 }
 

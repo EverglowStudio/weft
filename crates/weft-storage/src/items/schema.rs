@@ -10,7 +10,7 @@ use sea_orm::{
     },
 };
 
-pub(super) const SCHEMA_VERSION: i32 = 19;
+pub(super) const SCHEMA_VERSION: i32 = 20;
 
 pub(super) const CHILDREN_KEYS: &[&str] = &[
     "space_id",
@@ -37,7 +37,6 @@ pub(super) const RELATION_CHILDREN_KEYS: &[&str] = &[
     "child_key",
     "edge_id",
 ];
-pub(super) const HISTORY_VALIDITY_KEYS: [&str; 3] = ["input_epoch", "valid_from", "valid_to"];
 
 /// SQLite mount catalogs add these two non-unique indexes to the live Edge table.
 pub const MOUNT_EDGE_INDEXES: &[(&str, &[&str])] = &[
@@ -341,7 +340,6 @@ pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
     create_rebuild_standard_indexes(tx).await?;
     super::graph_index::create_schema(tx).await?;
     super::graph_schema::create_schema(tx).await?;
-    super::retained_inputs::create_schema(tx).await?;
     Ok(())
 }
 
@@ -428,31 +426,6 @@ fn index_catalog(
 
 async fn validate_storage_format(conn: &impl ConnectionTrait) -> ItemResult<()> {
     let backend = conn.get_database_backend();
-    let legacy = [
-        "weft_item_property",
-        "weft_item_time",
-        "weft_item_reference",
-        "weft_item_property_history",
-        "weft_item_time_history",
-        "weft_item_reference_history",
-    ];
-    let mut query = Query::select();
-    if backend == DbBackend::Sqlite {
-        query
-            .from(Alias::new("sqlite_schema"))
-            .and_where(Expr::col(Alias::new("name")).is_in(legacy));
-    } else {
-        query
-            .from((Alias::new("information_schema"), Alias::new("tables")))
-            .and_where(
-                Expr::col(Alias::new("table_schema")).eq(Func::cust(Alias::new("current_schema"))),
-            )
-            .and_where(Expr::col(Alias::new("table_name")).is_in(legacy));
-    }
-    query.expr(Expr::Constant(1.into())).limit(1);
-    if db!(conn.query_one(&query))?.is_some() {
-        return Err(ItemError::Schema);
-    }
     if backend == DbBackend::Sqlite {
         let names = [
             QueryTable::ValueRoute,
@@ -527,7 +500,8 @@ mod owner_layout_tests {
             QueryTable::Reference,
             QueryTable::Time,
         ] {
-            for name in [table.name().to_owned(), table.history()] {
+            {
+                let name = table.name();
                 let tx = store.connection.begin().await.unwrap();
                 tx.execute(&Table::drop().table(Alias::new(name)).to_owned())
                     .await
@@ -539,9 +513,7 @@ mod owner_layout_tests {
         }
         for index in [
             "weft_item_eav_str_path_leaf",
-            "weft_item_eav_str_history_path_leaf",
             "weft_item_eav_int_owner",
-            "weft_item_eav_real_history_query_0",
             "weft_item_visible",
             "weft_item_natural",
         ] {
@@ -581,24 +553,18 @@ mod owner_layout_tests {
             conn.execute(&drop).await.unwrap();
             conn.execute(natural.include("alive")).await.unwrap();
         }
-        for (ordinal, (live_name, keys)) in ADJACENCY_INDEXES.iter().enumerate() {
-            for (table, name, columns) in [
-                ("weft_item_edge", (*live_name).to_owned(), keys.to_vec()),
-                (
-                    "weft_item_edge_history",
-                    format!("weft_item_edge_history_query_{ordinal}"),
-                    [*keys, &HISTORY_VALIDITY_KEYS].concat(),
-                ),
-            ] {
+        for (live_name, keys) in ADJACENCY_INDEXES {
+            {
+                let (table, name, columns) = ("weft_item_edge", live_name, keys.to_vec());
                 let replace = |columns: &[&str]| {
                     let mut index = Index::create();
-                    index.name(&name).table(Alias::new(table));
+                    index.name(name).table(Alias::new(table));
                     for column in columns {
                         index.col(Alias::new(*column));
                     }
                     index
                 };
-                let drop_index = Index::drop().name(&name).to_owned();
+                let drop_index = Index::drop().name(name).to_owned();
                 conn.execute(&drop_index).await.unwrap();
                 let legacy: Vec<_> = columns
                     .iter()
@@ -611,7 +577,7 @@ mod owner_layout_tests {
                 conn.execute(&replace(&legacy)).await.unwrap();
                 assert_schema_rejected(url, &conn).await;
                 conn.execute(&drop_index).await.unwrap();
-                if *live_name == "weft_item_parents" {
+                if live_name == "weft_item_parents" {
                     assert_schema_rejected(url, &conn).await;
                     let mut wrong_order = columns.clone();
                     wrong_order.swap(4, 5);

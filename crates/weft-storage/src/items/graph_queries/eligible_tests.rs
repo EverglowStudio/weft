@@ -193,7 +193,7 @@ async fn eligible_membership_deduplicates_parallel_evidence_in_the_same_snapshot
     };
     let eligible = eligible_item_select(&QuerySource::current(), &key, &matching).unwrap();
     let tx = store.item_query_snapshot().await.unwrap();
-    graph_schema::require_value_indexes(&tx, &key, &matching)
+    graph_schema::require_value_indexes(&tx, &key, &matching, &QuerySource::current())
         .await
         .unwrap();
     let rows = tx.query_all(&eligible).await.unwrap();

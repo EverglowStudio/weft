@@ -61,7 +61,7 @@ impl Witnesses<'_> {
 
     /// A hash miss performs no selected-unit work. Otherwise the parents index
     /// starts with one namespace, then each Source is qualified in a correlated
-    /// EXISTS. Every table still comes from the same current/retained QuerySource.
+    /// EXISTS. All joins use the same read snapshot.
     pub(super) fn sources(
         &self,
         namespace: Expr,

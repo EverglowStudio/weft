@@ -303,11 +303,11 @@ pub(super) struct BulkWriter {
     pending_items: Vec<DecodedItem>,
     pending_edges: Vec<DecodedEdge>,
     seen_edges: HashSet<[u8; 16]>,
-    types: Vec<[Expr; 5]>,
+    types: Vec<[Expr; 4]>,
     properties: crate::items::eav::Batch,
-    presence: Vec<[Expr; 5]>,
-    references: Vec<[Expr; 6]>,
-    times: Vec<[Expr; 6]>,
+    presence: Vec<[Expr; 4]>,
+    references: Vec<[Expr; 5]>,
+    times: Vec<[Expr; 5]>,
     definitions: Vec<[Expr; 7]>,
     issues: Vec<[Expr; 5]>,
 }
@@ -665,7 +665,6 @@ impl BulkWriter {
                 owner.kind().as_i64().into(),
                 owner.key().into(),
                 type_id.into(),
-                self.next.into(),
             ]);
             if self.types.len() >= BULK_ROWS {
                 self.flush_types(tx).await?;
@@ -688,7 +687,6 @@ impl BulkWriter {
                 owner.kind().as_i64().into(),
                 owner.key().into(),
                 property_id.into(),
-                self.next.into(),
             ]);
             if self.presence.len() >= BULK_ROWS {
                 self.flush_presence(tx).await?;
@@ -703,7 +701,6 @@ impl BulkWriter {
                     owner.key().into(),
                     property_id.into(),
                     target.to_vec().into(),
-                    self.next.into(),
                 ]);
                 if self.references.len() >= BULK_ROWS {
                     self.flush_references(tx).await?;
@@ -728,7 +725,6 @@ impl BulkWriter {
                 owner.key().into(),
                 path_id.into(),
                 value.into(),
-                self.next.into(),
             ]);
             if self.times.len() >= BULK_ROWS {
                 self.flush_times(tx).await?;
@@ -737,7 +733,7 @@ impl BulkWriter {
         for prop in encoded {
             let path_id = self.dictionary.path_id_json(tx, &prop.path).await?;
             self.properties
-                .push(tx, self.space_id, self.next, owner, path_id, prop.value)
+                .push(tx, self.space_id, owner, path_id, prop.value)
                 .await?;
         }
         Ok(())
@@ -766,7 +762,7 @@ impl BulkWriter {
     }
 
     async fn flush_properties(&mut self, tx: &DatabaseTransaction) -> ItemResult<()> {
-        self.properties.flush(tx, self.space_id, self.next).await
+        self.properties.flush(tx, self.space_id).await
     }
 
     async fn flush_presence(&mut self, tx: &DatabaseTransaction) -> ItemResult<()> {

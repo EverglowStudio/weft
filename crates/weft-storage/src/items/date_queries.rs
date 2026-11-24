@@ -143,8 +143,7 @@ impl DateUnitPlan {
         backend: DbBackend,
     ) -> ItemResult<Option<SelectStatement>> {
         let query = &self.plan.value;
-        if self.plan.input.uses_history()
-            || !self.filter.unknown()
+        if !self.filter.unknown()
             || !matches!(self.plan.unit_key, UnitKey::Item)
             || !matches!(query.unit, DateUnitSelector::Identity)
             || !matches!(query.query.scope, ItemQueryScope::All)
@@ -373,7 +372,7 @@ impl DateMemberRequest {
         let Snapshot { tx, input, key, .. } = read;
         let request = self;
         let order = graph_queries::date_order_query(&request.order)?;
-        graph_schema::require_value_indexes_at(tx, key, &order, input).await?;
+        graph_schema::require_value_indexes(tx, key, &order, input).await?;
         let binding = fingerprint(key, plan, &("members", &request.filter, &order.order))?;
         let binding = read.binding(&binding)?;
         let cursor = MemberCursor::new(&request.after, binding, stamp(input)?)?;
@@ -440,7 +439,7 @@ impl DateGroupRequest {
         plan: &selection::Selection,
         reads: &mut Reads<'_>,
     ) -> ItemResult<DateGroupPage> {
-        groups::page(reads, read.point, read.key, plan, self, stamp(read.input)?).await
+        groups::page(reads, read.key, plan, self, stamp(read.input)?).await
     }
 
     async fn read(&self, read: Snapshot<'_>) -> ItemResult<DateGroupPage> {
@@ -486,12 +485,12 @@ impl DateExplainRequest {
 impl Store {
     query_dsl::snapshot_reads! {
         /// Enumerate nonempty buckets. Unknown is a root tail group.
-        item_date_groups => item_date_groups_at(DateGroupRequest) -> DateGroupPage: read => page_limit(limit);
+        item_date_groups(DateGroupRequest) -> DateGroupPage: read => page_limit(limit);
         /// Page unique selected units with their actual fallback field and family.
-        item_date_members => item_date_members_at(DateMemberRequest) -> DateMemberPage: read => page_limit(limit);
+        item_date_members / item_date_members_checked(DateMemberRequest) -> DateMemberPage: read => page_limit(limit);
         /// Threshold mode counts at most T+1 unique units inside SQL.
-        item_date_count => item_date_count_at(DateCountRequest) -> DateCount: read => in_snapshot;
+        item_date_count(DateCountRequest) -> DateCount: read => in_snapshot;
         /// Explain the production builders in the same read snapshot.
-        item_date_explain => item_date_explain_at(DateExplainRequest) -> Vec<String>: explain => in_snapshot;
+        item_date_explain(DateExplainRequest) -> Vec<String>: explain => in_snapshot;
     }
 }

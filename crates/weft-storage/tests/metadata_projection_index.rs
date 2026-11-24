@@ -84,10 +84,6 @@ async fn strict_typed_layout(url: &str) {
             "DROP INDEX narrowed_int",
         ),
         (
-            "ALTER TABLE weft_item_eav_int_history ADD COLUMN extra_required BIGINT NOT NULL",
-            "ALTER TABLE weft_item_eav_int_history DROP COLUMN extra_required",
-        ),
-        (
             "ALTER TABLE weft_item_shard ADD COLUMN extra_required BIGINT NOT NULL",
             "ALTER TABLE weft_item_shard DROP COLUMN extra_required",
         ),
@@ -98,10 +94,6 @@ async fn strict_typed_layout(url: &str) {
         (
             "ALTER TABLE weft_item_eav_date RENAME TO missing_eav_date",
             "ALTER TABLE missing_eav_date RENAME TO weft_item_eav_date",
-        ),
-        (
-            "ALTER TABLE weft_item_eav_real_history RENAME TO missing_real_history",
-            "ALTER TABLE missing_real_history RENAME TO weft_item_eav_real_history",
         ),
         (
             "DROP INDEX weft_item_eav_int_owner",
@@ -264,7 +256,8 @@ async fn empty_binary_time_layout_contract(url: &str, old_table: &str) {
             .unwrap()
             .is_empty()
     );
-    for table in ["weft_item_eav_date", "weft_item_eav_date_history"] {
+    {
+        let table = "weft_item_eav_date";
         let columns = column_types(store.connection(), table).await;
         let expected = if store.connection().get_database_backend() == DbBackend::Sqlite {
             "integer"
@@ -316,11 +309,6 @@ async fn empty_binary_time_layout_contract(url: &str, old_table: &str) {
     for name in ["space_id", "owner_kind", "owner_id", "path_id"] {
         primary.col(Alias::new(name));
     }
-    if old_table.ends_with("_history") {
-        primary
-            .col(Alias::new("input_epoch"))
-            .col(Alias::new("valid_from"));
-    }
     old.primary_key(&mut primary);
     store.connection().execute(&old).await.unwrap();
     let before = column_types(store.connection(), old_table).await;
@@ -339,7 +327,8 @@ async fn empty_binary_time_layout_contract(url: &str, old_table: &str) {
 
 #[tokio::test]
 async fn sqlite_empty_binary_time_layouts_are_rejected_without_migration() {
-    for table in ["weft_item_eav_date", "weft_item_eav_date_history"] {
+    {
+        let table = "weft_item_eav_date";
         let dir = tempfile::tempdir().unwrap();
         let url = format!("sqlite://{}?mode=rwc", dir.path().join("old.db").display());
         empty_binary_time_layout_contract(&url, table).await;
@@ -353,15 +342,6 @@ async fn postgres_empty_binary_time_layout_is_rejected_without_migration() {
     let url = std::env::var("WEFT_TEST_DATABASE_URL").expect("isolated PostgreSQL fixture");
     assert!(url.starts_with("postgres://") || url.starts_with("postgresql://"));
     empty_binary_time_layout_contract(&url, "weft_item_eav_date").await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test]
-#[ignore = "requires a fresh empty isolated WEFT_TEST_DATABASE_URL PostgreSQL database"]
-async fn postgres_empty_binary_time_history_layout_is_rejected_without_migration() {
-    let url = std::env::var("WEFT_TEST_DATABASE_URL").expect("isolated PostgreSQL fixture");
-    assert!(url.starts_with("postgres://") || url.starts_with("postgresql://"));
-    empty_binary_time_layout_contract(&url, "weft_item_eav_date_history").await;
 }
 
 async fn assert_index_rows(
@@ -934,73 +914,46 @@ async fn stage3_batch_projection_contract(source_url: &str) {
         );
     }
 
-    // active_retainers == 0 bypasses all *_history writes on update.
     let first_item = applied.created_items["item-0"].clone();
     let first_edge = applied.created_edges["edge-0"].clone();
     source
         .item_mutate(
             &key,
-            "edit-unretained",
+            "edit-once",
             None,
             &[
                 ItemMutation::SetProperty {
                     item: ItemRef::Id(first_item.clone()),
                     key: "tag".into(),
-                    value: Some(json!("updated-unretained")),
+                    value: Some(json!("updated-once")),
                 },
                 ItemMutation::SetEdgeName {
                     edge_id: first_edge.clone(),
-                    name: "updated-edge-unretained".into(),
+                    name: "updated-edge-once".into(),
                 },
             ],
         )
-        .await
-        .unwrap();
-    for history_table in [
-        "weft_item_history",
-        "weft_item_edge_history",
-        "weft_item_type_history",
-        "weft_item_eav_int_history",
-        "weft_item_eav_real_history",
-        "weft_item_eav_str_history",
-        "weft_item_presence_history",
-    ] {
-        assert_eq!(
-            table_count(&source, history_table).await,
-            0,
-            "expected zero before-image rows in {history_table} with no active retainer"
-        );
-    }
-
-    // active_retainers > 0 still captures exact before-images on update.
-    let retained = source
-        .item_retain_current(&key, "retainer-1")
         .await
         .unwrap();
     source
         .item_mutate(
             &key,
-            "edit-retained",
+            "edit-again",
             None,
             &[
                 ItemMutation::SetProperty {
                     item: ItemRef::Id(first_item.clone()),
                     key: "tag".into(),
-                    value: Some(json!("updated-retained")),
+                    value: Some(json!("updated-twice")),
                 },
                 ItemMutation::SetEdgeName {
                     edge_id: first_edge.clone(),
-                    name: "updated-edge-retained".into(),
+                    name: "updated-edge-twice".into(),
                 },
             ],
         )
         .await
         .unwrap();
-    assert!(table_count(&source, "weft_item_history").await > 0);
-    assert!(table_count(&source, "weft_item_edge_history").await > 0);
-    assert!(table_count(&source, "weft_item_eav_str_history").await > 0);
-    source.item_release_retained(&retained).await.unwrap();
-    source.item_prune_retained(&key, 128).await.unwrap();
 
     // Live batched projection matches from_genesis full rebuild on every table count and state.
     let live_state = source.item_state(&key).await.unwrap();
@@ -1032,7 +985,7 @@ async fn stage3_batch_projection_contract(source_url: &str) {
             .unwrap()
             .unwrap()
             .properties["tag"],
-        json!("updated-retained")
+        json!("updated-twice")
     );
 
     source.close().await.unwrap();
@@ -1040,14 +993,14 @@ async fn stage3_batch_projection_contract(source_url: &str) {
 }
 
 #[tokio::test]
-async fn stage3_batch_projection_endpoint_budget_retainer_bypass_and_genesis_parity() {
+async fn stage3_batch_projection_endpoint_budget_and_genesis_parity() {
     stage3_batch_projection_contract("sqlite::memory:").await;
 }
 
 #[cfg(feature = "postgres")]
 #[tokio::test]
 #[ignore = "requires a fresh empty isolated WEFT_TEST_DATABASE_URL PostgreSQL database"]
-async fn postgres_stage3_batch_projection_endpoint_budget_retainer_bypass_and_genesis_parity() {
+async fn postgres_stage3_batch_projection_endpoint_budget_and_genesis_parity() {
     let url = std::env::var("WEFT_TEST_DATABASE_URL").expect("isolated PostgreSQL fixture");
     assert!(url.starts_with("postgres://") || url.starts_with("postgresql://"));
     stage3_batch_projection_contract(&url).await;
@@ -1539,54 +1492,9 @@ async fn stage3_partial_projection_contract(source_url: &str) {
         state ^= state << 17;
         state
     };
-    let mut retained_handle: Option<RetainedItemInput> = None;
-    let mut retained_expected: Option<Vec<ItemEntry>> = None;
-    let retained_query = ItemQuery {
-        scope: ItemQueryScope::All,
-        predicate: ItemFilter {
-            types: vec!["test:alpha".into()],
-            properties: vec![],
-        }
-        .into(),
-        order: vec![ItemQueryOrder::Title {
-            direction: ItemSortDirection::Asc,
-        }],
-    };
-
     let total_edits = 1000usize;
     let batch_size = 20usize;
     for batch_idx in 0..(total_edits / batch_size) {
-        if batch_idx == 20 {
-            retained_expected = Some(
-                source
-                    .item_query(&key, &retained_query, "", 128)
-                    .await
-                    .unwrap()
-                    .entries,
-            );
-            retained_handle = Some(
-                source
-                    .item_retain_current(&key, "s34-retainer")
-                    .await
-                    .unwrap(),
-            );
-        } else if batch_idx == 35
-            && let Some(handle) = retained_handle.take()
-        {
-            let point = ItemReadPoint::Retained(handle.clone());
-            let retained_actual = source
-                .item_query_at(&key, &point, &retained_query, "", 128)
-                .await
-                .unwrap()
-                .entries;
-            assert_eq!(
-                retained_actual,
-                retained_expected.take().unwrap(),
-                "retained snapshot diverged under partial projection updates"
-            );
-            source.item_release_retained(&handle).await.unwrap();
-            source.item_prune_retained(&key, 128).await.unwrap();
-        }
         let mut mutations = Vec::with_capacity(batch_size);
         for step in 0..batch_size {
             let op_index = batch_idx * batch_size + step;

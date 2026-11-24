@@ -2,7 +2,6 @@
 mod composite;
 mod group_correlation;
 mod item_calendar;
-mod retained_support;
 mod support_queries;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -433,6 +432,31 @@ pub async fn assertions_and_paging(store: &Store) {
         .await
         .unwrap();
     let base = scope("work");
+    let stale = ItemReadVersion::from(&made.state);
+    let stale_members = members(base.clone(), 128);
+    let stale_groups = groups(base.clone(), property(DateSourceSelector::Unit, "tag"), 128);
+    let stale_count = ItemSelectionCountRequest {
+        scope: base.clone(),
+        mode: DateCountMode::Exact,
+    };
+    assert!(matches!(
+        store
+            .item_selection_members_checked(&key, &stale, &stale_members)
+            .await,
+        Err(ItemError::StaleVersion)
+    ));
+    assert!(matches!(
+        store
+            .item_selection_groups_checked(&key, &stale, &stale_groups)
+            .await,
+        Err(ItemError::StaleVersion)
+    ));
+    assert!(matches!(
+        store
+            .item_selection_count_checked(&key, &stale, &stale_count)
+            .await,
+        Err(ItemError::StaleVersion)
+    ));
     let first = store
         .item_selection_members(&key, &members(base.clone(), 128))
         .await
@@ -460,19 +484,12 @@ pub async fn assertions_and_paging(store: &Store) {
     assert!(!second.has_more);
 
     // Default-order continuation must preserve both Item point lookups and
-    // complete pages for current and retained reads.
-    let retained = store
-        .item_retain_current(&key, "member-point")
-        .await
-        .unwrap();
+    // complete pages for live reads.
     let mut expected = (0..130)
         .map(|index| made.created_items[&format!("work-{index:03}")].clone())
         .collect::<Vec<_>>();
     expected.sort();
-    for point in [
-        ItemReadPoint::Current,
-        ItemReadPoint::Retained(retained.clone()),
-    ] {
+    {
         let mut request = ItemSelectionMemberRequest {
             order: vec![],
             ..members(base.clone(), 128)
@@ -481,9 +498,8 @@ pub async fn assertions_and_paging(store: &Store) {
         for expected_len in [128, 2] {
             if store.connection().get_database_backend() == DbBackend::Sqlite {
                 let plan = store
-                    .item_selection_explain_at(
+                    .item_selection_explain(
                         &key,
-                        &point,
                         &ItemSelectionExplainRequest::Members {
                             request: request.clone(),
                         },
@@ -509,10 +525,7 @@ pub async fn assertions_and_paging(store: &Store) {
                     );
                 }
             }
-            let page = store
-                .item_selection_members_at(&key, &point, &request)
-                .await
-                .unwrap();
+            let page = store.item_selection_members(&key, &request).await.unwrap();
             assert_eq!(page.entries.len(), expected_len);
             assert_eq!(page.has_more, expected_len == 128);
             actual.extend(page.entries.into_iter().map(|entry| entry.id));
@@ -520,7 +533,6 @@ pub async fn assertions_and_paging(store: &Store) {
         }
         assert_eq!(actual, expected);
     }
-    store.item_release_retained(&retained).await.unwrap();
 
     for (threshold, value, exact) in [
         (0, 1, false),
@@ -904,7 +916,7 @@ fn boxed_fixture<F: std::future::Future>(make_future: impl FnOnce() -> F) -> std
 }
 
 pub async fn all(store: &Store) {
-    boxed_fixture(|| composite::representations_and_retained(store)).await;
+    boxed_fixture(|| composite::representations(store)).await;
     boxed_fixture(|| composite::occurrences_and_same_source(store)).await;
     boxed_fixture(|| composite::threshold_and_collision(store)).await;
     boxed_fixture(|| group_correlation::shared_prefix(store)).await;
@@ -912,8 +924,7 @@ pub async fn all(store: &Store) {
     boxed_fixture(|| support_queries::first_related_and_digest(store)).await;
     boxed_fixture(|| support_queries::dynamic_source_dates(store)).await;
     boxed_fixture(|| support_queries::projected_calendar(store)).await;
-    boxed_fixture(|| item_calendar::projected_fallback_and_retained(store)).await;
-    boxed_fixture(|| retained_support::old_input_support_reads(store)).await;
+    boxed_fixture(|| item_calendar::projected_fallback(store)).await;
     boxed_fixture(|| correlated_groups(store)).await;
     boxed_fixture(|| assertions_and_paging(store)).await;
     boxed_fixture(|| dated_selection(store)).await;

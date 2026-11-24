@@ -21,19 +21,14 @@ fn day(day: u8) -> DateGroupKey {
 async fn calendar(
     store: &Store,
     key: &ItemSpaceKey,
-    point: &ItemReadPoint,
     mut request: ItemSelectionDateGroupRequest,
 ) -> Vec<DateGroupKey> {
     let mut entries = Vec::new();
     for _ in 0..32 {
-        let page = if matches!(point, ItemReadPoint::Current) {
-            store.item_selection_date_groups(key, &request).await
-        } else {
-            store
-                .item_selection_date_groups_at(key, point, &request)
-                .await
-        }
-        .unwrap();
+        let page = store
+            .item_selection_date_groups(key, &request)
+            .await
+            .unwrap();
         assert_eq!(page.version, request.expected);
         assert!(page.entries.len() <= request.limit as usize);
         assert!(page.through.len() <= 4096);
@@ -41,7 +36,7 @@ async fn calendar(
         request.after = page.through;
         if !page.has_more {
             let done = store
-                .item_selection_date_groups_at(key, point, &request)
+                .item_selection_date_groups(key, &request)
                 .await
                 .unwrap();
             assert!(done.entries.is_empty() && !done.has_more);
@@ -55,17 +50,13 @@ async fn calendar(
 async fn membership(
     store: &Store,
     key: &ItemSpaceKey,
-    point: &ItemReadPoint,
     scope: &ItemSelectionScope,
     expected: &[&str],
 ) {
     let mut request = members(scope.clone(), 1);
     let mut titles = Vec::new();
     for _ in 0..16 {
-        let page = store
-            .item_selection_members_at(key, point, &request)
-            .await
-            .unwrap();
+        let page = store.item_selection_members(key, &request).await.unwrap();
         assert!(page.entries.len() <= 1);
         titles.extend(page.entries.into_iter().map(|item| item.title));
         request.after = page.through;
@@ -79,9 +70,8 @@ async fn membership(
         DateCountMode::Threshold { threshold: 1 },
     ] {
         let count = store
-            .item_selection_count_at(
+            .item_selection_count(
                 key,
-                point,
                 &ItemSelectionCountRequest {
                     scope: scope.clone(),
                     mode,
@@ -106,14 +96,13 @@ async fn membership(
 async fn assert_year_pages(
     store: &Store,
     key: &ItemSpaceKey,
-    point: &ItemReadPoint,
     mut request: ItemSelectionDateGroupRequest,
     mut expected: &[DateGroupKey],
 ) {
     loop {
         let (groups, rest) = expected.split_at(expected.len().min(request.limit as usize));
         let page = store
-            .item_selection_date_groups_at(key, point, &request)
+            .item_selection_date_groups(key, &request)
             .await
             .unwrap();
         assert_eq!(page.version, request.expected);
@@ -127,7 +116,7 @@ async fn assert_year_pages(
         expected = rest;
     }
     let done = store
-        .item_selection_date_groups_at(key, point, &request)
+        .item_selection_date_groups(key, &request)
         .await
         .unwrap();
     assert!(done.entries.is_empty() && !done.has_more);
@@ -217,12 +206,11 @@ async fn identity_root_admission_and_paging(store: &Store) {
     };
     let old = DateGroupKey::Year { year: 1970 };
     let new = DateGroupKey::Year { year: 1973 };
-    let current = ItemReadPoint::Current;
-    assert_year_pages(store, &key, &current, root.clone(), &[old, new]).await;
+
+    assert_year_pages(store, &key, root.clone(), &[old, new]).await;
     assert_year_pages(
         store,
         &key,
-        &current,
         ItemSelectionDateGroupRequest {
             limit: 2,
             ..root.clone()
@@ -244,7 +232,7 @@ async fn identity_root_admission_and_paging(store: &Store) {
         include_self: false,
     };
     selection.query.predicate = work;
-    assert_year_pages(store, &key, &current, scoped.clone(), &[old, new]).await;
+    assert_year_pages(store, &key, scoped.clone(), &[old, new]).await;
 
     // Top-level Children selects assertions, not the unique Items required here.
     let ItemSelection::Dated { selection, .. } = &mut scoped.scope.selection else {
@@ -255,9 +243,7 @@ async fn identity_root_admission_and_paging(store: &Store) {
         relation: "member".into(),
     };
     assert!(matches!(
-        store
-            .item_selection_date_groups_at(&key, &current, &scoped)
-            .await,
+        store.item_selection_date_groups(&key, &scoped).await,
         Err(ItemError::InvalidPage)
     ));
 
@@ -277,7 +263,7 @@ async fn identity_root_admission_and_paging(store: &Store) {
             pending_or_outside.clone(),
         ],
     };
-    assert_year_pages(store, &key, &current, undated.clone(), &[]).await;
+    assert_year_pages(store, &key, undated.clone(), &[]).await;
 
     // Admit just the undated library member. No dates or other memberships change.
     let changed = store
@@ -294,32 +280,26 @@ async fn identity_root_admission_and_paging(store: &Store) {
         .unwrap();
     root.expected = ItemReadVersion::from(&changed.state);
     undated.expected = root.expected.clone();
-    assert_year_pages(store, &key, &current, undated, &[DateGroupKey::Unknown]).await;
+    assert_year_pages(store, &key, undated, &[DateGroupKey::Unknown]).await;
     root.direction = ItemSortDirection::Desc;
-    let retained = store
-        .item_retain_current(&key, &uuid::Uuid::now_v7().to_string())
-        .await
-        .unwrap();
-    for point in [current.clone(), ItemReadPoint::Retained(retained.clone())] {
+    {
         assert_year_pages(
             store,
             &key,
-            &point,
             root.clone(),
             &[new, old, DateGroupKey::Unknown],
         )
         .await;
     }
-    store.item_release_retained(&retained).await.unwrap();
 
     let mut grouped = root.clone();
     grouped.scope.groups.push(ItemGroupConstraint {
         selector: property(DateSourceSelector::Unit, "shelf"),
         key: scalar("featured"),
     });
-    assert_year_pages(store, &key, &current, grouped, &[old]).await;
+    assert_year_pages(store, &key, grouped, &[old]).await;
     root.scope.unit_predicate = pending_or_outside;
-    assert_year_pages(store, &key, &current, root, &[DateGroupKey::Unknown]).await;
+    assert_year_pages(store, &key, root, &[DateGroupKey::Unknown]).await;
 }
 
 #[tokio::test]
@@ -329,7 +309,7 @@ async fn sqlite_identity_root_admission_and_paging() {
     store.close().await.unwrap();
 }
 
-pub async fn projected_fallback_and_retained(store: &Store) {
+pub async fn projected_fallback(store: &Store) {
     let key = space("item-calendar");
     let mut mutations = vec![index("category"), index("provider")];
     for name in ["first", "birth", "mtime", "published", "created"] {
@@ -446,7 +426,7 @@ pub async fn projected_fallback_and_retained(store: &Store) {
         selector: property(DateSourceSelector::Unit, "category"),
         key: scalar("keep"),
     });
-    let current = ItemReadPoint::Current;
+
     let mut request = ItemSelectionDateGroupRequest {
         scope: selected,
         granularity: DateGranularity::Year,
@@ -459,13 +439,12 @@ pub async fn projected_fallback_and_retained(store: &Store) {
     // Identity and projected inputs both exercise five dual-family fields plus
     // strict dates. Unit predicates and property groups exclude separate rows.
     assert_eq!(
-        calendar(store, &key, &current, request.clone()).await,
+        calendar(store, &key, request.clone()).await,
         [DateGroupKey::Year { year: 1970 }]
     );
     membership(
         store,
         &key,
-        &current,
         &request.scope,
         &["civil", "instant", "unprojected"],
     )
@@ -481,20 +460,17 @@ pub async fn projected_fallback_and_retained(store: &Store) {
         steps: vec![step("member")],
     };
     assert_eq!(
-        calendar(store, &key, &current, request.clone()).await,
+        calendar(store, &key, request.clone()).await,
         [DateGroupKey::Year { year: 1970 }]
     );
-    membership(store, &key, &current, &request.scope, &["civil", "instant"]).await;
+    membership(store, &key, &request.scope, &["civil", "instant"]).await;
     let mut days = request.clone();
     days.granularity = DateGranularity::Day;
     days.parent = Some(DateGroupKey::Month {
         year: 1970,
         month: 1,
     });
-    assert_eq!(
-        calendar(store, &key, &current, days.clone()).await,
-        [day(1)]
-    );
+    assert_eq!(calendar(store, &key, days.clone()).await, [day(1)]);
 
     // Product lowering pins the selected provider on every related date field,
     // including the independent strict field, before source reduction.
@@ -524,11 +500,8 @@ pub async fn projected_fallback_and_retained(store: &Store) {
             .into();
         }
     }
-    assert_eq!(
-        calendar(store, &key, &current, provider.clone()).await,
-        [day(2)]
-    );
-    membership(store, &key, &current, &provider.scope, &["two-sources"]).await;
+    assert_eq!(calendar(store, &key, provider.clone()).await, [day(2)]);
+    membership(store, &key, &provider.scope, &["two-sources"]).await;
 
     let mut browse = request.clone();
     let ItemSelection::Dated { selection, .. } = &mut browse.scope.selection else {
@@ -536,7 +509,7 @@ pub async fn projected_fallback_and_retained(store: &Store) {
     };
     selection.constraints.clear();
     assert_eq!(
-        calendar(store, &key, &current, browse.clone()).await,
+        calendar(store, &key, browse.clone()).await,
         [
             DateGroupKey::Year { year: 1969 },
             DateGroupKey::Year { year: 1970 },
@@ -546,7 +519,7 @@ pub async fn projected_fallback_and_retained(store: &Store) {
     let mut descending = browse.clone();
     descending.direction = ItemSortDirection::Desc;
     assert_eq!(
-        calendar(store, &key, &current, descending).await,
+        calendar(store, &key, descending).await,
         [
             DateGroupKey::Year { year: 1970 },
             DateGroupKey::Year { year: 1969 },
@@ -595,21 +568,12 @@ pub async fn projected_fallback_and_retained(store: &Store) {
         };
         *selected = filter;
         assert_eq!(
-            calendar(store, &key, &current, filtered.clone()).await,
+            calendar(store, &key, filtered.clone()).await,
             expected_groups
         );
-        membership(store, &key, &current, &filtered.scope, &expected_members).await;
+        membership(store, &key, &filtered.scope, &expected_members).await;
     }
 
-    let retained = store
-        .item_retain_current(&key, &uuid::Uuid::now_v7().to_string())
-        .await
-        .unwrap();
-    let point = ItemReadPoint::Retained(retained.clone());
-    let before = store
-        .item_selection_date_groups_at(&key, &point, &request)
-        .await
-        .unwrap();
     let changed = store
         .item_mutate(
             &key,
@@ -643,19 +607,9 @@ pub async fn projected_fallback_and_retained(store: &Store) {
     let mut updated = request.clone();
     updated.expected = ItemReadVersion::from(&changed.state);
     assert_eq!(
-        calendar(store, &key, &current, updated.clone()).await,
+        calendar(store, &key, updated.clone()).await,
         [DateGroupKey::Year { year: 1971 }]
     );
-    assert_eq!(
-        store
-            .item_selection_date_groups_at(&key, &point, &request)
-            .await
-            .unwrap(),
-        before
-    );
-    membership(store, &key, &point, &request.scope, &["civil", "instant"]).await;
-    // Admission must use the retained property definitions, not today's index
-    // setting, just as all projected membership and date reads use that point.
     let unindexed = store
         .item_mutate(
             &key,
@@ -682,19 +636,5 @@ pub async fn projected_fallback_and_retained(store: &Store) {
     assert!(matches!(
         store.item_selection_date_groups(&key, &updated).await,
         Err(ItemError::PropertyNotIndexed { .. })
-    ));
-    assert_eq!(
-        store
-            .item_selection_date_groups_at(&key, &point, &request)
-            .await
-            .unwrap(),
-        before
-    );
-    store.item_release_retained(&retained).await.unwrap();
-    assert!(matches!(
-        store
-            .item_selection_date_groups_at(&key, &point, &request)
-            .await,
-        Err(ItemError::StaleVersion)
     ));
 }

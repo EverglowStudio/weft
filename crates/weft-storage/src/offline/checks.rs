@@ -188,8 +188,7 @@ async fn references(connection: &impl ConnectionTrait) -> Result<(), StoreError>
     Ok(())
 }
 
-/// Local dictionary identities must resolve in the same space for current and
-/// retained rows. Missing mappings cannot turn an existing fact into an empty read.
+/// Local dictionary identities must resolve in the same space. Missing mappings cannot turn an existing fact into an empty read.
 async fn compact_references(connection: &impl ConnectionTrait) -> Result<(), StoreError> {
     let space_id = &[("space_id", "space_id")][..];
     for (table, dictionary, column) in [
@@ -205,26 +204,24 @@ async fn compact_references(connection: &impl ConnectionTrait) -> Result<(), Sto
         ("weft_item_eav_date", Some("weft_item_path"), "path_id"),
         ("weft_item_definition", Some("weft_item_name"), "name_id"),
     ] {
-        for relation in [table.to_owned(), format!("{table}_history")] {
+        reject(
+            connection,
+            table,
+            missing("weft_item_space_key", space_id, &[]),
+        )
+        .await?;
+        if let Some(dictionary) = dictionary {
+            let id = if dictionary == "weft_item_name" {
+                "name_id"
+            } else {
+                "path_id"
+            };
             reject(
                 connection,
-                &relation,
-                missing("weft_item_space_key", space_id, &[]),
+                table,
+                missing(dictionary, space_id, &[(column, id)]),
             )
             .await?;
-            if let Some(dictionary) = dictionary {
-                let id = if dictionary == "weft_item_name" {
-                    "name_id"
-                } else {
-                    "path_id"
-                };
-                reject(
-                    connection,
-                    &relation,
-                    missing(dictionary, space_id, &[(column, id)]),
-                )
-                .await?;
-            }
         }
     }
     for table in ["weft_item_name", "weft_item_path", "weft_item_schema_issue"] {

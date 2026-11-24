@@ -7,7 +7,6 @@ mod oracle;
 mod probe;
 mod shard_metrics;
 mod stage3_metrics;
-mod successor;
 mod timing;
 mod transfer;
 mod view_input;
@@ -244,12 +243,6 @@ pub(super) fn database_url(root: &std::path::Path) -> String {
 }
 
 pub async fn run() -> Result<()> {
-    if matches!(
-        std::env::args().nth(1).as_deref(),
-        Some("million-successor" | "million-isolated")
-    ) {
-        return successor::run().await;
-    }
     if std::env::args().nth(1).as_deref() == Some("replay-seed") {
         return stage3_metrics::run_replay_seed().await;
     }
@@ -261,19 +254,15 @@ pub async fn run() -> Result<()> {
     };
     if options.apply_timing {
         let timing = timing::Collector::default();
-        run_with_options(options, Some(&timing), None)
+        run_with_options(options, Some(&timing))
             .with_subscriber(timing.subscriber())
             .await
     } else {
-        run_with_options(options, None, None).await
+        run_with_options(options, None).await
     }
 }
 
-async fn run_with_options(
-    options: Options,
-    timing: Option<&timing::Collector>,
-    successor: Option<successor::Invocation>,
-) -> Result<()> {
+async fn run_with_options(options: Options, timing: Option<&timing::Collector>) -> Result<()> {
     let started = Instant::now();
     let mut phases = BTreeMap::new();
     let mut fixture = match fixture::Fixture::open(&options) {
@@ -297,21 +286,18 @@ async fn run_with_options(
             return Err(error);
         }
     };
-    let admission = match successor {
-        Some(invocation) => successor::load(&mut fixture, invocation),
-        None => transfer::load(&mut fixture, &options),
-    }
-    .and_then(|()| grow::load(&mut fixture, &options))
-    .and_then(|()| view_probe::guard(&fixture, &options.phase))
-    .and_then(|()| {
-        if options.phase == "view-input" {
-            require(
-                edit::settled_receipts(&mut fixture)?.len() == 2,
-                "base probe and base sync must settle both legacy edits before view-input",
-            )?;
-        }
-        Ok(())
-    });
+    let admission = transfer::load(&mut fixture, &options)
+        .and_then(|()| grow::load(&mut fixture, &options))
+        .and_then(|()| view_probe::guard(&fixture, &options.phase))
+        .and_then(|()| {
+            if options.phase == "view-input" {
+                require(
+                    edit::settled_receipts(&mut fixture)?.len() == 2,
+                    "base probe and base sync must settle both legacy edits before view-input",
+                )?;
+            }
+            Ok(())
+        });
     let open_started = Instant::now();
     let mut store = None;
     let mut open_error = None;
@@ -451,9 +437,7 @@ async fn run_with_options(
         && map_close.is_ok()
         && growth_close.as_ref().is_none_or(|r| r.is_ok())
         && views.is_ok();
-    let successor = successor::output(&fixture, outcome.as_ref().ok(), &resources, passed);
     let report = json!({
-        "successor": successor,
         "schema_version": 1, "suite": "metadata_scale", "phase": options.phase,
         "status": if passed { "passed" } else { "failed" },
         "input": fixture.manifest, "result": outcome.as_ref().ok(), "growth": growth, "views": views.as_ref().ok(),

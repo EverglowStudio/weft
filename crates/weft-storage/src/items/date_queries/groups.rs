@@ -72,7 +72,6 @@ fn advance(
 
 pub(super) async fn page(
     reads: &mut Reads<'_>,
-    point: &ItemReadPoint,
     key: &ItemSpaceKey,
     plan: &selection::Selection,
     request: &DateGroupRequest,
@@ -88,7 +87,7 @@ pub(super) async fn page(
             request.direction,
         ),
     )?;
-    let binding = queries::read_point_binding(point, &binding)?;
+    let binding = queries::cursor_binding(&binding)?;
     page_bound(reads, plan, request, stamp, binding).await
 }
 

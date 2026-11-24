@@ -270,25 +270,21 @@ impl Cursor {
 
 impl Store {
     query_dsl::snapshot_reads! {
-        item_selection_groups => item_selection_groups_at(ItemGroupRequest) -> ItemGroupPage: read;
-        item_selection_members => item_selection_members_at(ItemSelectionMemberRequest) -> ItemSelectionMemberPage: read;
-        item_selection_count => item_selection_count_at(ItemSelectionCountRequest) -> DateCount: read;
-        item_selection_assertions => item_selection_assertions_at(ItemAssertionRequest) -> ItemAssertionPage: read, selection.expected;
-    }
-    query_dsl::current_item_reads! {
-        item_selection_explain => item_selection_explain_at(ItemSelectionExplainRequest) -> Vec<String>;
+        item_selection_groups / item_selection_groups_checked(ItemGroupRequest) -> ItemGroupPage: read;
+        item_selection_members / item_selection_members_checked(ItemSelectionMemberRequest) -> ItemSelectionMemberPage: read;
+        item_selection_count / item_selection_count_checked(ItemSelectionCountRequest) -> DateCount: read;
+        item_selection_assertions(ItemAssertionRequest) -> ItemAssertionPage: read, selection.expected;
     }
 
     /// Use the same snapshot, expected version, cursor and production statement as the corresponding read.
-    pub async fn item_selection_explain_at(
+    pub async fn item_selection_explain(
         &self,
         key: &ItemSpaceKey,
-        point: &ItemReadPoint,
         request: &ItemSelectionExplainRequest,
     ) -> ItemResult<Vec<String>> {
         request.validate()?;
         let query = request.query();
-        self.read_item_query(key, point, query.scope.expected(), async |read| {
+        self.read_item_query(key, query.scope.expected(), async |read| {
             let plan = query.prepare(read).await?;
             bounded(query_dsl::explain(read.tx, &plan.select).await?)
         })

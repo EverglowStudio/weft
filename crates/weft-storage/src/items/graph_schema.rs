@@ -1,7 +1,7 @@
 //! Declarative schema Items and deterministic semantic-conflict projections.
 //! Invalid CRDT structure is rejected; semantic conflicts from concurrency remain facts.
 use super::{
-    apply_timing::{RebuildDetail, RebuildDetails, RebuildPhase, RebuildTimer},
+    apply_timing::{RebuildPhase, RebuildTimer},
     crdt,
     entities::{edge, item},
     physical_keys::OwnerKind,
@@ -24,8 +24,8 @@ pub(super) use validation::{
     Endpoint, EndpointLookup, EndpointView, Owner, Relation, compute_owner_issues,
 };
 use validation::{
-    IssueMode, owner_query, owner_rows, owner_table, validate_ids, validate_ids_with_known,
-    validate_page, validate_page_refs,
+    owner_query, owner_rows, owner_table, validate_ids, validate_ids_with_known, validate_page,
+    validate_page_refs,
 };
 
 const MAX_DEFINITIONS: usize = 1024;
@@ -262,7 +262,6 @@ pub(super) async fn project_item(
     old: Option<&item::Model>,
     changes: &mut Changes,
     next: i64,
-    has_retainers: bool,
 ) -> ItemResult<bool> {
     let id = &value.summary.id;
     changes.items.insert(id.clone());
@@ -332,16 +331,6 @@ pub(super) async fn project_item(
     let enable = additive::only_enables_index(existing.as_ref(), &model, &registration.name)
         .then(|| id.clone());
     changes.record_definition((model.kind.clone(), registration.name.clone()), enable);
-    if existing.is_some() && has_retainers {
-        retained_inputs::capture(
-            tx,
-            key,
-            QueryTable::Definition,
-            Cond::all().add(definition::Column::ItemId.eq(item_id)),
-            next,
-        )
-        .await?;
-    }
     db!(definition::Entity::insert(model.into_active_model())
         .on_conflict(
             OnConflict::columns([definition::Column::SpaceId, definition::Column::ItemId])
@@ -536,40 +525,20 @@ pub(super) fn indexed_properties(reg: &Registry) -> BTreeSet<String> {
 pub(super) async fn value_indexes(
     conn: &impl ConnectionTrait,
     key: &ItemSpaceKey,
-) -> ItemResult<BTreeSet<String>> {
-    Ok(indexed_properties(&registry(conn, key).await?))
-}
-
-pub(super) async fn value_indexes_at(
-    conn: &impl ConnectionTrait,
-    key: &ItemSpaceKey,
     input: &QuerySource,
 ) -> ItemResult<BTreeSet<String>> {
-    if !input.is_resolved() {
-        return value_indexes(conn, key).await;
-    }
     Ok(indexed_properties(&registry_at(conn, key, input).await?))
 }
 
 /// Unit selection through the Ref projection must name an active, indexed Ref
 /// definition; arbitrary UUID-looking JSON strings are not a declared Ref.
-pub(super) async fn require_ref_value_index(
-    conn: &impl ConnectionTrait,
-    key: &ItemSpaceKey,
-    property: &str,
-) -> ItemResult<()> {
-    require_ref_definition(&registry(conn, key).await?, property)
-}
 
-pub(super) async fn require_ref_value_index_at(
+pub(super) async fn require_ref_value_index(
     conn: &impl ConnectionTrait,
     key: &ItemSpaceKey,
     property: &str,
     input: &QuerySource,
 ) -> ItemResult<()> {
-    if !input.is_resolved() {
-        return require_ref_value_index(conn, key, property).await;
-    }
     require_ref_definition(&registry_at(conn, key, input).await?, property)
 }
 
@@ -608,32 +577,18 @@ fn require_indexed(requested: BTreeSet<&str>, indexed: BTreeSet<String>) -> Item
 }
 
 /// The caller uses the same read transaction for admission and the final SELECT.
-pub(super) async fn require_value_indexes(
-    conn: &impl ConnectionTrait,
-    key: &ItemSpaceKey,
-    query: &ItemQuery,
-) -> ItemResult<()> {
-    let requested = requested_value_indexes(query);
-    if requested.is_empty() {
-        return Ok(());
-    }
-    require_indexed(requested, value_indexes(conn, key).await?)
-}
 
-pub(super) async fn require_value_indexes_at(
+pub(super) async fn require_value_indexes(
     conn: &impl ConnectionTrait,
     key: &ItemSpaceKey,
     query: &ItemQuery,
     input: &QuerySource,
 ) -> ItemResult<()> {
-    if !input.is_resolved() {
-        return require_value_indexes(conn, key, query).await;
-    }
     let requested = requested_value_indexes(query);
     if requested.is_empty() {
         return Ok(());
     }
-    require_indexed(requested, value_indexes_at(conn, key, input).await?)
+    require_indexed(requested, value_indexes(conn, key, input).await?)
 }
 fn col(table: &str, name: &str) -> Expr {
     Expr::col((Alias::new(table), Alias::new(name)))
@@ -745,15 +700,7 @@ async fn type_users(
             let mut query = owner_query(key, kind)?;
             query.and_where(col(table, "local_id").is_in(keys));
             let owners = owner_rows(db!(tx.query_all(&query))?, kind)?;
-            validate_page(
-                tx,
-                key,
-                kind,
-                &owners,
-                reg,
-                IssueMode::Reconcile { reject_new },
-            )
-            .await?;
+            validate_page(tx, key, kind, &owners, reg, reject_new).await?;
         }
     }
     Ok(())
@@ -764,7 +711,6 @@ async fn property_users(
     path: &str,
     reg: &Registry,
     reject_new: bool,
-    next: i64,
 ) -> ItemResult<()> {
     for (kind, owner_kind) in [("item", OwnerKind::Item), ("edge", OwnerKind::Edge)] {
         let mut after = 0_i64;
@@ -795,22 +741,14 @@ async fn property_users(
             query.and_where(col(table, "local_id").is_in(keys));
             let owners = owner_rows(db!(tx.query_all(&query))?, kind)?;
             let mut indexes =
-                graph_index::Batch::with_policy(tx, key, next, indexed_properties(reg)).await?;
+                graph_index::Batch::with_policy(tx, key, indexed_properties(reg)).await?;
             for owner in &owners {
                 indexes
                     .project_values(owner.key, true, &owner.properties)
                     .await?;
             }
             indexes.flush().await?;
-            validate_page(
-                tx,
-                key,
-                kind,
-                &owners,
-                reg,
-                IssueMode::Reconcile { reject_new },
-            )
-            .await?;
+            validate_page(tx, key, kind, &owners, reg, reject_new).await?;
         }
     }
     Ok(())
@@ -918,15 +856,7 @@ async fn reference_users(
                     let mut query = owner_query(key, kind)?;
                     query.and_where(col(table, "local_id").is_in(keys));
                     let owners = owner_rows(db!(tx.query_all(&query))?, kind)?;
-                    validate_page(
-                        tx,
-                        key,
-                        kind,
-                        &owners,
-                        reg,
-                        IssueMode::Reconcile { reject_new },
-                    )
-                    .await?;
+                    validate_page(tx, key, kind, &owners, reg, reject_new).await?;
                 }
             }
         }
@@ -997,15 +927,7 @@ async fn endpoint_relation_users(
             values.push(Expr::value(last.try_get::<Vec<u8>>("", "owner_id")?));
             after = Some(Expr::tuple(values));
             let owners = owner_rows(rows, "edge")?;
-            validate_page(
-                tx,
-                key,
-                "edge",
-                &owners,
-                reg,
-                IssueMode::Reconcile { reject_new },
-            )
-            .await?;
+            validate_page(tx, key, "edge", &owners, reg, reject_new).await?;
         }
     }
     Ok(())
@@ -1049,15 +971,7 @@ async fn relation_users(
                 Expr::val(last.try_get::<Vec<u8>>("", "owner_id")?),
             ]));
             let owners = owner_rows(rows, "edge")?;
-            validate_page(
-                tx,
-                key,
-                "edge",
-                &owners,
-                reg,
-                IssueMode::Reconcile { reject_new },
-            )
-            .await?;
+            validate_page(tx, key, "edge", &owners, reg, reject_new).await?;
         }
     }
     Ok(())
@@ -1143,7 +1057,7 @@ pub(super) async fn reconcile_with_context<'a>(
                 kind,
                 page,
                 reg,
-                IssueMode::Reconcile { reject_new },
+                reject_new,
                 known_endpoints,
             )
             .await?;
@@ -1187,7 +1101,7 @@ pub(super) async fn reconcile_with_context<'a>(
             {
                 additive::project(tx, key, &name, reg, next).await?;
             } else {
-                property_users(tx, key, &name, reg, reject_new, next).await?;
+                property_users(tx, key, &name, reg, reject_new).await?;
             }
         } else {
             relation_users(tx, key, &name, None, reg, reject_new).await?;
@@ -1224,64 +1138,6 @@ pub(super) async fn reconcile_with_context<'a>(
                 reject_new,
             )
             .await?;
-        }
-    }
-    Ok(())
-}
-/// Populate values and revalidate every owner after an unretained full rebuild.
-/// The caller must have cleared Property/Time and issues in this transaction,
-/// and projected all canonical owners and definitions without value indexes.
-#[allow(dead_code)]
-pub(super) async fn rebuild_cleared(
-    tx: &DatabaseTransaction,
-    key: &ItemSpaceKey,
-    next: i64,
-    timing: &mut RebuildDetails,
-) -> ItemResult<()> {
-    let reg = timing
-        .start(RebuildDetail::RegistryLoad)
-        .finish(registry(tx, key).await)?;
-    if reg.types.is_empty() && reg.properties.is_empty() && reg.relations.is_empty() {
-        return Ok(());
-    }
-    // item_rebuild cleared issues in this transaction before reconstructing the
-    // canonical owners and definitions. Read each owner's validation fields once.
-    for kind in ["item", "edge"] {
-        let (table, field) = owner_table(kind)?;
-        let mut after = Vec::<u8>::new();
-        loop {
-            let mut query = owner_query(key, kind)?;
-            query
-                .and_where(col(table, field).gt(after.clone()))
-                .order_by(Alias::new(field), Order::Asc)
-                .limit(MAX_ITEM_PAGE as u64);
-            let mut page = timing.start(RebuildDetail::RegistryOwnerPage);
-            let rows = page.check(db!(tx.query_all(&query)))?;
-            let owners = page.finish(owner_rows(rows, kind))?;
-            let Some(last) = owners.last() else {
-                break;
-            };
-            after = physical_keys::uuid_bytes(&last.id)?;
-            let mut values = timing.start(RebuildDetail::RegistryValuesProject);
-            let mut indexes = values.check(
-                graph_index::Batch::with_policy(tx, key, next, indexed_properties(&reg)).await,
-            )?;
-            for owner in &owners {
-                // These value tables are still empty for this owner. Inserting
-                // directly needs neither a retained before-image nor deletion.
-                values.check(
-                    indexes
-                        .project_values(owner.key, false, &owner.properties)
-                        .await,
-                )?;
-            }
-            values.finish(Ok::<_, ItemError>(()))?;
-            timing
-                .start(RebuildDetail::RegistryFlush)
-                .finish(indexes.flush().await)?;
-            timing
-                .start(RebuildDetail::RegistryIssues)
-                .finish(validate_page(tx, key, kind, &owners, &reg, IssueMode::Cleared).await)?;
         }
     }
     Ok(())

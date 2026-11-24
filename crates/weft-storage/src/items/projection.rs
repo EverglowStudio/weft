@@ -8,14 +8,13 @@ use super::{
     crdt,
     entities::{edge, item, local_file, space},
     physical_keys::OwnerKey,
-    query_source::QueryTable,
     *,
 };
 use crate::repository::db;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait,
     QueryFilter, QuerySelect, Set,
-    sea_query::{Alias, Cond, Expr, ExprTrait, Func, OnConflict, Query},
+    sea_query::{Alias, Expr, ExprTrait, Func, OnConflict, Query},
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -122,7 +121,6 @@ static EDGE_INSERT_PG: InsertLadder<5> = InsertLadder::new(OWNER_LADDER, |rows| 
 /// Transaction-scoped projection state shared across all shard candidates in one apply.
 pub(super) struct ProjectionContext {
     space_id: Option<i64>,
-    has_retainers: bool,
     item_keys: HashMap<uuid::Uuid, i64>,
     local_item_alive: HashMap<uuid::Uuid, Option<bool>>,
     local_item_meta: HashMap<uuid::Uuid, Option<(String, String)>>,
@@ -137,11 +135,9 @@ pub(super) struct ProjectionContext {
 }
 
 impl ProjectionContext {
-    pub(super) async fn new(tx: &DatabaseTransaction, key: &ItemSpaceKey) -> ItemResult<Self> {
-        let has_retainers = retained_inputs::has_active_retainers(tx, key).await?;
-        Ok(Self {
+    pub(super) fn new() -> Self {
+        Self {
             space_id: None,
-            has_retainers,
             item_keys: HashMap::new(),
             local_item_alive: HashMap::new(),
             local_item_meta: HashMap::new(),
@@ -153,7 +149,7 @@ impl ProjectionContext {
             indexed_properties: None,
             next_item_local_id: None,
             next_edge_local_id: None,
-        })
+        }
     }
 
     fn invalidate_registry(&mut self) {
@@ -937,7 +933,7 @@ pub(super) async fn project_one(
 
 /// Project all dirty shard candidates in one apply transaction: Items first,
 /// then Entries, sharing batched OwnerRead, EndpointRead (<= 1 SELECT/batch),
-/// 500-row multi-value INSERTs, and active-retainer bypass.
+/// and 500-row multi-value INSERTs.
 pub(super) async fn project_candidates(
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,
@@ -1006,15 +1002,7 @@ async fn project_items_batch(
     let space_id = ctx.ensure_space(tx, key).await?;
     let indexed = ctx.indexed_properties(tx, key).await?;
     let dict_cache = std::mem::take(&mut ctx.dict_cache);
-    let mut indexes = super::graph_index::Batch::with_policy_retainers_cached(
-        tx,
-        key,
-        space_id,
-        next,
-        indexed,
-        ctx.has_retainers,
-        dict_cache,
-    );
+    let mut indexes = super::graph_index::Batch::with_dictionary(tx, space_id, indexed, dict_cache);
     let mut to_load = Vec::new();
     let mut seen_load = HashSet::new();
     for (candidate, dirty) in batch_candidates.iter() {
@@ -1080,7 +1068,6 @@ async fn project_items_batch(
                 old.as_ref(),
                 &mut candidate.changes,
                 next,
-                ctx.has_retainers,
             )
             .await?;
             if def_changed {
@@ -1099,16 +1086,6 @@ async fn project_items_batch(
                 as i64;
             row.projection_bytes += size - old.as_ref().map_or(0, |v| v.projected_bytes);
             if let Some(old_row) = old {
-                if ctx.has_retainers {
-                    retained_inputs::capture(
-                        tx,
-                        key,
-                        QueryTable::Item,
-                        Cond::all().add(item::Column::ItemId.eq(pk_bytes.to_vec())),
-                        next,
-                    )
-                    .await?;
-                }
                 let update = Query::update()
                     .table(Alias::new("weft_item"))
                     .values([
@@ -1216,15 +1193,7 @@ async fn project_entries_batch(
     let space_id = ctx.ensure_space(tx, key).await?;
     let indexed = ctx.indexed_properties(tx, key).await?;
     let dict_cache = std::mem::take(&mut ctx.dict_cache);
-    let mut indexes = super::graph_index::Batch::with_policy_retainers_cached(
-        tx,
-        key,
-        space_id,
-        next,
-        indexed,
-        ctx.has_retainers,
-        dict_cache,
-    );
+    let mut indexes = super::graph_index::Batch::with_dictionary(tx, space_id, indexed, dict_cache);
     let mut to_load = Vec::new();
     let mut seen_load = HashSet::new();
     let mut candidate_endpoints = Vec::new();
@@ -1343,16 +1312,6 @@ async fn project_entries_batch(
                 + 384) as i64;
             row.projection_bytes += size - old.as_ref().map_or(0, |v| v.projected_bytes);
             if let Some(old_row) = old {
-                if ctx.has_retainers {
-                    retained_inputs::capture(
-                        tx,
-                        key,
-                        QueryTable::Edge,
-                        Cond::all().add(edge::Column::EdgeId.eq(pk_bytes.to_vec())),
-                        next,
-                    )
-                    .await?;
-                }
                 let update = Query::update()
                     .table(Alias::new("weft_item_edge"))
                     .values([
@@ -1455,8 +1414,7 @@ pub(super) async fn project_for_rebuild(
     // Keep INSERT buffers local to this projection and flush its tail below.
     // Definitions can occur in any shard. Keep Types/Presence/Ref now, then
     // rebuild Property/Time against the final registry in rebuild_cleared.
-    let mut indexes =
-        super::graph_index::Batch::with_policy(tx, key, next, BTreeSet::new()).await?;
+    let mut indexes = super::graph_index::Batch::with_policy(tx, key, BTreeSet::new()).await?;
     match candidate.kind {
         ItemShardKind::Items => {
             for id in dirty.keys().copied() {
@@ -1502,7 +1460,6 @@ pub(super) async fn project_for_rebuild(
                     old.as_ref(),
                     &mut candidate.changes,
                     next,
-                    false,
                 )
                 .await?;
                 let properties = timed!(
@@ -1510,16 +1467,6 @@ pub(super) async fn project_for_rebuild(
                     crdt::properties_json(&value.properties, MAX_ITEM_SHARD_BYTES)
                 )?;
                 let file = value.summary.file.as_ref();
-                if old.is_some() {
-                    retained_inputs::capture(
-                        tx,
-                        key,
-                        QueryTable::Item,
-                        Cond::all().add(item::Column::ItemId.eq(pk.1.clone())),
-                        next,
-                    )
-                    .await?;
-                }
                 let size = (properties.len()
                     + types.len()
                     + value.summary.title.len()
@@ -1685,16 +1632,6 @@ pub(super) async fn project_for_rebuild(
                     + placement.position.len()
                     + 384) as i64;
                 row.projection_bytes += size - old.as_ref().map_or(0, |v| v.projected_bytes);
-                if old.is_some() {
-                    retained_inputs::capture(
-                        tx,
-                        key,
-                        QueryTable::Edge,
-                        Cond::all().add(edge::Column::EdgeId.eq(edge_id.clone())),
-                        next,
-                    )
-                    .await?;
-                }
                 let model = edge::ActiveModel {
                     space_id: Set(space_id),
                     edge_id: Set(edge_id.clone()),

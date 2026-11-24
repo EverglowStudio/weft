@@ -93,8 +93,8 @@ pub(super) fn matching(
 
     // Type is unique by (space, owner kind, owner key, type). Equal property
     // values are deduplicated by (owner, full path, kind, full value) during
-    // projection. These joins preserve one row per owner, including retained
-    // inputs. Dictionary IDs, hash candidates and full values use the canonical
+    // projection. These joins preserve one row per owner.
+    // Dictionary IDs, hash candidates and full values use the canonical
     // compilers; no dictionary allocation or shortened value defines identity.
     // Join the first Type/Eq witness; keep the rest scalar so the admitted
     // predicate budget cannot exceed SQLite's 64-table join limit.

@@ -112,7 +112,7 @@ pub enum ItemSourceChild {
 }
 
 /// Source properties can be batch-read using File.identity.source_id and this
-/// version (and the same ItemReadPoint for local retained consumers).
+/// version.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ItemSourceChildrenPage {
