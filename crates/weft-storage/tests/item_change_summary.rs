@@ -29,6 +29,26 @@ async fn local_and_synced_summaries_cover_owners_nested_properties_and_old_and_n
     let url = |name: &str| format!("sqlite://{}?mode=rwc", dir.path().join(name).display());
     let left = Store::open(&url("left")).await.unwrap();
     let right = Store::open(&url("right")).await.unwrap();
+    synced_summary_contract(left, right).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "requires a fresh isolated WEFT_TEST_DATABASE_URL PostgreSQL database"]
+async fn postgres_and_sqlite_project_the_same_checked_change_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = std::env::var("WEFT_TEST_DATABASE_URL").unwrap();
+    Store::migrate(&url).await.unwrap();
+    let left = Store::open_existing(&url).await.unwrap();
+    let replica = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("replica.db").display()
+    );
+    let right = Store::open(&replica).await.unwrap();
+    synced_summary_contract(left, right).await;
+}
+
+async fn synced_summary_contract(left: Store, right: Store) {
     let key = ItemSpaceKey {
         app_id: "change-summary".into(),
         workspace_id: "local-and-remote".into(),
@@ -164,6 +184,19 @@ async fn local_and_synced_summaries_cover_owners_nested_properties_and_old_and_n
                 .await
                 .unwrap()
         );
+        for (endpoint, is_child) in [(file, true), (other, false)] {
+            let found = store
+                .item_relations_checked(
+                    &key,
+                    &expected,
+                    std::slice::from_ref(endpoint),
+                    &["summary:file".into()],
+                    Some(ItemRelationDirection::Incoming),
+                )
+                .await
+                .unwrap();
+            assert_eq!(found, is_child);
+        }
         assert_eq!(
             store
                 .item_change_summary(&key, &expected, &expected)
