@@ -344,29 +344,13 @@ fn indexes() -> Vec<(&'static str, IndexCreateStatement)> {
             vec!["mount_id", "file_id"],
             true,
         ),
-        // Point lookup and UUID keyset traversal use the existing `weft-storage` projection;
-        // these are additional indexes, not a copy of its schema or CRDT data.
-        (
-            "weft_mount_graph_name",
-            "weft_item_edge",
-            vec![
-                "space_id",
-                "parent_key",
-                "relation_id",
-                "alive",
-                "name",
-                "edge_id",
-            ],
-            false,
-        ),
-        (
-            "weft_mount_graph_id",
-            "weft_item_edge",
-            vec!["space_id", "parent_key", "relation_id", "alive", "edge_id"],
-            false,
-        ),
     ]
     .into_iter()
+    .chain(
+        weft_storage::items::MOUNT_EDGE_INDEXES
+            .iter()
+            .map(|&(name, columns)| (name, "weft_item_edge", columns.to_vec(), false)),
+    )
     .map(|(name, table, columns, unique)| {
         let mut index = Index::create();
         index.name(name).table(Alias::new(table));

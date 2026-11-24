@@ -52,7 +52,7 @@ pub(crate) use cache::ItemCache;
 pub use date_types::*;
 pub use graph_types::*;
 pub use organization_types::*;
-pub use schema::{create_schema, validate_schema};
+pub use schema::{MOUNT_EDGE_INDEXES, create_schema, validate_schema};
 pub use selection_types::*;
 pub use source_path_types::*;
 pub use types::*;

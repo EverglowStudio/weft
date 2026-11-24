@@ -249,9 +249,8 @@ impl Fixture {
 async fn strict_schema_open_rejects_missing_old_partial_and_wrong_indexes() {
     tokio::time::timeout(WAIT, async {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&format!("sqlite:{}", dir.path().join("db").display()))
-            .await
-            .unwrap();
+        let url = format!("sqlite:{}", dir.path().join("db").display());
+        let store = Store::open(&url).await.unwrap();
         assert!(matches!(
             CatalogStore::open(&store).await,
             Err(CatalogError::Schema)
@@ -268,6 +267,14 @@ async fn strict_schema_open_rejects_missing_old_partial_and_wrong_indexes() {
             Err(CatalogError::Schema)
         ));
         assert!(matches!(
+            Store::open_existing(&url).await,
+            Err(weft_storage::StoreError::Schema)
+        ));
+        assert!(matches!(
+            Store::check_offline(store.connection()).await,
+            Err(weft_storage::StoreError::Schema)
+        ));
+        assert!(matches!(
             CatalogStore::initialize(&store).await,
             Err(CatalogError::Schema)
         ));
@@ -280,6 +287,14 @@ async fn strict_schema_open_rejects_missing_old_partial_and_wrong_indexes() {
         assert!(matches!(
             CatalogStore::open(&store).await,
             Err(CatalogError::Schema)
+        ));
+        assert!(matches!(
+            Store::open_existing(&url).await,
+            Err(weft_storage::StoreError::Schema)
+        ));
+        assert!(matches!(
+            Store::check_offline(store.connection()).await,
+            Err(weft_storage::StoreError::Schema)
         ));
         store
             .connection()
@@ -297,6 +312,13 @@ async fn strict_schema_open_rejects_missing_old_partial_and_wrong_indexes() {
             .to_owned();
         store.connection().execute(&correct).await.unwrap();
         CatalogStore::open(&store).await.unwrap();
+        Store::open_existing(&url)
+            .await
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+        Store::check_offline(store.connection()).await.unwrap();
         use sea_orm::{ColumnTrait, QueryFilter};
         entities::metadata::Entity::update_many()
             .col_expr(entities::metadata::Column::SchemaVersion, Expr::val(1))

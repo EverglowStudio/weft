@@ -76,6 +76,10 @@ async fn strict_typed_layout(url: &str) {
             "CREATE INDEX weft_item_hash_obligation ON weft_item(file_hash,space_id,item_id)",
         ),
         (
+            "CREATE INDEX weft_mount_graph_id ON weft_item_edge(space_id,parent_key,relation_id,alive,edge_id)",
+            "DROP INDEX weft_mount_graph_id",
+        ),
+        (
             "CREATE UNIQUE INDEX narrowed_int ON weft_item_eav_int(space_id,path_id)",
             "DROP INDEX narrowed_int",
         ),

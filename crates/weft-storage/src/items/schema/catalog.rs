@@ -146,6 +146,23 @@ fn layouts(backend: DbBackend) -> BTreeMap<String, TableLayout> {
 pub(super) async fn validate(conn: &impl ConnectionTrait) -> ItemResult<()> {
     let backend = conn.get_database_backend();
     let mut tables = layouts(backend);
+    if backend == DbBackend::Sqlite {
+        // CatalogStore provisions its own tables and both Edge indexes in one transaction.
+        let mount = Query::select()
+            .expr(Expr::Constant(1.into()))
+            .from("sqlite_schema")
+            .and_where(Expr::col("type").eq("table"))
+            .and_where(Expr::col("name").eq("weft_mount_metadata"))
+            .to_owned();
+        if db!(conn.query_one(&mount))?.is_some() {
+            let edges = tables
+                .get_mut(QueryTable::Edge.name())
+                .expect("declared Edge table");
+            for &(name, keys) in MOUNT_EDGE_INDEXES {
+                edges.index(name, keys, false);
+            }
+        }
+    }
     let columns = match backend {
         DbBackend::Sqlite => "SELECT t.name AS tbl, c.name, c.pk, lower(c.type) AS kind, c.[notnull] AS required, c.hidden=2 AND lower(c.type)='blob' AS virtual_blob
             FROM main.sqlite_schema t JOIN pragma_table_xinfo(t.name,'main') c

@@ -39,6 +39,25 @@ pub(super) const RELATION_CHILDREN_KEYS: &[&str] = &[
 ];
 pub(super) const HISTORY_VALIDITY_KEYS: [&str; 3] = ["input_epoch", "valid_from", "valid_to"];
 
+/// SQLite mount catalogs add these two non-unique indexes to the live Edge table.
+pub const MOUNT_EDGE_INDEXES: &[(&str, &[&str])] = &[
+    (
+        "weft_mount_graph_name",
+        &[
+            "space_id",
+            "parent_key",
+            "relation_id",
+            "alive",
+            "name",
+            "edge_id",
+        ],
+    ),
+    (
+        "weft_mount_graph_id",
+        &["space_id", "parent_key", "relation_id", "alive", "edge_id"],
+    ),
+];
+
 const ADJACENCY_INDEXES: [(&str, &[&str]); 3] = [
     ("weft_item_children", CHILDREN_KEYS),
     ("weft_item_parents", PARENTS_KEYS),
