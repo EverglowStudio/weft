@@ -57,6 +57,40 @@ pub(super) fn nullable(name: &str) -> bool {
     matches!(name, "file_hash" | "file_size" | "media_type" | "body_ref")
 }
 
+pub(in crate::items) const TABLES: &[(&str, &[&str], &[&str])] = &[
+    (
+        OWNERS,
+        &[
+            "app_id",
+            "workspace_id",
+            "retention_id",
+            "consumer_id",
+            "database_id",
+            "epoch",
+            "change_head",
+        ],
+        &["app_id", "workspace_id", "retention_id"],
+    ),
+    (
+        BUDGET,
+        &["app_id", "workspace_id", "history_rows", "history_bytes"],
+        &["app_id", "workspace_id"],
+    ),
+];
+
+pub(in crate::items) const INDEXES: &[(&str, &[&str], bool)] = &[
+    (
+        "weft_item_retainer_head",
+        &["app_id", "workspace_id", "epoch", "change_head"],
+        false,
+    ),
+    (
+        "weft_item_retainer_consumer",
+        &["app_id", "workspace_id", "consumer_id"],
+        true,
+    ),
+];
+
 pub(in crate::items) async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
     let collation = if tx.get_database_backend() == DbBackend::Postgres {
         "COLLATE \"C\""
@@ -99,26 +133,7 @@ pub(in crate::items) async fn create_schema(tx: &DatabaseTransaction) -> ItemRes
         }
         column
     };
-    for (table, columns, primary) in [
-        (
-            OWNERS,
-            &[
-                "app_id",
-                "workspace_id",
-                "retention_id",
-                "consumer_id",
-                "database_id",
-                "epoch",
-                "change_head",
-            ][..],
-            &["app_id", "workspace_id", "retention_id"][..],
-        ),
-        (
-            BUDGET,
-            &["app_id", "workspace_id", "history_rows", "history_bytes"][..],
-            &["app_id", "workspace_id"][..],
-        ),
-    ] {
+    for &(table, columns, primary) in TABLES {
         let mut create = Table::create();
         create.table(Alias::new(table));
         for column in columns {
@@ -131,18 +146,7 @@ pub(in crate::items) async fn create_schema(tx: &DatabaseTransaction) -> ItemRes
         create.primary_key(&mut pk);
         db!(tx.execute(&create))?;
     }
-    for (name, columns, unique) in [
-        (
-            "weft_item_retainer_head",
-            &["app_id", "workspace_id", "epoch", "change_head"][..],
-            false,
-        ),
-        (
-            "weft_item_retainer_consumer",
-            &["app_id", "workspace_id", "consumer_id"][..],
-            true,
-        ),
-    ] {
+    for &(name, columns, unique) in INDEXES {
         let mut index = Index::create();
         index.name(name).table(Alias::new(OWNERS));
         for column in columns {
@@ -206,117 +210,6 @@ pub(in crate::items) async fn create_schema(tx: &DatabaseTransaction) -> ItemRes
             .col(Alias::new("valid_from"))
             .to_owned();
         db!(tx.execute(&retirement))?;
-    }
-    Ok(())
-}
-
-pub(in crate::items) async fn validate_schema(conn: &impl ConnectionTrait) -> ItemResult<()> {
-    for table in QueryTable::ALL {
-        for (name, history) in [(table.name().to_owned(), false), (table.history(), true)] {
-            let mut select = Query::select();
-            // SQLite may interpret an unqualified unknown quoted column as a
-            // string literal. Qualify every column, including empty-table probes.
-            select
-                .from(Alias::new(&name))
-                .columns(
-                    table
-                        .columns()
-                        .iter()
-                        .map(|column| (Alias::new(&name), Alias::new(*column))),
-                )
-                .limit(0);
-            if history {
-                select.columns(
-                    ["input_epoch", "valid_to", "history_bytes"]
-                        .map(|column| (Alias::new(&name), Alias::new(column))),
-                );
-            }
-            db!(conn.query_all(&select)).map_err(|_| ItemError::Schema)?;
-            validate_column_layout(conn, table, &name).await?;
-        }
-    }
-    for (table, columns) in [
-        (
-            OWNERS,
-            &[
-                "app_id",
-                "workspace_id",
-                "retention_id",
-                "consumer_id",
-                "database_id",
-                "epoch",
-                "change_head",
-            ][..],
-        ),
-        (
-            BUDGET,
-            &["app_id", "workspace_id", "history_rows", "history_bytes"][..],
-        ),
-    ] {
-        let query = Query::select()
-            .from(Alias::new(table))
-            .columns(
-                columns
-                    .iter()
-                    .map(|column| (Alias::new(table), Alias::new(*column))),
-            )
-            .limit(0)
-            .to_owned();
-        db!(conn.query_all(&query)).map_err(|_| ItemError::Schema)?;
-    }
-    Ok(())
-}
-
-/// Check native key types in an empty store as well as a populated one. The
-/// live and retained copies of each queryable key have the same SQL domain.
-async fn validate_column_layout(
-    conn: &impl ConnectionTrait,
-    table: QueryTable,
-    name: &str,
-) -> ItemResult<()> {
-    use QueryTable::*;
-    let columns: &[&str] = match table {
-        Item => &["local_id", "shuffle_key"],
-        Edge => &["local_id", "parent_key", "child_key"],
-        Type | Presence => &["owner_kind", "owner_key"],
-        ValueRoute | Integer | Real | Time | Reference | String => table.columns(),
-        Definition => return Ok(()),
-    };
-    let backend = conn.get_database_backend();
-    let sql = match backend {
-        DbBackend::Sqlite => {
-            "SELECT name, lower(type) AS kind, [notnull] AS required FROM pragma_table_xinfo(?)"
-        }
-        DbBackend::Postgres => {
-            "SELECT column_name::text AS name, data_type::text AS kind, is_nullable='NO' AS required
-            FROM information_schema.columns WHERE table_schema=current_schema() AND table_name=$1"
-        }
-        _ => return Err(ItemError::Schema),
-    };
-    let statement = sea_orm::Statement::from_sql_and_values(backend, sql, [name.into()]);
-    let rows = db!(conn.query_all_raw(statement)).map_err(|_| ItemError::Schema)?;
-    let mut verified = 0;
-    for row in rows {
-        let column: std::string::String = row.try_get("", "name")?;
-        if !columns.contains(&column.as_str()) {
-            continue;
-        }
-        let expected = match (column.as_str(), backend) {
-            ("value_key" | "value_rest" | "target_id" | "hint", DbBackend::Postgres) => "bytea",
-            ("value_key" | "value_rest" | "target_id" | "hint", _) => "blob",
-            ("value_real", DbBackend::Postgres) => "double precision",
-            ("value_real", _) => "double",
-            (_, DbBackend::Postgres) => "bigint",
-            _ => "integer",
-        };
-        let actual: std::string::String = row.try_get("", "kind")?;
-        if actual != expected || !row.try_get::<bool>("", "required")? {
-            return Err(ItemError::Schema);
-        }
-        verified += 1;
-    }
-    if verified != columns.len() {
-        return Err(ItemError::Schema);
     }
     Ok(())
 }

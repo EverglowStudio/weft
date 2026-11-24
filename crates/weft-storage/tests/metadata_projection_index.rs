@@ -64,6 +64,30 @@ async fn strict_typed_layout(url: &str) {
     let conn = Database::connect(url).await.unwrap();
     for (break_layout, restore) in [
         (
+            "DROP INDEX weft_item_edge_natural",
+            "CREATE UNIQUE INDEX weft_item_edge_natural ON weft_item_edge(space_id,edge_id)",
+        ),
+        (
+            "DROP INDEX weft_item_title",
+            "CREATE INDEX weft_item_title ON weft_item(space_id,alive,title_sort,item_id)",
+        ),
+        (
+            "DROP INDEX weft_item_hash_obligation",
+            "CREATE INDEX weft_item_hash_obligation ON weft_item(file_hash,space_id,item_id)",
+        ),
+        (
+            "CREATE UNIQUE INDEX narrowed_int ON weft_item_eav_int(space_id,path_id)",
+            "DROP INDEX narrowed_int",
+        ),
+        (
+            "ALTER TABLE weft_item_eav_int_history ADD COLUMN extra_required BIGINT NOT NULL",
+            "ALTER TABLE weft_item_eav_int_history DROP COLUMN extra_required",
+        ),
+        (
+            "ALTER TABLE weft_item_shard ADD COLUMN extra_required BIGINT NOT NULL",
+            "ALTER TABLE weft_item_shard DROP COLUMN extra_required",
+        ),
+        (
             "ALTER TABLE weft_item RENAME COLUMN shuffle_key TO missing_shuffle",
             "ALTER TABLE weft_item RENAME COLUMN missing_shuffle TO shuffle_key",
         ),

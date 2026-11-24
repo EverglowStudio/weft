@@ -70,7 +70,7 @@ mod definition {
     pub enum Relation {}
     impl ActiveModelBehavior for ActiveModel {}
 }
-mod issue {
+pub(super) mod issue {
     use sea_orm::entity::prelude::*;
     #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
     #[sea_orm(table_name = "weft_item_schema_issue")]
@@ -130,11 +130,6 @@ pub(super) async fn create_rebuild_indexes(tx: &DatabaseTransaction) -> ItemResu
             .col(definition::Column::ItemId)
             .to_owned()
     ))?;
-    Ok(())
-}
-pub(super) async fn validate_schema(conn: &impl ConnectionTrait) -> ItemResult<()> {
-    db!(definition::Entity::find().limit(0).all(conn)).map_err(|_| ItemError::Schema)?;
-    db!(issue::Entity::find().limit(0).all(conn)).map_err(|_| ItemError::Schema)?;
     Ok(())
 }
 pub(super) async fn clear(

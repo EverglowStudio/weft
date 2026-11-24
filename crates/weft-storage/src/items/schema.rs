@@ -1,3 +1,5 @@
+mod catalog;
+
 use super::{ItemError, ItemResult, entities::*, query_source::QueryTable};
 use crate::repository::db;
 use sea_orm::{
@@ -41,6 +43,107 @@ const ADJACENCY_INDEXES: [(&str, &[&str]); 3] = [
     ("weft_item_children", CHILDREN_KEYS),
     ("weft_item_parents", PARENTS_KEYS),
     ("weft_item_relation_children", RELATION_CHILDREN_KEYS),
+];
+
+const STANDARD_INDEXES: &[(&str, &str, &[&str], bool)] = &[
+    (
+        "weft_item_sequence",
+        "weft_item_operation",
+        &["app_id", "workspace_id", "sequence"],
+        true,
+    ),
+    (
+        "weft_item_change",
+        "weft_item_operation",
+        &["app_id", "workspace_id", "change_sequence"],
+        true,
+    ),
+    (
+        "weft_item_command",
+        "weft_item_operation",
+        &["app_id", "workspace_id", "command_id"],
+        true,
+    ),
+    (
+        "weft_item_writer",
+        "weft_item_operation",
+        &["app_id", "workspace_id", "writer", "counter"],
+        true,
+    ),
+    (
+        "weft_item_pending",
+        "weft_item_operation",
+        &["app_id", "workspace_id", "applied", "batch_id"],
+        false,
+    ),
+    (
+        "weft_item_allocate",
+        "weft_item_shard",
+        &[
+            "app_id",
+            "workspace_id",
+            "kind",
+            "allocation_owner",
+            "allocation_bucket",
+            "records",
+            "doc_id",
+        ],
+        false,
+    ),
+    (
+        "weft_item_fragment_doc",
+        "weft_item_fragment_chunk",
+        &["app_id", "workspace_id", "doc_id", "batch_id", "offset"],
+        false,
+    ),
+    (
+        "weft_item_local_hash_obligation",
+        "weft_item_local_file",
+        &["hash", "app_id", "workspace_id", "item_id"],
+        false,
+    ),
+    (
+        "weft_item_selected",
+        "weft_item_local_file",
+        &["selected", "app_id", "workspace_id"],
+        false,
+    ),
+    (
+        "weft_item_body_batch",
+        "weft_item_body_update",
+        &["app_id", "workspace_id", "item_id", "batch_id"],
+        true,
+    ),
+    (
+        "weft_item_body_command",
+        "weft_item_body_update",
+        &["app_id", "workspace_id", "item_id", "command_id"],
+        true,
+    ),
+    (
+        "weft_item_body_tail",
+        "weft_item_body_update",
+        &[
+            "app_id",
+            "workspace_id",
+            "item_id",
+            "checkpointed",
+            "sequence",
+        ],
+        false,
+    ),
+    (
+        "weft_item_body_selected",
+        "weft_item_body_state",
+        &["app_id", "workspace_id", "selected", "item_id"],
+        false,
+    ),
+    (
+        "weft_item_body_changes",
+        "weft_item_body_state",
+        &["app_id", "workspace_id", "change_position"],
+        false,
+    ),
 ];
 
 const REBUILD_STANDARD_INDEXES: &[(&str, &str, &[&str], bool)] = &[
@@ -215,110 +318,7 @@ pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
             .to_owned();
         db!(tx.execute(&external))?;
     }
-    create_standard_indexes(
-        tx,
-        &[
-            (
-                "weft_item_sequence",
-                "weft_item_operation",
-                &["app_id", "workspace_id", "sequence"],
-                true,
-            ),
-            (
-                "weft_item_change",
-                "weft_item_operation",
-                &["app_id", "workspace_id", "change_sequence"],
-                true,
-            ),
-            (
-                "weft_item_command",
-                "weft_item_operation",
-                &["app_id", "workspace_id", "command_id"],
-                true,
-            ),
-            (
-                "weft_item_writer",
-                "weft_item_operation",
-                &["app_id", "workspace_id", "writer", "counter"],
-                true,
-            ),
-            (
-                "weft_item_pending",
-                "weft_item_operation",
-                &["app_id", "workspace_id", "applied", "batch_id"],
-                false,
-            ),
-            (
-                "weft_item_allocate",
-                "weft_item_shard",
-                &[
-                    "app_id",
-                    "workspace_id",
-                    "kind",
-                    "allocation_owner",
-                    "allocation_bucket",
-                    "records",
-                    "doc_id",
-                ],
-                false,
-            ),
-            (
-                "weft_item_fragment_doc",
-                "weft_item_fragment_chunk",
-                &["app_id", "workspace_id", "doc_id", "batch_id", "offset"],
-                false,
-            ),
-            (
-                "weft_item_local_hash_obligation",
-                "weft_item_local_file",
-                &["hash", "app_id", "workspace_id", "item_id"],
-                false,
-            ),
-            (
-                "weft_item_selected",
-                "weft_item_local_file",
-                &["selected", "app_id", "workspace_id"],
-                false,
-            ),
-            (
-                "weft_item_body_batch",
-                "weft_item_body_update",
-                &["app_id", "workspace_id", "item_id", "batch_id"],
-                true,
-            ),
-            (
-                "weft_item_body_command",
-                "weft_item_body_update",
-                &["app_id", "workspace_id", "item_id", "command_id"],
-                true,
-            ),
-            (
-                "weft_item_body_tail",
-                "weft_item_body_update",
-                &[
-                    "app_id",
-                    "workspace_id",
-                    "item_id",
-                    "checkpointed",
-                    "sequence",
-                ],
-                false,
-            ),
-            (
-                "weft_item_body_selected",
-                "weft_item_body_state",
-                &["app_id", "workspace_id", "selected", "item_id"],
-                false,
-            ),
-            (
-                "weft_item_body_changes",
-                "weft_item_body_state",
-                &["app_id", "workspace_id", "change_position"],
-                false,
-            ),
-        ],
-    )
-    .await?;
+    create_standard_indexes(tx, STANDARD_INDEXES).await?;
     create_rebuild_standard_indexes(tx).await?;
     super::graph_index::create_schema(tx).await?;
     super::graph_schema::create_schema(tx).await?;
@@ -335,7 +335,7 @@ pub(super) async fn drop_rebuild_indexes(tx: &DatabaseTransaction) -> ItemResult
     {
         db!(tx.execute(&Index::drop().if_exists().name(name).to_owned()))?;
     }
-    for name in super::graph_index::REBUILD_INDEX_NAMES {
+    for &(name, _, _) in super::graph_index::rebuild_indexes() {
         db!(tx.execute(&Index::drop().if_exists().name(name).to_owned()))?;
     }
     for name in super::graph_schema::REBUILD_INDEX_NAMES {
@@ -352,27 +352,8 @@ pub(super) async fn recreate_rebuild_indexes(tx: &DatabaseTransaction) -> ItemRe
 }
 
 pub async fn validate_schema(conn: &impl ConnectionTrait) -> ItemResult<()> {
-    super::physical_keys::validate_schema(conn).await?;
-    super::graph_index::validate_schema(conn).await?;
-    super::graph_schema::validate_schema(conn).await?;
-    // LIMIT 0 checks column existence without loading a checkpoint or body payload.
-    macro_rules! check { ($($entity:ident),+) => { $(
-        db!($entity::Entity::find().limit(0).all(conn)).map_err(|_| ItemError::Schema)?;
-    )+ }; }
-    check!(
-        space,
-        shard,
-        shard_checkpoint,
-        shard_tail,
-        operation,
-        chunk,
-        item,
-        edge,
-        local_file,
-        body_state,
-        body_update,
-        body_clock
-    );
+    validate_storage_format(conn).await?;
+    catalog::validate(conn).await?;
     if db!(space::Entity::find()
         .filter(space::Column::SchemaVersion.ne(SCHEMA_VERSION))
         .one(conn))?
@@ -387,8 +368,7 @@ pub async fn validate_schema(conn: &impl ConnectionTrait) -> ItemResult<()> {
     {
         return Err(ItemError::Schema);
     }
-    super::retained_inputs::validate_schema(conn).await?;
-    validate_adjacency_indexes(conn).await
+    Ok(())
 }
 
 fn index_catalog(
@@ -427,82 +407,7 @@ fn index_catalog(
     })
 }
 
-/// The adjacency key order is part of the on-disk contract, even in an empty store.
-async fn validate_adjacency_indexes(conn: &impl ConnectionTrait) -> ItemResult<()> {
-    for (table, history) in [("weft_item_edge", false), ("weft_item_edge_history", true)] {
-        let catalog = index_catalog(conn, table)?;
-        let mut expected = std::collections::BTreeMap::new();
-        for (ordinal, (name, columns)) in ADJACENCY_INDEXES.iter().enumerate() {
-            if history {
-                expected.insert(
-                    format!("{table}_query_{ordinal}"),
-                    [*columns, &HISTORY_VALIDITY_KEYS].concat(),
-                );
-            } else {
-                expected.insert((*name).to_owned(), columns.to_vec());
-            }
-        }
-        for row in db!(conn.query_all(&catalog))? {
-            let name: String = row.try_get("", "name")?;
-            let Some(keys) = expected.remove(&name) else {
-                continue;
-            };
-            if row.try_get::<bool>("", "unique_key")?
-                || !row.try_get::<bool>("", "ordinary")?
-                || !row.try_get::<String>("", "included")?.is_empty()
-            {
-                return Err(ItemError::Schema);
-            }
-            let columns: String = row.try_get("", "columns")?;
-            let actual = columns.split(',').map(|column| {
-                // pg_get_indexdef quotes identifiers such as "position"; SQLite returns raw names.
-                if conn.get_database_backend() == DbBackend::Postgres {
-                    column
-                        .strip_prefix('"')
-                        .and_then(|key| key.strip_suffix('"'))
-                        .unwrap_or(column)
-                } else {
-                    column
-                }
-            });
-            if !actual.eq(keys) {
-                return Err(ItemError::Schema);
-            }
-        }
-        if !expected.is_empty() {
-            return Err(ItemError::Schema);
-        }
-    }
-    validate_scalar_indexes(conn).await
-}
-
-/// PostgreSQL 18 indexes the generating expression, leaving each string's
-/// bytes stored only once. Compare the parsed expression to the virtual
-/// column's catalog definition and check every covering key in order.
-async fn validate_pg_leaf_index(conn: &impl ConnectionTrait, table: &str) -> ItemResult<()> {
-    let sql = "SELECT 1 FROM pg_index x JOIN pg_class i ON i.oid=x.indexrelid
-        JOIN pg_class t ON t.oid=x.indrelid JOIN pg_am am ON am.oid=i.relam
-        JOIN pg_attribute a ON a.attrelid=t.oid AND a.attname='leaf_key' AND a.attgenerated='v'
-        JOIN pg_attrdef d ON d.adrelid=t.oid AND d.adnum=a.attnum
-        WHERE t.relnamespace=current_schema()::regnamespace AND t.relname=$1 AND i.relname=$2
-        AND x.indisvalid AND x.indisready AND NOT x.indisunique AND x.indpred IS NULL
-        AND x.indnatts=5 AND x.indnkeyatts=5 AND am.amname='btree'
-        AND NOT EXISTS (SELECT 1 FROM unnest(x.indoption) opt WHERE opt<>0)
-        AND pg_get_expr(x.indexprs,t.oid)=pg_get_expr(d.adbin,t.oid)
-        AND pg_get_indexdef(i.oid,1,false)='space_id' AND pg_get_indexdef(i.oid,2,false)='path_id'
-        AND x.indkey[2]=0 AND pg_get_indexdef(i.oid,4,false)='owner_kind' AND pg_get_indexdef(i.oid,5,false)='owner_key'";
-    let query = sea_orm::Statement::from_sql_and_values(
-        DbBackend::Postgres,
-        sql,
-        [table.into(), format!("{table}_path_leaf").into()],
-    );
-    if db!(conn.query_one_raw(query))?.is_none() {
-        return Err(ItemError::Schema);
-    }
-    Ok(())
-}
-
-async fn validate_scalar_indexes(conn: &impl ConnectionTrait) -> ItemResult<()> {
+async fn validate_storage_format(conn: &impl ConnectionTrait) -> ItemResult<()> {
     let backend = conn.get_database_backend();
     let legacy = [
         "weft_item_property",
@@ -548,114 +453,6 @@ async fn validate_scalar_indexes(conn: &impl ConnectionTrait) -> ItemResult<()> 
             .to_owned();
         if db!(conn.query_all(&layouts))?.len() != names.len() {
             return Err(ItemError::Schema);
-        }
-    }
-    for table in [
-        QueryTable::ValueRoute,
-        QueryTable::Integer,
-        QueryTable::Real,
-        QueryTable::String,
-        QueryTable::Time,
-        QueryTable::Reference,
-        QueryTable::Item,
-    ] {
-        for history in [false, true] {
-            let name = if history {
-                table.history()
-            } else {
-                table.name().to_owned()
-            };
-            let mut indexes = std::collections::BTreeMap::new();
-            if history {
-                for (ordinal, &keys) in table.indexes().iter().enumerate() {
-                    indexes.insert(
-                        format!("{name}_query_{ordinal}"),
-                        [keys, &HISTORY_VALIDITY_KEYS].concat(),
-                    );
-                }
-            } else {
-                match table {
-                    QueryTable::ValueRoute => {}
-                    QueryTable::Item => {
-                        if backend == DbBackend::Postgres {
-                            indexes
-                                .insert("weft_item_endpoint".into(), vec!["space_id", "local_id"]);
-                        }
-                        indexes.insert("weft_item_natural".to_owned(), vec!["space_id", "item_id"]);
-                        indexes.insert(
-                            "weft_item_visible".to_owned(),
-                            index_keys(backend, "weft_item_visible", table.indexes()[1]).to_vec(),
-                        );
-                        indexes.insert(
-                            "weft_item_shuffle_owner".to_owned(),
-                            table.indexes()[4].to_vec(),
-                        );
-                    }
-                    QueryTable::Time => {
-                        indexes.insert(format!("{name}_order"), table.indexes()[0].to_vec());
-                    }
-                    QueryTable::Reference => {
-                        indexes.insert(format!("{name}_lookup"), table.indexes()[0].to_vec());
-                    }
-                    _ => {
-                        indexes.insert(format!("{name}_owner"), table.indexes()[0].to_vec());
-                        if let Some(keys) = table.indexes().get(1) {
-                            indexes.insert(format!("{name}_address"), keys.to_vec());
-                        }
-                    }
-                }
-            }
-            if table == QueryTable::String {
-                if backend == DbBackend::Postgres {
-                    validate_pg_leaf_index(conn, &name).await?;
-                } else {
-                    indexes.insert(format!("{name}_path_leaf"), super::eav::LEAF.to_vec());
-                }
-            }
-            let mut primary = if history {
-                Some([table.primary(), &["input_epoch", "valid_from"]].concat())
-            } else if table != QueryTable::Item {
-                Some(table.primary().to_vec())
-            } else {
-                None
-            };
-            for row in db!(conn.query_all(&index_catalog(conn, &name)?))? {
-                let index: String = row.try_get("", "name")?;
-                let is_primary: bool = row.try_get("", "primary_key")?;
-                let Some(expected) = (if is_primary {
-                    primary.take()
-                } else {
-                    indexes.remove(&index)
-                }) else {
-                    continue;
-                };
-                let columns: String = row.try_get("", "columns")?;
-                let unique = matches!(index.as_str(), "weft_item_natural" | "weft_item_endpoint");
-                let included = match (backend, index.as_str()) {
-                    (DbBackend::Postgres, "weft_item_natural") => "local_id,alive",
-                    (DbBackend::Postgres, "weft_item_endpoint") => "alive,item_id",
-                    _ => "",
-                };
-                if !row.try_get::<bool>("", "ordinary")?
-                    || row.try_get::<String>("", "included")? != included
-                    || row.try_get::<bool>("", "unique_key")? != (is_primary || unique)
-                    || !columns
-                        .split(',')
-                        .map(|c| {
-                            if backend == DbBackend::Postgres {
-                                c.trim_matches('"')
-                            } else {
-                                c
-                            }
-                        })
-                        .eq(expected)
-                {
-                    return Err(ItemError::Schema);
-                }
-            }
-            if primary.is_some() || !indexes.is_empty() {
-                return Err(ItemError::Schema);
-            }
         }
     }
     Ok(())

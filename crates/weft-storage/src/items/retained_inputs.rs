@@ -3,7 +3,7 @@
 mod history;
 mod schema;
 pub(super) use history::capture;
-pub(super) use schema::{create_schema, validate_schema};
+pub(super) use schema::{INDEXES, TABLES, create_schema};
 
 use super::{crdt, entities::space, persistence, query_source::QueryTable, *};
 use crate::{Store, entities::metadata, repository::db};

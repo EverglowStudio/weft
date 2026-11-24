@@ -140,9 +140,12 @@ fn filename_admission_and_driver_scope_are_bounded() {
 
 #[tokio::test]
 async fn filename_queries_use_literal_values_and_retained_native_indexes() {
-    let store = Store::open("sqlite::memory:").await.unwrap();
-    filename_contract(&store).await;
-    store.close().await.unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        directory.path().join("leaf.db").display()
+    );
+    verified_filename_contract(&url).await;
 }
 
 #[cfg(feature = "postgres")]
@@ -151,9 +154,13 @@ async fn filename_queries_use_literal_values_and_retained_native_indexes() {
 async fn postgres_filename_queries_use_literal_values_and_retained_native_indexes() {
     let url = std::env::var("WEFT_TEST_DATABASE_URL").expect("isolated PostgreSQL fixture");
     assert!(url.starts_with("postgres://") || url.starts_with("postgresql://"));
-    // Bootstrap the fixture through the real schema/index creation path.
-    Store::migrate(&url).await.unwrap();
-    let store = Store::open(&url).await.unwrap();
+    verified_filename_contract(&url).await;
+}
+
+async fn verified_filename_contract(url: &str) {
+    Store::migrate(url).await.unwrap();
+    let store = Store::open_existing(url).await.unwrap();
+    Store::check_offline(store.connection()).await.unwrap();
     filename_contract(&store).await;
     store.close().await.unwrap();
 }

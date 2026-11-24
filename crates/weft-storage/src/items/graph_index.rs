@@ -25,17 +25,42 @@ pub(super) const TYPE_COLUMNS: [&str; 5] = [
     "valid_from",
 ];
 pub(super) use eav::{EncodedPropertyRow, encode_indexed_values};
-pub(super) const REBUILD_INDEX_NAMES: [&str; 9] = [
-    "weft_item_type_lookup",
-    "weft_item_eav_int_owner",
-    "weft_item_eav_real_owner",
-    "weft_item_eav_str_owner",
-    auxiliary::REBUILD_INDEX_NAMES[0],
-    auxiliary::REBUILD_INDEX_NAMES[1],
-    auxiliary::REBUILD_INDEX_NAMES[2],
-    "weft_item_eav_int_address",
-    "weft_item_eav_real_address",
+type SearchIndex = (&'static str, QueryTable, usize);
+const OWNER_INDEXES: &[SearchIndex] = &[
+    ("weft_item_type_lookup", QueryTable::Type, 0),
+    ("weft_item_eav_int_owner", QueryTable::Integer, 0),
+    ("weft_item_eav_real_owner", QueryTable::Real, 0),
+    ("weft_item_eav_str_owner", QueryTable::String, 0),
 ];
+const AUX_INDEXES: &[SearchIndex] = &[
+    ("weft_item_presence_lookup", QueryTable::Presence, 0),
+    ("weft_item_eav_ref_lookup", QueryTable::Reference, 0),
+    ("weft_item_eav_date_order", QueryTable::Time, 0),
+];
+const ADDRESS_INDEXES: &[SearchIndex] = &[
+    ("weft_item_eav_int_address", QueryTable::Integer, 1),
+    ("weft_item_eav_real_address", QueryTable::Real, 1),
+];
+
+pub(super) fn rebuild_indexes() -> impl Iterator<Item = &'static SearchIndex> {
+    OWNER_INDEXES
+        .iter()
+        .chain(AUX_INDEXES)
+        .chain(ADDRESS_INDEXES)
+}
+
+async fn create_indexes(tx: &DatabaseTransaction, indexes: &[SearchIndex]) -> ItemResult<()> {
+    for &(name, table, ordinal) in indexes {
+        let mut index = Index::create();
+        index.name(name).table(Alias::new(table.name()));
+        for &key in table.indexes()[ordinal] {
+            index.col(Alias::new(key));
+        }
+        db!(tx.execute(&index))?;
+    }
+    Ok(())
+}
+
 // At most 10,240 parameters per statement, within SQLite and PostgreSQL limits.
 const INSERT_ROWS: usize = 1024;
 const SORT_BUFFER_ROWS: usize = INSERT_ROWS * 8;
@@ -104,32 +129,8 @@ pub(super) async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
 }
 
 async fn create_scalar_indexes(tx: &DatabaseTransaction) -> ItemResult<()> {
-    for (table, index) in [
-        QueryTable::Type,
-        QueryTable::Integer,
-        QueryTable::Real,
-        QueryTable::String,
-    ]
-    .into_iter()
-    .zip(REBUILD_INDEX_NAMES)
-    {
-        let mut statement = Index::create();
-        statement.name(index).table(Alias::new(table.name()));
-        for &column in table.indexes()[0] {
-            statement.col(Alias::new(column));
-        }
-        db!(tx.execute(&statement))?;
-    }
-    for table in [QueryTable::Integer, QueryTable::Real] {
-        let mut index = Index::create();
-        index
-            .name(format!("{}_address", table.name()))
-            .table(Alias::new(table.name()));
-        for &column in table.indexes()[1] {
-            index.col(Alias::new(column));
-        }
-        db!(tx.execute(&index))?;
-    }
+    create_indexes(tx, OWNER_INDEXES).await?;
+    create_indexes(tx, ADDRESS_INDEXES).await?;
     leaf_index(tx, QueryTable::String.name()).await
 }
 
@@ -156,10 +157,6 @@ pub(super) async fn leaf_index(tx: &DatabaseTransaction, table: &str) -> ItemRes
 pub(super) async fn create_rebuild_indexes(tx: &DatabaseTransaction) -> ItemResult<()> {
     auxiliary::create_rebuild_indexes(tx).await?;
     create_scalar_indexes(tx).await
-}
-
-pub(super) async fn validate_schema(conn: &impl ConnectionTrait) -> ItemResult<()> {
-    auxiliary::validate_schema(conn).await
 }
 
 pub(super) async fn clear(

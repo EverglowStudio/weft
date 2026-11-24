@@ -26,11 +26,6 @@ pub(in crate::items) const TIMES: [&str; 6] = [
     "time_key",
     "valid_from",
 ];
-pub(super) const REBUILD_INDEX_NAMES: [&str; 3] = [
-    "weft_item_presence_lookup",
-    "weft_item_eav_ref_lookup",
-    "weft_item_eav_date_order",
-];
 const TABLES: [(&str, &[&str]); 3] = [
     ("weft_item_presence", &PRESENCE),
     ("weft_item_eav_ref", &REFERENCES),
@@ -107,49 +102,7 @@ pub(super) async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
 }
 
 pub(super) async fn create_rebuild_indexes(tx: &DatabaseTransaction) -> ItemResult<()> {
-    for (name, table, columns) in [
-        (
-            "weft_item_presence_lookup",
-            "weft_item_presence",
-            &["space_id", "property_id", "owner_kind", "owner_key"][..],
-        ),
-        (
-            "weft_item_eav_ref_lookup",
-            "weft_item_eav_ref",
-            &[
-                "space_id",
-                "property_id",
-                "target_id",
-                "owner_kind",
-                "owner_key",
-            ][..],
-        ),
-        (
-            "weft_item_eav_date_order",
-            "weft_item_eav_date",
-            &["space_id", "owner_kind", "path_id", "time_key", "owner_key"][..],
-        ),
-    ] {
-        let mut index = Index::create();
-        index.name(name).table(Alias::new(table));
-        for column in columns {
-            index.col(Alias::new(*column));
-        }
-        db!(tx.execute(&index))?;
-    }
-    Ok(())
-}
-
-pub(super) async fn validate_schema(conn: &impl ConnectionTrait) -> ItemResult<()> {
-    for (table, columns) in TABLES {
-        let query = Query::select()
-            .columns(columns.iter().map(|name| Alias::new(*name)))
-            .from(Alias::new(table))
-            .limit(0)
-            .to_owned();
-        db!(conn.query_all(&query)).map_err(|_| ItemError::Schema)?;
-    }
-    Ok(())
+    create_indexes(tx, AUX_INDEXES).await
 }
 
 pub(super) async fn clear(

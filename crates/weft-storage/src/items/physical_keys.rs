@@ -440,13 +440,39 @@ pub(crate) async fn intern_path(
     )
 }
 
+pub(super) const TABLES: &[(&str, &[&str])] = &[
+    (SPACES, &["space_id", "app_id", "workspace_id"]),
+    (NAMES, &["name_id", "space_id", "name"]),
+    (
+        PATHS,
+        &["path_id", "space_id", "path_hash", "path", "root_name_id"],
+    ),
+];
+
+pub(super) const INDEXES: &[(&str, &str, [&str; 2], bool)] = &[
+    (
+        "weft_item_space_key_natural",
+        SPACES,
+        ["app_id", "workspace_id"],
+        true,
+    ),
+    ("weft_item_name_value", NAMES, ["space_id", "name"], true),
+    (
+        "weft_item_path_hash",
+        PATHS,
+        ["space_id", "path_hash"],
+        false,
+    ),
+];
+
 pub(super) async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
     let collation = if tx.get_database_backend() == DbBackend::Postgres {
         "COLLATE \"C\""
     } else {
         "COLLATE BINARY"
     };
-    for (table, id) in [(SPACES, "space_id"), (NAMES, "name_id"), (PATHS, "path_id")] {
+    for &(table, columns) in TABLES {
+        let id = columns[0];
         let mut create = Table::create();
         create.table(Alias::new(table)).col(
             ColumnDef::new(Alias::new(id))
@@ -504,21 +530,7 @@ pub(super) async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
         }
         db!(tx.execute(&create))?;
     }
-    for (name, table, columns, unique) in [
-        (
-            "weft_item_space_key_natural",
-            SPACES,
-            ["app_id", "workspace_id"],
-            true,
-        ),
-        ("weft_item_name_value", NAMES, ["space_id", "name"], true),
-        (
-            "weft_item_path_hash",
-            PATHS,
-            ["space_id", "path_hash"],
-            false,
-        ),
-    ] {
+    for &(name, table, columns, unique) in INDEXES {
         let mut index = Index::create();
         index.name(name).table(Alias::new(table));
         for column in columns {
@@ -528,25 +540,6 @@ pub(super) async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
             index.unique();
         }
         db!(tx.execute(&index))?;
-    }
-    Ok(())
-}
-
-pub(super) async fn validate_schema(conn: &impl ConnectionTrait) -> ItemResult<()> {
-    for (table, columns) in [
-        (SPACES, &["space_id", "app_id", "workspace_id"][..]),
-        (NAMES, &["name_id", "space_id", "name"][..]),
-        (
-            PATHS,
-            &["path_id", "space_id", "path_hash", "path", "root_name_id"][..],
-        ),
-    ] {
-        let query = Query::select()
-            .columns(columns.iter().map(|name| Alias::new(*name)))
-            .from(Alias::new(table))
-            .limit(0)
-            .to_owned();
-        db!(conn.query_all(&query)).map_err(|_| ItemError::Schema)?;
     }
     Ok(())
 }
