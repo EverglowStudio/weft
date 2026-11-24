@@ -133,8 +133,8 @@ async fn endpoint_searches(
     for (index, step) in request.selection.steps.iter().enumerate() {
         let alias = format!("assertion_e{index}");
         let endpoint = match step.direction {
-            ItemRelationDirection::Outgoing => "parent_id=?",
-            ItemRelationDirection::Incoming => "child_id=?",
+            ItemRelationDirection::Outgoing => "parent_key=?",
+            ItemRelationDirection::Incoming => "child_key=?",
         };
         // A relation-wide SEARCH is still the regression: the known endpoint
         // must participate in the index lookup, independently of index names.

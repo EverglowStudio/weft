@@ -4,6 +4,7 @@ use crate::{
     items::{
         ItemError, ItemResult,
         apply_timing::{Phase, timed},
+        bulk_insert::returned_local_ids,
         entities::local_file,
         graph_index::{self, EncodedPropertyRow},
         graph_schema::{EndpointLookup, EndpointView, Registry},
@@ -58,7 +59,7 @@ const ITEM_COLUMNS_PG: [&str; 16] = [
     "body_ref",
 ];
 
-const EDGE_COLUMNS_SQLITE: [&str; 15] = [
+const EDGE_COLUMNS_SQLITE: [&str; 17] = [
     "local_id",
     "space_id",
     "edge_id",
@@ -66,6 +67,8 @@ const EDGE_COLUMNS_SQLITE: [&str; 15] = [
     "created_by",
     "parent_id",
     "child_id",
+    "parent_key",
+    "child_key",
     "relation_id",
     "types",
     "position",
@@ -76,13 +79,15 @@ const EDGE_COLUMNS_SQLITE: [&str; 15] = [
     "properties",
 ];
 
-const EDGE_COLUMNS_PG: [&str; 14] = [
+const EDGE_COLUMNS_PG: [&str; 16] = [
     "space_id",
     "edge_id",
     "doc_id",
     "created_by",
     "parent_id",
     "child_id",
+    "parent_key",
+    "child_key",
     "relation_id",
     "types",
     "position",
@@ -107,6 +112,7 @@ const ISSUE_COLUMNS: [&str; 5] = ["space_id", "owner_kind", "owner_id", "schema_
 
 #[derive(Clone, Copy)]
 struct ItemInfo {
+    local_id: i64,
     alive: bool,
     types_idx: u32,
 }
@@ -122,6 +128,7 @@ impl ItemDirectory {
     pub(super) fn insert(
         &mut self,
         item_id: [u8; 16],
+        local_id: i64,
         alive: bool,
         types: Vec<String>,
     ) -> ItemResult<()> {
@@ -136,12 +143,22 @@ impl ItemDirectory {
             self.type_sets.push(types);
             idx
         };
-        self.items.insert(item_id, ItemInfo { alive, types_idx });
+        self.items.insert(
+            item_id,
+            ItemInfo {
+                local_id,
+                alive,
+                types_idx,
+            },
+        );
         Ok(())
     }
 
-    pub(super) fn contains(&self, id: &[u8; 16]) -> bool {
-        self.items.contains_key(id)
+    pub(super) fn local_id(&self, id: &[u8; 16]) -> ItemResult<i64> {
+        self.items
+            .get(id)
+            .map(|item| item.local_id)
+            .ok_or(ItemError::InvalidBatch)
     }
 
     pub(super) fn is_alive(&self, id: &[u8; 16]) -> bool {
@@ -360,7 +377,6 @@ impl BulkWriter {
         directory: &mut ItemDirectory,
         local_files: &mut HashMap<String, local_file::Model>,
     ) -> ItemResult<()> {
-        directory.insert(item.item_id, item.alive, item.types.clone())?;
         if let Some(ref file_hash) = item.file_hash
             && let Some(local) = local_files.remove(&item.public_id)
             && local.hash != *file_hash
@@ -373,12 +389,16 @@ impl BulkWriter {
         }
         self.pending_items.push(item);
         if self.pending_items.len() >= BULK_ROWS {
-            self.flush_items(tx).await?;
+            self.flush_items(tx, directory).await?;
         }
         Ok(())
     }
 
-    pub(super) async fn flush_items(&mut self, tx: &DatabaseTransaction) -> ItemResult<()> {
+    pub(super) async fn flush_items(
+        &mut self,
+        tx: &DatabaseTransaction,
+        directory: &mut ItemDirectory,
+    ) -> ItemResult<()> {
         if self.pending_items.is_empty() {
             return Ok(());
         }
@@ -444,23 +464,13 @@ impl BulkWriter {
                     ])
                     .map_err(|_| ItemError::Schema)?;
             }
-            insert.returning_col(Alias::new("local_id"));
+            insert.returning(Query::returning().columns(["item_id", "local_id"].map(Alias::new)));
             let rows = timed!(OwnerWrite, db!(tx.query_all(&insert)))?;
-            if rows.len() != batch.len() {
-                return Err(ItemError::Schema);
-            }
-            let mut ids = Vec::with_capacity(rows.len());
-            for row in rows {
-                let id: i64 = row.try_get("", "local_id")?;
-                if id <= 0 {
-                    return Err(ItemError::Schema);
-                }
-                ids.push(id);
-            }
-            ids
+            returned_local_ids(rows, "item_id", batch.iter().map(|item| item.item_id))?
         };
 
         for (item, local_id) in batch.into_iter().zip(local_ids) {
+            directory.insert(item.item_id, local_id, item.alive, item.types.clone())?;
             let owner = OwnerKey::Item(local_id);
             self.push_owner_types(tx, owner, &item.types).await?;
             self.push_owner_dependencies(tx, owner, &item.presence_names, &item.reference_targets)
@@ -540,6 +550,8 @@ impl BulkWriter {
                         edge.created_by.clone().into(),
                         edge.parent_id.to_vec().into(),
                         edge.child_id.to_vec().into(),
+                        edge.parent_key.into(),
+                        edge.child_key.into(),
                         relation_id.into(),
                         edge.types_json.clone().into(),
                         edge.position.clone().into(),
@@ -567,6 +579,8 @@ impl BulkWriter {
                         edge.created_by.clone().into(),
                         edge.parent_id.to_vec().into(),
                         edge.child_id.to_vec().into(),
+                        edge.parent_key.into(),
+                        edge.child_key.into(),
                         relation_id.into(),
                         edge.types_json.clone().into(),
                         edge.position.clone().into(),
@@ -578,20 +592,9 @@ impl BulkWriter {
                     ])
                     .map_err(|_| ItemError::Schema)?;
             }
-            insert.returning_col(Alias::new("local_id"));
+            insert.returning(Query::returning().columns(["edge_id", "local_id"].map(Alias::new)));
             let rows = timed!(OwnerWrite, db!(tx.query_all(&insert)))?;
-            if rows.len() != batch.len() {
-                return Err(ItemError::Schema);
-            }
-            let mut ids = Vec::with_capacity(rows.len());
-            for row in rows {
-                let id: i64 = row.try_get("", "local_id")?;
-                if id <= 0 {
-                    return Err(ItemError::Schema);
-                }
-                ids.push(id);
-            }
-            ids
+            returned_local_ids(rows, "edge_id", batch.iter().map(|edge| edge.edge_id))?
         };
 
         for (edge, local_id) in batch.into_iter().zip(local_ids) {
@@ -826,7 +829,6 @@ impl BulkWriter {
     }
 
     pub(super) async fn flush_all(&mut self, tx: &DatabaseTransaction) -> ItemResult<()> {
-        self.flush_items(tx).await?;
         self.flush_edges(tx).await?;
         self.flush_definitions(tx).await?;
         self.flush_types(tx).await?;

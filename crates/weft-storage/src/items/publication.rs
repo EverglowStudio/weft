@@ -8,7 +8,7 @@ use super::{
 use crate::repository::db;
 #[cfg(not(target_arch = "wasm32"))]
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter,
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect,
     sea_query::{Alias, Expr, Query},
 };
 
@@ -64,8 +64,14 @@ pub async fn publication_edge(
     };
     let parent_id = physical_keys::uuid_string(&row.parent_id)?;
     let child_id = physical_keys::uuid_string(&row.child_id)?;
-    let parent = publication_item(tx, key, &parent_id).await?;
-    let child = publication_item(tx, key, &child_id).await?;
+    let live_endpoints = db!(item::Entity::find()
+        .select_only()
+        .column(item::Column::LocalId)
+        .filter(item::Column::SpaceId.eq(space_id))
+        .filter(item::Column::LocalId.is_in([row.parent_key, row.child_key]))
+        .filter(item::Column::Alive.eq(true))
+        .into_tuple::<i64>()
+        .all(tx))?;
     let relation = db!(tx.query_one(Query::select().expr_as(
         physical_keys::name_value(Expr::val(row.relation_id)),
         Alias::new("relation")
@@ -87,8 +93,8 @@ pub async fn publication_edge(
             .to_string(),
         alive: row.alive,
         visible: row.alive
-            && parent.is_some_and(|p| p.summary.alive)
-            && child.is_some_and(|c| c.summary.alive),
+            && live_endpoints.contains(&row.parent_key)
+            && live_endpoints.contains(&row.child_key),
         properties,
     }))
 }

@@ -251,7 +251,7 @@ fn root_visible_at(input: &QuerySource, alias: &str, relation: &str) -> SimpleEx
         .expr(Expr::val(1))
         .from(input.table_as(QueryTable::Edge, "e"))
         .and_where(physical_keys::same_space("e", alias))
-        .and_where(eq_col("e", "child_id", alias, "item_id"))
+        .and_where(eq_col("e", "child_key", alias, "local_id"))
         .and_where(col("e", "alive").eq(true))
         .and_where(
             col("e", "relation_id").eq(physical_keys::name_expr(col(alias, "space_id"), relation)),
@@ -261,7 +261,7 @@ fn root_visible_at(input: &QuerySource, alias: &str, relation: &str) -> SimpleEx
             input.table_as(QueryTable::Item, "p"),
             Cond::all()
                 .add(physical_keys::same_space("p", "e"))
-                .add(eq_col("p", "item_id", "e", "parent_id")),
+                .add(eq_col("p", "local_id", "e", "parent_key")),
         )
         .and_where(col("p", "alive").eq(true))
         .to_owned();
@@ -329,10 +329,10 @@ pub(super) fn scope_query(
 ) -> ItemResult<SelectStatement> {
     let neighbor = match scope {
         ItemQueryScope::Children { parent, relation } => {
-            Some((parent, relation, "parent_id", "child_id"))
+            Some((parent, relation, "parent_key", "child_key"))
         }
         ItemQueryScope::Parents { child, relation } => {
-            Some((child, relation, "child_id", "parent_id"))
+            Some((child, relation, "child_key", "parent_key"))
         }
         _ => None,
     };
@@ -348,9 +348,12 @@ pub(super) fn scope_query(
                 input.table_as(QueryTable::Edge, "e"),
                 Cond::all()
                     .add(physical_keys::same_space("e", "i"))
-                    .add(eq_col("e", neighbor_column, "i", "item_id")),
+                    .add(eq_col("e", neighbor_column, "i", "local_id")),
             )
-            .and_where(col("e", anchor_column).eq(physical_keys::uuid_bytes(anchor)?))
+            .and_where(col("e", anchor_column).eq(physical_keys::item_key(
+                input.dictionary_space(key),
+                physical_keys::uuid_bytes(anchor)?,
+            )))
             .and_where(col("e", "relation_id").eq(physical_keys::name_expr(
                 input.space(key),
                 relation.as_str(),
@@ -361,11 +364,54 @@ pub(super) fn scope_query(
                 input.table_as(QueryTable::Item, "a"),
                 Cond::all()
                     .add(physical_keys::same_space("a", "e"))
-                    .add(eq_col("a", "item_id", "e", anchor_column)),
+                    .add(eq_col("a", "local_id", "e", anchor_column)),
             )
             .and_where(col("a", "alive").eq(true));
     } else if let ItemQueryScope::Roots { relation } = scope {
         query.and_where(root_visible_at(input, "i", relation));
+    }
+    Ok(query)
+}
+
+/// Resolve the public child once, then hydrate only parents reached by its
+/// integer adjacency. Distinct public IDs collapse parallel live edges.
+pub(super) fn parent_ids_query(
+    input: &QuerySource,
+    key: &ItemSpaceKey,
+    child: &str,
+    relation: Option<&str>,
+    after: Option<&str>,
+    limit: u32,
+) -> ItemResult<SelectStatement> {
+    let child_key = Query::select()
+        .expr(col("child", "local_id"))
+        .from(input.table_as(QueryTable::Item, "child"))
+        .cond_where(input.scope(key, "child"))
+        .and_where(col("child", "item_id").eq(physical_keys::uuid_bytes(child)?))
+        .and_where(col("child", "alive").eq(true))
+        .to_owned();
+    let mut query = Query::select();
+    query
+        .distinct()
+        .expr(col("parent", "item_id"))
+        .from(input.table_as(QueryTable::Edge, "e"))
+        .cond_where(input.scope(key, "e"))
+        .and_where(col("e", "child_key").eq(Expr::from(child_key)))
+        .and_where(col("e", "alive").eq(true))
+        .cross_join(input.table_as(QueryTable::Item, "parent"))
+        .and_where(physical_keys::same_space("parent", "e"))
+        .and_where(eq_col("parent", "local_id", "e", "parent_key"))
+        .and_where(col("parent", "alive").eq(true))
+        .order_by((Alias::new("parent"), Alias::new("item_id")), Order::Asc)
+        .limit(limit as u64);
+    if let Some(relation) = relation {
+        query.and_where(col("e", "relation_id").eq(physical_keys::name_expr(
+            input.dictionary_space(key),
+            crdt::identifier(relation)?,
+        )));
+    }
+    if let Some(after) = after {
+        query.and_where(col("parent", "item_id").gt(physical_keys::uuid_bytes(after)?));
     }
     Ok(query)
 }
@@ -725,6 +771,30 @@ impl Store {
     ) -> ItemResult<ItemList> {
         self.item_list_at(key, point, "children", parent, after, limit)
             .await
+    }
+
+    /// List distinct visible parents in public UUID order. Pass the last returned
+    /// UUID as the exclusive next-page boundary. An omitted relation spans all relations.
+    pub async fn item_parent_ids(
+        &self,
+        key: &ItemSpaceKey,
+        child: &str,
+        relation: Option<&str>,
+        after: Option<&str>,
+        limit: u32,
+    ) -> ItemResult<Vec<String>> {
+        validate_page(key, limit)?;
+        let tx = self.item_query_snapshot().await?;
+        let result = async {
+            let input = QuerySource::resolve(&tx, key, &ItemReadPoint::Current).await?;
+            let query = parent_ids_query(&input, key, child, relation, after, limit)?;
+            db!(tx.query_all(&query))?
+                .iter()
+                .map(|row| physical_keys::uuid_result(row, "", "item_id"))
+                .collect()
+        }
+        .await;
+        finish_read(tx, result).await
     }
 
     pub async fn item_parents(

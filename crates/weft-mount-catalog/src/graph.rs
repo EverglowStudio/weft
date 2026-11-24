@@ -29,7 +29,7 @@ fn scope(query: &mut SelectStatement, key: &ItemSpaceKey, table: &str) {
 fn join(from: &str, column: &str, to: &str) -> Cond {
     Cond::all()
         .add(col(from, "space_id").eq(col(to, "space_id")))
-        .add(col(from, column).eq(col(to, "item_id")))
+        .add(col(from, column).eq(col(to, "local_id")))
 }
 
 /// Content-less entities become filesystem directories only through this explicit role.
@@ -50,6 +50,12 @@ fn directory(table: &str) -> SimpleExpr {
 }
 
 pub(crate) fn edges(key: &ItemSpaceKey, parent: &str) -> CatalogResult<SelectStatement> {
+    let parent_key = Query::select()
+        .column(Alias::new("local_id"))
+        .from_as(Alias::new("weft_item"), Alias::new("anchor"))
+        .and_where(col("anchor", "space_id").eq(sql::item_space(key)))
+        .and_where(col("anchor", "item_id").eq(sql::uuid_bytes(parent)?))
+        .to_owned();
     let mut query = Query::select();
     query
         .from_as(Alias::new("weft_item_edge"), Alias::new("e"))
@@ -57,15 +63,15 @@ pub(crate) fn edges(key: &ItemSpaceKey, parent: &str) -> CatalogResult<SelectSta
             JoinType::InnerJoin,
             Alias::new("weft_item"),
             Alias::new("i"),
-            join("e", "child_id", "i"),
+            join("e", "child_key", "i"),
         )
         .join_as(
             JoinType::InnerJoin,
             Alias::new("weft_item"),
             Alias::new("p"),
-            join("e", "parent_id", "p"),
+            join("e", "parent_key", "p"),
         )
-        .and_where(col("e", "parent_id").eq(sql::uuid_bytes(parent)?))
+        .and_where(col("e", "parent_key").eq(Expr::from(parent_key)))
         .and_where(
             // Resolve once for this request's space so SQLite can constrain the
             // parent/relation index before visiting any candidate edges.

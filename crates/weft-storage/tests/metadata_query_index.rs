@@ -1210,8 +1210,8 @@ fn assert_sqlite_type_candidate(plan: &[String], case: &str) {
 
 fn assert_sqlite_adjacency(plan: &[String], direction: ItemRelationDirection, case: &str) -> usize {
     let (index, source) = match direction {
-        ItemRelationDirection::Outgoing => ("weft_item_children", "parent_id=?"),
-        ItemRelationDirection::Incoming => ("weft_item_parents", "child_id=?"),
+        ItemRelationDirection::Outgoing => ("weft_item_children", "parent_key=?"),
+        ItemRelationDirection::Incoming => ("weft_item_parents", "child_key=?"),
     };
     let edge = sqlite_plan_position(plan, "SEARCH", "re", case);
     let relation_first = plan[edge]
@@ -1229,7 +1229,7 @@ fn assert_sqlite_adjacency(plan: &[String], direction: ItemRelationDirection, ca
     }
     if relation_first {
         assert!(
-            plan[edge].contains("parent_id=?"),
+            plan[edge].contains("parent_key=?"),
             "{case}: relation-first index must bind its leading endpoint: {plan:#?}"
         );
     }
@@ -1254,12 +1254,10 @@ fn assert_small_descendants_plan(plan: &[String], backend: sea_orm::DbBackend, c
             let scope = sqlite_plan_position(plan, "SCAN", "small_descendants", case);
             let item = sqlite_plan_position(plan, "SEARCH", "i", case);
             assert!(scope < item, "{case}: scope must drive Item: {plan:#?}");
-            for bound in ["space_id=?", "item_id=?"] {
-                assert!(
-                    plan[item].contains(bound),
-                    "{case}: missing Item point bound {bound}: {plan:#?}"
-                );
-            }
+            assert!(
+                plan[item].contains("rowid=?"),
+                "{case}: missing local-key point lookup: {plan:#?}"
+            );
             assert!(
                 !plan.iter().any(|line| line.starts_with("SCAN i ")
                     || line == "SCAN i"
@@ -1278,12 +1276,10 @@ fn assert_small_descendants_plan(plan: &[String], backend: sea_orm::DbBackend, c
                 frontier < edge && edge < target,
                 "{case}: frontier -> adjacency -> target: {plan:#?}"
             );
-            for bound in ["space_id=?", "item_id=?"] {
-                assert!(
-                    step[target].contains(bound),
-                    "{case}: missing target point bound {bound}: {plan:#?}"
-                );
-            }
+            assert!(
+                step[target].contains("rowid=?"),
+                "{case}: missing local-key point lookup: {plan:#?}"
+            );
             assert!(
                 plan.iter()
                     .any(|line| line == "USE TEMP B-TREE FOR ORDER BY"),
@@ -1320,8 +1316,8 @@ fn assert_sqlite_reverse_candidate(
         return;
     }
     let (index, endpoint) = match direction {
-        ItemRelationDirection::Outgoing => ("weft_item_parents", "child_id=?"),
-        ItemRelationDirection::Incoming => ("weft_item_children", "parent_id=?"),
+        ItemRelationDirection::Outgoing => ("weft_item_parents", "child_key=?"),
+        ItemRelationDirection::Incoming => ("weft_item_children", "parent_key=?"),
     };
     let edge = sqlite_plan_position(plan, "SEARCH", "rc", case);
     let relation_first = plan[edge]
@@ -1333,7 +1329,7 @@ fn assert_sqlite_reverse_candidate(
     );
     if relation_first {
         assert!(
-            plan[edge].contains("parent_id=?"),
+            plan[edge].contains("parent_key=?"),
             "{case}: relation-first reverse index must bind its leading endpoint: {plan:#?}"
         );
     }
@@ -1350,12 +1346,10 @@ fn assert_sqlite_reverse_candidate(
         "{case}: reverse adjacency must precede target: {plan:#?}"
     );
     for row in [target, item] {
-        for bound in ["space_id=?", "item_id=?"] {
-            assert!(
-                plan[row].contains(bound),
-                "{case}: missing Item point bound {bound}: {plan:#?}"
-            );
-        }
+        assert!(
+            plan[row].contains("rowid=?") || plan[row].contains("space_id=? AND local_id=?"),
+            "{case}: missing local-key point lookup: {plan:#?}"
+        );
     }
     assert!(
         plan.iter().any(|line| line.starts_with("LIST SUBQUERY ")),

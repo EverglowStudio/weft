@@ -59,26 +59,34 @@ struct Fixture {
 }
 
 fn hydration_seeks(plan: &[String], retained: bool) {
-    // Bounded page/result CTEs may be scanned. Every underlying native arm
-    // must instead probe the page's UUIDs, never enumerate the retained space.
-    for (alias, identity) in [
-        ("hydration_edge", "edge_id=?"),
-        ("hydration_item", "item_id=?"),
-    ] {
-        let probes: Vec<_> = plan
-            .iter()
-            .filter(|line| line.starts_with(&format!("SEARCH {alias} ")))
-            .collect();
-        assert_eq!(probes.len(), if retained { 2 } else { 1 }, "{plan:#?}");
-        for probe in probes {
-            assert!(
-                probe.contains("space_id=?") && probe.contains(identity),
-                "unbounded hydration: {plan:#?}"
-            );
-        }
+    let edge_probes: Vec<_> = plan
+        .iter()
+        .filter(|line| line.starts_with("SEARCH hydration_edge "))
+        .collect();
+    assert_eq!(edge_probes.len(), if retained { 2 } else { 1 }, "{plan:#?}");
+    for probe in edge_probes {
+        assert!(probe.contains("space_id=? AND edge_id=?"), "{plan:#?}");
+    }
+    // Use the bounded page's local keys as the outer loop. At a retained head
+    // only the version check reads the corresponding Item before-image by UUID.
+    let start = plan
+        .iter()
+        .position(|line| line == "SCAN page_keys")
+        .unwrap();
+    let probes = &plan[start + 1..];
+    let current = if retained {
+        "retained_current"
+    } else {
+        "hydration_item"
+    };
+    assert!(
+        probes[0].starts_with(&format!("SEARCH {current} ")) && probes[0].contains("rowid=?"),
+        "{plan:#?}"
+    );
+    if retained {
         assert!(
-            !plan.iter().any(|line| line == &format!("SCAN {alias}")
-                || line.starts_with(&format!("SCAN {alias} "))),
+            probes[1].starts_with("SEARCH retained_history ")
+                && probes[1].contains("space_id=? AND item_id=?"),
             "{plan:#?}"
         );
     }

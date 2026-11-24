@@ -169,12 +169,17 @@ async fn visible(store: &Store, fixture: &Fixture) -> Vec<ItemEntry> {
     page.entries
 }
 
-fn normalized(mut rows: Vec<edge::Model>) -> Vec<edge::Model> {
+async fn normalized(store: &Store, key: &ItemSpaceKey) -> Vec<edge::Model> {
+    Store::check_offline(store.connection()).await.unwrap();
+    let mut rows = edge_rows(store, key).await;
     // Rebuild republishes all canonical rows at the unchanged current head.
-    // Their validity start and database-assigned key are not replicated facts.
+    // The integrity check above verifies both endpoint keys against their UUIDs.
+    // Rebuilding can reassign the local owner and endpoint keys.
     for row in &mut rows {
         row.valid_from = 0;
         row.local_id = 0;
+        row.parent_key = 0;
+        row.child_key = 0;
     }
     rows
 }
@@ -202,11 +207,11 @@ async fn live_contract(store: &Store, fixture: &Fixture) {
                 .unwrap();
         }
         let state = store.item_state(&fixture.key).await.unwrap();
-        let rows = normalized(edge_rows(store, &fixture.key).await);
+        let rows = normalized(store, &fixture.key).await;
         let query = visible(store, fixture).await;
         assert_eq!(query.len(), if restoring { 3 } else { 1 });
         assert_eq!(store.item_rebuild(&fixture.key).await.unwrap(), state);
-        assert_eq!(normalized(edge_rows(store, &fixture.key).await), rows);
+        assert_eq!(normalized(store, &fixture.key).await, rows);
         assert_eq!(visible(store, fixture).await, query);
     }
 }
@@ -246,6 +251,7 @@ async fn bounds_contract(store: &Store, fixture: &Fixture) {
             )
             .await
             .unwrap()
+            .is_some()
     );
     assert!(chunk.endpoints_loaded);
     assert_eq!(chunk.owners.len(), READ_ROWS);

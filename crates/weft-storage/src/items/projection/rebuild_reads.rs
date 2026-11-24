@@ -25,22 +25,6 @@ pub(super) struct EdgeOwner {
 #[path = "rebuild_reads_tests.rs"]
 mod tests;
 
-impl From<edge::Model> for EdgeOwner {
-    fn from(row: edge::Model) -> Self {
-        Self {
-            local_id: row.local_id,
-            edge_id: row.edge_id,
-            doc_id: row.doc_id,
-            created_by: row.created_by,
-            relation_id: row.relation_id,
-            child_id: row.child_id,
-            parent_id: row.parent_id,
-            alive: row.alive,
-            projected_bytes: row.projected_bytes,
-        }
-    }
-}
-
 #[cfg(test)]
 impl EdgeOwner {
     pub(super) fn from_model(row: &edge::Model) -> Self {
@@ -62,7 +46,7 @@ impl EdgeOwner {
 /// The caller holds the same space lock/transaction through each actual write.
 pub(super) struct RebuildReadChunk {
     owners: BTreeMap<Vec<u8>, Option<EdgeOwner>>,
-    endpoints: BTreeMap<uuid::Uuid, bool>,
+    endpoints: BTreeMap<uuid::Uuid, Option<i64>>,
     owners_loaded: bool,
     endpoints_loaded: bool,
 }
@@ -77,11 +61,11 @@ impl RebuildReadChunk {
             if let Ok(meta) = crdt::entity(root, id)
                 && let Ok(header) = crdt::edge_header(&meta)
             {
-                endpoints.insert(header.child, false);
+                endpoints.insert(header.child, None);
                 if let Ok(parent) = crdt::placement(&meta, header.initial_placement)
                     && let Ok(parent) = crdt::node_id(&parent.parent_id)
                 {
-                    endpoints.insert(parent, false);
+                    endpoints.insert(parent, None);
                 }
             }
         }
@@ -145,25 +129,25 @@ impl RebuildReadChunk {
         tx: &DatabaseTransaction,
         space_id: i64,
         id: &uuid::Uuid,
-    ) -> ItemResult<bool> {
+    ) -> ItemResult<Option<i64>> {
         if !self.endpoints_loaded {
             if !self.endpoints.is_empty() {
                 let rows = timed!(
                     EndpointRead,
                     db!(item::Entity::find()
                         .select_only()
-                        .column(item::Column::ItemId)
+                        .columns([item::Column::ItemId, item::Column::LocalId])
                         .filter(item::Column::SpaceId.eq(space_id))
                         .filter(
                             item::Column::ItemId
                                 .is_in(self.endpoints.keys().map(|id| id.as_bytes().to_vec()))
                         )
-                        .into_tuple::<Vec<u8>>()
+                        .into_tuple::<(Vec<u8>, i64)>()
                         .all(tx))
                 )?;
-                for bytes in rows {
+                for (bytes, local_id) in rows {
                     let id = uuid::Uuid::from_slice(&bytes).map_err(|_| ItemError::Schema)?;
-                    *self.endpoints.get_mut(&id).ok_or(ItemError::Schema)? = true;
+                    *self.endpoints.get_mut(&id).ok_or(ItemError::Schema)? = Some(local_id);
                 }
             }
             self.endpoints_loaded = true;

@@ -11,8 +11,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "space_id",
         "relation_id",
         "alive",
-        "parent_id",
-        "child_id",
+        "parent_key",
+        "child_key",
         "edge_id",
     ];
     let mut create = Index::create();

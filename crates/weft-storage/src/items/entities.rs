@@ -196,6 +196,8 @@ pub(super) mod edge {
         pub created_by: String,
         pub parent_id: Vec<u8>,
         pub child_id: Vec<u8>,
+        pub parent_key: i64,
+        pub child_key: i64,
         pub relation_id: i64,
         #[sea_orm(column_type = "Text")]
         pub types: String,

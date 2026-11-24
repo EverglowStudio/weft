@@ -33,14 +33,14 @@ fn visible_edges(key: &ItemSpaceKey) -> SelectStatement {
     q.from_as(Alias::new("weft_item_edge"), Alias::new("e"))
         .cond_where(physical_keys::scope(key, "e"))
         .and_where(col("e", "alive").eq(true));
-    for (alias, endpoint) in [("p", "parent_id"), ("c", "child_id")] {
+    for (alias, endpoint) in [("p", "parent_key"), ("c", "child_key")] {
         q.join_as(
             JoinType::InnerJoin,
             Alias::new("weft_item"),
             Alias::new(alias),
             Cond::all()
                 .add(physical_keys::same_space(alias, "e"))
-                .add(col(alias, "item_id").eq(col("e", endpoint))),
+                .add(col(alias, "local_id").eq(col("e", endpoint))),
         )
         .and_where(col(alias, "alive").eq(true));
     }
@@ -61,7 +61,10 @@ fn visible(
         q.and_where(col("e", "edge_id").ne(physical_keys::uuid_bytes(exclude)?));
     }
     if let Some(parent) = parent {
-        q.and_where(col("e", "parent_id").eq(physical_keys::uuid_bytes(parent)?));
+        q.and_where(col("e", "parent_key").eq(physical_keys::item_key(
+            physical_keys::space_expr(key),
+            physical_keys::uuid_bytes(parent)?,
+        )));
     }
     Ok(q)
 }
@@ -212,7 +215,10 @@ pub(super) async fn append_positions(
     let mut tail = visible_edges(key);
     tail.clear_selects()
         .column((Alias::new("e"), Alias::new("position")))
-        .and_where(col("e", "parent_id").eq(col("views", "column1")))
+        .and_where(col("e", "parent_key").eq(physical_keys::item_key(
+            physical_keys::space_expr(key),
+            col("views", "column1"),
+        )))
         .and_where(col("e", "relation_id").eq(physical_keys::name_expr(
             physical_keys::space_expr(key),
             col("views", "column2"),

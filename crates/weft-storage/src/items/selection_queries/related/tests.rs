@@ -214,7 +214,7 @@ async fn incoming_creator_first_related_seeks_child_edges_before_target_uuid() {
         .position(|line| {
             line.starts_with("SEARCH related_e0 ")
                 && line.contains("weft_item_parents")
-                && ["space_id=?", "child_id=?", "relation_id=?"]
+                && ["space_id=?", "child_key=?", "relation_id=?"]
                     .iter()
                     .all(|term| line.contains(term))
         })
@@ -223,10 +223,8 @@ async fn incoming_creator_first_related_seeks_child_edges_before_target_uuid() {
     assert!(
         details[edge_pos + 1..]
             .iter()
-            .any(|line| line.starts_with("SEARCH related_t0 ")
-                && line.contains("space_id=?")
-                && line.contains("item_id=?")),
-        "expected a target UUID point lookup after the incoming edge: {details:#?}"
+            .any(|line| line.starts_with("SEARCH related_t0 ") && line.contains("rowid=?")),
+        "expected a target local-key point lookup after the incoming edge: {details:#?}"
     );
     store.close().await.unwrap();
 }
@@ -266,7 +264,7 @@ async fn retained_first_related_seeks_both_edge_arms_by_child() {
                 .iter()
                 .any(|line| line.starts_with("SEARCH related_e0 ")
                     && line.split_whitespace().any(|word| word == index)
-                    && line.contains("child_id=?")),
+                    && line.contains("child_key=?")),
             "missing child-bound {index} search: {details:#?}"
         );
     }

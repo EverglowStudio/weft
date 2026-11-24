@@ -13,7 +13,7 @@ fn namespace_edge(
 ) -> Cond {
     input
         .scope(key, "namespace_e0")
-        .add(col("namespace_e0", "child_id").eq(namespace))
+        .add(col("namespace_e0", "child_key").eq(namespace))
         .add(
             col("namespace_e0", "relation_id").eq(physical_keys::name_expr(
                 input.space(key),
@@ -33,21 +33,22 @@ fn file_hash_sources(
     file_predicate: &ItemPredicate,
     ordered: bool,
 ) -> ItemResult<SelectStatement> {
-    let files = graph_queries::eligible_item_select(
+    let mut files = graph_queries::eligible_item_select(
         input,
         key,
         &validate::predicate_query(file_predicate),
     )?;
+    files.clear_selects().expr(col("i", "local_id"));
     let mut owners = Query::select();
     owners
-        .column((Alias::new("filename_source_edge"), Alias::new("parent_id")))
+        .column((Alias::new("filename_source_edge"), Alias::new("parent_key")))
         .from_subquery(files, Alias::new("filename_files"));
     plan::join(
         &mut owners,
         input.table_as(QueryTable::Edge, "filename_file_edge"),
         input
             .scope(key, "filename_file_edge")
-            .add(col("filename_file_edge", "child_id").eq(col("filename_files", "item_id")))
+            .add(col("filename_file_edge", "child_key").eq(col("filename_files", "local_id")))
             .add(
                 col("filename_file_edge", "relation_id").eq(physical_keys::name_expr(
                     input.space(key),
@@ -62,7 +63,8 @@ fn file_hash_sources(
         &mut owners,
         key,
         "filename_path",
-        col("filename_file_edge", "parent_id"),
+        "local_id",
+        col("filename_file_edge", "parent_key"),
         ordered,
     );
     plan::join(
@@ -70,7 +72,7 @@ fn file_hash_sources(
         input.table_as(QueryTable::Edge, "filename_source_edge"),
         input
             .scope(key, "filename_source_edge")
-            .add(col("filename_source_edge", "child_id").eq(col("filename_path", "item_id")))
+            .add(col("filename_source_edge", "child_key").eq(col("filename_path", "local_id")))
             .add(
                 col("filename_source_edge", "relation_id").eq(physical_keys::name_expr(
                     input.space(key),
@@ -128,7 +130,7 @@ pub(super) fn sources(
             &mut query,
             input.table_as(QueryTable::Edge, "namespace_e0"),
             namespace_edge(input, key, request, namespace)
-                .add(col("namespace_e0", "parent_id").eq(col(&source, "item_id"))),
+                .add(col("namespace_e0", "parent_key").eq(col(&source, "local_id"))),
             ordered,
         );
     } else if let Some(ItemSourceChildIdentity::Files {
@@ -142,7 +144,7 @@ pub(super) fn sources(
             &validate::predicate_query(source_predicate),
         )?;
         if graph_queries::predicates::has_file_hash(file_predicate) {
-            eligible.and_where(col("i", "item_id").in_subquery(file_hash_sources(
+            eligible.and_where(col("i", "local_id").in_subquery(file_hash_sources(
                 input,
                 key,
                 request,
@@ -156,6 +158,7 @@ pub(super) fn sources(
             &mut query,
             key,
             &source,
+            "item_id",
             col("source_matches", "item_id"),
             ordered,
         );
@@ -165,7 +168,7 @@ pub(super) fn sources(
             &mut query,
             input.table_as(QueryTable::Edge, "namespace_e0"),
             namespace_edge(input, key, request, namespace)
-                .add(col("namespace_e0", "parent_id").eq(col(&source, "item_id"))),
+                .add(col("namespace_e0", "parent_key").eq(col(&source, "local_id"))),
             ordered,
         );
     } else if let Some(ItemSourceChildIdentity::File { identity }) = &request.identity {
@@ -178,7 +181,7 @@ pub(super) fn sources(
             &mut query,
             input.table_as(QueryTable::Edge, "namespace_e0"),
             namespace_edge(input, key, request, namespace)
-                .add(col("namespace_e0", "parent_id").eq(col(&source, "item_id"))),
+                .add(col("namespace_e0", "parent_key").eq(col(&source, "local_id"))),
             ordered,
         );
     } else {
@@ -190,7 +193,8 @@ pub(super) fn sources(
             &mut query,
             key,
             &source,
-            col("namespace_e0", "parent_id"),
+            "local_id",
+            col("namespace_e0", "parent_key"),
             ordered,
         );
     }
@@ -217,7 +221,7 @@ pub(super) fn sources(
         .expr(Expr::val(1_i32))
         .from(input.table_as(QueryTable::Item, "namespace_t0"))
         .cond_where(input.scope(key, "namespace_t0"))
-        .and_where(col("namespace_t0", "item_id").eq(namespace_id.clone()))
+        .and_where(col("namespace_t0", "local_id").eq(col("namespace_e0", "child_key")))
         .and_where(col("namespace_t0", "alive").eq(true))
         .to_owned();
     query.and_where(Expr::exists(namespace_item));
@@ -302,6 +306,7 @@ pub(super) fn qualified_sources(
     let source = source(request);
     Ok(Query::select()
         .expr_as(col(&source, "item_id"), Alias::new("item_id"))
+        .expr_as(col(&source, "local_id"), Alias::new("local_id"))
         .from(input.table_as(QueryTable::Item, &source))
         .cond_where(input.scope(key, &source))
         .and_where(col(&source, "alive").eq(true))
@@ -460,29 +465,38 @@ pub(super) fn namespace_ids(
     input: &QuerySource,
     key: &ItemSpaceKey,
     request: &ItemSourceChildrenRequest,
+    relation: Option<i64>,
 ) -> ItemResult<SelectStatement> {
-    let mut query = Query::select();
-    query
-        .distinct()
+    // Deduplicate only the matching relation. Keeping DISTINCT outside this
+    // materialized range prevents SQLite from walking the reverse index in child
+    // order over every unrelated relation to avoid a temporary DISTINCT B-tree.
+    let mut matches = Query::select();
+    matches
         .expr_as(
-            col("namespace_endpoint", "child_id"),
-            Alias::new("namespace_id"),
+            col("namespace_endpoint", "child_key"),
+            Alias::new("namespace_key"),
         )
-        .from(input.table_as(QueryTable::Edge, "namespace_endpoint"))
         .cond_where(input.scope(key, "namespace_endpoint"))
-        .and_where(
-            col("namespace_endpoint", "relation_id").eq(physical_keys::name_expr(
-                input.space(key),
-                &request.namespace_relation,
-            )),
-        )
+        .and_where(col("namespace_endpoint", "relation_id").eq(Expr::Constant(relation.into())))
         .and_where(col("namespace_endpoint", "alive").eq(true));
     if let Some(ItemSourceChildIdentity::Namespace { namespace_id }) = &request.identity {
-        query.and_where(
-            col("namespace_endpoint", "child_id").eq(physical_keys::uuid_bytes(namespace_id)?),
+        matches.and_where(
+            col("namespace_endpoint", "child_key").eq(physical_keys::item_key(
+                input.space(key),
+                physical_keys::uuid_bytes(namespace_id)?,
+            )),
         );
     }
-    Ok(query)
+    let matches = input.indexed_select(QueryTable::Edge, "namespace_endpoint", matches);
+    let relation = plan::cte("namespace_matches", matches)
+        .materialized(true)
+        .to_owned();
+    Ok(Query::select()
+        .distinct()
+        .column(Alias::new("namespace_key"))
+        .from(Alias::new("namespace_matches"))
+        .with_cte(WithClause::new().cte(relation).to_owned())
+        .to_owned())
 }
 
 pub(super) fn namespaces(
@@ -497,7 +511,7 @@ pub(super) fn namespaces(
         key,
         plan,
         request,
-        col("namespace_item", "item_id"),
+        col("namespace_item", "local_id"),
         backend,
     )?;
     // Only Source UUID is reduced. Paths/Files establish existence and cannot
@@ -514,11 +528,12 @@ pub(super) fn namespaces(
         &mut query,
         key,
         "namespace_item",
-        col("n", "namespace_id"),
+        "local_id",
+        col("n", "namespace_key"),
         backend == DbBackend::Sqlite,
     );
     query
-        .expr_as(col("n", "namespace_id"), Alias::new("namespace_id"))
+        .expr_as(col("namespace_item", "item_id"), Alias::new("namespace_id"))
         .expr_as(Expr::val(0_i32), Alias::new("child_kind"))
         .expr_as(
             bytes::text(col("namespace_item", "title"), backend)?,

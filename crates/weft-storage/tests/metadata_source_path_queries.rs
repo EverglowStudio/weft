@@ -54,13 +54,13 @@ async fn sqlite_source_candidates_probe_hash_or_namespace_before_unit_selection(
             &namespace,
             "namespace_e0",
             "weft_item_parents",
-            &["space_id=?", "child_id=?", "relation_id=?", "alive=?"][..],
+            &["space_id=?", "child_key=?", "relation_id=?", "alive=?"][..],
         ),
         (
             &prefix,
             "namespace_e0",
             "weft_item_parents",
-            &["space_id=?", "child_id=?", "relation_id=?", "alive=?"][..],
+            &["space_id=?", "child_key=?", "relation_id=?", "alive=?"][..],
         ),
     ] {
         let plan = store

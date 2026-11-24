@@ -65,6 +65,8 @@ pub(super) struct DecodedEdge {
     pub created_by: String,
     pub parent_id: [u8; 16],
     pub child_id: [u8; 16],
+    pub parent_key: i64,
+    pub child_key: i64,
     pub relation: String,
     pub types: Vec<String>,
     pub types_json: String,
@@ -526,9 +528,8 @@ fn decode_one_shard(
                 let parent_uuid = crdt::node_id(&placement.parent_id)?;
                 let parent_bytes = *parent_uuid.as_bytes();
                 let child_bytes = *header.child.as_bytes();
-                if !directory.contains(&parent_bytes) || !directory.contains(&child_bytes) {
-                    return Err(ItemError::InvalidBatch);
-                }
+                let parent_key = directory.local_id(&parent_bytes)?;
+                let child_key = directory.local_id(&child_bytes)?;
                 let types = crdt::canonical_types(&raw_types)?;
                 let types_json =
                     serde_json::to_string(&raw_types).map_err(|_| ItemError::Schema)?;
@@ -563,6 +564,8 @@ fn decode_one_shard(
                     created_by,
                     parent_id: parent_bytes,
                     child_id: child_bytes,
+                    parent_key,
+                    child_key,
                     relation,
                     types,
                     types_json,

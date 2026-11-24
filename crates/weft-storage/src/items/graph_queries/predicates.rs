@@ -224,9 +224,10 @@ pub(super) fn item(
                         .expr(Expr::Constant(1.into()))
                         // Fix both raw endpoints for the adjacency index while
                         // retaining evidence's coalesce fence and live Item join.
-                        .and_where(
-                            col(&alias, target_column).eq(col(&requested_alias, "target_id")),
-                        )
+                        .and_where(col(&alias, target_column).eq(physical_keys::item_key(
+                            col(&alias, "space_id"),
+                            col(&requested_alias, "target_id"),
+                        )))
                         .cond_where(edge(input, &filter.edge_predicate, key, &alias)?);
                     let missing = Query::select()
                         .expr(Expr::Constant(1.into()))
@@ -541,18 +542,16 @@ mod relation_all_tests {
                 assert_eq!(sql.matches("UNION ALL").count(), 1, "{sql}");
                 assert_eq!(sql.matches(" AS \"re\"").count(), 1, "{sql}");
                 assert!(
-                    sql.contains(&format!("\"re\".\"{source}\" = \"i\".\"item_id\"")),
+                    sql.contains(&format!("\"re\".\"{source}\" = \"i\".\"local_id\"")),
+                    "{sql}"
+                );
+                assert!(
+                    sql.contains(&format!("\"re\".\"{target}\" = (SELECT \"local_id\"")),
                     "{sql}"
                 );
                 assert!(
                     sql.contains(&format!(
-                        "\"re\".\"{target}\" = \"requested_targets0\".\"target_id\""
-                    )),
-                    "{sql}"
-                );
-                assert!(
-                    sql.contains(&format!(
-                        "\"rt\".\"item_id\" = COALESCE(\"re\".\"{target}\", \"re\".\"{target}\")"
+                        "\"rt\".\"local_id\" = COALESCE(\"re\".\"{target}\", \"re\".\"{target}\")"
                     )),
                     "{sql}"
                 );

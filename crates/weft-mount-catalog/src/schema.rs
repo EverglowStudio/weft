@@ -351,7 +351,7 @@ fn indexes() -> Vec<(&'static str, IndexCreateStatement)> {
             "weft_item_edge",
             vec![
                 "space_id",
-                "parent_id",
+                "parent_key",
                 "relation_id",
                 "alive",
                 "name",
@@ -362,7 +362,7 @@ fn indexes() -> Vec<(&'static str, IndexCreateStatement)> {
         (
             "weft_mount_graph_id",
             "weft_item_edge",
-            vec!["space_id", "parent_id", "relation_id", "alive", "edge_id"],
+            vec!["space_id", "parent_key", "relation_id", "alive", "edge_id"],
             false,
         ),
     ]

@@ -393,7 +393,7 @@ pub(in crate::items) fn join_item(
     alias: &str,
     id: Expr,
 ) {
-    join_item_ordered(input, query, key, alias, id, false);
+    join_item_ordered(input, query, key, alias, "item_id", id, false);
 }
 
 pub(in crate::items) fn join(
@@ -415,6 +415,7 @@ pub(in crate::items) fn join_item_ordered(
     query: &mut SelectStatement,
     key: &ItemSpaceKey,
     alias: &str,
+    column: &str,
     id: Expr,
     ordered: bool,
 ) {
@@ -423,7 +424,7 @@ pub(in crate::items) fn join_item_ordered(
         input.table_as(QueryTable::Item, alias),
         Cond::all()
             .add(input.scope(key, alias))
-            .add(col(alias, "item_id").eq(id))
+            .add(col(alias, column).eq(id))
             .add(col(alias, "alive").eq(true)),
         ordered,
     );
@@ -455,15 +456,15 @@ pub(in crate::items) fn follow_ordered(
         let edge = format!("{prefix}_e{index}");
         let target = format!("{prefix}_t{index}");
         let (from, to) = match step.direction {
-            ItemRelationDirection::Outgoing => ("parent_id", "child_id"),
-            ItemRelationDirection::Incoming => ("child_id", "parent_id"),
+            ItemRelationDirection::Outgoing => ("parent_key", "child_key"),
+            ItemRelationDirection::Incoming => ("child_key", "parent_key"),
         };
         join(
             query,
             input.table_as(QueryTable::Edge, &edge),
             Cond::all()
                 .add(input.scope(key, &edge))
-                .add(col(&edge, from).eq(col(&previous, "item_id")))
+                .add(col(&edge, from).eq(col(&previous, "local_id")))
                 .add(
                     col(&edge, "relation_id")
                         .eq(physical_keys::name_expr(input.space(key), &step.relation)),
@@ -471,7 +472,15 @@ pub(in crate::items) fn follow_ordered(
                 .add(col(&edge, "alive").eq(true)),
             ordered,
         );
-        join_item_ordered(input, query, key, &target, col(&edge, to), ordered);
+        join_item_ordered(
+            input,
+            query,
+            key,
+            &target,
+            "local_id",
+            col(&edge, to),
+            ordered,
+        );
         query
             .cond_where(graph_queries::date_edge_predicate(
                 input,

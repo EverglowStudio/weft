@@ -560,9 +560,7 @@ impl Selection {
             }
         ) && !input.uses_history()
         {
-            return Ok(Some(
-                self.no_raw_dates(col("u", "unit_id"), col("u", "unit_key"))?,
-            ));
+            return Ok(Some(self.no_raw_dates(col("u", "unit_key"))?));
         }
         let unit = Query::select()
             .expr_as(col("u", "unit_id"), Alias::new("unit_id"))
@@ -593,7 +591,7 @@ impl Selection {
     /// Unknown means no native date on any admitted owner. Priority, family
     /// preference and reduction cannot turn a nonempty raw relation into an
     /// empty one. Walk each distinct selector just once for all of its paths.
-    pub(super) fn no_raw_dates(&self, unit_id: Expr, unit_key: Expr) -> ItemResult<Expr> {
+    pub(super) fn no_raw_dates(&self, unit_key: Expr) -> ItemResult<Expr> {
         let mut sources: Vec<(&DateSourceSelector, Vec<Expr>)> = Vec::new();
         for field in &self.value.fields {
             let i = sources
@@ -626,7 +624,7 @@ impl Selection {
                     // Isolate the correlated unit; the established ordered path
                     // traversal checks every live edge/target and both predicates.
                     let start = Query::select()
-                        .expr_as(unit_id.clone(), Alias::new("item_id"))
+                        .expr_as(unit_key.clone(), Alias::new("local_id"))
                         .to_owned();
                     any.from_subquery(start, Alias::new("unknown_unit"));
                     let (target, edge) = follow_from_units(
@@ -787,13 +785,14 @@ fn join_item(
     select: &mut SelectStatement,
     key: &ItemSpaceKey,
     alias: &str,
+    column: &str,
     id: Expr,
 ) {
     select.join(
         JoinType::InnerJoin,
         input.table_as(QueryTable::Item, alias),
         Cond::all()
-            .add(col(alias, "item_id").eq(id))
+            .add(col(alias, column).eq(id))
             .add(input.scope(key, alias))
             .add(col(alias, "alive").eq(true)),
     );
@@ -825,11 +824,11 @@ fn follow_from_units(
         let edge = format!("{prefix}_e{index}");
         let target = format!("{prefix}_t{index}");
         let (from, to) = match step.direction {
-            ItemRelationDirection::Outgoing => ("parent_id", "child_id"),
-            ItemRelationDirection::Incoming => ("child_id", "parent_id"),
+            ItemRelationDirection::Outgoing => ("parent_key", "child_key"),
+            ItemRelationDirection::Incoming => ("child_key", "parent_key"),
         };
         let matching = Cond::all()
-            .add(col(&edge, from).eq(col(&previous, "item_id")))
+            .add(col(&edge, from).eq(col(&previous, "local_id")))
             .add(input.scope(key, &edge))
             .add(
                 col(&edge, "relation_id")
@@ -843,7 +842,7 @@ fn follow_from_units(
                 .cross_join(input.table_as(QueryTable::Item, &target))
                 .cond_where(
                     Cond::all()
-                        .add(col(&target, "item_id").eq(col(&edge, to)))
+                        .add(col(&target, "local_id").eq(col(&edge, to)))
                         .add(input.scope(key, &target))
                         .add(col(&target, "alive").eq(true)),
                 );
@@ -853,7 +852,7 @@ fn follow_from_units(
                 input.table_as(QueryTable::Edge, &edge),
                 matching,
             );
-            join_item(input, select, key, &target, col(&edge, to));
+            join_item(input, select, key, &target, "local_id", col(&edge, to));
         }
         select
             .cond_where(graph_queries::date_edge_predicate(
@@ -892,7 +891,14 @@ fn unit_relations(
     // Eligible IDs are already unique live Items in this query's snapshot.
     if !matches!(&value.unit, DateUnitSelector::Identity) {
         units.distinct();
-        join_item(input, &mut units, key, "date_start", col("de", "item_id"));
+        join_item(
+            input,
+            &mut units,
+            key,
+            "date_start",
+            "item_id",
+            col("de", "item_id"),
+        );
     }
     let unit = match &value.unit {
         DateUnitSelector::Identity => "de".to_string(),
@@ -911,7 +917,14 @@ fn unit_relations(
                         .eq(physical_keys::name_expr(input.space(key), &path[0])),
                 ),
             );
-            join_item(input, &mut units, key, "unit_ref", col("ur", "target_id"));
+            join_item(
+                input,
+                &mut units,
+                key,
+                "unit_ref",
+                "item_id",
+                col("ur", "target_id"),
+            );
             units.cond_where(graph_queries::date_item_predicate(
                 input,
                 target_predicate,

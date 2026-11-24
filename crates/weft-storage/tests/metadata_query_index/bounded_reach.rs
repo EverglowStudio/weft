@@ -84,7 +84,7 @@ fn assert_reverse_walk(plan: &[String], direction: ItemRelationDirection) {
     let edge = assert_sqlite_adjacency(step, reverse, "reverse reachability");
     let target = sqlite_plan_position(step, "SEARCH", "rn", "reverse reachability");
     assert!(frontier < edge && edge < target, "{plan:#?}");
-    assert!(step[target].contains("item_id=?"), "{plan:#?}");
+    assert!(step[target].contains("rowid=?"), "{plan:#?}");
 }
 
 async fn seed(

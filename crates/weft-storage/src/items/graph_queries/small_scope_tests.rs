@@ -1120,7 +1120,7 @@ async fn shuffle_relation_pages(
             range_driver
         );
         if matches!(query.scope, ItemQueryScope::Reachable { .. }) {
-            assert!(sql.contains("\"re\".\"parent_id\" = \"r\".\"id\""));
+            assert!(sql.contains("\"re\".\"parent_key\" = \"r\".\"id\""));
             assert!(!sql.contains("\"rn\".\"item_id\" = \"i\".\"item_id\""));
         }
         tx.commit().await.unwrap();

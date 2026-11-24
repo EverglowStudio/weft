@@ -658,20 +658,27 @@ async fn one_target_users(
         {
             continue;
         }
-        let mut after = Vec::<u8>::new();
+        let mut after = 0_i64;
         loop {
             // A target's visibility changes the count for its source's other
             // edges too. Page only those sources through the target index.
             let sources = db!(edge::Entity::find()
                 .select_only()
-                .column(edge::Column::ParentId)
+                .column(edge::Column::ParentKey)
                 .distinct()
                 .filter(
                     edge::Column::SpaceId
                         .into_expr()
                         .eq(physical_keys::space_expr(key))
                 )
-                .filter(edge::Column::ChildId.eq(physical_keys::uuid_bytes(target)?))
+                .filter(
+                    edge::Column::ChildKey
+                        .into_expr()
+                        .eq(physical_keys::item_key(
+                            physical_keys::space_expr(key),
+                            physical_keys::uuid_bytes(target)?
+                        ))
+                )
                 .filter(
                     edge::Column::RelationId
                         .into_expr()
@@ -681,25 +688,16 @@ async fn one_target_users(
                         ))
                 )
                 .filter(edge::Column::Alive.eq(true))
-                .filter(edge::Column::ParentId.gt(after.clone()))
-                .order_by_asc(edge::Column::ParentId)
+                .filter(edge::Column::ParentKey.gt(after))
+                .order_by_asc(edge::Column::ParentKey)
                 .limit(MAX_ITEM_PAGE as u64)
-                .into_tuple::<Vec<u8>>()
+                .into_tuple::<i64>()
                 .all(tx))?;
             if sources.is_empty() {
                 break;
             }
             for source in sources {
-                relation_users(
-                    tx,
-                    key,
-                    Some(relation),
-                    Some(&physical_keys::uuid_string(&source)?),
-                    None,
-                    reg,
-                    reject_new,
-                )
-                .await?;
+                relation_users(tx, key, relation, Some(Expr::val(source)), reg, reject_new).await?;
                 after = source;
             }
         }
@@ -934,23 +932,27 @@ async fn reference_users(
 async fn endpoint_relation_users(
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,
-    relation: Option<&str>,
-    source: Option<&str>,
     endpoint: &str,
     reg: &Registry,
     reject_new: bool,
 ) -> ItemResult<()> {
-    let endpoint = physical_keys::uuid_bytes(endpoint)?;
+    let endpoint = physical_keys::item_key(
+        physical_keys::space_expr(key),
+        physical_keys::uuid_bytes(endpoint)?,
+    );
     // Follow each endpoint index's full order, including tombstones. Ordering
     // only by edge_id makes sparse endpoints scan the whole space's edges.
     for (endpoint_column, order) in [
         (
-            "parent_id",
+            "parent_key",
             &["relation_id", "alive", "position", "edge_id"][..],
         ),
-        ("child_id", &["relation_id", "alive", "edge_id"][..]),
+        (
+            "child_key",
+            &["alive", "relation_id", "parent_key", "edge_id"][..],
+        ),
     ] {
-        let outgoing = endpoint_column == "parent_id";
+        let outgoing = endpoint_column == "parent_key";
         let mut after: Option<Expr> = None;
         loop {
             let mut query = owner_query(key, "edge")?;
@@ -962,20 +964,8 @@ async fn endpoint_relation_users(
                 query.column(Alias::new("position"));
             } else {
                 // Self-loops were already validated in the outgoing pass.
-                query.and_where(col("weft_item_edge", "parent_id").ne(endpoint.clone()));
-            }
-            if let Some(relation) = relation {
-                query.and_where(
-                    col("weft_item_edge", "relation_id").eq(physical_keys::name_expr(
-                        physical_keys::space_expr(key),
-                        relation,
-                    )),
-                );
-            }
-            if let Some(source) = source {
-                query.and_where(
-                    col("weft_item_edge", "parent_id").eq(physical_keys::uuid_bytes(source)?),
-                );
+                query.column(Alias::new("parent_key"));
+                query.and_where(col("weft_item_edge", "parent_key").ne(endpoint.clone()));
             }
             if let Some(after) = after.take() {
                 query.and_where(
@@ -992,13 +982,21 @@ async fn endpoint_relation_users(
             let Some(last) = rows.last() else {
                 break;
             };
-            let mut values = vec![
-                Expr::value(last.try_get::<i64>("", "relation_id")?),
-                Expr::value(last.try_get::<bool>("", "alive")?),
-            ];
-            if outgoing {
-                values.push(Expr::value(last.try_get::<Vec<u8>>("", "position")?));
-            }
+            let relation = Expr::value(last.try_get::<i64>("", "relation_id")?);
+            let alive = Expr::value(last.try_get::<bool>("", "alive")?);
+            let mut values = if outgoing {
+                vec![
+                    relation,
+                    alive,
+                    Expr::value(last.try_get::<Vec<u8>>("", "position")?),
+                ]
+            } else {
+                vec![
+                    alive,
+                    relation,
+                    Expr::value(last.try_get::<i64>("", "parent_key")?),
+                ]
+            };
             values.push(Expr::value(last.try_get::<Vec<u8>>("", "owner_id")?));
             after = Some(Expr::tuple(values));
             let owners = owner_rows(rows, "edge")?;
@@ -1018,49 +1016,52 @@ async fn endpoint_relation_users(
 async fn relation_users(
     tx: &DatabaseTransaction,
     key: &ItemSpaceKey,
-    relation: Option<&str>,
-    source: Option<&str>,
-    endpoint: Option<&str>,
+    relation: &str,
+    source: Option<Expr>,
     reg: &Registry,
     reject_new: bool,
 ) -> ItemResult<()> {
-    if let Some(endpoint) = endpoint {
-        return endpoint_relation_users(tx, key, relation, source, endpoint, reg, reject_new).await;
-    }
-    let mut after = Vec::<u8>::new();
-    loop {
-        let mut query = owner_query(key, "edge")?;
-        query
-            .and_where(col("weft_item_edge", "edge_id").gt(after.clone()))
-            .order_by(Alias::new("edge_id"), Order::Asc)
-            .limit(MAX_ITEM_PAGE as u64);
-        if let Some(relation) = relation {
-            query.and_where(
-                col("weft_item_edge", "relation_id").eq(physical_keys::name_expr(
-                    physical_keys::space_expr(key),
-                    relation,
-                )),
-            );
+    let table = "weft_item_edge";
+    let relation = physical_keys::name_expr(physical_keys::space_expr(key), relation);
+    // Page both visibility ranges in the relation index's order. Schema changes
+    // revalidate tombstones too, including parallel edges and self-links.
+    for alive in [false, true] {
+        let mut after: Option<Expr> = None;
+        loop {
+            let mut query = owner_query(key, "edge")?;
+            query
+                .columns(["parent_key", "child_key"].map(Alias::new))
+                .and_where(col(table, "relation_id").eq(relation.clone()))
+                .and_where(col(table, "alive").eq(alive))
+                .limit(MAX_ITEM_PAGE as u64);
+            if let Some(source) = &source {
+                query.and_where(col(table, "parent_key").eq(source.clone()));
+            }
+            let order = ["parent_key", "child_key", "edge_id"];
+            if let Some(after) = after.take() {
+                query.and_where(Expr::tuple(order.map(|name| col(table, name))).gt(after));
+            }
+            for name in order {
+                query.order_by((Alias::new(table), Alias::new(name)), Order::Asc);
+            }
+            let rows = db!(tx.query_all(&query))?;
+            let Some(last) = rows.last() else { break };
+            after = Some(Expr::tuple([
+                Expr::val(last.try_get::<i64>("", "parent_key")?),
+                Expr::val(last.try_get::<i64>("", "child_key")?),
+                Expr::val(last.try_get::<Vec<u8>>("", "owner_id")?),
+            ]));
+            let owners = owner_rows(rows, "edge")?;
+            validate_page(
+                tx,
+                key,
+                "edge",
+                &owners,
+                reg,
+                IssueMode::Reconcile { reject_new },
+            )
+            .await?;
         }
-        if let Some(source) = source {
-            query.and_where(
-                col("weft_item_edge", "parent_id").eq(physical_keys::uuid_bytes(source)?),
-            );
-        }
-        let owners = owner_rows(db!(tx.query_all(&query))?, "edge")?;
-        let Some(last) = owners.last() else {
-            break;
-        };
-        after = physical_keys::uuid_bytes(&last.id)?;
-        validate_page(
-            tx,
-            key,
-            "edge",
-            &owners,
-            reg,
-            IssueMode::Reconcile { reject_new },
-        )
-        .await?;
     }
     Ok(())
 }
@@ -1192,7 +1193,7 @@ pub(super) async fn reconcile_with_context<'a>(
                 property_users(tx, key, &name, reg, reject_new, next).await?;
             }
         } else {
-            relation_users(tx, key, Some(&name), None, None, reg, reject_new).await?;
+            relation_users(tx, key, &name, None, reg, reject_new).await?;
         }
     }
     reference_users(
@@ -1207,7 +1208,7 @@ pub(super) async fn reconcile_with_context<'a>(
     .await?;
     if !reg.relations.is_empty() {
         for id in all.relation_endpoints {
-            relation_users(tx, key, None, None, Some(&id), reg, reject_new).await?;
+            endpoint_relation_users(tx, key, &id, reg, reject_new).await?;
             one_target_users(tx, key, &id, reg, reject_new).await?;
         }
     }
@@ -1217,9 +1218,11 @@ pub(super) async fn reconcile_with_context<'a>(
             relation_users(
                 tx,
                 key,
-                Some(&relation),
-                Some(&source),
-                None,
+                &relation,
+                Some(physical_keys::item_key(
+                    physical_keys::space_expr(key),
+                    physical_keys::uuid_bytes(&source)?,
+                )),
                 reg,
                 reject_new,
             )

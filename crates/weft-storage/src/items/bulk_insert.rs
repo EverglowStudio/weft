@@ -1,6 +1,6 @@
 //! Cached SeaQuery-built INSERT templates for bounded bulk projection writes.
 use super::{
-    ItemResult,
+    ItemError, ItemResult,
     apply_timing::{Phase, Timer},
 };
 use crate::repository::db;
@@ -10,7 +10,7 @@ use sea_orm::{
         Alias, Expr, InsertStatement, OnConflict, PostgresQueryBuilder, Query, SqliteQueryBuilder,
     },
 };
-use std::sync::OnceLock;
+use std::{collections::HashMap, sync::OnceLock};
 
 pub(super) const INDEX_LADDER: [usize; 6] = [1024, 256, 64, 16, 4, 1];
 pub(super) const OWNER_LADDER: [usize; 5] = [500, 128, 32, 8, 1];
@@ -167,14 +167,41 @@ pub(super) fn build_insert<const N: usize>(
     insert
 }
 
-pub(super) fn build_insert_returning_local_id<const N: usize>(
+pub(super) fn build_insert_returning_keys<const N: usize>(
     table: &str,
+    public_id: &str,
     columns: [&str; N],
     rows: usize,
 ) -> InsertStatement {
     let mut insert = build_insert(table, columns, rows);
-    insert.returning_col(Alias::new("local_id"));
+    insert.returning(Query::returning().columns([public_id, "local_id"].map(Alias::new)));
     insert
+}
+
+/// RETURNING does not define a row order. Associate the database-assigned
+/// keys with their actual UUIDs before indexing owners or resolving endpoints.
+pub(super) fn returned_local_ids(
+    rows: Vec<QueryResult>,
+    public_id: &str,
+    input: impl ExactSizeIterator<Item = [u8; 16]>,
+) -> ItemResult<Vec<i64>> {
+    if rows.len() != input.len() {
+        return Err(ItemError::Schema);
+    }
+    let mut keys = HashMap::with_capacity(rows.len());
+    for row in rows {
+        let id: [u8; 16] = row
+            .try_get::<Vec<u8>>("", public_id)?
+            .try_into()
+            .map_err(|_| ItemError::Schema)?;
+        let key: i64 = row.try_get("", "local_id")?;
+        if key <= 0 || keys.insert(id, key).is_some() {
+            return Err(ItemError::Schema);
+        }
+    }
+    input
+        .map(|id| keys.remove(&id).ok_or(ItemError::Schema))
+        .collect()
 }
 
 pub(super) fn build_upsert<const N: usize, const C: usize, const U: usize>(
@@ -204,7 +231,7 @@ mod tests {
         build_upsert("t", ["a", "b", "c"], ["a"], ["b", "c"], rows)
     });
     static TEST_RETURNING: InsertLadder<5> = InsertLadder::new(OWNER_LADDER, |rows| {
-        build_insert_returning_local_id("t", ["a", "b"], rows)
+        build_insert_returning_keys("t", "a", ["a", "b"], rows)
     });
 
     #[test]
@@ -252,7 +279,7 @@ mod tests {
             .columns(["a", "b"].map(Alias::new))
             .values([Value::from(1i64).into(), Value::from(true).into()])
             .unwrap()
-            .returning_col(Alias::new("local_id"));
+            .returning(Query::returning().columns(["a", "local_id"].map(Alias::new)));
         assert_eq!(
             TEST_RETURNING.template(DbBackend::Postgres, 4).unwrap(),
             returning.build(PostgresQueryBuilder).0

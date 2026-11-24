@@ -44,13 +44,13 @@ fn owner_query(
         );
     if edge {
         // Endpoint rows contribute only visibility; their properties are never read.
-        for (alias, endpoint) in [("p", "parent_id"), ("c", "child_id")] {
+        for (alias, endpoint) in [("p", "parent_key"), ("c", "child_key")] {
             query.join(
                 JoinType::InnerJoin,
                 input.table_as(QueryTable::Item, alias),
                 Cond::all()
                     .add(physical_keys::same_space(alias, "o"))
-                    .add(col(alias, "item_id").eq(col("o", endpoint)))
+                    .add(col(alias, "local_id").eq(col("o", endpoint)))
                     .add(col(alias, "alive").eq(true)),
             );
         }

@@ -191,6 +191,7 @@ fn hydration(input: &QuerySource, key: &ItemSpaceKey, with: &mut WithClause) {
                 "edge_id",
                 "parent_id",
                 "child_id",
+                "child_key",
                 "relation_id",
                 "types",
                 "name",
@@ -212,15 +213,18 @@ fn hydration(input: &QuerySource, key: &ItemSpaceKey, with: &mut WithClause) {
         .to_owned(),
     );
 
-    let mut item_ids = Query::select();
-    item_ids
-        .column(Alias::new("namespace_id"))
+    let mut item_keys = Query::select();
+    item_keys
+        .expr_as(
+            physical_keys::item_key(input.space(key), col("source_child_page", "namespace_id")),
+            Alias::new("local_id"),
+        )
         .from(Alias::new("source_child_page"))
         .and_where(Expr::col(Alias::new("child_kind")).eq(0_i32))
         .union(
-            UnionType::All,
+            UnionType::Distinct,
             Query::select()
-                .column(Alias::new("child_id"))
+                .column(Alias::new("child_key"))
                 .from(Alias::new("source_page_edges"))
                 .to_owned(),
         );
@@ -228,16 +232,16 @@ fn hydration(input: &QuerySource, key: &ItemSpaceKey, with: &mut WithClause) {
     plan::summaries(&mut items, "hydration_item");
     items
         .column((Alias::new("hydration_item"), Alias::new("space_id")))
+        .column((Alias::new("hydration_item"), Alias::new("local_id")))
+        .from_subquery(item_keys, Alias::new("page_keys"))
+        .cross_join(input.table_as(QueryTable::Item, "hydration_item"))
         .cond_where(input.scope(key, "hydration_item"))
-        .and_where(col("hydration_item", "item_id").in_subquery(item_ids))
+        .and_where(col("hydration_item", "local_id").eq(col("page_keys", "local_id")))
         .and_where(col("hydration_item", "alive").eq(true));
     with.cte(
-        plan::cte(
-            "source_page_items",
-            input.indexed_select(QueryTable::Item, "hydration_item", items),
-        )
-        .materialized(true)
-        .to_owned(),
+        plan::cte("source_page_items", items)
+            .materialized(true)
+            .to_owned(),
     );
 }
 
@@ -247,6 +251,7 @@ pub(super) fn select(
     plan: &plan::Plan,
     request: &ItemSourceChildrenRequest,
     cursor: &cursor::Cursor,
+    namespace_relation: Option<i64>,
     backend: DbBackend,
 ) -> ItemResult<SelectStatement> {
     // No global eligible/selection_units relation may precede the indexed
@@ -259,7 +264,10 @@ pub(super) fn select(
                 input,
                 key,
                 request,
-                Expr::val(physical_keys::uuid_bytes(&position.namespace_id)?),
+                physical_keys::item_key(
+                    input.space(key),
+                    physical_keys::uuid_bytes(&position.namespace_id)?,
+                ),
                 backend,
             )?,
         ))
@@ -313,7 +321,7 @@ pub(super) fn select(
     } else {
         with.cte(plan::cte(
             "source_namespace_ids",
-            witnesses::namespace_ids(input, key, request)?,
+            witnesses::namespace_ids(input, key, request, namespace_relation)?,
         ))
         .cte(
             plan::cte(
@@ -367,16 +375,19 @@ pub(super) fn select(
                 .add(col("page_edge", "edge_id").eq(col("c", "edge_id")))
                 .add(col("page_edge", "alive").eq(true)),
         );
-    let summary_id: Expr = Expr::case(col("c", "child_kind").eq(0_i32), col("c", "namespace_id"))
-        .finally(col("page_edge", "child_id"))
-        .into();
+    let summary_key: Expr = Expr::case(
+        col("c", "child_kind").eq(0_i32),
+        physical_keys::item_key(input.space(key), col("c", "namespace_id")),
+    )
+    .finally(col("page_edge", "child_key"))
+    .into();
     result.join_as(
         JoinType::LeftJoin,
         Alias::new("source_page_items"),
         Alias::new("page_item"),
         Cond::all()
             .add(input.scope(key, "page_item"))
-            .add(col("page_item", "item_id").eq(summary_id))
+            .add(col("page_item", "local_id").eq(summary_key))
             .add(col("page_item", "alive").eq(true)),
     );
     plan::summaries(&mut result, "page_item");

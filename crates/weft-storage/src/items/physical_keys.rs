@@ -231,6 +231,17 @@ pub(crate) fn scope(key: &ItemSpaceKey, alias: &str) -> Cond {
 pub(crate) fn same_space(left: &str, right: &str) -> Expr {
     field(left, "space_id").eq(field(right, "space_id"))
 }
+/// Public Item IDs keep their local key for the lifetime of the projection.
+pub(crate) fn item_key(space: Expr, uuid: impl Into<Expr>) -> Expr {
+    scalar(
+        Query::select()
+            .column(Alias::new("local_id"))
+            .from_as(Alias::new("weft_item"), Alias::new("endpoint_key"))
+            .and_where(field("endpoint_key", "space_id").eq(space))
+            .and_where(field("endpoint_key", "item_id").eq(uuid.into()))
+            .to_owned(),
+    )
+}
 pub(crate) fn name_expr(space: Expr, name: impl Into<Expr>) -> Expr {
     scalar(
         Query::select()

@@ -1,7 +1,9 @@
 //! Incremental projection of native graph events. No whole-space graph or adjacency rewrite.
 use super::{
     apply_timing::{Phase, Timer, timed},
-    bulk_insert::{InsertLadder, OWNER_LADDER, build_insert, build_insert_returning_local_id},
+    bulk_insert::{
+        InsertLadder, OWNER_LADDER, build_insert, build_insert_returning_keys, returned_local_ids,
+    },
     cache::{Candidate, Candidates},
     crdt,
     entities::{edge, item, local_file, space},
@@ -63,7 +65,7 @@ const ITEM_COLUMNS_PG: [&str; 16] = [
     "body_ref",
 ];
 
-const EDGE_COLUMNS_SQLITE: [&str; 15] = [
+const EDGE_COLUMNS_SQLITE: [&str; 17] = [
     "local_id",
     "space_id",
     "edge_id",
@@ -71,6 +73,8 @@ const EDGE_COLUMNS_SQLITE: [&str; 15] = [
     "created_by",
     "parent_id",
     "child_id",
+    "parent_key",
+    "child_key",
     "relation_id",
     "types",
     "position",
@@ -81,13 +85,15 @@ const EDGE_COLUMNS_SQLITE: [&str; 15] = [
     "properties",
 ];
 
-const EDGE_COLUMNS_PG: [&str; 14] = [
+const EDGE_COLUMNS_PG: [&str; 16] = [
     "space_id",
     "edge_id",
     "doc_id",
     "created_by",
     "parent_id",
     "child_id",
+    "parent_key",
+    "child_key",
     "relation_id",
     "types",
     "position",
@@ -102,20 +108,20 @@ static ITEM_INSERT_SQLITE: InsertLadder<5> = InsertLadder::new(OWNER_LADDER, |ro
     build_insert("weft_item", ITEM_COLUMNS_SQLITE, rows)
 });
 static ITEM_INSERT_PG: InsertLadder<5> = InsertLadder::new(OWNER_LADDER, |rows| {
-    build_insert_returning_local_id("weft_item", ITEM_COLUMNS_PG, rows)
+    build_insert_returning_keys("weft_item", "item_id", ITEM_COLUMNS_PG, rows)
 });
 static EDGE_INSERT_SQLITE: InsertLadder<5> = InsertLadder::new(OWNER_LADDER, |rows| {
     build_insert("weft_item_edge", EDGE_COLUMNS_SQLITE, rows)
 });
 static EDGE_INSERT_PG: InsertLadder<5> = InsertLadder::new(OWNER_LADDER, |rows| {
-    build_insert_returning_local_id("weft_item_edge", EDGE_COLUMNS_PG, rows)
+    build_insert_returning_keys("weft_item_edge", "edge_id", EDGE_COLUMNS_PG, rows)
 });
 
 /// Transaction-scoped projection state shared across all shard candidates in one apply.
 pub(super) struct ProjectionContext {
     space_id: Option<i64>,
     has_retainers: bool,
-    known_present_items: HashSet<uuid::Uuid>,
+    item_keys: HashMap<uuid::Uuid, i64>,
     local_item_alive: HashMap<uuid::Uuid, Option<bool>>,
     local_item_meta: HashMap<uuid::Uuid, Option<(String, String)>>,
     known_endpoints: HashMap<uuid::Uuid, super::graph_schema::Endpoint>,
@@ -134,7 +140,7 @@ impl ProjectionContext {
         Ok(Self {
             space_id: None,
             has_retainers,
-            known_present_items: HashSet::new(),
+            item_keys: HashMap::new(),
             local_item_alive: HashMap::new(),
             local_item_meta: HashMap::new(),
             known_endpoints: HashMap::new(),
@@ -179,6 +185,7 @@ impl ProjectionContext {
         properties: ItemProperties,
         was_new: bool,
     ) {
+        self.item_keys.insert(uuid, key.key());
         self.known_endpoints.insert(
             uuid,
             super::graph_schema::Endpoint {
@@ -277,7 +284,6 @@ impl ProjectionContext {
     }
 
     pub(super) fn note_local_item_alive(&mut self, id: uuid::Uuid, alive: bool) {
-        self.known_present_items.insert(id);
         self.local_item_alive.insert(id, Some(alive));
     }
 
@@ -316,16 +322,17 @@ impl ProjectionContext {
                     )
                     .select_only()
                     .column(item::Column::ItemId)
+                    .column(item::Column::LocalId)
                     .column(item::Column::Alive)
                     .column(item::Column::Types)
-                    .into_tuple::<(Vec<u8>, bool, String)>()
+                    .into_tuple::<(Vec<u8>, i64, bool, String)>()
                     .all(tx))
             )?;
-            for (bytes, alive, types_raw) in rows {
+            for (bytes, local_id, alive, types_raw) in rows {
                 let id = uuid::Uuid::from_slice(&bytes).map_err(|_| ItemError::Schema)?;
                 let types: Vec<String> =
                     serde_json::from_str(&types_raw).map_err(|_| ItemError::Schema)?;
-                self.known_present_items.insert(id);
+                self.item_keys.insert(id, local_id);
                 self.local_item_alive.insert(id, Some(alive));
                 self.known_endpoints
                     .insert(id, super::graph_schema::Endpoint { alive, types });
@@ -385,14 +392,15 @@ impl ProjectionContext {
                     )
                     .select_only()
                     .column(item::Column::ItemId)
+                    .column(item::Column::LocalId)
                     .column(item::Column::DocId)
                     .column(item::Column::Kind)
-                    .into_tuple::<(Vec<u8>, String, String)>()
+                    .into_tuple::<(Vec<u8>, i64, String, String)>()
                     .all(tx))
             )?;
-            for (bytes, doc_id, kind) in rows {
+            for (bytes, local_id, doc_id, kind) in rows {
                 let id = uuid::Uuid::from_slice(&bytes).map_err(|_| ItemError::Schema)?;
-                self.known_present_items.insert(id);
+                self.item_keys.insert(id, local_id);
                 self.local_item_meta.insert(id, Some((doc_id, kind)));
             }
         }
@@ -425,7 +433,7 @@ impl ProjectionContext {
         let mut missing: Vec<uuid::Uuid> = Vec::new();
         let mut seen = HashSet::new();
         for &id in ids {
-            if !self.known_present_items.contains(&id) && seen.insert(id) {
+            if !self.item_keys.contains_key(&id) && seen.insert(id) {
                 missing.push(id);
             }
         }
@@ -442,16 +450,17 @@ impl ProjectionContext {
                     )
                     .select_only()
                     .column(item::Column::ItemId)
+                    .column(item::Column::LocalId)
                     .column(item::Column::Alive)
                     .column(item::Column::Types)
-                    .into_tuple::<(Vec<u8>, bool, String)>()
+                    .into_tuple::<(Vec<u8>, i64, bool, String)>()
                     .all(tx))
             )?;
-            for (bytes, alive, types_raw) in rows {
+            for (bytes, local_id, alive, types_raw) in rows {
                 let id = uuid::Uuid::from_slice(&bytes).map_err(|_| ItemError::Schema)?;
                 let types: Vec<String> =
                     serde_json::from_str(&types_raw).map_err(|_| ItemError::Schema)?;
-                self.known_present_items.insert(id);
+                self.item_keys.insert(id, local_id);
                 self.known_endpoints
                     .insert(id, super::graph_schema::Endpoint { alive, types });
             }
@@ -519,6 +528,8 @@ struct PendingNewEdge {
     parent_id: [u8; 16],
     parent_public_id: String,
     child_id: [u8; 16],
+    parent_key: i64,
+    child_key: i64,
     child_public_id: String,
     relation: String,
     relation_id: i64,
@@ -615,18 +626,7 @@ async fn flush_new_items(
                 },
             )
             .await?;
-        if rows.len() != batch.len() {
-            return Err(ItemError::Schema);
-        }
-        let mut ids = Vec::with_capacity(rows.len());
-        for row in rows {
-            let local_id = row.try_get::<i64>("", "local_id")?;
-            if local_id <= 0 {
-                return Err(ItemError::Schema);
-            }
-            ids.push(local_id);
-        }
-        ids
+        returned_local_ids(rows, "item_id", batch.iter().map(|item| item.item_id))?
     };
     let mut file_items: HashMap<&str, &ItemFile> = HashMap::new();
     for (item, &local_id) in batch.iter().zip(&local_ids) {
@@ -711,6 +711,8 @@ async fn flush_new_edges(
                         edge.created_by.clone().into(),
                         edge.parent_id.to_vec().into(),
                         edge.child_id.to_vec().into(),
+                        edge.parent_key.into(),
+                        edge.child_key.into(),
                         edge.relation_id.into(),
                         edge.types_json.clone().into(),
                         edge.position.clone().into(),
@@ -739,6 +741,8 @@ async fn flush_new_edges(
                         edge.created_by.clone().into(),
                         edge.parent_id.to_vec().into(),
                         edge.child_id.to_vec().into(),
+                        edge.parent_key.into(),
+                        edge.child_key.into(),
                         edge.relation_id.into(),
                         edge.types_json.clone().into(),
                         edge.position.clone().into(),
@@ -751,18 +755,7 @@ async fn flush_new_edges(
                 },
             )
             .await?;
-        if rows.len() != batch.len() {
-            return Err(ItemError::Schema);
-        }
-        let mut ids = Vec::with_capacity(rows.len());
-        for row in rows {
-            let local_id = row.try_get::<i64>("", "local_id")?;
-            if local_id <= 0 {
-                return Err(ItemError::Schema);
-            }
-            ids.push(local_id);
-        }
-        ids
+        returned_local_ids(rows, "edge_id", batch.iter().map(|edge| edge.edge_id))?
     };
     for (edge, &local_id) in batch.iter().zip(&local_ids) {
         indexes
@@ -854,7 +847,7 @@ async fn batch_load_edges(
 /// Its current Entry read chunk is replaced every 80 edges and cleared per shard.
 #[derive(Default)]
 pub(super) struct RebuildEndpoints {
-    present: BTreeSet<uuid::Uuid>,
+    present: BTreeMap<uuid::Uuid, i64>,
     reads: Option<RebuildReadChunk>,
 }
 
@@ -864,12 +857,12 @@ impl RebuildEndpoints {
         tx: &DatabaseTransaction,
         space_id: i64,
         endpoint: &str,
-    ) -> ItemResult<()> {
+    ) -> ItemResult<i64> {
         let id = crdt::node_id(endpoint)?;
-        if self.present.contains(&id) {
-            return Ok(());
+        if let Some(&local_id) = self.present.get(&id) {
+            return Ok(local_id);
         }
-        let exists = if let Some(reads) = self.reads.as_mut() {
+        let local_id = if let Some(reads) = self.reads.as_mut() {
             reads.endpoint(tx, space_id, &id).await?
         } else {
             timed!(
@@ -878,21 +871,17 @@ impl RebuildEndpoints {
                     .filter(item::Column::SpaceId.eq(space_id))
                     .filter(item::Column::ItemId.eq(id.as_bytes().to_vec()))
                     .select_only()
-                    .column(item::Column::ItemId)
-                    .into_tuple::<Vec<u8>>()
+                    .column(item::Column::LocalId)
+                    .into_tuple::<i64>()
                     .one(tx))
             )?
-            .is_some()
-        };
-        if !exists {
-            return Err(ItemError::InvalidBatch);
         }
-        // Only positive existence is cached, including canonical tombstones.
-        // At capacity, keep checking new endpoints without retaining them.
+        .ok_or(ItemError::InvalidBatch)?;
+        // Tombstones retain their key. Extra endpoints are checked without growing the cache.
         if self.present.len() < MAX_REBUILD_ENDPOINTS {
-            self.present.insert(id);
+            self.present.insert(id, local_id);
         }
-        Ok(())
+        Ok(local_id)
     }
 }
 
@@ -1105,7 +1094,6 @@ async fn project_items_batch(
                 + file.map_or(0, |f| f.media_type.len() + f.hash.len()))
                 as i64;
             row.projection_bytes += size - old.as_ref().map_or(0, |v| v.projected_bytes);
-            ctx.known_present_items.insert(id);
             if let Some(old_row) = old {
                 if ctx.has_retainers {
                     retained_inputs::capture(
@@ -1322,11 +1310,14 @@ async fn project_entries_batch(
                 candidate.records += 1;
                 row.edge_records += 1;
             }
-            if !ctx.known_present_items.contains(&parent_uuid)
-                || !ctx.known_present_items.contains(&child_uuid)
-            {
-                return Err(ItemError::InvalidBatch);
-            }
+            let parent_key = *ctx
+                .item_keys
+                .get(&parent_uuid)
+                .ok_or(ItemError::InvalidBatch)?;
+            let child_key = *ctx
+                .item_keys
+                .get(&child_uuid)
+                .ok_or(ItemError::InvalidBatch)?;
             candidate.changes.edges.insert(public_id.clone());
             candidate
                 .changes
@@ -1362,6 +1353,7 @@ async fn project_entries_batch(
                     .table(Alias::new("weft_item_edge"))
                     .values([
                         (Alias::new("parent_id"), parent_id_bytes.to_vec().into()),
+                        (Alias::new("parent_key"), parent_key.into()),
                         (Alias::new("name"), name.into()),
                         (Alias::new("types"), types_json.into()),
                         (Alias::new("position"), placement.position.into()),
@@ -1406,6 +1398,8 @@ async fn project_entries_batch(
                     parent_id: parent_id_bytes,
                     parent_public_id: placement.parent_id,
                     child_id: child_id_bytes,
+                    parent_key,
+                    child_key,
                     child_public_id: child_uuid.to_string(),
                     relation,
                     relation_id,
@@ -1443,18 +1437,6 @@ pub(super) async fn project_for_rebuild(
     next: i64,
     endpoints: &mut RebuildEndpoints,
 ) -> ItemResult<()> {
-    project_inner(tx, key, row, candidate, next, true, Some(endpoints)).await
-}
-
-async fn project_inner(
-    tx: &DatabaseTransaction,
-    key: &ItemSpaceKey,
-    row: &mut space::Model,
-    candidate: &mut Candidate,
-    next: i64,
-    defer_values: bool,
-    mut rebuild_endpoints: Option<&mut RebuildEndpoints>,
-) -> ItemResult<()> {
     candidate.doc.try_commit().map_err(crdt::loro_error)?;
     candidate.validate_header()?;
     let dirty = candidate.take_dirty()?;
@@ -1467,13 +1449,10 @@ async fn project_inner(
     // Only canonical rows and schema registrations are read inside this loop.
     // Generic index users (including schema reconciliation) run after we return.
     // Keep INSERT buffers local to this projection and flush its tail below.
-    let mut indexes = if defer_values {
-        // Definitions can occur in any shard. Keep Types/Presence/Ref now, but
-        // leave Property/Time empty until rebuild_cleared sees the final registry.
-        super::graph_index::Batch::with_policy(tx, key, next, BTreeSet::new()).await?
-    } else {
-        super::graph_index::Batch::new(tx, key, next).await?
-    };
+    // Definitions can occur in any shard. Keep Types/Presence/Ref now, then
+    // rebuild Property/Time against the final registry in rebuild_cleared.
+    let mut indexes =
+        super::graph_index::Batch::with_policy(tx, key, next, BTreeSet::new()).await?;
     match candidate.kind {
         ItemShardKind::Items => {
             for id in dirty.keys().copied() {
@@ -1616,9 +1595,7 @@ async fn project_inner(
         }
         ItemShardKind::Entries => {
             for (ordinal, id) in dirty.keys().copied().enumerate() {
-                if let Some(endpoints) = rebuild_endpoints.as_deref_mut()
-                    && ordinal.is_multiple_of(READ_ROWS)
-                {
+                if ordinal.is_multiple_of(READ_ROWS) {
                     // Discover keys only. Every validation/error stays at the
                     // original edge position; SQL loads at its original read site.
                     // Release the preceding chunk before collecting new keys.
@@ -1656,23 +1633,12 @@ async fn project_inner(
                 let relation_id = indexes.name_id(&relation).await?;
                 let edge_id = physical_keys::uuid_bytes(&public_id)?;
                 let child_id_bytes = physical_keys::uuid_bytes(&child_id)?;
-                let old = if let Some(endpoints) = rebuild_endpoints.as_deref_mut() {
-                    endpoints
-                        .reads
-                        .as_mut()
-                        .ok_or(ItemError::Schema)?
-                        .owner(tx, space_id, &edge_id)
-                        .await?
-                } else {
-                    timed!(
-                        OwnerRead,
-                        db!(edge::Entity::find()
-                            .filter(edge::Column::SpaceId.eq(space_id))
-                            .filter(edge::Column::EdgeId.eq(edge_id.clone()))
-                            .one(tx))
-                    )?
-                    .map(EdgeOwner::from)
-                };
+                let old = endpoints
+                    .reads
+                    .as_mut()
+                    .ok_or(ItemError::Schema)?
+                    .owner(tx, space_id, &edge_id)
+                    .await?;
                 if let Some(old) = &old
                     && (old.doc_id != candidate.id
                         || old.created_by != created_by
@@ -1689,25 +1655,10 @@ async fn project_inner(
                     candidate.records += 1;
                     row.edge_records += 1;
                 }
-                // Both UUID endpoints must exist; their liveness is evaluated at query time.
-                for endpoint in [&placement.parent_id, &child_id] {
-                    if let Some(endpoints) = rebuild_endpoints.as_deref_mut() {
-                        endpoints.require(tx, space_id, endpoint).await?;
-                    } else if timed!(
-                        EndpointRead,
-                        db!(item::Entity::find()
-                            .filter(item::Column::SpaceId.eq(space_id))
-                            .filter(item::Column::ItemId.eq(physical_keys::uuid_bytes(endpoint)?))
-                            .select_only()
-                            .column(item::Column::ItemId)
-                            .into_tuple::<Vec<u8>>()
-                            .one(tx))
-                    )?
-                    .is_none()
-                    {
-                        return Err(ItemError::InvalidBatch);
-                    }
-                }
+                let parent_key = endpoints
+                    .require(tx, space_id, &placement.parent_id)
+                    .await?;
+                let child_key = endpoints.require(tx, space_id, &child_id).await?;
                 candidate.changes.edges.insert(public_id.clone());
                 candidate
                     .changes
@@ -1746,6 +1697,8 @@ async fn project_inner(
                     created_by: Set(created_by.clone()),
                     parent_id: Set(physical_keys::uuid_bytes(&placement.parent_id)?),
                     child_id: Set(child_id_bytes.clone()),
+                    parent_key: Set(parent_key),
+                    child_key: Set(child_key),
                     relation_id: Set(relation_id),
                     types: Set(types_json),
                     name: Set(name),
@@ -1763,6 +1716,7 @@ async fn project_inner(
                             OnConflict::columns([edge::Column::SpaceId, edge::Column::EdgeId])
                                 .update_columns([
                                     edge::Column::ParentId,
+                                    edge::Column::ParentKey,
                                     edge::Column::Name,
                                     edge::Column::Types,
                                     edge::Column::Position,
@@ -1784,29 +1738,25 @@ async fn project_inner(
                         &property_values,
                     )
                     .await?;
-                if rebuild_endpoints.is_some() {
-                    let written = EdgeOwner {
-                        local_id,
-                        edge_id,
-                        doc_id: candidate.id.clone(),
-                        created_by,
-                        relation_id,
-                        child_id: child_id_bytes,
-                        parent_id: physical_keys::uuid_bytes(&placement.parent_id)?,
-                        alive,
-                        projected_bytes: size,
-                    };
-                    rebuild_endpoints
-                        .as_deref_mut()
-                        .and_then(|endpoints| endpoints.reads.as_mut())
-                        .ok_or(ItemError::Schema)?
-                        .written(written)?;
-                }
+                let written = EdgeOwner {
+                    local_id,
+                    edge_id,
+                    doc_id: candidate.id.clone(),
+                    created_by,
+                    relation_id,
+                    child_id: child_id_bytes,
+                    parent_id: physical_keys::uuid_bytes(&placement.parent_id)?,
+                    alive,
+                    projected_bytes: size,
+                };
+                endpoints
+                    .reads
+                    .as_mut()
+                    .ok_or(ItemError::Schema)?
+                    .written(written)?;
                 candidate.projected_edges += 1;
             }
-            if let Some(endpoints) = rebuild_endpoints {
-                endpoints.reads = None;
-            }
+            endpoints.reads = None;
         }
     }
     if candidate.records > candidate.kind.record_limit() {

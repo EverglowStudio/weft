@@ -93,9 +93,13 @@ async fn contract(store: &Store) {
     assert!(
         !endpoints
             .present
-            .contains(&crdt::node_id(overflow).unwrap())
+            .contains_key(&crdt::node_id(overflow).unwrap())
     );
-    assert!(endpoints.present.contains(&crdt::node_id(&ids[0]).unwrap()));
+    assert!(
+        endpoints
+            .present
+            .contains_key(&crdt::node_id(&ids[0]).unwrap())
+    );
     assert_eq!(
         endpoints.require(&tx, space_id, &missing).await,
         Err(ItemError::InvalidBatch)

@@ -3,7 +3,7 @@ use super::*;
 
 const ID: &str = "00000000-0000-4000-8000-000000000001";
 
-fn request() -> ItemSourceChildrenRequest {
+pub(super) fn request() -> ItemSourceChildrenRequest {
     ItemSourceChildrenRequest {
         scope: ItemSelectionScope {
             selection: ItemSelection::Query {
@@ -51,7 +51,7 @@ fn statement(request: &ItemSourceChildrenRequest, backend: DbBackend) -> SelectS
     let request = validate::request(request).unwrap();
     let plan = selection::plan(&input, &key, &request).unwrap();
     let cursor = cursor::Cursor::new("", "plan-test".into(), request.expected.clone()).unwrap();
-    sql::select(&input, &key, &plan, &request, &cursor, backend).unwrap()
+    sql::select(&input, &key, &plan, &request, &cursor, Some(1), backend).unwrap()
 }
 
 fn sql(request: &ItemSourceChildrenRequest, backend: DbBackend) -> String {
@@ -72,11 +72,11 @@ fn local_units(sql: &str) {
         assert!(!sql.contains(global), "global {global}: {sql}");
     }
     assert!(
-        sql.contains("\"source_path_e0\".\"child_id\" = \"source_path_t0\".\"item_id\""),
+        sql.contains("\"source_path_e0\".\"child_key\" = \"source_path_t0\".\"local_id\""),
         "{sql}"
     );
     assert!(
-        sql.contains("\"path_unit\".\"item_id\" = \"source_path_e0\".\"parent_id\""),
+        sql.contains("\"path_unit\".\"local_id\" = \"source_path_e0\".\"parent_key\""),
         "{sql}"
     );
 }
@@ -147,7 +147,7 @@ fn namespace_and_prefix_candidates_start_at_reverse_namespace_edges() {
                     "{sql}"
                 );
             }
-            assert!(sql.contains("\"namespace_e0\".\"child_id\" ="), "{sql}");
+            assert!(sql.contains("\"namespace_e0\".\"child_key\" ="), "{sql}");
             assert!(sql.contains("\"namespace_e0\".\"relation_id\" ="), "{sql}");
             assert!(!sql.contains("\"component_value\".\"value_key\""), "{sql}");
             assert!(!sql.contains("\"component_value\".\"value_hash\""), "{sql}");
@@ -439,7 +439,7 @@ fn namespace_page_reduces_endpoints_and_probes_files_without_global_ranking() {
         local_units(&sql);
         assert!(sql.contains("source_namespace_ids"), "{sql}");
         assert!(
-            sql.contains("SELECT DISTINCT \"namespace_endpoint\".\"child_id\""),
+            sql.contains("SELECT DISTINCT \"namespace_key\" FROM \"namespace_matches\""),
             "{sql}"
         );
         assert!(

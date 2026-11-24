@@ -124,10 +124,13 @@ fn eligible_reachability_stays_forward_without_a_selectivity_probe() {
         eligible.build(PostgresQueryBuilder).0,
     ] {
         assert!(
-            sql.contains("\"i\".\"item_id\" IN (WITH RECURSIVE"),
+            sql.contains("\"i\".\"local_id\" IN (WITH RECURSIVE"),
             "{sql}"
         );
-        assert!(sql.contains("\"re\".\"parent_id\" = \"r\".\"id\""), "{sql}");
+        assert!(
+            sql.contains("\"re\".\"parent_key\" = \"r\".\"id\""),
+            "{sql}"
+        );
         assert!(
             !sql.contains("\"rn\".\"item_id\" = \"i\".\"item_id\""),
             "{sql}"

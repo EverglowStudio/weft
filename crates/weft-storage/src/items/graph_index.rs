@@ -291,31 +291,6 @@ pub(super) struct Batch<'a> {
 }
 
 impl<'a> Batch<'a> {
-    pub(super) async fn new(
-        tx: &'a DatabaseTransaction,
-        key: &'a ItemSpaceKey,
-        next: i64,
-    ) -> ItemResult<Self> {
-        let has_retainers = retained_inputs::has_active_retainers(tx, key).await?;
-        Self::new_with_retainers(tx, key, next, has_retainers).await
-    }
-
-    pub(super) async fn new_with_retainers(
-        tx: &'a DatabaseTransaction,
-        key: &'a ItemSpaceKey,
-        next: i64,
-        has_retainers: bool,
-    ) -> ItemResult<Self> {
-        Self::with_policy_retainers(
-            tx,
-            key,
-            next,
-            super::graph_schema::value_indexes(tx, key).await?,
-            has_retainers,
-        )
-        .await
-    }
-
     pub(super) async fn with_policy(
         tx: &'a DatabaseTransaction,
         key: &'a ItemSpaceKey,

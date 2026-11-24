@@ -114,7 +114,15 @@ pub(super) fn select(
     // Hydrate the admitted assertion identities before touching the large Item
     // and Edge tables. SQLite may otherwise put both broad tables before `a`.
     let ordered = backend == DbBackend::Sqlite;
-    plan::join_item_ordered(input, &mut select, key, "i", col("a", "item_id"), ordered);
+    plan::join_item_ordered(
+        input,
+        &mut select,
+        key,
+        "i",
+        "item_id",
+        col("a", "item_id"),
+        ordered,
+    );
     plan::join(
         &mut select,
         input.table_as(QueryTable::Edge, "e"),
@@ -235,6 +243,7 @@ pub(super) fn candidates(
         &mut ids,
         key,
         "assertion_start",
+        "item_id",
         col("u", "unit_id"),
         true,
     );

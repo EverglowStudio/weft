@@ -9,7 +9,7 @@ use sea_orm::{
     },
 };
 
-pub(super) const SCHEMA_VERSION: i32 = 17;
+pub(super) const SCHEMA_VERSION: i32 = 18;
 
 const REBUILD_STANDARD_INDEXES: &[(&str, &str, &[&str], bool)] = &[
     (
@@ -41,12 +41,12 @@ const REBUILD_STANDARD_INDEXES: &[(&str, &str, &[&str], bool)] = &[
         "weft_item_edge",
         &[
             "space_id",
-            "parent_id",
+            "parent_key",
             "relation_id",
             "alive",
             "position",
             "edge_id",
-            "child_id",
+            "child_key",
         ],
         false,
     ),
@@ -55,18 +55,12 @@ const REBUILD_STANDARD_INDEXES: &[(&str, &str, &[&str], bool)] = &[
         "weft_item_edge",
         &[
             "space_id",
-            "child_id",
-            "relation_id",
+            "child_key",
             "alive",
+            "relation_id",
+            "parent_key",
             "edge_id",
-            "parent_id",
         ],
-        false,
-    ),
-    (
-        "weft_item_relation",
-        "weft_item_edge",
-        &["space_id", "relation_id", "edge_id"],
         false,
     ),
     (
@@ -76,8 +70,8 @@ const REBUILD_STANDARD_INDEXES: &[(&str, &str, &[&str], bool)] = &[
             "space_id",
             "relation_id",
             "alive",
-            "parent_id",
-            "child_id",
+            "parent_key",
+            "child_key",
             "edge_id",
         ],
         false,
@@ -160,10 +154,26 @@ pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
         tx.get_database_backend(),
         Expr::col(item::Column::ItemId),
     ));
+    // The endpoint foreign keys include the space so a local key from another
+    // library cannot satisfy them. This unique constraint survives bulk rebuild.
+    item_table.index(
+        Index::create()
+            .unique()
+            .col(item::Column::SpaceId)
+            .col(item::Column::LocalId),
+    );
     let mut edge_table = owner_table(
         schema.create_table_from_entity(edge::Entity),
         tx.get_database_backend(),
     )?;
+    for column in [edge::Column::ParentKey, edge::Column::ChildKey] {
+        edge_table.check(Expr::col(column).gt(0_i64));
+        edge_table.foreign_key(
+            sea_orm::sea_query::ForeignKey::create()
+                .from(edge::Entity, (edge::Column::SpaceId, column))
+                .to(item::Entity, (item::Column::SpaceId, item::Column::LocalId)),
+        );
+    }
     for column in [
         edge::Column::EdgeId,
         edge::Column::ParentId,
@@ -654,7 +664,7 @@ mod owner_layout_tests {
                 )
             })
             .collect();
-        assert_eq!(before.len() - dropped.len(), 18);
+        assert_eq!(before.len() - dropped.len(), 17);
         recreate_rebuild_indexes(&tx).await.unwrap();
         let after: Vec<(String, String)> = tx
             .query_all(&fetch())

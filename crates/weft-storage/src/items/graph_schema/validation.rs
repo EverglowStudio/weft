@@ -360,14 +360,21 @@ async fn multiple_relations(
             .expr(Expr::val(1))
             .from_as(item::Entity, Alias::new("target"))
             .and_where(physical_keys::same_space("target", "weft_item_edge"))
-            .and_where(col("target", "item_id").eq(col("weft_item_edge", "child_id")))
+            .and_where(col("target", "local_id").eq(col("weft_item_edge", "child_key")))
             .and_where(col("target", "alive").eq(true))
             .to_owned();
         let count = db!(edge::Entity::find()
             .select_only()
             .column(edge::Column::EdgeId)
             .filter(edge::Column::SpaceId.into_expr().eq(space_filter.clone()))
-            .filter(edge::Column::ParentId.eq(physical_keys::uuid_bytes(source)?))
+            .filter(
+                edge::Column::ParentKey
+                    .into_expr()
+                    .eq(physical_keys::item_key(
+                        space_filter.clone(),
+                        physical_keys::uuid_bytes(source)?
+                    ))
+            )
             .filter(
                 edge::Column::RelationId
                     .into_expr()

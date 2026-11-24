@@ -85,12 +85,12 @@ fn origins(
             format!("{prefix}_t{}", index - 1)
         };
         let (from, to) = match step.direction {
-            ItemRelationDirection::Outgoing => ("parent_id", "child_id"),
-            ItemRelationDirection::Incoming => ("child_id", "parent_id"),
+            ItemRelationDirection::Outgoing => ("parent_key", "child_key"),
+            ItemRelationDirection::Incoming => ("child_key", "parent_key"),
         };
         let condition = Cond::all()
             .add(input.scope(key, &edge))
-            .add(col(&edge, to).eq(col(&next, "item_id")))
+            .add(col(&edge, to).eq(col(&next, "local_id")))
             .add(
                 col(&edge, "relation_id")
                     .eq(physical_keys::name_expr(input.space(key), &step.relation)),
@@ -108,7 +108,15 @@ fn origins(
                 ordered,
             );
         }
-        plan::join_item_ordered(input, &mut query, key, &previous, col(&edge, from), ordered);
+        plan::join_item_ordered(
+            input,
+            &mut query,
+            key,
+            &previous,
+            "local_id",
+            col(&edge, from),
+            ordered,
+        );
         query
             .cond_where(graph_queries::date_edge_predicate(
                 input,

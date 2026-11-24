@@ -5,8 +5,8 @@ use std::collections::{HashSet, VecDeque};
 
 pub(super) fn endpoints(direction: ItemRelationDirection) -> (&'static str, &'static str) {
     match direction {
-        ItemRelationDirection::Outgoing => ("parent_id", "child_id"),
-        ItemRelationDirection::Incoming => ("child_id", "parent_id"),
+        ItemRelationDirection::Outgoing => ("parent_key", "child_key"),
+        ItemRelationDirection::Incoming => ("child_key", "parent_key"),
     }
 }
 
@@ -31,11 +31,12 @@ fn candidate_edges(
     clause: &ItemRelationFilter,
 ) -> ItemResult<SelectStatement> {
     let (_, target) = endpoints(clause.direction);
-    Ok(Query::select()
-        .from(input.table_as(QueryTable::Edge, "rc"))
-        .cond_where(input.scope(key, "rc"))
+    let target_keys = Query::select()
+        .column(Alias::new("local_id"))
+        .from_as(Alias::new("weft_item"), Alias::new("candidate_endpoint"))
+        .and_where(col("candidate_endpoint", "space_id").eq(input.dictionary_space(key)))
         .and_where(
-            col("rc", target).is_in(
+            col("candidate_endpoint", "item_id").is_in(
                 clause
                     .targets
                     .iter()
@@ -43,6 +44,11 @@ fn candidate_edges(
                     .collect::<ItemResult<Vec<_>>>()?,
             ),
         )
+        .to_owned();
+    Ok(Query::select()
+        .from(input.table_as(QueryTable::Edge, "rc"))
+        .cond_where(input.scope(key, "rc"))
+        .and_where(col("rc", target).in_subquery(target_keys))
         .and_where(
             col("rc", "relation_id")
                 .eq(physical_keys::name_expr(input.space(key), &clause.relation)),
@@ -97,11 +103,11 @@ pub(super) fn apply_candidate(
         .cond_where(
             Cond::all()
                 .add(physical_keys::same_space("rct", "rc"))
-                .add(col("rct", "item_id").eq(col("rc", target)))
+                .add(col("rct", "local_id").eq(col("rc", target)))
                 .add(col("rct", "alive").eq(true)),
         )
         .cond_where(predicates::edge(input, &clause.edge_predicate, key, "rc")?);
-    select.and_where(col("i", "item_id").in_subquery(candidates));
+    select.and_where(col("i", "local_id").in_subquery(candidates));
     Ok(())
 }
 
@@ -122,14 +128,14 @@ fn descendant_adjacency(
     input: &QuerySource,
     key: &ItemSpaceKey,
     relation: &str,
-    frontier: &[Vec<u8>],
+    frontier: &[i64],
     limit: u64,
 ) -> SelectStatement {
     Query::select()
-        .expr(col("sd", "child_id"))
+        .expr(col("sd", "child_key"))
         .from(input.table_as(QueryTable::Edge, "sd"))
         .cond_where(input.scope(key, "sd"))
-        .and_where(col("sd", "parent_id").is_in(frontier.iter().cloned()))
+        .and_where(col("sd", "parent_key").is_in(frontier.iter().cloned()))
         .and_where(
             col("sd", "relation_id").eq(physical_keys::name_expr(input.space(key), relation)),
         )
@@ -138,16 +144,12 @@ fn descendant_adjacency(
         .to_owned()
 }
 
-fn live_descendant_items(
-    input: &QuerySource,
-    key: &ItemSpaceKey,
-    ids: &[Vec<u8>],
-) -> SelectStatement {
+fn live_descendant_items(input: &QuerySource, key: &ItemSpaceKey, ids: &[i64]) -> SelectStatement {
     Query::select()
-        .expr(col("sn", "item_id"))
+        .expr(col("sn", "local_id"))
         .from(input.table_as(QueryTable::Item, "sn"))
         .cond_where(input.scope(key, "sn"))
-        .and_where(col("sn", "item_id").is_in(ids.iter().cloned()))
+        .and_where(col("sn", "local_id").is_in(ids.iter().cloned()))
         .and_where(col("sn", "alive").eq(true))
         .limit(ids.len() as u64)
         .to_owned()
@@ -172,15 +174,20 @@ pub(super) async fn small_descendants(
     else {
         return Ok(false);
     };
-    let root = physical_keys::uuid_bytes(root)?;
-    let live_root = live_descendant_items(input, key, std::slice::from_ref(&root));
+    let live_root = Query::select()
+        .expr(col("sn", "local_id"))
+        .from(input.table_as(QueryTable::Item, "sn"))
+        .cond_where(input.scope(key, "sn"))
+        .and_where(col("sn", "item_id").eq(physical_keys::uuid_bytes(root)?))
+        .and_where(col("sn", "alive").eq(true))
+        .to_owned();
     require_bindings(tx.get_database_backend(), &live_root)?;
-    if db!(tx.query_one(&live_root))?.is_none() {
+    let Some(row) = db!(tx.query_one(&live_root))? else {
         return Ok(true);
-    }
-
-    let mut frontier = VecDeque::from([root.clone()]);
-    let mut visited = HashSet::from([root]);
+    };
+    let root_key: i64 = row.try_get("", "local_id")?;
+    let mut frontier = VecDeque::from([root_key]);
+    let mut visited = HashSet::from([root_key]);
     let mut remaining = DESCENDANT_PROOF_EDGES;
     while !frontier.is_empty() {
         let batch: Vec<_> = frontier
@@ -198,8 +205,8 @@ pub(super) async fn small_descendants(
         // needs only one live check in this snapshot, including dead endpoints.
         let mut targets = Vec::new();
         for row in rows {
-            let target = row.try_get::<Vec<u8>>("", "child_id")?;
-            if visited.insert(target.clone()) {
+            let target = row.try_get::<i64>("", "child_key")?;
+            if visited.insert(target) {
                 targets.push(target);
             }
         }
@@ -207,7 +214,7 @@ pub(super) async fn small_descendants(
             let live = live_descendant_items(input, key, batch);
             require_bindings(tx.get_database_backend(), &live)?;
             for row in db!(tx.query_all(&live))? {
-                frontier.push_back(row.try_get::<Vec<u8>>("", "item_id")?);
+                frontier.push_back(row.try_get::<i64>("", "local_id")?);
             }
         }
     }
@@ -215,7 +222,7 @@ pub(super) async fn small_descendants(
 }
 
 /// Drive Item point lookups from a proven complete scope in the same snapshot.
-/// Retain UUID membership and obtain local_id once from each existing Item row.
+/// Keep the traversal and the final point lookup in the same local-key domain.
 pub(super) fn apply_small_descendants(
     input: &QuerySource,
     select: &mut SelectStatement,
@@ -235,7 +242,7 @@ pub(super) fn apply_small_descendants(
         .from_clear()
         .from(Alias::new("small_descendants"))
         .cross_join(input.table_as(QueryTable::Item, "i"))
-        .and_where(col("i", "item_id").eq(col("small_descendants", "id")))
+        .and_where(col("i", "local_id").eq(col("small_descendants", "id")))
         .with_cte(WithClause::new().cte(cte).to_owned());
     Ok(())
 }
@@ -263,7 +270,7 @@ pub(super) fn apply_reachable(
             select.and_where(col("i", "item_id").ne(physical_keys::uuid_bytes(root)?));
         }
     } else {
-        select.and_where(col("i", "item_id").in_subquery(members));
+        select.and_where(col("i", "local_id").in_subquery(members));
     }
     Ok(())
 }
@@ -294,7 +301,7 @@ fn reachable_query(
     };
     let (source, target) = endpoints(direction);
     let mut seed = Query::select();
-    seed.expr(col("rn", "item_id"))
+    seed.expr(col("rn", "local_id"))
         .from(input.table_as(QueryTable::Item, "rn"))
         .cond_where(input.scope(key, "rn"))
         .and_where(col("rn", "item_id").eq(if reverse_candidate {
@@ -307,7 +314,7 @@ fn reachable_query(
     // SQLite preserves CROSS JOIN order. Expand the current recursive node
     // through its adjacency index before checking the target, instead of
     // rescanning every edge of this relation for each recursive node.
-    step.expr(col("rn", "item_id"))
+    step.expr(col("rn", "local_id"))
         .from_as(Alias::new("reachable"), Alias::new("r"))
         .cross_join(input.table_as(QueryTable::Edge, "re"))
         .cond_where(
@@ -324,7 +331,7 @@ fn reachable_query(
         .cond_where(
             Cond::all()
                 .add(physical_keys::same_space("rn", "re"))
-                .add(col("rn", "item_id").eq(col("re", target)))
+                .add(col("rn", "local_id").eq(col("re", target)))
                 .add(col("rn", "alive").eq(true)),
         );
     let mut cte = CommonTableExpression::new();
@@ -349,11 +356,17 @@ fn reachable_query(
         // reversed relation. EXISTS can stop as soon as it sees the root.
         members
             .expr(Expr::val(1))
-            .and_where(Expr::col(Alias::new("id")).eq(physical_keys::uuid_bytes(root)?));
+            .and_where(Expr::col(Alias::new("id")).eq(physical_keys::item_key(
+                input.dictionary_space(key),
+                physical_keys::uuid_bytes(root)?,
+            )));
     } else {
         members.column(Alias::new("id"));
         if !include_self {
-            members.and_where(Expr::col(Alias::new("id")).ne(physical_keys::uuid_bytes(root)?));
+            members.and_where(Expr::col(Alias::new("id")).ne(physical_keys::item_key(
+                input.dictionary_space(key),
+                physical_keys::uuid_bytes(root)?,
+            )));
         }
     }
     Ok(Some(members))
@@ -381,14 +394,14 @@ pub(super) fn evidence(
     };
     let (source, target) = endpoints(direction);
     // Keep a constant target from driving its full fanout for every owner.
-    // The expression barrier preserves UUID bytes while the owner adjacency
+    // The expression barrier preserves the integer key while the owner adjacency
     // remains the searchable endpoint on both database backends.
-    let target_id: Expr = Func::coalesce([col(&edge, target), col(&edge, target)]).into();
+    let target_key: Expr = Func::coalesce([col(&edge, target), col(&edge, target)]).into();
     let mut evidence = Query::select();
     evidence
         .from(input.table_as(QueryTable::Edge, &edge))
         .and_where(physical_keys::same_space(&edge, owner))
-        .and_where(col(&edge, source).eq(col(owner, "item_id")))
+        .and_where(col(&edge, source).eq(col(owner, "local_id")))
         .and_where(col(&edge, "relation_id").eq(physical_keys::name_expr(
             input.dictionary_space(key),
             relation,
@@ -398,9 +411,10 @@ pub(super) fn evidence(
         .cond_where(
             Cond::all()
                 .add(physical_keys::same_space(&node, &edge))
-                .add(col(&node, "item_id").eq(target_id.clone()))
+                .add(col(&node, "local_id").eq(target_key))
                 .add(col(&node, "alive").eq(true)),
         );
+    let target_id = col(&node, "item_id");
     (evidence, edge, node, target_id)
 }
 
@@ -413,7 +427,7 @@ pub(super) fn membership(
 ) -> ItemResult<Expr> {
     Ok(match scope {
         ItemQueryScope::All => Expr::val(true),
-        ItemQueryScope::Reachable { .. } => col(owner, "item_id")
+        ItemQueryScope::Reachable { .. } => col(owner, "local_id")
             .in_subquery(reachable(input, key, scope)?.ok_or(ItemError::Schema)?),
         ItemQueryScope::Roots { relation } => {
             let (mut query, _, _, _) = evidence(
@@ -457,11 +471,7 @@ mod probe_tests {
             workspace_id: "space".into(),
         };
         let input = QuerySource::current();
-        let frontier: Vec<_> = (0..DESCENDANT_PROOF_BATCH)
-            .map(|index| {
-                physical_keys::uuid_bytes(&format!("00000000-0000-4000-8000-{index:012x}")).unwrap()
-            })
-            .collect();
+        let frontier: Vec<i64> = (1..=DESCENDANT_PROOF_BATCH as i64).collect();
         for limit in [1, (DESCENDANT_PROOF_EDGES + 1) as u64] {
             let adjacency = descendant_adjacency(&input, &key, "contains", &frontier, limit);
             for backend in [DbBackend::Sqlite, DbBackend::Postgres] {
@@ -472,19 +482,15 @@ mod probe_tests {
                 adjacency.build(PostgresQueryBuilder).1,
             ] {
                 for id in &frontier {
-                    assert!(
-                        values
-                            .0
-                            .contains(&sea_orm::sea_query::Value::from(id.clone()))
-                    );
+                    assert!(values.0.contains(&sea_orm::sea_query::Value::from(*id)));
                 }
             }
             for sql in [
                 adjacency.to_string(SqliteQueryBuilder),
                 adjacency.to_string(PostgresQueryBuilder),
             ] {
-                assert!(sql.starts_with("SELECT \"sd\".\"child_id\" FROM"), "{sql}");
-                assert!(sql.contains("\"sd\".\"parent_id\" IN ("), "{sql}");
+                assert!(sql.starts_with("SELECT \"sd\".\"child_key\" FROM"), "{sql}");
+                assert!(sql.contains("\"sd\".\"parent_key\" IN ("), "{sql}");
                 assert!(sql.contains("\"sd\".\"space_id\" = (SELECT"), "{sql}");
                 assert!(sql.contains("\"sd\".\"relation_id\" = (SELECT"), "{sql}");
                 assert!(sql.contains("\"sd\".\"alive\" = "), "{sql}");
@@ -511,7 +517,7 @@ mod probe_tests {
             live.to_string(SqliteQueryBuilder),
             live.to_string(PostgresQueryBuilder),
         ] {
-            assert!(sql.contains("\"sn\".\"item_id\" IN ("), "{sql}");
+            assert!(sql.contains("\"sn\".\"local_id\" IN ("), "{sql}");
             assert!(sql.contains("\"sn\".\"alive\" = "), "{sql}");
             assert!(
                 sql.ends_with(&format!("LIMIT {DESCENDANT_PROOF_BATCH}")),

@@ -71,15 +71,15 @@ fn select(
         )
         .expr_as(col("chosen", "edge_id"), Alias::new("related_edge_id"));
     let endpoint = match steps.last().ok_or(ItemError::InvalidPage)?.direction {
-        ItemRelationDirection::Outgoing => "child_id",
-        ItemRelationDirection::Incoming => "parent_id",
+        ItemRelationDirection::Outgoing => "child_key",
+        ItemRelationDirection::Incoming => "parent_key",
     };
     query.join(
         JoinType::LeftJoin,
         input.table_as(QueryTable::Item, "target"),
         Cond::all()
             .add(input.scope(key, "target"))
-            .add(col("target", "item_id").eq(col("chosen", endpoint)))
+            .add(col("target", "local_id").eq(col("chosen", endpoint)))
             .add(col("target", "alive").eq(true)),
     );
     plan::summaries(&mut query, "target");
@@ -97,21 +97,21 @@ fn retained_select(
 ) -> ItemResult<SelectStatement> {
     let mut with = plan.with.clone();
     let mut previous = "selection_units".to_owned();
-    let mut previous_id = "unit_id";
+    let mut previous_key = "unit_key";
     for (index, step) in steps.iter().enumerate() {
         let (from, to) = match step.direction {
-            ItemRelationDirection::Outgoing => ("parent_id", "child_id"),
-            ItemRelationDirection::Incoming => ("child_id", "parent_id"),
+            ItemRelationDirection::Outgoing => ("parent_key", "child_key"),
+            ItemRelationDirection::Incoming => ("child_key", "parent_key"),
         };
         let reachable = Query::select()
-            .column(Alias::new(previous_id))
+            .column(Alias::new(previous_key))
             .from(Alias::new(&previous))
             .to_owned();
         let edge = format!("related_e{index}");
         let mut edges = Query::select();
         edges
-            .expr_as(col(&edge, from), Alias::new("from_id"))
-            .expr_as(col(&edge, to), Alias::new("to_id"))
+            .expr_as(col(&edge, from), Alias::new("from_key"))
+            .expr_as(col(&edge, to), Alias::new("to_key"))
             .expr_as(col(&edge, "edge_id"), Alias::new("edge_id"))
             .expr_as(col(&edge, "space_id"), Alias::new("space_id"))
             .expr_as(col(&edge, "local_id"), Alias::new("local_id"))
@@ -125,13 +125,13 @@ fn retained_select(
         let edges = input.indexed_select(QueryTable::Edge, &edge, edges);
         let mut next = Query::select();
         next.expr_as(col("prev", "unit_id"), Alias::new("unit_id"))
-            .expr_as(col(&edge, "to_id"), Alias::new("target_id"))
+            .expr_as(col(&edge, "to_key"), Alias::new("target_key"))
             .from_subquery(edges, Alias::new(&edge))
             .join_as(
                 JoinType::InnerJoin,
                 Alias::new(&previous),
                 Alias::new("prev"),
-                col("prev", previous_id).eq(col(&edge, "from_id")),
+                col("prev", previous_key).eq(col(&edge, "from_key")),
             )
             // Keep the complete residual outside the union, with its original
             // public and private Edge keys. It need not consume binds per arm.
@@ -142,7 +142,15 @@ fn retained_select(
                 &edge,
             )?);
         let target = format!("related_t{index}");
-        plan::join_item_ordered(input, &mut next, key, &target, col(&edge, "to_id"), true);
+        plan::join_item_ordered(
+            input,
+            &mut next,
+            key,
+            &target,
+            "local_id",
+            col(&edge, "to_key"),
+            true,
+        );
         next.cond_where(graph_queries::date_item_predicate(
             input,
             &step.target_predicate,
@@ -151,12 +159,13 @@ fn retained_select(
         )?);
         if index + 1 == steps.len() {
             // Preserve the terminal edge UUID for the second ordering key.
-            next.expr_as(col(&edge, "edge_id"), Alias::new("edge_id"));
+            next.expr_as(col(&edge, "edge_id"), Alias::new("edge_id"))
+                .expr_as(col(&target, "item_id"), Alias::new("target_id"));
         }
         next.distinct();
         previous = format!("related_step_{index}");
         with.cte(plan::cte(&previous, next).materialized(true).to_owned());
-        previous_id = "target_id";
+        previous_key = "target_key";
     }
     let first = Query::select()
         .column((Alias::new("w"), Alias::new("edge_id")))

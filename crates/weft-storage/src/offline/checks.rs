@@ -115,12 +115,16 @@ async fn references(connection: &impl ConnectionTrait) -> Result<(), StoreError>
         )
         .await?;
     }
-    for endpoint in ["parent_id", "child_id"] {
+    for (endpoint_id, endpoint_key) in [("parent_id", "parent_key"), ("child_id", "child_key")] {
         // Tombstoned endpoints still exist; visibility is not a foreign-key constraint.
         reject(
             connection,
             EDGE,
-            missing(ITEM, &[("space_id", "space_id")], &[(endpoint, "item_id")]),
+            missing(
+                ITEM,
+                &[("space_id", "space_id")],
+                &[(endpoint_id, "item_id"), (endpoint_key, "local_id")],
+            ),
         )
         .await?;
     }

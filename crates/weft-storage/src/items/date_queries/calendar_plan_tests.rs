@@ -1384,12 +1384,12 @@ async fn related_calendar_extent_groups_and_unknown_probe_targets_after_edges() 
             .position(|line| line.starts_with("SEARCH source_t0 "))
             .unwrap();
         assert!(edge < target, "{details:#?}");
-        assert!(details[edge].contains("parent_id=?"), "{details:#?}");
+        assert!(details[edge].contains("parent_key=?"), "{details:#?}");
         for line in details.iter().filter(|line| {
             line.starts_with("SEARCH source_t0 ") || line.starts_with("SCAN source_t0 ")
         }) {
             assert!(
-                line.starts_with("SEARCH source_t0 ") && line.contains("item_id=?"),
+                line.starts_with("SEARCH source_t0 ") && line.contains("rowid=?"),
                 "{details:#?}"
             );
         }

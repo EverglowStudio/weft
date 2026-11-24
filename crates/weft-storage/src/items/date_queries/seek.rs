@@ -183,8 +183,8 @@ impl<'a> Seek<'a> {
             let target = format!("seek_t{index}");
             let terminal = index + 1 == steps.len();
             let (from, to) = match step.direction {
-                ItemRelationDirection::Outgoing => ("parent_id", "child_id"),
-                ItemRelationDirection::Incoming => ("child_id", "parent_id"),
+                ItemRelationDirection::Outgoing => ("parent_key", "child_key"),
+                ItemRelationDirection::Incoming => ("child_key", "parent_key"),
             };
             if terminal && *owner == DateSourceOwner::Target {
                 self.join_item(query, &target, "local_id", col("seek_time", "owner_key"));
@@ -199,9 +199,9 @@ impl<'a> Seek<'a> {
                 )));
             if terminal && *owner == DateSourceOwner::Edge {
                 query.and_where(col(&edge, "local_id").eq(col("seek_time", "owner_key")));
-                self.join_item(query, &target, "item_id", col(&edge, to));
+                self.join_item(query, &target, "local_id", col(&edge, to));
             } else {
-                query.and_where(col(&edge, to).eq(col(&target, "item_id")));
+                query.and_where(col(&edge, to).eq(col(&target, "local_id")));
             }
             query
                 .cond_where(graph_queries::date_edge_predicate(
@@ -221,7 +221,7 @@ impl<'a> Seek<'a> {
             } else {
                 format!("seek_t{}", index - 1)
             };
-            self.join_item(query, &previous, "item_id", col(&edge, from));
+            self.join_item(query, &previous, "local_id", col(&edge, from));
         }
         Ok("seek_unit".into())
     }

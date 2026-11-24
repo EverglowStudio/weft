@@ -1,4 +1,6 @@
 //! One SQL witness owns namespace, path and File; reduction precedes paging.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod adjacency_tests;
 mod bytes;
 mod cursor;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -35,6 +37,26 @@ fn col(table: &str, column: &str) -> Expr {
 struct Prepared {
     select: SelectStatement,
     cursor: cursor::Cursor,
+}
+
+// PostgreSQL needs the actual dictionary key to estimate a rare relation
+// against its per-column statistics. Resolve it inside the same read snapshot.
+async fn namespace_relation(
+    tx: &DatabaseTransaction,
+    input: &QuerySource,
+    key: &ItemSpaceKey,
+    relation: &str,
+) -> ItemResult<Option<i64>> {
+    let lookup = Query::select()
+        .column(Alias::new("name_id"))
+        .from(Alias::new("weft_item_name"))
+        .and_where(Expr::col(Alias::new("space_id")).eq(input.dictionary_space(key)))
+        .and_where(Expr::col(Alias::new("name")).eq(relation))
+        .to_owned();
+    db!(tx.query_one(&lookup))?
+        .map(|row| row.try_get("", "name_id"))
+        .transpose()
+        .map_err(Into::into)
 }
 
 async fn prepare(
@@ -87,12 +109,18 @@ async fn prepare(
     )?;
     let binding = plan.binding(key, &context)?;
     let cursor = cursor::Cursor::new(&request.after, binding, input.version().clone())?;
+    let namespace_relation = if request.position.is_none() {
+        namespace_relation(tx, &input, key, &request.namespace_relation).await?
+    } else {
+        None
+    };
     let select = sql::select(
         &input,
         key,
         &plan,
         &request,
         &cursor,
+        namespace_relation,
         tx.get_database_backend(),
     )?;
     graph_queries::require_bindings(tx.get_database_backend(), &select)?;

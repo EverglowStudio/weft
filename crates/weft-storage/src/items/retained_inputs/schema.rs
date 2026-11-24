@@ -24,6 +24,8 @@ pub(super) fn integer(name: &str) -> bool {
         name,
         "space_id"
             | "local_id"
+            | "parent_key"
+            | "child_key"
             | "owner_key"
             | "owner_kind"
             | "type_id"
@@ -76,7 +78,7 @@ pub(in crate::items) async fn create_schema(tx: &DatabaseTransaction) -> ItemRes
                 col(name),
             ));
         }
-        if matches!(name, "local_id" | "owner_key") {
+        if matches!(name, "local_id" | "owner_key" | "parent_key" | "child_key") {
             column.check(col(name).gt(0_i64));
         }
         if name == "owner_kind" {
@@ -260,7 +262,8 @@ async fn validate_owner_columns(
     name: &str,
 ) -> ItemResult<()> {
     let columns: &[&str] = match table {
-        QueryTable::Item | QueryTable::Edge => &["local_id"],
+        QueryTable::Item => &["local_id"],
+        QueryTable::Edge => &["local_id", "parent_key", "child_key"],
         QueryTable::Type
         | QueryTable::Property
         | QueryTable::Presence

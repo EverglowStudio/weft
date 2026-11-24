@@ -35,7 +35,7 @@ async fn assert_unseen_parent_index(f: &Fixture) {
             plan.iter().any(|detail| {
                 detail.starts_with("SEARCH e ")
                     && detail.contains("weft_mount_graph_id")
-                    && ["space_id=?", "parent_id=?", "relation_id=?", "alive=?"]
+                    && ["space_id=?", "parent_key=?", "relation_id=?", "alive=?"]
                         .iter()
                         .all(|constraint| detail.contains(constraint))
             }),

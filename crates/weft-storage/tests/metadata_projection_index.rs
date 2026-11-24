@@ -984,7 +984,7 @@ type SnapshotProperty = (
     Vec<u8>,
 );
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
 struct NineTableSnapshot {
     items: Vec<SnapshotItem>,
     edges: Vec<SnapshotEdge>,
@@ -1080,6 +1080,8 @@ async fn snapshot_nine_tables(store: &Store, key: &ItemSpaceKey) -> NineTableSna
             Alias::new("local_id"),
             Alias::new("edge_id"),
             Alias::new("doc_id"),
+            Alias::new("parent_key"),
+            Alias::new("child_key"),
             Alias::new("parent_id"),
             Alias::new("child_id"),
             Alias::new("relation_id"),
@@ -1096,12 +1098,16 @@ async fn snapshot_nine_tables(store: &Store, key: &ItemSpaceKey) -> NineTableSna
         let local_id: i64 = row.try_get("", "local_id").unwrap();
         let edge_id: Vec<u8> = row.try_get("", "edge_id").unwrap();
         let relation_id: i64 = row.try_get("", "relation_id").unwrap();
+        let parent = item_ids[&row.try_get::<i64>("", "parent_key").unwrap()].clone();
+        let child = item_ids[&row.try_get::<i64>("", "child_key").unwrap()].clone();
+        assert_eq!(parent, row.try_get::<Vec<u8>>("", "parent_id").unwrap());
+        assert_eq!(child, row.try_get::<Vec<u8>>("", "child_id").unwrap());
         edge_ids.insert(local_id, edge_id.clone());
         edges.push((
             edge_id,
             row.try_get("", "doc_id").unwrap(),
-            row.try_get("", "parent_id").unwrap(),
-            row.try_get("", "child_id").unwrap(),
+            parent,
+            child,
             names[&relation_id].clone(),
             row.try_get("", "types").unwrap(),
             row.try_get("", "position").unwrap(),
@@ -1801,8 +1807,20 @@ async fn stage3_partial_projection_contract(source_url: &str) {
         "peer live 9-table projection diverged from source"
     );
 
-    source.item_rebuild_from_genesis(&key).await.unwrap();
+    let checkpoint_state = source.item_rebuild(&key).await.unwrap();
+    let checkpoint = snapshot_nine_tables(&source, &key).await;
+    assert_eq!(live_source, checkpoint);
+    let genesis_state = source.item_rebuild_from_genesis(&key).await.unwrap();
+    assert_eq!(checkpoint_state, genesis_state);
     let rebuilt_source = snapshot_nine_tables(&source, &key).await;
+    let digest =
+        |projection: &NineTableSnapshot| blake3::hash(&serde_json::to_vec(projection).unwrap());
+    let checkpoint_digest = digest(&checkpoint);
+    let genesis_digest = digest(&rebuilt_source);
+    assert_eq!(checkpoint_digest, genesis_digest);
+    eprintln!(
+        "nine-table logical projection: checkpoint={checkpoint_digest} genesis={genesis_digest}"
+    );
     assert_eq!(
         live_source, rebuilt_source,
         "source live partial projection diverged from item_rebuild_from_genesis"

@@ -511,7 +511,7 @@ impl Store {
                     replay.check(
                         details.start(RebuildDetail::ItemsProject).finish(
                             async {
-                                bulk.flush_items(&tx).await?;
+                                bulk.flush_items(&tx, &mut directory).await?;
                                 bulk.flush_definitions(&tx).await
                             }
                             .await,

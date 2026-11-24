@@ -219,10 +219,7 @@ impl DateUnitPlan {
             &self.key,
             "i",
         )?)
-        .and_where(
-            self.plan
-                .no_raw_dates(col("i", "item_id"), col("i", "local_id"))?,
-        );
+        .and_where(self.plan.no_raw_dates(col("i", "local_id"))?);
         ordering.apply(&self.input, &mut page, &self.key, backend)?;
         Ok(graph_queries::require_bindings(backend, &page)
             .is_ok()

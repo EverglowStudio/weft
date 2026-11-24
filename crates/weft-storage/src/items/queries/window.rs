@@ -44,10 +44,7 @@ impl Store {
                     .and_where(directory_visible("b"))
                     .and_where(col("i", "item_id").gte(col("b", "item_id")));
             }
-            ItemChildrenAnchor::Entry {
-                parent_id,
-                entry_id,
-            } => {
+            ItemChildrenAnchor::Entry { entry_id, .. } => {
                 query
                     .join_as(
                         JoinType::InnerJoin,
@@ -55,8 +52,7 @@ impl Store {
                         Alias::new("b"),
                         Cond::all()
                             .add(physical_keys::same_space("b", "e"))
-                            .add(eq_col("b", "parent_id", "e", "parent_id"))
-                            .add(col("b", "parent_id").eq(physical_keys::uuid_bytes(parent_id)?))
+                            .add(eq_col("b", "parent_key", "e", "parent_key"))
                             .add(col("b", "edge_id").eq(physical_keys::uuid_bytes(entry_id)?)),
                     )
                     .and_where(col("b", "alive").eq(true))
@@ -70,7 +66,7 @@ impl Store {
                         Alias::new("bc"),
                         Cond::all()
                             .add(physical_keys::same_space("bc", "b"))
-                            .add(eq_col("bc", "item_id", "b", "child_id")),
+                            .add(eq_col("bc", "local_id", "b", "child_key")),
                     )
                     .and_where(col("bc", "alive").eq(true))
                     .and_where(directory_visible("bc"))

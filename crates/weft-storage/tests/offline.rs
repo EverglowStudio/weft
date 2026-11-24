@@ -250,6 +250,16 @@ async fn sql_orphans_unknown_states_and_ready_mismatches_are_not_repaired() {
             "child_id",
             Expr::val(uuid::Uuid::now_v7().as_bytes().to_vec()),
         ),
+        (
+            "weft_item_edge",
+            "parent_key",
+            Expr::col(Alias::new("child_key")),
+        ),
+        (
+            "weft_item_edge",
+            "child_key",
+            Expr::col(Alias::new("parent_key")),
+        ),
         ("weft_item_local_file", "hash", Expr::val("b".repeat(64))),
         ("weft_item_local_file", "verified_bytes", Expr::val(4_i64)),
         ("weft_item_local_file", "status", Expr::val("future-status")),
@@ -600,6 +610,16 @@ async fn ready_tombstones_are_enumerated_and_orphan_ready_rows_cannot_disappear_
             .await
             .unwrap();
         if orphan {
+            // Remove graph references before breaking only the Ready-file binding.
+            store
+                .connection()
+                .execute(
+                    Query::delete()
+                        .from_table(Alias::new("weft_item_edge"))
+                        .and_where(Expr::col(Alias::new("child_id")).eq(physical::uuid(&id))),
+                )
+                .await
+                .unwrap();
             store
                 .connection()
                 .execute(
