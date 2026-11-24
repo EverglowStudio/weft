@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Default, Clone)]
 struct TableLayout {
     columns: BTreeSet<&'static str>,
+    generated_column: Option<&'static str>,
     native_keys: &'static [&'static str],
     primary: Vec<&'static str>,
     indexes: BTreeMap<String, (Vec<&'static str>, bool)>,
@@ -100,6 +101,7 @@ fn layouts(backend: DbBackend) -> BTreeMap<String, TableLayout> {
                 (history_name.as_str(), &mut history),
             ] {
                 layout.columns.insert("leaf_key");
+                layout.generated_column = Some("leaf_key");
                 layout.index(format!("{name}_path_leaf"), eav::LEAF, false);
             }
         }
@@ -164,11 +166,12 @@ pub(super) async fn validate(conn: &impl ConnectionTrait) -> ItemResult<()> {
         }
     }
     let columns = match backend {
-        DbBackend::Sqlite => "SELECT t.name AS tbl, c.name, c.pk, lower(c.type) AS kind, c.[notnull] AS required, c.hidden=2 AND lower(c.type)='blob' AS virtual_blob
+        DbBackend::Sqlite => "SELECT t.name AS tbl, c.name, c.pk, lower(c.type) AS kind, c.[notnull] AS required,
+            c.hidden IN (2,3) AS is_generated, lower(c.type)='blob' AS is_binary
             FROM main.sqlite_schema t JOIN pragma_table_xinfo(t.name,'main') c
             WHERE t.type='table' AND (t.name='weft_item' OR t.name GLOB 'weft_item_*')",
         DbBackend::Postgres => "SELECT t.relname::text AS tbl, a.attname::text AS name, 0::bigint AS pk, format_type(a.atttypid,NULL) AS kind, a.attnotnull AS required,
-            a.attgenerated='v' AND a.atttypid='bytea'::regtype AS virtual_blob
+            a.attgenerated<>'' AS is_generated, a.atttypid='bytea'::regtype AS is_binary
             FROM pg_class t JOIN pg_attribute a ON a.attrelid=t.oid
             WHERE t.relnamespace=current_schema()::regnamespace AND t.relkind='r'
             AND (t.relname='weft_item' OR starts_with(t.relname::text,'weft_item_')) AND a.attnum>0 AND NOT a.attisdropped",
@@ -181,8 +184,10 @@ pub(super) async fn validate(conn: &impl ConnectionTrait) -> ItemResult<()> {
             continue;
         };
         let col: String = row.try_get("", "name")?;
+        let expected_generated = table.generated_column == Some(col.as_str());
         if !table.columns.remove(col.as_str())
-            || (col == "leaf_key" && !row.try_get::<bool>("", "virtual_blob")?)
+            || row.try_get::<bool>("", "is_generated")? != expected_generated
+            || (expected_generated && !row.try_get::<bool>("", "is_binary")?)
         {
             return Err(ItemError::Schema);
         }

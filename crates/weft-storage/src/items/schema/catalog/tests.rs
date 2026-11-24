@@ -112,3 +112,72 @@ async fn sqlite_rejects_plain_and_divergent_live_and_history_leaf_keys() {
 async fn postgres_rejects_plain_and_divergent_live_and_history_leaf_keys() {
     leaf_layout_contract(&std::env::var("WEFT_TEST_DATABASE_URL").unwrap()).await;
 }
+
+async fn generated_shuffle_key_contract(url: &str) {
+    Store::migrate(url).await.unwrap();
+    let conn = Database::connect(url).await.unwrap();
+    let tx = conn.begin().await.unwrap();
+    let indexes: Vec<_> = REBUILD_STANDARD_INDEXES
+        .iter()
+        .copied()
+        .filter(|(_, table, keys, _)| *table == "weft_item" && keys.contains(&"shuffle_key"))
+        .collect();
+    for &(name, _, _, _) in &indexes {
+        tx.execute(&Index::drop().name(name).to_owned())
+            .await
+            .unwrap();
+    }
+    tx.execute(
+        &Table::alter()
+            .table("weft_item")
+            .drop_column("shuffle_key")
+            .to_owned(),
+    )
+    .await
+    .unwrap();
+    // PostgreSQL can index a stored generated column, SQLite can index a virtual one.
+    let mut shuffle = ColumnDef::new("shuffle_key");
+    shuffle.big_integer().not_null().generated(
+        Expr::col("local_id"),
+        tx.get_database_backend() == DbBackend::Postgres,
+    );
+    tx.execute(
+        &Table::alter()
+            .table("weft_item")
+            .add_column(&mut shuffle)
+            .to_owned(),
+    )
+    .await
+    .unwrap();
+    create_standard_indexes(&tx, &indexes).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let open = Store::open_existing(url).await;
+    let offline = Store::check_offline(&conn).await;
+    assert_eq!(
+        (
+            matches!(open, Err(StoreError::Schema)),
+            matches!(offline, Err(StoreError::Schema))
+        ),
+        (true, true),
+        "both validators must reject a generated shuffle_key with otherwise valid indexes"
+    );
+    conn.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_rejects_generated_shuffle_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("shuffle.sqlite").display()
+    );
+    generated_shuffle_key_contract(&url).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "requires a fresh isolated WEFT_TEST_DATABASE_URL PostgreSQL database"]
+async fn postgres_rejects_generated_shuffle_key() {
+    generated_shuffle_key_contract(&std::env::var("WEFT_TEST_DATABASE_URL").unwrap()).await;
+}
