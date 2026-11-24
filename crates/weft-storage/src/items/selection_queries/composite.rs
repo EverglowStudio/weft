@@ -1,43 +1,11 @@
 //! Thin public reads over the same admitted terminal-assertion relation.
 use super::*;
 
-pub(super) fn binding(
-    key: &ItemSpaceKey,
-    plan: &plan::Plan,
-    context: &impl Serialize,
-) -> ItemResult<String> {
-    query_dsl::fingerprint(&(
-        CURSOR_VERSION,
-        key,
-        plan.assertion_identity
-            .as_ref()
-            .ok_or(ItemError::InvalidPage)?,
-        context,
-    ))
-}
-
-fn page(after: &str, limit: u32) -> ItemResult<()> {
+pub(super) fn page(after: &str, limit: u32) -> ItemResult<()> {
     if after.len() > MAX_CURSOR || !(1..=MAX_ITEM_PAGE).contains(&limit) {
         return Err(ItemError::InvalidPage);
     }
     Ok(())
-}
-impl ItemAssertionCountRequest {
-    pub fn validate(&self) -> ItemResult<()> {
-        Scope::Assertions(&self.selection).budget()?;
-        transport::bounded_json(self, MAX_ITEM_COMMAND_BYTES)?;
-        Ok(())
-    }
-}
-impl ItemAssertionGroupRequest {
-    pub fn validate(&self) -> ItemResult<()> {
-        Scope::Assertions(&self.selection)
-            .budget()?
-            .selector(&self.selector)?;
-        page(&self.after, self.limit)?;
-        transport::bounded_json(self, MAX_ITEM_COMMAND_BYTES)?;
-        Ok(())
-    }
 }
 impl ItemAssertionGroupLookupRequest {
     pub fn validate(&self) -> ItemResult<()> {
@@ -105,7 +73,20 @@ pub(super) enum Scope<'a> {
     Assertions(&'a ItemAssertionSelection),
 }
 
-impl Scope<'_> {
+impl<'a> Scope<'a> {
+    pub(super) fn expected(self) -> Option<&'a ItemReadVersion> {
+        match self {
+            Self::Units(_) => None,
+            Self::Assertions(selection) => Some(&selection.expected),
+        }
+    }
+    pub(super) fn tag<T>(self, units: T, assertions: T) -> T {
+        match self {
+            Self::Units(_) => units,
+            Self::Assertions(_) => assertions,
+        }
+    }
+
     pub(super) fn budget(self) -> ItemResult<validate::Budget> {
         let mut budget = validate::Budget::default();
         match self {
@@ -175,7 +156,7 @@ impl Scope<'_> {
                 plan.binding(read.key, &"selection_calendar")?,
                 plan.calendar_units(request)?,
             ),
-            Self::Assertions(_) => (binding(read.key, &plan, &"assertion_calendar")?, None),
+            Self::Assertions(_) => (plan.binding(read.key, &"assertion_calendar")?, None),
         };
         bounded(
             plan.date
@@ -206,25 +187,12 @@ impl Store {
 
 impl ItemAssertionCountRequest {
     async fn read(&self, read: Snapshot<'_>) -> ItemResult<DateCount> {
-        let (plan, _) = Scope::Assertions(&self.selection).plan(read, None)?;
-        plan.admit(read.tx).await?;
-        query_dsl::count(read.tx, &assertions::count(&plan, self.mode), self.mode).await
+        self.query().count(read, self.mode).await
     }
 }
 impl ItemAssertionGroupRequest {
     async fn read(&self, read: Snapshot<'_>) -> ItemResult<ItemGroupPage> {
-        let (plan, selector) =
-            Scope::Assertions(&self.selection).plan(read, Some(&self.selector))?;
-        plan.admit(read.tx).await?;
-        let selector = selector.ok_or(ItemError::InvalidPage)?;
-        let binding = read.binding(&binding(
-            read.key,
-            &plan,
-            &("assertion_groups", &selector, self.direction),
-        )?)?;
-        let mut cursor = Cursor::new(&self.after, binding, read.input.version().clone())?;
-        let select = cursor.group_select(&plan, &selector, self.direction, self.limit)?;
-        cursor.groups(read.all(&select).await?, self.limit)
+        self.query().groups(read).await
     }
 }
 impl ItemGroupLookupRequest {

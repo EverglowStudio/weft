@@ -20,15 +20,21 @@ pub(super) struct Calendar {
 #[derive(Clone, Debug)]
 pub(super) struct Bucket {
     pub key: DateGroupKey,
+    pub range: CalendarRange,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct CalendarRange {
     pub start_day: i64,
     pub end_day: i64,
     pub instants: Vec<(i64, i64)>,
 }
 
-pub(super) struct CalendarRange {
-    pub start_day: i64,
-    pub end_day: i64,
-    pub instants: Vec<(i64, i64)>,
+impl CalendarRange {
+    pub fn intervals(&self) -> impl Iterator<Item = (i32, i64, i64)> {
+        std::iter::once((1, self.start_day, self.end_day))
+            .chain(self.instants.iter().map(|&(lo, hi)| (0, lo, hi)))
+    }
 }
 
 impl Calendar {
@@ -85,16 +91,15 @@ impl Calendar {
     }
 
     pub fn bucket(&self, key: DateGroupKey) -> ItemResult<Bucket> {
-        let (start, end) = bounds(key)?;
-        let start_day = epoch_day(start)?;
-        let end_day = epoch_day(end)?;
-        let range = self.range(Some(start_day), Some(end_day))?;
         Ok(Bucket {
             key,
-            start_day,
-            end_day,
-            instants: range.instants,
+            range: self.bucket_range(key)?,
         })
+    }
+
+    pub fn bucket_range(&self, key: DateGroupKey) -> ItemResult<CalendarRange> {
+        let (start, end) = day_bounds(key)?;
+        self.range(Some(start), Some(end))
     }
 
     pub fn range(&self, start: Option<i64>, end: Option<i64>) -> ItemResult<CalendarRange> {
@@ -235,18 +240,24 @@ pub(super) fn bounds(key: DateGroupKey) -> ItemResult<(Date, Date)> {
         DateGroupKey::Day { year, month, day } => date(year, month, day)?,
         DateGroupKey::Unknown => return Err(ItemError::InvalidPage),
     };
-    let end = match key {
-        DateGroupKey::Year { year } => {
-            date(year.checked_add(1).ok_or(ItemError::InvalidPage)?, 1, 1)?
-        }
-        DateGroupKey::Month { year, month: 12 } => {
-            date(year.checked_add(1).ok_or(ItemError::InvalidPage)?, 1, 1)?
-        }
-        DateGroupKey::Month { year, month } => date(year, month + 1, 1)?,
-        DateGroupKey::Day { .. } => start.tomorrow().map_err(|_| ItemError::InvalidPage)?,
+    use jiff::ToSpan;
+    let span = match key {
+        DateGroupKey::Year { .. } => 1.year(),
+        DateGroupKey::Month { .. } => 1.month(),
+        DateGroupKey::Day { .. } => 1.day(),
         DateGroupKey::Unknown => return Err(ItemError::InvalidPage),
     };
-    Ok((start, end))
+    Ok((
+        start,
+        start
+            .checked_add(span)
+            .map_err(|_| ItemError::InvalidPage)?,
+    ))
+}
+
+pub(super) fn day_bounds(key: DateGroupKey) -> ItemResult<(i64, i64)> {
+    let (start, end) = bounds(key)?;
+    Ok((epoch_day(start)?, epoch_day(end)?))
 }
 
 pub(super) fn key_at(day: i64, granularity: DateGranularity) -> ItemResult<DateGroupKey> {
@@ -286,8 +297,8 @@ pub(super) fn parent_bounds(request: &DateGroupRequest) -> ItemResult<Option<(i6
         (DateGranularity::Year, None) => Ok(None),
         (DateGranularity::Month, Some(key @ DateGroupKey::Year { .. }))
         | (DateGranularity::Day, Some(key @ DateGroupKey::Month { .. })) => {
-            let (lo, hi) = bounds(key)?;
-            Ok(Some((epoch_day(lo)?, epoch_day(hi)? - 1)))
+            let (lo, hi) = day_bounds(key)?;
+            Ok(Some((lo, hi - 1)))
         }
         _ => Err(ItemError::InvalidPage),
     }
@@ -308,23 +319,23 @@ mod tests {
         for (key, hours) in [(day(2026, 3, 8), 23), (day(2026, 11, 1), 25)] {
             let b = ny.bucket(key).unwrap();
             assert_eq!(
-                b.instants.iter().map(|(lo, hi)| hi - lo).sum::<i64>(),
+                b.range.instants.iter().map(|(lo, hi)| hi - lo).sum::<i64>(),
                 hours * 3_600_000
             );
         }
         let skipped = zone("Pacific/Apia").bucket(day(2011, 12, 30)).unwrap();
-        assert!(skipped.instants.is_empty());
-        assert_eq!(skipped.end_day - skipped.start_day, 1);
+        assert!(skipped.range.instants.is_empty());
+        assert_eq!(skipped.range.end_day - skipped.range.start_day, 1);
     }
     #[test]
     fn midnight_rollback_intersects_both_sides_and_can_be_disjoint() {
         let calendar = zone("America/St_Johns");
         // In 1988 the 00:01 transition fell back two hours into the previous day.
         let b = calendar.bucket(day(1988, 10, 29)).unwrap();
-        assert_eq!(b.instants.len(), 2);
-        assert!(b.instants[0].1 < b.instants[1].0);
+        assert_eq!(b.range.instants.len(), 2);
+        assert!(b.range.instants[0].1 < b.range.instants[1].0);
         assert_eq!(
-            b.instants.iter().map(|(lo, hi)| hi - lo).sum::<i64>(),
+            b.range.instants.iter().map(|(lo, hi)| hi - lo).sum::<i64>(),
             93_540_000
         );
     }

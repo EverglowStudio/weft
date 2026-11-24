@@ -6,7 +6,7 @@ mod filename_candidates;
 mod filename_tests;
 mod filters;
 mod normalize;
-mod ordering;
+pub(in crate::items) mod ordering;
 mod page;
 pub(super) mod predicates;
 mod relations;

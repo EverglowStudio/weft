@@ -371,7 +371,7 @@ impl Selection {
 
     /// A complete date proof for one admitted Item. In particular, Related
     /// fields must traverse their own owners, not use LOCAL_UNIT's Unit shortcut.
-    pub fn local_dates(&self, unit: SelectStatement) -> ItemResult<(WithClause, String)> {
+    pub fn local_dates(&self, unit: SelectStatement) -> ItemResult<WithClause> {
         self.compile_local("date_seek_local_unit", "date_seek_local", unit, true)
     }
 
@@ -381,7 +381,7 @@ impl Selection {
         prefix: &str,
         row: SelectStatement,
         constants: bool,
-    ) -> ItemResult<(WithClause, String)> {
+    ) -> ItemResult<WithClause> {
         let mut with = WithClause::new();
         with.define(unit, row);
         let selected = self.relations(None).dates(
@@ -393,12 +393,7 @@ impl Selection {
             constants,
         )?;
         with.cte(selected);
-        let suffix = if one_unit_field(&self.value.fields).is_some() {
-            "selected"
-        } else {
-            "raw"
-        };
-        Ok((with, format!("{prefix}_{suffix}")))
+        Ok(with)
     }
 
     pub async fn admit(&self, tx: &DatabaseTransaction) -> ItemResult<()> {
@@ -460,25 +455,20 @@ impl Selection {
             return Ok(None);
         }
         let bounds = sql::calendar_bounds(&self.calendar, filter)?;
-        let (path, intervals) = if let Some(path) = &field.instant_path {
-            (path, bounds.instants)
+        let (family, path) = field.paths().next().ok_or(ItemError::InvalidPage)?;
+        let range = bounds.intervals().filter(|(f, _, _)| *f == family).fold(
+            Cond::any(),
+            |condition, (_, lo, hi)| {
+                let time = col("date_time", "time_key");
+                condition.add(time.clone().gte(lo).and(time.lt(hi)))
+            },
+        );
+        // A skipped local date can have no instant range.
+        let range = if range.is_empty() {
+            Cond::any().add(Expr::Constant(false.into()))
         } else {
-            (
-                field.civil_path.as_ref().ok_or(ItemError::InvalidPage)?,
-                vec![(bounds.start_day, bounds.end_day)],
-            )
+            range
         };
-        let mut range = Cond::any();
-        if intervals.is_empty() {
-            range = range.add(Expr::Constant(false.into()));
-        }
-        for (lo, hi) in intervals {
-            range = range.add(
-                Cond::all()
-                    .add(col("date_time", "time_key").gte(lo))
-                    .add(col("date_time", "time_key").lt(hi)),
-            );
-        }
         // The native Time key is unique per owner at this one path, including
         // Retained inputs. Repeated JSON values cannot consume extra slots.
         let limited = Query::select()
@@ -490,15 +480,8 @@ impl Selection {
                 col("date_time", "path_id").eq(physical_keys::path_expr(input.space(key), path)?),
             )
             .cond_where(range)
-            .limit(4097)
             .to_owned();
         let name = "date_time_candidates";
-        let overflow = Query::select()
-            .expr(Expr::Constant(1.into()))
-            .from(Alias::new(name))
-            .offset(4096)
-            .limit(1)
-            .to_owned();
         let mut chosen = Query::select();
         chosen
             .expr_as(col("i", "item_id"), "unit_id")
@@ -508,7 +491,6 @@ impl Selection {
             .cond_where(input.scope(key, "i"))
             .and_where(col("i", "alive").eq(true))
             .and_where(col("i", "local_id").eq(col("dc", "unit_key")))
-            .and_where(Expr::exists(overflow.clone()).eq(Expr::Constant(false.into())))
             .cond_where(query_dsl::item_matches(input, key, &self.value.query, "i")?);
         // A broad date range must not replace a sparse Type/equality driver
         // with a scan of every Time owner. Reuse its full original builder.
@@ -516,21 +498,17 @@ impl Selection {
         eligible
             .clear_selects()
             .expr_as(col("i", "item_id"), "unit_id")
-            .expr_as(col("i", "local_id"), "unit_key")
-            .and_where(Expr::exists(overflow).eq(Expr::Constant(true.into())));
-        Ok(Some(
-            chosen
-                .union(UnionType::All, eligible)
-                .with_cte(WithClause::new().materialize(name, limited).to_owned())
-                .to_owned(),
-        ))
+            .expr_as(col("i", "local_id"), "unit_key");
+        Ok(Some(query_dsl::bounded_driver(
+            name, limited, chosen, eligible,
+        )))
     }
 
     pub fn unit_membership(&self, filter: &DateMemberFilter) -> ItemResult<Option<Expr>> {
         if !(filter.unknown() || filter.bounded_range()) || self.unit_field().is_none() {
             return Ok(None);
         }
-        let (with, _) = self.compile_local(LOCAL_UNIT, "date_local", outer_unit(), false)?;
+        let with = self.compile_local(LOCAL_UNIT, "date_local", outer_unit(), false)?;
         let mut dates = sql::selected_dates_for_unit(&self.unit_key, "date_local_selected");
         Ok(Some(sql::filter_dates(
             &self.calendar,
@@ -553,23 +531,14 @@ impl Selection {
         if let Some(predicate) = self.unit_membership(filter)? {
             return Ok(Some(predicate));
         }
-        if filter.unknown() && !self.input.uses_history() {
+        if filter.unknown() {
             return Ok(Some(self.no_raw_dates(col("u", "unit_key"))?));
         }
-        let (with, raw) = self.local_dates(outer_unit())?;
-        let unknown = filter.unknown();
-        let dates = Query::select()
+        let with = self.local_dates(outer_unit())?;
+        let dates = rows("date_seek_local_selected", "d")
             .expr(Expr::Constant(1.into()))
-            .from_as(
-                Alias::new(if unknown {
-                    &raw
-                } else {
-                    "date_seek_local_selected"
-                }),
-                "d",
-            )
             .with_cte(with)
-            .to_owned();
+            .take();
         Ok(Some(sql::filter_dates(&self.calendar, filter, dates)?))
     }
 

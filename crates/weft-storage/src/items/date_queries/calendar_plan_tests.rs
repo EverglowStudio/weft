@@ -199,7 +199,10 @@ async fn seek_mixed_three_related_two_unit_fields_match_general_and_use_time_ord
         .collect();
     for direction in [ItemSortDirection::Asc, ItemSortDirection::Desc] {
         for limit in [1, 8] {
-            let mut expected: Vec<_> = buckets.iter().map(|bucket| bucket.start_day).collect();
+            let mut expected: Vec<_> = buckets
+                .iter()
+                .map(|bucket| bucket.range.start_day)
+                .collect();
             if direction == ItemSortDirection::Desc {
                 expected.reverse();
             }
@@ -324,7 +327,7 @@ async fn seek_related_target_and_edge_ties_reduce_before_calendar_membership() {
                     reduce == DateSourceReduce::AnyInRange
                         || *n == usize::from(reduce == DateSourceReduce::Latest)
                 })
-                .map(|(_, bucket)| bucket.start_day)
+                .map(|(_, bucket)| bucket.range.start_day)
                 .collect();
             assert_eq!(
                 seek_group_parity(&tx, &plan, &buckets, ItemSortDirection::Asc, 4).await,
@@ -513,7 +516,7 @@ async fn seek_higher_path_pruning_requires_the_same_owner_and_normalized_source(
             .unwrap()];
         assert_eq!(
             seek_group_parity(&tx, &plan, &buckets, ItemSortDirection::Asc, 1).await,
-            vec![buckets[0].start_day]
+            vec![buckets[0].range.start_day]
         );
     }
     // A higher priority on another owner defeats the lower candidate only
@@ -540,7 +543,7 @@ async fn seek_higher_path_pruning_requires_the_same_owner_and_normalized_source(
             .into();
         assert_eq!(
             seek_group_parity(&tx, &plan, &buckets, ItemSortDirection::Asc, 2).await,
-            vec![buckets[0].start_day]
+            vec![buckets[0].range.start_day]
         );
     }
     tx.rollback().await.unwrap();
@@ -710,7 +713,7 @@ async fn seek_supplied_units_remain_the_membership_authority() {
         .into();
     assert_eq!(
         seek_group_parity(&tx, &plan, &buckets, ItemSortDirection::Asc, 1).await,
-        vec![buckets[1].start_day]
+        vec![buckets[1].range.start_day]
     );
     tx.rollback().await.unwrap();
     store.close().await.unwrap();
@@ -1670,7 +1673,7 @@ async fn year_root_current_and_same_head_retained_seek_only_matching_items() {
             buckets[5..]
                 .iter()
                 .rev()
-                .map(|bucket| bucket.start_day)
+                .map(|bucket| bucket.range.start_day)
                 .collect::<Vec<_>>()
         );
     }

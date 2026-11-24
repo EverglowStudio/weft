@@ -44,14 +44,7 @@ pub(super) fn calendar_bounds(
     filter: &DateMemberFilter,
 ) -> ItemResult<calendar::CalendarRange> {
     match filter {
-        DateMemberFilter::Group { key } => {
-            let bucket = calendar.bucket(*key)?;
-            Ok(calendar::CalendarRange {
-                start_day: bucket.start_day,
-                end_day: bucket.end_day,
-                instants: bucket.instants,
-            })
-        }
+        DateMemberFilter::Group { key } => calendar.bucket_range(*key),
         DateMemberFilter::CalendarRange { start_day, end_day } => {
             calendar.range(*start_day, *end_day)
         }
@@ -72,7 +65,8 @@ pub(super) fn filter_dates(
         } => return Ok(Expr::exists(dates).not()),
         DateMemberFilter::Group { .. } | DateMemberFilter::CalendarRange { .. } => {
             let selected = calendar_bounds(calendar, filter)?;
-            let condition = intervals(selected.start_day, selected.end_day, &selected.instants)
+            let condition = selected
+                .intervals()
                 .fold(Cond::any(), |condition, (family, lo, hi)| {
                     condition.add(range(family, lo, hi))
                 });
@@ -339,14 +333,6 @@ pub(super) fn group_page(
         .take())
 }
 
-pub(super) fn intervals(
-    lo: i64,
-    hi: i64,
-    instants: &[(i64, i64)],
-) -> impl Iterator<Item = (i32, i64, i64)> {
-    std::iter::once((1, lo, hi)).chain(instants.iter().map(|&(lo, hi)| (0, lo, hi)))
-}
-
 pub(super) fn interval_row(family: Expr, lo: i64, hi: i64) -> SelectStatement {
     Query::select()
         .expr_as(family, "family")
@@ -358,9 +344,9 @@ pub(super) fn interval_row(family: Expr, lo: i64, hi: i64) -> SelectStatement {
 pub(super) fn ranges(buckets: &[calendar::Bucket]) -> ItemResult<SelectStatement> {
     let mut ranges: Option<SelectStatement> = None;
     for bucket in buckets {
-        for (family, lo, hi) in intervals(bucket.start_day, bucket.end_day, &bucket.instants) {
+        for (family, lo, hi) in bucket.range.intervals() {
             let mut row = interval_row(Expr::val(family), lo, hi);
-            row.expr_as(Expr::val(bucket.start_day), "bucket_day");
+            row.expr_as(Expr::val(bucket.range.start_day), "bucket_day");
             union(&mut ranges, row);
         }
     }

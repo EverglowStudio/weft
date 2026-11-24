@@ -332,16 +332,10 @@ fn bounded_integer_owners(
     bound: i64,
     type_id: &str,
 ) -> ItemResult<SelectStatement> {
-    let columns = || {
-        [
-            Alias::new("space_id"),
-            Alias::new("owner_kind"),
-            Alias::new("owner_key"),
-        ]
-    };
+    let columns = ["space_id", "owner_kind", "owner_key"];
     let mut limited = Query::select();
     limited
-        .columns(columns())
+        .columns(columns)
         .from(input.table_as(QueryTable::Time, "candidate"))
         .cond_where(input.scope(key, "candidate"))
         .and_where(col("candidate", "owner_kind").eq(OwnerKind::Item.as_i64()))
@@ -353,39 +347,22 @@ fn bounded_integer_owners(
             ItemPropertyOperator::Lt => col("candidate", "time_key").lt(bound),
             ItemPropertyOperator::Lte => col("candidate", "time_key").lte(bound),
             _ => return Err(ItemError::InvalidPage),
-        })
-        .limit(4097);
+        });
     let name = "integer_upper_candidates";
-    let overflow = Query::select()
-        .expr(Expr::Constant(1.into()))
+    let chosen = Query::select()
+        .columns(columns)
         .from(Alias::new(name))
-        .offset(4096)
-        .limit(1)
-        .to_owned();
-    let mut chosen = Query::select();
-    chosen
-        .columns(columns())
-        .from(Alias::new(name))
-        .and_where(Expr::exists(overflow.clone()).eq(Expr::Constant(false.into())));
+        .take();
     let mut typed = Query::select();
     typed
-        .columns(columns())
+        .columns(columns)
         .from(input.table_as(QueryTable::Type, "range_type"))
         .cond_where(input.scope(key, "range_type"))
         .and_where(col("range_type", "owner_kind").eq(OwnerKind::Item.as_i64()))
         .and_where(
             col("range_type", "type_id").eq(physical_keys::name_expr(input.space(key), type_id)),
-        )
-        .and_where(Expr::exists(overflow).eq(Expr::Constant(true.into())));
-    let cte = CommonTableExpression::new()
-        .table_name(Alias::new(name))
-        .materialized(true)
-        .query(limited)
-        .to_owned();
-    Ok(chosen
-        .union(UnionType::All, typed)
-        .with_cte(WithClause::new().cte(cte).to_owned())
-        .to_owned())
+        );
+    Ok(query_dsl::bounded_driver(name, limited, chosen, typed))
 }
 
 /// Bound raw Property rows before deduplicating owners. Several array values

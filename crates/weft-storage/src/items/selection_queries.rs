@@ -8,7 +8,7 @@ pub(in crate::items) mod validate;
 
 use super::{
     crdt, date_queries, graph_index, graph_queries, graph_schema, queries,
-    query_source::{OwnerRef, QuerySource, QueryTable},
+    query_source::{QuerySource, QueryTable},
     *,
 };
 use crate::{Store, repository::db};
@@ -56,69 +56,167 @@ enum Position {
 }
 type Cursor = query_dsl::PageCursor<Position, CURSOR_VERSION>;
 
+use composite::Scope;
 #[derive(Clone, Copy)]
-enum Request<'a> {
-    Groups(&'a ItemGroupRequest),
+enum Operation<'a> {
+    Groups(&'a ItemGroupSelector, ItemSortDirection),
     Members(&'a ItemSelectionMemberRequest),
-    Count(&'a ItemSelectionCountRequest),
+    Count(DateCountMode),
     Assertions(&'a ItemAssertionRequest),
 }
-impl<'a> Request<'a> {
-    fn scope(self) -> composite::Scope<'a> {
-        use composite::Scope::*;
-        match self {
-            Self::Groups(r) => Units(&r.scope),
-            Self::Members(r) => Units(&r.scope),
-            Self::Count(r) => Units(&r.scope),
-            Self::Assertions(r) => Assertions(&r.selection),
+
+/// The SQL operation and its anchored input are independent. Groups and counts
+/// use the same compiler for selected Items and selected terminal assertions.
+#[derive(Clone, Copy)]
+struct Request<'a> {
+    scope: Scope<'a>,
+    op: Operation<'a>,
+    after: &'a str,
+    limit: u32,
+}
+
+impl Request<'_> {
+    fn validate(self) -> ItemResult<()> {
+        composite::page(self.after, self.limit)?;
+        let mut budget = self.scope.budget()?;
+        match self.op {
+            Operation::Groups(selector, _) => budget.selector(selector),
+            Operation::Members(r) if r.order.len() > 4 => Err(ItemError::InvalidPage),
+            Operation::Assertions(r) => assertions::validate_order(&r.order),
+            _ => Ok(()),
         }
     }
-    fn page(&self) -> (&str, Option<u32>) {
-        match self {
-            Self::Groups(r) => (&r.after, Some(r.limit)),
-            Self::Members(r) => (&r.after, Some(r.limit)),
-            Self::Assertions(r) => (&r.after, Some(r.limit)),
-            Self::Count(_) => ("", None),
-        }
-    }
-    fn raw(&self) -> ItemResult<()> {
-        let (after, limit) = self.page();
-        if after.len() > MAX_CURSOR || limit.is_some_and(|n| !(1..=MAX_ITEM_PAGE).contains(&n)) {
-            return Err(ItemError::InvalidPage);
-        }
-        let mut budget = self.scope().budget()?;
-        match self {
-            Self::Groups(r) => budget.selector(&r.selector)?,
-            Self::Members(r) if r.order.len() > 4 => return Err(ItemError::InvalidPage),
-            Self::Assertions(r) => {
-                assertions::validate_order(&r.order)?;
+
+    async fn prepare(self, read: Snapshot<'_>) -> ItemResult<Prepared> {
+        let group = match self.op {
+            Operation::Groups(selector, _) => Some(selector),
+            _ => None,
+        };
+        let (mut plan, selector) = self.scope.plan(read, group)?;
+        let cursor = |plan: &plan::Plan, binding: String| {
+            Cursor::new(
+                self.after,
+                read.binding(&binding)?,
+                plan.input.version().clone(),
+            )
+        };
+        let mut ordering = None;
+        let (mut select, cursor) = match self.op {
+            Operation::Groups(_, direction) => {
+                let selector = selector.ok_or(ItemError::InvalidPage)?;
+                let tag = self.scope.tag("groups", "assertion_groups");
+                let cursor = cursor(&plan, plan.binding(read.key, &(tag, &selector, direction))?)?;
+                let select = cursor.group_select(&plan, &selector, direction, self.limit)?;
+                (select, cursor)
             }
-            _ => {}
+            Operation::Members(request) => {
+                let order = graph_queries::date_order_query(&request.order)?;
+                let cursor = cursor(&plan, plan.binding(read.key, &("members", &order))?)?;
+                let after = match &cursor.position {
+                    Position::Start => "",
+                    Position::Member { cursor } => cursor,
+                    _ => return Err(ItemError::InvalidPage),
+                };
+                plan.add_order(order.clone());
+                let sorted =
+                    graph_queries::DateOrdering::new(order, cursor.binding.clone(), after)?;
+                let page = request.member_page(&plan, &sorted)?;
+                ordering = Some(sorted);
+                (page, cursor)
+            }
+            Operation::Count(mode) => {
+                let select = match self.scope {
+                    Scope::Units(_) => plan.finish(count_rows(plan::units(), mode, "count_units")),
+                    Scope::Assertions(_) => assertions::count(&plan, mode),
+                };
+                (
+                    select,
+                    cursor(&plan, plan.binding(read.key, &("count", mode))?)?,
+                )
+            }
+            Operation::Assertions(request) => {
+                for key in &request.order {
+                    if let ItemAssertionOrder::EdgeInteger { path, .. } = key {
+                        plan.add_index(path);
+                    }
+                }
+                let binding =
+                    plan.binding(read.key, &("assertions", &request.order, &request.identity))?;
+                let cursor = cursor(&plan, binding)?;
+                let after = match &cursor.position {
+                    Position::Start => None,
+                    Position::Assertion { position } => Some(position),
+                    _ => return Err(ItemError::InvalidPage),
+                };
+                (assertions::select(&plan, request, after)?, cursor)
+            }
+        };
+        plan.admit(read.tx).await?;
+        if cursor.done {
+            select.and_where(Expr::val(false));
         }
-        Ok(())
+        graph_queries::require_bindings(read.input.backend(), &select)?;
+        Ok(Prepared {
+            select,
+            cursor,
+            ordering,
+            date: plan.date,
+        })
     }
 }
 
-macro_rules! request_validation {
-    ($ty:ty, $kind:ident) => {
+// The public structs retain their distinct wire shapes. These projections
+// borrow their common inputs without cloning possibly recursive predicates.
+macro_rules! query_requests {
+    (@op Groups, $r:ident) => { Operation::Groups(&$r.selector, $r.direction) };
+    (@op Count, $r:ident) => { Operation::Count($r.mode) };
+    (@op $page:ident, $r:ident) => { Operation::$page($r) };
+    (@window Count, $r:ident) => { ("", 1) };
+    (@window $page:ident, $r:ident) => { ($r.after.as_str(), $r.limit) };
+    ($($ty:ty => $scope:ident($field:ident) $op:ident, $bound:ident;)+) => {$(
         impl $ty {
-            /// Bound raw input before serialization at a transport boundary.
+            fn query(&self) -> Request<'_> {
+                let (after, limit) = query_requests!(@window $op, self);
+                Request {
+                    scope: Scope::$scope(&self.$field),
+                    op: query_requests!(@op $op, self),
+                    after,
+                    limit,
+                }
+            }
             pub fn validate(&self) -> ItemResult<()> {
-                let request = Request::$kind(self);
-                request.raw()?;
-                transport::bounded_json(self, MAX_ITEM_COMMAND_BYTES)
-                    .map(drop)
-                    .map_err(|_| ItemError::InvalidPage)
+                self.query().validate()?;
+                $bound(self)
             }
         }
-    };
+    )+};
 }
-request_validation!(ItemGroupRequest, Groups);
-request_validation!(ItemSelectionMemberRequest, Members);
-request_validation!(ItemSelectionCountRequest, Count);
-request_validation!(ItemAssertionRequest, Assertions);
+fn command(request: &impl Serialize) -> ItemResult<()> {
+    transport::bounded_json(request, MAX_ITEM_COMMAND_BYTES).map(drop)
+}
+fn page_command(request: &impl Serialize) -> ItemResult<()> {
+    command(request).map_err(|_| ItemError::InvalidPage)
+}
+query_requests! {
+    ItemGroupRequest => Units(scope) Groups, page_command;
+    ItemAssertionGroupRequest => Assertions(selection) Groups, command;
+    ItemSelectionCountRequest => Units(scope) Count, page_command;
+    ItemAssertionCountRequest => Assertions(selection) Count, command;
+    ItemSelectionMemberRequest => Units(scope) Members, page_command;
+    ItemAssertionRequest => Assertions(selection) Assertions, page_command;
+}
+
 impl ItemSelectionExplainRequest {
+    fn query(&self) -> Request<'_> {
+        match self {
+            Self::Groups { request } => request.query(),
+            Self::Members { request } => request.query(),
+            Self::Count { request } => request.query(),
+            Self::Assertions { request } => request.query(),
+        }
+    }
     pub fn validate(&self) -> ItemResult<()> {
+        // Size bounds apply to the request payload on both real reads and EXPLAIN.
         match self {
             Self::Groups { request } => request.validate(),
             Self::Members { request } => request.validate(),
@@ -133,87 +231,6 @@ struct Prepared {
     cursor: Cursor,
     ordering: Option<graph_queries::DateOrdering>,
     date: Option<date_queries::DateUnitPlan>,
-}
-
-impl Request<'_> {
-    async fn prepare(self, read: Snapshot<'_>) -> ItemResult<Prepared> {
-        let Snapshot { tx, input, key, .. } = read;
-        let request = self;
-        let group = if let Request::Groups(r) = request {
-            Some(&r.selector)
-        } else {
-            None
-        };
-        let (mut plan, selector) = self.scope().plan(read, group)?;
-        let order = if let Request::Members(r) = request {
-            let order = graph_queries::date_order_query(&r.order)?;
-            plan.add_order(order.clone());
-            Some(order)
-        } else {
-            None
-        };
-        if let Request::Assertions(r) = request {
-            for order in &r.order {
-                if let ItemAssertionOrder::EdgeInteger { path, .. } = order {
-                    plan.add_index(path);
-                }
-            }
-        }
-        let binding = match request {
-            Request::Groups(r) => plan.binding(key, &("groups", &selector, r.direction))?,
-            Request::Members(_) => plan.binding(key, &("members", &order))?,
-            Request::Count(r) => plan.binding(key, &("count", r.mode))?,
-            Request::Assertions(r) => {
-                composite::binding(key, &plan, &("assertions", &r.order, &r.identity))?
-            }
-        };
-        let binding = read.binding(&binding)?;
-        let cursor = Cursor::new(request.page().0, binding, input.version().clone())?;
-        plan.admit(tx).await?;
-        let mut ordering = None;
-        let mut select = match request {
-            Request::Groups(r) => cursor.group_select(
-                &plan,
-                selector.as_ref().ok_or(ItemError::InvalidPage)?,
-                r.direction,
-                r.limit,
-            )?,
-            Request::Members(r) => {
-                let after = match &cursor.position {
-                    Position::Start => "",
-                    Position::Member { cursor } => cursor,
-                    _ => return Err(ItemError::InvalidPage),
-                };
-                let sorted = graph_queries::DateOrdering::new(
-                    order.ok_or(ItemError::InvalidPage)?,
-                    cursor.binding.clone(),
-                    after,
-                )?;
-                let page = r.member_page(&plan, &sorted)?;
-                ordering = Some(sorted);
-                page
-            }
-            Request::Count(r) => plan.finish(count_rows(plan::units(), r.mode, "count_units")),
-            Request::Assertions(r) => {
-                let after = match &cursor.position {
-                    Position::Start => None,
-                    Position::Assertion { position } => Some(position),
-                    _ => return Err(ItemError::InvalidPage),
-                };
-                assertions::select(&plan, r, after)?
-            }
-        };
-        if cursor.done && !matches!(request, Request::Groups(_)) {
-            select.and_where(Expr::val(false));
-        }
-        graph_queries::require_bindings(tx.get_database_backend(), &select)?;
-        Ok(Prepared {
-            select,
-            cursor,
-            ordering,
-            date: plan.date,
-        })
-    }
 }
 
 fn bounded<T: Serialize>(value: T) -> ItemResult<T> {
@@ -234,11 +251,7 @@ impl Cursor {
             Position::Group { key } => Some(key),
             _ => return Err(ItemError::InvalidPage),
         };
-        let mut select = groups::select(plan, selector, direction, after, limit)?;
-        if self.done {
-            select.and_where(Expr::val(false));
-        }
-        Ok(select)
+        groups::select(plan, selector, direction, after, limit)
     }
     fn groups(&mut self, rows: Vec<QueryResult>, limit: u32) -> ItemResult<ItemGroupPage> {
         let entries = self.page(rows, limit, groups::group_key, |row, _| {
@@ -274,39 +287,31 @@ impl Store {
         request: &ItemSelectionExplainRequest,
     ) -> ItemResult<Vec<String>> {
         request.validate()?;
-        let query = match request {
-            ItemSelectionExplainRequest::Groups { request } => Request::Groups(request),
-            ItemSelectionExplainRequest::Members { request } => Request::Members(request),
-            ItemSelectionExplainRequest::Count { request } => Request::Count(request),
-            ItemSelectionExplainRequest::Assertions { request } => Request::Assertions(request),
-        };
-        let expected = match query {
-            Request::Assertions(r) => Some(&r.selection.expected),
-            _ => None,
-        };
-        self.read_item_query(key, point, expected, async |tx, input| {
-            let plan = query
-                .prepare(Snapshot {
-                    tx,
-                    input,
-                    key,
-                    point,
-                })
-                .await?;
-            bounded(query_dsl::explain(tx, &plan.select).await?)
+        let query = request.query();
+        self.read_item_query(key, point, query.scope.expected(), async |read| {
+            let plan = query.prepare(read).await?;
+            bounded(query_dsl::explain(read.tx, &plan.select).await?)
         })
         .await
     }
 }
 
-impl ItemGroupRequest {
-    async fn read(&self, read: Snapshot<'_>) -> ItemResult<ItemGroupPage> {
-        let mut plan = Request::Groups(self).prepare(read).await?;
+impl Request<'_> {
+    async fn groups(self, read: Snapshot<'_>) -> ItemResult<ItemGroupPage> {
+        let mut plan = self.prepare(read).await?;
         plan.cursor
             .groups(read.all(&plan.select).await?, self.limit)
     }
+    async fn count(self, read: Snapshot<'_>, mode: DateCountMode) -> ItemResult<DateCount> {
+        let plan = self.prepare(read).await?;
+        query_dsl::count(read.tx, &plan.select, mode).await
+    }
 }
-
+impl ItemGroupRequest {
+    async fn read(&self, read: Snapshot<'_>) -> ItemResult<ItemGroupPage> {
+        self.query().groups(read).await
+    }
+}
 impl ItemSelectionMemberRequest {
     fn member_page(
         &self,
@@ -342,7 +347,7 @@ impl ItemSelectionMemberRequest {
             mut cursor,
             ordering,
             ..
-        } = Request::Members(self).prepare(read).await?;
+        } = self.query().prepare(read).await?;
         let ordering = ordering.ok_or(ItemError::InvalidPage)?;
         let entries = cursor.page(
             read.all(&select).await?,
@@ -365,8 +370,7 @@ impl ItemSelectionMemberRequest {
 
 impl ItemSelectionCountRequest {
     async fn read(&self, read: Snapshot<'_>) -> ItemResult<DateCount> {
-        let plan = Request::Count(self).prepare(read).await?;
-        query_dsl::count(read.tx, &plan.select, self.mode).await
+        self.query().count(read, self.mode).await
     }
 }
 
@@ -377,7 +381,7 @@ impl ItemAssertionRequest {
             mut cursor,
             date,
             ..
-        } = Request::Assertions(self).prepare(read).await?;
+        } = self.query().prepare(read).await?;
         let entries = cursor.page(
             read.all(&select).await?,
             self.limit,

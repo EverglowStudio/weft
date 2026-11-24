@@ -9,79 +9,28 @@ pub(super) struct Position {
     keys: Vec<SortKey>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum SortKey {
-    Title { bytes: String },
-    Integer { value: Option<i64> },
-}
+use graph_queries::ordering::{self, SortKey};
+pub(super) use ordering::validate_order;
 
 impl Position {
     pub fn row(row: &QueryResult, order: &[ItemAssertionOrder]) -> ItemResult<Self> {
-        let keys = order
-            .iter()
-            .enumerate()
-            .map(|(index, order)| {
-                let column = format!("assertion_sort_{index}");
-                Ok(match order {
-                    ItemAssertionOrder::Title { .. } => SortKey::Title {
-                        bytes: hex(&row.try_get::<Vec<u8>>("", &column)?),
-                    },
-                    ItemAssertionOrder::EdgeInteger { .. } => SortKey::Integer {
-                        value: row.try_get::<Option<i64>>("", &column)?,
-                    },
-                })
-            })
-            .collect::<ItemResult<Vec<_>>>()?;
         Ok(Self {
             unit_id: physical_keys::uuid_result(row, "", "unit_id")?,
             edge_id: physical_keys::uuid_result(row, "", "edge_edge_id")?,
-            keys,
+            keys: ordering::row_keys(row, order)?,
         })
     }
-
-    fn validate(&self, order: &[ItemAssertionOrder]) -> ItemResult<()> {
-        crdt::node_id(&self.unit_id).map_err(|_| ItemError::InvalidPage)?;
-        crdt::node_id(&self.edge_id).map_err(|_| ItemError::InvalidPage)?;
-        if self.keys.len() != order.len() {
-            return Err(ItemError::InvalidPage);
+    fn boundary(&self, order: &[ItemAssertionOrder]) -> ItemResult<(&[SortKey], Expr)> {
+        for id in [&self.unit_id, &self.edge_id] {
+            crdt::node_id(id).map_err(|_| ItemError::InvalidPage)?;
         }
-        for (key, order) in self.keys.iter().zip(order) {
-            match (key, order) {
-                (SortKey::Integer { .. }, ItemAssertionOrder::EdgeInteger { .. }) => {}
-                (SortKey::Title { bytes }, ItemAssertionOrder::Title { .. }) => {
-                    let bytes = unhex(bytes)?;
-                    let text = std::str::from_utf8(&bytes).map_err(|_| ItemError::InvalidPage)?;
-                    crdt::validate_text(text, MAX_ITEM_TITLE_BYTES)
-                        .map_err(|_| ItemError::InvalidPage)?;
-                }
-                _ => return Err(ItemError::InvalidPage),
-            }
-        }
-        Ok(())
+        ordering::validate_keys(order, &self.keys)?;
+        let tie = Expr::tuple([col("a", "unit_id"), col("a", "edge_id")]).gt(Expr::tuple([
+            Expr::val(physical_keys::uuid_bytes(&self.unit_id)?),
+            Expr::val(physical_keys::uuid_bytes(&self.edge_id)?),
+        ]));
+        Ok((&self.keys, tie))
     }
-}
-
-pub(super) fn validate_order(order: &[ItemAssertionOrder]) -> ItemResult<()> {
-    if order.len() > 4 {
-        return Err(ItemError::InvalidPage);
-    }
-    for (index, key) in order.iter().enumerate() {
-        if let ItemAssertionOrder::EdgeInteger { path, .. } = key {
-            validate::path(path)?;
-        }
-        if order[..index].iter().any(|other| match (key, other) {
-            (ItemAssertionOrder::Title { .. }, ItemAssertionOrder::Title { .. }) => true,
-            (
-                ItemAssertionOrder::EdgeInteger { path: a, .. },
-                ItemAssertionOrder::EdgeInteger { path: b, .. },
-            ) => a == b,
-            _ => false,
-        }) {
-            return Err(ItemError::InvalidPage);
-        }
-    }
-    Ok(())
 }
 
 pub(super) fn select(
@@ -90,9 +39,7 @@ pub(super) fn select(
     after: Option<&Position>,
 ) -> ItemResult<SelectStatement> {
     let (input, key, backend) = (&plan.input, &plan.key, plan.input.backend());
-    if let Some(after) = after {
-        after.validate(&request.order)?;
-    }
+    let boundary = after.map(|p| p.boundary(&request.order)).transpose()?;
     let mut ids = pairs(plan);
     if let Some(identity) = &request.identity {
         crdt::node_id(&identity.unit_id).map_err(|_| ItemError::InvalidPage)?;
@@ -124,69 +71,11 @@ pub(super) fn select(
     );
     plan::summaries(&mut select, "i");
     query_dsl::edge_summary(&mut select, "e");
-    let mut prefix = Cond::all();
-    let mut resume = Cond::any();
-    for (index, order) in request.order.iter().enumerate() {
-        let (sort, direction, nullable) = match order {
-            ItemAssertionOrder::Title { direction } => (col("i", "title_sort"), *direction, false),
-            ItemAssertionOrder::EdgeInteger { path, direction } => {
-                let alias = format!("assertion_order_{index}");
-                // The shared integer projection stores the earliest exact signed
-                // i64 at each owner/path, bound and compared as a native integer.
-                select.join(
-                    JoinType::LeftJoin,
-                    input.table_as(QueryTable::Time, &alias),
-                    input.owner_match(&alias, &OwnerRef::edge("e")).add(
-                        col(&alias, "path_id")
-                            .eq(physical_keys::path_expr(input.space(key), path)?),
-                    ),
-                );
-                (col(&alias, "time_key"), *direction, true)
-            }
-        };
-        if nullable {
-            select.order_by_expr(
-                Expr::case(sort.clone().is_null(), 1_i32)
-                    .finally(0_i32)
-                    .into(),
-                Order::Asc,
-            );
-        }
-        select
-            .expr_as(sort.clone(), Alias::new(format!("assertion_sort_{index}")))
-            .order_by_expr(sort.clone(), direction_sql(direction));
-        if let Some(after) = after {
-            let saved = match &after.keys[index] {
-                SortKey::Title { bytes } => Some(Expr::val(unhex(bytes)?)),
-                SortKey::Integer { value } => value.map(Expr::val),
-            };
-            match saved {
-                Some(value) => {
-                    let mut later =
-                        Cond::any().add(compare(sort.clone(), value.clone(), direction));
-                    if nullable {
-                        later = later.add(sort.clone().is_null());
-                    }
-                    resume = resume.add(prefix.clone().add(later));
-                    prefix = prefix.add(sort.eq(value));
-                }
-                None => {
-                    prefix = prefix.add(sort.is_null());
-                }
-            }
-        }
-    }
+    ordering::ordered_terms(input, &mut select, key, backend, &request.order, boundary)?;
     select
         .order_by(("a", "unit_id"), Order::Asc)
         .order_by(("a", "edge_id"), Order::Asc)
         .limit(u64::from(request.limit) + 1);
-    if let Some(after) = after {
-        let tie = Expr::tuple([col("a", "unit_id"), col("a", "edge_id")]).gt(Expr::tuple([
-            Expr::val(physical_keys::uuid_bytes(&after.unit_id)?),
-            Expr::val(physical_keys::uuid_bytes(&after.edge_id)?),
-        ]));
-        select.cond_where(resume.add(prefix.add(tie)));
-    }
     Ok(select.with_cte(with).to_owned())
 }
 

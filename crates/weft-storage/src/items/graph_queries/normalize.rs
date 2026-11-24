@@ -162,27 +162,10 @@ pub(super) fn query(query: &ItemQuery) -> ItemResult<ItemQuery> {
         query.scope,
         ItemQueryScope::Children { .. } | ItemQueryScope::Parents { .. }
     );
-    if query.order.len() > 4 || (has_edge && !query.order.is_empty()) {
+    if has_edge && !query.order.is_empty() {
         return Err(ItemError::InvalidPage);
     }
-    for (index, order) in query.order.iter().enumerate() {
-        if let ItemQueryOrder::Time { path: value, .. } = order {
-            path(value)?;
-        }
-        if query.order[..index]
-            .iter()
-            .any(|other| match (other, order) {
-                (ItemQueryOrder::Title { .. }, ItemQueryOrder::Title { .. })
-                | (ItemQueryOrder::Shuffle { .. }, ItemQueryOrder::Shuffle { .. }) => true,
-                (ItemQueryOrder::Time { path: a, .. }, ItemQueryOrder::Time { path: b, .. }) => {
-                    a == b
-                }
-                _ => false,
-            })
-        {
-            return Err(ItemError::InvalidPage);
-        }
-    }
+    ordering::validate_order(&query.order)?;
     let mut query = query.clone();
     predicate(&mut query.predicate, has_edge)?;
     budget(&query)?;

@@ -59,6 +59,27 @@ impl BindRelations for sea_orm::sea_query::WithClause {
     }
 }
 
+/// Use the index-driven arm only while its candidate scan fits the frontier.
+/// Both arms run in the same snapshot and the fallback always sees all rows.
+pub(super) fn bounded_driver(
+    name: &str,
+    mut candidates: SelectStatement,
+    mut small: SelectStatement,
+    mut complete: SelectStatement,
+) -> SelectStatement {
+    let overflow = Query::select()
+        .expr(Expr::Constant(1.into()))
+        .from(Alias::new(name))
+        .offset(4096)
+        .limit(1)
+        .take();
+    small.and_where(Expr::exists(overflow.clone()).eq(Expr::Constant(false.into())));
+    complete.and_where(Expr::exists(overflow).eq(Expr::Constant(true.into())));
+    let mut with = sea_orm::sea_query::WithClause::new();
+    with.materialize(name, candidates.limit(4097).take());
+    small.union(UnionType::All, complete).with_cte(with).take()
+}
+
 pub(super) fn count_rows(
     mut rows: SelectStatement,
     mode: super::DateCountMode,
@@ -590,9 +611,7 @@ macro_rules! snapshot_reads {
         pub async fn $at(&self,key:&ItemSpaceKey,point:&ItemReadPoint,request:&$ty) -> ItemResult<$reply> {
             let request = query_dsl::snapshot_reads!(@request request $(, $normalize $(($checked))?)?);
             let expected = query_dsl::snapshot_reads!(@version request $(, $($field).+)?);
-            self.read_item_query(key,point,expected,async |tx,input| {
-                request.$handler(query_dsl::Snapshot {tx,input,key,point}).await
-            }).await
+            self.read_item_query(key, point, expected, async |read| request.$handler(read).await).await
         }
     )+};
 }
@@ -606,7 +625,7 @@ impl crate::Store {
         key: &ItemSpaceKey,
         point: &super::ItemReadPoint,
         expected: Option<&super::ItemReadVersion>,
-        operation: impl AsyncFnOnce(&DatabaseTransaction, &QuerySource) -> ItemResult<T>,
+        operation: impl AsyncFnOnce(Snapshot<'_>) -> ItemResult<T>,
     ) -> ItemResult<T> {
         let tx = self.item_query_snapshot().await?;
         let result = async {
@@ -616,7 +635,13 @@ impl crate::Store {
             }
             // Backend query construction must not enlarge the caller's async
             // frame; one allocation per snapshot is independent of row count.
-            Box::pin(operation(&tx, &source)).await
+            Box::pin(operation(Snapshot {
+                tx: &tx,
+                input: &source,
+                point,
+                key,
+            }))
+            .await
         }
         .await;
         super::queries::finish_read(tx, result).await

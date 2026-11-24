@@ -186,7 +186,7 @@ impl<'a> Seek<'a> {
             .expr_as(col(unit, "item_id"), "unit_id")
             .expr_as(col(unit, "local_id"), "unit_key")
             .to_owned();
-        let (with, _) = self.plan.local_dates(local_unit)?;
+        let with = self.plan.local_dates(local_unit)?;
         let mut proof = Query::select();
         proof
             .expr(constant(1))
@@ -211,12 +211,6 @@ impl<'a> Seek<'a> {
     }
 
     fn unknown(&self) -> ItemResult<SelectStatement> {
-        let (with, raw) = self.plan.local_dates(selection::outer_unit())?;
-        let dates = Query::select()
-            .expr(constant(1))
-            .from(Alias::new(raw))
-            .with_cte(with)
-            .to_owned();
         let mut unknown = Query::select();
         if self.unit_predicate.is_some() {
             // Time cannot witness an undated Item. Stream the original admitted
@@ -229,7 +223,7 @@ impl<'a> Seek<'a> {
         }
         unknown
             .expr(constant(1))
-            .and_where(Expr::exists(dates).not())
+            .and_where(self.plan.no_raw_dates(col("u", "unit_key"))?)
             .limit(1);
         // No known-date filter admits an unknown unit. All and Unknown do.
         if matches!(&self.plan.calendar_member_filter, Some(filter)
@@ -269,7 +263,7 @@ pub(super) fn member_candidates(
     };
     let bounds = sql::calendar_bounds(&plan.calendar, filter)?;
     let mut ranges = None;
-    for (family, lo, hi) in sql::intervals(bounds.start_day, bounds.end_day, &bounds.instants) {
+    for (family, lo, hi) in bounds.intervals() {
         union(&mut ranges, sql::interval_row(constant(family), lo, hi));
     }
     let mut candidates = None;

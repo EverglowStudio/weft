@@ -17,17 +17,127 @@ pub(super) struct Cursor {
     keys: Vec<SortKey>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum SortKey {
+pub(in crate::items) enum SortKey {
     Id,
     Position { position: String },
     Title { bytes: String },
     Time { value: Option<i64> },
+    Integer { value: Option<i64> },
     Shuffle { value: i64 },
 }
 
 use query_dsl::{hex, unhex};
+
+/// One keyset implementation for both Item and terminal-assertion pages.
+/// The two integer variants retain the cursor discriminant of their public API.
+#[derive(Clone, Copy, PartialEq)]
+pub(in crate::items) enum SortField<'a> {
+    Title,
+    Time(&'a [String]),
+    EdgeInteger(&'a [String]),
+    Shuffle(u64),
+}
+
+pub(in crate::items) trait PageOrder {
+    const OUTPUT: &'static str;
+    fn term(&self) -> (SortField<'_>, ItemSortDirection);
+}
+
+impl PageOrder for ItemQueryOrder {
+    const OUTPUT: &'static str = "query_sort_key";
+    fn term(&self) -> (SortField<'_>, ItemSortDirection) {
+        match self {
+            Self::Title { direction } => (SortField::Title, *direction),
+            Self::Time { path, direction } => (SortField::Time(path), *direction),
+            Self::Shuffle { seed } => (SortField::Shuffle(*seed), ItemSortDirection::Asc),
+        }
+    }
+}
+impl PageOrder for ItemAssertionOrder {
+    const OUTPUT: &'static str = "assertion_sort";
+    fn term(&self) -> (SortField<'_>, ItemSortDirection) {
+        match self {
+            Self::Title { direction } => (SortField::Title, *direction),
+            Self::EdgeInteger { path, direction } => (SortField::EdgeInteger(path), *direction),
+        }
+    }
+}
+
+pub(in crate::items) fn validate_order<T: PageOrder>(orders: &[T]) -> ItemResult<()> {
+    if orders.len() > 4 {
+        return Err(ItemError::InvalidPage);
+    }
+    for (index, order) in orders.iter().enumerate() {
+        let field = order.term().0;
+        if let SortField::Time(path) | SortField::EdgeInteger(path) = field {
+            selection_queries::validate::path(path)?;
+        }
+        if orders[..index].iter().any(|o| {
+            let prior = o.term().0;
+            prior == field
+                || matches!(
+                    (prior, field),
+                    (SortField::Shuffle(_), SortField::Shuffle(_))
+                )
+        }) {
+            return Err(ItemError::InvalidPage);
+        }
+    }
+    Ok(())
+}
+
+pub(in crate::items) fn row_keys<T: PageOrder>(
+    row: &QueryResult,
+    orders: &[T],
+) -> ItemResult<Vec<SortKey>> {
+    orders
+        .iter()
+        .enumerate()
+        .map(|(index, order)| {
+            let column = format!("{}_{index}", T::OUTPUT);
+            Ok(match order.term().0 {
+                SortField::Title => SortKey::Title {
+                    bytes: hex(&row.try_get::<Vec<u8>>("", &column)?),
+                },
+                SortField::Time(_) => SortKey::Time {
+                    value: row.try_get("", &column)?,
+                },
+                SortField::EdgeInteger(_) => SortKey::Integer {
+                    value: row.try_get("", &column)?,
+                },
+                SortField::Shuffle(_) => SortKey::Shuffle {
+                    value: row.try_get("", &column)?,
+                },
+            })
+        })
+        .collect()
+}
+
+pub(in crate::items) fn validate_keys<T: PageOrder>(
+    orders: &[T],
+    keys: &[SortKey],
+) -> ItemResult<()> {
+    if keys.len() != orders.len() {
+        return Err(ItemError::InvalidPage);
+    }
+    for (order, key) in orders.iter().zip(keys) {
+        match (order.term().0, key) {
+            (SortField::Title, SortKey::Title { bytes }) => {
+                let bytes = unhex(bytes)?;
+                let title = std::str::from_utf8(&bytes).map_err(|_| ItemError::InvalidPage)?;
+                crdt::validate_text(title, MAX_ITEM_TITLE_BYTES)
+                    .map_err(|_| ItemError::InvalidPage)?;
+            }
+            (SortField::Time(_), SortKey::Time { .. })
+            | (SortField::EdgeInteger(_), SortKey::Integer { .. })
+            | (SortField::Shuffle(_), SortKey::Shuffle { .. }) => {}
+            _ => return Err(ItemError::InvalidPage),
+        }
+    }
+    Ok(())
+}
 
 pub(super) fn decode(after: &str, binding: &str, query: &ItemQuery) -> ItemResult<Option<Cursor>> {
     if after.is_empty() {
@@ -50,22 +160,7 @@ pub(super) fn decode(after: &str, binding: &str, query: &ItemQuery) -> ItemResul
             _ => return Err(ItemError::InvalidPage),
         }
     } else {
-        if cursor.keys.len() != query.order.len() {
-            return Err(ItemError::InvalidPage);
-        }
-        for (order, key) in query.order.iter().zip(&cursor.keys) {
-            match (order, key) {
-                (ItemQueryOrder::Title { .. }, SortKey::Title { bytes }) => {
-                    let bytes = unhex(bytes)?;
-                    let title = std::str::from_utf8(&bytes).map_err(|_| ItemError::InvalidPage)?;
-                    crdt::validate_text(title, MAX_ITEM_TITLE_BYTES)
-                        .map_err(|_| ItemError::InvalidPage)?;
-                }
-                (ItemQueryOrder::Time { .. }, SortKey::Time { .. }) => {}
-                (ItemQueryOrder::Shuffle { .. }, SortKey::Shuffle { .. }) => {}
-                _ => return Err(ItemError::InvalidPage),
-            }
-        }
+        validate_keys(&query.order, &cursor.keys)?;
     }
     Ok(Some(cursor))
 }
@@ -91,7 +186,7 @@ fn boundary(key: &Expr, saved: &SortKey, direction: ItemSortDirection) -> ItemRe
     let value = match saved {
         SortKey::Title { bytes } => Some(Expr::val(unhex(bytes)?)),
         SortKey::Shuffle { value } => Some(Expr::val(*value)),
-        SortKey::Time { value } => value.map(Expr::val),
+        SortKey::Time { value } | SortKey::Integer { value } => value.map(Expr::val),
         _ => return Err(ItemError::InvalidPage),
     };
     let Some(value) = value else {
@@ -105,7 +200,7 @@ fn boundary(key: &Expr, saved: &SortKey, direction: ItemSortDirection) -> ItemRe
         ItemSortDirection::Asc => key.clone().gt(value),
         ItemSortDirection::Desc => key.clone().lt(value),
     });
-    if matches!(saved, SortKey::Time { .. }) {
+    if matches!(saved, SortKey::Time { .. } | SortKey::Integer { .. }) {
         later = later.add(key.clone().is_null());
     }
     Ok((equal, later))
@@ -336,16 +431,43 @@ pub(super) fn apply(
         }
         return Ok(());
     }
+    let boundary = cursor
+        .map(|c| -> ItemResult<_> {
+            Ok((
+                c.keys.as_slice(),
+                col("i", "item_id").gt(physical_keys::uuid_bytes(&c.id)?),
+            ))
+        })
+        .transpose()?;
     select.clear_order_by();
+    ordered_terms(input, select, key, backend, &query.order, boundary)?;
+    select.order_by(("i", "item_id"), Order::Asc);
+    Ok(())
+}
+
+pub(in crate::items) fn ordered_terms<T: PageOrder>(
+    input: &QuerySource,
+    select: &mut SelectStatement,
+    key: &ItemSpaceKey,
+    backend: DbBackend,
+    orders: &[T],
+    saved: Option<(&[SortKey], Expr)>,
+) -> ItemResult<()> {
     let mut prefix = Cond::all();
     let mut resume = Cond::any();
-    for (index, order) in query.order.iter().enumerate() {
-        let (key, direction) = match order {
-            ItemQueryOrder::Title { direction } => (col("i", "title_sort"), *direction),
-            ItemQueryOrder::Time { path, direction } => {
-                let alias = format!("time_order_{index}");
+    for (index, order) in orders.iter().enumerate() {
+        let (field, direction) = order.term();
+        let key = match field {
+            SortField::Title => col("i", "title_sort"),
+            SortField::Time(path) | SortField::EdgeInteger(path) => {
+                let (alias, owner) = match field {
+                    SortField::EdgeInteger(_) => {
+                        (format!("assertion_order_{index}"), OwnerRef::edge("e"))
+                    }
+                    _ => (format!("time_order_{index}"), OwnerRef::item("i")),
+                };
                 // Existing projection: at most one earliest valid i64 per owner/path.
-                let matching = input.owner_match(&alias, &OwnerRef::item("i")).add(
+                let matching = input.owner_match(&alias, &owner).add(
                     col(&alias, "path_id")
                         .eq(physical_keys::path_expr(input.dictionary_space(key), path)?),
                 );
@@ -385,26 +507,21 @@ pub(super) fn apply(
                         .into(),
                     Order::Asc,
                 );
-                (key, *direction)
+                key
             }
-            ItemQueryOrder::Shuffle { seed } => {
-                (shuffle_key(backend, *seed)?, ItemSortDirection::Asc)
-            }
+            SortField::Shuffle(seed) => shuffle_key(backend, seed)?,
         };
         select
-            .expr_as(key.clone(), Alias::new(format!("query_sort_key_{index}")))
+            .expr_as(key.clone(), Alias::new(format!("{}_{index}", T::OUTPUT)))
             .order_by_expr(key.clone(), sql_direction(direction));
-        if let Some(cursor) = cursor {
-            let (equal, later) = boundary(&key, &cursor.keys[index], direction)?;
+        if let Some((keys, _)) = &saved {
+            let (equal, later) = boundary(&key, &keys[index], direction)?;
             resume = resume.add(prefix.clone().add(later));
             prefix = prefix.add(equal);
         }
     }
-    select.order_by((Alias::new("i"), Alias::new("item_id")), Order::Asc);
-    if let Some(cursor) = cursor {
-        select.cond_where(
-            resume.add(prefix.add(col("i", "item_id").gt(physical_keys::uuid_bytes(&cursor.id)?))),
-        );
+    if let Some((_, tie)) = saved {
+        select.cond_where(resume.add(prefix.add(tie)));
     }
     Ok(())
 }
@@ -430,20 +547,7 @@ pub(super) fn encode(
             SortKey::Id
         });
     }
-    for (index, order) in query.order.iter().enumerate() {
-        let column = format!("query_sort_key_{index}");
-        keys.push(match order {
-            ItemQueryOrder::Title { .. } => SortKey::Title {
-                bytes: hex(&row.try_get::<Vec<u8>>("", &column)?),
-            },
-            ItemQueryOrder::Time { .. } => SortKey::Time {
-                value: row.try_get::<Option<i64>>("", &column)?,
-            },
-            ItemQueryOrder::Shuffle { .. } => SortKey::Shuffle {
-                value: row.try_get("", &column)?,
-            },
-        });
-    }
+    keys.extend(row_keys(row, &query.order)?);
     let cursor = Cursor {
         version: CURSOR_VERSION,
         fingerprint: binding.to_owned(),

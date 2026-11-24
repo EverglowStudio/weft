@@ -309,6 +309,9 @@ impl Plan {
     }
 
     pub fn binding(&self, key: &ItemSpaceKey, context: &impl Serialize) -> ItemResult<String> {
+        if let Some(identity) = &self.assertion_identity {
+            return query_dsl::fingerprint(&(CURSOR_VERSION, key, identity, context));
+        }
         #[derive(Serialize)]
         enum SelectionIdentity<'a> {
             Query(&'a ItemQuery),

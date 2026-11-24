@@ -47,8 +47,8 @@ fn in_extent(key: DateGroupKey, extent: Option<(i64, i64)>) -> ItemResult<bool> 
     let Some((lo, hi)) = extent else {
         return Ok(false);
     };
-    let (start, end) = calendar::bounds(key)?;
-    Ok(calendar::epoch_day(start)? <= hi && calendar::epoch_day(end)? > lo)
+    let (start, end) = calendar::day_bounds(key)?;
+    Ok(start <= hi && end > lo)
 }
 
 fn advance(
@@ -59,10 +59,10 @@ fn advance(
     let Some((lo, hi)) = extent else {
         return Ok(None);
     };
-    let (start, end) = calendar::bounds(key)?;
+    let (start, end) = calendar::day_bounds(key)?;
     let finished = match direction {
-        ItemSortDirection::Asc => calendar::epoch_day(end)? > hi,
-        ItemSortDirection::Desc => calendar::epoch_day(start)? <= lo,
+        ItemSortDirection::Asc => end > hi,
+        ItemSortDirection::Desc => start <= lo,
     };
     if finished {
         return Ok(None);
@@ -133,7 +133,7 @@ pub(super) async fn page_bound(
             return Err(ItemError::StaleVersion);
         }
         if let Some(next) = cursor.next {
-            let day = calendar::epoch_day(calendar::bounds(next)?.0)?;
+            let day = calendar::day_bounds(next)?.0;
             if calendar::key_at(day, request.granularity)? != next
                 || !in_extent(next, cursor.extent)?
             {
