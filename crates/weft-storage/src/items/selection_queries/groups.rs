@@ -268,13 +268,18 @@ pub(super) fn group_key(row: &QueryResult) -> ItemResult<ItemGroupKey> {
             id: physical_keys::uuid_string(&data)?,
         },
         _ => ItemGroupKey::Scalar {
-            value: query_dsl::scalar_from_group(&kind, &data)?,
+            value: scalar(&kind, &data)?,
         },
     })
 }
 
 pub(in crate::items) fn scalar(kind: &str, data: &[u8]) -> ItemResult<ItemScalar> {
-    let value = std::str::from_utf8(data).map_err(|_| ItemError::InvalidPage)?;
+    let invalid = if kind == "float" {
+        ItemError::Schema
+    } else {
+        ItemError::InvalidPage
+    };
+    let value = std::str::from_utf8(data).map_err(|_| invalid)?;
     let scalar = match kind {
         "null" if value.is_empty() => ItemScalar::Null,
         "bool" if value == "0" || value == "1" => ItemScalar::Bool(value == "1"),
@@ -287,14 +292,13 @@ pub(in crate::items) fn scalar(kind: &str, data: &[u8]) -> ItemResult<ItemScalar
                 ItemScalar::Unsigned(u64::try_from(value).map_err(|_| ItemError::InvalidPage)?)
             }
         }
-        "float" if value.len() == 16 => {
-            let ordered = u64::from_str_radix(value, 16).map_err(|_| ItemError::InvalidPage)?;
-            let bits = if ordered >> 63 == 0 {
-                !ordered
-            } else {
-                ordered ^ (1_u64 << 63)
-            };
-            ItemScalar::Float(f64::from_bits(bits))
+        "float" => {
+            return value
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite())
+                .map(ItemScalar::Float)
+                .ok_or(ItemError::Schema);
         }
         "string" => ItemScalar::String(value.to_owned()),
         _ => return Err(ItemError::InvalidPage),

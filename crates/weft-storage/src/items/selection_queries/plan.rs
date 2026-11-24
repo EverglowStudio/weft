@@ -366,8 +366,7 @@ fn normalize_groups(groups: &[ItemGroupConstraint]) -> ItemResult<Vec<ItemGroupC
         group.selector = validate::selector(&group.selector)?;
         match (&group.selector, &mut group.key) {
             (ItemGroupSelector::Property { .. }, ItemGroupKey::Scalar { value }) => {
-                let (kind, data) = graph_index::scalar_key(value)?;
-                *value = groups::scalar(&kind, data.as_bytes())?;
+                value.normalize()?;
             }
             (ItemGroupSelector::Target { .. }, ItemGroupKey::Target { id }) => {
                 crdt::node_id(id).map_err(|_| ItemError::InvalidPage)?;

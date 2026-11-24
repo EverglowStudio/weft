@@ -80,6 +80,20 @@ pub(super) enum Value {
     },
 }
 
+impl ItemScalar {
+    /// Canonical public scalar for a filter or grouping key. Retain the exact
+    /// signed/unsigned domain and normalize both IEEE representations of zero.
+    pub(super) fn normalize(&mut self) -> ItemResult<()> {
+        match *self {
+            Self::Unsigned(n) if i64::try_from(n).is_ok() => *self = Self::Integer(n as i64),
+            Self::Float(n) if !n.is_finite() => return Err(ItemError::InvalidPage),
+            Self::Float(0.0) => *self = Self::Float(0.0),
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
 impl Value {
     fn unsigned(n: u64) -> Self {
         if let Ok(i) = i64::try_from(n) {

@@ -15,7 +15,7 @@ mod simple_owners;
 mod small_scope_tests;
 
 use super::{
-    crdt, graph_index, graph_schema,
+    crdt, graph_schema,
     physical_keys::OwnerKind,
     queries,
     query_source::{OwnerRef, QuerySource, QueryTable},

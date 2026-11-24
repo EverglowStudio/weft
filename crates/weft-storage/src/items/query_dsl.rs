@@ -1,7 +1,7 @@
 //! Scalar query templates shared by graph, selection, date and source-path reads.
 use super::{DateRelationStep, graph_queries};
 use super::{
-    ItemError, ItemGroupKey, ItemPropertyOperator, ItemResult, ItemScalar, ItemSpaceKey,
+    ItemError, ItemGroupKey, ItemPropertyOperator, ItemResult, ItemSpaceKey,
     eav::{self, Value},
     physical_keys,
     query_source::{OwnerRef, QuerySource, QueryTable},
@@ -268,21 +268,6 @@ pub(super) fn float_order(backend: DbBackend, kind: Expr, data: Expr) -> Expr {
     Expr::case(kind.eq(Expr::Constant("float".into())), number)
         .finally(Expr::Constant(0.0.into()))
         .into()
-}
-
-pub(super) fn scalar_from_group(kind: &str, data: &[u8]) -> ItemResult<ItemScalar> {
-    if kind == "float" {
-        let n: f64 = std::str::from_utf8(data)
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .ok_or(ItemError::Schema)?;
-        return if n.is_finite() {
-            Ok(ItemScalar::Float(n))
-        } else {
-            Err(ItemError::Schema)
-        };
-    }
-    super::selection_queries::groups::scalar(kind, data)
 }
 
 /// Cursors hold the physical scalar witness, with a bounded prefix and a

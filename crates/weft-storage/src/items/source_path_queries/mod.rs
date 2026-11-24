@@ -18,9 +18,9 @@ use super::{
     selection_queries::{plan, validate as selection_validate},
     *,
 };
-use crate::{Store, repository::db};
+use crate::Store;
 use sea_orm::{
-    ConnectionTrait, DatabaseTransaction, DbBackend, QueryResult,
+    ConnectionTrait, DbBackend, QueryResult,
     sea_query::{
         Alias, Cond, Expr, ExprTrait, Func, JoinType, Order, Query, SelectStatement, WithClause,
     },
@@ -36,26 +36,6 @@ struct Prepared {
     select: SelectStatement,
     hash_probe: Option<SelectStatement>,
     cursor: cursor::Cursor,
-}
-
-// PostgreSQL needs the actual dictionary key to estimate a rare relation
-// against its per-column statistics. Resolve it inside the same read snapshot.
-async fn namespace_relation(
-    tx: &DatabaseTransaction,
-    input: &QuerySource,
-    key: &ItemSpaceKey,
-    relation: &str,
-) -> ItemResult<Option<i64>> {
-    let lookup = Query::select()
-        .column("name_id")
-        .from("weft_item_name")
-        .and_where(Expr::col("space_id").eq(input.dictionary_space(key)))
-        .and_where(Expr::col("name").eq(relation))
-        .to_owned();
-    db!(tx.query_one(&lookup))?
-        .map(|row| row.try_get("", "name_id"))
-        .transpose()
-        .map_err(Into::into)
 }
 
 impl ItemSourceChildrenRequest {
@@ -106,7 +86,7 @@ impl ItemSourceChildrenRequest {
             position.validate()?;
         }
         let namespace_relation = if request.position.is_none() {
-            namespace_relation(tx, input, key, &request.namespace_relation).await?
+            input.name_id(tx, &request.namespace_relation).await?
         } else {
             None
         };

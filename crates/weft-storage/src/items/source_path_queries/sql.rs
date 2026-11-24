@@ -79,7 +79,7 @@ fn directories(backend: DbBackend) -> SelectStatement {
     result
 }
 
-fn empty_file_keys(query: &mut SelectStatement) {
+pub(super) fn empty_file_keys(query: &mut SelectStatement) {
     for column in ["source_id", "path_id", "edge_id"] {
         query.expr_as(Expr::val(Vec::<u8>::new()), Alias::new(column));
     }
@@ -228,21 +228,11 @@ pub(super) fn select(
         }
         with.define("source_children", children);
     } else {
-        let mut namespaces = rows("source_child_candidates", "c");
-        namespaces
-            .columns(
-                ["namespace_id", "namespace_key", "child_kind", "component"]
-                    .map(|name| ("c", name)),
-            )
-            .expr_as(col("c", "witness_source"), "anchor_source")
-            .and_where(col("c", "witness_source").is_not_null());
-        empty_file_keys(&mut namespaces);
         with.define(
             "source_namespace_ids",
             witnesses.namespace_ids(namespace_relation)?,
         )
-        .materialize("source_child_candidates", witnesses.namespaces()?)
-        .define("source_children", namespaces);
+        .materialize("source_children", witnesses.namespaces()?);
     }
     // Namespace candidates already resolved their local key. A file's final
     // key comes from its bounded Edge hydration. Directories have neither.
@@ -258,6 +248,9 @@ pub(super) fn select(
         .column(("c", "anchor_source"))
         .cond_where(exact(request)?)
         .limit(u64::from(request.limit) + 1);
+    if request.position.is_none() {
+        page.and_where(col("c", "anchor_source").is_not_null());
+    }
     if cursor.done {
         page.and_where(Expr::val(false));
     } else if let Some(position) = &cursor.position {

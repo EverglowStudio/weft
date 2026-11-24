@@ -3,7 +3,7 @@
 mod retained_tests;
 
 use super::{
-    ItemReadPoint, ItemReadVersion, ItemResult, ItemSpaceKey, RetainedItemInput,
+    ItemError, ItemReadPoint, ItemReadVersion, ItemResult, ItemSpaceKey, RetainedItemInput,
     physical_keys::OwnerKind, retained_inputs,
 };
 use sea_orm::{
@@ -342,6 +342,19 @@ impl QuerySource {
             covering_points: false,
             space_id: Some(super::physical_keys::find_space(tx, key).await?),
         })
+    }
+
+    /// Resolve a relation once in the caller's snapshot so the planner sees
+    /// the native dictionary key (including a known miss in an empty space).
+    pub(super) async fn name_id(
+        &self,
+        tx: &DatabaseTransaction,
+        name: &str,
+    ) -> ItemResult<Option<i64>> {
+        match self.space_id.ok_or(ItemError::Schema)? {
+            Some(space) => super::physical_keys::find_name(tx, space, name).await,
+            None => Ok(None),
+        }
     }
 
     pub(super) fn is_resolved(&self) -> bool {

@@ -379,7 +379,8 @@ impl Witnesses<'_> {
                 bytes::text(col("namespace_item", "title"), self.plan.input.backend())?,
                 "component",
             )
-            .expr_as(Expr::from(anchor), "witness_source");
+            .expr_as(Expr::from(anchor), "anchor_source");
+        sql::empty_file_keys(&mut query);
         Ok(query)
     }
 }

@@ -2,8 +2,8 @@
 use super::*;
 use crate::items::entities::{edge, item, space};
 use sea_orm::{
-    ActiveValue::NotSet, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, Set,
-    TransactionTrait, sea_query::Table,
+    ActiveValue::NotSet, ColumnTrait, DatabaseTransaction, EntityTrait, IntoActiveModel,
+    QueryFilter, Set, TransactionTrait, sea_query::Table,
 };
 use sea_orm::{
     Statement,
@@ -461,9 +461,7 @@ async fn contract(store: &Store, url: &str) {
     let input = QuerySource::resolve(&tx, &key, &ItemReadPoint::Current)
         .await
         .unwrap();
-    let relation = namespace_relation(&tx, &input, &key, "namespace")
-        .await
-        .unwrap();
+    let relation = input.name_id(&tx, "namespace").await.unwrap();
     let request = super::plan_tests::request();
     let plan = selection::plan(&input, &key, &request).unwrap();
     let namespace = witnesses::Witnesses {

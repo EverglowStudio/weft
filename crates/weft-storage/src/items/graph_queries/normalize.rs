@@ -8,19 +8,12 @@ fn filter(filter: &mut ItemFilter) -> ItemResult<()> {
     filter.types = crdt::canonical_types(&filter.types).map_err(|_| ItemError::InvalidPage)?;
     for property in &mut filter.properties {
         path(&property.path)?;
-        graph_index::scalar_key(&property.value)?;
+        property.value.normalize()?;
         if matches!(property.value, ItemScalar::Null | ItemScalar::Bool(_))
             && property.operator != ItemPropertyOperator::Eq
         {
             return Err(ItemError::InvalidPage);
         }
-        property.value = match property.value {
-            ItemScalar::Unsigned(value) if value <= i64::MAX as u64 => {
-                ItemScalar::Integer(value as i64)
-            }
-            ItemScalar::Float(0.0) => ItemScalar::Float(0.0),
-            ref value => value.clone(),
-        };
     }
     canonical_set(&mut filter.properties)
 }
