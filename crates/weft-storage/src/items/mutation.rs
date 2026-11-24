@@ -948,6 +948,7 @@ impl Store {
                 batch_id,
                 sequence: None,
                 change_sequence: None,
+                change_summary: None,
                 writer: None,
                 counter: None,
                 command_id: Some(command_id.into()),
@@ -1049,6 +1050,7 @@ impl Store {
                 bodies.push(id.as_str());
             }
         }
+        operation.change_summary = proj_ctx.summary.encoded()?;
         persistence::applied(tx, &mut row, &mut operation, &manifest).await?;
         // Body publication clock is acquired last, after all Loro work and Item writes.
         super::body::discovery::publish(tx, key, &bodies).await?;

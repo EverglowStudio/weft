@@ -1,0 +1,502 @@
+//! Bounded projection differences attached to the committed Item change sequence.
+use super::{
+    entities::{edge, item, operation, space},
+    persistence, physical_keys, queries, *,
+};
+use crate::{Store, repository::db};
+use sea_orm::{
+    ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
+    QuerySelect,
+    sea_query::{Alias, Expr, ExprTrait, Query, WithClause},
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+pub const MAX_CHANGE_SUMMARY_IDS: usize = 256;
+pub const MAX_CHANGE_SUMMARY_NAMES: usize = 256;
+pub const MAX_CHANGE_SUMMARY_BYTES: usize = 16 * 1024;
+const MAX_CHANGE_SUMMARY_BATCHES: u64 = 256;
+
+/// Edges added since the retained input. A changed or removed existing edge always
+/// invalidates an addition-only proof, including moves that leave the old parent.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct AddedItemRelation {
+    pub relation: String,
+    pub parent: String,
+    pub child: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ItemChangeSummary {
+    pub definitions_changed: bool,
+    pub items_overflow: bool,
+    pub edges_overflow: bool,
+    pub sets_overflow: bool,
+    pub touched_types: BTreeSet<String>,
+    pub membership_types: BTreeSet<String>,
+    pub untyped_membership: bool,
+    pub title_types: BTreeSet<String>,
+    pub untyped_titles: bool,
+    /// Changed top-level keys, including changes to nested values.
+    pub properties: BTreeSet<String>,
+    /// All changed object paths. Arrays are compared as values at their paths.
+    pub property_paths: BTreeSet<Vec<String>>,
+    pub relations: BTreeSet<String>,
+    pub files_changed: bool,
+    pub touched_item_ids: BTreeSet<String>,
+    pub created_item_ids: BTreeSet<String>,
+    pub membership_item_ids: BTreeSet<String>,
+    pub title_item_ids: BTreeSet<String>,
+    pub untyped_item_ids: BTreeSet<String>,
+    pub file_item_ids: BTreeSet<String>,
+    pub edge_endpoint_ids: BTreeSet<String>,
+    pub existing_edges_changed: bool,
+    pub added_edges: BTreeSet<AddedItemRelation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ItemChangeDelta {
+    Unchanged,
+    EpochChanged,
+    Overflow,
+    Summary(Box<ItemChangeSummary>),
+}
+
+fn add<T: Ord>(set: &mut BTreeSet<T>, value: T, bound: usize, overflow: &mut bool) {
+    if set.len() < bound {
+        set.insert(value);
+    } else if !set.contains(&value) {
+        *overflow = true;
+    }
+}
+
+impl ItemChangeSummary {
+    fn property_diff(
+        &mut self,
+        path: &mut Vec<String>,
+        old: Option<&serde_json::Value>,
+        new: Option<&serde_json::Value>,
+    ) {
+        if self.sets_overflow || old == new {
+            return;
+        }
+        add(
+            &mut self.property_paths,
+            path.clone(),
+            MAX_CHANGE_SUMMARY_NAMES,
+            &mut self.sets_overflow,
+        );
+        let left = old.and_then(serde_json::Value::as_object);
+        let right = new.and_then(serde_json::Value::as_object);
+        for key in left.into_iter().flat_map(|m| m.keys()).chain(
+            right
+                .into_iter()
+                .flat_map(|m| m.keys())
+                .filter(|k| left.is_none_or(|m| !m.contains_key(*k))),
+        ) {
+            if self.sets_overflow {
+                break;
+            }
+            path.push(key.clone());
+            self.property_diff(
+                path,
+                left.and_then(|m| m.get(key)),
+                right.and_then(|m| m.get(key)),
+            );
+            path.pop();
+        }
+    }
+
+    fn record_properties(&mut self, old: Option<&str>, new: &ItemProperties) -> ItemResult<()> {
+        if self.sets_overflow {
+            return Ok(());
+        }
+        let old: ItemProperties = old
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|_| ItemError::Schema)?
+            .unwrap_or_default();
+        for key in old
+            .keys()
+            .chain(new.keys().filter(|k| !old.contains_key(*k)))
+        {
+            if self.sets_overflow {
+                break;
+            }
+            if old.get(key) != new.get(key) {
+                add(
+                    &mut self.properties,
+                    key.clone(),
+                    MAX_CHANGE_SUMMARY_NAMES,
+                    &mut self.sets_overflow,
+                );
+                self.property_diff(&mut vec![key.clone()], old.get(key), new.get(key));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn record_item(
+        &mut self,
+        old: Option<&item::Model>,
+        new: &Item,
+        definitions_changed: bool,
+    ) -> ItemResult<()> {
+        self.definitions_changed |= definitions_changed;
+        // Readers conservatively invalidate on overflow; avoid more per-owner work in large batches.
+        if self.items_overflow || self.sets_overflow {
+            return Ok(());
+        }
+        let item = &new.summary;
+        let id = &item.id;
+        let old_types: Vec<String> = old
+            .map(|r| serde_json::from_str(&r.types))
+            .transpose()
+            .map_err(|_| ItemError::Schema)?
+            .unwrap_or_default();
+        let untyped = item.types.is_empty() || old.is_some() && old_types.is_empty();
+        add(
+            &mut self.touched_item_ids,
+            id.clone(),
+            MAX_CHANGE_SUMMARY_IDS,
+            &mut self.items_overflow,
+        );
+        if self.items_overflow {
+            return Ok(());
+        }
+        for ty in old_types.iter().chain(&item.types) {
+            add(
+                &mut self.touched_types,
+                ty.clone(),
+                MAX_CHANGE_SUMMARY_NAMES,
+                &mut self.sets_overflow,
+            );
+        }
+        if untyped {
+            self.untyped_item_ids.insert(id.clone());
+        }
+        if old.is_none() {
+            self.created_item_ids.insert(id.clone());
+        }
+        if old.is_none_or(|r| r.alive != item.alive || r.kind != crdt::kind_name(item.kind))
+            || old_types != item.types
+        {
+            self.membership_item_ids.insert(id.clone());
+            self.untyped_membership |= untyped;
+            for ty in old_types.iter().chain(&item.types) {
+                add(
+                    &mut self.membership_types,
+                    ty.clone(),
+                    MAX_CHANGE_SUMMARY_NAMES,
+                    &mut self.sets_overflow,
+                );
+            }
+        }
+        if old.is_none_or(|r| r.title != item.title) {
+            self.title_item_ids.insert(id.clone());
+            self.untyped_titles |= untyped;
+            for ty in old_types.iter().chain(&item.types) {
+                add(
+                    &mut self.title_types,
+                    ty.clone(),
+                    MAX_CHANGE_SUMMARY_NAMES,
+                    &mut self.sets_overflow,
+                );
+            }
+        }
+        if (item.kind == ItemContentKind::File || old.is_some_and(|r| r.kind == "file"))
+            && old.is_none_or(|r| {
+                r.kind != crdt::kind_name(item.kind)
+                    || r.alive != item.alive
+                    || r.file_hash.as_deref() != item.file.as_ref().map(|f| f.hash.as_str())
+                    || r.file_size != item.file.as_ref().map(|f| f.size as i64)
+                    || r.media_type.as_deref() != item.file.as_ref().map(|f| f.media_type.as_str())
+            })
+        {
+            self.files_changed = true;
+            self.file_item_ids.insert(id.clone());
+        }
+        self.record_properties(old.map(|r| r.properties.as_str()), &new.properties)
+    }
+
+    pub(super) fn record_edge(
+        &mut self,
+        old: Option<&edge::Model>,
+        relation: &str,
+        parent: &str,
+        child: &str,
+        properties: &ItemProperties,
+    ) -> ItemResult<()> {
+        if self.edges_overflow || self.sets_overflow {
+            return Ok(());
+        }
+        add(
+            &mut self.relations,
+            relation.into(),
+            MAX_CHANGE_SUMMARY_NAMES,
+            &mut self.sets_overflow,
+        );
+        for id in [parent, child] {
+            add(
+                &mut self.edge_endpoint_ids,
+                id.into(),
+                MAX_CHANGE_SUMMARY_IDS,
+                &mut self.edges_overflow,
+            );
+        }
+        if let Some(row) = old {
+            self.existing_edges_changed = true;
+            let old_parent = uuid::Uuid::from_slice(&row.parent_id)
+                .map_err(|_| ItemError::Schema)?
+                .to_string();
+            add(
+                &mut self.edge_endpoint_ids,
+                old_parent,
+                MAX_CHANGE_SUMMARY_IDS,
+                &mut self.edges_overflow,
+            );
+        } else {
+            add(
+                &mut self.added_edges,
+                AddedItemRelation {
+                    relation: relation.into(),
+                    parent: parent.into(),
+                    child: child.into(),
+                },
+                MAX_CHANGE_SUMMARY_IDS,
+                &mut self.edges_overflow,
+            );
+        }
+        self.record_properties(old.map(|r| r.properties.as_str()), properties)
+    }
+    fn overflowed(&self) -> bool {
+        self.items_overflow || self.edges_overflow || self.sets_overflow
+    }
+    pub(super) fn encoded(&self) -> ItemResult<Option<Vec<u8>>> {
+        if self.overflowed() {
+            return Ok(None);
+        }
+        let bytes = serde_json::to_vec(self).map_err(|_| ItemError::Schema)?;
+        Ok((bytes.len() <= MAX_CHANGE_SUMMARY_BYTES).then_some(bytes))
+    }
+    fn merge(&mut self, other: Self) {
+        self.definitions_changed |= other.definitions_changed;
+        self.untyped_membership |= other.untyped_membership;
+        self.untyped_titles |= other.untyped_titles;
+        self.files_changed |= other.files_changed;
+        self.existing_edges_changed |= other.existing_edges_changed;
+        self.items_overflow |= other.items_overflow;
+        self.edges_overflow |= other.edges_overflow;
+        self.sets_overflow |= other.sets_overflow;
+        macro_rules! merge_sets { ($limit:ident, $overflow:ident, $($field:ident),+) => {
+            $(for val in other.$field {add(&mut self.$field,val,$limit,&mut self.$overflow);})+
+        }}
+        merge_sets!(
+            MAX_CHANGE_SUMMARY_IDS,
+            items_overflow,
+            touched_item_ids,
+            created_item_ids,
+            membership_item_ids,
+            title_item_ids,
+            untyped_item_ids,
+            file_item_ids
+        );
+        merge_sets!(
+            MAX_CHANGE_SUMMARY_IDS,
+            edges_overflow,
+            edge_endpoint_ids,
+            added_edges
+        );
+        merge_sets!(
+            MAX_CHANGE_SUMMARY_NAMES,
+            sets_overflow,
+            touched_types,
+            membership_types,
+            title_types,
+            properties,
+            property_paths,
+            relations
+        );
+    }
+}
+
+async fn check_version(
+    tx: &DatabaseTransaction,
+    key: &ItemSpaceKey,
+    expected: &ItemReadVersion,
+) -> ItemResult<()> {
+    crdt::validate_key(key)?;
+    let (epoch, head, rebuild) = db!(space::Entity::find_by_id((
+        key.app_id.clone(),
+        key.workspace_id.clone()
+    ))
+    .select_only()
+    .columns([
+        space::Column::Epoch,
+        space::Column::ChangeHead,
+        space::Column::RebuildRequired
+    ])
+    .into_tuple::<(String, i64, bool)>()
+    .one(tx))?
+    .ok_or(ItemError::NotFound)?;
+    if rebuild {
+        return Err(ItemError::RebuildRequired);
+    }
+    if u64::try_from(head).ok() != Some(expected.change_head) || epoch != expected.epoch {
+        return Err(ItemError::StaleVersion);
+    }
+    Ok(())
+}
+
+impl Store {
+    pub async fn item_change_summary(
+        &self,
+        key: &ItemSpaceKey,
+        from: &ItemReadVersion,
+        expected: &ItemReadVersion,
+    ) -> ItemResult<ItemChangeDelta> {
+        let tx = self.item_query_snapshot().await?;
+        let result = async {
+            check_version(&tx, key, expected).await?;
+            if from == expected {
+                return Ok(ItemChangeDelta::Unchanged);
+            }
+            if from.epoch != expected.epoch || from.change_head > expected.change_head {
+                return Ok(ItemChangeDelta::EpochChanged);
+            }
+            let count = expected.change_head - from.change_head;
+            if count > MAX_CHANGE_SUMMARY_BATCHES {
+                return Ok(ItemChangeDelta::Overflow);
+            }
+            let rows = db!(persistence::operations(key)
+                .select_only()
+                .column(operation::Column::ChangeSummary)
+                .filter(operation::Column::ChangeSequence.gt(from.change_head as i64))
+                .filter(operation::Column::ChangeSequence.lte(expected.change_head as i64))
+                .order_by_asc(operation::Column::ChangeSequence)
+                .limit(MAX_CHANGE_SUMMARY_BATCHES)
+                .into_tuple::<Option<Vec<u8>>>()
+                .all(&tx))?;
+            if rows.len() as u64 != count {
+                return Ok(ItemChangeDelta::Overflow);
+            }
+            let mut merged = ItemChangeSummary::default();
+            for row in rows {
+                let Some(bytes) = row else {
+                    return Ok(ItemChangeDelta::Overflow);
+                };
+                if bytes.len() > MAX_CHANGE_SUMMARY_BYTES {
+                    return Err(ItemError::Schema);
+                }
+                merged.merge(serde_json::from_slice(&bytes).map_err(|_| ItemError::Schema)?);
+                if merged.overflowed() {
+                    return Ok(ItemChangeDelta::Overflow);
+                }
+            }
+            if merged.encoded()?.is_none() {
+                return Ok(ItemChangeDelta::Overflow);
+            }
+            Ok(ItemChangeDelta::Summary(Box::new(merged)))
+        }
+        .await;
+        queries::finish_read(tx, result).await
+    }
+
+    /// The version and both indexed directions are returned by a single read
+    /// statement, so PostgreSQL and SQLite certify exactly the same snapshot.
+    pub async fn item_incident_relations_checked(
+        &self,
+        key: &ItemSpaceKey,
+        expected: &ItemReadVersion,
+        item_ids: &[String],
+        relations: &[String],
+    ) -> ItemResult<bool> {
+        self.item_relations_checked(key, expected, item_ids, relations, None)
+            .await
+    }
+
+    /// A directed probe distinguishes anchors from representation children shared
+    /// by other anchors when narrowing the directories to rebuild.
+    pub async fn item_relations_checked(
+        &self,
+        key: &ItemSpaceKey,
+        expected: &ItemReadVersion,
+        item_ids: &[String],
+        relations: &[String],
+        direction: Option<ItemRelationDirection>,
+    ) -> ItemResult<bool> {
+        use super::query_dsl::{cte, field};
+        crdt::validate_key(key)?;
+        if item_ids.len() > MAX_CHANGE_SUMMARY_IDS || relations.len() > MAX_CHANGE_SUMMARY_NAMES {
+            return Err(ItemError::Capacity);
+        }
+        let bytes = item_ids
+            .iter()
+            .map(|id| physical_keys::uuid_bytes(id))
+            .collect::<ItemResult<Vec<_>>>()?;
+        let physical = physical_keys::space_expr(key);
+        let ids = Query::select()
+            .column(item::Column::LocalId)
+            .from(item::Entity)
+            .and_where(Expr::col(item::Column::SpaceId).eq(physical.clone()))
+            .and_where(item::Column::ItemId.is_in(bytes))
+            .to_owned();
+        let names = Query::select()
+            .column(Alias::new("name_id"))
+            .from(Alias::new("weft_item_name"))
+            .and_where(Expr::col(Alias::new("space_id")).eq(physical.clone()))
+            .and_where(Expr::col(Alias::new("name")).is_in(relations))
+            .to_owned();
+        let probe = |col| {
+            Expr::exists(
+                Query::select()
+                    .expr(1)
+                    .from(edge::Entity)
+                    .and_where(Expr::col(edge::Column::SpaceId).eq(physical.clone()))
+                    .and_where(Expr::col(col).in_subquery(field("endpoints", "local_id")))
+                    .and_where(edge::Column::Alive.eq(true))
+                    .and_where(
+                        Expr::col(edge::Column::RelationId)
+                            .in_subquery(field("relations", "name_id")),
+                    )
+                    .to_owned(),
+            )
+        };
+        let query = Query::select()
+            .columns([
+                space::Column::Epoch,
+                space::Column::ChangeHead,
+                space::Column::RebuildRequired,
+            ])
+            .expr_as(
+                match direction {
+                    Some(ItemRelationDirection::Incoming) => probe(edge::Column::ChildKey),
+                    Some(ItemRelationDirection::Outgoing) => probe(edge::Column::ParentKey),
+                    None => probe(edge::Column::ParentKey).or(probe(edge::Column::ChildKey)),
+                },
+                Alias::new("incident"),
+            )
+            .from(space::Entity)
+            .and_where(space::Column::AppId.eq(&key.app_id))
+            .and_where(space::Column::WorkspaceId.eq(&key.workspace_id))
+            .with_cte(
+                WithClause::new()
+                    .cte(cte("endpoints", ids))
+                    .cte(cte("relations", names))
+                    .to_owned(),
+            )
+            .to_owned();
+        let row = db!(self.connection.query_one(&query))?.ok_or(ItemError::NotFound)?;
+        if row.try_get::<bool>("", "rebuild_required")? {
+            return Err(ItemError::RebuildRequired);
+        }
+        let head = row.try_get::<i64>("", "change_head")?;
+        if row.try_get::<String>("", "epoch")? != expected.epoch
+            || u64::try_from(head).ok() != Some(expected.change_head)
+        {
+            return Err(ItemError::StaleVersion);
+        }
+        Ok(row.try_get("", "incident")?)
+    }
+}

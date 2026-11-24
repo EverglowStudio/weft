@@ -42,6 +42,7 @@ fn operation(m: &ItemManifest) -> operation::Model {
         batch_id: m.batch_id.clone(),
         sequence: None,
         change_sequence: None,
+        change_summary: None,
         writer: Some(m.writer.peer_id.to_string()),
         counter: Some(m.writer.counter as i32),
         command_id: Some(m.command_id.clone()),

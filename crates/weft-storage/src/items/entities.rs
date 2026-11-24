@@ -110,6 +110,8 @@ pub(super) mod operation {
         pub batch_id: String,
         pub sequence: Option<i64>,
         pub change_sequence: Option<i64>,
+        #[sea_orm(column_type = "Blob", nullable)]
+        pub change_summary: Option<Vec<u8>>,
         pub writer: Option<String>,
         pub counter: Option<i32>,
         pub command_id: Option<String>,

@@ -14,6 +14,7 @@ use sea_orm::{
     QueryOrder, QuerySelect, Set,
     sea_query::{Expr, ExprTrait, Query},
 };
+use std::collections::BTreeSet;
 use weft_storage::{
     Store,
     items::{ItemReadVersion, ItemSpaceKey},
@@ -85,6 +86,27 @@ async fn load(db: &impl ConnectionTrait, mount: &str, id: &str) -> CatalogResult
         .one(db)
         .await?
         .ok_or(CatalogError::StaleDirectory)
+}
+
+async fn checked_previous(
+    db: &impl ConnectionTrait,
+    candidate: &derived::Model,
+    previous: &DerivedBinding,
+) -> CatalogResult<derived::Model> {
+    let row = load(db, &candidate.mount_id, &previous.generation_id).await?;
+    let proposed = decode(candidate)?.binding;
+    if row.phase != "current"
+        || row.boundary_id != candidate.boundary_id
+        || decode(&row)?.binding != *previous
+        || previous.input.space != proposed.input.space
+        || previous.input.version.epoch != candidate.input_epoch
+        || previous.plan.digest != proposed.plan.digest
+        || previous.plan.format != proposed.plan.format
+        || previous.plan.root != proposed.plan.root
+    {
+        return Err(CatalogError::StaleDirectory);
+    }
+    Ok(row)
 }
 
 impl CatalogStore {
@@ -243,12 +265,75 @@ impl CatalogStore {
         sql::finish(tx, result).await
     }
 
+    pub async fn derived_input(&self, space: &ItemSpaceKey) -> CatalogResult<DerivedInputVersion> {
+        let tx = self.attribute_read_snapshot().await?;
+        let result = Store::item_state_in_transaction(&tx, space)
+            .await
+            .map(|state| DerivedInputVersion {
+                space: space.clone(),
+                version: ItemReadVersion::from(&state),
+            })
+            .map_err(CatalogError::from);
+        sql::finish(tx, result).await
+    }
+
+    /// Advance the checked input without allocating or changing a public inode.
+    pub async fn advance_derived_unchanged(
+        &self,
+        mount: &str,
+        current: &DerivedBinding,
+        target: &DerivedInputVersion,
+        plan: &DerivedPlan,
+    ) -> CatalogResult<bool> {
+        plan.validate()?;
+        if plan.digest != current.plan.digest
+            || plan.root != current.plan.root
+            || plan.format != current.plan.format
+            || target.space != current.input.space
+            || target.version.epoch != current.input.version.epoch
+            || target.version.change_head <= current.input.version.change_head
+        {
+            return Err(CatalogError::Conflict);
+        }
+        let tx = self.begin().await?;
+        let result = async {
+            let row = load(&tx, mount, &current.generation_id).await?;
+            if row.phase != "current" || decode(&row)?.binding != *current {
+                return Ok(false);
+            }
+            let state = Store::item_state_in_transaction(&tx, &target.space).await?;
+            if ItemReadVersion::from(&state) != target.version {
+                return Err(CatalogError::StaleDirectory);
+            }
+            let head = sql::number(target.version.change_head)?;
+            let mut active = row.clone().into_active_model();
+            active.input_head = Set(head);
+            active.dirty_head = Set(std::cmp::max(row.dirty_head, head));
+            active.plan = Set(encode_bounded(plan, MAX_PLAN_RECORD_BYTES)?);
+            derived::Entity::update(active).exec(&tx).await?;
+            Ok(true)
+        }
+        .await;
+        sql::finish(tx, result).await
+    }
+
     /// Compile a complete immutable tree before exposing its root to the publisher.
     pub async fn complete_derived(
         &self,
         mount: &str,
         binding: &DerivedBinding,
         plan: &DerivedPlan,
+    ) -> CatalogResult<GenerationRootRef> {
+        self.complete_derived_with_reuse(mount, binding, plan, None)
+            .await
+    }
+
+    pub async fn complete_derived_with_reuse(
+        &self,
+        mount: &str,
+        binding: &DerivedBinding,
+        plan: &DerivedPlan,
+        reuse: Option<(&DerivedBinding, &BTreeSet<Vec<u8>>)>,
     ) -> CatalogResult<GenerationRootRef> {
         plan.validate()?;
         if plan.digest != binding.plan.digest
@@ -265,7 +350,16 @@ impl CatalogStore {
             plan: plan.clone(),
             ..binding.clone()
         };
-        let count = realize::compile(self, &header, &prepared).await?;
+        let prior = if let Some((old, dirty)) = reuse {
+            if !dirty.contains(&plan.root.key) {
+                return Err(CatalogError::Invalid);
+            }
+            let src = checked_previous(&self.connection, &header, old).await?;
+            Some((src.gen_seq, dirty))
+        } else {
+            None
+        };
+        let count = realize::compile(self, &header, &prepared, prior).await?;
         let tx = self.begin().await?;
         let result = async {
             let row = load(&tx, mount, &binding.generation_id).await?;
@@ -275,6 +369,9 @@ impl CatalogStore {
             let state = Store::item_state_in_transaction(&tx, &binding.input.space).await?;
             if ItemReadVersion::from(&state) != binding.input.version {
                 return Err(CatalogError::StaleDirectory);
+            }
+            if let Some((previous, _)) = reuse {
+                checked_previous(&tx, &row, previous).await?;
             }
             realize::finalize_links(&tx, mount, row.gen_seq).await?;
             let record = generation::Model {

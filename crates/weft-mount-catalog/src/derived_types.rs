@@ -72,6 +72,18 @@ pub struct DerivedPage {
     pub has_more: bool,
 }
 
+/// Rebind a saved plan or materialize only the proven dirty directories. Partial
+/// plans include all ancestors of dirty directories, starting at the boundary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DerivedRefresh {
+    Unchanged(DerivedPlan),
+    Partial {
+        plan: DerivedPlan,
+        dirty_directories: std::collections::BTreeSet<Vec<u8>>,
+    },
+    Full(DerivedPlan),
+}
+
 /// One product implementation on the host's existing Owner/Store. Every read,
 /// threshold/count and hydration must use binding.input, including recursion.
 /// Calls occur outside catalog transactions and never inside an Owner closure.
@@ -84,6 +96,18 @@ pub trait DerivedNamespace: Send + Sync {
         plan: &'a DerivedPlan,
         input: &'a DerivedInputVersion,
     ) -> DerivedFuture<'a, DerivedPlan>;
+
+    fn plan_refresh<'a>(
+        &'a self,
+        current: &'a DerivedBinding,
+        target: &'a DerivedInputVersion,
+    ) -> DerivedFuture<'a, DerivedRefresh> {
+        Box::pin(async move {
+            Ok(DerivedRefresh::Full(
+                self.prepare(&current.plan, target).await?,
+            ))
+        })
+    }
 
     fn page<'a>(
         &'a self,

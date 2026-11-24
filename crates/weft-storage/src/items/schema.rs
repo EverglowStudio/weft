@@ -314,6 +314,7 @@ pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
         schema.create_table_from_entity(shard::Entity),
         schema.create_table_from_entity(shard_checkpoint::Entity),
         schema.create_table_from_entity(shard_tail::Entity),
+        // Each applied change may carry a bounded binary projection summary.
         schema.create_table_from_entity(operation::Entity),
         schema.create_table_from_entity(chunk::Entity),
         item_table,

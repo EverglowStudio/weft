@@ -406,3 +406,139 @@ async fn released_files_protect_gc_until_the_last_bounded_prune() {
     tx.commit().await.unwrap();
     f.close().await;
 }
+
+#[tokio::test]
+async fn unchanged_head_and_reused_sibling_survive_reopen_with_exact_alias_links() {
+    struct PartialAliases(Aliases);
+    impl DerivedNamespace for PartialAliases {
+        fn prepare<'a>(
+            &'a self,
+            p: &'a DerivedPlan,
+            i: &'a DerivedInputVersion,
+        ) -> DerivedFuture<'a, DerivedPlan> {
+            self.0.prepare(p, i)
+        }
+        fn page<'a>(
+            &'a self,
+            b: &'a DerivedBinding,
+            d: &'a DerivedDirectory,
+            a: &'a str,
+            l: u32,
+        ) -> DerivedFuture<'a, DerivedPage> {
+            assert_ne!(
+                d.key, b"second",
+                "the clean subtree must be copied from the old generation"
+            );
+            self.0.page(b, d, a, l)
+        }
+    }
+    let mut f = Materialized::open().await;
+    let mount = f.config.mount_id.clone();
+    let request = f.request(&id(), false);
+    let aliases = || Aliases {
+        file: f.old.clone(),
+        canonical: f.items["old"].clone(),
+        conflicting: false,
+    };
+    f.catalog = f
+        .catalog
+        .clone()
+        .with_derived_namespace(Some(Arc::new(aliases())));
+    let (first, root) = f.prepare(&request).await;
+    f.install(root.clone()).await;
+    f.mutate(&[ItemMutation::SetTitle {
+        item: ItemRef::Id(f.items["old"].clone()),
+        title: "first edit".into(),
+    }])
+    .await;
+    let target = f.catalog.derived_input(&f.config.space).await.unwrap();
+    assert!(
+        f.catalog
+            .advance_derived_unchanged(&mount, &first.binding, &target, &first.binding.plan)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !f.catalog
+            .advance_derived_unchanged(&mount, &first.binding, &target, &first.binding.plan)
+            .await
+            .unwrap()
+    );
+    let mut f = f.reopen().await;
+    let current = f
+        .catalog
+        .derived_generations(&mount)
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(current.binding.input, target);
+    assert_eq!(current.binding.generation_id, first.binding.generation_id);
+    assert_eq!(
+        f.catalog
+            .generation_root(&mount, &current.binding.generation_id)
+            .await
+            .unwrap(),
+        root
+    );
+    let partial = PartialAliases(Aliases {
+        file: f.old.clone(),
+        canonical: f.items["old"].clone(),
+        conflicting: false,
+    });
+    f.catalog = f
+        .catalog
+        .clone()
+        .with_derived_namespace(Some(Arc::new(partial)));
+    f.mutate(&[ItemMutation::SetTitle {
+        item: ItemRef::Id(f.items["old"].clone()),
+        title: "second edit".into(),
+    }])
+    .await;
+    let next = f.catalog.begin_derived(&mount, &request).await.unwrap();
+    let dirt = [request.plan.root.key.clone(), b"first".to_vec()].into();
+    let root = f
+        .catalog
+        .complete_derived_with_reuse(
+            &mount,
+            &next.binding,
+            &next.binding.plan,
+            Some((&current.binding, &dirt)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(root.nodes, 4);
+    f.install(root.clone()).await;
+    let f = f.reopen().await;
+    let root = f
+        .catalog
+        .lookup(&mount, request.parent, &request.name)
+        .await
+        .unwrap();
+    let mut versions = Vec::new();
+    for (directory, name) in [("first", "one.bin"), ("second", "two.bin")] {
+        let dir = f
+            .catalog
+            .lookup(&mount, root.occurrence_id, directory)
+            .await
+            .unwrap();
+        let entry = f
+            .catalog
+            .lookup(&mount, dir.occurrence_id, name)
+            .await
+            .unwrap();
+        let attr = f
+            .catalog
+            .attributes_native(&mount, entry.occurrence_id, entry.native_incarnation)
+            .await
+            .unwrap();
+        assert_eq!(attr.attributes.link_count, 2);
+        assert_eq!(attr.parent_file_id, dir.file_id);
+        versions.push((
+            entry.file_id,
+            entry.native_incarnation,
+            attr.attributes.modify_time_ns,
+        ));
+    }
+    assert_eq!(versions[0], versions[1]);
+    f.close().await;
+}

@@ -207,6 +207,7 @@ async fn ensure_operation(
         batch_id: batch.into(),
         sequence: None,
         change_sequence: None,
+        change_summary: None,
         writer: None,
         counter: None,
         command_id: None,
@@ -322,6 +323,7 @@ pub(super) async fn stage_local_operation_and_chunks(
         batch_id: manifest.batch_id.clone(),
         sequence: Some(row.head),
         change_sequence: None,
+        change_summary: None,
         writer: Some(manifest.writer.peer_id.to_string()),
         counter: Some(manifest.writer.counter as i32),
         command_id: Some(manifest.command_id.clone()),
@@ -642,6 +644,7 @@ impl Store {
             true,
         )
         .await?;
+        op.change_summary = proj_ctx.summary.encoded()?;
         persistence::applied(tx, row, &mut op, &m).await?;
         Ok(committed)
     }

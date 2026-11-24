@@ -3,6 +3,8 @@ pub mod apply_timing;
 mod body;
 mod bulk_insert;
 mod cache;
+mod change_summary;
+pub use change_summary::*;
 mod crdt;
 mod date_queries;
 mod date_types;

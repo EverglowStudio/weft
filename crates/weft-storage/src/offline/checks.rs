@@ -26,7 +26,13 @@ pub(super) async fn check(connection: &impl ConnectionTrait) -> Result<(), Store
             OPERATION,
             col("r", "applied")
                 .eq(false)
-                .or(col("r", "durable").eq(false)),
+                .or(col("r", "durable").eq(false))
+                .or(col("r", "change_summary").is_not_null().and(
+                    col("r", "change_sequence").is_null().or(Expr::from(
+                        sea_orm::sea_query::Func::cust("length").arg(col("r", "change_summary")),
+                    )
+                    .not_between(2, crate::items::MAX_CHANGE_SUMMARY_BYTES as i32)),
+                )),
         ),
         ("weft_item_body_update", col("r", "applied").eq(false)),
         (LOCAL, col("r", "status").eq("downloading")),

@@ -10,12 +10,30 @@ use weft_mount_catalog::{
 #[derive(Default)]
 struct Namespace {
     block_once: AtomicBool,
+    unchanged: AtomicBool,
     stale: AtomicUsize,
     fail: AtomicBool,
     entered: Notify,
     release: Notify,
 }
 impl DerivedNamespace for Namespace {
+    fn plan_refresh<'a>(
+        &'a self,
+        current: &'a DerivedBinding,
+        target: &'a DerivedInputVersion,
+    ) -> DerivedFuture<'a, weft_mount_catalog::DerivedRefresh> {
+        Box::pin(async move {
+            if self.unchanged.load(Ordering::SeqCst) {
+                Ok(weft_mount_catalog::DerivedRefresh::Unchanged(
+                    current.plan.clone(),
+                ))
+            } else {
+                Ok(weft_mount_catalog::DerivedRefresh::Full(
+                    self.prepare(&current.plan, target).await?,
+                ))
+            }
+        })
+    }
     fn prepare<'a>(
         &'a self,
         plan: &'a DerivedPlan,
@@ -280,5 +298,126 @@ async fn stale_compilation_retries_four_times_and_discards_its_private_generatio
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].binding.generation_id, ready.generation_id);
     assert_eq!(rows[0].phase, DerivedPhase::Ready);
+    f.host.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn refresh_advances_both_current_inputs_without_a_new_native_publication() {
+    use weft_mount_catalog::{
+        GenerationExecution, GenerationStep, GenerationSwitch, PublicationCallback,
+    };
+    let ns = Arc::new(Namespace::default());
+    let f = Fixture::with_namespace(Some(ns.clone())).await;
+    let catalog = CatalogStore::open(&f.host.platform()).await.unwrap();
+    let mount = &f.options.catalog.mount_id;
+    let mut ids = Vec::new();
+    for name in ["one", "two"] {
+        let next = f.mount.prepare_derived(request(name)).await.unwrap();
+        ids.push(next.generation_id.clone());
+        let operation = id();
+        let session = id();
+        catalog
+            .prepare_generation_switch(&GenerationSwitch {
+                next: next.clone(),
+                operation_id: operation.clone(),
+                expected: None,
+            })
+            .await
+            .unwrap();
+        let temp = catalog
+            .staging(mount, &operation)
+            .await
+            .unwrap()
+            .unwrap()
+            .temporary;
+        catalog
+            .publication_callback(
+                mount,
+                &operation,
+                &PublicationCallback::Create {
+                    parent: temp.parent,
+                    name: temp.name.clone(),
+                    kind: weft_mount_catalog::EntryKind::Directory,
+                    link_target: None,
+                },
+            )
+            .await
+            .unwrap();
+        let rename = PublicationCallback::Rename {
+            file_id: temp.file_id,
+            native_incarnation: temp.native_incarnation,
+            source_parent: temp.parent,
+            source_name: temp.name,
+            destination_parent: next.parent,
+            destination_name: next.name,
+            over_file_id: None,
+            over_native_incarnation: None,
+        };
+        catalog
+            .generation_issued(
+                mount,
+                &operation,
+                &GenerationStep {
+                    session_id: session.clone(),
+                    step: 2,
+                    callback: rename.clone(),
+                },
+            )
+            .await
+            .unwrap();
+        catalog
+            .publication_callback(mount, &operation, &rename)
+            .await
+            .unwrap();
+        catalog
+            .generation_executed(
+                mount,
+                &operation,
+                &GenerationExecution {
+                    session_id: session.clone(),
+                    step: 2,
+                    syscall_started_ns: 1,
+                    syscall_returned_ns: 3,
+                    callbacks_drained_ns: 4,
+                },
+            )
+            .await
+            .unwrap();
+        catalog
+            .settle_generation(mount, &operation, &session, 2)
+            .await
+            .unwrap();
+    }
+    ns.unchanged.store(true, Ordering::SeqCst);
+    f.host
+        .platform()
+        .item_mutate(
+            &f.options.catalog.space,
+            &id(),
+            None,
+            &[ItemMutation::SetTitle {
+                item: weft_storage::items::ItemRef::Id(f.options.catalog.root_item_id.clone()),
+                title: "updated".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    for _ in 0..4 {
+        if !f.mount.refresh_derived().await.unwrap() {
+            break;
+        }
+    }
+    assert!(!f.mount.refresh_derived().await.unwrap());
+    let latest = catalog
+        .derived_input(&f.options.catalog.space)
+        .await
+        .unwrap();
+    let current = catalog.derived_generations(mount).await.unwrap();
+    assert_eq!(current.len(), 2);
+    for row in current {
+        assert_eq!(row.phase, DerivedPhase::Current);
+        assert!(ids.contains(&row.binding.generation_id));
+        assert_eq!(row.binding.input, latest);
+    }
     f.host.close().await.unwrap();
 }

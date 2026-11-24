@@ -278,3 +278,90 @@ async fn sqlite_accepts_only_the_current_item_catalog() {
 async fn postgres_accepts_only_the_current_item_catalog() {
     current_only_item_catalog(&std::env::var("WEFT_TEST_DATABASE_URL").unwrap()).await;
 }
+
+async fn change_summary_layout_contract(url: &str) {
+    Store::migrate(url).await.unwrap();
+    let store = Store::open_existing(url).await.unwrap();
+    let key = crate::items::ItemSpaceKey {
+        app_id: "layout".into(),
+        workspace_id: "current".into(),
+    };
+    store
+        .item_mutate(
+            &key,
+            "create",
+            None,
+            &[crate::items::ItemMutation::Create {
+                temp_id: "row".into(),
+                kind: crate::items::ItemContentKind::Metadata,
+                types: vec![],
+                title: "row".into(),
+                properties: Default::default(),
+                file: None,
+            }],
+        )
+        .await
+        .unwrap();
+    store.close().await.unwrap();
+    let conn = Database::connect(url).await.unwrap();
+    for version in [19, 20] {
+        conn.execute(
+            &Query::update()
+                .table(space::Entity)
+                .value(space::Column::SchemaVersion, version)
+                .to_owned(),
+        )
+        .await
+        .unwrap();
+        if version == 19 {
+            assert!(matches!(
+                Store::open_existing(url).await,
+                Err(StoreError::Schema)
+            ));
+            assert!(matches!(
+                Store::check_offline(&conn).await,
+                Err(StoreError::Schema)
+            ));
+        }
+    }
+    Store::open_existing(url)
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+    conn.execute(
+        &Table::alter()
+            .table(operation::Entity)
+            .drop_column(operation::Column::ChangeSummary)
+            .to_owned(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        Store::open_existing(url).await,
+        Err(StoreError::Schema)
+    ));
+    assert!(matches!(
+        Store::check_offline(&conn).await,
+        Err(StoreError::Schema)
+    ));
+    conn.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_requires_current_schema_and_nullable_binary_operation_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    change_summary_layout_contract(&format!(
+        "sqlite://{}?mode=rwc",
+        dir.path().join("summary.db").display()
+    ))
+    .await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "requires a fresh isolated WEFT_TEST_DATABASE_URL PostgreSQL database"]
+async fn postgres_requires_current_schema_and_nullable_binary_operation_summary() {
+    change_summary_layout_contract(&std::env::var("WEFT_TEST_DATABASE_URL").unwrap()).await;
+}

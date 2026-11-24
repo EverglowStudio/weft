@@ -126,6 +126,7 @@ pub(super) async fn compile(
     catalog: &CatalogStore,
     header: &derived::Model,
     binding: &DerivedBinding,
+    reuse: Option<(i64, &BTreeSet<Vec<u8>>)>,
 ) -> CatalogResult<u32> {
     let namespace = catalog
         .derived_namespace
@@ -172,7 +173,8 @@ pub(super) async fn compile(
             continue;
         }
         let tx = catalog.begin().await?;
-        let result = append_derived_vfs_entries(&tx, header, &work, &page.entries).await;
+        let result =
+            append_derived_vfs_entries(&tx, header, &work, &page.entries, reuse.map(|v| v.0)).await;
         let children = sql::finish(tx, result).await?;
         total = total
             .checked_add(page.entries.len() as u32)
@@ -182,9 +184,87 @@ pub(super) async fn compile(
             work.after = page.through;
             stack.push(work);
         }
-        stack.extend(children.into_iter().rev());
+        for child in children.into_iter().rev() {
+            if let Some((old, dirty)) = reuse
+                && !dirty.contains(&child.directory.key)
+                && let Some(count) = clone_subtree(catalog, header, old, &child).await?
+            {
+                total = total.checked_add(count).ok_or(CatalogError::Capacity)?;
+            } else {
+                stack.push(child);
+            }
+        }
     }
     Ok(total)
+}
+
+/// Copy rows through the old generation's readdir index. Each transaction owns
+/// one bounded page and its monotonic inode allocation. Readers keep the old rows.
+async fn clone_subtree(
+    catalog: &CatalogStore,
+    header: &derived::Model,
+    previous: i64,
+    child: &DirectoryWork,
+) -> CatalogResult<Option<u32>> {
+    let mount = &header.mount_id;
+    let root = vfs_entry::Entity::find()
+        .select_only()
+        .column(vfs_entry::Column::ChildInode)
+        .filter(vfs_entry::Column::MountId.eq(mount))
+        .filter(vfs_entry::Column::GenerationSequence.eq(previous))
+        .filter(vfs_entry::Column::FileId.eq(child.file_id))
+        .filter(vfs_entry::Column::Kind.eq(1))
+        .into_tuple::<i64>()
+        .one(&catalog.connection)
+        .await?;
+    let Some(root) = root else { return Ok(None) };
+    let mut pending = vec![(root, child.inode)];
+    let mut total = 0u32;
+    while let Some((old_parent, new_parent)) = pending.pop() {
+        let mut after = -1;
+        loop {
+            let tx = catalog.begin().await?;
+            let result = async {
+                let active = load(&tx, mount, &header.generation_id).await?;
+                if active.phase != "preparing" {
+                    return Err(CatalogError::Conflict);
+                }
+                let mut rows = vfs_entry::Entity::find()
+                    .filter(vfs_entry::Column::MountId.eq(mount))
+                    .filter(vfs_entry::Column::GenerationSequence.eq(previous))
+                    .filter(vfs_entry::Column::ParentInode.eq(old_parent))
+                    .filter(vfs_entry::Column::SortOrder.gt(after))
+                    .order_by_asc(vfs_entry::Column::SortOrder)
+                    .limit(u64::from(MAX_PAGE))
+                    .all(&tx)
+                    .await?;
+                if rows.is_empty() {
+                    return Ok(0);
+                }
+                let first = catalog::allocate_many(&tx, mount, rows.len() as i64).await?;
+                after = rows.last().ok_or(CatalogError::Schema)?.sort_order;
+                for (i, row) in rows.iter_mut().enumerate() {
+                    let inode = first + i as i64;
+                    if row.kind == 1 {
+                        pending.push((row.child_inode, inode));
+                    }
+                    row.generation_sequence = header.gen_seq;
+                    row.child_inode = inode;
+                    row.parent_inode = new_parent;
+                    row.link_count = 1;
+                }
+                insert_entries(&tx, &rows).await?;
+                Ok(rows.len() as u32)
+            }
+            .await;
+            let count = sql::finish(tx, result).await?;
+            total = total.checked_add(count).ok_or(CatalogError::Capacity)?;
+            if count < MAX_PAGE {
+                break;
+            }
+        }
+    }
+    Ok(Some(total))
 }
 
 struct FileVersion {
@@ -199,6 +279,7 @@ async fn append_derived_vfs_entries(
     header: &derived::Model,
     work: &DirectoryWork,
     entries: &[DerivedEntry],
+    previous: Option<i64>,
 ) -> CatalogResult<Vec<DirectoryWork>> {
     let mount = &header.mount_id;
     let active = derived::Entity::find_by_id((mount.clone(), header.generation_id.clone()))
@@ -254,29 +335,40 @@ async fn append_derived_vfs_entries(
                 row.try_get::<i64>("", "local_id")?,
             );
         }
-        for row in vfs_entry::Entity::find()
-            .filter(vfs_entry::Column::MountId.eq(mount))
-            .filter(vfs_entry::Column::GenerationSequence.eq(header.gen_seq))
-            .filter(vfs_entry::Column::FileId.is_in(file_ids.iter().copied()))
-            .filter(vfs_entry::Column::Kind.eq(2))
-            .filter(
-                Expr::col(vfs_entry::Column::ChildInode)
-                    .eq(Expr::col(vfs_entry::Column::NativeIncarnation)),
-            )
-            .all(tx)
-            .await?
-        {
-            files.insert(
-                row.file_id,
-                FileVersion {
-                    incarnation: row.native_incarnation,
-                    bytes: super::read::snapshot(&row)?
-                        .file
-                        .ok_or(CatalogError::Schema)?,
-                    mtime_ns: row.mtime_ns,
-                    revision: row.revision,
-                },
-            );
+        // Fetch one representative per hard-linked file. Clones retain their content
+        // incarnation even when the first occurrence in the previous generation retired.
+        let representatives = |sequence| {
+            Query::select()
+                .expr(Expr::col(vfs_entry::Column::ChildInode).min())
+                .from(vfs_entry::Entity)
+                .and_where(vfs_entry::Column::MountId.eq(mount))
+                .and_where(vfs_entry::Column::GenerationSequence.eq(sequence))
+                .and_where(vfs_entry::Column::FileId.is_in(file_ids.iter().copied()))
+                .and_where(vfs_entry::Column::Kind.eq(2))
+                .group_by_col(vfs_entry::Column::FileId)
+                .to_owned()
+        };
+        for sequence in previous.into_iter().chain([header.gen_seq]) {
+            for row in vfs_entry::Entity::find()
+                .filter(vfs_entry::Column::MountId.eq(mount))
+                .filter(
+                    Expr::col(vfs_entry::Column::ChildInode).in_subquery(representatives(sequence)),
+                )
+                .all(tx)
+                .await?
+            {
+                files.insert(
+                    row.file_id,
+                    FileVersion {
+                        incarnation: row.native_incarnation,
+                        bytes: super::read::snapshot(&row)?
+                            .file
+                            .ok_or(CatalogError::Schema)?,
+                        mtime_ns: row.mtime_ns,
+                        revision: row.revision,
+                    },
+                );
+            }
         }
     }
     let revision = sql::number(sql::revision(tx).await?)?;
@@ -349,6 +441,11 @@ async fn append_derived_vfs_entries(
             link_count: 1,
         });
     }
+    insert_entries(tx, &rows).await?;
+    Ok(children)
+}
+
+async fn insert_entries(tx: &DatabaseTransaction, rows: &[vfs_entry::Model]) -> CatalogResult<()> {
     // Nineteen bound columns fit forty rows within the portable 999-variable SQLite ceiling.
     for chunk in rows.chunks(40) {
         vfs_entry::Entity::insert_many(
@@ -364,7 +461,7 @@ async fn append_derived_vfs_entries(
             _ => error.into(),
         })?;
     }
-    Ok(children)
+    Ok(())
 }
 
 pub(super) async fn finalize_links(

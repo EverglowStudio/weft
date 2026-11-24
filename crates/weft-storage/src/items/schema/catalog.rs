@@ -156,6 +156,12 @@ pub(super) async fn validate(conn: &impl ConnectionTrait) -> ItemResult<()> {
         {
             return Err(ItemError::Schema);
         }
+        if name == "weft_item_operation"
+            && col == "change_summary"
+            && (!row.try_get::<bool>("", "is_binary")? || row.try_get::<bool>("", "required")?)
+        {
+            return Err(ItemError::Schema);
+        }
         if table.native_keys.contains(&col.as_str()) {
             let kind = match (col.as_str(), backend) {
                 ("value_key" | "value_rest" | "target_id" | "hint", DbBackend::Postgres) => "bytea",

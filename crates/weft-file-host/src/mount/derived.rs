@@ -3,8 +3,8 @@ use super::{Inner, MountHost};
 use crate::{Error, Result};
 use futures::FutureExt;
 use weft_mount_catalog::{
-    CatalogError, DerivedMount, DerivedPhase, EntryStamp, GenerationPublication, GenerationRootRef,
-    GenerationSwitch,
+    CatalogError, DerivedBinding, DerivedMount, DerivedPhase, DerivedRefresh, EntryStamp,
+    GenerationPublication, GenerationRootRef, GenerationSwitch,
 };
 
 impl MountHost {
@@ -103,6 +103,16 @@ impl MountHost {
 
 impl Inner {
     async fn prepare_derived(&self, request: DerivedMount) -> Result<GenerationRootRef> {
+        self.compile_derived(&request, None)
+            .await?
+            .ok_or_else(|| CatalogError::Conflict.into())
+    }
+
+    async fn compile_derived(
+        &self,
+        request: &DerivedMount,
+        current: Option<&DerivedBinding>,
+    ) -> Result<Option<GenerationRootRef>> {
         let namespace = self
             .options
             .derived_namespace
@@ -110,17 +120,53 @@ impl Inner {
             .ok_or(CatalogError::Unsupported)?;
         let _use = self.acquire_writeback_use().await?;
         let mount = &self.options.catalog.mount_id;
-        let mut attempts = 0;
-        loop {
-            attempts += 1;
-            let candidate = self.catalog.begin_derived(mount, &request).await?;
+        for attempt in 1..=4 {
+            let mut candidate = None;
             let result = async {
-                let plan = namespace
-                    .prepare(&candidate.binding.plan, &candidate.binding.input)
-                    .await?;
+                let planned = if let Some(old) = current {
+                    let target = self.catalog.derived_input(&old.input.space).await?;
+                    let decision = namespace.plan_refresh(old, &target).await?;
+                    match decision {
+                        DerivedRefresh::Unchanged(plan) => {
+                            if self
+                                .catalog
+                                .advance_derived_unchanged(mount, old, &target, &plan)
+                                .await?
+                            {
+                                return Ok(None);
+                            }
+                            return Err(CatalogError::StaleDirectory);
+                        }
+                        DerivedRefresh::Partial {
+                            plan,
+                            dirty_directories,
+                        } => Some((target, plan, Some((old, dirty_directories)))),
+                        DerivedRefresh::Full(plan) => Some((target, plan, None)),
+                    }
+                } else {
+                    None
+                };
+                let next = self.catalog.begin_derived(mount, request).await?;
+                candidate = Some(next.binding.generation_id.clone());
+                let (plan, reuse) = match planned {
+                    Some((target, plan, reuse)) if target == next.binding.input => (plan, reuse),
+                    Some(_) => return Err(CatalogError::StaleDirectory),
+                    None => (
+                        namespace
+                            .prepare(&next.binding.plan, &next.binding.input)
+                            .await?,
+                        None,
+                    ),
+                };
                 self.catalog
-                    .complete_derived(mount, &candidate.binding, &plan)
+                    .complete_derived_with_reuse(
+                        mount,
+                        &next.binding,
+                        &plan,
+                        reuse.as_ref().map(|(binding, keys)| (*binding, keys)),
+                    )
                     .await
+                    .map(Some)
             }
             .await;
             let error = match result {
@@ -130,22 +176,23 @@ impl Inner {
                 }
                 Err(error) => error,
             };
-            let cleanup = async {
-                self.catalog
-                    .release_derived(mount, &candidate.binding.generation_id)
-                    .await?;
-                while self.catalog.prune_derived(mount).await? {}
-                Ok(())
+            if let Some(id) = candidate {
+                let cleanup = async {
+                    self.catalog.release_derived(mount, &id).await?;
+                    while self.catalog.prune_derived(mount).await? {}
+                    Ok(())
+                }
+                .await;
+                self.wake.notify_one();
+                if cleanup.is_err() {
+                    return Error::combine(Err(error.into()), cleanup);
+                }
             }
-            .await;
-            self.wake.notify_one();
-            if cleanup.is_err() {
-                return Error::combine(Err(error.into()), cleanup);
-            }
-            if attempts == 4 || !matches!(error, CatalogError::StaleDirectory) {
+            if attempt == 4 || !matches!(error, CatalogError::StaleDirectory) {
                 return Err(error.into());
             }
         }
+        Err(CatalogError::StaleDirectory.into())
     }
 
     pub(super) async fn recover_derived(&self) -> Result<()> {
@@ -289,15 +336,22 @@ impl Inner {
                     continue;
                 }
                 None => match self
-                    .prepare_derived(DerivedMount {
-                        boundary_id: current.boundary_id.clone(),
-                        parent: current.parent,
-                        name: current.name.clone(),
-                        plan: current.binding.plan.clone(),
-                    })
+                    .compile_derived(
+                        &DerivedMount {
+                            boundary_id: current.boundary_id.clone(),
+                            parent: current.parent,
+                            name: current.name.clone(),
+                            plan: current.binding.plan.clone(),
+                        },
+                        Some(&current.binding),
+                    )
                     .await
                 {
-                    Ok(next) => next,
+                    Ok(Some(next)) => next,
+                    Ok(None) => {
+                        self.derived_failure.send_replace(None);
+                        return Ok(true);
+                    }
                     Err(error) => {
                         // One attempt per coalesced head. Page completions and
                         // bounded prune wakeups must not spin a failing plan.
