@@ -2,10 +2,51 @@
 use super::{Inner, MountHost};
 use crate::{Error, Result};
 use futures::FutureExt;
+use std::collections::BTreeMap;
 use weft_mount_catalog::{
-    CatalogError, DerivedBinding, DerivedMount, DerivedPhase, DerivedRefresh, EntryStamp,
-    GenerationPublication, GenerationRootRef, GenerationSwitch,
+    CatalogCursor, CatalogError, DerivedBinding, DerivedGeneration, DerivedMount, DerivedPhase,
+    DerivedRefresh, EntryStamp, GenerationPublication, GenerationRootRef, GenerationSwitch,
 };
+
+pub(super) enum DerivedRefreshStep {
+    Idle,
+    More,
+    BoundaryFailed { error: Error, more: bool },
+}
+
+fn boundary_is_dirty(row: &DerivedGeneration) -> bool {
+    row.dirty.epoch != row.binding.input.version.epoch
+        || row.dirty.through != row.binding.input.version.change_head
+}
+
+fn prune_blocked(blocked: &mut BTreeMap<String, CatalogCursor>, rows: &[DerivedGeneration]) {
+    blocked.retain(|boundary_id, cursor| {
+        rows.iter().any(|row| {
+            row.phase == DerivedPhase::Current
+                && row.boundary_id == *boundary_id
+                && row.dirty == *cursor
+                && boundary_is_dirty(row)
+        })
+    });
+}
+
+fn boundary_needs_work(
+    rows: &[DerivedGeneration],
+    current: &DerivedGeneration,
+    blocked: &BTreeMap<String, CatalogCursor>,
+) -> bool {
+    if blocked.get(&current.boundary_id) == Some(&current.dirty) {
+        return false;
+    }
+    let other = rows.iter().find(|row| {
+        row.boundary_id == current.boundary_id
+            && row.binding.generation_id != current.binding.generation_id
+    });
+    match other {
+        Some(candidate) => candidate.phase == DerivedPhase::Ready,
+        None => boundary_is_dirty(current),
+    }
+}
 
 impl MountHost {
     /// Own preparation, publication and failure cleanup as one accepted task.
@@ -21,6 +62,7 @@ impl MountHost {
                 async move {
                     let _serial = inner.derived_work.lock().await;
                     let _use = inner.acquire_writeback_use().await?;
+                    let boundary_id = request.boundary_id.clone();
                     let next = inner.prepare_derived(request).await?;
                     let result: Result<GenerationPublication> = async {
                         Ok(inner
@@ -55,6 +97,12 @@ impl MountHost {
                             };
                         }
                     };
+                    inner
+                        .derived_blocked
+                        .lock()
+                        .expect("derived blocked")
+                        .remove(&boundary_id);
+                    inner.clear_derived_failure_if_unblocked();
                     inner.retire_derived().await?;
                     inner.wake.notify_one();
                     Ok(published)
@@ -88,12 +136,11 @@ impl MountHost {
         self.inner
             .owned(None, |inner| {
                 async move {
-                    inner
-                        .derived_blocked
-                        .lock()
-                        .expect("derived blocked")
-                        .clear();
-                    inner.refresh_derived().await
+                    match inner.refresh_derived(true).await? {
+                        DerivedRefreshStep::Idle => Ok(false),
+                        DerivedRefreshStep::More => Ok(true),
+                        DerivedRefreshStep::BoundaryFailed { error, .. } => Err(error),
+                    }
                 }
                 .boxed()
             })
@@ -281,13 +328,53 @@ impl Inner {
             .await?)
     }
 
-    pub(super) async fn refresh_derived(&self) -> Result<bool> {
+    fn clear_derived_failure_if_unblocked(&self) {
+        if self
+            .derived_blocked
+            .lock()
+            .expect("derived blocked")
+            .is_empty()
+        {
+            self.derived_failure.send_if_modified(|current| {
+                if current.is_some() {
+                    *current = None;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+
+    async fn publish_derived_switch(&self, switch: GenerationSwitch) -> Result<()> {
+        #[cfg(test)]
+        {
+            let hook = self
+                .test_derived_switch
+                .lock()
+                .expect("test derived switch")
+                .clone();
+            if let Some(hook) = hook {
+                return hook(self.catalog.clone(), switch).await;
+            }
+        }
+        self.publisher.publish_generation(switch)?.wait().await?;
+        Ok(())
+    }
+
+    pub(super) async fn refresh_derived(&self, clear_blocked: bool) -> Result<DerivedRefreshStep> {
         let _serial = self.derived_work.lock().await;
+        if clear_blocked {
+            self.derived_blocked
+                .lock()
+                .expect("derived blocked")
+                .clear();
+        }
         if self.options.derived_namespace.is_none() {
-            return Ok(false);
+            return Ok(DerivedRefreshStep::Idle);
         }
         if self.retire_derived().await? {
-            return Ok(true);
+            return Ok(DerivedRefreshStep::More);
         }
         self.catalog
             .dirty_derived(&self.options.catalog.mount_id)
@@ -304,7 +391,11 @@ impl Inner {
             .await?
             .is_empty()
         {
-            return Ok(false);
+            return Ok(DerivedRefreshStep::Idle);
+        }
+        {
+            let mut blocked = self.derived_blocked.lock().expect("derived blocked");
+            prune_blocked(&mut blocked, &rows);
         }
         for current in rows.iter().filter(|row| row.phase == DerivedPhase::Current) {
             if self
@@ -330,9 +421,7 @@ impl Inner {
                         .await?
                 }
                 Some(_) => continue, // current + candidate/retiring are the two owners
-                None if current.dirty.epoch == current.binding.input.version.epoch
-                    && current.dirty.through == current.binding.input.version.change_head =>
-                {
+                None if !boundary_is_dirty(current) => {
                     continue;
                 }
                 None => match self
@@ -349,17 +438,24 @@ impl Inner {
                 {
                     Ok(Some(next)) => next,
                     Ok(None) => {
-                        self.derived_failure.send_replace(None);
-                        return Ok(true);
+                        self.derived_blocked
+                            .lock()
+                            .expect("derived blocked")
+                            .remove(&current.boundary_id);
+                        self.clear_derived_failure_if_unblocked();
+                        return Ok(DerivedRefreshStep::More);
                     }
                     Err(error) => {
                         // One attempt per coalesced head. Page completions and
                         // bounded prune wakeups must not spin a failing plan.
-                        self.derived_blocked
-                            .lock()
-                            .expect("derived blocked")
-                            .insert(current.boundary_id.clone(), current.dirty.clone());
-                        return Err(error);
+                        let more = {
+                            let mut blocked = self.derived_blocked.lock().expect("derived blocked");
+                            blocked.insert(current.boundary_id.clone(), current.dirty.clone());
+                            rows.iter()
+                                .filter(|row| row.phase == DerivedPhase::Current)
+                                .any(|row| boundary_needs_work(&rows, row, &blocked))
+                        };
+                        return Ok(DerivedRefreshStep::BoundaryFailed { error, more });
                     }
                 },
             };
@@ -376,24 +472,274 @@ impl Inner {
                 return Err(Error::Conflict);
             }
             // No snapshots gate, catalog tx or Owner closure spans this wait.
-            self.publisher
-                .publish_generation(GenerationSwitch {
-                    operation_id: uuid::Uuid::now_v7().to_string(),
-                    next,
-                    expected: Some(previous.stamp()),
-                })?
-                .wait()
-                .await?;
-            self.derived_failure.send_replace(None);
-            return Ok(true);
+            self.publish_derived_switch(GenerationSwitch {
+                operation_id: uuid::Uuid::now_v7().to_string(),
+                next,
+                expected: Some(previous.stamp()),
+            })
+            .await?;
+            self.derived_blocked
+                .lock()
+                .expect("derived blocked")
+                .remove(&current.boundary_id);
+            self.clear_derived_failure_if_unblocked();
+            return Ok(DerivedRefreshStep::More);
         }
-        Ok(false)
+        self.clear_derived_failure_if_unblocked();
+        Ok(DerivedRefreshStep::Idle)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        Config, FileHost,
+        mount::{MountOptions, extension_process_identity},
+    };
+    use std::{
+        sync::{
+            Arc, OnceLock,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+    use weft_mount_bridge::{self as wire, MountService};
+    use weft_mount_catalog::{
+        CatalogStore, DerivedDirectory, DerivedEntry, DerivedFuture, DerivedInputVersion,
+        DerivedNamespace, DerivedPage, DerivedPlan, DerivedTarget, EntryKind, GenerationExecution,
+        GenerationStep, MountConfig, OccurrenceId, PublicationCallback,
+    };
+    use weft_storage::items::{ItemContentKind, ItemFile, ItemMutation, ItemRef, ItemSpaceKey};
+
+    fn id() -> String {
+        uuid::Uuid::now_v7().to_string()
+    }
+
+    async fn settle_switch(catalog: CatalogStore, switch: GenerationSwitch) -> Result<()> {
+        let mount_id = switch.next.mount_id.clone();
+        let operation = switch.operation_id.clone();
+        let previous = if switch.expected.is_some() {
+            catalog
+                .applied_lookup(&mount_id, switch.next.parent, &switch.next.name)
+                .await?
+        } else {
+            None
+        };
+        catalog.prepare_generation_switch(&switch).await?;
+        let temp = catalog
+            .staging(&mount_id, &operation)
+            .await?
+            .ok_or(Error::Conflict)?
+            .temporary;
+        let (source, destination) = if let Some(old) = &previous {
+            (old, temp.name.clone())
+        } else {
+            catalog
+                .publication_callback(
+                    &mount_id,
+                    &operation,
+                    &PublicationCallback::Create {
+                        parent: temp.parent,
+                        name: temp.name.clone(),
+                        kind: EntryKind::Directory,
+                        link_target: None,
+                    },
+                )
+                .await?;
+            (&temp, switch.next.name.clone())
+        };
+        let rename = PublicationCallback::Rename {
+            file_id: source.file_id,
+            native_incarnation: source.native_incarnation,
+            source_parent: source.parent,
+            source_name: source.name.clone(),
+            destination_parent: switch.next.parent,
+            destination_name: destination,
+            over_file_id: None,
+            over_native_incarnation: None,
+        };
+        let session = id();
+        catalog
+            .generation_issued(
+                &mount_id,
+                &operation,
+                &GenerationStep {
+                    session_id: session.clone(),
+                    step: 2,
+                    callback: rename.clone(),
+                },
+            )
+            .await?;
+        catalog
+            .publication_callback(&mount_id, &operation, &rename)
+            .await?;
+        catalog
+            .generation_executed(
+                &mount_id,
+                &operation,
+                &GenerationExecution {
+                    session_id: session.clone(),
+                    step: 2,
+                    syscall_started_ns: 1,
+                    syscall_returned_ns: 3,
+                    callbacks_drained_ns: 4,
+                },
+            )
+            .await?;
+        if let Some(old) = &previous {
+            catalog
+                .publication_callback(
+                    &mount_id,
+                    &operation,
+                    &PublicationCallback::Remove {
+                        file_id: old.file_id,
+                        native_incarnation: old.native_incarnation,
+                        parent: temp.parent,
+                        name: temp.name,
+                    },
+                )
+                .await?;
+        }
+        catalog
+            .settle_generation(
+                &mount_id,
+                &operation,
+                &session,
+                2 + u64::from(previous.is_some()),
+            )
+            .await?;
+        Ok(())
+    }
+
+    fn item_target(session: &wire::MountSession, item: &wire::Snapshot) -> wire::ItemRequest {
+        wire::ItemRequest {
+            session: session.clone(),
+            item: item.entry.identity(),
+            native_incarnation: item.native_incarnation,
+        }
+    }
+
+    async fn read_view_leaf(
+        mount: &MountHost,
+        session: &wire::MountSession,
+        root: &wire::Snapshot,
+        view_name: &str,
+        leaf_name: &str,
+    ) -> Vec<u8> {
+        let view = mount
+            .lookup(wire::LookupRequest {
+                target: item_target(session, root),
+                name: view_name.into(),
+            })
+            .await
+            .unwrap();
+        let leaf = mount
+            .lookup(wire::LookupRequest {
+                target: item_target(session, &view),
+                name: leaf_name.into(),
+            })
+            .await
+            .unwrap();
+        let opened = mount
+            .open(wire::OpenRequest {
+                target: item_target(session, &leaf),
+                handle_id: id(),
+                mode: wire::OpenMode::Read,
+            })
+            .await
+            .unwrap();
+        let handle = wire::HandleRequest {
+            session: session.clone(),
+            handle_id: opened.handle_id,
+        };
+        let bytes = mount
+            .read(wire::ReadRequest {
+                handle: handle.clone(),
+                offset: 0,
+                length: 128,
+            })
+            .await
+            .unwrap()
+            .data;
+        MountService::close(mount, handle).await.unwrap();
+        mount
+            .reclaim(wire::ReclaimRequest {
+                target: item_target(session, &leaf),
+                retain_id: leaf.retain_id.unwrap(),
+            })
+            .await
+            .unwrap();
+        mount
+            .reclaim(wire::ReclaimRequest {
+                target: item_target(session, &view),
+                retain_id: view.retain_id.unwrap(),
+            })
+            .await
+            .unwrap();
+        bytes
+    }
+
+    #[derive(Default)]
+    struct SiblingViews {
+        file: OnceLock<(String, ItemFile)>,
+        fail_a: AtomicBool,
+        a_plan_calls: AtomicUsize,
+        b_plan_calls: AtomicUsize,
+    }
+
+    impl DerivedNamespace for SiblingViews {
+        fn plan_refresh<'a>(
+            &'a self,
+            current: &'a DerivedBinding,
+            _target: &'a DerivedInputVersion,
+        ) -> DerivedFuture<'a, DerivedRefresh> {
+            Box::pin(async move {
+                if current.plan.root.key == b"view-a" {
+                    self.a_plan_calls.fetch_add(1, Ordering::SeqCst);
+                    if self.fail_a.load(Ordering::SeqCst) {
+                        return Err(CatalogError::Unsupported);
+                    }
+                } else {
+                    self.b_plan_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(DerivedRefresh::Full(current.plan.clone()))
+            })
+        }
+
+        fn prepare<'a>(
+            &'a self,
+            plan: &'a DerivedPlan,
+            _input: &'a DerivedInputVersion,
+        ) -> DerivedFuture<'a, DerivedPlan> {
+            Box::pin(async move { Ok(plan.clone()) })
+        }
+
+        fn page<'a>(
+            &'a self,
+            binding: &'a DerivedBinding,
+            _directory: &'a DerivedDirectory,
+            _after: &'a str,
+            _limit: u32,
+        ) -> DerivedFuture<'a, DerivedPage> {
+            Box::pin(async move {
+                let (item_id, file) = self.file.get().expect("seeded file");
+                let name = format!("leaf-{}.bin", binding.input.version.change_head);
+                Ok(DerivedPage {
+                    entries: vec![DerivedEntry {
+                        identity: name.as_bytes().to_vec(),
+                        name,
+                        target: DerivedTarget::File {
+                            canonical_item_id: item_id.clone(),
+                            file: file.clone(),
+                        },
+                    }],
+                    through: String::new(),
+                    has_more: false,
+                })
+            })
+        }
+    }
 
     #[test]
     fn preparation_failures_preserve_existing_native_failure_categories() {
@@ -410,5 +756,362 @@ mod tests {
             assert_eq!(code, expected);
             assert_eq!(message, "mount operation failed");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failing_view_plan_refresh_does_not_stall_healthy_sibling_or_spin() {
+        let temporary = tempfile::tempdir().unwrap();
+        let views = Arc::new(SiblingViews::default());
+        let host = FileHost::initialize(Config {
+            data_root: temporary.path().join("library"),
+            log_filter: "off".into(),
+            ingest: weft_ingest::Config {
+                lease_ms: 3000,
+                call_timeout: Duration::from_secs(30),
+                max_staging_bytes: 1024 * 1024,
+            },
+        })
+        .await
+        .unwrap();
+        let space = ItemSpaceKey {
+            app_id: "derived-sibling-scheduler".into(),
+            workspace_id: id(),
+        };
+        let root = host
+            .platform()
+            .item_mutate(
+                &space,
+                &id(),
+                None,
+                &[ItemMutation::Create {
+                    types: vec![weft_storage::items::DIRECTORY_TYPE.into()],
+                    temp_id: "root".into(),
+                    kind: ItemContentKind::Metadata,
+                    title: "Root".into(),
+                    properties: Default::default(),
+                    file: None,
+                }],
+            )
+            .await
+            .unwrap();
+        let mount_id = id();
+        let mount = host
+            .initialize_mount(MountOptions {
+                filesystem_type: wire::FileSystemType::parse("weftfs".into()).unwrap(),
+                derived_namespace: Some(views.clone()),
+                catalog: MountConfig {
+                    mount_id: mount_id.clone(),
+                    space: space.clone(),
+                    root_item_id: root.created_items["root"].clone(),
+                    max_realized_entries: 1000,
+                },
+                cache: Default::default(),
+                writeback: weft_writeback::Limits {
+                    max_dirty_bytes: 4 * 1024 * 1024,
+                    max_sessions: 16,
+                    max_operations_per_session: 128,
+                },
+                uid: 501,
+                gid: 20,
+                volume_name: "Derived sibling scheduler".into(),
+                remote: None,
+            })
+            .await
+            .unwrap();
+
+        let payload = b"sibling scheduler bytes";
+        let path = temporary.path().join("leaf.bin");
+        std::fs::write(&path, payload).unwrap();
+        let blob = mount.inner.files.import_file(&path).unwrap();
+        let file = ItemFile {
+            hash: blob.hash,
+            size: blob.size,
+            media_type: "application/octet-stream".into(),
+        };
+        let created = host
+            .platform()
+            .item_mutate(
+                &space,
+                &id(),
+                None,
+                &[ItemMutation::Create {
+                    types: vec![],
+                    temp_id: "leaf".into(),
+                    title: "leaf".into(),
+                    kind: ItemContentKind::File,
+                    properties: Default::default(),
+                    file: Some(file.clone()),
+                }],
+            )
+            .await
+            .unwrap();
+        let leaf_id = created.created_items["leaf"].clone();
+        views.file.set((leaf_id.clone(), file)).unwrap();
+
+        let boundary_a = "00000000-0000-7000-8000-000000000001".to_string();
+        let boundary_b = "00000000-0000-7000-8000-000000000002".to_string();
+        let request = |boundary: &str, name: &str| DerivedMount {
+            boundary_id: boundary.into(),
+            parent: OccurrenceId::ROOT,
+            name: name.into(),
+            plan: DerivedPlan {
+                format: 1,
+                bytes: name.as_bytes().to_vec(),
+                digest: "a".repeat(64),
+                root: DerivedDirectory {
+                    key: name.as_bytes().to_vec(),
+                },
+            },
+        };
+        let gen_a1 = mount
+            .prepare_derived(request(&boundary_a, "view-a"))
+            .await
+            .unwrap();
+        let gen_b1 = mount
+            .prepare_derived(request(&boundary_b, "view-b"))
+            .await
+            .unwrap();
+        for next in [&gen_a1, &gen_b1] {
+            settle_switch(
+                mount.inner.catalog.clone(),
+                GenerationSwitch {
+                    operation_id: id(),
+                    next: next.clone(),
+                    expected: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let head_1 = host
+            .platform()
+            .item_state(&space)
+            .await
+            .unwrap()
+            .change_head;
+        let info = mount
+            .bootstrap(wire::BootstrapRequest {
+                mount_id: mount_id.clone(),
+                process: extension_process_identity(std::process::id(), id()).unwrap(),
+            })
+            .await
+            .unwrap();
+
+        *mount
+            .inner
+            .test_derived_switch
+            .lock()
+            .expect("test derived switch") = Some(Arc::new(|catalog, switch| {
+            settle_switch(catalog, switch).boxed()
+        }));
+        let failures = mount.derived_failure();
+        assert!(failures.borrow().is_none());
+
+        views.fail_a.store(true, Ordering::SeqCst);
+        let space_write_2 = space.clone();
+        let leaf_write_2 = leaf_id.clone();
+        host.owner()
+            .storage_write(move |store| {
+                Box::pin(async move {
+                    store
+                        .item_mutate(
+                            &space_write_2,
+                            &id(),
+                            None,
+                            &[ItemMutation::SetTitle {
+                                item: ItemRef::Id(leaf_write_2),
+                                title: "write-2".into(),
+                            }],
+                        )
+                        .await
+                        .map_err(|error| weft_core::ConnectError::internal(error.to_string()))
+                })
+            })
+            .await
+            .unwrap();
+        let head_2 = host
+            .platform()
+            .item_state(&space)
+            .await
+            .unwrap()
+            .change_head;
+        assert!(head_2 > head_1);
+
+        // Without any second write or manual refresh_derived call, B must publish
+        // and retire its old generation while A remains on head_1.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let rows = mount
+                    .inner
+                    .catalog
+                    .derived_generations(&mount_id)
+                    .await
+                    .unwrap();
+                let b_rows: Vec<_> = rows
+                    .iter()
+                    .filter(|row| row.boundary_id == boundary_b)
+                    .collect();
+                if b_rows.len() == 1
+                    && b_rows[0].phase == DerivedPhase::Current
+                    && b_rows[0].binding.input.version.change_head == head_2
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("healthy sibling B must refresh without another write or wakeup");
+
+        let rows = mount
+            .inner
+            .catalog
+            .derived_generations(&mount_id)
+            .await
+            .unwrap();
+        let row_a = rows
+            .iter()
+            .find(|row| row.boundary_id == boundary_a && row.phase == DerivedPhase::Current)
+            .unwrap();
+        let row_b = rows
+            .iter()
+            .find(|row| row.boundary_id == boundary_b && row.phase == DerivedPhase::Current)
+            .unwrap();
+        assert_eq!(row_a.binding.generation_id, gen_a1.generation_id);
+        assert_eq!(row_a.binding.input.version.change_head, head_1);
+        assert_ne!(row_b.binding.generation_id, gen_b1.generation_id);
+        assert_eq!(row_b.binding.input.version.change_head, head_2);
+
+        assert_eq!(
+            read_view_leaf(
+                &mount,
+                &info.session,
+                &info.root,
+                "view-a",
+                &format!("leaf-{head_1}.bin")
+            )
+            .await,
+            payload
+        );
+        assert_eq!(
+            read_view_leaf(
+                &mount,
+                &info.session,
+                &info.root,
+                "view-b",
+                &format!("leaf-{head_2}.bin")
+            )
+            .await,
+            payload
+        );
+        assert!(
+            matches!(
+                failures.borrow().as_ref(),
+                Some(Error::Catalog(CatalogError::Unsupported))
+            ),
+            "B's success must not clear A's active failure: {:?}",
+            *failures.borrow()
+        );
+        assert_eq!(views.a_plan_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(views.b_plan_calls.load(Ordering::SeqCst), 1);
+
+        // Scheduler must stay idle without spinning on A, even across a spurious wakeup.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        mount.inner.wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(views.a_plan_calls.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            failures.borrow().as_ref(),
+            Some(Error::Catalog(CatalogError::Unsupported))
+        ));
+
+        // Explicit MountHost::refresh_derived still clears derived_blocked and surfaces Err.
+        assert!(matches!(
+            mount.refresh_derived().await,
+            Err(Error::Catalog(CatalogError::Unsupported))
+        ));
+        assert_eq!(views.a_plan_calls.load(Ordering::SeqCst), 2);
+        assert!(matches!(
+            failures.borrow().as_ref(),
+            Some(Error::Catalog(CatalogError::Unsupported))
+        ));
+
+        // Apply a new write where A succeeds; both views refresh and derived_failure clears.
+        views.fail_a.store(false, Ordering::SeqCst);
+        let space_write_3 = space.clone();
+        let leaf_write_3 = leaf_id.clone();
+        host.owner()
+            .storage_write(move |store| {
+                Box::pin(async move {
+                    store
+                        .item_mutate(
+                            &space_write_3,
+                            &id(),
+                            None,
+                            &[ItemMutation::SetTitle {
+                                item: ItemRef::Id(leaf_write_3),
+                                title: "write-3".into(),
+                            }],
+                        )
+                        .await
+                        .map_err(|error| weft_core::ConnectError::internal(error.to_string()))
+                })
+            })
+            .await
+            .unwrap();
+        let head_3 = host
+            .platform()
+            .item_state(&space)
+            .await
+            .unwrap()
+            .change_head;
+        assert!(head_3 > head_2);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let rows = mount
+                    .inner
+                    .catalog
+                    .derived_generations(&mount_id)
+                    .await
+                    .unwrap();
+                let a_ready = rows.iter().filter(|r| r.boundary_id == boundary_a).count() == 1
+                    && rows.iter().any(|r| {
+                        r.boundary_id == boundary_a
+                            && r.phase == DerivedPhase::Current
+                            && r.binding.input.version.change_head == head_3
+                    });
+                let b_ready = rows.iter().filter(|r| r.boundary_id == boundary_b).count() == 1
+                    && rows.iter().any(|r| {
+                        r.boundary_id == boundary_b
+                            && r.phase == DerivedPhase::Current
+                            && r.binding.input.version.change_head == head_3
+                    });
+                if a_ready && b_ready && failures.borrow().is_none() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("A must recover and clear derived_failure on the next write");
+
+        assert_eq!(
+            read_view_leaf(
+                &mount,
+                &info.session,
+                &info.root,
+                "view-a",
+                &format!("leaf-{head_3}.bin")
+            )
+            .await,
+            payload
+        );
+        assert!(failures.borrow().is_none());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(views.a_plan_calls.load(Ordering::SeqCst), 3);
+
+        mount.detach(info.session).await.unwrap();
+        host.close().await.unwrap();
     }
 }

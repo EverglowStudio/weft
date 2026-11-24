@@ -34,6 +34,12 @@ use weft_writeback::{Limits, Writeback};
 
 pub(crate) type Opening = weft_core::task::Owned<Result<Arc<MountHost>>>;
 type Completion = weft_core::task::Owned<Result<()>>;
+#[cfg(test)]
+type TestDerivedSwitch = Arc<
+    dyn Fn(CatalogStore, weft_mount_catalog::GenerationSwitch) -> BoxFuture<'static, Result<()>>
+        + Send
+        + Sync,
+>;
 pub const MAX_HANDLES: usize = 128;
 pub const MAX_OPERATIONS: usize = 32;
 pub const MAX_REPLIES: usize = 128;
@@ -136,6 +142,8 @@ struct Inner {
     derived_work: tokio::sync::Mutex<()>,
     derived_failure: watch::Sender<Option<Error>>,
     derived_blocked: Mutex<BTreeMap<String, weft_mount_catalog::CatalogCursor>>,
+    #[cfg(test)]
+    test_derived_switch: Mutex<Option<TestDerivedSwitch>>,
     /// Ordinary snapshots and dirty mutations share one ordering point. No
     /// publisher syscall or native completion wait ever acquires this gate.
     snapshots: Arc<tokio::sync::RwLock<()>>,
@@ -316,6 +324,8 @@ impl MountHost {
             derived_work: tokio::sync::Mutex::new(()),
             derived_failure: watch::channel(None).0,
             derived_blocked: Mutex::new(BTreeMap::new()),
+            #[cfg(test)]
+            test_derived_switch: Mutex::new(None),
             snapshots: Arc::new(tokio::sync::RwLock::new(())),
             snapshot_sequence: std::sync::atomic::AtomicU64::new(0),
             lifecycle: tokio::sync::Mutex::new(()),
@@ -549,16 +559,45 @@ impl Inner {
                 if self.scheduler_stop.is_cancelled() {
                     return;
                 }
-                let result = match self.publisher.reconcile_with_inspector(inspector.clone()) {
-                    Ok(task) => task.wait().await,
-                    Err(error) => Err(error),
+                let result = {
+                    #[cfg(test)]
+                    let simulated = self
+                        .test_derived_switch
+                        .lock()
+                        .expect("test derived switch")
+                        .is_some();
+                    #[cfg(not(test))]
+                    let simulated = false;
+                    if simulated {
+                        Ok((true, false))
+                    } else {
+                        match self.publisher.reconcile_with_inspector(inspector.clone()) {
+                            Ok(task) => task
+                                .wait()
+                                .await
+                                .map(|progress| (progress.mounted, progress.more)),
+                            Err(error) => Err(error),
+                        }
+                    }
                 };
                 match result {
-                    Ok(progress) => {
-                        let derived_more = if progress.mounted {
+                    Ok((mounted, more)) => {
+                        let derived_more = if mounted {
                             let started = Instant::now();
-                            match self.refresh_derived().await {
-                                Ok(more) => more,
+                            match self.refresh_derived(false).await {
+                                Ok(derived::DerivedRefreshStep::Idle) => false,
+                                Ok(derived::DerivedRefreshStep::More) => true,
+                                Ok(derived::DerivedRefreshStep::BoundaryFailed { error, more }) => {
+                                    database_failure(
+                                        "maintenance",
+                                        "refresh_derived",
+                                        "maintenance_work",
+                                        started.elapsed(),
+                                        &error,
+                                    );
+                                    self.derived_failure.send_replace(Some(error));
+                                    more
+                                }
                                 Err(error) => {
                                     database_failure(
                                         "maintenance",
@@ -574,7 +613,7 @@ impl Inner {
                         } else {
                             false
                         };
-                        if progress.mounted && (progress.more || derived_more) {
+                        if mounted && (more || derived_more) {
                             tokio::task::yield_now().await;
                         } else {
                             break;
