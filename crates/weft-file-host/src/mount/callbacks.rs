@@ -334,7 +334,7 @@ impl Inner {
             let result = match &file_use {
                 Ok(file_use) => {
                     let _turn = inner.callbacks.turn.lock().await;
-                    let order = inner.snapshots.clone().lock_owned().await;
+                    let order = inner.snapshots.clone().write_owned().await;
                     let delivery = slot.clone();
                     let replying = inner.clone();
                     let reply_use = file_use.clone();
@@ -388,11 +388,10 @@ impl Inner {
         self: &Arc<Self>,
         delivery: Arc<Slot>,
         receive: NativeReplyCompletion,
-        order: tokio::sync::OwnedMutexGuard<snapshot::Ordering>,
+        order: tokio::sync::OwnedRwLockWriteGuard<()>,
         result: publisher::Result<catalog::PublicationCallbackResult>,
         file_use: Arc<FileUse>,
     ) -> publisher::Result<()> {
-        let mut order = order;
         if let Err(publisher::Error::Catalog(catalog::CatalogError::ObsoleteRejected { reason })) =
             &result
         {
@@ -402,7 +401,7 @@ impl Inner {
             Ok(result) => {
                 let started = Instant::now();
                 match self
-                    .callback_delivery(&delivery.begin.actual, result, &mut order, &file_use)
+                    .callback_delivery(&delivery.begin.actual, result, &order, &file_use)
                     .await
                 {
                     Ok(dto) => (dto, Ok(())),
@@ -514,7 +513,7 @@ impl Inner {
         &self,
         actual: &wire::ActualCallback,
         result: catalog::PublicationCallbackResult,
-        order: &mut snapshot::Ordering,
+        barrier: &impl snapshot::SnapshotBarrier,
         file_use: &Arc<FileUse>,
     ) -> Result<wire::CallbackDelivery> {
         // The publication receipt can name a different inode: reproject retire
@@ -665,12 +664,12 @@ impl Inner {
                 if observed.entry != expected {
                     return Err(Error::Conflict);
                 }
-                Some(self.convert_snapshot(observed, order, file_use).await?)
+                Some(self.convert_snapshot(observed, barrier, file_use).await?)
             }
             None => None,
         };
         let mutation = self
-            .mutation(exact, source, destination, over, order, file_use)
+            .mutation(exact, source, destination, over, barrier, file_use)
             .await?;
         if let Some(entry) = entry.as_mut()
             && entry.entry.identity() == mutation.item.entry.identity()

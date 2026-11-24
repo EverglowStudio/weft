@@ -51,6 +51,28 @@ async fn snapshots(
     requested: &[(OccurrenceId, u64)],
 ) -> CatalogResult<Vec<AttributeSnapshot>> {
     sql::uuid(mount)?;
+    let materialized = crate::derived::read::native_page(tx, mount, requested).await?;
+    let remaining: Vec<_> = requested
+        .iter()
+        .filter(|(id, _)| !materialized.contains_key(id))
+        .filter_map(|(id, _)| i64::try_from(id.0).ok())
+        .collect();
+    let anchors = crate::derived::read::public_snapshots(tx, mount, &remaining).await?;
+    if !materialized.is_empty() || !anchors.is_empty() {
+        let owner = super::config(tx, mount).await?;
+        let mut results = Vec::with_capacity(requested.len());
+        for &(id, native) in requested {
+            let snapshot = match materialized.get(&id) {
+                Some(row) => crate::derived::read::page_attributes(row, &owner, native)?,
+                None => match anchors.get(&id) {
+                    Some(anchor) => crate::derived::read::exact_anchor(anchor, native)?,
+                    None => crate::incarnation::snapshot(tx, mount, id, native).await?,
+                },
+            };
+            results.push(snapshot);
+        }
+        return Ok(results);
+    }
     let current = occurrences(
         tx,
         mount,

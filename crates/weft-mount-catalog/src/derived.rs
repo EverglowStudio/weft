@@ -1,19 +1,23 @@
-//! Durable retained inputs. Product reads run after these short transactions.
-mod read;
+//! Immutable published views. Product pages are compiled outside catalog transactions.
+pub(crate) mod read;
 mod realize;
 
 use crate::{
-    CatalogError, CatalogResult, CatalogStore, DerivedBinding, DerivedGeneration, DerivedMount,
-    DerivedPhase, DerivedPlan, DirectorySource, GenerationPublication, GenerationRootRef,
-    OccurrenceId,
-    entities::{derived, derived_node, entry, generation, generation_publication},
+    CatalogError, CatalogResult, CatalogStore, DerivedBinding, DerivedGeneration,
+    DerivedInputVersion, DerivedMount, DerivedPhase, DerivedPlan, DirectorySource,
+    GenerationPublication, GenerationRootRef, OccurrenceId,
+    entities::{derived, entry, generation, generation_publication, mount, vfs_entry},
     graph, names, sql,
 };
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, IntoActiveModel, QueryFilter,
-    QueryOrder, QuerySelect, Set, sea_query::Expr,
+    QueryOrder, QuerySelect, Set,
+    sea_query::{Expr, ExprTrait, Query},
 };
-use weft_storage::Store;
+use weft_storage::{
+    Store,
+    items::{ItemReadVersion, ItemSpaceKey},
+};
 
 // JSON byte arrays need at most four characters per byte. Keep larger plan,
 // key and cursor envelopes local; ordinary catalog receipts stay at 16 KiB.
@@ -49,7 +53,16 @@ fn decode(row: &derived::Model) -> CatalogResult<DerivedGeneration> {
         name: row.name.clone(),
         binding: DerivedBinding {
             generation_id: row.generation_id.clone(),
-            input: sql::decode(&row.input)?,
+            input: DerivedInputVersion {
+                space: ItemSpaceKey {
+                    app_id: row.app_id.clone(),
+                    workspace_id: row.workspace_id.clone(),
+                },
+                version: ItemReadVersion {
+                    epoch: row.input_epoch.clone(),
+                    change_head: u64::try_from(row.input_head).map_err(|_| CatalogError::Schema)?,
+                },
+            },
             plan,
         },
         phase: match row.phase.as_str() {
@@ -74,77 +87,46 @@ async fn load(db: &impl ConnectionTrait, mount: &str, id: &str) -> CatalogResult
         .ok_or(CatalogError::StaleDirectory)
 }
 
-async fn source(
-    db: &impl ConnectionTrait,
-    mount: &str,
-    row: &entry::Model,
-) -> CatalogResult<DirectorySource> {
-    if row.kind == crate::generation::DIRECTORY {
-        // The materialized preimage (or the detached private rename target)
-        // has no membership in its own physical directory.
-        return Ok(DirectorySource::Current);
-    }
-    let Some(generation_id) = &row.generation_id else {
-        return Ok(DirectorySource::Current);
-    };
-    let Some(header) = derived::Entity::find_by_id((mount.to_owned(), generation_id.clone()))
-        .one(db)
-        .await?
-    else {
-        // Frozen roots retain their existing path. A retired lazy root has no
-        // generation header and must not be interpreted as authoritative data.
-        if generation::Entity::find_by_id((mount.to_owned(), generation_id.clone()))
-            .one(db)
-            .await?
-            .is_none()
-        {
-            return Err(CatalogError::StaleDirectory);
-        }
-        return Ok(DirectorySource::Current);
-    };
-    if matches!(header.phase.as_str(), "preparing" | "released") {
-        return Err(CatalogError::StaleDirectory);
-    }
-    let node = derived_node::Entity::find_by_id((mount.to_owned(), row.occurrence_id))
-        .one(db)
-        .await?
-        .ok_or(CatalogError::Schema)?;
-    if node.generation_id != *generation_id {
-        return Err(CatalogError::Schema);
-    }
-    Ok(DirectorySource::Derived {
-        binding: Box::new(decode(&header)?.binding),
-        directory: decode_bounded(
-            node.directory.as_deref().ok_or(CatalogError::Schema)?,
-            MAX_KEY_RECORD_BYTES,
-        )?,
-    })
-}
-
-async fn view(
-    db: &impl ConnectionTrait,
-    mount: &str,
-    id: OccurrenceId,
-    activation: Option<&str>,
-) -> CatalogResult<(entry::Model, DirectorySource)> {
-    let row = sql::entry(db, mount, id).await?;
-    let contents = crate::generation::contents(db, mount, &row, activation).await?;
-    let backing = if contents == id {
-        row
-    } else {
-        sql::entry(db, mount, contents).await?
-    };
-    let source = source(db, mount, &backing).await?;
-    Ok((backing, source))
-}
-
 impl CatalogStore {
-    pub async fn directory_source(
-        &self,
-        mount: &str,
-        id: OccurrenceId,
-    ) -> CatalogResult<DirectorySource> {
-        self.directory_source_with_generation(mount, id, None).await
+    /// Check immutable mount references in the caller's file-lifecycle transaction.
+    /// PostgreSQL stores have no node-local mount catalog. On SQLite an absent
+    /// catalog is valid, while an incomplete or incompatible one fails closed.
+    pub async fn derived_file_in_use(
+        tx: &DatabaseTransaction,
+        hash: &str,
+    ) -> Result<bool, sea_orm::DbErr> {
+        use crate::entities::metadata;
+        use sea_orm::{DbBackend, DbErr, sea_query::Alias};
+        if tx.get_database_backend() != DbBackend::Sqlite {
+            return Ok(false);
+        }
+        let tables = Query::select()
+            .expr(1)
+            .from(Alias::new("sqlite_schema"))
+            .and_where(Expr::col(Alias::new("type")).eq("table"))
+            .and_where(Expr::col(Alias::new("name")).like("weft_mount_%"))
+            .limit(1)
+            .to_owned();
+        if tx.query_one(&tables).await?.is_none() {
+            return Ok(false);
+        }
+        let version = metadata::Entity::find_by_id(1)
+            .select_only()
+            .column(metadata::Column::SchemaVersion)
+            .into_tuple::<i32>()
+            .one(tx)
+            .await?;
+        if version != Some(crate::schema::VERSION) {
+            return Err(DbErr::Custom("incompatible mount catalog".into()));
+        }
+        Ok(vfs_entry::Entity::find()
+            .select_only()
+            .column(vfs_entry::Column::ChildInode)
+            .filter(vfs_entry::Column::CasHash.eq(hash))
+            .into_tuple::<i64>()
+            .one(tx)
+            .await?
+            .is_some())
     }
 
     pub async fn directory_source_with_generation(
@@ -153,24 +135,27 @@ impl CatalogStore {
         id: OccurrenceId,
         activation: Option<&str>,
     ) -> CatalogResult<DirectorySource> {
-        Ok(self.directory_view(mount, id, activation).await?.1)
-    }
-
-    pub(crate) async fn directory_view(
-        &self,
-        mount: &str,
-        id: OccurrenceId,
-        activation: Option<&str>,
-    ) -> CatalogResult<(OccurrenceId, DirectorySource)> {
-        let tx = self.begin().await?;
-        let result = view(&tx, mount, id, activation)
+        let tx = self.attribute_read_snapshot().await?;
+        let result = read::directory(&tx, mount, id, activation)
             .await
-            .map(|(row, source)| (OccurrenceId(row.occurrence_id as u64), source));
+            .map(|view| match view {
+                read::Directory::Current(_) => DirectorySource::Current,
+                read::Directory::Materialized { generation_id, .. } => {
+                    DirectorySource::Derived { generation_id }
+                }
+            });
         sql::finish(tx, result).await
     }
 
-    /// Retain and record the candidate atomically. The host holds CAS-use for
-    /// this operation. No query adapter, Owner call or OS work runs in the tx.
+    pub async fn directory_source(
+        &self,
+        mount: &str,
+        id: OccurrenceId,
+    ) -> CatalogResult<DirectorySource> {
+        self.directory_source_with_generation(mount, id, None).await
+    }
+
+    /// Reserve a private root and bind its source head before compiling any product pages.
     pub async fn begin_derived(
         &self,
         mount: &str,
@@ -186,7 +171,9 @@ impl CatalogStore {
             let config = sql::mount(&tx, mount).await?;
             let parent = sql::entry(&tx, mount, request.parent).await?;
             crate::generation::writable(&parent)?;
-            graph::ancestors(&tx, mount, request.parent).await?;
+            if graph::ancestors_from_row(&tx, mount, parent).await?.len() >= crate::MAX_DEPTH {
+                return Err(CatalogError::Capacity);
+            }
             let rows = derived::Entity::find()
                 .filter(derived::Column::MountId.eq(mount))
                 .limit(MAX_DERIVED_GENERATIONS + 1)
@@ -223,8 +210,10 @@ impl CatalogStore {
                 }
             }
             let id = uuid::Uuid::now_v7().to_string();
-            let input =
-                Store::item_retain_current_in_transaction(&tx, &sql::space(&config), &id).await?;
+            let space = sql::space(&config);
+            let input = Store::item_state_in_transaction(&tx, &space).await?;
+            let root = realize::root(&tx, mount, &id, request).await?;
+            let inode = sql::number(root.occurrence_id.0)?;
             let row = derived::Model {
                 mount_id: mount.into(),
                 generation_id: id,
@@ -232,9 +221,17 @@ impl CatalogStore {
                 parent: sql::number(request.parent.0)?,
                 name: request.name.clone(),
                 phase: "preparing".into(),
-                dirty_epoch: input.version.epoch.clone(),
-                dirty_head: sql::number(input.version.change_head)?,
-                input: sql::encode(&input)?,
+                // The private root is already a unique, monotonically allocated mount integer.
+                gen_seq: inode,
+                root_inode: inode,
+                public_inode: None,
+                public_snapshot: None,
+                dirty_epoch: input.epoch.clone(),
+                dirty_head: sql::number(input.change_head)?,
+                input_epoch: input.epoch,
+                input_head: sql::number(input.change_head)?,
+                app_id: space.app_id,
+                workspace_id: space.workspace_id,
                 plan: encode_bounded(&request.plan, MAX_PLAN_RECORD_BYTES)?,
             };
             derived::Entity::insert(row.clone().into_active_model())
@@ -246,7 +243,7 @@ impl CatalogStore {
         sql::finish(tx, result).await
     }
 
-    /// Persist only the bounded prepared plan and one lazy root.
+    /// Compile a complete immutable tree before exposing its root to the publisher.
     pub async fn complete_derived(
         &self,
         mount: &str,
@@ -260,15 +257,39 @@ impl CatalogStore {
         {
             return Err(CatalogError::Conflict);
         }
+        let header = load(&self.connection, mount, &binding.generation_id).await?;
+        if header.phase != "preparing" || decode(&header)?.binding != *binding {
+            return Err(CatalogError::Conflict);
+        }
+        let prepared = DerivedBinding {
+            plan: plan.clone(),
+            ..binding.clone()
+        };
+        let count = realize::compile(self, &header, &prepared).await?;
         let tx = self.begin().await?;
         let result = async {
             let row = load(&tx, mount, &binding.generation_id).await?;
-            if row.phase != "preparing" || decode(&row)?.binding != *binding {
+            if row.phase != "preparing" {
                 return Err(CatalogError::Conflict);
             }
-            let root = realize::root(&tx, &row, plan).await?;
-            // Model conversion marks fields Unchanged; explicitly persist both
-            // the prepared plan and Ready before publication can admit it.
+            let state = Store::item_state_in_transaction(&tx, &binding.input.space).await?;
+            if ItemReadVersion::from(&state) != binding.input.version {
+                return Err(CatalogError::StaleDirectory);
+            }
+            realize::finalize_links(&tx, mount, row.gen_seq).await?;
+            let record = generation::Model {
+                mount_id: mount.into(),
+                generation_id: row.generation_id.clone(),
+                boundary_id: row.boundary_id.clone(),
+                root: row.root_inode,
+                parent: row.parent,
+                name: row.name.clone(),
+                nodes: i64::from(count),
+            };
+            generation::Entity::insert(record.clone().into_active_model())
+                .exec(&tx)
+                .await?;
+            let root = crate::generation::root_ref(&tx, record).await?;
             let mut row = row.into_active_model();
             row.plan = Set(encode_bounded(plan, MAX_PLAN_RECORD_BYTES)?);
             row.phase = Set("ready".into());
@@ -339,8 +360,6 @@ impl CatalogStore {
             {
                 return Err(CatalogError::Conflict);
             }
-            let input = decode(&row)?.binding.input;
-            Store::item_release_retained_in_transaction(&tx, &input).await?;
             derived::Entity::update_many()
                 .col_expr(derived::Column::Phase, Expr::val("released"))
                 .filter(derived::Column::MountId.eq(mount))
@@ -353,30 +372,34 @@ impl CatalogStore {
         sql::finish(tx, result).await
     }
 
-    /// Bounded metadata retirement. File rows remain immutable, budgeted
-    /// tombstones for native readers; no retained input or directory key remains.
+    /// Probe for retirement work before taking the host's exclusive admission barrier.
+    pub async fn has_derived_retirement(&self, mount: &str) -> CatalogResult<bool> {
+        Ok(derived::Entity::find()
+            .select_only()
+            .column(derived::Column::GenSeq)
+            .filter(derived::Column::MountId.eq(mount))
+            .filter(derived::Column::Phase.is_in(["retiring", "released"]))
+            .into_tuple::<i64>()
+            .one(&self.connection)
+            .await?
+            .is_some())
+    }
+
+    /// Reclaim released rows without reusing an occurrence identifier.
     pub async fn prune_derived(&self, mount: &str) -> CatalogResult<bool> {
         let tx = self.begin().await?;
         let result = async {
-            let config = sql::mount(&tx, mount).await?;
-            let mut more = false;
-            if let Some(row) = derived::Entity::find()
+            let row = derived::Entity::find()
                 .filter(derived::Column::MountId.eq(mount))
                 .filter(derived::Column::Phase.eq("released"))
-                .order_by_asc(derived::Column::GenerationId)
+                .order_by_asc(derived::Column::GenSeq)
                 .one(&tx)
-                .await?
-            {
+                .await?;
+            if let Some(row) = row {
                 prune_generation(&tx, &row).await?;
-                more = true;
+                return Ok(true);
             }
-            let pruned = Store::item_prune_retained_in_transaction(
-                &tx,
-                &sql::space(&config),
-                crate::MAX_PAGE,
-            )
-            .await?;
-            Ok(more || pruned.has_more)
+            Ok(false)
         }
         .await;
         sql::finish(tx, result).await
@@ -413,15 +436,13 @@ impl CatalogStore {
             if crate::generation::root_ref(&tx, root).await? != *candidate {
                 return Err(CatalogError::Conflict);
             }
-            Store::item_release_retained_in_transaction(&tx, &decode(&row)?.binding.input).await?;
             derived::Entity::update_many()
                 .col_expr(derived::Column::Phase, Expr::val("released"))
                 .filter(derived::Column::MountId.eq(mount))
                 .filter(derived::Column::GenerationId.eq(&candidate.generation_id))
                 .exec(&tx)
                 .await?;
-            // An owned first publish exposes no root before admission. Its one
-            // node fits this same bounded prune and cannot block an immediate retry.
+            // Remove one bounded batch here. The maintenance loop drains larger candidates.
             prune_generation(&tx, &row).await?;
             Ok(true)
         }
@@ -432,31 +453,46 @@ impl CatalogStore {
 
 async fn prune_generation(tx: &DatabaseTransaction, row: &derived::Model) -> CatalogResult<()> {
     let mount = &row.mount_id;
-    let nodes = derived_node::Entity::find()
-        .filter(derived_node::Column::MountId.eq(mount))
-        .filter(derived_node::Column::GenerationId.eq(&row.generation_id))
-        .order_by_asc(derived_node::Column::OccurrenceId)
-        .limit(crate::MAX_PAGE as u64)
-        .all(tx)
-        .await?;
-    for node in &nodes {
-        entry::Entity::update_many()
-            .col_expr(entry::Column::LiveName, Expr::val(Option::<String>::None))
-            .filter(entry::Column::MountId.eq(mount))
-            .filter(entry::Column::OccurrenceId.eq(node.occurrence_id))
+    const BATCH: u64 = 4096;
+    let batch = Query::select()
+        .column(vfs_entry::Column::ChildInode)
+        .from(vfs_entry::Entity)
+        .and_where(Expr::col(vfs_entry::Column::MountId).eq(mount.clone()))
+        .and_where(Expr::col(vfs_entry::Column::GenerationSequence).eq(row.gen_seq))
+        .order_by(vfs_entry::Column::ChildInode, sea_orm::Order::Asc)
+        .limit(BATCH)
+        .to_owned();
+    let removed = vfs_entry::Entity::delete_many()
+        .filter(vfs_entry::Column::MountId.eq(mount))
+        .filter(Expr::col(vfs_entry::Column::ChildInode).in_subquery(batch))
+        .exec(tx)
+        .await?
+        .rows_affected;
+    let mut released = removed;
+    if removed < BATCH {
+        released += entry::Entity::delete_by_id((mount.clone(), row.root_inode))
             .exec(tx)
-            .await?;
-        derived_node::Entity::delete_by_id((mount.clone(), node.occurrence_id))
-            .exec(tx)
-            .await?;
-    }
-    if nodes.len() < crate::MAX_PAGE as usize {
+            .await?
+            .rows_affected;
         generation::Entity::delete_by_id((mount.clone(), row.generation_id.clone()))
             .exec(tx)
             .await?;
         derived::Entity::delete_by_id((mount.clone(), row.generation_id.clone()))
             .exec(tx)
             .await?;
+    }
+    let count = sql::number(released)?;
+    let updated = mount::Entity::update_many()
+        .col_expr(
+            mount::Column::RealizedEntries,
+            Expr::col(mount::Column::RealizedEntries).sub(count),
+        )
+        .filter(mount::Column::MountId.eq(mount))
+        .filter(mount::Column::RealizedEntries.gte(count))
+        .exec(tx)
+        .await?;
+    if updated.rows_affected != 1 {
+        return Err(CatalogError::Schema);
     }
     Ok(())
 }

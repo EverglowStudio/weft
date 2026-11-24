@@ -276,7 +276,7 @@ async fn dropped_mount_observer_keeps_one_operation_use_through_ordering_and_bot
     let writer = fixture.open(wire::OpenMode::Write).await;
     let dirty = fixture.journal(&writer).await;
     release_probe(&fixture, &dirty.request.initial_file).unwrap();
-    let order = fixture.mount.inner.snapshots.lock().await;
+    let order = fixture.mount.inner.snapshots.write().await;
     let mut observation = Box::pin(fixture.mount.write(wire::WriteRequest {
         handle: writer.clone(),
         operation_id: id(),

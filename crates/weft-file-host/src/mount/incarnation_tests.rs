@@ -239,7 +239,7 @@ impl Fixture {
     ) -> wire::CallbackDelivery {
         let inner = &self.mount.inner;
         let file_use = inner.acquire_writeback_use().await.unwrap();
-        let mut order = inner.snapshots.lock().await;
+        let order = inner.snapshots.write().await;
         let result = inner
             .catalog
             .publication_callback(
@@ -250,7 +250,7 @@ impl Fixture {
             .await
             .unwrap();
         inner
-            .callback_delivery(actual, result, &mut order, &file_use)
+            .callback_delivery(actual, result, &order, &file_use)
             .await
             .unwrap()
     }
@@ -532,7 +532,7 @@ async fn exact_reclaim_cannot_release_another_incarnation_or_its_open_reader() {
         .await
         .unwrap();
     let newer_token = newer.retain_id.clone().unwrap();
-    let gate = f.mount.inner.snapshots.lock().await;
+    let gate = f.mount.inner.snapshots.write().await;
     f.mount
         .reclaim(wire::ReclaimRequest {
             target: target(&f.session, &new),
@@ -660,7 +660,7 @@ async fn inspection_samples_applied_incarnation_with_a_retained_temporary_writer
     assert_eq!(retired.native_incarnation, native.native_incarnation);
     assert_eq!(retired.entry.file, retained.entry.file);
     assert_eq!(retired.attributes.size, LOCAL.len() as u64);
-    assert!(f.mount.inner.snapshots.try_lock().is_ok());
+    assert!(f.mount.inner.snapshots.try_write().is_ok());
     f.finish().await;
 }
 
@@ -736,7 +736,7 @@ async fn two_reply_ids_share_the_step_without_holding_data_gate_across_native_co
         tasks.spawn(async move {
             let file_use = inner.acquire_writeback_use().await.unwrap();
             let _turn = inner.callbacks.turn.lock().await;
-            let order = inner.snapshots.clone().lock_owned().await;
+            let order = inner.snapshots.clone().write_owned().await;
             let result = inner
                 .catalog
                 .publication_callback(
@@ -812,7 +812,7 @@ async fn two_reply_ids_share_the_step_without_holding_data_gate_across_native_co
     .unwrap();
     assert!(one.drained.load(Ordering::Acquire));
     assert!(!two.drained.load(Ordering::Acquire));
-    let ordinary = inner.snapshots.lock().await;
+    let ordinary = inner.snapshots.write().await;
     let native_error = wire::MountError::new(wire::FailureCode::Io, "native block failed");
     assert!(
         tokio::time::timeout(
@@ -1040,7 +1040,7 @@ async fn db_failure_callback_delivery_precedes_complete_and_survives_observer_dr
     inner.callbacks.tasks.spawn(async move {
         let file_use = worker.acquire_writeback_use().await.unwrap();
         let _turn = worker.callbacks.turn.lock().await;
-        let order = worker.snapshots.clone().lock_owned().await;
+        let order = worker.snapshots.clone().write_owned().await;
         let sql = worker
             .catalog
             .publication_callback(
@@ -1104,7 +1104,7 @@ async fn db_failure_callback_delivery_precedes_complete_and_survives_observer_dr
     assert!(slot.done.completed().is_none());
     assert!(!slot.drained.load(Ordering::Acquire));
     assert!(slot.reply.lock().unwrap().outcome.is_none());
-    assert!(inner.snapshots.try_lock().is_ok());
+    assert!(inner.snapshots.try_write().is_ok());
     assert!(inner.callbacks.turn.try_lock().is_err());
     assert!(retained.upgrade().is_some());
     drop(delivered);
@@ -1133,7 +1133,7 @@ async fn db_failure_callback_delivery_precedes_complete_and_survives_observer_dr
     inner.callbacks.tasks.spawn(async move {
         let file_use = worker.acquire_writeback_use().await.unwrap();
         let _turn = worker.callbacks.turn.lock().await;
-        let order = worker.snapshots.clone().lock_owned().await;
+        let order = worker.snapshots.clone().write_owned().await;
         let work = negative_receive.unwrap();
         let replied = worker
             .reply_callback(
@@ -1177,7 +1177,7 @@ async fn db_failure_callback_delivery_precedes_complete_and_survives_observer_dr
     assert!(!before_complete.contains(PRIVATE));
     assert!(inner.failure.borrow().is_none());
     assert!(slot.reply.lock().unwrap().outcome.is_none());
-    assert!(inner.snapshots.try_lock().is_ok());
+    assert!(inner.snapshots.try_write().is_ok());
     assert!(inner.callbacks.turn.try_lock().is_err());
     assert!(retained.upgrade().is_some());
     drop(held);

@@ -4,7 +4,7 @@ use sea_orm::{
     sea_query::{Alias, Expr, ExprTrait, Index, IndexCreateStatement, Query, SqliteQueryBuilder},
 };
 
-pub(crate) const VERSION: i32 = 8;
+pub(crate) const VERSION: i32 = 9;
 
 pub(crate) async fn validate(db: &impl ConnectionTrait) -> CatalogResult<()> {
     let row = metadata::Entity::find_by_id(1)
@@ -13,6 +13,19 @@ pub(crate) async fn validate(db: &impl ConnectionTrait) -> CatalogResult<()> {
         .map_err(|_| CatalogError::Schema)?
         .ok_or(CatalogError::Schema)?;
     if row.schema_version != VERSION || row.revision < 0 {
+        return Err(CatalogError::Schema);
+    }
+    if db
+        .query_one(
+            Query::select()
+                .column(Alias::new("name"))
+                .from(Alias::new("sqlite_schema"))
+                .and_where(Expr::col(Alias::new("type")).eq("table"))
+                .and_where(Expr::col(Alias::new("name")).eq("weft_mount_derived_node")),
+        )
+        .await?
+        .is_some()
+    {
         return Err(CatalogError::Schema);
     }
     mount::Entity::find()
@@ -90,7 +103,7 @@ pub(crate) async fn validate(db: &impl ConnectionTrait) -> CatalogResult<()> {
         .all(db)
         .await
         .map_err(|_| CatalogError::Schema)?;
-    derived_node::Entity::find()
+    vfs_entry::Entity::find()
         .limit(1)
         .all(db)
         .await
@@ -149,7 +162,7 @@ pub(crate) async fn initialize(tx: &DatabaseTransaction) -> CatalogResult<()> {
         schema.create_table_from_entity(generation::Entity),
         schema.create_table_from_entity(generation_publication::Entity),
         schema.create_table_from_entity(derived::Entity),
-        schema.create_table_from_entity(derived_node::Entity),
+        schema.create_table_from_entity(vfs_entry::Entity),
         schema.create_table_from_entity(derived_identity::Entity),
     ] {
         tx.execute(&table).await?;
@@ -176,15 +189,51 @@ fn indexes() -> Vec<(&'static str, IndexCreateStatement)> {
             false,
         ),
         (
-            "weft_mount_derived_member",
-            "weft_mount_derived_node",
-            vec!["mount_id", "generation_id", "parent", "identity_hash"],
+            "weft_mount_derived_public",
+            "weft_mount_derived",
+            vec!["mount_id", "public_inode"],
             true,
         ),
         (
-            "weft_mount_derived_cleanup",
-            "weft_mount_derived_node",
-            vec!["mount_id", "generation_id", "occurrence_id"],
+            "weft_mount_derived_sequence",
+            "weft_mount_derived",
+            vec!["mount_id", "gen_seq"],
+            true,
+        ),
+        (
+            "weft_mount_vfs_lookup",
+            "weft_mount_vfs_entry",
+            vec!["mount_id", "gen", "parent_inode", "name"],
+            true,
+        ),
+        (
+            "weft_mount_vfs_readdir",
+            "weft_mount_vfs_entry",
+            vec![
+                "mount_id",
+                "gen",
+                "parent_inode",
+                "sort_order",
+                "child_inode",
+            ],
+            false,
+        ),
+        (
+            "weft_mount_vfs_gen",
+            "weft_mount_vfs_entry",
+            vec!["mount_id", "gen", "child_inode"],
+            false,
+        ),
+        (
+            "weft_mount_vfs_files",
+            "weft_mount_vfs_entry",
+            vec!["mount_id", "gen", "file_id", "child_inode"],
+            false,
+        ),
+        (
+            "weft_mount_vfs_cas",
+            "weft_mount_vfs_entry",
+            vec!["cas_hash"],
             false,
         ),
         (

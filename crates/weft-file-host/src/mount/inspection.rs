@@ -33,7 +33,7 @@ impl Inner {
         // gate. In particular, close cannot remove its handle here and leave us
         // sampling the old catalog while its real `weft-writeback` seal is still in flight.
         let file_use = self.acquire_writeback_use().await?;
-        let _order = self.snapshots.lock().await;
+        let _order = self.snapshots.write().await;
         let row = self
             .catalog
             .get(&self.options.catalog.mount_id, occurrence)

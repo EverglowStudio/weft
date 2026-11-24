@@ -232,7 +232,7 @@ impl Fixture {
         tasks.spawn(async move {
             let file_use = inner.acquire_writeback_use().await.unwrap();
             let _turn = inner.callbacks.turn.lock().await;
-            let order = inner.snapshots.clone().lock_owned().await;
+            let order = inner.snapshots.clone().write_owned().await;
             let sql = inner
                 .catalog
                 .publication_callback(
@@ -397,7 +397,7 @@ async fn obsolete_negative_reply_keeps_turn_and_owned_drain_after_observer_drop(
     assert!(one.drained.load(Ordering::Acquire));
     assert!(!two.drained.load(Ordering::Acquire));
     assert_eq!(two.obsolete.get(), Some(&Reason::DesiredFileChanged));
-    let gate = inner.snapshots.lock().await;
+    let gate = inner.snapshots.write().await;
     tokio::time::timeout(WAIT, inner.complete_callback(complete.clone()))
         .await
         .unwrap()

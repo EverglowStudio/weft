@@ -117,7 +117,6 @@ impl CatalogStore {
                 {
                     return Err(CatalogError::Conflict);
                 }
-                crate::generation::upgrade_directories(&tx, &config.mount_id).await?;
                 return sql::snapshot(
                     &sql::entry(&tx, &config.mount_id, OccurrenceId::ROOT).await?,
                 );
@@ -169,12 +168,9 @@ impl CatalogStore {
 
     /// Get the applied identity, including an unlinked identity retained for old FDs.
     pub async fn get(&self, mount: &str, id: OccurrenceId) -> CatalogResult<Entry> {
-        sql::uuid(mount)?;
-        let row = sql::entry(&self.connection, mount, id).await?;
-        if row.reserved {
-            return Err(CatalogError::NotFound);
-        }
-        sql::snapshot(&row)
+        let tx = self.attribute_read_snapshot().await?;
+        let result = crate::derived::read::get(&tx, mount, id).await;
+        sql::finish(tx, result).await
     }
 
     /// Get current shared inode attributes independently of a particular path.
@@ -227,11 +223,33 @@ impl CatalogStore {
         name: &str,
         activation: Option<&str>,
     ) -> CatalogResult<Entry> {
-        let (parent, source) = self
-            .directory_view(mount, public_parent, activation)
-            .await?;
+        use crate::derived::read::{self, Directory};
+        let tx = self.attribute_read_snapshot().await?;
+        let view = read::directory(&tx, mount, public_parent, activation).await;
+        let parent = match view {
+            Ok(Directory::Materialized {
+                sequence,
+                contents,
+                public_inode,
+                ..
+            }) => {
+                let result = read::lookup(
+                    &tx,
+                    mount,
+                    public_parent,
+                    name,
+                    sequence,
+                    contents,
+                    public_inode,
+                )
+                .await;
+                return sql::finish(tx, result).await;
+            }
+            Ok(Directory::Current(parent)) => sql::finish(tx, Ok(parent)).await?,
+            Err(error) => return sql::finish(tx, Err(error)).await,
+        };
         if name == "." || name == ".." {
-            let tx = self.begin().await?;
+            let tx = self.attribute_read_snapshot().await?;
             let result = async {
                 let mut directory = sql::snapshot(&sql::entry(&tx, mount, public_parent).await?)?;
                 if name == "." {
@@ -242,11 +260,6 @@ impl CatalogStore {
             }
             .await;
             return sql::finish(tx, result).await;
-        }
-        if matches!(source, crate::DirectorySource::Derived { .. }) {
-            return self
-                .lookup_derived(mount, public_parent, name, activation)
-                .await;
         }
         let tx = self.begin().await?;
         let result = async {
@@ -303,7 +316,7 @@ impl CatalogStore {
     }
 
     /// Current directories use immutable Entry UUID order. Derived directories
-    /// use the product's stable cursor on their retained input.
+    /// use their materialized generation and deterministic listing order.
     /// Two bounded keyset queries merge applied rows and previously unseen graph rows.
     pub async fn page(
         &self,
@@ -327,14 +340,20 @@ impl CatalogStore {
         lease_generation: Option<&str>,
     ) -> CatalogResult<DirectoryPage> {
         let public_parent = parent;
-        let (parent, source) = self
-            .directory_view(mount, public_parent, lease_generation)
-            .await?;
-        if matches!(source, crate::DirectorySource::Derived { .. }) {
-            return self
-                .page_derived(mount, public_parent, after, limit, lease_generation)
-                .await;
-        }
+        use crate::derived::read::{self, Directory};
+        let tx = self.attribute_read_snapshot().await?;
+        let view = read::directory(&tx, mount, public_parent, lease_generation).await;
+        let parent = match view {
+            Ok(Directory::Materialized {
+                sequence, contents, ..
+            }) => {
+                let result =
+                    read::page(&tx, mount, public_parent, sequence, contents, after, limit).await;
+                return sql::finish(tx, result).await;
+            }
+            Ok(Directory::Current(parent)) => sql::finish(tx, Ok(parent)).await?,
+            Err(error) => return sql::finish(tx, Err(error)).await,
+        };
         if !(1..=MAX_PAGE).contains(&limit) {
             return Err(CatalogError::Invalid);
         }
@@ -719,23 +738,34 @@ pub(crate) async fn allocate(
     tx: &DatabaseTransaction,
     mount_id: &str,
 ) -> CatalogResult<OccurrenceId> {
+    Ok(OccurrenceId(allocate_many(tx, mount_id, 1).await? as u64))
+}
+
+pub(crate) async fn allocate_many(
+    tx: &DatabaseTransaction,
+    mount_id: &str,
+    count: i64,
+) -> CatalogResult<i64> {
     let row = sql::mount(tx, mount_id).await?;
-    if row.realized_entries >= row.max_realized_entries || row.next_occurrence_id == i64::MAX {
+    if count < 1
+        || row.max_realized_entries - row.realized_entries < count
+        || row.next_occurrence_id.checked_add(count).is_none()
+    {
         return Err(CatalogError::Capacity);
     }
     mount::Entity::update_many()
         .col_expr(
             mount::Column::NextOccurrenceId,
-            Expr::col(mount::Column::NextOccurrenceId).add(1),
+            Expr::col(mount::Column::NextOccurrenceId).add(count),
         )
         .col_expr(
             mount::Column::RealizedEntries,
-            Expr::col(mount::Column::RealizedEntries).add(1),
+            Expr::col(mount::Column::RealizedEntries).add(count),
         )
         .filter(mount::Column::MountId.eq(mount_id))
         .exec(tx)
         .await?;
-    Ok(OccurrenceId(row.next_occurrence_id as u64))
+    Ok(row.next_occurrence_id)
 }
 
 pub(crate) async fn put(

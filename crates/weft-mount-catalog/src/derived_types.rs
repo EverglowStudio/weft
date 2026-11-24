@@ -2,13 +2,11 @@
 use crate::{CatalogError, CatalogResult, OccurrenceId};
 use serde::{Deserialize, Serialize};
 use std::{future::Future, pin::Pin};
-use weft_storage::items::{ItemFile, RetainedItemInput};
+use weft_storage::items::{ItemFile, ItemReadVersion, ItemSpaceKey};
 
 pub const MAX_DERIVED_PLAN_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_DERIVED_KEY_BYTES: usize = 16 * 1024;
 pub const MAX_DERIVED_CURSOR_BYTES: usize = 64 * 1024;
-/// Worst-case JSON string escaping plus the fixed catalog identity envelope.
-pub const MAX_DERIVED_CATALOG_CURSOR_BYTES: usize = 6 * MAX_DERIVED_CURSOR_BYTES + 4096;
 pub const MAX_DERIVED_PAGE_BYTES: usize = 4 * 1024 * 1024;
 
 pub type DerivedFuture<'a, T> = Pin<Box<dyn Future<Output = CatalogResult<T>> + Send + 'a>>;
@@ -36,9 +34,16 @@ pub struct DerivedPlan {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct DerivedInputVersion {
+    pub space: ItemSpaceKey,
+    pub version: ItemReadVersion,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DerivedBinding {
     pub generation_id: String,
-    pub input: RetainedItemInput,
+    pub input: DerivedInputVersion,
     pub plan: DerivedPlan,
 }
 
@@ -70,14 +75,14 @@ pub struct DerivedPage {
 /// One product implementation on the host's existing Owner/Store. Every read,
 /// threshold/count and hydration must use binding.input, including recursion.
 /// Calls occur outside catalog transactions and never inside an Owner closure.
-/// The host alone owns durable retain/release; cloning these DTOs does neither.
+/// Compilation discards a candidate when the live input version changes.
 pub trait DerivedNamespace: Send + Sync {
     /// Rebind the same saved definition to input; bounded layout/count work is
     /// allowed. Return a reopenable plan, never all members or live defaults.
     fn prepare<'a>(
         &'a self,
         plan: &'a DerivedPlan,
-        input: &'a RetainedItemInput,
+        input: &'a DerivedInputVersion,
     ) -> DerivedFuture<'a, DerivedPlan>;
 
     fn page<'a>(
@@ -87,15 +92,6 @@ pub trait DerivedNamespace: Send + Sync {
         after: &'a str,
         limit: u32,
     ) -> DerivedFuture<'a, DerivedPage>;
-
-    /// Exact bounded lookup with the same naming/member rules as page. A
-    /// negative result must also come from binding.input, never live state.
-    fn lookup<'a>(
-        &'a self,
-        binding: &'a DerivedBinding,
-        directory: &'a DerivedDirectory,
-        name: &'a str,
-    ) -> DerivedFuture<'a, Option<DerivedEntry>>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,8 +107,7 @@ pub enum DirectorySource {
     /// The original authoritative DIRECTORY_RELATION graph projection.
     Current,
     Derived {
-        binding: Box<DerivedBinding>,
-        directory: DerivedDirectory,
+        generation_id: String,
     },
 }
 

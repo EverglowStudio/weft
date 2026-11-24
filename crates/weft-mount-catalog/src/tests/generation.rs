@@ -1,8 +1,6 @@
 //! Catalog state contracts only. Callback invocation here is not FSKit evidence.
 use super::*;
 mod activation;
-#[path = "../generation/upgrade/tests.rs"]
-mod upgrade;
 
 fn input(f: &Fixture, boundary: &str, count: usize) -> FrozenGeneration {
     FrozenGeneration {

@@ -353,7 +353,7 @@ async fn admitted_ack_outlives_its_observer_and_close_waits_for_the_gate() {
     let handle = f.open(session.clone(), f.initial.clone()).await;
     let receipt = f.publish(&handle, b"owned acknowledgement").await;
     drop(handle);
-    let order = f.mount.inner.snapshots.lock().await;
+    let order = f.mount.inner.snapshots.write().await;
     let mut ack = Box::pin(f.host.acknowledge_writeback(session, receipt));
     assert!(futures::poll!(&mut ack).is_pending());
     assert_eq!(f.mount.inner.requests.len(), 1);

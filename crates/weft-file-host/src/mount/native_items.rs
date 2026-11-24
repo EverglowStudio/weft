@@ -74,9 +74,13 @@ impl NativeItems {
         *count -= 1;
         if *count == 0 {
             self.references.remove(&key);
-            return Ok(key.directory);
+            return Ok(true);
         }
         Ok(false)
+    }
+
+    pub(super) fn held_occurrences(&self) -> Vec<OccurrenceId> {
+        self.references.keys().map(|key| key.occurrence).collect()
     }
 
     pub(super) fn directories(&self) -> Vec<OccurrenceId> {

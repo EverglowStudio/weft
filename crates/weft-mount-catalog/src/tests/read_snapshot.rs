@@ -377,7 +377,9 @@ async fn attribute_readers_reuse_occurrences_within_their_snapshot() {
             assert_eq!(exact.entry, *entry);
             // Owner, optional attrs, exact links and revision share one SELECT;
             // occurrence, public parent and file version remain separate reads.
-            let reads = if entry.kind == EntryKind::File { 4 } else { 3 };
+            // Check materialized members and public anchors once per single read
+            // or once per entire page before taking the ordinary graph path.
+            let reads = if entry.kind == EntryKind::File { 6 } else { 5 };
             assert_eq!(take_counts(), (reads, 0));
             assert_eq!(
                 catalog
@@ -402,7 +404,7 @@ async fn attribute_readers_reuse_occurrences_within_their_snapshot() {
         );
         // One batch occurrence query replaces each single occurrence lookup,
         // including the repeated identity and retained unlinked namespace row.
-        assert_eq!(take_counts(), (1 + single_selects - requested.len(), 0));
+        assert_eq!(take_counts(), (3 + single_selects - 3 * requested.len(), 0));
 
         // A missing batch row is still an exact native-history lookup, not a
         // reason to return a different incarnation or change first-error order.

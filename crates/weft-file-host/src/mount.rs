@@ -138,7 +138,8 @@ struct Inner {
     derived_blocked: Mutex<BTreeMap<String, weft_mount_catalog::CatalogCursor>>,
     /// Ordinary snapshots and dirty mutations share one ordering point. No
     /// publisher syscall or native completion wait ever acquires this gate.
-    snapshots: Arc<tokio::sync::Mutex<snapshot::Ordering>>,
+    snapshots: Arc<tokio::sync::RwLock<()>>,
+    snapshot_sequence: std::sync::atomic::AtomicU64,
     lifecycle: tokio::sync::Mutex<()>,
     wake: Notify,
     native_changed: Notify,
@@ -315,7 +316,8 @@ impl MountHost {
             derived_work: tokio::sync::Mutex::new(()),
             derived_failure: watch::channel(None).0,
             derived_blocked: Mutex::new(BTreeMap::new()),
-            snapshots: Arc::new(tokio::sync::Mutex::new(snapshot::Ordering::default())),
+            snapshots: Arc::new(tokio::sync::RwLock::new(())),
+            snapshot_sequence: std::sync::atomic::AtomicU64::new(0),
             lifecycle: tokio::sync::Mutex::new(()),
             wake: Notify::new(),
             native_changed: Notify::new(),
@@ -372,7 +374,7 @@ impl MountHost {
             .owned(None, |inner| {
                 async move {
                     let file_use = inner.acquire_writeback_use().await?;
-                    let _order = inner.snapshots.lock().await;
+                    let _order = inner.snapshots.write().await;
                     let result = inner
                         .writeback
                         .recover(file_use.clone())?

@@ -312,6 +312,7 @@ pub(super) async fn retire(
     }
     reproject::no_children(tx, &row.mount_id, parked).await?;
     hide(tx, &row.mount_id, parked.occurrence_id).await?;
+    crate::derived::read::project_public_anchor(tx, &row.mount_id, parked.occurrence_id).await?;
     // The install receipt is already durable. Cleanup must not revise it or
     // replace its subject with the removed physical directory.
     let installed = installed.clone();

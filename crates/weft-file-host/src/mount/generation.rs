@@ -99,7 +99,7 @@ impl Inner {
         &self,
         request: wire::BeginDirectoryRequest,
     ) -> Result<wire::DirectoryLease> {
-        let _order = self.snapshots.lock().await;
+        let _order = self.snapshots.read().await;
         let observed = self.native_attributes(&request.target).await?;
         if observed.entry.kind != weft_mount_catalog::EntryKind::Directory {
             return Err(Error::Catalog(
@@ -119,9 +119,7 @@ impl Inner {
             .await?
         {
             weft_mount_catalog::DirectorySource::Current => None,
-            weft_mount_catalog::DirectorySource::Derived { binding, .. } => {
-                Some(binding.generation_id)
-            }
+            weft_mount_catalog::DirectorySource::Derived { generation_id } => Some(generation_id),
         };
         let mut leases = self.directory_leases.lock().expect("directory leases");
         if let Some(existing) = leases.get(&request.lease_id) {

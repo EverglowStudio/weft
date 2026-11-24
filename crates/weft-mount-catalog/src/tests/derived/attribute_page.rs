@@ -5,7 +5,7 @@ fn key(entry: &Entry) -> (OccurrenceId, u64) {
     (entry.occurrence_id, entry.native_incarnation)
 }
 
-async fn installed_parent(f: &Lazy, root: &GenerationRootRef) -> (OccurrenceId, FileId) {
+async fn installed_parent(f: &Materialized, root: &GenerationRootRef) -> (OccurrenceId, FileId) {
     let visible = f
         .catalog
         .applied_lookup(&root.mount_id, root.parent, &root.name)
@@ -83,7 +83,7 @@ async fn check_page(
 
 #[tokio::test]
 async fn native_attribute_page_batches_128_distinct_files_and_honors_limits() {
-    let f = Lazy::open().await;
+    let f = Materialized::open().await;
     let mount = &f.config.mount_id;
     let additions = (2..=MAX_PAGE)
         .map(|i| {
@@ -161,7 +161,7 @@ async fn native_attribute_page_batches_128_distinct_files_and_honors_limits() {
 
 #[tokio::test]
 async fn native_attribute_page_keeps_alias_parents_and_retired_incarnations() {
-    let f = Lazy::open().await;
+    let f = Materialized::open().await;
     let mount = &f.config.mount_id;
     let request = f.request(&id(), true);
     let (old_generation, root) = f.prepare(&request).await;
@@ -198,7 +198,7 @@ async fn native_attribute_page_keeps_alias_parents_and_retired_incarnations() {
     assert_eq!(aliases[0].parent_file_id, dirs[1].file_id);
     assert_eq!(parent_of(&aliases[1]), old_parent);
     assert_eq!(aliases[2].parent_file_id, dirs[0].file_id);
-    assert_eq!(aliases[0].attributes.link_count, 2);
+    assert_eq!(aliases[0].attributes.link_count, 130);
 
     f.mutate(&[ItemMutation::SetFile {
         item: reference(item),
@@ -211,7 +211,6 @@ async fn native_attribute_page_keeps_alias_parents_and_retired_incarnations() {
     assert_ne!(old_parent, new_parent);
     let (retiring, _) = check_page(&f.catalog, mount, &[key(&dirs[0])]).await;
     assert_eq!(parent_of(&retiring[0]), old_parent);
-    f.retire(&old_generation.binding.generation_id).await;
     let dir = f
         .catalog
         .page(mount, next.root.occurrence_id, "", 1)
@@ -253,10 +252,10 @@ async fn native_attribute_page_keeps_alias_parents_and_retired_incarnations() {
     )
     .await;
     assert_eq!(mixed[0].entry.file.as_ref(), Some(&f.new));
-    assert_eq!(mixed[0].attributes.link_count, 1);
-    assert!(!mixed[1].entry.present);
+    assert_eq!(mixed[0].attributes.link_count, 130);
+    assert!(mixed[1].entry.present);
     assert_eq!(mixed[1].entry.file.as_ref(), Some(&f.old));
-    assert_eq!(mixed[1].attributes.link_count, 0);
+    assert_eq!(mixed[1].attributes.link_count, 130);
 
     // A public inode can be shared across generations; cross-pairing a real
     // occurrence with the other generation's native ID is still NotFound.
@@ -280,5 +279,12 @@ async fn native_attribute_page_keeps_alias_parents_and_retired_incarnations() {
             "{bad:?}: {error}"
         );
     }
+    f.retire(&old_generation.binding.generation_id).await;
+    assert!(matches!(
+        f.catalog
+            .attributes_native(mount, a.occurrence_id, a.native_incarnation)
+            .await,
+        Err(CatalogError::NotFound)
+    ));
     f.close().await;
 }

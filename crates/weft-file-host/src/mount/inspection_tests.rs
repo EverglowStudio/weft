@@ -109,7 +109,7 @@ async fn inspection_tracks_dirty_revision_then_current_sealed_catalog() {
     let inspect = fixture.mount.inner.inspector();
     let dirty = inspect(occurrence).await.unwrap();
     assert!(
-        fixture.mount.inner.snapshots.try_lock().is_ok(),
+        fixture.mount.inner.snapshots.try_write().is_ok(),
         "sampling releases the host gate before native stat"
     );
     assert_eq!(dirty.entry.file.as_ref().unwrap().size, 0);
@@ -236,7 +236,7 @@ async fn inspection_waiting_behind_last_close_reads_the_sealed_version() {
             if let Poll::Ready(result) = close.as_mut().poll(cx) {
                 panic!("close completed before transaction release: {result:?}");
             }
-            if fixture.mount.inner.snapshots.try_lock().is_err() {
+            if fixture.mount.inner.snapshots.try_write().is_err() {
                 Poll::Ready(())
             } else {
                 Poll::Pending
@@ -292,7 +292,7 @@ async fn inspection_second_sample_joins_an_uncommitted_write() {
             if let Poll::Ready(result) = write.as_mut().poll(cx) {
                 panic!("write completed before transaction release: {result:?}");
             }
-            if fixture.mount.inner.snapshots.try_lock().is_err() {
+            if fixture.mount.inner.snapshots.try_write().is_err() {
                 Poll::Ready(())
             } else {
                 Poll::Pending

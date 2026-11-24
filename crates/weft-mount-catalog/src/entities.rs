@@ -331,8 +331,15 @@ pub(crate) mod derived {
         pub parent: i64,
         pub name: String,
         pub phase: String,
-        #[sea_orm(column_type = "Text")]
-        pub input: String,
+        pub gen_seq: i64,
+        pub root_inode: i64,
+        pub public_inode: Option<i64>,
+        #[sea_orm(column_type = "Text", nullable)]
+        pub public_snapshot: Option<String>,
+        pub app_id: String,
+        pub workspace_id: String,
+        pub input_epoch: String,
+        pub input_head: i64,
         #[sea_orm(column_type = "Text")]
         pub plan: String,
         /// The most recently observed applied head, never a publication stamp.
@@ -344,22 +351,33 @@ pub(crate) mod derived {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
-pub(crate) mod derived_node {
+pub(crate) mod vfs_entry {
     use sea_orm::entity::prelude::*;
     #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-    #[sea_orm(table_name = "weft_mount_derived_node")]
+    #[sea_orm(table_name = "weft_mount_vfs_entry")]
     pub struct Model {
         #[sea_orm(primary_key, auto_increment = false)]
         pub mount_id: String,
         #[sea_orm(primary_key, auto_increment = false)]
-        pub occurrence_id: i64,
-        pub generation_id: String,
-        pub parent: i64,
-        pub identity_hash: String,
-        #[sea_orm(column_type = "Text")]
-        pub identity: String,
-        #[sea_orm(column_type = "Text", nullable)]
-        pub directory: Option<String>,
+        pub child_inode: i64,
+        #[sea_orm(column_name = "gen")]
+        pub generation_sequence: i64,
+        pub parent_inode: i64,
+        pub parent_file_id: i64,
+        pub sort_order: i64,
+        pub name: String,
+        pub file_id: i64,
+        pub native_incarnation: i64,
+        pub kind: i32,
+        pub item_key: Option<i64>,
+        pub canonical_item_id: String,
+        pub entry_id: String,
+        pub cas_hash: Option<String>,
+        pub size: Option<i64>,
+        pub media_type: Option<String>,
+        pub mtime_ns: i64,
+        pub revision: i64,
+        pub link_count: i64,
     }
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
     pub enum Relation {}

@@ -87,20 +87,21 @@ impl Inner {
     async fn directory_dots(
         &self,
         target: &wire::ItemRequest,
-        order: &mut snapshot::Ordering,
+        barrier: &impl snapshot::SnapshotBarrier,
         file_use: &Arc<FileUse>,
     ) -> Result<wire::DirectoryDots> {
         let observed = self.native_attributes(target).await?;
         if observed.entry.kind != catalog::EntryKind::Directory {
             return Err(catalog::CatalogError::NotDirectory.into());
         }
-        let current = self.convert_snapshot(observed, order, file_use).await?;
+        let current = self.convert_snapshot(observed, barrier, file_use).await?;
         let parent = if current.entry.occurrence_id == catalog::OccurrenceId::ROOT.0 {
             current.clone()
         } else {
             // The catalog reads the native incarnation at this physical parent
             // occurrence. Its public FileId may also name other generations.
-            self.snapshot(current.entry.parent, order, file_use).await?
+            self.snapshot(current.entry.parent, barrier, file_use)
+                .await?
         };
         let dots = wire::DirectoryDots { current, parent };
         if !dots.has_exact_parent() {
@@ -141,7 +142,7 @@ impl Inner {
                 return Err(Error::Stale);
             }
         }
-        let mut order = self.snapshots.lock().await;
+        let order = self.snapshots.read().await;
         let root = self
             .catalog
             .get(&self.options.catalog.mount_id, catalog::OccurrenceId::ROOT)
@@ -153,7 +154,7 @@ impl Inner {
             }
         }
         let mut snapshot = self
-            .snapshot(catalog::OccurrenceId::ROOT.0, &mut order, file_use)
+            .snapshot(catalog::OccurrenceId::ROOT.0, &order, file_use)
             .await?;
         if native_delivery {
             snapshot.retain_id = Some(self.retain_item(root)?);
@@ -400,7 +401,7 @@ impl MountService for MountHost {
         call(self.inner.clone(), Some(session), "synchronize", |inner| {
             async move {
                 let file_use = inner.acquire_writeback_use().await?;
-                let _order = inner.snapshots.lock().await;
+                let _order = inner.snapshots.write().await;
                 // Inspection is queued behind every accepted `weft-writeback` durable mutation.
                 inner
                     .writeback
@@ -431,7 +432,7 @@ impl MountService for MountHost {
             move |inner| {
                 async move {
                     let file_use = inner.acquire_writeback_use().await?;
-                    let mut order = inner.snapshots.lock().await;
+                    let order = inner.snapshots.read().await;
                     let directory = inner.native_attributes(&request.target).await?.entry;
                     if directory.kind != catalog::EntryKind::Directory {
                         return Err(catalog::CatalogError::NotDirectory.into());
@@ -466,7 +467,7 @@ impl MountService for MountHost {
                     };
                     let id = entry.occurrence_id.0;
                     let mut snapshot = inner
-                        .snapshot_at(id, entry.native_incarnation, &mut order, &file_use)
+                        .snapshot_at(id, entry.native_incarnation, &order, &file_use)
                         .await?;
                     snapshot.retain_id = Some(inner.retain_item(entry)?);
                     Ok(snapshot)
@@ -484,11 +485,9 @@ impl MountService for MountHost {
             |inner| {
                 async move {
                     let file_use = inner.acquire_writeback_use().await?;
-                    let mut order = inner.snapshots.lock().await;
+                    let order = inner.snapshots.read().await;
                     let observed = inner.native_attributes(&request).await?;
-                    inner
-                        .convert_snapshot(observed, &mut order, &file_use)
-                        .await
+                    inner.convert_snapshot(observed, &order, &file_use).await
                 }
                 .boxed()
             },
@@ -506,7 +505,7 @@ impl MountService for MountHost {
                         .child_limit()
                         .ok_or(Error::Invalid("directory page limit"))?;
                     let file_use = inner.acquire_writeback_use().await?;
-                    let mut order = inner.snapshots.lock().await;
+                    let order = inner.snapshots.read().await;
                     let generation =
                         inner
                             .directory_page_target(&request)
@@ -535,7 +534,7 @@ impl MountService for MountHost {
                     let dots = if request.include_dots {
                         Some(
                             inner
-                                .directory_dots(&request.target, &mut order, &file_use)
+                                .directory_dots(&request.target, &order, &file_use)
                                 .await
                                 .inspect_err(|e| {
                                     super::resource_failure("host_page_dots", e, 0, 0)
@@ -565,7 +564,7 @@ impl MountService for MountHost {
                     let mut entries = Vec::with_capacity(observed.len());
                     for snapshot in observed {
                         let snapshot = inner
-                            .convert_snapshot(snapshot, &mut order, &file_use)
+                            .convert_snapshot(snapshot, &order, &file_use)
                             .await
                             .inspect_err(|e| {
                                 super::resource_failure("host_page_convert", e, requested.len(), 0)
@@ -646,7 +645,7 @@ impl MountService for MountHost {
             |inner| {
                 async move {
                     let file_use = inner.acquire_writeback_use().await?;
-                    let mut order = inner.snapshots.lock().await;
+                    let order = inner.snapshots.write().await;
                     inner.checked(&request.target).await?;
                     if let Some(size) = request.update.size {
                         inner
@@ -676,7 +675,7 @@ impl MountService for MountHost {
                         .snapshot_at(
                             request.target.item.occurrence_id,
                             request.target.native_incarnation,
-                            &mut order,
+                            &order,
                             &file_use,
                         )
                         .await
@@ -739,7 +738,7 @@ impl MountService for MountHost {
             |inner| {
                 async move {
                     let file_use = inner.acquire_writeback_use().await?;
-                    let mut order = inner.snapshots.lock().await;
+                    let order = inner.snapshots.write().await;
                     inner.checked(&request.target).await?;
                     let result = inner
                         .catalog
@@ -764,7 +763,7 @@ impl MountService for MountHost {
                         .snapshot_at(
                             request.target.item.occurrence_id,
                             request.target.native_incarnation,
-                            &mut order,
+                            &order,
                             &file_use,
                         )
                         .await
@@ -835,7 +834,7 @@ impl MountService for MountHost {
             move |inner| {
                 async move {
                     let file_use = inner.acquire_writeback_use().await?;
-                    let mut order = inner.snapshots.lock().await;
+                    let order = inner.snapshots.write().await;
                     if request.attributes.size.is_some_and(|size| size != 0) {
                         return Err(Error::Invalid("creation requires empty bytes"));
                     }
@@ -863,14 +862,7 @@ impl MountService for MountHost {
                         .map_err(Error::from);
                     let receipt = Error::combine(result, refresh(&inner.owner).await)?;
                     inner
-                        .mutation(
-                            receipt.entry,
-                            request.parent,
-                            None,
-                            None,
-                            &mut order,
-                            &file_use,
-                        )
+                        .mutation(receipt.entry, request.parent, None, None, &order, &file_use)
                         .await
                 }
                 .boxed()
@@ -886,7 +878,7 @@ impl MountService for MountHost {
             move |inner| {
                 async move {
                     let file_use = inner.acquire_writeback_use().await?;
-                    let mut order = inner.snapshots.lock().await;
+                    let order = inner.snapshots.write().await;
                     let old = inner
                         .catalog
                         .get(
@@ -930,7 +922,7 @@ impl MountService for MountHost {
                             old.parent.0,
                             Some(destination),
                             over,
-                            &mut order,
+                            &order,
                             &file_use,
                         )
                         .await
@@ -948,7 +940,7 @@ impl MountService for MountHost {
             |inner| {
                 async move {
                     let file_use = inner.acquire_writeback_use().await?;
-                    let mut order = inner.snapshots.lock().await;
+                    let order = inner.snapshots.write().await;
                     let result = inner
                         .catalog
                         .unlink(
@@ -964,7 +956,7 @@ impl MountService for MountHost {
                     let receipt = Error::combine(result, refresh(&inner.owner).await)?;
                     let parent = receipt.entry.parent.0;
                     inner
-                        .mutation(receipt.entry, parent, None, None, &mut order, &file_use)
+                        .mutation(receipt.entry, parent, None, None, &order, &file_use)
                         .await
                 }
                 .boxed()

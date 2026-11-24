@@ -41,6 +41,37 @@ impl Handle {
     }
 }
 
+// Reads can prepare a handle concurrently. Check the exact idempotency key and
+// both bounds again under the registry mutex immediately before installing it.
+fn admit_handle(
+    handles: &mut std::collections::BTreeMap<String, Arc<Handle>>,
+    request: &wire::OpenRequest,
+) -> Result<Option<wire::OpenedHandle>> {
+    if let Some(handle) = handles.get(&request.handle_id) {
+        if &handle.request != request {
+            return Err(Error::Conflict);
+        }
+        return Ok(Some(handle.opened.clone()));
+    }
+    let open = handles
+        .values()
+        .filter(|handle| handle.closed.lock().expect("handle close").is_none())
+        .count();
+    if open >= MAX_HANDLES {
+        return Err(Error::Capacity);
+    }
+    if handles.len() - open >= MAX_HANDLES {
+        let key = handles
+            .iter()
+            .filter(|(_, handle)| handle.closed.lock().expect("handle close").is_some())
+            .min_by_key(|(_, handle)| handle.opened.snapshot.sequence)
+            .map(|(key, _)| key.clone())
+            .ok_or(Error::Capacity)?;
+        handles.remove(&key);
+    }
+    Ok(None)
+}
+
 impl Inner {
     pub(super) fn handle(&self, request: &wire::HandleRequest) -> Result<Arc<Handle>> {
         let handle = self
@@ -96,37 +127,46 @@ impl Inner {
         .await?
     }
 
+    pub(super) fn held_handle_occurrences(&self) -> Vec<OccurrenceId> {
+        self.handles
+            .lock()
+            .expect("mount handles")
+            .values()
+            .filter(|handle| handle.lease.lock().expect("handle lease").is_some())
+            .map(|handle| OccurrenceId(handle.request.target.item.occurrence_id))
+            .collect()
+    }
+
     pub(super) async fn open_handle(
         &self,
         request: wire::OpenRequest,
     ) -> Result<wire::OpenedHandle> {
         snapshot::uuid(&request.handle_id)?;
         let file_use = self.acquire_writeback_use().await?;
-        let mut order = self.snapshots.lock().await;
+        match request.mode {
+            wire::OpenMode::Read => {
+                let barrier = self.snapshots.read().await;
+                self.open_handle_in_snapshot(request, &barrier, &file_use)
+                    .await
+            }
+            wire::OpenMode::Write => {
+                let barrier = self.snapshots.write().await;
+                self.open_handle_in_snapshot(request, &barrier, &file_use)
+                    .await
+            }
+        }
+    }
+
+    async fn open_handle_in_snapshot(
+        &self,
+        request: wire::OpenRequest,
+        barrier: &impl snapshot::SnapshotBarrier,
+        file_use: &Arc<FileUse>,
+    ) -> Result<wire::OpenedHandle> {
+        if let Some(opened) =
+            admit_handle(&mut self.handles.lock().expect("mount handles"), &request)?
         {
-            let mut handles = self.handles.lock().expect("mount handles");
-            if let Some(handle) = handles.get(&request.handle_id) {
-                if handle.request != request {
-                    return Err(Error::Conflict);
-                }
-                return Ok(handle.opened.clone());
-            }
-            let open = handles
-                .values()
-                .filter(|handle| handle.closed.lock().expect("handle close").is_none())
-                .count();
-            if open >= MAX_HANDLES {
-                return Err(Error::Capacity);
-            }
-            if handles.len() - open >= MAX_HANDLES {
-                let key = handles
-                    .iter()
-                    .filter(|(_, handle)| handle.closed.lock().expect("handle close").is_some())
-                    .min_by_key(|(_, handle)| handle.opened.snapshot.sequence)
-                    .map(|(key, _)| key.clone())
-                    .ok_or(Error::Capacity)?;
-                handles.remove(&key);
-            }
+            return Ok(opened);
         }
         let value = self.native_attributes(&request.target).await?;
         if request.mode == wire::OpenMode::Write {
@@ -138,7 +178,7 @@ impl Inner {
             .active
             .retain(value.entry.clone())?
             .open_retained_file()?;
-        let snapshot = self.convert_snapshot(value, &mut order, &file_use).await?;
+        let snapshot = self.convert_snapshot(value, barrier, file_use).await?;
         let resource = match request.mode {
             wire::OpenMode::Read => match self.writer_for(
                 request.target.item.file_id,
@@ -180,7 +220,11 @@ impl Inner {
             handle_id: request.handle_id.clone(),
             snapshot,
         };
-        self.handles.lock().expect("mount handles").insert(
+        let mut handles = self.handles.lock().expect("mount handles");
+        if let Some(existing) = admit_handle(&mut handles, &request)? {
+            return Ok(existing);
+        }
+        handles.insert(
             request.handle_id.clone(),
             Arc::new(Handle {
                 request,
@@ -198,7 +242,7 @@ impl Inner {
             return Err(Error::Invalid("read bound"));
         }
         let file_use = self.acquire_writeback_use().await?;
-        let mut order = self.snapshots.lock().await;
+        let order = self.snapshots.read().await;
         let handle = self.handle(&request.handle)?;
         match handle.resource()? {
             Resource::Read(reader) => {
@@ -244,7 +288,7 @@ impl Inner {
                     .snapshot_at(
                         handle.request.target.item.occurrence_id,
                         handle.request.target.native_incarnation,
-                        &mut order,
+                        &order,
                         &file_use,
                     )
                     .await?;
@@ -262,7 +306,7 @@ impl Inner {
         }
         snapshot::uuid(&request.operation_id)?;
         let file_use = self.acquire_writeback_use().await?;
-        let mut order = self.snapshots.lock().await;
+        let order = self.snapshots.write().await;
         let handle = self.handle(&request.handle)?;
         if handle.request.mode != wire::OpenMode::Write {
             return Err(Error::Invalid("read-only handle"));
@@ -295,7 +339,7 @@ impl Inner {
             .snapshot_at(
                 handle.request.target.item.occurrence_id,
                 handle.request.target.native_incarnation,
-                &mut order,
+                &order,
                 &file_use,
             )
             .await?;
@@ -308,7 +352,7 @@ impl Inner {
     ) -> Result<wire::Snapshot> {
         snapshot::uuid(&request.operation_id)?;
         let file_use = self.acquire_writeback_use().await?;
-        let mut order = self.snapshots.lock().await;
+        let order = self.snapshots.write().await;
         let handle = self.handle(&request.handle)?;
         if handle.request.mode != wire::OpenMode::Write {
             return Err(Error::Invalid("read-only handle"));
@@ -338,7 +382,7 @@ impl Inner {
         self.snapshot_at(
             handle.request.target.item.occurrence_id,
             handle.request.target.native_incarnation,
-            &mut order,
+            &order,
             &file_use,
         )
         .await
@@ -349,7 +393,7 @@ impl Inner {
         request: wire::HandleRequest,
     ) -> Result<wire::Snapshot> {
         let file_use = self.acquire_writeback_use().await?;
-        let mut order = self.snapshots.lock().await;
+        let order = self.snapshots.write().await;
         let handle = self.handle(&request)?;
         match handle.resource()? {
             Resource::Read(_) => Ok(handle.opened.snapshot.clone()),
@@ -363,7 +407,7 @@ impl Inner {
                 self.snapshot_at(
                     handle.request.target.item.occurrence_id,
                     handle.request.target.native_incarnation,
-                    &mut order,
+                    &order,
                     &file_use,
                 )
                 .await
@@ -375,7 +419,7 @@ impl Inner {
         snapshot::uuid(&request.handle_id)?;
         // Keep a failed acquisition as a result so reader/lease cleanup still runs.
         let file_use = self.acquire_writeback_use().await;
-        let _order = self.snapshots.lock().await;
+        let _order = self.snapshots.write().await;
         // The ordinary admission gate already validated this exact live session.
         // An uncertain Open keeps its client UUID even when no resource was made.
         let Some(handle) = self
@@ -390,7 +434,9 @@ impl Inner {
         if handle.request.target.session != request.session {
             return Error::combine(file_use.map(|_| ()), Err(Error::Stale));
         }
-        self.finish_handle(handle, &file_use).await
+        let result = self.finish_handle(handle, &file_use).await;
+        self.wake.notify_one();
+        result
     }
 
     async fn finish_data(
@@ -476,7 +522,7 @@ impl Inner {
     }
 
     pub(super) async fn close_handles(&self, file_use: &Result<Arc<FileUse>>) -> Result<()> {
-        let _order = self.snapshots.lock().await;
+        let _order = self.snapshots.write().await;
         let handles: Vec<_> = self
             .handles
             .lock()

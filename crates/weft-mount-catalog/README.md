@@ -1,6 +1,6 @@
 # Native graph mount catalog
 
-The generic metadata graph uses catalog schema 8. It projects File Items and
+The generic metadata graph uses catalog schema 9. It projects File Items and
 Metadata Items carrying `weft:directory`, through `weft:directory_entry` edges,
 into lazily realized paths. Other relations and ordinary metadata nodes do not
 participate in directory lookup, name conflicts or emptiness checks. It stores a node-local applied catalog, durable publication
@@ -8,54 +8,28 @@ intents and idempotent receipts on the existing platform Store connection. It
 does not mount a filesystem, serialize document bodies, read media bytes, own a
 storage actor, or run background work. Mount publisher supplies the actual OS publisher.
 
-## Retained lazy directory source
+## Materialized derived directories
 
-`DirectorySource::Current` preserves authoritative directory edges.
-`DirectorySource::Derived` carries a saved `DerivedBinding` and a stable product
-directory key. The fixed, in-process `DerivedNamespace` trait supplies
-`prepare`, `page` and exact `lookup`; the product must use the supplied real
-`RetainedItemInput` for every query, count and hydration. The catalog does not
-interpret product plans or depend on a product crate.
+The product implements `DerivedNamespace::prepare` and `page` on its existing
+Store/Owner. Each view binds a definition, ItemSpace, epoch and change head.
+Compilation walks every product page outside catalog transactions. Short write
+transactions allocate contiguous occurrence IDs and insert ordered entries in
+`weft_mount_vfs_entry`. Before publication the catalog checks the live version
+again and calculates the generation's file link counts. Product reads and
+freshly compiled rows are private until the generation is ready to publish.
 
-`begin_derived` acquires one durable Store owner in the same lifecycle-fenced
-transaction that records the candidate. `complete_derived` stores a bounded
-prepared plan and allocates only its root. Product reads run outside catalog
-transactions and Owner closures, including on the single-connection SQLite
-pool. Successful lookup/page then realizes only returned members in a short
-transaction, after checking that the same input is still retained. Negative
-lookups always consult that input. Desired-entry and native-attribute reads use
-the immutable realized entry, not the current authoritative object.
+A native lookup uses the unique parent/name index, enumeration uses the ordered
+parent index, and attributes use the mount/child primary key. These read-only
+transactions work after reopen without a product adapter. Each alias has its
+own occurrence and name. Aliases share a stable file ID and one immutable
+native content incarnation per generation. The catalog maps the private root
+to the exact public directory installed by its publisher receipt.
 
-Plans are at most 4 MiB, directory/entry keys 16 KiB, product cursors 64 KiB,
-and pages 128 entries / 4 MiB. The catalog cursor adds exact mount, parent,
-generation, activation, owner and plan identities. Empty progress pages must
-advance their cursor. Reusing a cursor across published activations returns
-`StaleDirectory`; an admitted enumeration lease can finish its original input.
-Stable logical keys retain FileId across generations; fresh occurrences and
-native incarnations keep simultaneous directory generations separate. Derived
-files use readonly virtual inode identities, separate from authoritative
-writable objects, and preserve the returned immutable ItemFile.
-Derived records have their own bounded JSON envelopes (byte arrays require at
-most four characters per byte); ordinary catalog receipts keep their 16 KiB cap.
-
-There are at most 32 boundaries and 64 generation headers per mount. Each
-boundary has its current input plus at most one candidate or retiring input.
-All descendants share that owner; directories do not acquire extra retainers.
-Source changes update only the current generation's dirty head. The publisher
-settles Ready to Current and the previous Current to Retiring after native
-verification. The host keeps Retiring while an enumeration lease or a directory
-held by the attached native session still references its generation. Failed,
-unissued preparations release precisely their owner. Issued or Installed
-publication is recovered forward by the publisher, never guessed away.
-
-Each prune step removes at most 128 realized directory keys and asks Store to
-prune at most 128 unprotected history rows. Immutable entry tombstones and
-stable identity mappings remain under the existing permanent realized-entry
-budget for exact native readers; they retain no directory input. Old open file
-readers retain their bytes independently. Reopen restores the exact saved
-input and plan, with no latest-definition fallback or full-member pin scan.
-These implementation and contract sources still require central compilation,
-the real product adapter, mounted verification and scale measurements.
+A view keeps its current generation plus one candidate or retiring generation.
+Source changes mark the published view dirty. Old directory leases, native
+items and file handles retain the retiring view, including unvisited members.
+After release, pruning reclaims rows in transactions of up to 4,096 entries.
+Occurrence IDs are never reused. Stable product identities survive a refresh.
 
 ## Frozen generation publication boundary (source candidate)
 
@@ -92,16 +66,9 @@ activation. Their permanent, budgeted tombstones preserve the parent chain;
 retained old directories may finish their own membership, even after the same
 input returns. OS reclaim releases the native retain, never reuses an ID or
 authorizes a future read. Derived inputs can be published only once and keep
-their existing lazy member rows and native identities.
+their immutable materialized rows and native identities.
 
-Opening an existing mount normalizes its v8 generation-link rows and
-unfinished stages; settled journals, backing members, retained inputs and
-ordinary links are preserved. No member projections are built during open.
-If an earlier refresh actually created a private temp, recovery first
-removes it through its exact native callback and reserves a different
-occurrence. The old temp stays unlinked; its identity and prior issue ticket
-are recorded in that stage's JSON. A previously installed switch settles
-forward. No schema version, table or wire kind changes.
+Opening a mount requires the current catalog schema. New libraries create it directly.
 
 `GenerationPublication` persists Prepared / Issued / Installed / Settled, the
 exact session/step/callback, immutable previous identity, callback receipt and
@@ -114,8 +81,8 @@ same generation again does not revive an old activation cookie.
 
 These sources and catalog contracts have not been compiled or executed by the
 worker. The actual FSKit gate is in `weft-file-host/tests/generation_mount.rs`.
-This explicit frozen-input gate keeps its original bounds. Production retained
-inputs use the separate lazy source above; passing the small gate does not
+This explicit frozen-input gate keeps its original bounds. Production derived views use
+the separate materialized catalog above; passing the small gate does not
 establish product integration or million-scale acceptance.
 
 ## Content-obsolete callback rejection

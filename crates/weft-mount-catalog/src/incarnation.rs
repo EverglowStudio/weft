@@ -295,6 +295,12 @@ pub(crate) async fn snapshot(
         return Err(CatalogError::Invalid);
     }
     sql::number(generation)?;
+    if let Some(row) = crate::derived::read::inode(tx, mount, occurrence).await? {
+        return crate::derived::read::native_attributes(tx, mount, &row, generation).await;
+    }
+    if let Some(anchor) = crate::derived::read::public_snapshot(tx, mount, occurrence).await? {
+        return crate::derived::read::exact_anchor(&anchor, generation);
+    }
     let current_row = entry::Entity::find_by_id((mount.to_owned(), sql::number(occurrence.0)?))
         .one(tx)
         .await?;
@@ -410,6 +416,9 @@ pub(crate) async fn validate(
     occurrence: OccurrenceId,
     generation: u64,
 ) -> CatalogResult<AttributeSnapshot> {
+    if let Some(row) = crate::derived::read::inode(tx, mount, occurrence).await? {
+        return crate::derived::read::native_attributes(tx, mount, &row, generation).await;
+    }
     let value = snapshot(tx, mount, occurrence, generation).await?;
     if let Some(row) = entry::Entity::find_by_id((mount.to_owned(), sql::number(occurrence.0)?))
         .one(tx)

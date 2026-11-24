@@ -17,9 +17,10 @@ PostgreSQL.
 
 `MountOptions.derived_namespace` explicitly selects the product's fixed
 `Arc<dyn DerivedNamespace>` on this host's Store/Owner, or `None` for ordinary
-mounts. `MountHost::prepare_derived(DerivedMount)` captures a real retained input
-before calling product preparation, persists the bounded plan and returns a
-lazy `GenerationRootRef`. Publish it through the existing `publish_generation`.
+mounts. `MountHost::prepare_derived(DerivedMount)` captures the current Item
+epoch and change head. It compiles the product's pages into indexed inode
+rows, verifies the input head and returns a sealed `GenerationRootRef`.
+Publish it through `publish_generation`.
 Products should call `publish_derived(operation_id, DerivedMount, expected)` to
 own preparation, publication and failure cleanup in one host task. A dropped
 observer cannot strand a Ready candidate between the two operations; close
@@ -34,9 +35,9 @@ and directory key. Current and candidate keep separate immutable plans until
 the ordinary expected-stamp publication settles. Candidate-internal plan checks
 and all ownership/page limits still apply.
 
-The product never retains or releases inputs and must keep every recursive
-read/count/hydration on the binding it receives. Preparation rejection preserves
-the current boundary and releases only the failed candidate's owner.
+During compilation every product query checks the supplied live version.
+If the source advances, the host discards the private candidate and retries
+up to four times. Readers keep using the published generation throughout.
 
 The existing change scheduler coalesces dirty heads, prepares a candidate and
 publishes through the original native queue. `refresh_derived() -> Result<bool>`
@@ -45,18 +46,18 @@ also drives one bounded maintenance step; true means more work. The
 making an intact current boundary unreadable. A failed preparation is retried
 on a new dirty head or an explicit refresh, not on every completed page.
 
-Current and candidate each own one Store retainer; every lazy descendant shares
-it. The snapshot admission gate covers an ordinary accepted read and retirement,
-while enumeration leases cover multiple pages. No SQL transaction or Owner
-closure spans a product read or publisher syscall. A successful native
-settlement marks the old generation Retiring; release waits for its leases.
-Old open file readers retain their own bytes and native identity independently.
-Reopen validates the exact saved plan/input, releases incomplete unissued
-preparations and drained retiring owners, and leaves ambiguous native intents to
-publisher recovery. Startup and close each perform one bounded prune step;
-mounted maintenance or explicit refresh continues remaining work. Current and
-ready ownership persists across normal close. The host does not enumerate all
-members or open a file reader for each unvisited derived file.
+Lookup, enumeration, attributes and read-only opens share the host's snapshot
+barrier. Mutations and native publication callbacks take the write side.
+A monotonic atomic sequence orders delivered observations. Product compilation
+runs outside the barrier and product calls run outside catalog transactions.
+
+After native settlement the outgoing generation remains readable while a
+directory lease, held FSItem or open file handle refers to it. Its unvisited
+descendants and file bytes keep their installed identities. Once all holds
+drain the host releases the generation and prunes its rows in bounded batches.
+Reopen recovers the persisted plan and sealed inode rows, discards abandoned
+preparations, and leaves existing native intents to publisher recovery.
+Current and ready generations survive normal close.
 
 The frozen-generation source candidate exposes
 `MountHost::prepare_generation(FrozenGeneration)` and
@@ -64,8 +65,8 @@ The frozen-generation source candidate exposes
 the explicit CAS bytes in the same FileStore before creating bounded immutable
 catalog members. Mount startup rediscovers those pins; mount close releases them
 after accepted work and handles drain. Callers must retain required source bytes
-across host shutdown; this explicit fixture path does not acquire the production
-retained inputs described above. Publication uses the existing owned native publisher
+across host shutdown. Production derived generations preserve CAS references
+through their indexed materialized file entries. Publication uses the existing owned native publisher
 and returns its durable generation header only after the real syscall/replies
 and exact namespace verification complete.
 
@@ -90,7 +91,7 @@ MountOptions, resource URL, mount command, exact mount-table ownership, statfs,
 normal close and strict reopen. Preserve the daily extension and old experiment
 package/container. The source worker has not compiled or run this gate. Passing it
 would establish the small OS capability only, not DerivedPlan integration or
-million-scale lazy snapshots.
+million-scale materialized views.
 
 `FileHost::initialize(Config)` creates a **new** private root. Existing paths,
 including empty directories, are rejected. `FileHost::open(Config)` requires

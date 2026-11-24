@@ -1,7 +1,6 @@
 //! Bounded immutable namespaces and their atomic public directory boundary.
 //! The frozen input is explicit. This is not a historical graph query engine.
 pub(crate) mod frozen;
-mod upgrade;
 use crate::{
     CatalogError, CatalogResult, CatalogStore, DesiredEntry, Entry, EntryKind, EntryStamp,
     OccurrenceId, PublicationCallback, PublicationChange, PublicationIntent, PublicationReceipt,
@@ -17,7 +16,6 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-pub(crate) use upgrade::upgrade as upgrade_directories;
 use weft_storage::items::ItemFile;
 
 const MAX_GENERATIONS: u64 = 8;
@@ -246,6 +244,23 @@ pub(crate) async fn installed(
     publication.phase = GenerationPublicationPhase::Installed;
     publication.receipt = Some(receipt.clone());
     publication.callback_transaction_ns = Some(now_ns()?);
+    crate::entities::derived::Entity::update_many()
+        .col_expr(
+            crate::entities::derived::Column::PublicInode,
+            Expr::val(sql::number(receipt.occurrence_id.0)?),
+        )
+        .filter(crate::entities::derived::Column::MountId.eq(mount))
+        .filter(
+            crate::entities::derived::Column::GenerationId
+                .eq(&publication.request.next.generation_id),
+        )
+        .filter(crate::entities::derived::Column::Phase.eq("ready"))
+        .exec(tx)
+        .await?;
+    crate::derived::read::project_public_anchor(tx, mount, receipt.occurrence_id).await?;
+    if let Some(old) = &publication.previous {
+        crate::derived::read::project_public_anchor(tx, mount, old.occurrence_id).await?;
+    }
     save(tx, &publication).await
 }
 
@@ -268,6 +283,12 @@ pub(crate) async fn writable_native(
             .await?
     {
         return writable(&row);
+    }
+    if crate::derived::read::inode(tx, mount, value.occurrence_id)
+        .await?
+        .is_some()
+    {
+        return Err(CatalogError::PermissionDenied);
     }
     // An installed ordinary temporary has no namespace row, but its exact
     // native incarnation remains writable while canonical current. The caller
@@ -703,7 +724,7 @@ impl CatalogStore {
         mount: &str,
         id: OccurrenceId,
     ) -> CatalogResult<String> {
-        let tx = self.begin().await?;
+        let tx = self.attribute_read_snapshot().await?;
         let result = directory_generation(&tx, mount, id).await;
         sql::finish(tx, result).await
     }
@@ -757,6 +778,18 @@ pub(crate) async fn directory_generation(
     mount: &str,
     id: OccurrenceId,
 ) -> CatalogResult<String> {
+    if let Some(row) = crate::derived::read::inode(tx, mount, id).await? {
+        if row.kind != 1 {
+            return Err(CatalogError::NotDirectory);
+        }
+        return crate::derived::read::header(tx, mount, row.generation_sequence)
+            .await?
+            .activation(tx, mount, None)
+            .await;
+    }
+    if let Some(header) = crate::derived::read::public_header(tx, mount, id).await? {
+        return header.activation(tx, mount, None).await;
+    }
     let row = sql::entry(tx, mount, id).await?;
     if !matches!(
         row.kind.as_str(),
@@ -808,8 +841,7 @@ pub(crate) async fn directory_generation(
 }
 
 /// Public identity and storage identity intentionally differ. A new activation
-/// gets its own inode; all immutable membership, including lazily visited rows
-/// in an upgraded library, stays keyed to the generation's durable root.
+/// gets its own inode. Immutable membership stays keyed to the generation's private root.
 pub(crate) async fn contents(
     db: &impl ConnectionTrait,
     mount: &str,
@@ -896,8 +928,19 @@ impl CatalogStore {
         mount: &str,
         id: OccurrenceId,
     ) -> CatalogResult<Option<String>> {
-        let tx = self.begin().await?;
+        let tx = self.attribute_read_snapshot().await?;
         let result = async {
+            if let Some(row) = crate::derived::read::inode(&tx, mount, id).await? {
+                if row.kind != 1 {
+                    return Err(CatalogError::NotDirectory);
+                }
+                return crate::derived::read::header(&tx, mount, row.generation_sequence)
+                    .await?
+                    .held_activation();
+            }
+            if let Some(header) = crate::derived::read::public_header(&tx, mount, id).await? {
+                return header.held_activation();
+            }
             let row = sql::entry(&tx, mount, id).await?;
             installed_activation(&tx, mount, &row).await
         }
@@ -907,7 +950,7 @@ impl CatalogStore {
 
     /// Resolve retained native directories in bounded sets. No count, path
     /// string or graph lookup proves that an OS client holds a generation.
-    pub async fn held_directory_inputs(
+    pub async fn held_derived_inputs(
         &self,
         mount: &str,
         ids: &[OccurrenceId],
@@ -918,6 +961,22 @@ impl CatalogStore {
                 .iter()
                 .map(|id| sql::number(id.0))
                 .collect::<CatalogResult<Vec<_>>>()?;
+            use crate::entities::{derived, vfs_entry};
+            let query = Query::select()
+                .column(vfs_entry::Column::GenerationSequence)
+                .from(vfs_entry::Entity)
+                .and_where(vfs_entry::Column::MountId.eq(mount))
+                .and_where(vfs_entry::Column::ChildInode.is_in(ids.iter().copied()))
+                .to_owned();
+            let flat: Vec<String> = derived::Entity::find()
+                .select_only()
+                .column(derived::Column::GenerationId)
+                .filter(derived::Column::MountId.eq(mount))
+                .filter(Expr::col(derived::Column::GenSeq).in_subquery(query))
+                .into_tuple()
+                .all(&self.connection)
+                .await?;
+            generations.extend(flat);
             let rows: Vec<String> = entry::Entity::find()
                 .select_only()
                 .column(entry::Column::GenerationId)

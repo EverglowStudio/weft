@@ -6,6 +6,10 @@ use std::time::Duration;
 use weft_storage::items::{ItemContentKind, ItemMutation, ItemSpaceKey};
 
 #[cfg(target_os = "macos")]
+#[path = "materialized_tests.rs"]
+mod materialized_tests;
+
+#[cfg(target_os = "macos")]
 #[path = "close_tests.rs"]
 mod close_tests;
 
@@ -30,6 +34,16 @@ fn id() -> String {
 }
 
 async fn host() -> (
+    tempfile::TempDir,
+    Arc<FileHost>,
+    Arc<super::super::MountHost>,
+) {
+    host_with_namespace(None).await
+}
+
+async fn host_with_namespace(
+    namespace: Option<Arc<dyn catalog::DerivedNamespace>>,
+) -> (
     tempfile::TempDir,
     Arc<FileHost>,
     Arc<super::super::MountHost>,
@@ -70,7 +84,7 @@ async fn host() -> (
     let mount = host
         .initialize_mount(MountOptions {
             filesystem_type: weft_mount_bridge::FileSystemType::parse("weftfs".into()).unwrap(),
-            derived_namespace: None,
+            derived_namespace: namespace,
             catalog: catalog::MountConfig {
                 mount_id: id(),
                 space,
@@ -302,7 +316,7 @@ async fn sql_failure_is_replayable_until_independent_native_completion() {
     );
     // The ordinary snapshot lane is deliberately held. Complete only signals
     // the registry and joins its already-owned waiter, including SQL Err replies.
-    let ordinary = inner.snapshots.lock().await;
+    let ordinary = inner.snapshots.write().await;
     tokio::time::timeout(
         Duration::from_secs(2),
         inner.complete_callback(complete.clone()),
@@ -671,7 +685,7 @@ async fn exact_native_token_survives_old_reclaim_and_closing_ordinary_lane() {
         },
         retain_id: old_token,
     };
-    let ordinary = mount.inner.snapshots.lock().await;
+    let ordinary = mount.inner.snapshots.write().await;
     let closing = mount.inner.begin_close();
     tokio::time::timeout(Duration::from_secs(2), mount.reclaim(request.clone()))
         .await
@@ -890,9 +904,9 @@ async fn reproject_retirement_delivers_the_actual_tombstone_not_the_receipt_inod
     assert_eq!(sql.entry.as_ref().unwrap().file_id, new.file_id);
     let dto = {
         let file_use = inner.acquire_writeback_use().await.unwrap();
-        let mut order = inner.snapshots.lock().await;
+        let order = inner.snapshots.write().await;
         inner
-            .callback_delivery(&actual, sql, &mut order, &file_use)
+            .callback_delivery(&actual, sql, &order, &file_use)
             .await
             .unwrap()
     };
@@ -931,7 +945,7 @@ async fn queued_callback_keeps_ordinary_gate_free_and_survives_observer_drop() {
     drop(slot.delivery.subscribe());
     inner.start_callback(slot.clone(), receive.unwrap());
     let done = &slot.done;
-    let ordinary = tokio::time::timeout(Duration::from_secs(2), inner.snapshots.lock())
+    let ordinary = tokio::time::timeout(Duration::from_secs(2), inner.snapshots.write())
         .await
         .unwrap();
     assert!(slot.delivery.borrow().is_none());
@@ -956,7 +970,7 @@ async fn queued_callback_keeps_ordinary_gate_free_and_survives_observer_drop() {
         *slot.delivery.borrow(),
         Some(wire::CallbackDelivery::Failed { .. })
     ));
-    let ordinary = inner.snapshots.lock().await;
+    let ordinary = inner.snapshots.write().await;
     assert!(
         tokio::time::timeout(
             Duration::from_secs(2),

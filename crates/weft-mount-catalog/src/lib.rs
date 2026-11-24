@@ -2,8 +2,8 @@
 //!
 //! This crate performs no mount syscalls, byte I/O, or background work. Submit
 //! short repository operations to the existing storage Owner and drain that
-//! Owner before closing its Store. Lazy product reads must run outside an Owner
-//! storage closure and catalog transactions. Publication callbacks use a fresh transaction;
+//! Owner before closing its Store. Preparing materialized views calls the product outside
+//! Owner storage closures and catalog transactions. Publication callbacks use a fresh transaction;
 //! never retain a transaction while issuing a syscall that needs that callback.
 
 #![cfg(not(target_arch = "wasm32"))]

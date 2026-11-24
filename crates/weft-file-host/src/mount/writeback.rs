@@ -28,7 +28,7 @@ impl FileHost {
             .owned(None, move |inner| {
                 async move {
                     let file_use = inner.acquire_writeback_use().await?;
-                    let _order = inner.snapshots.lock().await;
+                    let _order = inner.snapshots.write().await;
                     let entries = inner
                         .writeback
                         .list(after.clone(), limit, file_use.clone())?
@@ -73,7 +73,7 @@ impl FileHost {
             .owned(None, move |inner| {
                 async move {
                     let file_use = inner.acquire_writeback_use().await?;
-                    let _order = inner.snapshots.lock().await;
+                    let _order = inner.snapshots.write().await;
                     Ok(inner
                         .writeback
                         .acknowledge(session_id, receipt, file_use.clone())?
@@ -93,7 +93,7 @@ impl FileHost {
             .owned(None, move |inner| {
                 async move {
                     let file_use = inner.acquire_writeback_use().await?;
-                    let _order = inner.snapshots.lock().await;
+                    let _order = inner.snapshots.write().await;
                     Ok(inner
                         .writeback
                         .retire(session_id, file_use.clone())?

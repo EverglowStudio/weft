@@ -1,220 +1,20 @@
-//! Allocate only visited members. Durable identities never encode display names.
+//! Compile product pages into immutable inode rows. No product call holds a transaction.
 use super::*;
 use crate::{
-    DerivedEntry, DerivedTarget, Entry, EntryKind, catalog,
-    entities::{derived_identity, incarnation, native_mount},
+    DerivedDirectory, DerivedEntry, DerivedTarget, Entry, MAX_DERIVED_CURSOR_BYTES,
+    MAX_DERIVED_PAGE_BYTES, MAX_PAGE, catalog, entities::derived_identity,
 };
-use std::collections::HashMap;
+use sea_orm::{
+    ActiveModelTrait,
+    sea_query::{Alias, Asterisk, IntoIden, TableRef},
+};
+use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) async fn root(
-    tx: &DatabaseTransaction,
-    header: &derived::Model,
-    plan: &DerivedPlan,
-) -> CatalogResult<GenerationRootRef> {
-    let root = member(
-        tx,
-        &header.mount_id,
-        &header.generation_id,
-        OccurrenceId(header.parent as u64),
-        &DerivedEntry {
-            identity: plan.root.key.clone(),
-            name: format!(".weft-publish-generation-{}", header.generation_id),
-            target: DerivedTarget::Directory(plan.root.clone()),
-        },
-        true,
-    )
-    .await?;
-    let row = generation::Model {
-        mount_id: header.mount_id.clone(),
-        generation_id: header.generation_id.clone(),
-        boundary_id: header.boundary_id.clone(),
-        root: sql::number(root.occurrence_id.0)?,
-        parent: header.parent,
-        name: header.name.clone(),
-        nodes: 0,
-    };
-    generation::Entity::insert(row.clone().into_active_model())
-        .exec(tx)
-        .await?;
-    crate::generation::root_ref(tx, row).await
-}
-
-async fn identity_id(
-    tx: &DatabaseTransaction,
-    mount: &str,
-    encoded: String,
-    first: OccurrenceId,
-) -> CatalogResult<i64> {
-    let hash = blake3::hash(encoded.as_bytes()).to_hex().to_string();
-    if let Some(old) = derived_identity::Entity::find_by_id((mount.to_owned(), hash.clone()))
-        .one(tx)
-        .await?
-    {
-        // Hashes index exact encodings; a collision never aliases two keys.
-        if old.key != encoded {
-            return Err(CatalogError::Conflict);
-        }
-        return Ok(old.file_id);
-    }
-    let file_id = sql::number(first.0)?;
-    derived_identity::Entity::insert(derived_identity::ActiveModel {
-        mount_id: Set(mount.into()),
-        key_hash: Set(hash),
-        key: Set(encoded),
-        file_id: Set(file_id),
-    })
-    .exec(tx)
-    .await?;
-    Ok(file_id)
-}
-
-fn encoded_identity(value: &DerivedEntry, root: bool) -> CatalogResult<String> {
-    if value.identity.is_empty()
-        || value.identity.len() > crate::MAX_DERIVED_KEY_BYTES
-        || names::component(&value.name)? != value.name
-        || (!root && names::reserved(&value.name))
-    {
-        return Err(CatalogError::Invalid);
-    }
-    encode_bounded(&value.identity, MAX_KEY_RECORD_BYTES)
-}
-
-fn identity_hash(value: &DerivedEntry) -> String {
-    blake3::hash(&value.identity).to_hex().to_string()
-}
-
-fn member_nodes(
-    mount: &str,
-    generation_id: &str,
-    parent: OccurrenceId,
-) -> CatalogResult<sea_orm::Select<derived_node::Entity>> {
-    Ok(derived_node::Entity::find()
-        .filter(derived_node::Column::MountId.eq(mount))
-        .filter(derived_node::Column::GenerationId.eq(generation_id))
-        .filter(derived_node::Column::Parent.eq(sql::number(parent.0)?)))
-}
-
-fn existing_member(
-    value: &DerivedEntry,
-    identity: &str,
-    old: &derived_node::Model,
-    row: &entry::Model,
-) -> CatalogResult<Entry> {
-    let entry = sql::snapshot(row)?;
-    let same_target = match &value.target {
-        DerivedTarget::Directory(key) => {
-            entry.kind == EntryKind::Directory
-                && old.directory.as_deref()
-                    == Some(encode_bounded(key, MAX_KEY_RECORD_BYTES)?.as_str())
-        }
-        DerivedTarget::File {
-            canonical_item_id,
-            file,
-        } => {
-            entry.kind == EntryKind::File
-                && entry.canonical_item_id == *canonical_item_id
-                && entry.file.as_ref() == Some(file)
-        }
-    };
-    if old.identity != identity || entry.name != value.name || !same_target || !entry.present {
-        return Err(CatalogError::Conflict);
-    }
-    Ok(entry)
-}
-
-/// Fetch materialized members of one bounded product page under its catalog transaction.
-pub(super) async fn members(
-    tx: &DatabaseTransaction,
-    mount: &str,
-    generation_id: &str,
-    parent: OccurrenceId,
-    values: &[DerivedEntry],
-) -> CatalogResult<Vec<Entry>> {
-    if values.is_empty() {
-        return Ok(Vec::new());
-    }
-    let hashes: Vec<_> = values.iter().map(identity_hash).collect();
-    let nodes = member_nodes(mount, generation_id, parent)?
-        .filter(derived_node::Column::IdentityHash.is_in(hashes.iter()))
-        .all(tx)
-        .await?;
-    let rows: HashMap<_, _> = if nodes.is_empty() {
-        HashMap::new()
-    } else {
-        entry::Entity::find()
-            .filter(entry::Column::MountId.eq(mount))
-            .filter(entry::Column::OccurrenceId.is_in(nodes.iter().map(|node| node.occurrence_id)))
-            .all(tx)
-            .await?
-            .into_iter()
-            .map(|row| (row.occurrence_id, row))
-            .collect()
-    };
-    let by_hash: HashMap<_, _> = nodes
-        .iter()
-        .map(|node| (node.identity_hash.as_str(), node))
-        .collect();
-    let mut entries = Vec::with_capacity(values.len());
-    // Validate and allocate in product order to preserve the first member error.
-    for (value, hash) in values.iter().zip(hashes) {
-        let entry = if let Some(old) = by_hash.get(hash.as_str()) {
-            let identity = encoded_identity(value, false)?;
-            let id = sql::number(old.occurrence_id as u64)?;
-            let row = rows.get(&id).ok_or(CatalogError::NotFound)?;
-            existing_member(value, &identity, old, row)?
-        } else {
-            // Recheck misses: a preceding member may have allocated this hash.
-            member(tx, mount, generation_id, parent, value, false).await?
-        };
-        entries.push(entry);
-    }
-    Ok(entries)
-}
-
-pub(super) async fn member(
-    tx: &DatabaseTransaction,
-    mount: &str,
-    generation_id: &str,
-    parent: OccurrenceId,
-    value: &DerivedEntry,
-    root: bool,
-) -> CatalogResult<Entry> {
-    let identity = encoded_identity(value, root)?;
-    let identity_hash = identity_hash(value);
-    if let Some(old) = member_nodes(mount, generation_id, parent)?
-        .filter(derived_node::Column::IdentityHash.eq(&identity_hash))
-        .one(tx)
-        .await?
-    {
-        let row = sql::entry(tx, mount, OccurrenceId(old.occurrence_id as u64)).await?;
-        return existing_member(value, &identity, &old, &row);
-    }
-    if sql::named(tx, mount, parent, &value.name).await?.is_some() {
-        return Err(CatalogError::Conflict);
-    }
-    let chain = graph::ancestors(tx, mount, parent).await?;
-    if chain.len() + 1 >= crate::MAX_DEPTH {
-        return Err(CatalogError::Capacity);
-    }
-    let id = catalog::allocate(tx, mount).await?;
-    let revision = sql::revision(tx).await?;
-    let (file_id, native_incarnation, canonical, directory, file, base) = match &value.target {
+fn identity(value: &DerivedTarget) -> CatalogResult<String> {
+    match value {
         DerivedTarget::Directory(key) => {
             key.validate()?;
-            (
-                identity_id(
-                    tx,
-                    mount,
-                    encode_bounded(&("directory", &key.key), MAX_KEY_RECORD_BYTES)?,
-                    id,
-                )
-                .await?,
-                sql::number(id.0)?,
-                generation_id.to_owned(),
-                Some(encode_bounded(key, MAX_KEY_RECORD_BYTES)?),
-                None,
-                None,
-            )
+            encode_bounded(&("directory", &key.key), MAX_KEY_RECORD_BYTES)
         }
         DerivedTarget::File {
             canonical_item_id,
@@ -222,112 +22,378 @@ pub(super) async fn member(
         } => {
             sql::uuid(canonical_item_id)?;
             sql::file(file)?;
-            let file_id =
-                identity_id(tx, mount, sql::encode(&("file", canonical_item_id))?, id).await?;
-            let old = entry::Entity::find()
-                .filter(entry::Column::MountId.eq(mount))
-                .filter(entry::Column::GenerationId.eq(generation_id))
-                .filter(entry::Column::CanonicalItemId.eq(canonical_item_id))
-                .filter(entry::Column::Kind.eq("file"))
-                .one(tx)
-                .await?;
-            let incarnation = if let Some(old) = old {
-                if old.file_hash.as_deref() != Some(file.hash.as_str())
-                    || old.file_size != Some(sql::number(file.size)?)
-                    || old.media_type.as_deref() != Some(file.media_type.as_str())
-                {
+            sql::encode(&("file", canonical_item_id))
+        }
+    }
+}
+
+/// Reserve stable file identities as a set. An exact key check prevents hash collisions from aliasing.
+async fn identities(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    keys: &[String],
+    first: i64,
+) -> CatalogResult<Vec<i64>> {
+    let hashes: Vec<_> = keys
+        .iter()
+        .map(|key| blake3::hash(key.as_bytes()).to_hex().to_string())
+        .collect();
+    let mut known: BTreeMap<_, _> = derived_identity::Entity::find()
+        .filter(derived_identity::Column::MountId.eq(mount))
+        .filter(derived_identity::Column::KeyHash.is_in(hashes.iter()))
+        .all(tx)
+        .await?
+        .into_iter()
+        .map(|row| (row.key_hash, (row.key, row.file_id)))
+        .collect();
+    let mut fresh = Vec::new();
+    let mut ids = Vec::with_capacity(keys.len());
+    for (offset, (hash, key)) in hashes.iter().zip(keys).enumerate() {
+        if let Some((saved, id)) = known.get(hash) {
+            if saved != key {
+                return Err(CatalogError::Conflict);
+            }
+            ids.push(*id);
+        } else {
+            let id = first + offset as i64;
+            fresh.push(derived_identity::ActiveModel {
+                mount_id: Set(mount.into()),
+                key_hash: Set(hash.clone()),
+                key: Set(key.clone()),
+                file_id: Set(id),
+            });
+            known.insert(hash.clone(), (key.clone(), id));
+            ids.push(id);
+        }
+    }
+    if !fresh.is_empty() {
+        derived_identity::Entity::insert_many(fresh)
+            .exec_without_returning(tx)
+            .await?;
+    }
+    Ok(ids)
+}
+
+pub(super) async fn root(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    generation_id: &str,
+    request: &DerivedMount,
+) -> CatalogResult<Entry> {
+    let inode = sql::number(catalog::allocate(tx, mount).await?.0)?;
+    let key = identity(&DerivedTarget::Directory(request.plan.root.clone()))?;
+    let file_id = identities(tx, mount, &[key], inode).await?[0];
+    let name = format!(".weft-publish-generation-{generation_id}");
+    let row = entry::ActiveModel {
+        mount_id: Set(mount.into()),
+        occurrence_id: Set(inode),
+        file_id: Set(file_id),
+        native_incarnation: Set(inode),
+        parent: Set(sql::number(request.parent.0)?),
+        entry_id: Set(Some(uuid::Uuid::now_v7().to_string())),
+        bound_entry_id: Set(None),
+        canonical_item_id: Set(generation_id.into()),
+        live_name: Set(Some(name.clone())),
+        name: Set(name),
+        kind: Set("directory".into()),
+        file_hash: Set(None),
+        file_size: Set(None),
+        media_type: Set(None),
+        link_target: Set(None),
+        revision: Set(sql::number(sql::revision(tx).await?)?),
+        content_revision: Set(None),
+        reserved: Set(false),
+        observed: Set(false),
+        generation_id: Set(Some(generation_id.into())),
+    }
+    .insert(tx)
+    .await?;
+    let root = sql::snapshot(&row)?;
+    crate::native::allocated(tx, mount, &root).await?;
+    Ok(root)
+}
+
+struct DirectoryWork {
+    directory: DerivedDirectory,
+    inode: i64,
+    file_id: i64,
+    depth: usize,
+    position: i64,
+    after: String,
+}
+
+pub(super) async fn compile(
+    catalog: &CatalogStore,
+    header: &derived::Model,
+    binding: &DerivedBinding,
+) -> CatalogResult<u32> {
+    let namespace = catalog
+        .derived_namespace
+        .as_ref()
+        .ok_or(CatalogError::Unsupported)?;
+    let root = sql::entry(
+        &catalog.connection,
+        &header.mount_id,
+        OccurrenceId(header.root_inode as u64),
+    )
+    .await?;
+    let depth = graph::ancestors(
+        &catalog.connection,
+        &header.mount_id,
+        OccurrenceId(header.parent as u64),
+    )
+    .await?
+    .len();
+    let mut stack = vec![DirectoryWork {
+        directory: binding.plan.root.clone(),
+        inode: root.occurrence_id,
+        file_id: root.file_id,
+        depth,
+        position: 0,
+        after: String::new(),
+    }];
+    let mut total = 0u32;
+    while let Some(mut work) = stack.pop() {
+        let page = namespace
+            .page(binding, &work.directory, &work.after, MAX_PAGE)
+            .await?;
+        if page.entries.len() > MAX_PAGE as usize
+            || page.through.len() > MAX_DERIVED_CURSOR_BYTES
+            || (page.has_more && page.through == work.after)
+        {
+            return Err(CatalogError::Invalid);
+        }
+        encode_bounded(&page, MAX_DERIVED_PAGE_BYTES)?;
+        if page.entries.is_empty() {
+            if page.has_more {
+                work.after = page.through;
+                stack.push(work);
+            }
+            continue;
+        }
+        let tx = catalog.begin().await?;
+        let result = append_derived_vfs_entries(&tx, header, &work, &page.entries).await;
+        let children = sql::finish(tx, result).await?;
+        total = total
+            .checked_add(page.entries.len() as u32)
+            .ok_or(CatalogError::Capacity)?;
+        if page.has_more {
+            work.position += page.entries.len() as i64;
+            work.after = page.through;
+            stack.push(work);
+        }
+        stack.extend(children.into_iter().rev());
+    }
+    Ok(total)
+}
+
+struct FileVersion {
+    incarnation: i64,
+    bytes: weft_storage::items::ItemFile,
+    mtime_ns: i64,
+    revision: i64,
+}
+
+async fn append_derived_vfs_entries(
+    tx: &DatabaseTransaction,
+    header: &derived::Model,
+    work: &DirectoryWork,
+    entries: &[DerivedEntry],
+) -> CatalogResult<Vec<DirectoryWork>> {
+    let mount = &header.mount_id;
+    let active = derived::Entity::find_by_id((mount.clone(), header.generation_id.clone()))
+        .select_only()
+        .column(derived::Column::Phase)
+        .into_tuple::<String>()
+        .one(tx)
+        .await?;
+    if active.as_deref() != Some("preparing") {
+        return Err(CatalogError::Conflict);
+    }
+    let mut names = BTreeSet::new();
+    let mut bindings = BTreeSet::new();
+    let mut keys = Vec::with_capacity(entries.len());
+    let mut canonical = Vec::new();
+    for entry in entries {
+        if entry.identity.is_empty()
+            || entry.identity.len() > crate::MAX_DERIVED_KEY_BYTES
+            || names::component(&entry.name)? != entry.name
+            || names::reserved(&entry.name)
+        {
+            return Err(CatalogError::Invalid);
+        }
+        if !names.insert(&entry.name) || !bindings.insert(&entry.identity) {
+            return Err(CatalogError::Conflict);
+        }
+        keys.push(identity(&entry.target)?);
+        if let DerivedTarget::File {
+            canonical_item_id, ..
+        } = &entry.target
+        {
+            canonical.push(sql::uuid_bytes(canonical_item_id)?);
+        }
+    }
+    let first = catalog::allocate_many(tx, mount, entries.len() as i64).await?;
+    let file_ids = identities(tx, mount, &keys, first).await?;
+    let mut item_keys = BTreeMap::new();
+    let mut files = BTreeMap::new();
+    if !canonical.is_empty() {
+        let space = ItemSpaceKey {
+            app_id: header.app_id.clone(),
+            workspace_id: header.workspace_id.clone(),
+        };
+        let query = Query::select()
+            .columns([Alias::new("item_id"), Alias::new("local_id")])
+            .from(Alias::new("weft_item"))
+            .and_where(Expr::col(Alias::new("space_id")).eq(sql::item_space(&space)))
+            .and_where(Expr::col(Alias::new("item_id")).is_in(canonical))
+            .to_owned();
+        for row in tx.query_all(&query).await? {
+            item_keys.insert(
+                sql::uuid_result(&row, "item_id")?,
+                row.try_get::<i64>("", "local_id")?,
+            );
+        }
+        for row in vfs_entry::Entity::find()
+            .filter(vfs_entry::Column::MountId.eq(mount))
+            .filter(vfs_entry::Column::GenerationSequence.eq(header.gen_seq))
+            .filter(vfs_entry::Column::FileId.is_in(file_ids.iter().copied()))
+            .filter(vfs_entry::Column::Kind.eq(2))
+            .filter(
+                Expr::col(vfs_entry::Column::ChildInode)
+                    .eq(Expr::col(vfs_entry::Column::NativeIncarnation)),
+            )
+            .all(tx)
+            .await?
+        {
+            files.insert(
+                row.file_id,
+                FileVersion {
+                    incarnation: row.native_incarnation,
+                    bytes: super::read::snapshot(&row)?
+                        .file
+                        .ok_or(CatalogError::Schema)?,
+                    mtime_ns: row.mtime_ns,
+                    revision: row.revision,
+                },
+            );
+        }
+    }
+    let revision = sql::number(sql::revision(tx).await?)?;
+    let at = crate::native::now_ns()?;
+    let mut children = Vec::new();
+    let mut rows = Vec::with_capacity(entries.len());
+    for (offset, (entry, file_id)) in entries.iter().zip(file_ids).enumerate() {
+        let inode = first + offset as i64;
+        let mut entry_revision = revision;
+        let mut mtime_ns = at;
+        let (kind, canonical_id, native_incarnation, hash, size, media) = match &entry.target {
+            DerivedTarget::Directory(directory) => {
+                if work.depth + 1 >= crate::MAX_DEPTH {
+                    return Err(CatalogError::Capacity);
+                }
+                children.push(DirectoryWork {
+                    directory: directory.clone(),
+                    inode,
+                    file_id,
+                    depth: work.depth + 1,
+                    position: 0,
+                    after: String::new(),
+                });
+                (1, &header.generation_id, inode, None, None, None)
+            }
+            DerivedTarget::File {
+                canonical_item_id,
+                file,
+            } => {
+                let version = files.entry(file_id).or_insert_with(|| FileVersion {
+                    incarnation: inode,
+                    bytes: file.clone(),
+                    mtime_ns: at,
+                    revision,
+                });
+                if &version.bytes != file {
                     return Err(CatalogError::Conflict);
                 }
-                old.native_incarnation
-            } else {
-                sql::number(id.0)?
-            };
-            // A readonly retained namespace has its own inode identity. It must
-            // not initialize or redirect the authoritative writable object from
-            // historical bytes when that object has never been visited.
-            (
-                file_id,
-                incarnation,
-                canonical_item_id.clone(),
-                None,
-                Some(file.clone()),
-                Some(incarnation),
-            )
-        }
-    };
-    let row = entry::Model {
-        mount_id: mount.into(),
-        occurrence_id: sql::number(id.0)?,
-        file_id,
-        native_incarnation,
-        parent: sql::number(parent.0)?,
-        entry_id: Some(uuid::Uuid::now_v7().to_string()),
-        bound_entry_id: None,
-        canonical_item_id: canonical,
-        name: value.name.clone(),
-        live_name: Some(value.name.clone()),
-        kind: if file.is_some() { "file" } else { "directory" }.into(),
-        file_hash: file.as_ref().map(|f| f.hash.clone()),
-        file_size: file.as_ref().map(|f| sql::number(f.size)).transpose()?,
-        media_type: file.as_ref().map(|f| f.media_type.clone()),
-        link_target: None,
-        revision: sql::number(revision)?,
-        content_revision: file.as_ref().map(|_| sql::number(revision)).transpose()?,
-        reserved: false,
-        observed: false,
-        generation_id: Some(generation_id.into()),
-    };
-    entry::Entity::insert(row.clone().into_active_model())
-        .exec(tx)
-        .await?;
-    let result = sql::snapshot(&row)?;
-    crate::native::allocated(tx, mount, &result).await?;
-    if let (Some(file), Some(base)) = (file, base)
-        && incarnation::Entity::find_by_id((mount.to_owned(), native_incarnation))
-            .one(tx)
-            .await?
-            .is_none()
-    {
-        let attributes = if native_mount::Entity::find_by_id(mount.to_owned())
-            .one(tx)
-            .await?
-            .is_some()
-        {
-            let parent_file = sql::snapshot(&sql::entry(tx, mount, parent).await?)?.file_id;
-            Some(sql::encode(
-                &crate::native::raw_snapshot(tx, mount, result.clone(), parent_file)
-                    .await?
-                    .attributes,
-            )?)
-        } else {
-            None
+                mtime_ns = version.mtime_ns;
+                entry_revision = version.revision;
+                (
+                    2,
+                    canonical_item_id,
+                    version.incarnation,
+                    Some(file.hash.clone()),
+                    Some(sql::number(file.size)?),
+                    Some(file.media_type.clone()),
+                )
+            }
         };
-        incarnation::Entity::insert(incarnation::ActiveModel {
-            mount_id: Set(mount.into()),
-            native_incarnation: Set(native_incarnation),
-            canonical_item_id: Set(result.canonical_item_id.clone()),
-            file_id: Set(file_id),
-            base_incarnation: Set(base),
-            file_hash: Set(file.hash),
-            file_size: Set(sql::number(file.size)?),
-            media_type: Set(file.media_type),
-            revision: Set(sql::number(revision)?),
-            initial_attributes: Set(attributes),
-            frozen: Set(None),
-        })
-        .exec(tx)
-        .await?;
+        rows.push(vfs_entry::Model {
+            mount_id: mount.clone(),
+            child_inode: inode,
+            generation_sequence: header.gen_seq,
+            parent_inode: work.inode,
+            parent_file_id: work.file_id,
+            sort_order: work.position + offset as i64,
+            name: entry.name.clone(),
+            file_id,
+            native_incarnation,
+            kind,
+            item_key: item_keys.get(canonical_id).copied(),
+            canonical_item_id: canonical_id.clone(),
+            entry_id: uuid::Uuid::now_v7().to_string(),
+            cas_hash: hash,
+            size,
+            media_type: media,
+            mtime_ns,
+            revision: entry_revision,
+            link_count: 1,
+        });
     }
-    derived_node::Entity::insert(derived_node::ActiveModel {
-        mount_id: Set(mount.into()),
-        occurrence_id: Set(sql::number(id.0)?),
-        generation_id: Set(generation_id.into()),
-        parent: Set(sql::number(parent.0)?),
-        identity_hash: Set(identity_hash),
-        identity: Set(identity),
-        directory: Set(directory),
-    })
-    .exec(tx)
+    // Nineteen bound columns fit forty rows within the portable 999-variable SQLite ceiling.
+    for chunk in rows.chunks(40) {
+        vfs_entry::Entity::insert_many(
+            chunk
+                .iter()
+                .cloned()
+                .map(IntoActiveModel::into_active_model),
+        )
+        .exec_without_returning(tx)
+        .await
+        .map_err(|error| match error.sql_err() {
+            Some(sea_orm::SqlErr::UniqueConstraintViolation(_)) => CatalogError::Conflict,
+            _ => error.into(),
+        })?;
+    }
+    Ok(children)
+}
+
+pub(super) async fn finalize_links(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    sequence: i64,
+) -> CatalogResult<()> {
+    let groups = Query::select()
+        .column(vfs_entry::Column::FileId)
+        .expr_as(Expr::col(Asterisk).count(), Alias::new("links"))
+        .from(vfs_entry::Entity)
+        .and_where(vfs_entry::Column::MountId.eq(mount))
+        .and_where(vfs_entry::Column::GenerationSequence.eq(sequence))
+        .and_where(vfs_entry::Column::Kind.eq(2))
+        .group_by_col(vfs_entry::Column::FileId)
+        .and_having(Expr::col(Asterisk).count().gt(1))
+        .to_owned();
+    tx.execute(
+        Query::update()
+            .table(vfs_entry::Entity)
+            .value(vfs_entry::Column::LinkCount, sql::col("g", "links"))
+            .from(TableRef::SubQuery(
+                Box::new(groups),
+                Alias::new("g").into_iden(),
+            ))
+            .and_where(vfs_entry::Column::MountId.eq(mount))
+            .and_where(vfs_entry::Column::GenerationSequence.eq(sequence))
+            .and_where(sql::col("weft_mount_vfs_entry", "file_id").eq(sql::col("g", "file_id"))),
+    )
     .await?;
-    Ok(result)
+    Ok(())
 }

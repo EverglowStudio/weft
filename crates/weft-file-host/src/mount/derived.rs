@@ -1,12 +1,11 @@
-//! One product seam, retained ownership and existing native publication queue.
+//! Materialized generations use the existing native publication queue.
 use super::{Inner, MountHost};
 use crate::{Error, Result};
 use futures::FutureExt;
 use weft_mount_catalog::{
-    CatalogError, DerivedGeneration, DerivedMount, DerivedPhase, EntryStamp, GenerationPublication,
-    GenerationRootRef, GenerationSwitch,
+    CatalogError, DerivedMount, DerivedPhase, EntryStamp, GenerationPublication, GenerationRootRef,
+    GenerationSwitch,
 };
-use weft_storage::items::{ItemPropertyReadRequest, ItemReadPoint};
 
 impl MountHost {
     /// Own preparation, publication and failure cleanup as one accepted task.
@@ -66,7 +65,7 @@ impl MountHost {
     }
 
     /// Captures an actual Store input before any product count/page work. The
-    /// returned root is lazy; publish it with the existing GenerationSwitch.
+    /// returned root names a complete generation ready for GenerationSwitch.
     pub async fn prepare_derived(&self, request: DerivedMount) -> Result<GenerationRootRef> {
         self.inner
             .owned(None, move |inner| {
@@ -110,57 +109,43 @@ impl Inner {
             .as_ref()
             .ok_or(CatalogError::Unsupported)?;
         let _use = self.acquire_writeback_use().await?;
-        let candidate = self
-            .catalog
-            .begin_derived(&self.options.catalog.mount_id, &request)
-            .await?;
-        let result = async {
-            let plan = namespace
-                .prepare(&candidate.binding.plan, &candidate.binding.input)
-                .await?;
-            Ok(self
-                .catalog
-                .complete_derived(&self.options.catalog.mount_id, &candidate.binding, &plan)
-                .await?)
-        }
-        .await;
-        if result.is_err() {
-            // No syscall or intent is issued by preparation. Failure is released
-            // in the same fenced domain; cleanup failure stays in the result.
-            let released = self
-                .catalog
-                .release_derived(
-                    &self.options.catalog.mount_id,
-                    &candidate.binding.generation_id,
-                )
-                .await
-                .map_err(Error::from);
+        let mount = &self.options.catalog.mount_id;
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let candidate = self.catalog.begin_derived(mount, &request).await?;
+            let result = async {
+                let plan = namespace
+                    .prepare(&candidate.binding.plan, &candidate.binding.input)
+                    .await?;
+                self.catalog
+                    .complete_derived(mount, &candidate.binding, &plan)
+                    .await
+            }
+            .await;
+            let error = match result {
+                Ok(root) => return Ok(root),
+                Err(CatalogError::Item(weft_storage::items::ItemError::StaleVersion)) => {
+                    CatalogError::StaleDirectory
+                }
+                Err(error) => error,
+            };
+            let cleanup = async {
+                self.catalog
+                    .release_derived(mount, &candidate.binding.generation_id)
+                    .await?;
+                while self.catalog.prune_derived(mount).await? {}
+                Ok(())
+            }
+            .await;
             self.wake.notify_one();
-            return Error::combine(result, released);
+            if cleanup.is_err() {
+                return Error::combine(Err(error.into()), cleanup);
+            }
+            if attempts == 4 || !matches!(error, CatalogError::StaleDirectory) {
+                return Err(error.into());
+            }
         }
-        result
-    }
-
-    async fn validate_derived_input(&self, row: &DerivedGeneration) -> Result<()> {
-        let input = &row.binding.input;
-        if input.space != self.options.catalog.space {
-            return Err(Error::Conflict);
-        }
-        // Empty hydration still validates actual durable owner/database/epoch.
-        // No new owner is acquired and no catalog transaction is held.
-        self.store
-            .item_properties_at(
-                &input.space,
-                &ItemReadPoint::Retained(input.clone()),
-                &ItemPropertyReadRequest {
-                    owners: Vec::new(),
-                    paths: Vec::new(),
-                    expected: input.version.clone(),
-                },
-            )
-            .await
-            .map_err(CatalogError::from)?;
-        Ok(())
     }
 
     pub(super) async fn recover_derived(&self) -> Result<()> {
@@ -172,38 +157,28 @@ impl Inner {
         if rows.is_empty() {
             return Ok(());
         }
-        let namespace = self
-            .options
-            .derived_namespace
-            .as_ref()
-            .ok_or(CatalogError::Unsupported)?;
         for row in rows {
+            if row.binding.input.space != self.options.catalog.space {
+                return Err(Error::Conflict);
+            }
             match row.phase {
                 DerivedPhase::Released => {}
                 DerivedPhase::Preparing => {
-                    // Incomplete prepare has never been publishable. Exact
-                    // phase/intent guards in release prevent guessed rollback.
                     self.catalog
                         .release_derived(&self.options.catalog.mount_id, &row.binding.generation_id)
                         .await?;
                 }
-                DerivedPhase::Retiring => self.validate_derived_input(&row).await?,
-                DerivedPhase::Ready | DerivedPhase::Current => {
-                    self.validate_derived_input(&row).await?;
-                    if namespace
-                        .prepare(&row.binding.plan, &row.binding.input)
-                        .await?
-                        != row.binding.plan
-                    {
-                        return Err(Error::Conflict);
-                    }
+                DerivedPhase::Ready | DerivedPhase::Current | DerivedPhase::Retiring => {
+                    // The immutable generation is sufficient to reopen. Its source may have advanced.
+                    self.catalog
+                        .generation_root(&self.options.catalog.mount_id, &row.binding.generation_id)
+                        .await?;
                 }
             }
         }
         // No callback has been admitted on this host yet. Issued/Installed
         // candidates are still Ready; publisher recovery must settle those.
-        // Release every drained owner, but do not make startup wait for all
-        // shared history or realized tombstone cleanup. Mounted maintenance
+        // Release drained generations. Mounted maintenance
         // and explicit refresh continue one bounded page at a time.
         self.retire_derived().await?;
         Ok(())
@@ -212,8 +187,15 @@ impl Inner {
     /// The snapshots gate is an admission/retirement barrier, never held over
     /// publisher syscalls. Enumeration leases outlive individual page tasks.
     pub(super) async fn retire_derived(&self) -> Result<bool> {
+        if !self
+            .catalog
+            .has_derived_retirement(&self.options.catalog.mount_id)
+            .await?
+        {
+            return Ok(false);
+        }
         let _use = self.acquire_writeback_use().await?;
-        let _order = self.snapshots.lock().await;
+        let _order = self.snapshots.write().await;
         let mut leased: std::collections::BTreeSet<_> = self
             .directory_leases
             .lock()
@@ -231,10 +213,11 @@ impl Inner {
         if !retiring.is_empty() {
             // A retained directory can open a new child or start a new page
             // after cutover, even between enumeration callbacks.
-            let held = self.held_directory_occurrences();
+            let mut held = self.items.lock().expect("native items").held_occurrences();
+            held.extend(self.held_handle_occurrences());
             leased.extend(
                 self.catalog
-                    .held_directory_inputs(&self.options.catalog.mount_id, &held)
+                    .held_derived_inputs(&self.options.catalog.mount_id, &held)
                     .await?,
             );
         }
@@ -359,7 +342,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn retained_failures_preserve_existing_native_failure_categories() {
+    fn preparation_failures_preserve_existing_native_failure_categories() {
         use weft_mount_bridge::{FailureCode, MountError};
         use weft_storage::items::ItemError;
         for (item, expected) in [

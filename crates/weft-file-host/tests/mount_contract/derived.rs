@@ -1,16 +1,16 @@
 //! Host ownership contracts only; no mounted syscall is emulated here.
 use super::*;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::Notify;
 use weft_mount_catalog::{
-    CatalogError, DerivedBinding, DerivedDirectory, DerivedEntry, DerivedFuture, DerivedMount,
-    DerivedNamespace, DerivedPage, DerivedPhase, DerivedPlan, OccurrenceId,
+    CatalogError, DerivedBinding, DerivedDirectory, DerivedFuture, DerivedInputVersion,
+    DerivedMount, DerivedNamespace, DerivedPage, DerivedPhase, DerivedPlan, OccurrenceId,
 };
-use weft_storage::items::{ItemError, ItemPropertyReadRequest, ItemReadPoint, RetainedItemInput};
 
 #[derive(Default)]
 struct Namespace {
     block_once: AtomicBool,
+    stale: AtomicUsize,
     fail: AtomicBool,
     entered: Notify,
     release: Notify,
@@ -19,12 +19,21 @@ impl DerivedNamespace for Namespace {
     fn prepare<'a>(
         &'a self,
         plan: &'a DerivedPlan,
-        _input: &'a RetainedItemInput,
+        _input: &'a DerivedInputVersion,
     ) -> DerivedFuture<'a, DerivedPlan> {
         Box::pin(async move {
             if self.block_once.swap(false, Ordering::SeqCst) {
                 self.entered.notify_one();
                 self.release.notified().await;
+            }
+            if self
+                .stale
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+            {
+                return Err(CatalogError::StaleDirectory);
             }
             if self.fail.load(Ordering::SeqCst) {
                 return Err(CatalogError::Unsupported);
@@ -47,14 +56,6 @@ impl DerivedNamespace for Namespace {
             })
         })
     }
-    fn lookup<'a>(
-        &'a self,
-        _binding: &'a DerivedBinding,
-        _directory: &'a DerivedDirectory,
-        _name: &'a str,
-    ) -> DerivedFuture<'a, Option<DerivedEntry>> {
-        Box::pin(async { Ok(None) })
-    }
 }
 
 fn request(name: &str) -> DerivedMount {
@@ -72,23 +73,8 @@ fn request(name: &str) -> DerivedMount {
         },
     }
 }
-async fn valid(host: &FileHost, input: &RetainedItemInput) -> std::result::Result<(), ItemError> {
-    host.platform()
-        .item_properties_at(
-            &input.space,
-            &ItemReadPoint::Retained(input.clone()),
-            &ItemPropertyReadRequest {
-                owners: vec![],
-                paths: vec![],
-                expected: input.version.clone(),
-            },
-        )
-        .await
-        .map(|_| ())
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn derived_owned_prepare_drains_before_close_and_reopens_exact_token() {
+async fn derived_owned_prepare_drains_before_close_and_reopens_materialized_generation() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let namespace = Arc::new(Namespace::default());
         namespace.block_once.store(true, Ordering::SeqCst);
@@ -105,7 +91,7 @@ async fn derived_owned_prepare_drains_before_close_and_reopens_exact_token() {
             .unwrap();
         assert_eq!(before.len(), 1);
         assert_eq!(before[0].phase, DerivedPhase::Preparing);
-        valid(&f.host, &before[0].binding.input).await.unwrap();
+        assert_eq!(before[0].binding.input.space, f.options.catalog.space);
         let mut close = tokio::spawn({
             let host = f.host.clone();
             async move { host.close().await }
@@ -128,7 +114,13 @@ async fn derived_owned_prepare_drains_before_close_and_reopens_exact_token() {
             .unwrap();
         assert_eq!(saved[0].binding.input, before[0].binding.input);
         assert_eq!(saved[0].phase, DerivedPhase::Ready);
-        valid(&reopened, &saved[0].binding.input).await.unwrap();
+        assert_eq!(
+            catalog
+                .generation_root(&f.options.catalog.mount_id, &saved[0].binding.generation_id)
+                .await
+                .unwrap(),
+            root
+        );
         // A crashed preparation has no root or native intent. Reopen releases
         // that precise owner, while keeping the unrelated ready candidate.
         let orphan = catalog
@@ -138,20 +130,16 @@ async fn derived_owned_prepare_drains_before_close_and_reopens_exact_token() {
         reopened.close().await.unwrap();
         let again = FileHost::open(config(f.host.root())).await.unwrap();
         again.open_mount(f.options.clone()).await.unwrap();
-        assert!(matches!(
-            valid(&again, &orphan.binding.input).await,
-            Err(ItemError::StaleVersion)
-        ));
-        valid(&again, &saved[0].binding.input).await.unwrap();
-        assert_eq!(
-            CatalogStore::open(&again.platform())
-                .await
-                .unwrap()
-                .derived_generations(&f.options.catalog.mount_id)
-                .await
-                .unwrap()
-                .len(),
-            1
+        let catalog = CatalogStore::open(&again.platform()).await.unwrap();
+        let generations = catalog
+            .derived_generations(&f.options.catalog.mount_id)
+            .await
+            .unwrap();
+        assert_eq!(generations.len(), 1);
+        assert_eq!(generations[0].binding, saved[0].binding);
+        assert_ne!(
+            generations[0].binding.generation_id,
+            orphan.binding.generation_id
         );
         again.close().await.unwrap();
     })
@@ -178,7 +166,7 @@ async fn owned_publish_observer_loss_and_close_release_unadmitted_ready_candidat
             .await
             .unwrap();
         assert_eq!(candidate.len(), 1);
-        valid(&f.host, &candidate[0].binding.input).await.unwrap();
+        assert_eq!(candidate[0].phase, DerivedPhase::Preparing);
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         // Close stops publisher admission, but must still join preparation and
@@ -212,10 +200,6 @@ async fn owned_publish_observer_loss_and_close_release_unadmitted_ready_candidat
                 .unwrap()
                 .is_empty()
         );
-        assert!(matches!(
-            valid(&reopened, &candidate[0].binding.input).await,
-            Err(ItemError::StaleVersion)
-        ));
         // This unmounted contract proves retry admission, not native publication.
         let retry = mount.prepare_derived(request.clone()).await.unwrap();
         assert_eq!(retry.boundary_id, request.boundary_id);
@@ -250,14 +234,14 @@ async fn derived_prepare_failure_releases_only_its_owner_and_keeps_host_open() {
         .unwrap();
     assert_eq!(saved.len(), 1);
     assert_eq!(saved[0].binding.generation_id, good.generation_id);
-    valid(&f.host, &good_input).await.unwrap();
+    assert_eq!(saved[0].binding.input, good_input);
     namespace.fail.store(false, Ordering::SeqCst);
     f.mount.prepare_derived(request("next")).await.unwrap();
     f.host.close().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn derived_requires_explicit_namespace_before_retaining_input() {
+async fn derived_requires_explicit_namespace_before_creating_a_generation() {
     let f = Fixture::new().await;
     assert!(matches!(
         f.mount.prepare_derived(request("group")).await,
@@ -272,5 +256,29 @@ async fn derived_requires_explicit_namespace_before_retaining_input() {
             .unwrap()
             .is_empty()
     );
+    f.host.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn stale_compilation_retries_four_times_and_discards_its_private_generations() {
+    let namespace = Arc::new(Namespace::default());
+    let f = Fixture::with_namespace(Some(namespace.clone())).await;
+    namespace.stale.store(3, Ordering::SeqCst);
+    let ready = f.mount.prepare_derived(request("changes")).await.unwrap();
+    namespace.stale.store(5, Ordering::SeqCst);
+    assert!(matches!(
+        f.mount.prepare_derived(request("unstable")).await,
+        Err(weft_file_host::Error::Catalog(CatalogError::StaleDirectory))
+    ));
+    assert_eq!(namespace.stale.load(Ordering::SeqCst), 1);
+    let rows = CatalogStore::open(&f.host.platform())
+        .await
+        .unwrap()
+        .derived_generations(&f.options.catalog.mount_id)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].binding.generation_id, ready.generation_id);
+    assert_eq!(rows[0].phase, DerivedPhase::Ready);
     f.host.close().await.unwrap();
 }

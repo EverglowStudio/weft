@@ -7,7 +7,7 @@ use crate::{
 };
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, FromQueryResult, IdenStatic,
-    IntoActiveModel, Iterable, QueryFilter, Set,
+    IntoActiveModel, Iterable, QueryFilter, QuerySelect, Set,
     sea_query::{Alias, Asterisk, Expr, ExprTrait, OnConflict, Query},
 };
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -16,7 +16,7 @@ mod create;
 mod page;
 mod xattrs;
 
-fn now_ns() -> CatalogResult<i64> {
+pub(crate) fn now_ns() -> CatalogResult<i64> {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(value) => i64::try_from(value.as_nanos()).map_err(|_| CatalogError::Capacity),
         Err(error) => i64::try_from(error.duration().as_nanos())
@@ -26,7 +26,10 @@ fn now_ns() -> CatalogResult<i64> {
     }
 }
 
-async fn config(tx: &DatabaseTransaction, mount: &str) -> CatalogResult<native_mount::Model> {
+pub(crate) async fn config(
+    tx: &DatabaseTransaction,
+    mount: &str,
+) -> CatalogResult<native_mount::Model> {
     let value = native_mount::Entity::find_by_id(mount.to_owned())
         .one(tx)
         .await?
@@ -49,14 +52,10 @@ async fn fixed_entry(
     id: OccurrenceId,
 ) -> CatalogResult<Entry> {
     sql::uuid(mount)?;
-    let row = sql::entry(tx, mount, id).await?;
-    if row.reserved {
-        return Err(CatalogError::NotFound);
-    }
-    sql::snapshot(&row)
+    crate::derived::read::get(tx, mount, id).await
 }
 
-fn initial(owner: &native_mount::Model, value: &Entry, at: i64) -> attributes::Model {
+pub(crate) fn initial(owner: &native_mount::Model, value: &Entry, at: i64) -> attributes::Model {
     attributes::Model {
         mount_id: owner.mount_id.clone(),
         file_id: value.file_id.0 as i64,
@@ -181,6 +180,18 @@ async fn snapshot(
     id: OccurrenceId,
 ) -> CatalogResult<AttributeSnapshot> {
     sql::uuid(mount)?;
+    if let Some(row) = crate::derived::read::inode(tx, mount, id).await? {
+        return crate::derived::read::native_attributes(
+            tx,
+            mount,
+            &row,
+            row.native_incarnation as u64,
+        )
+        .await;
+    }
+    if let Some(snapshot) = crate::derived::read::public_snapshot(tx, mount, id).await? {
+        return Ok(snapshot);
+    }
     let row = sql::entry(tx, mount, id).await?;
     if row.reserved {
         return Err(CatalogError::NotFound);
@@ -284,7 +295,7 @@ fn revision_row(revision: metadata::Model) -> CatalogResult<u64> {
     Ok(revision.revision as u64)
 }
 
-fn assemble(
+pub(crate) fn assemble(
     value: Entry,
     parent_file_id: crate::FileId,
     owner: &native_mount::Model,
@@ -396,6 +407,18 @@ impl CatalogStore {
             .exec(&tx)
             .await?;
             sql::revision(&tx).await?;
+            let projected: Vec<i64> = crate::entities::derived::Entity::find()
+                .select_only()
+                .column(crate::entities::derived::Column::PublicInode)
+                .filter(crate::entities::derived::Column::MountId.eq(mount))
+                .filter(crate::entities::derived::Column::PublicInode.is_not_null())
+                .into_tuple()
+                .all(&tx)
+                .await?;
+            for id in projected {
+                crate::derived::read::project_public_anchor(&tx, mount, OccurrenceId(id as u64))
+                    .await?;
+            }
             Ok(())
         }
         .await;

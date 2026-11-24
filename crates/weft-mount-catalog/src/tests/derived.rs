@@ -1,10 +1,6 @@
-//! Real retained Store contracts for the fixed seam. The adapter below is a
-//! test namespace, not Trove ViewRead or evidence of a mounted OS transition.
+//! Real Store and catalog contracts for immutable materialized views.
 use super::*;
-use sea_orm::{
-    ColumnTrait, QueryFilter,
-    sea_query::{Alias, Query},
-};
+use sea_orm::{ColumnTrait, QueryFilter};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -16,7 +12,7 @@ mod read_reuse;
 
 struct Files {
     store: Arc<Store>,
-    lookups: Arc<AtomicUsize>,
+    product_pages: Arc<AtomicUsize>,
 }
 
 fn file_entry(item: ItemSummary) -> CatalogResult<DerivedEntry> {
@@ -31,11 +27,10 @@ fn file_entry(item: ItemSummary) -> CatalogResult<DerivedEntry> {
 }
 
 impl Files {
-    async fn validate(&self, input: &RetainedItemInput) -> CatalogResult<()> {
+    async fn validate(&self, input: &DerivedInputVersion) -> CatalogResult<()> {
         self.store
-            .item_properties_at(
+            .item_properties(
                 &input.space,
-                &ItemReadPoint::Retained(input.clone()),
                 &ItemPropertyReadRequest {
                     owners: vec![],
                     paths: vec![],
@@ -50,7 +45,7 @@ impl DerivedNamespace for Files {
     fn prepare<'a>(
         &'a self,
         plan: &'a DerivedPlan,
-        input: &'a RetainedItemInput,
+        input: &'a DerivedInputVersion,
     ) -> DerivedFuture<'a, DerivedPlan> {
         Box::pin(async move {
             self.validate(input).await?;
@@ -71,6 +66,7 @@ impl DerivedNamespace for Files {
         limit: u32,
     ) -> DerivedFuture<'a, DerivedPage> {
         Box::pin(async move {
+            self.product_pages.fetch_add(1, Ordering::SeqCst);
             self.validate(&binding.input).await?;
             if directory.key == b"groups" {
                 let first = if after.is_empty() {
@@ -108,13 +104,7 @@ impl DerivedNamespace for Files {
             };
             let page = self
                 .store
-                .item_query_at(
-                    &binding.input.space,
-                    &ItemReadPoint::Retained(binding.input.clone()),
-                    &query,
-                    after,
-                    limit,
-                )
+                .item_query(&binding.input.space, &query, after, limit)
                 .await?;
             Ok(DerivedPage {
                 entries: page
@@ -127,31 +117,10 @@ impl DerivedNamespace for Files {
             })
         })
     }
-    fn lookup<'a>(
-        &'a self,
-        binding: &'a DerivedBinding,
-        _directory: &'a DerivedDirectory,
-        name: &'a str,
-    ) -> DerivedFuture<'a, Option<DerivedEntry>> {
-        Box::pin(async move {
-            self.lookups.fetch_add(1, Ordering::SeqCst);
-            let item = self
-                .store
-                .item_summary_at(
-                    &binding.input.space,
-                    &ItemReadPoint::Retained(binding.input.clone()),
-                    name,
-                )
-                .await?;
-            item.filter(|item| item.alive && item.kind == ItemContentKind::File)
-                .map(file_entry)
-                .transpose()
-        })
-    }
 }
 
-struct Lazy {
-    lookups: Arc<AtomicUsize>,
+struct Materialized {
+    product_pages: Arc<AtomicUsize>,
     _dir: TempDir,
     url: String,
     store: Arc<Store>,
@@ -162,21 +131,21 @@ struct Lazy {
     old: ItemFile,
     new: ItemFile,
 }
-impl Lazy {
+impl Materialized {
     async fn open() -> Self {
         let f = Fixture::open(20_000).await;
-        let lookups = Arc::new(AtomicUsize::new(0));
+        let product_pages = Arc::new(AtomicUsize::new(0));
         let store = Arc::new(f.store);
         let catalog = f.catalog.with_derived_namespace(Some(Arc::new(Files {
             store: store.clone(),
-            lookups: lookups.clone(),
+            product_pages: product_pages.clone(),
         })));
         catalog
             .configure_attributes(&f.config.mount_id, 501, 20)
             .await
             .unwrap();
         Self {
-            lookups,
+            product_pages,
             _dir: f.dir,
             url: f.url,
             store,
@@ -260,7 +229,17 @@ impl Lazy {
         assert_eq!(saved.phase, DerivedPhase::Ready);
         assert_eq!(saved.binding.input, candidate.binding.input);
         assert_eq!(saved.binding.plan, plan);
-        assert_eq!(root.nodes, 0, "preparation has no full membership vector");
+        let total = crate::entities::vfs_entry::Entity::find()
+            .filter(crate::entities::vfs_entry::Column::MountId.eq(&self.config.mount_id))
+            .filter(
+                crate::entities::vfs_entry::Column::GenerationSequence
+                    .eq(root.root.occurrence_id.0 as i64),
+            )
+            .count(self.store.connection())
+            .await
+            .unwrap();
+        assert_eq!(u64::from(root.nodes), total);
+
         let count = crate::entities::entry::Entity::find()
             .filter(crate::entities::entry::Column::GenerationId.eq(&root.generation_id))
             .count(self.store.connection())
@@ -275,23 +254,12 @@ impl Lazy {
             .await
             .unwrap()
     }
-    async fn owners(&self) -> i64 {
-        self.store
-            .connection()
-            .query_one(
-                &Query::select()
-                    .expr_as(
-                        Expr::col(Alias::new("retention_id")).count(),
-                        Alias::new("n"),
-                    )
-                    .from(Alias::new("weft_item_retainer"))
-                    .to_owned(),
-            )
+    async fn headers(&self) -> usize {
+        self.catalog
+            .derived_generations(&self.config.mount_id)
             .await
             .unwrap()
-            .unwrap()
-            .try_get("", "n")
-            .unwrap()
+            .len()
     }
     async fn install(&self, root: GenerationRootRef) {
         let expected = self
@@ -346,7 +314,7 @@ impl Lazy {
 
     async fn reopen(self) -> Self {
         let Self {
-            lookups,
+            product_pages,
             _dir,
             url,
             store,
@@ -370,10 +338,10 @@ impl Lazy {
             .unwrap()
             .with_derived_namespace(Some(Arc::new(Files {
                 store: store.clone(),
-                lookups: lookups.clone(),
+                product_pages: product_pages.clone(),
             })));
         Self {
-            lookups,
+            product_pages,
             _dir,
             url,
             store,
@@ -389,7 +357,7 @@ impl Lazy {
 
 #[tokio::test]
 async fn first_publish_conflict_discards_exact_owner_and_retries_same_boundary() {
-    let mut f = Lazy::open().await;
+    let mut f = Materialized::open().await;
     let request = f.request(&id(), false);
     let collision = f
         .mutate(&[link(
@@ -399,7 +367,7 @@ async fn first_publish_conflict_discards_exact_owner_and_retries_same_boundary()
             "adaptive",
         )])
         .await;
-    let (failed, root) = f.prepare(&request).await;
+    let (_, root) = f.prepare(&request).await;
     assert!(matches!(
         f.catalog
             .prepare_generation_switch(&GenerationSwitch {
@@ -410,7 +378,7 @@ async fn first_publish_conflict_discards_exact_owner_and_retries_same_boundary()
             .await,
         Err(CatalogError::Conflict)
     ));
-    assert_eq!(f.owners().await, 1);
+    assert_eq!(f.headers().await, 1);
     assert!(
         f.catalog
             .pending_generations(&f.config.mount_id)
@@ -425,22 +393,12 @@ async fn first_publish_conflict_discards_exact_owner_and_retries_same_boundary()
         Err(CatalogError::Conflict)
     ));
     assert_eq!(
-        f.owners().await,
+        f.headers().await,
         1,
         "a different root is not an absence proof"
     );
     assert!(f.catalog.discard_derived_candidate(&root).await.unwrap());
-    assert_eq!(f.owners().await, 0);
-    assert!(matches!(
-        f.store
-            .item_summary_at(
-                &f.config.space,
-                &ItemReadPoint::Retained(failed.binding.input),
-                &f.items["old"],
-            )
-            .await,
-        Err(ItemError::StaleVersion)
-    ));
+    assert_eq!(f.headers().await, 0);
     f = f.reopen().await;
     assert!(
         f.catalog
@@ -458,7 +416,7 @@ async fn first_publish_conflict_discards_exact_owner_and_retries_same_boundary()
     assert_eq!(retry.root.file_id, root.root.file_id);
     f.install(retry.clone()).await;
     assert!(!f.catalog.discard_derived_candidate(&retry).await.unwrap());
-    assert_eq!(f.owners().await, 1);
+    assert_eq!(f.headers().await, 1);
     assert_eq!(f.count(&retry.root).await, 2);
     f.close().await;
 }
@@ -466,7 +424,7 @@ async fn first_publish_conflict_discards_exact_owner_and_retries_same_boundary()
 #[tokio::test]
 async fn retained_unvisited_members_negative_lookup_and_old_reader_survive_cutover() {
     tokio::time::timeout(WAIT, async {
-        let f = Lazy::open().await;
+        let f = Materialized::open().await;
         let request = f.request(&id(), false);
         let (g0, root0) = f.prepare(&request).await;
         f.install(root0.clone()).await;
@@ -500,7 +458,7 @@ async fn retained_unvisited_members_negative_lookup_and_old_reader_survive_cutov
             .await
             .unwrap();
         assert_eq!(old.file.as_ref(), Some(&f.old));
-        let calls = f.lookups.load(Ordering::SeqCst);
+        let calls = f.product_pages.load(Ordering::SeqCst);
         assert_eq!(
             f.catalog
                 .lookup(mount, public0.occurrence_id, &f.items["old"])
@@ -509,7 +467,7 @@ async fn retained_unvisited_members_negative_lookup_and_old_reader_survive_cutov
             old
         );
         assert_eq!(
-            f.lookups.load(Ordering::SeqCst),
+            f.product_pages.load(Ordering::SeqCst),
             calls,
             "materialized retained member must not rerun the product query"
         );
@@ -568,7 +526,7 @@ async fn retained_unvisited_members_negative_lookup_and_old_reader_survive_cutov
         let (g1, root1) = f.prepare(&v2).await;
         assert_ne!(g0.binding.plan.digest, g1.binding.plan.digest);
         assert_eq!(g0.binding.plan.root, g1.binding.plan.root);
-        let DirectorySource::Derived { binding, .. } = f
+        let DirectorySource::Derived { generation_id } = f
             .catalog
             .directory_source(mount, public0.occurrence_id)
             .await
@@ -577,7 +535,7 @@ async fn retained_unvisited_members_negative_lookup_and_old_reader_survive_cutov
             panic!("old typed source")
         };
         assert_eq!(
-            *binding, g0.binding,
+            generation_id, g0.binding.generation_id,
             "candidate preparation cannot replace the old plan"
         );
         assert_eq!(
@@ -624,7 +582,7 @@ async fn retained_unvisited_members_negative_lookup_and_old_reader_survive_cutov
             invalid.native_incarnation = invalid.file_id;
             assert!(crate::sql::snapshot(&invalid).is_ok());
         }
-        assert_eq!(f.owners().await, 2);
+        assert_eq!(f.headers().await, 2);
         assert!(matches!(
             f.catalog
                 .release_derived(mount, &g0.binding.generation_id)
@@ -640,10 +598,11 @@ async fn retained_unvisited_members_negative_lookup_and_old_reader_survive_cutov
         assert_ne!(public0.occurrence_id, public1.occurrence_id);
         assert_eq!(
             f.catalog
-                .held_directory_inputs(
+                .held_derived_inputs(
                     mount,
                     &[
                         OccurrenceId::ROOT,
+                        old.occurrence_id,
                         public0.occurrence_id,
                         public1.occurrence_id
                     ]
@@ -655,7 +614,7 @@ async fn retained_unvisited_members_negative_lookup_and_old_reader_survive_cutov
                 g1.binding.generation_id.clone()
             ])
         );
-        let DirectorySource::Derived { binding, .. } = f
+        let DirectorySource::Derived { generation_id } = f
             .catalog
             .directory_source(mount, public1.occurrence_id)
             .await
@@ -663,7 +622,7 @@ async fn retained_unvisited_members_negative_lookup_and_old_reader_survive_cutov
         else {
             panic!("new typed source")
         };
-        assert_eq!(*binding, g1.binding);
+        assert_eq!(generation_id, g1.binding.generation_id);
         assert!(matches!(
             f.catalog
                 .page(mount, public0.occurrence_id, &first.through, 1)
@@ -728,27 +687,13 @@ async fn retained_unvisited_members_negative_lookup_and_old_reader_survive_cutov
             .await
             .unwrap();
         f.retire(&g0.binding.generation_id).await;
-        assert_eq!(f.owners().await, 1);
+        assert_eq!(f.headers().await, 1);
         assert!(matches!(
-            f.store
-                .item_summary_at(
-                    &f.config.space,
-                    &ItemReadPoint::Retained(g0.binding.input),
-                    &f.items["new"]
-                )
-                .await,
-            Err(ItemError::StaleVersion)
-        ));
-        assert_eq!(
             f.catalog
                 .attributes_native(mount, old.occurrence_id, old.native_incarnation)
-                .await
-                .unwrap()
-                .entry
-                .file
-                .as_ref(),
-            Some(&f.old)
-        );
+                .await,
+            Err(CatalogError::NotFound)
+        ));
         assert_eq!(reader.read_at(0, f.old.size).unwrap().as_ref(), OLD);
         drop(reader);
         assert!(
@@ -766,9 +711,9 @@ async fn retained_unvisited_members_negative_lookup_and_old_reader_survive_cutov
 }
 
 #[tokio::test]
-async fn lazy_799_800_801_800_pages_and_failed_candidate_keep_current() {
+async fn materialized_799_800_801_800_pages_and_failed_candidate_keep_current() {
     tokio::time::timeout(Duration::from_secs(60), async {
-        let f = Lazy::open().await;
+        let f = Materialized::open().await;
         for start in (0..797).step_by(100) {
             f.mutate(
                 &(start..std::cmp::min(start + 100, 797))
@@ -830,7 +775,7 @@ async fn lazy_799_800_801_800_pages_and_failed_candidate_keep_current() {
                 }
             );
             f.retire(&bad.binding.generation_id).await;
-            assert_eq!(f.owners().await, 1);
+            assert_eq!(f.headers().await, 1);
             let (next, new_root) = f.prepare(&request).await;
             f.install(new_root.clone()).await;
             assert_eq!(new_root.root.file_id, stable);
@@ -846,9 +791,9 @@ async fn lazy_799_800_801_800_pages_and_failed_candidate_keep_current() {
 }
 
 #[tokio::test]
-async fn lazy_descendants_share_one_owner_and_reopen_exact_saved_input() {
+async fn materialized_descendants_reopen_without_the_product_adapter() {
     tokio::time::timeout(WAIT, async {
-        let mut f = Lazy::open().await;
+        let mut f = Materialized::open().await;
         let mut request = f.request(&id(), true);
         // A real persisted plan exceeds the ordinary 16 KiB receipt codec.
         // Only derived records use the separately bounded plan envelope.
@@ -872,7 +817,7 @@ async fn lazy_descendants_share_one_owner_and_reopen_exact_saved_input() {
             .unwrap();
         assert_eq!(page1.entries.len() + page2.entries.len(), 130);
         for entry in page1.entries.iter().chain(&page2.entries) {
-            let DirectorySource::Derived { binding, .. } = f
+            let DirectorySource::Derived { generation_id } = f
                 .catalog
                 .directory_source(&f.config.mount_id, entry.occurrence_id)
                 .await
@@ -880,17 +825,14 @@ async fn lazy_descendants_share_one_owner_and_reopen_exact_saved_input() {
             else {
                 panic!("typed derived source");
             };
-            assert_eq!(binding.input, saved.binding.input);
+            assert_eq!(generation_id, saved.binding.generation_id);
         }
         assert_eq!(
-            f.owners().await,
+            f.headers().await,
             1,
             "130 directories consume one durable owner"
         );
-        let reopened = CatalogStore::open(&f.store)
-            .await
-            .unwrap()
-            .with_derived_namespace(f.catalog.derived_namespace.clone());
+        let reopened = CatalogStore::open(&f.store).await.unwrap();
         f.catalog = reopened;
         assert_eq!(
             f.catalog
@@ -904,7 +846,7 @@ async fn lazy_descendants_share_one_owner_and_reopen_exact_saved_input() {
             .page(&f.config.mount_id, page2.entries[0].occurrence_id, "", 128)
             .await
             .unwrap();
-        assert_eq!(f.owners().await, 1);
+        assert_eq!(f.headers().await, 1);
         f.close().await;
     })
     .await

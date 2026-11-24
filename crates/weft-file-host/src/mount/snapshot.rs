@@ -5,16 +5,11 @@ use weft_core::files::FileUse;
 use weft_mount_bridge as wire;
 use weft_mount_catalog as catalog;
 
-#[derive(Default)]
-pub(super) struct Ordering {
-    sequence: u64,
-}
-impl Ordering {
-    pub(super) fn next(&mut self) -> Result<u64> {
-        self.sequence = self.sequence.checked_add(1).ok_or(Error::Capacity)?;
-        Ok(self.sequence)
-    }
-}
+/// A snapshot may be stamped only while its reader or publisher owns admission.
+pub(super) trait SnapshotBarrier: Sync {}
+impl SnapshotBarrier for tokio::sync::RwLockReadGuard<'_, ()> {}
+impl SnapshotBarrier for tokio::sync::RwLockWriteGuard<'_, ()> {}
+impl SnapshotBarrier for tokio::sync::OwnedRwLockWriteGuard<()> {}
 
 pub(super) fn uuid(value: &str) -> Result<uuid::Uuid> {
     let id = uuid::Uuid::parse_str(value).map_err(|_| Error::Invalid("UUID"))?;
@@ -136,7 +131,7 @@ impl Inner {
         &self,
         occurrence: u64,
         native_incarnation: u64,
-        order: &mut Ordering,
+        barrier: &impl SnapshotBarrier,
         file_use: &Arc<FileUse>,
     ) -> Result<wire::Snapshot> {
         let snapshot = self
@@ -147,13 +142,13 @@ impl Inner {
                 native_incarnation,
             )
             .await?;
-        self.convert_snapshot(snapshot, order, file_use).await
+        self.convert_snapshot(snapshot, barrier, file_use).await
     }
 
     pub(super) async fn snapshot(
         &self,
         occurrence: u64,
-        order: &mut Ordering,
+        barrier: &impl SnapshotBarrier,
         file_use: &Arc<FileUse>,
     ) -> Result<wire::Snapshot> {
         let snapshot = self
@@ -163,13 +158,13 @@ impl Inner {
                 catalog::OccurrenceId(occurrence),
             )
             .await?;
-        self.convert_snapshot(snapshot, order, file_use).await
+        self.convert_snapshot(snapshot, barrier, file_use).await
     }
 
     pub(super) async fn convert_snapshot(
         &self,
         snapshot: catalog::AttributeSnapshot,
-        order: &mut Ordering,
+        _barrier: &impl SnapshotBarrier,
         file_use: &Arc<FileUse>,
     ) -> Result<wire::Snapshot> {
         let mut size = snapshot.entry.file.as_ref().map_or_else(
@@ -213,7 +208,15 @@ impl Inner {
                 added_time_ns: attrs.added_time_ns,
                 backup_time_ns: attrs.backup_time_ns,
             },
-            sequence: order.next()?,
+            sequence: self
+                .snapshot_sequence
+                .fetch_update(
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                    |sequence| sequence.checked_add(1),
+                )
+                .map_err(|_| Error::Capacity)?
+                + 1,
         })
     }
 
@@ -259,7 +262,7 @@ impl Inner {
         source: u64,
         destination: Option<u64>,
         over: Option<(u64, u64)>,
-        order: &mut Ordering,
+        barrier: &impl SnapshotBarrier,
         file_use: &Arc<FileUse>,
     ) -> Result<wire::MutationResult> {
         let observed = self
@@ -273,15 +276,15 @@ impl Inner {
         if observed.entry != exact {
             return Err(Error::Conflict);
         }
-        let mut item = self.convert_snapshot(observed, order, file_use).await?;
-        let source_directory = self.snapshot(source, order, file_use).await?;
+        let mut item = self.convert_snapshot(observed, barrier, file_use).await?;
+        let source_directory = self.snapshot(source, barrier, file_use).await?;
         let destination_directory = match destination {
-            Some(id) => Some(self.snapshot(id, order, file_use).await?),
+            Some(id) => Some(self.snapshot(id, barrier, file_use).await?),
             None => None,
         };
         let over_item = match over {
             Some((id, incarnation)) => {
-                Some(self.snapshot_at(id, incarnation, order, file_use).await?)
+                Some(self.snapshot_at(id, incarnation, barrier, file_use).await?)
             }
             None => None,
         };

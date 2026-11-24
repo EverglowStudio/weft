@@ -2,11 +2,11 @@ use super::*;
 use sea_orm::sea_query::{Alias, Index};
 
 #[tokio::test]
-async fn schema_four_strictly_rejects_three_and_missing_native_layout_without_repair() {
+async fn schema_nine_strictly_rejects_eight_legacy_rows_and_missing_native_layout() {
     tokio::time::timeout(WAIT, async {
         let f = configured(100).await;
         entities::metadata::Entity::update_many()
-            .col_expr(entities::metadata::Column::SchemaVersion, Expr::val(3))
+            .col_expr(entities::metadata::Column::SchemaVersion, Expr::val(8))
             .filter(entities::metadata::Column::Id.eq(1))
             .exec(f.store.connection())
             .await
@@ -26,8 +26,15 @@ async fn schema_four_strictly_rejects_three_and_missing_native_layout_without_re
                 .unwrap()
                 .unwrap()
                 .schema_version,
-            3
+            8
         );
+        let tx = f.catalog.begin().await.unwrap();
+        assert!(
+            CatalogStore::derived_file_in_use(&tx, &f.old.hash)
+                .await
+                .is_err()
+        );
+        tx.rollback().await.unwrap();
         entities::metadata::Entity::update_many()
             .col_expr(
                 entities::metadata::Column::SchemaVersion,
@@ -35,6 +42,29 @@ async fn schema_four_strictly_rejects_three_and_missing_native_layout_without_re
             )
             .filter(entities::metadata::Column::Id.eq(1))
             .exec(f.store.connection())
+            .await
+            .unwrap();
+        let legacy = Alias::new("weft_mount_derived_node");
+        f.store
+            .connection()
+            .execute(
+                Table::create()
+                    .table(legacy.clone())
+                    .col(sea_orm::sea_query::ColumnDef::new(Alias::new("id")).integer()),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            CatalogStore::open(&f.store).await,
+            Err(CatalogError::Schema)
+        ));
+        assert!(matches!(
+            CatalogStore::initialize(&f.store).await,
+            Err(CatalogError::Schema)
+        ));
+        f.store
+            .connection()
+            .execute(Table::drop().table(legacy))
             .await
             .unwrap();
         for (name, table, columns, unique) in [
@@ -113,4 +143,23 @@ async fn schema_four_strictly_rejects_three_and_missing_native_layout_without_re
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn a_platform_without_a_mount_catalog_has_no_materialized_file_obligations() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&format!(
+        "sqlite:{}",
+        dir.path().join("platform.sqlite").display()
+    ))
+    .await
+    .unwrap();
+    let tx = CatalogStore::new(&store).begin().await.unwrap();
+    assert!(
+        !CatalogStore::derived_file_in_use(&tx, &"1".repeat(64))
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    store.close().await.unwrap();
 }

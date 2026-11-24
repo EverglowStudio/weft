@@ -1,280 +1,518 @@
+//! Indexed reads of a sealed generation. Only its root is an ordinary catalog entry.
 use super::*;
 use crate::{
-    DerivedDirectory, DirectoryPage, Entry, MAX_DERIVED_CURSOR_BYTES, MAX_DERIVED_PAGE_BYTES,
-    MAX_PAGE,
+    AttributeSnapshot, DirectoryPage, Entry, EntryKind, FileId, MAX_PAGE, entities::native_mount,
 };
-use serde::{Deserialize, Serialize};
+use sea_orm::FromQueryResult;
+use std::collections::BTreeMap;
+use weft_storage::items::ItemFile;
 
-struct Admission {
-    contents: OccurrenceId,
-    binding: DerivedBinding,
-    directory: DerivedDirectory,
-    activation: String,
+#[derive(Clone, FromQueryResult)]
+pub(crate) struct Header {
+    gen_seq: i64,
+    root_inode: i64,
+    public_inode: Option<i64>,
+    generation_id: String,
+    phase: String,
+    boundary_id: String,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Cursor {
-    mount: String,
-    parent: OccurrenceId,
-    generation: String,
-    activation: String,
-    retention: String,
-    plan: String,
-    after: String,
+fn headers() -> sea_orm::Select<derived::Entity> {
+    use derived::Column as C;
+    derived::Entity::find().select_only().columns([
+        C::GenSeq,
+        C::RootInode,
+        C::PublicInode,
+        C::GenerationId,
+        C::Phase,
+        C::BoundaryId,
+    ])
 }
 
-async fn admit(
-    catalog: &CatalogStore,
-    mount: &str,
-    parent: OccurrenceId,
-    lease: Option<&str>,
-) -> CatalogResult<Admission> {
-    let tx = catalog.begin().await?;
-    let result = async {
-        let activation = match lease {
-            Some(activation) => activation.to_owned(),
-            None => crate::generation::directory_generation(&tx, mount, parent).await?,
-        };
-        let (backing, source) = view(&tx, mount, parent, lease).await?;
-        let DirectorySource::Derived { binding, directory } = source else {
-            return Err(CatalogError::Conflict);
-        };
-        let contents = OccurrenceId(backing.occurrence_id as u64);
-        graph::ancestors_from_row(&tx, mount, backing).await?;
-        Ok(Admission {
-            contents,
-            binding: *binding,
-            directory,
-            activation,
-        })
+impl Header {
+    fn readable(&self) -> CatalogResult<()> {
+        if matches!(self.phase.as_str(), "ready" | "current" | "retiring") {
+            Ok(())
+        } else {
+            Err(CatalogError::StaleDirectory)
+        }
     }
-    .await;
-    sql::finish(tx, result).await
+
+    pub(crate) fn held_activation(&self) -> CatalogResult<Option<String>> {
+        self.readable()?;
+        Ok(self.public_inode.map(|id| id.to_string()))
+    }
+
+    pub(crate) async fn activation(
+        &self,
+        tx: &DatabaseTransaction,
+        mount: &str,
+        lease: Option<&str>,
+    ) -> CatalogResult<String> {
+        self.readable()?;
+        let activation = self
+            .public_inode
+            .ok_or(CatalogError::StaleDirectory)?
+            .to_string();
+        if let Some(lease) = lease {
+            if lease != activation {
+                return Err(CatalogError::StaleDirectory);
+            }
+        } else {
+            if self.phase != "current" {
+                return Err(CatalogError::StaleDirectory);
+            }
+            let in_flight = generation_publication::Entity::find()
+                .filter(generation_publication::Column::MountId.eq(mount))
+                .filter(generation_publication::Column::BoundaryId.eq(&self.boundary_id))
+                .filter(generation_publication::Column::Phase.is_in(["issued", "installed"]))
+                .select_only()
+                .column(generation_publication::Column::OperationId)
+                .into_tuple::<String>()
+                .one(tx)
+                .await?;
+            if in_flight.is_some() {
+                return Err(CatalogError::StaleDirectory);
+            }
+        }
+        Ok(activation)
+    }
 }
 
-async fn retained(
+pub(crate) async fn header(
+    db: &impl ConnectionTrait,
+    mount: &str,
+    sequence: i64,
+) -> CatalogResult<Header> {
+    headers()
+        .filter(derived::Column::MountId.eq(mount))
+        .filter(derived::Column::GenSeq.eq(sequence))
+        .into_model()
+        .one(db)
+        .await?
+        .ok_or(CatalogError::StaleDirectory)
+}
+
+pub(crate) async fn public_header(
+    db: &impl ConnectionTrait,
+    mount: &str,
+    id: OccurrenceId,
+) -> CatalogResult<Option<Header>> {
+    Ok(headers()
+        .filter(derived::Column::MountId.eq(mount))
+        .filter(derived::Column::PublicInode.eq(sql::number(id.0)?))
+        .into_model()
+        .one(db)
+        .await?)
+}
+
+/// Seal the public directory's native metadata in the callback transaction
+/// which installs, parks or unlinks that exact occurrence. Readers then need
+/// only this header, even when Finder asks for a page of public view roots.
+pub(crate) async fn project_public_anchor(
     tx: &DatabaseTransaction,
     mount: &str,
-    admission: &Admission,
+    id: OccurrenceId,
 ) -> CatalogResult<()> {
-    let row = load(tx, mount, &admission.binding.generation_id).await?;
-    if row.phase == "released" || decode(&row)?.binding != admission.binding {
-        return Err(CatalogError::StaleDirectory);
+    let Some(header) = public_header(tx, mount, id).await? else {
+        return Ok(());
+    };
+    if native_mount::Entity::find_by_id(mount.to_owned())
+        .one(tx)
+        .await?
+        .is_none()
+    {
+        return Ok(());
     }
+    let row = sql::entry(tx, mount, id).await?;
+    let snapshot = crate::incarnation::snapshot_from_row(
+        tx,
+        mount,
+        id,
+        row.native_incarnation as u64,
+        Some(&row),
+    )
+    .await?;
+    derived::Entity::update_many()
+        .col_expr(
+            derived::Column::PublicSnapshot,
+            Expr::val(sql::encode(&snapshot)?),
+        )
+        .filter(derived::Column::MountId.eq(mount))
+        .filter(derived::Column::GenSeq.eq(header.gen_seq))
+        .exec(tx)
+        .await?;
     Ok(())
 }
 
-impl CatalogStore {
-    pub(crate) async fn lookup_derived(
-        &self,
-        mount: &str,
-        parent: OccurrenceId,
-        name: &str,
-        lease: Option<&str>,
-    ) -> CatalogResult<Entry> {
-        let namespace = self
-            .derived_namespace
-            .as_ref()
-            .ok_or(CatalogError::Unsupported)?;
-        let admission = admit(self, mount, parent, lease).await?;
-        let name = names::component(name)?;
-        let public_parent = parent;
-        let parent = admission.contents;
-        if names::reserved(&name) {
-            return Err(CatalogError::NotFound);
-        }
-        // Members of an admitted retained generation are immutable. Finder
-        // commonly looks up every entry immediately after readdir; use that
-        // generation's already proven member rather than rerunning its query.
-        let tx = self.begin().await?;
-        let result = async {
-            retained(&tx, mount, &admission).await?;
-            let Some(row) = sql::named(&tx, mount, parent, &name).await? else {
-                return Ok(None);
-            };
-            if row.generation_id.as_deref() != Some(&admission.binding.generation_id) {
-                return Err(CatalogError::Conflict);
-            }
-            sql::snapshot(&row).map(Some)
-        }
-        .await;
-        if let Some(mut entry) = sql::finish(tx, result).await? {
-            entry.parent = public_parent;
-            return Ok(entry);
-        }
-        // No catalog transaction or Owner closure is held across product reads.
-        let value = namespace
-            .lookup(&admission.binding, &admission.directory, &name)
-            .await?;
-        let tx = self.begin().await?;
-        let result = async {
-            retained(&tx, mount, &admission).await?;
-            let Some(value) = value else {
-                return Err(CatalogError::NotFound);
-            };
-            if value.name != name {
-                return Err(CatalogError::Conflict);
-            }
-            realize::member(
-                &tx,
-                mount,
-                &admission.binding.generation_id,
-                parent,
-                &value,
-                false,
-            )
-            .await
-        }
-        .await;
-        let mut entry = sql::finish(tx, result).await?;
-        entry.parent = public_parent;
-        Ok(entry)
+pub(crate) async fn public_snapshots(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    ids: &[i64],
+) -> CatalogResult<BTreeMap<OccurrenceId, AttributeSnapshot>> {
+    if ids.is_empty() {
+        return Ok(BTreeMap::new());
     }
-
-    pub(crate) async fn page_derived(
-        &self,
-        mount: &str,
-        parent: OccurrenceId,
-        after: &str,
-        limit: u32,
-        lease: Option<&str>,
-    ) -> CatalogResult<DirectoryPage> {
-        if !(1..=MAX_PAGE).contains(&limit) || after.len() > crate::MAX_DERIVED_CATALOG_CURSOR_BYTES
-        {
-            return Err(CatalogError::Invalid);
-        }
-        let namespace = self
-            .derived_namespace
-            .as_ref()
-            .ok_or(CatalogError::Unsupported)?;
-        let admission = admit(self, mount, parent, lease).await?;
-        let public_parent = parent;
-        let product_after = if after.is_empty() {
-            String::new()
-        } else {
-            let saved: Cursor = decode_bounded(after, crate::MAX_DERIVED_CATALOG_CURSOR_BYTES)
-                .map_err(|_| CatalogError::Invalid)?;
-            if saved.mount != mount {
-                return Err(CatalogError::Invalid);
+    let rows = derived::Entity::find()
+        .select_only()
+        .columns([
+            derived::Column::PublicInode,
+            derived::Column::PublicSnapshot,
+        ])
+        .filter(derived::Column::MountId.eq(mount))
+        .filter(derived::Column::PublicInode.is_in(ids.iter().copied()))
+        .filter(derived::Column::PublicSnapshot.is_not_null())
+        .into_tuple::<(i64, String)>()
+        .all(tx)
+        .await?;
+    rows.into_iter()
+        .map(|(id, encoded)| {
+            let snapshot: AttributeSnapshot = sql::decode(&encoded)?;
+            let id = OccurrenceId(id as u64);
+            if snapshot.entry.occurrence_id != id || snapshot.entry.kind != EntryKind::Directory {
+                return Err(CatalogError::Schema);
             }
-            if saved.generation != admission.binding.generation_id
-                || saved.activation != admission.activation
-                || saved.retention != admission.binding.input.retention_id
-                || saved.plan != admission.binding.plan.digest
-            {
-                return Err(CatalogError::StaleDirectory);
-            }
-            if saved.parent != parent {
-                return Err(CatalogError::Invalid);
-            }
-            saved.after
-        };
-        if product_after.len() > MAX_DERIVED_CURSOR_BYTES {
-            return Err(CatalogError::Invalid);
-        }
-        let page = namespace
-            .page(
-                &admission.binding,
-                &admission.directory,
-                &product_after,
-                limit,
-            )
-            .await?;
-        if page.entries.len() > limit as usize
-            || page.through.len() > MAX_DERIVED_CURSOR_BYTES
-            || (page.has_more && page.through == product_after)
-        {
-            return Err(CatalogError::Invalid);
-        }
-        encode_bounded(&page, MAX_DERIVED_PAGE_BYTES)?;
-        let mut names = std::collections::BTreeSet::new();
-        let mut identities = std::collections::BTreeSet::new();
-        if page
-            .entries
-            .iter()
-            .any(|entry| !names.insert(&entry.name) || !identities.insert(&entry.identity))
-        {
-            return Err(CatalogError::Conflict);
-        }
-        let tx = self.begin().await?;
-        let result = async {
-            retained(&tx, mount, &admission).await?;
-            let parent = admission.contents;
-            let mut entries = realize::members(
-                &tx,
-                mount,
-                &admission.binding.generation_id,
-                parent,
-                &page.entries,
-            )
-            .await?;
-            entry::Entity::update_many()
-                .col_expr(entry::Column::Observed, Expr::val(true))
-                .filter(entry::Column::MountId.eq(mount))
-                .filter(entry::Column::OccurrenceId.eq(sql::number(parent.0)?))
-                .exec(&tx)
-                .await?;
-            let through = encode_bounded(
-                &Cursor {
-                    mount: mount.into(),
-                    parent: public_parent,
-                    generation: admission.binding.generation_id,
-                    activation: admission.activation,
-                    retention: admission.binding.input.retention_id,
-                    plan: admission.binding.plan.digest,
-                    after: page.through,
-                },
-                crate::MAX_DERIVED_CATALOG_CURSOR_BYTES,
-            )?;
-            for entry in &mut entries {
-                entry.parent = public_parent;
-            }
-            Ok(DirectoryPage {
-                entries,
-                through,
-                has_more: page.has_more,
-            })
-        }
-        .await;
-        sql::finish(tx, result).await
-    }
+            Ok((id, snapshot))
+        })
+        .collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+pub(crate) async fn public_snapshot(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    id: OccurrenceId,
+) -> CatalogResult<Option<AttributeSnapshot>> {
+    Ok(public_snapshots(tx, mount, &[sql::number(id.0)?])
+        .await?
+        .remove(&id))
+}
 
-    #[test]
-    fn derived_cursor_and_key_use_their_own_bounded_envelopes() {
-        let cursor = Cursor {
-            mount: uuid::Uuid::now_v7().to_string(),
-            parent: OccurrenceId(7),
-            generation: uuid::Uuid::now_v7().to_string(),
-            activation: "123".into(),
-            retention: uuid::Uuid::now_v7().to_string(),
-            plan: "f".repeat(64),
-            after: "\0".repeat(MAX_DERIVED_CURSOR_BYTES),
-        };
-        let encoded = encode_bounded(&cursor, crate::MAX_DERIVED_CATALOG_CURSOR_BYTES).unwrap();
-        assert!(encoded.len() > 16 * 1024);
-        let decoded: Cursor =
-            decode_bounded(&encoded, crate::MAX_DERIVED_CATALOG_CURSOR_BYTES).unwrap();
-        assert_eq!(decoded.after, cursor.after);
-        assert!(matches!(
-            encode_bounded(&cursor, encoded.len() - 1),
-            Err(CatalogError::Capacity)
-        ));
-        let key = DerivedDirectory {
-            key: vec![255; crate::MAX_DERIVED_KEY_BYTES],
-        };
-        key.validate().unwrap();
-        let encoded = encode_bounded(&key, MAX_KEY_RECORD_BYTES).unwrap();
-        assert_eq!(
-            decode_bounded::<DerivedDirectory>(&encoded, MAX_KEY_RECORD_BYTES).unwrap(),
-            key
-        );
-        // Existing operation receipts are deliberately not widened.
-        assert!(matches!(sql::encode(&key), Err(CatalogError::Capacity)));
+pub(crate) fn exact_anchor(
+    snapshot: &AttributeSnapshot,
+    native: u64,
+) -> CatalogResult<AttributeSnapshot> {
+    if native < 2 {
+        return Err(CatalogError::Invalid);
     }
+    if snapshot.entry.native_incarnation != native {
+        return Err(CatalogError::NotFound);
+    }
+    Ok(snapshot.clone())
+}
+
+pub(crate) async fn inode(
+    db: &impl ConnectionTrait,
+    mount: &str,
+    id: OccurrenceId,
+) -> CatalogResult<Option<vfs_entry::Model>> {
+    Ok(
+        vfs_entry::Entity::find_by_id((mount.to_owned(), sql::number(id.0)?))
+            .one(db)
+            .await?,
+    )
+}
+
+pub(crate) fn snapshot(row: &vfs_entry::Model) -> CatalogResult<Entry> {
+    let (kind, file) = match (row.kind, &row.cas_hash, row.size, &row.media_type) {
+        (1, None, None, None) => (EntryKind::Directory, None),
+        (2, Some(hash), Some(size), Some(media_type)) if size >= 0 => (
+            EntryKind::File,
+            Some(ItemFile {
+                hash: hash.clone(),
+                size: size as u64,
+                media_type: media_type.clone(),
+            }),
+        ),
+        _ => return Err(CatalogError::Schema),
+    };
+    if row.child_inode < 3
+        || row.parent_inode < 2
+        || row.file_id < 2
+        || row.native_incarnation < 2
+        || row.revision < 0
+        || row.link_count < 1
+    {
+        return Err(CatalogError::Schema);
+    }
+    Ok(Entry {
+        occurrence_id: OccurrenceId(row.child_inode as u64),
+        file_id: FileId(row.file_id as u64),
+        native_incarnation: row.native_incarnation as u64,
+        parent: OccurrenceId(row.parent_inode as u64),
+        entry_id: Some(row.entry_id.clone()),
+        canonical_item_id: row.canonical_item_id.clone(),
+        name: row.name.clone(),
+        kind,
+        file,
+        link_target: None,
+        revision: row.revision as u64,
+        content_revision: (kind == EntryKind::File).then_some(row.revision as u64),
+        present: true,
+    })
+}
+
+pub(crate) async fn get(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    id: OccurrenceId,
+) -> CatalogResult<Entry> {
+    if let Some(row) = inode(tx, mount, id).await? {
+        header(tx, mount, row.generation_sequence)
+            .await?
+            .readable()?;
+        return snapshot(&row);
+    }
+    if let Some(snapshot) = public_snapshot(tx, mount, id).await? {
+        return Ok(snapshot.entry);
+    }
+    let row = sql::entry(tx, mount, id).await?;
+    if row.reserved {
+        return Err(CatalogError::NotFound);
+    }
+    sql::snapshot(&row)
+}
+
+pub(crate) enum Directory {
+    Current(OccurrenceId),
+    Materialized {
+        generation_id: String,
+        sequence: i64,
+        contents: i64,
+        public_inode: i64,
+    },
+}
+
+pub(crate) async fn directory(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    id: OccurrenceId,
+    lease: Option<&str>,
+) -> CatalogResult<Directory> {
+    let (contents, header) = if let Some(row) = inode(tx, mount, id).await? {
+        if row.kind != 1 {
+            return Err(CatalogError::NotDirectory);
+        }
+        (
+            row.child_inode,
+            header(tx, mount, row.generation_sequence).await?,
+        )
+    } else if let Some(header) = public_header(tx, mount, id).await? {
+        (header.root_inode, header)
+    } else {
+        let row = sql::entry(tx, mount, id).await?;
+        let contents = crate::generation::contents(tx, mount, &row, lease).await?;
+        // An explicit GenerationRootRef names the private root. Frozen trees
+        // and native staging directories continue to use their own contents.
+        if row.kind != "directory" || row.generation_id.as_deref() != Some(&row.canonical_item_id) {
+            return Ok(Directory::Current(contents));
+        }
+        let Some(header) = headers()
+            .filter(derived::Column::MountId.eq(mount))
+            .filter(derived::Column::GenSeq.eq(row.occurrence_id))
+            .into_model::<Header>()
+            .one(tx)
+            .await?
+        else {
+            return Ok(Directory::Current(contents));
+        };
+        (header.root_inode, header)
+    };
+    header.activation(tx, mount, lease).await?;
+    Ok(Directory::Materialized {
+        generation_id: header.generation_id,
+        sequence: header.gen_seq,
+        contents,
+        public_inode: header.public_inode.ok_or(CatalogError::Schema)?,
+    })
+}
+
+pub(crate) fn scoped_children(
+    mount: &str,
+    sequence: i64,
+    parent: i64,
+) -> sea_orm::Select<vfs_entry::Entity> {
+    vfs_entry::Entity::find()
+        .filter(vfs_entry::Column::MountId.eq(mount))
+        .filter(vfs_entry::Column::GenerationSequence.eq(sequence))
+        .filter(vfs_entry::Column::ParentInode.eq(parent))
+}
+
+pub(crate) async fn lookup(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    parent: OccurrenceId,
+    name: &str,
+    sequence: i64,
+    contents: i64,
+    public_inode: i64,
+) -> CatalogResult<Entry> {
+    if name == "." || name == ".." {
+        let mut current = get(tx, mount, parent).await?;
+        if current.parent.0 as i64 == sequence {
+            current.parent = OccurrenceId(public_inode as u64);
+        }
+        return if name == "." {
+            Ok(current)
+        } else {
+            get(tx, mount, current.parent).await
+        };
+    }
+    let name = names::component(name)?;
+    if names::reserved(&name) {
+        return Err(CatalogError::NotFound);
+    }
+    let row = scoped_children(mount, sequence, contents)
+        .filter(vfs_entry::Column::Name.eq(name))
+        .one(tx)
+        .await?
+        .ok_or(CatalogError::NotFound)?;
+    let mut entry = snapshot(&row)?;
+    entry.parent = parent;
+    Ok(entry)
+}
+
+pub(crate) async fn page(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    parent: OccurrenceId,
+    sequence: i64,
+    contents: i64,
+    after: &str,
+    limit: u32,
+) -> CatalogResult<DirectoryPage> {
+    if !(1..=MAX_PAGE).contains(&limit) {
+        return Err(CatalogError::Invalid);
+    }
+    let mut position = -1;
+    if !after.is_empty() {
+        let (saved_mount, saved_generation, saved_parent, saved_position): (
+            String,
+            i64,
+            OccurrenceId,
+            i64,
+        ) = sql::decode(after).map_err(|_| CatalogError::Invalid)?;
+        if saved_mount != mount || saved_position < 0 {
+            return Err(CatalogError::Invalid);
+        }
+        if saved_generation != sequence {
+            return Err(CatalogError::StaleDirectory);
+        }
+        if saved_parent != parent {
+            return Err(CatalogError::Invalid);
+        }
+        position = saved_position;
+    }
+    let mut rows = scoped_children(mount, sequence, contents)
+        .filter(vfs_entry::Column::SortOrder.gt(position))
+        .order_by_asc(vfs_entry::Column::SortOrder)
+        .order_by_asc(vfs_entry::Column::ChildInode)
+        .limit(u64::from(limit) + 1)
+        .all(tx)
+        .await?;
+    let has_more = rows.len() > limit as usize;
+    rows.truncate(limit as usize);
+    let through = match rows.last() {
+        Some(row) => sql::encode(&(mount, sequence, parent, row.sort_order))?,
+        None => after.into(),
+    };
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut entry = snapshot(&row)?;
+        entry.parent = parent;
+        entries.push(entry);
+    }
+    Ok(DirectoryPage {
+        entries,
+        through,
+        has_more,
+    })
+}
+
+fn attributes(
+    row: &vfs_entry::Model,
+    header: &Header,
+    owner: &native_mount::Model,
+    native: u64,
+) -> CatalogResult<AttributeSnapshot> {
+    if native < 2 {
+        return Err(CatalogError::Invalid);
+    }
+    if row.native_incarnation != sql::number(native)? {
+        return Err(CatalogError::NotFound);
+    }
+    header.readable()?;
+    let mut entry = snapshot(row)?;
+    let public_parent = header
+        .public_inode
+        .filter(|_| row.parent_inode == header.root_inode);
+    if let Some(id) = public_parent {
+        entry.parent = OccurrenceId(id as u64);
+    }
+    let parent = FileId(public_parent.unwrap_or(row.parent_file_id) as u64);
+    let attrs = crate::native::initial(owner, &entry, row.mtime_ns);
+    Ok(crate::native::assemble(
+        entry,
+        parent,
+        owner,
+        attrs,
+        row.link_count as u64,
+        row.revision as u64,
+    ))
+}
+
+pub(crate) async fn native_attributes(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    row: &vfs_entry::Model,
+    native: u64,
+) -> CatalogResult<AttributeSnapshot> {
+    let header = header(tx, mount, row.generation_sequence).await?;
+    let owner = crate::native::config(tx, mount).await?;
+    attributes(row, &header, &owner, native)
+}
+
+pub(crate) async fn native_page(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    requested: &[(OccurrenceId, u64)],
+) -> CatalogResult<BTreeMap<OccurrenceId, (vfs_entry::Model, Header)>> {
+    let ids = requested
+        .iter()
+        .filter_map(|(id, _)| i64::try_from(id.0).ok());
+    let rows = vfs_entry::Entity::find()
+        .filter(vfs_entry::Column::MountId.eq(mount))
+        .filter(vfs_entry::Column::ChildInode.is_in(ids))
+        .all(tx)
+        .await?;
+    if rows.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let gens: std::collections::BTreeSet<_> =
+        rows.iter().map(|row| row.generation_sequence).collect();
+    let headers: BTreeMap<_, _> = headers()
+        .filter(derived::Column::MountId.eq(mount))
+        .filter(derived::Column::GenSeq.is_in(gens))
+        .into_model::<Header>()
+        .all(tx)
+        .await?
+        .into_iter()
+        .map(|header| (header.gen_seq, header))
+        .collect();
+    rows.into_iter()
+        .map(|row| {
+            let header = headers
+                .get(&row.generation_sequence)
+                .ok_or(CatalogError::Schema)?
+                .clone();
+            Ok((OccurrenceId(row.child_inode as u64), (row, header)))
+        })
+        .collect()
+}
+
+pub(crate) fn page_attributes(
+    row: &(vfs_entry::Model, Header),
+    owner: &native_mount::Model,
+    native: u64,
+) -> CatalogResult<AttributeSnapshot> {
+    attributes(&row.0, &row.1, owner, native)
 }

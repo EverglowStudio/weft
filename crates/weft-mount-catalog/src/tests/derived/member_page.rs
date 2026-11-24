@@ -1,20 +1,318 @@
 use super::*;
-use sea_orm::Value;
-use std::sync::Mutex;
+use crate::entities::vfs_entry;
+use sea_orm::{DbBackend, QueryOrder, QuerySelect, QueryTrait, Statement};
 
-// One response from the product for the same retained binding. Swapping the
-// response lets a test reorder members or change just one part of a target.
-struct ProductPage(Vec<DerivedEntry>);
+struct Aliases {
+    file: ItemFile,
+    canonical: String,
+    conflicting: bool,
+}
 
-impl DerivedNamespace for ProductPage {
+impl DerivedNamespace for Aliases {
     fn prepare<'a>(
         &'a self,
         plan: &'a DerivedPlan,
-        _: &'a RetainedItemInput,
+        _: &'a DerivedInputVersion,
     ) -> DerivedFuture<'a, DerivedPlan> {
         Box::pin(async move { Ok(plan.clone()) })
     }
+    fn page<'a>(
+        &'a self,
+        binding: &'a DerivedBinding,
+        directory: &'a DerivedDirectory,
+        _: &'a str,
+        _: u32,
+    ) -> DerivedFuture<'a, DerivedPage> {
+        Box::pin(async move {
+            let entries = if directory == &binding.plan.root {
+                ["first", "second"]
+                    .map(|name| DerivedEntry {
+                        name: name.into(),
+                        identity: name.as_bytes().into(),
+                        target: DerivedTarget::Directory(DerivedDirectory {
+                            key: name.as_bytes().into(),
+                        }),
+                    })
+                    .to_vec()
+            } else {
+                let mut file = self.file.clone();
+                if self.conflicting && directory.key == b"second" {
+                    file.size += 1;
+                }
+                let name = if directory.key == b"first" {
+                    "one.bin"
+                } else {
+                    "two.bin"
+                };
+                vec![DerivedEntry {
+                    name: name.into(),
+                    identity: name.as_bytes().into(),
+                    target: DerivedTarget::File {
+                        canonical_item_id: self.canonical.clone(),
+                        file,
+                    },
+                }]
+            };
+            Ok(DerivedPage {
+                entries,
+                through: String::new(),
+                has_more: false,
+            })
+        })
+    }
+}
 
+async fn explain(
+    catalog: &CatalogStore,
+    select: &sea_orm::Select<vfs_entry::Entity>,
+) -> Vec<String> {
+    let sql = select.build(DbBackend::Sqlite);
+    let plan = Statement::from_sql_and_values(
+        DbBackend::Sqlite,
+        format!("EXPLAIN QUERY PLAN {}", sql.sql),
+        sql.values.unwrap().0,
+    );
+    catalog
+        .connection
+        .query_all_raw(plan)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.try_get("", "detail").unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn sealed_aliases_share_exact_bytes_and_identity_with_distinct_parents_and_names() {
+    let mut f = Materialized::open().await;
+    let mount = f.config.mount_id.clone();
+    let request = f.request(&id(), false);
+    f.catalog = f
+        .catalog
+        .clone()
+        .with_derived_namespace(Some(Arc::new(Aliases {
+            file: f.old.clone(),
+            canonical: f.items["old"].clone(),
+            conflicting: false,
+        })));
+    let (g, root) = f.prepare(&request).await;
+    f.install(root.clone()).await;
+    let public = f
+        .catalog
+        .lookup(&mount, request.parent, &request.name)
+        .await
+        .unwrap();
+    let dirs = f
+        .catalog
+        .page(&mount, public.occurrence_id, "", MAX_PAGE)
+        .await
+        .unwrap()
+        .entries;
+    let mut files = Vec::new();
+    let mut shared_metadata = Vec::new();
+    for (dir, name) in dirs.iter().zip(["one.bin", "two.bin"]) {
+        assert_eq!(
+            f.catalog
+                .lookup(&mount, dir.occurrence_id, "..")
+                .await
+                .unwrap()
+                .occurrence_id,
+            public.occurrence_id
+        );
+        let entry = f
+            .catalog
+            .lookup(&mount, dir.occurrence_id, name)
+            .await
+            .unwrap();
+        let attrs = f
+            .catalog
+            .attributes_native(&mount, entry.occurrence_id, entry.native_incarnation)
+            .await
+            .unwrap();
+        assert_eq!(attrs.parent_file_id, dir.file_id);
+        assert_eq!(attrs.attributes.link_count, 2);
+        shared_metadata.push((attrs.attributes, attrs.revision));
+        assert_eq!(entry.file.as_ref(), Some(&f.old));
+        let row = vfs_entry::Entity::find_by_id((mount.clone(), entry.occurrence_id.0 as i64))
+            .one(f.store.connection())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(row.item_key.is_some());
+        files.push(entry);
+    }
+    assert_eq!(shared_metadata[0], shared_metadata[1]);
+    assert_ne!(files[0].occurrence_id, files[1].occurrence_id);
+    assert_eq!(
+        (files[0].file_id, files[0].native_incarnation),
+        (files[1].file_id, files[1].native_incarnation)
+    );
+    assert_eq!(
+        f.catalog
+            .held_derived_inputs(&mount, &[files[1].occurrence_id])
+            .await
+            .unwrap(),
+        [g.binding.generation_id].into()
+    );
+
+    // Exercise the public root as well as a directory and a file. All are
+    // served from the materialization, including bulk Finder attributes.
+    let mut reader = f.catalog.clone();
+    reader.connection.set_metric_callback(|metric| {
+        let statement = &metric.statement.sql;
+        for table in [
+            "weft_mount_attributes",
+            "weft_mount_incarnation",
+            "weft_mount_entry",
+            "weft_item",
+        ] {
+            assert!(
+                !statement.contains(&format!("\"{table}\"")),
+                "materialized read touched {table}"
+            );
+        }
+    });
+    for entry in [&public, &dirs[0], &files[0]] {
+        reader
+            .attributes_native(&mount, entry.occurrence_id, entry.native_incarnation)
+            .await
+            .unwrap();
+    }
+    let keys =
+        [&public, &dirs[0], &files[0]].map(|entry| (entry.occurrence_id, entry.native_incarnation));
+    reader.attributes_native_page(&mount, &keys).await.unwrap();
+    reader
+        .lookup(&mount, public.occurrence_id, &dirs[0].name)
+        .await
+        .unwrap();
+    reader
+        .page(&mount, public.occurrence_id, "", 128)
+        .await
+        .unwrap();
+    drop(reader);
+
+    let sequence = root.root.occurrence_id.0 as i64;
+    let lookup =
+        crate::derived::read::scoped_children(&mount, sequence, dirs[0].occurrence_id.0 as i64)
+            .filter(vfs_entry::Column::Name.eq("one.bin"));
+    let page =
+        crate::derived::read::scoped_children(&mount, sequence, dirs[0].occurrence_id.0 as i64)
+            .filter(vfs_entry::Column::SortOrder.gt(-1))
+            .order_by_asc(vfs_entry::Column::SortOrder)
+            .order_by_asc(vfs_entry::Column::ChildInode)
+            .limit(129);
+    let attr = vfs_entry::Entity::find_by_id((mount.clone(), files[0].occurrence_id.0 as i64));
+    for (label, query, index) in [
+        ("lookup", lookup, "weft_mount_vfs_lookup"),
+        ("readdir", page, "weft_mount_vfs_readdir"),
+        ("getattr", attr, "sqlite_autoindex_weft_mount_vfs_entry_1"),
+    ] {
+        let plan = explain(&f.catalog, &query).await;
+        eprintln!("vfs {label} {plan:?}");
+        // This is a warmed single-table probe in one read transaction. The
+        // normal host and product latencies include their own additional work.
+        let tx = f.catalog.attribute_read_snapshot().await.unwrap();
+        let statement = query.build(DbBackend::Sqlite);
+        let mut micros = Vec::with_capacity(101);
+        for _ in 0..101 {
+            let begin = std::time::Instant::now();
+            let rows = tx.query_all_raw(statement.clone()).await.unwrap();
+            let elapsed = begin.elapsed();
+            assert_eq!(rows.len(), 1);
+            micros.push(elapsed.as_nanos() as f64 / 1000.0);
+        }
+        tx.commit().await.unwrap();
+        micros.remove(0);
+        micros.sort_by(f64::total_cmp);
+        eprintln!(
+            "vfs {label} 100 single-row SQL samples in microseconds p50={:.3} p95={:.3}",
+            micros[49], micros[94]
+        );
+        assert_eq!(plan.len(), 1);
+        assert!(
+            plan[0].starts_with("SEARCH ") && plan[0].contains(index),
+            "{plan:?}"
+        );
+    }
+
+    let before = crate::sql::mount(f.store.connection(), &mount)
+        .await
+        .unwrap();
+    let candidate = f.catalog.begin_derived(&mount, &request).await.unwrap();
+    f.catalog = f
+        .catalog
+        .clone()
+        .with_derived_namespace(Some(Arc::new(Aliases {
+            file: f.old.clone(),
+            canonical: f.items["old"].clone(),
+            conflicting: true,
+        })));
+    assert!(matches!(
+        f.catalog
+            .complete_derived(&mount, &candidate.binding, &request.plan)
+            .await,
+        Err(CatalogError::Conflict)
+    ));
+    f.retire(&candidate.binding.generation_id).await;
+    let after = crate::sql::mount(f.store.connection(), &mount)
+        .await
+        .unwrap();
+    assert_eq!(after.realized_entries, before.realized_entries);
+    assert!(after.next_occurrence_id > before.next_occurrence_id);
+    assert_eq!(
+        f.catalog
+            .lookup(&mount, dirs[0].occurrence_id, "one.bin")
+            .await
+            .unwrap(),
+        files[0]
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn changed_source_head_fails_before_publication_and_discards_partial_candidate() {
+    let f = Materialized::open().await;
+    let request = f.request(&id(), false);
+    let candidate = f
+        .catalog
+        .begin_derived(&f.config.mount_id, &request)
+        .await
+        .unwrap();
+    f.mutate(&[create("change", ItemContentKind::File, Some(f.new.clone()))])
+        .await;
+    let error = f
+        .catalog
+        .complete_derived(&f.config.mount_id, &candidate.binding, &request.plan)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        CatalogError::StaleDirectory | CatalogError::Item(ItemError::StaleVersion)
+    ));
+    f.retire(&candidate.binding.generation_id).await;
+    assert!(
+        f.catalog
+            .derived_generations(&f.config.mount_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    f.close().await;
+}
+
+struct ManyAliases {
+    canonical: String,
+    file: ItemFile,
+    count: u32,
+}
+impl DerivedNamespace for ManyAliases {
+    fn prepare<'a>(
+        &'a self,
+        plan: &'a DerivedPlan,
+        _: &'a DerivedInputVersion,
+    ) -> DerivedFuture<'a, DerivedPlan> {
+        Box::pin(async move { Ok(plan.clone()) })
+    }
     fn page<'a>(
         &'a self,
         _: &'a DerivedBinding,
@@ -23,249 +321,88 @@ impl DerivedNamespace for ProductPage {
         limit: u32,
     ) -> DerivedFuture<'a, DerivedPage> {
         Box::pin(async move {
-            assert!(after.is_empty() && self.0.len() <= limit as usize);
+            let first: u32 = if after.is_empty() {
+                0
+            } else {
+                after.parse().unwrap()
+            };
+            let end = std::cmp::min(first + limit, self.count);
             Ok(DerivedPage {
-                entries: self.0.clone(),
-                through: "end".into(),
-                has_more: false,
+                entries: (first..end)
+                    .map(|n| DerivedEntry {
+                        identity: n.to_le_bytes().into(),
+                        name: format!("alias-{n}"),
+                        target: DerivedTarget::File {
+                            canonical_item_id: self.canonical.clone(),
+                            file: self.file.clone(),
+                        },
+                    })
+                    .collect(),
+                through: end.to_string(),
+                has_more: end < self.count,
             })
         })
     }
-
-    fn lookup<'a>(
-        &'a self,
-        _: &'a DerivedBinding,
-        _: &'a DerivedDirectory,
-        name: &'a str,
-    ) -> DerivedFuture<'a, Option<DerivedEntry>> {
-        Box::pin(async move { Ok(self.0.iter().find(|entry| entry.name == name).cloned()) })
-    }
 }
 
-fn reader(f: &Lazy, entries: &[DerivedEntry]) -> CatalogStore {
-    f.catalog
+#[tokio::test]
+async fn released_files_protect_gc_until_the_last_bounded_prune() {
+    let mut f = Materialized::open().await;
+    let mount = &f.config.mount_id;
+    let request = f.request(&id(), false);
+    f.catalog = f
+        .catalog
         .clone()
-        .with_derived_namespace(Some(Arc::new(ProductPage(entries.to_vec()))))
-}
-
-async fn installed() -> (Lazy, OccurrenceId) {
-    let f = Lazy::open().await;
-    let (_, root) = f.prepare(&f.request(&id(), false)).await;
-    let parent = root.root.occurrence_id;
-    f.install(root).await;
-    (f, parent)
-}
-
-fn directory(identity: u8, name: &str, key: &[u8]) -> DerivedEntry {
-    DerivedEntry {
-        identity: vec![identity],
-        name: name.into(),
-        target: DerivedTarget::Directory(DerivedDirectory { key: key.to_vec() }),
-    }
-}
-
-fn file(identity: u8, name: &str, canonical: &str, file: &ItemFile) -> DerivedEntry {
-    DerivedEntry {
-        identity: vec![identity],
-        name: name.into(),
-        target: DerivedTarget::File {
-            canonical_item_id: canonical.into(),
-            file: file.clone(),
-        },
-    }
-}
-
-async fn assert_hot_page(f: &Lazy, parent: OccurrenceId, product: &[DerivedEntry], want: &[Entry]) {
-    let mut catalog = reader(f, product);
-    // Admission also reads both tables, but for the directory, not its children.
-    // Count only SELECTs that bind this page's member keys (including scalar reads).
-    let keys: [(&str, Vec<Value>); 2] = [
-        (
-            "FROM \"weft_mount_derived_node\"",
-            product
-                .iter()
-                .map(|e| blake3::hash(&e.identity).to_hex().to_string().into())
-                .collect(),
-        ),
-        (
-            "FROM \"weft_mount_entry\"",
-            want.iter()
-                .map(|e| i64::try_from(e.occurrence_id.0).unwrap().into())
-                .collect(),
-        ),
-    ];
-    let names: Vec<Value> = product.iter().map(|e| e.name.clone().into()).collect();
-    let reads = Arc::new(Mutex::new([Vec::new(), Vec::new()]));
-    let observed = reads.clone();
-    catalog.connection.set_metric_callback(move |info| {
-        let sql = &info.statement.sql;
-        if !sql.starts_with("SELECT ") && !sql.starts_with("WITH ") {
-            return;
-        }
-        let Some(values) = &info.statement.values else {
-            return;
-        };
-        for (index, (from, keys)) in keys.iter().enumerate() {
-            if sql.contains(*from) {
-                let bound = keys.iter().filter(|key| values.0.contains(key)).count();
-                if bound > 0 || names.iter().any(|name| values.0.contains(name)) {
-                    observed.lock().unwrap()[index].push(bound);
-                }
-            }
-        }
-    });
-
-    let hot = catalog
-        .page(&f.config.mount_id, parent, "", MAX_PAGE)
+        .with_derived_namespace(Some(Arc::new(ManyAliases {
+            canonical: f.items["old"].clone(),
+            file: f.old.clone(),
+            count: 4097,
+        })));
+    let before = crate::sql::mount(f.store.connection(), mount)
         .await
         .unwrap();
-    assert_eq!(hot.entries, want);
-    assert_eq!(
-        *reads.lock().unwrap(),
-        [vec![want.len()], vec![want.len()]],
-        "one identity load and one occurrence load, each binding every member"
-    );
-}
-
-#[tokio::test]
-async fn derived_member_page_mixes_hits_and_misses_then_batches_hot_entries_in_product_order() {
-    let (f, parent) = installed().await;
-    let mount = &f.config.mount_id;
-    let mut product = [
-        file(7, "zulu.bin", &f.items["old"], &f.old),
-        directory(1, "alpha", b"second-dir"),
-        file(9, "echo.bin", &f.items["new"], &f.new),
-        directory(4, "bravo", b"first-dir"),
-        file(2, "delta.bin", &f.items["old"], &f.old),
-    ];
-    let catalog = reader(&f, &product);
-    let cached_dir = catalog.lookup(mount, parent, "bravo").await.unwrap();
-    let cached_file = catalog.lookup(mount, parent, "zulu.bin").await.unwrap();
-    for name in ["alpha", "echo.bin", "delta.bin"] {
+    let (candidate, _) = f.prepare(&request).await;
+    f.mutate(&[ItemMutation::Delete {
+        item: reference(&f.items["old"]),
+    }])
+    .await;
+    f.catalog
+        .release_derived(mount, &candidate.binding.generation_id)
+        .await
+        .unwrap();
+    let prep = crate::sql::mount(f.store.connection(), mount)
+        .await
+        .unwrap();
+    assert_eq!(prep.realized_entries - before.realized_entries, 4098);
+    for expected_left in [2, 0] {
+        let tx = f.catalog.begin().await.unwrap();
         assert!(
-            catalog
-                .applied_lookup(mount, parent, name)
+            CatalogStore::derived_file_in_use(&tx, &f.old.hash)
                 .await
                 .unwrap()
-                .is_none()
         );
-    }
-
-    let mixed = catalog.page(mount, parent, "", MAX_PAGE).await.unwrap();
-    let mut want = Vec::new();
-    for member in &product {
-        let entry = catalog
-            .applied_lookup(mount, parent, &member.name)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(entry.parent, parent);
-        match &member.target {
-            DerivedTarget::Directory(key) => {
-                let DirectorySource::Derived { directory, .. } = catalog
-                    .directory_source(mount, entry.occurrence_id)
-                    .await
-                    .unwrap()
-                else {
-                    panic!("expected a derived directory: {}", member.name);
-                };
-                assert_eq!(&directory, key);
-            }
-            DerivedTarget::File {
-                canonical_item_id,
-                file,
-            } => {
-                assert_eq!(entry.kind, EntryKind::File);
-                assert_eq!(&entry.canonical_item_id, canonical_item_id);
-                assert_eq!(entry.file.as_ref(), Some(file));
-            }
-        }
-        want.push(entry);
-    }
-    assert_eq!(want[0], cached_file);
-    assert_eq!(want[3], cached_dir);
-    assert_ne!(want[0].occurrence_id, want[4].occurrence_id);
-    assert_eq!(want[0].native_incarnation, want[4].native_incarnation);
-    assert_eq!(mixed.entries, want);
-
-    product.reverse();
-    want.reverse();
-    assert_hot_page(&f, parent, &product, &want).await;
-    f.close().await;
-}
-
-#[tokio::test]
-async fn derived_member_page_rejects_changed_targets_and_names_without_partial_writes() {
-    let (f, parent) = installed().await;
-    let mount = &f.config.mount_id;
-    let old = &f.items["old"];
-    let kept_file = |canonical: &str, content: &ItemFile| file(1, "kept.bin", canonical, content);
-    let kept_dir = |name: &str, key: &[u8]| directory(2, name, key);
-    let original = reader(
-        &f,
-        &[kept_file(old, &f.old), kept_dir("group", b"original")],
-    );
-    let before = original.page(mount, parent, "", MAX_PAGE).await.unwrap();
-    let pending = directory(3, "pending", b"new");
-
-    for (change, changed) in [
-        ("file canonical item", kept_file(&f.items["new"], &f.old)),
-        (
-            "file hash",
-            kept_file(
-                old,
-                &ItemFile {
-                    hash: f.new.hash.clone(),
-                    ..f.old.clone()
-                },
-            ),
-        ),
-        (
-            "file size",
-            kept_file(
-                old,
-                &ItemFile {
-                    size: f.new.size,
-                    ..f.old.clone()
-                },
-            ),
-        ),
-        (
-            "file media type",
-            kept_file(
-                old,
-                &ItemFile {
-                    media_type: "text/plain".into(),
-                    ..f.old.clone()
-                },
-            ),
-        ),
-        ("directory key", kept_dir("group", b"changed")),
-        ("display name", kept_dir("renamed", b"original")),
-        ("directory identity", directory(4, "group", b"original")),
-    ] {
-        let catalog = reader(&f, &[pending.clone(), changed]);
-        let result = catalog.page(mount, parent, "", MAX_PAGE).await;
         assert!(
-            matches!(&result, Err(CatalogError::Conflict)),
-            "{change}: {result:?}"
-        );
-        assert_eq!(
-            catalog
-                .applied_lookup(mount, parent, &pending.name)
+            !CatalogStore::derived_file_in_use(&tx, &f.new.hash)
                 .await
-                .unwrap(),
-            None,
-            "{change} left the preceding member visible"
+                .unwrap()
         );
+        tx.commit().await.unwrap();
+        assert!(f.catalog.prune_derived(mount).await.unwrap());
+        let current = crate::sql::mount(f.store.connection(), mount)
+            .await
+            .unwrap();
+        assert_eq!(
+            current.realized_entries - before.realized_entries,
+            expected_left
+        );
+        assert_eq!(current.next_occurrence_id, prep.next_occurrence_id);
     }
-    assert_eq!(
-        original
-            .page(mount, parent, "", MAX_PAGE)
+    let tx = f.catalog.begin().await.unwrap();
+    assert!(
+        !CatalogStore::derived_file_in_use(&tx, &f.old.hash)
             .await
             .unwrap()
-            .entries,
-        before.entries
     );
+    tx.commit().await.unwrap();
     f.close().await;
 }

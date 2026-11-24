@@ -22,9 +22,9 @@ fn traced(catalog: &CatalogStore) -> (CatalogStore, Arc<Mutex<(usize, usize)>>) 
 }
 
 #[tokio::test]
-async fn published_warm_lookup_reuses_admission_row_with_three_fences() {
+async fn published_lookup_uses_a_read_snapshot_without_a_product_query() {
     for groups in [false, true] {
-        let f = Lazy::open().await;
+        let f = Materialized::open().await;
         let mount = &f.config.mount_id;
         let (_, root) = f.prepare(&f.request(&id(), groups)).await;
         f.install(root.clone()).await;
@@ -56,7 +56,7 @@ async fn published_warm_lookup_reuses_admission_row_with_three_fences() {
             let backing = f.catalog.get(mount, member.occurrence_id).await.unwrap();
             assert_eq!(backing.parent, root.root.occurrence_id);
         }
-        assert_eq!(f.lookups.load(Ordering::SeqCst), 0);
+        let prepared_pages = f.product_pages.load(Ordering::SeqCst);
 
         let (catalog, counts) = traced(&f.catalog);
         let mut actual = Vec::new();
@@ -72,12 +72,12 @@ async fn published_warm_lookup_reuses_admission_row_with_three_fences() {
                     .await
                     .unwrap(),
             );
-            // directory_view 5 + admission 6 + retained/named 2. The admission
-            // previously selected and hydrated its backing row a second time.
-            assert_eq!(std::mem::take(&mut *counts.lock().unwrap()), (13, 3));
+            let (selects, fences) = std::mem::take(&mut *counts.lock().unwrap());
+            assert!(selects <= 5, "{selects}");
+            assert_eq!(fences, 0);
         }
         assert_eq!(actual, expected, "complete entries in requested order");
-        assert_eq!(f.lookups.load(Ordering::SeqCst), 0);
+        assert_eq!(f.product_pages.load(Ordering::SeqCst), prepared_pages);
         drop(catalog);
         f.close().await;
     }
@@ -85,7 +85,7 @@ async fn published_warm_lookup_reuses_admission_row_with_three_fences() {
 
 #[tokio::test]
 async fn ancestors_keep_live_kind_and_cycle_validation_order() {
-    let f = Lazy::open().await;
+    let f = Materialized::open().await;
     let mount = &f.config.mount_id;
     let directory = f
         .catalog
@@ -125,7 +125,7 @@ async fn ancestors_keep_live_kind_and_cycle_validation_order() {
 
 #[tokio::test]
 async fn ancestors_stop_at_max_depth_without_selecting_an_extra_row() {
-    let f = Lazy::open().await;
+    let f = Materialized::open().await;
     let mount = &f.config.mount_id;
     let (catalog, counts) = traced(&f.catalog);
     let tx = catalog.begin().await.unwrap();
