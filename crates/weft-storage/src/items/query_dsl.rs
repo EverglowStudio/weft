@@ -593,7 +593,12 @@ macro_rules! snapshot_reads {
     (@version $request:ident, $($field:ident).+) => { Some(&$request.$($field).+) };
     ($($(#[$attr:meta])* $name:ident => $at:ident($ty:ty) -> $reply:ty : $handler:ident $(, $($field:ident).+)? $(=> $normalize:ident $(($checked:ident))?)? ;)+) => {$(
         query_dsl::current_item_reads! { $(#[$attr])* $name => $at($ty) -> $reply; }
-        pub async fn $at(&self,key:&ItemSpaceKey,point:&ItemReadPoint,request:&$ty) -> ItemResult<$reply> {
+        pub async fn $at(
+            &self,
+            key: &ItemSpaceKey,
+            point: &ItemReadPoint,
+            request: &$ty,
+        ) -> ItemResult<$reply> {
             let request = query_dsl::snapshot_reads!(@request request $(, $normalize $(($checked))?)?);
             let expected = query_dsl::snapshot_reads!(@version request $(, $($field).+)?);
             self.read_item_query(key, point, expected, async |read| request.$handler(read).await).await

@@ -52,12 +52,11 @@ fn assert_property_driver(plan: &[String], expected: bool) {
     );
 }
 
-fn assert_reversed(plan: &[String], direction: ItemRelationDirection) {
-    assert_property_driver(plan, true);
-    assert_reverse_walk(plan, direction);
-}
-
-fn assert_reverse_walk(plan: &[String], direction: ItemRelationDirection) {
+fn assert_reverse_walk(
+    plan: &[String],
+    direction: ItemRelationDirection,
+    order: &[ItemQueryOrder],
+) {
     assert!(
         plan.iter()
             .any(|line| line.contains("CORRELATED SCALAR SUBQUERY")),
@@ -81,7 +80,14 @@ fn assert_reverse_walk(plan: &[String], direction: ItemRelationDirection) {
     let edge = assert_sqlite_adjacency(step, reverse, "reverse reachability");
     let target = sqlite_plan_position(step, "SEARCH", "rn", "reverse reachability");
     assert!(frontier < edge && edge < target, "{plan:#?}");
-    assert!(step[target].contains("rowid=?"), "{plan:#?}");
+    let lookup = if matches!(order, [ItemQueryOrder::Shuffle { .. }]) {
+        // A singleton range on the recursive endpoint keeps rank candidates
+        // in the covering index. Only the selected page needs full Item rows.
+        "USING COVERING INDEX weft_item_shuffle_owner (space_id=? AND alive=? AND local_id>? AND local_id<?)"
+    } else {
+        "USING INTEGER PRIMARY KEY (rowid=?)"
+    };
+    assert!(step[target].contains(lookup), "{plan:#?}");
 }
 
 async fn seed(
@@ -446,7 +452,8 @@ pub(super) async fn reachability_contract(store: &Store, sqlite_plans: bool) {
             for after in ["", first.through.as_str()] {
                 let plan = store.item_query_explain(&key, &q, after, 1).await.unwrap();
                 if sqlite_plans {
-                    assert_reversed(&plan, direction);
+                    assert_property_driver(&plan, true);
+                    assert_reverse_walk(&plan, direction, &q.order);
                 }
             }
             if matches!(
@@ -499,7 +506,7 @@ pub(super) async fn reachability_contract(store: &Store, sqlite_plans: bool) {
                                     || line.contains("small_descendants")),
                             "{plan:#?}"
                         );
-                        assert_reverse_walk(&plan, direction);
+                        assert_reverse_walk(&plan, direction, &q.order);
                     }
                 }
             }
@@ -812,7 +819,7 @@ async fn sqlite_bounded_relation_keeps_wide_forward_and_cursor_identity() {
         for after in ["", after.as_str()] {
             let plan = store.item_query_explain(&key, &q, after, 1).await.unwrap();
             assert_sqlite_reverse_candidate(&plan, Incoming, true, "bounded required relation");
-            assert_reverse_walk(&plan, Outgoing);
+            assert_reverse_walk(&plan, Outgoing, &q.order);
         }
     }
     // Admission includes all same-edge paths before even the cheap raw-edge
