@@ -22,14 +22,10 @@ impl ItemFirstRelatedRequest {
     }
 }
 
-fn select(
-    input: &QuerySource,
-    key: &ItemSpaceKey,
-    plan: &plan::Plan,
-    steps: &[DateRelationStep],
-) -> ItemResult<SelectStatement> {
-    let graph = Graph::new(input, key, true);
-    let query = batch(graph, input, key, plan, steps)?;
+fn select(plan: &plan::Plan, steps: &[DateRelationStep]) -> ItemResult<SelectStatement> {
+    let (input, key) = (&plan.input, &plan.key);
+    let graph = plan.graph(true);
+    let query = batch(plan, steps)?;
     if !input.uses_history() || graph_queries::require_bindings(input.backend(), &query).is_ok() {
         return Ok(query);
     }
@@ -67,13 +63,9 @@ fn select(
 
 /// Both read points expand the bounded unit frontier and hydrate its winners.
 /// Historical UNION arms receive the same native edge restriction as live.
-fn batch(
-    graph: Graph<'_>,
-    input: &QuerySource,
-    key: &ItemSpaceKey,
-    plan: &plan::Plan,
-    steps: &[DateRelationStep],
-) -> ItemResult<SelectStatement> {
+fn batch(plan: &plan::Plan, steps: &[DateRelationStep]) -> ItemResult<SelectStatement> {
+    let (input, key) = (&plan.input, &plan.key);
+    let graph = plan.graph(true);
     let mut with = plan.with.clone();
     let mut previous = "selection_units".to_owned();
     let mut previous_key = "unit_key";
@@ -157,70 +149,55 @@ fn batch(
 }
 
 impl Store {
-    query_dsl::current_item_reads! {
-    /// Stable first target UUID, then terminal edge UUID, independently per unit.
-    /// Missing/dead requested units fail the batch; no related witness is None.
-    item_first_related => item_first_related_at(ItemFirstRelatedRequest) -> ItemFirstRelatedPage;
+    query_dsl::snapshot_reads! {
+        /// Choose the first (target UUID, terminal edge UUID) for each requested unit.
+        item_first_related => item_first_related_at(ItemFirstRelatedRequest) -> ItemFirstRelatedPage: read, expected;
     }
-
-    pub async fn item_first_related_at(
-        &self,
-        key: &ItemSpaceKey,
-        point: &ItemReadPoint,
-        request: &ItemFirstRelatedRequest,
-    ) -> ItemResult<ItemFirstRelatedPage> {
-        request.validate()?;
+}
+impl ItemFirstRelatedRequest {
+    async fn read(&self, read: Snapshot<'_>) -> ItemResult<ItemFirstRelatedPage> {
         let scope = ItemSelectionScope {
             selection: ItemSelection::Query {
-                query: ItemQuery {
-                    scope: ItemQueryScope::All,
-                    predicate: ItemPredicate::Ids {
-                        ids: request.unit_ids.clone(),
-                    },
-                    order: vec![],
-                },
+                query: ItemQuery::matching(ItemPredicate::Ids {
+                    ids: self.unit_ids.clone(),
+                }),
             },
             groups: vec![],
             unit_predicate: ItemPredicate::default(),
             generation: "first-related".into(),
         };
-        let steps = validate::steps(&request.steps)?;
-        self.read_item_query(key, point, Some(&request.expected), async |tx, input| {
-            let version = input.version().clone();
-            let mut plan = plan::Plan::new(input, key, &scope)?;
-            plan.add_steps(&steps)?;
-            plan.admit(tx).await?;
-            let select = select(input, key, &plan, &steps)?;
-            graph_queries::require_bindings(tx.get_database_backend(), &select)?;
-            let rows = db!(tx.query_all(&select))?;
-            let mut by_unit = BTreeMap::new();
-            for row in rows {
-                let edge_id = row
-                    .try_get::<Option<Vec<u8>>>("", "related_edge_id")?
-                    .map(|bytes| physical_keys::uuid_string(&bytes))
-                    .transpose()?;
-                let target = if edge_id.is_some() {
-                    Some(queries::summary(&row)?)
-                } else {
-                    None
-                };
-                let unit_id = physical_keys::uuid_result(&row, "", "unit_id")?;
-                by_unit.insert(
-                    unit_id.clone(),
-                    ItemFirstRelated {
-                        unit_id,
-                        target,
-                        edge_id,
-                    },
-                );
-            }
-            let entries = request
-                .unit_ids
-                .iter()
-                .map(|id| by_unit.get(id).cloned().ok_or(ItemError::NotFound))
-                .collect::<ItemResult<Vec<_>>>()?;
-            bounded(ItemFirstRelatedPage { entries, version })
-        })
-        .await
+        let steps = validate::steps(&self.steps)?;
+        let mut plan = plan::Plan::new(read.input, read.key, &scope)?;
+        plan.add_steps(&steps)?;
+        plan.admit(read.tx).await?;
+        let rows = read.all(&select(&plan, &steps)?).await?;
+        let version = read.input.version().clone();
+        let mut by_unit = BTreeMap::new();
+        for row in rows {
+            let edge_id = row
+                .try_get::<Option<Vec<u8>>>("", "related_edge_id")?
+                .map(|bytes| physical_keys::uuid_string(&bytes))
+                .transpose()?;
+            let target = if edge_id.is_some() {
+                Some(queries::summary(&row)?)
+            } else {
+                None
+            };
+            let unit_id = physical_keys::uuid_result(&row, "", "unit_id")?;
+            by_unit.insert(
+                unit_id.clone(),
+                ItemFirstRelated {
+                    unit_id,
+                    target,
+                    edge_id,
+                },
+            );
+        }
+        let entries = self
+            .unit_ids
+            .iter()
+            .map(|id| by_unit.get(id).cloned().ok_or(ItemError::NotFound))
+            .collect::<ItemResult<Vec<_>>>()?;
+        bounded(ItemFirstRelatedPage { entries, version })
     }
 }

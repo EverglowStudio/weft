@@ -190,7 +190,7 @@ async fn explain_first_related(
     let mut plan = plan::Plan::new(&input, key, &scope).unwrap();
     plan.add_steps(&steps).unwrap();
     plan.admit(&tx).await.unwrap();
-    let query = select(&input, key, &plan, &steps).unwrap();
+    let query = select(&plan, &steps).unwrap();
     let (sql, values) = ExplainStatement::new()
         .statement(query)
         .query_plan()

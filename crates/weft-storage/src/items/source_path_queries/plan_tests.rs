@@ -52,17 +52,7 @@ fn statement(request: &ItemSourceChildrenRequest, backend: DbBackend) -> SelectS
     let request = request.normalized().unwrap();
     let plan = selection::plan(&input, &key, &request).unwrap();
     let cursor = cursor::Cursor::new("", "plan-test".into(), request.expected.clone()).unwrap();
-    sql::select(
-        &input,
-        &key,
-        &plan,
-        &request,
-        &cursor,
-        Some(1),
-        backend,
-        &[b"absent".to_vec()],
-    )
-    .unwrap()
+    sql::select(&plan, &request, &cursor, Some(1), &[b"absent".to_vec()]).unwrap()
 }
 
 fn sql(request: &ItemSourceChildrenRequest, backend: DbBackend) -> String {

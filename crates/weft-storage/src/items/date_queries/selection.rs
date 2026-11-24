@@ -112,12 +112,7 @@ fn path_predicate(steps: &[DateRelationStep]) -> ItemResult<ItemPredicate> {
                 predicates: vec![step.target_predicate.clone(), tail],
             }
         };
-        tail = ItemPredicate::Exists {
-            relation: step.relation.clone(),
-            direction: step.direction,
-            edge_predicate: step.edge_predicate.clone(),
-            target_predicate: Box::new(target),
-        };
+        tail = step.exists(target);
     }
     Ok(tail)
 }
@@ -146,43 +141,38 @@ fn admit_field(
     Ok(())
 }
 
-pub(super) struct DatePath<'a> {
+/// One field/family fact. Both forward owner probes and reverse Time seeks use
+/// this dictionary expression and the same fallback priority.
+pub(super) struct DatePath {
     pub priority: i32,
     pub family: i32,
-    pub path: &'a [String],
+    pub id: Expr,
 }
-
 pub(super) struct SourcePaths<'a> {
     pub source: &'a DateSourceSelector,
     pub first_field: usize,
-    pub paths: Vec<DatePath<'a>>,
+    pub paths: Vec<DatePath>,
 }
-
-/// A normalized selector has one owner relation for all of its fields. Each
-/// field keeps its original priority, including when selectors interleave.
-pub(super) fn source_paths(fields: &[DateField]) -> Vec<SourcePaths<'_>> {
-    let mut result: Vec<SourcePaths<'_>> = Vec::new();
+pub(super) fn source_paths(fields: &[DateField], space: Expr) -> ItemResult<Vec<SourcePaths<'_>>> {
+    let mut groups = Vec::<SourcePaths>::new();
     for (ordinal, field) in fields.iter().enumerate() {
-        let index = result
-            .iter()
-            .position(|entry| entry.source == &field.source)
-            .unwrap_or_else(|| {
-                result.push(SourcePaths {
-                    source: &field.source,
-                    first_field: ordinal,
-                    paths: vec![],
-                });
-                result.len() - 1
-            });
-        result[index]
-            .paths
-            .extend(field.paths().map(|(family, path)| DatePath {
+        let group = match groups.iter().position(|g| g.source == &field.source) {
+            Some(index) => &mut groups[index],
+            None => groups.push_mut(SourcePaths {
+                source: &field.source,
+                first_field: ordinal,
+                paths: Vec::new(),
+            }),
+        };
+        for (family, path) in field.paths() {
+            group.paths.push(DatePath {
                 priority: 2 * ordinal as i32 + family,
                 family,
-                path,
-            }));
+                id: physical_keys::path_expr(space.clone(), path)?,
+            });
+        }
     }
-    result
+    Ok(groups)
 }
 
 fn one_unit_field(fields: &[DateField]) -> Option<&DateField> {
@@ -237,11 +227,7 @@ impl Selection {
         groups: Vec<ItemGroupConstraint>,
     ) -> ItemResult<Self> {
         let query = DateQuery {
-            query: ItemQuery {
-                scope: ItemQueryScope::All,
-                predicate: ItemPredicate::default(),
-                order: vec![],
-            },
+            query: ItemQuery::matching(ItemPredicate::default()),
             unit: DateUnitSelector::Identity,
             fields: request.fields.clone(),
             reduce: request.reduce,
@@ -592,14 +578,8 @@ impl Selection {
     /// empty one. Walk each distinct selector just once for all of its paths.
     pub(super) fn no_raw_dates(&self, unit_key: Expr) -> ItemResult<Expr> {
         let mut absent = Cond::all();
-        for source in source_paths(&self.value.fields) {
-            let paths = source
-                .paths
-                .iter()
-                .map(|entry| {
-                    physical_keys::path_expr(self.input.dictionary_space(&self.key), entry.path)
-                })
-                .collect::<ItemResult<Vec<_>>>()?;
+        let space = self.input.dictionary_space(&self.key);
+        for source in source_paths(&self.value.fields, space.clone())? {
             let mut any = Query::select();
             any.expr(Expr::Constant(1.into()));
             let (kind, owner) = if matches!(source.source, DateSourceSelector::Unit) {
@@ -617,12 +597,14 @@ impl Selection {
                 any.cross_join(self.input.table_as(QueryTable::Time, "unknown_time"));
                 owner
             };
-            any.and_where(
-                col("unknown_time", "space_id").eq(self.input.dictionary_space(&self.key)),
-            )
-            .and_where(col("unknown_time", "owner_kind").eq(Expr::Constant(kind.as_i64().into())))
-            .and_where(col("unknown_time", "owner_key").eq(owner))
-            .and_where(col("unknown_time", "path_id").is_in(paths));
+            any.and_where(col("unknown_time", "space_id").eq(space.clone()))
+                .and_where(
+                    col("unknown_time", "owner_kind").eq(Expr::Constant(kind.as_i64().into())),
+                )
+                .and_where(col("unknown_time", "owner_key").eq(owner))
+                .and_where(
+                    col("unknown_time", "path_id").is_in(source.paths.into_iter().map(|p| p.id)),
+                );
             absent = absent.add(Expr::exists(any).not());
         }
         Ok(absent.into())
@@ -884,7 +866,7 @@ impl Relations<'_> {
                 Expr::val(n)
             }
         };
-        for source in source_paths(fields) {
+        for source in source_paths(fields, space.clone())? {
             let name = format!("{prefix}_owners_{}", source.first_field);
             let mut owners = self.owners(units, source.source)?;
             if !single_unit_path {
@@ -903,10 +885,7 @@ impl Relations<'_> {
                     .add(col("dt", "space_id").eq(space.clone()))
                     .add(col("dt", "owner_kind").eq(col("do", "owner_kind")))
                     .add(col("dt", "owner_key").eq(col("do", "owner_key")))
-                    .add(
-                        col("dt", "path_id")
-                            .eq(physical_keys::path_expr(space.clone(), fact.path)?),
-                    );
+                    .add(col("dt", "path_id").eq(fact.id));
                 // Drive the existing owner/path primary key from each field's owners.
                 // Time ahead of owners can scan the space once per field/family.
                 dates

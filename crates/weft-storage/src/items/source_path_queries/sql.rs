@@ -149,20 +149,10 @@ fn hydration(input: &QuerySource, key: &ItemSpaceKey, with: &mut WithClause) {
     let mut edges = Query::select();
     edges
         .columns(
-            [
-                "space_id",
-                "edge_id",
-                "parent_id",
-                "child_id",
-                "child_key",
-                "relation_id",
-                "types",
-                "name",
-                "position",
-                "properties",
-                "alive",
-            ]
-            .map(|column| ("hydration_edge", column)),
+            query_dsl::EDGE_SUMMARY
+                .into_iter()
+                .chain(["relation_id", "child_key"])
+                .map(|name| ("hydration_edge", name)),
         )
         .cond_where(Graph::new(input, key, true).live("hydration_edge"))
         .and_where(col("hydration_edge", "edge_id").in_subquery(edge_ids));
@@ -173,17 +163,13 @@ fn hydration(input: &QuerySource, key: &ItemSpaceKey, with: &mut WithClause) {
 
     let mut item_keys = Query::select();
     item_keys
-        .expr_as(
-            physical_keys::item_key(input.space(key), col("source_child_page", "namespace_id")),
-            "local_id",
-        )
+        .expr_as(Expr::col("namespace_key"), "local_id")
         .from("source_child_page")
         .and_where(Expr::col("child_kind").eq(0_i32))
         .union(UnionType::Distinct, field("source_page_edges", "child_key"));
     let mut items = Query::select();
     plan::summaries(&mut items, "hydration_item");
     items
-        .column(("hydration_item", "space_id"))
         .column(("hydration_item", "local_id"))
         .from_subquery(item_keys, "page_keys");
     Graph::new(input, key, true).item(
@@ -196,20 +182,15 @@ fn hydration(input: &QuerySource, key: &ItemSpaceKey, with: &mut WithClause) {
 }
 
 pub(super) fn select(
-    input: &QuerySource,
-    key: &ItemSpaceKey,
     plan: &plan::Plan,
     request: &ItemSourceChildrenRequest,
     cursor: &cursor::Cursor,
     namespace_relation: Option<i64>,
-    backend: DbBackend,
     components: &[Vec<u8>],
 ) -> ItemResult<SelectStatement> {
-    let witnesses = witnesses::Witnesses {
-        input,
-        key,
-        request,
-    };
+    let (input, key) = (&plan.input, &plan.key);
+    let backend = input.backend();
+    let witnesses = witnesses::Witnesses { plan, request };
     // No global eligible/selection_units relation may precede the indexed
     // Source candidate. The plan still supplies normalization and admission.
     let mut with = WithClause::new();
@@ -227,7 +208,7 @@ pub(super) fn select(
         .materialize("source_child_candidates", candidates(backend)?)
         // Each consumer supplies one candidate UUID. Never materialize this
         // reusable qualification as a scan of every Item in the space.
-        .inline("source_qualified", witnesses.qualified_sources(plan)?);
+        .inline("source_qualified", witnesses.qualified_sources()?);
         let mut children = if matches!(
             request.identity,
             Some(Identity::File { .. } | Identity::Files { .. })
@@ -247,25 +228,32 @@ pub(super) fn select(
         }
         with.define("source_children", children);
     } else {
+        let mut namespaces = rows("source_child_candidates", "c");
+        namespaces
+            .columns(
+                ["namespace_id", "namespace_key", "child_kind", "component"]
+                    .map(|name| ("c", name)),
+            )
+            .expr_as(col("c", "witness_source"), "anchor_source")
+            .and_where(col("c", "witness_source").is_not_null());
+        empty_file_keys(&mut namespaces);
         with.define(
             "source_namespace_ids",
             witnesses.namespace_ids(namespace_relation)?,
         )
-        .materialize("source_child_candidates", witnesses.namespaces(plan)?)
-        .define(
-            "source_children",
-            rows("source_child_candidates", "c")
-                .columns(["namespace_id", "child_kind", "component"].map(|name| ("c", name)))
-                .expr_as(col("c", "witness_source"), "anchor_source")
-                .expr_as(Expr::val(Vec::<u8>::new()), "source_id")
-                .expr_as(Expr::val(Vec::<u8>::new()), "path_id")
-                .expr_as(Expr::val(Vec::<u8>::new()), "edge_id")
-                .and_where(col("c", "witness_source").is_not_null())
-                .to_owned(),
-        );
+        .materialize("source_child_candidates", witnesses.namespaces()?)
+        .define("source_children", namespaces);
     }
+    // Namespace candidates already resolved their local key. A file's final
+    // key comes from its bounded Edge hydration. Directories have neither.
+    let namespace_key = if request.position.is_none() {
+        col("c", "namespace_key")
+    } else {
+        Expr::Constant(Option::<i64>::None.into()).cast_as("bigint")
+    };
     let mut page = Query::select();
     page.from_as("source_children", "c")
+        .expr_as(namespace_key, "namespace_key")
         .columns(KEYS.map(|column| ("c", column)))
         .column(("c", "anchor_source"))
         .cond_where(exact(request)?)
@@ -287,26 +275,15 @@ pub(super) fn select(
             JoinType::LeftJoin,
             "source_page_edges",
             "page_edge",
-            Cond::all()
-                .add(col("c", "child_kind").eq(2_i32))
-                .add(input.scope(key, "page_edge"))
-                .add(col("page_edge", "edge_id").eq(col("c", "edge_id")))
-                .add(col("page_edge", "alive").eq(true)),
+            col("page_edge", "edge_id").eq(col("c", "edge_id")),
         );
-    let summary_key: Expr = Expr::case(
-        col("c", "child_kind").eq(0_i32),
-        physical_keys::item_key(input.space(key), col("c", "namespace_id")),
-    )
-    .finally(col("page_edge", "child_key"))
-    .into();
+    let key: Expr =
+        Func::coalesce([col("c", "namespace_key"), col("page_edge", "child_key")]).into();
     result.join_as(
         JoinType::LeftJoin,
         "source_page_items",
         "page_item",
-        Cond::all()
-            .add(input.scope(key, "page_item"))
-            .add(col("page_item", "local_id").eq(summary_key))
-            .add(col("page_item", "alive").eq(true)),
+        col("page_item", "local_id").eq(key),
     );
     plan::summaries(&mut result, "page_item");
     query_dsl::edge_summary(&mut result, "page_edge");

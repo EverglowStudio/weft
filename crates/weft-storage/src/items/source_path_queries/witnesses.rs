@@ -2,18 +2,14 @@
 use super::*;
 
 pub(super) struct Witnesses<'a> {
-    pub input: &'a QuerySource,
-    pub key: &'a ItemSpaceKey,
+    pub plan: &'a plan::Plan,
     pub request: &'a ItemSourceChildrenRequest,
 }
 
 impl Witnesses<'_> {
     pub(super) fn graph(&self) -> query_dsl::Graph<'_> {
-        query_dsl::Graph::new(
-            self.input,
-            self.key,
-            self.input.backend() == DbBackend::Sqlite,
-        )
+        self.plan
+            .graph(self.plan.input.backend() == DbBackend::Sqlite)
     }
     fn source(&self) -> String {
         format!("source_path_t{}", self.request.source_steps.len() - 1)
@@ -30,9 +26,9 @@ impl Witnesses<'_> {
     /// selection qualification. This never replaces the bound File predicate.
     fn file_hash_sources(&self, file_predicate: &ItemPredicate) -> ItemResult<SelectStatement> {
         let mut files = graph_queries::eligible_item_select(
-            self.input,
-            self.key,
-            &validate::predicate_query(file_predicate),
+            &self.plan.input,
+            &self.plan.key,
+            &ItemQuery::matching(file_predicate.clone()),
         )?;
         files.clear_selects().expr(col("i", "local_id"));
         let mut owners = Query::select();
@@ -71,10 +67,9 @@ impl Witnesses<'_> {
         namespace: Expr,
         components: &[Vec<u8>],
     ) -> ItemResult<SelectStatement> {
-        let input = self.input;
-        let key = self.key;
+        let (input, key) = (&self.plan.input, &self.plan.key);
         let request = self.request;
-        let backend = self.input.backend();
+        let backend = self.plan.input.backend();
 
         let source = self.source();
         let graph = self.graph();
@@ -111,7 +106,7 @@ impl Witnesses<'_> {
             let mut eligible = graph_queries::eligible_item_select(
                 input,
                 key,
-                &validate::predicate_query(source_predicate),
+                &ItemQuery::matching(source_predicate.clone()),
             )?;
             if graph_queries::predicates::has_file_hash(file_predicate) {
                 eligible.and_where(
@@ -243,13 +238,13 @@ impl Witnesses<'_> {
 
     /// This relation is always inlined behind a known candidate Source UUID.
     /// Reusing its definition keeps date/group predicates and their bindings once.
-    pub(super) fn qualified_sources(&self, plan: &plan::Plan) -> ItemResult<SelectStatement> {
+    pub(super) fn qualified_sources(&self) -> ItemResult<SelectStatement> {
         let source = self.source();
         Ok(self
             .graph()
             .rows(QueryTable::Item, &source)
             .columns(["item_id", "local_id"].map(|name| (Alias::new(&source), name)))
-            .and_where(self.qualifies(plan, &source)?)
+            .and_where(self.qualifies(&source)?)
             .take())
     }
 
@@ -273,7 +268,7 @@ impl Witnesses<'_> {
             .from_as("source_child_candidates", "c")
             .and_where(col("c", "child_kind").eq(2_i32));
         let known = col("source_qualified", "item_id").eq(col("c", "witness_source"));
-        if self.input.backend() == DbBackend::Sqlite {
+        if self.plan.input.backend() == DbBackend::Sqlite {
             query.cross_join("source_qualified").and_where(known);
         } else {
             query.join(JoinType::InnerJoin, "source_qualified", known);
@@ -289,11 +284,11 @@ impl Witnesses<'_> {
         Ok(query)
     }
 
-    fn namespace_sources(&self, plan: &plan::Plan, namespace: Expr) -> ItemResult<SelectStatement> {
+    fn namespace_sources(&self, namespace: Expr) -> ItemResult<SelectStatement> {
         let mut query = self.sources(namespace, &[])?;
         let source = self.source();
         query
-            .and_where(self.qualifies(plan, &source)?)
+            .and_where(self.qualifies(&source)?)
             .and_where(self.has_file(col(&source, "item_id"))?);
         Ok(query)
     }
@@ -329,8 +324,7 @@ impl Witnesses<'_> {
     }
 
     pub(super) fn namespace_ids(&self, relation: Option<i64>) -> ItemResult<SelectStatement> {
-        let input = self.input;
-        let key = self.key;
+        let (input, key) = (&self.plan.input, &self.plan.key);
         // Deduplicate only the matching relation. Keeping DISTINCT outside this
         // materialized range prevents SQLite from walking the reverse index in child
         // order over every unrelated relation to avoid a temporary DISTINCT B-tree.
@@ -360,8 +354,8 @@ impl Witnesses<'_> {
             .to_owned())
     }
 
-    pub(super) fn namespaces(&self, plan: &plan::Plan) -> ItemResult<SelectStatement> {
-        let mut anchor = self.namespace_sources(plan, col("namespace_item", "local_id"))?;
+    pub(super) fn namespaces(&self) -> ItemResult<SelectStatement> {
+        let mut anchor = self.namespace_sources(col("namespace_item", "local_id"))?;
         // Only Source UUID is reduced. Paths/Files establish existence and cannot
         // multiply namespace rows or feed a global witness ROW_NUMBER partition.
         anchor
@@ -378,10 +372,11 @@ impl Witnesses<'_> {
             col("n", "namespace_key"),
         );
         query
+            .column(("n", "namespace_key"))
             .expr_as(col("namespace_item", "item_id"), "namespace_id")
             .expr_as(Expr::val(0_i32), "child_kind")
             .expr_as(
-                bytes::text(col("namespace_item", "title"), self.input.backend())?,
+                bytes::text(col("namespace_item", "title"), self.plan.input.backend())?,
                 "component",
             )
             .expr_as(Expr::from(anchor), "witness_source");

@@ -532,22 +532,35 @@ fn combined_matching(
     Ok(select)
 }
 
+pub(super) const MAX_BINDINGS: usize = 900;
+
 /// Check the final composed SQL, including enclosing group/order/page clauses.
 pub(super) fn require_bindings(backend: DbBackend, select: &SelectStatement) -> ItemResult<()> {
     // Count the actual backend parameters after every recursive/filter/order/
     // resume expression is present, including repeated expression parameters.
-    let (_, values) = match backend {
-        DbBackend::Sqlite => select.build(SqliteQueryBuilder),
-        DbBackend::Postgres => select.build(PostgresQueryBuilder),
-        _ => return Err(ItemError::Schema),
-    };
-    if values.0.len() > normalize::MAX_BINDINGS {
+    if binding_count(backend, select)? > MAX_BINDINGS {
         return Err(ItemError::InvalidPage);
     }
     Ok(())
 }
 
+pub(super) fn binding_count(backend: DbBackend, select: &SelectStatement) -> ItemResult<usize> {
+    let (_, values) = match backend {
+        DbBackend::Sqlite => select.build(SqliteQueryBuilder),
+        DbBackend::Postgres => select.build(PostgresQueryBuilder),
+        _ => return Err(ItemError::Schema),
+    };
+    Ok(values.0.len())
+}
+
 impl ItemQuery {
+    pub(super) fn matching(predicate: ItemPredicate) -> Self {
+        Self {
+            scope: ItemQueryScope::All,
+            predicate,
+            order: Vec::new(),
+        }
+    }
     /// Validate raw budgets and return canonical matching/order serialization.
     /// Storage still admits indexed paths in the same transaction as execution.
     pub fn normalized(&self) -> ItemResult<Self> {

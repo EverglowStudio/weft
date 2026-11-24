@@ -59,7 +59,9 @@ impl witnesses::Witnesses<'_> {
         Ok(q)
     }
 
-    fn unit_condition(&self, plan: &plan::Plan) -> ItemResult<Cond> {
+    fn unit_condition(&self) -> ItemResult<Cond> {
+        let plan = self.plan;
+        let (input, key) = (&plan.input, &plan.key);
         let graph = self.graph();
         let unit = "path_unit";
         let origin = "source_unit_origin";
@@ -85,15 +87,15 @@ impl witnesses::Witnesses<'_> {
                 let reference = "source_unit_ref";
                 let mut q = Query::select();
                 q.expr(Expr::val(1_i32))
-                    .from(self.input.table_as(QueryTable::Reference, reference))
-                    .cond_where(self.input.scope(self.key, reference))
+                    .from(input.table_as(QueryTable::Reference, reference))
+                    .cond_where(input.scope(key, reference))
                     .and_where(col(reference, "owner_kind").eq(Expr::Constant(
                         physical_keys::OwnerKind::Item.as_i64().into(),
                     )))
-                    .and_where(col(reference, "property_id").eq(physical_keys::name_expr(
-                        self.input.space(self.key),
-                        &path[0],
-                    )))
+                    .and_where(
+                        col(reference, "property_id")
+                            .eq(physical_keys::name_expr(input.space(key), &path[0])),
+                    )
                     .and_where(col(reference, "target_id").eq(col(unit, "item_id")));
                 graph.item(&mut q, origin, "local_id", col(reference, "owner_key"));
                 q.cond_where(graph.matches(origin, query)?);
@@ -105,11 +107,12 @@ impl witnesses::Witnesses<'_> {
         Ok(condition.add(graph.predicate(unit, &plan.scope.unit_predicate)?))
     }
 
-    pub(super) fn qualifies(&self, plan: &plan::Plan, source: &str) -> ItemResult<Expr> {
+    pub(super) fn qualifies(&self, source: &str) -> ItemResult<Expr> {
+        let plan = self.plan;
         let steps = &self.request.source_steps;
         let mut q = self.origins(steps, source, "path_unit", "source_path")?;
-        q.cond_where(self.unit_condition(plan)?);
-        constrain(self.input, self.key, &mut q, &plan.scope.groups, steps)?;
+        q.cond_where(self.unit_condition()?);
+        constrain(&plan.input, &plan.key, &mut q, &plan.scope.groups, steps)?;
         if let Some(date) = &plan.date {
             let selected = date_queries::GroupCorrelation {
                 selector: ItemGroupSelector::Target {

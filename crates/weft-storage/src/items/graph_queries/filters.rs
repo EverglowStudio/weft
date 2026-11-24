@@ -910,7 +910,7 @@ mod tests {
             // Native integer bounds and literal CASE booleans keep both
             // dialects within the same fixed parameter budget.
             assert_eq!(bindings.0.len(), 68);
-            assert!(bindings.0.len() <= normalize::MAX_BINDINGS);
+            assert!(bindings.0.len() <= MAX_BINDINGS);
         }
     }
 

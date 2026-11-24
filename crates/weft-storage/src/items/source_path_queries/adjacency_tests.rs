@@ -464,10 +464,11 @@ async fn contract(store: &Store, url: &str) {
     let relation = namespace_relation(&tx, &input, &key, "namespace")
         .await
         .unwrap();
+    let request = super::plan_tests::request();
+    let plan = selection::plan(&input, &key, &request).unwrap();
     let namespace = witnesses::Witnesses {
-        input: &input,
-        key: &key,
-        request: &super::plan_tests::request(),
+        plan: &plan,
+        request: &request,
     }
     .namespace_ids(relation)
     .unwrap();

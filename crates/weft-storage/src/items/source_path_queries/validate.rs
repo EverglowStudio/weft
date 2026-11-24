@@ -176,14 +176,6 @@ impl ItemSourceChildrenRequest {
     }
 }
 
-pub(super) fn predicate_query(predicate: &ItemPredicate) -> ItemQuery {
-    ItemQuery {
-        scope: ItemQueryScope::All,
-        predicate: predicate.clone(),
-        order: vec![],
-    }
-}
-
 impl ItemSourceChildrenPage {
     pub fn validate(&self) -> ItemResult<()> {
         self.version.validate()?;

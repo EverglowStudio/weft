@@ -1,8 +1,6 @@
 //! Admission bounds the raw tree before normalization, cloning or SQL construction.
 use super::*;
 
-pub(super) const MAX_BINDINGS: usize = 900;
-
 use query_dsl::canonical_set;
 use selection_queries::validate::path;
 

@@ -58,90 +58,84 @@ async fn namespace_relation(
         .map_err(Into::into)
 }
 
-async fn prepare(
-    tx: &DatabaseTransaction,
-    input: &QuerySource,
-    key: &ItemSpaceKey,
-    point: &ItemReadPoint,
-    request: &ItemSourceChildrenRequest,
-) -> ItemResult<Prepared> {
-    let mut plan = selection::plan(input, key, request)?;
-    plan.add_steps(&request.source_steps)?;
-    plan.add_index(&request.path);
-    if let Some(path) = request.component_path() {
-        plan.add_index(path);
-    }
-    if let Some(Identity::Files {
-        source_predicate,
-        file_predicate,
-    }) = &request.identity
-    {
-        // Include both exact-owner predicates in the same snapshot's index
-        // admission, including any paths nested in their relation predicates.
-        plan.add_order(validate::predicate_query(source_predicate));
-        plan.add_order(validate::predicate_query(file_predicate));
-    }
-    plan.admit(tx).await?;
-    // Page size is deliberately not an identity; a caller may change it on resume.
-    let context = queries::read_point_binding(
-        point,
-        &(
-            "source_children_v3",
-            &request.scope,
-            &request.source_steps,
-            &request.namespace_relation,
-            &request.path_relation,
-            &request.file_relation,
-            &request.path,
-            &request.position,
-            &request.identity,
-            &request.expected,
-        ),
-    )?;
-    let binding = plan.binding(key, &context)?;
-    let cursor = cursor::Cursor::new(&request.after, binding, input.version().clone())?;
-    if let Some(position) = &cursor.position {
-        position.validate()?;
-    }
-    let namespace_relation = if request.position.is_none() {
-        namespace_relation(tx, input, key, &request.namespace_relation).await?
-    } else {
-        None
-    };
-    let mut hash_probe = None;
-    let components = if let Some(Identity::DirectoryHash {
-        value_hash,
-        component_path,
-    }) = &request.identity
-    {
-        let hash = validate::component_hash(value_hash)?;
-        hash_probe = Some(value_lookup::probe(
+impl ItemSourceChildrenRequest {
+    async fn prepared(&self, read: Snapshot<'_>) -> ItemResult<Prepared> {
+        let Snapshot {
+            tx,
             input,
             key,
+            point,
+        } = read;
+        let request = self;
+        let mut plan = selection::plan(input, key, request)?;
+        plan.add_steps(&request.source_steps)?;
+        plan.add_index(&request.path);
+        if let Some(path) = request.component_path() {
+            plan.add_index(path);
+        }
+        if let Some(Identity::Files {
+            source_predicate,
+            file_predicate,
+        }) = &request.identity
+        {
+            // Include both exact-owner predicates in the same snapshot's index
+            // admission, including any paths nested in their relation predicates.
+            plan.add_order(ItemQuery::matching(source_predicate.clone()));
+            plan.add_order(ItemQuery::matching(file_predicate.clone()));
+        }
+        plan.admit(tx).await?;
+        // Page size is deliberately not an identity; a caller may change it on resume.
+        let context = queries::read_point_binding(
+            point,
+            &(
+                "source_children_v3",
+                &request.scope,
+                &request.source_steps,
+                &request.namespace_relation,
+                &request.path_relation,
+                &request.file_relation,
+                &request.path,
+                &request.position,
+                &request.identity,
+                &request.expected,
+            ),
+        )?;
+        let binding = plan.binding(key, &context)?;
+        let cursor = cursor::Cursor::new(&request.after, binding, input.version().clone())?;
+        if let Some(position) = &cursor.position {
+            position.validate()?;
+        }
+        let namespace_relation = if request.position.is_none() {
+            namespace_relation(tx, input, key, &request.namespace_relation).await?
+        } else {
+            None
+        };
+        let mut hash_probe = None;
+        let components = if let Some(Identity::DirectoryHash {
+            value_hash,
             component_path,
-            "string",
-            &hash,
-        )?);
-        query_dsl::hash_values(tx, input, key, component_path, "string", &hash).await?
-    } else {
-        Vec::new()
-    };
-    let select = sql::select(
-        input,
-        key,
-        &plan,
-        request,
-        &cursor,
-        namespace_relation,
-        tx.get_database_backend(),
-        &components,
-    )?;
-    graph_queries::require_bindings(tx.get_database_backend(), &select)?;
-    Ok(Prepared {
-        select,
-        hash_probe,
-        cursor,
-    })
+        }) = &request.identity
+        {
+            let hash = validate::component_hash(value_hash)?;
+            hash_probe = Some(value_lookup::probe(
+                input,
+                key,
+                component_path,
+                "string",
+                &hash,
+            )?);
+            query_dsl::hash_values(tx, input, key, component_path, "string", &hash).await?
+        } else {
+            Vec::new()
+        };
+        let select = sql::select(&plan, request, &cursor, namespace_relation, &components)?;
+        graph_queries::require_bindings(tx.get_database_backend(), &select)?;
+        Ok(Prepared {
+            select,
+            hash_probe,
+            cursor,
+        })
+    }
 }
 
 impl Store {
@@ -152,10 +146,6 @@ impl Store {
 }
 
 impl ItemSourceChildrenRequest {
-    async fn prepared(&self, read: Snapshot<'_>) -> ItemResult<Prepared> {
-        prepare(read.tx, read.input, read.key, read.point, self).await
-    }
-
     async fn read_page(&self, read: Snapshot<'_>) -> ItemResult<ItemSourceChildrenPage> {
         let mut plan = self.prepared(read).await?;
         let rows = read.all(&plan.select).await?;

@@ -69,9 +69,10 @@ impl<'a> Seek<'a> {
         }
         let mut sources = Vec::new();
         let mut paths = None;
-        for (index, source) in selection::source_paths(&plan.value.fields)
-            .into_iter()
-            .enumerate()
+        for (index, source) in
+            selection::source_paths(&plan.value.fields, plan.input.dictionary_space(&plan.key))?
+                .into_iter()
+                .enumerate()
         {
             sources.push(source.source);
             for entry in source.paths {
@@ -81,13 +82,7 @@ impl<'a> Seek<'a> {
                         .expr_as(constant(index as i32), "source")
                         .expr_as(constant(entry.priority), "priority")
                         .expr_as(constant(entry.family), "family")
-                        .expr_as(
-                            physical_keys::path_expr(
-                                plan.input.dictionary_space(&plan.key),
-                                entry.path,
-                            )?,
-                            "path_id",
-                        )
+                        .expr_as(entry.id, "path_id")
                         .to_owned(),
                 );
             }

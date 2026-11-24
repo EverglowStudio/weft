@@ -21,18 +21,20 @@ use super::{
     *,
 };
 use crate::{Store, repository::db};
+#[cfg(test)]
+use sea_orm::sea_query::{PostgresQueryBuilder, SqliteQueryBuilder};
 use sea_orm::{
     ConnectionTrait, DatabaseTransaction, DbBackend, QueryResult,
     sea_query::{
-        Alias, CommonTableExpression, Cond, Expr, ExprTrait, JoinType, Order, PostgresQueryBuilder,
-        Query, SelectStatement, SqliteQueryBuilder, UnionType, WithClause,
+        Alias, CommonTableExpression, Cond, Expr, ExprTrait, JoinType, Order, Query,
+        SelectStatement, UnionType, WithClause,
     },
 };
 use serde::{Deserialize, Serialize};
 
 const CURSOR_VERSION: u8 = 3;
 
-use query_dsl::{BindRelations, Graph, col, count_rows, rows};
+use query_dsl::{BindRelations, Graph, Snapshot, col, count_rows, rows};
 
 type Stamp = ItemReadVersion;
 fn stamp(input: &QuerySource) -> ItemResult<Stamp> {
@@ -362,167 +364,134 @@ impl Reads<'_> {
 
 type MemberCursor = query_dsl::PageCursor<String, CURSOR_VERSION>;
 
-async fn member_select(
-    tx: &DatabaseTransaction,
-    point: &ItemReadPoint,
-    plan: &selection::Selection,
-    request: &DateMemberRequest,
-) -> ItemResult<(SelectStatement, graph_queries::DateOrdering, MemberCursor)> {
-    let input = &plan.input;
-    let key = &plan.key;
-    let order = graph_queries::date_order_query(&request.order)?;
-    graph_schema::require_value_indexes_at(tx, key, &order, input).await?;
-    let binding = fingerprint(key, plan, &("members", &request.filter, &order.order))?;
-    let binding = queries::read_point_binding(point, &binding)?;
-    let cursor = MemberCursor::new(&request.after, binding, stamp(input)?)?;
-    let ordering =
-        graph_queries::DateOrdering::new(order, cursor.binding.clone(), &cursor.position)?;
-    let select = sql::members(
-        plan,
-        &request.filter,
-        &ordering,
-        input.backend(),
-        request.limit,
-    )?;
-    graph_queries::require_bindings(input.backend(), &select)?;
-    Ok((select, ordering, cursor))
-}
-
-impl Store {
-    async fn read_dates<T>(
+impl DateMemberRequest {
+    async fn prepare(
         &self,
-        key: &ItemSpaceKey,
-        point: &ItemReadPoint,
-        selection: &DateQuery,
-        execute: impl AsyncFnOnce(&DatabaseTransaction, selection::Selection) -> ItemResult<T>,
-    ) -> ItemResult<T> {
-        self.read_item_query(key, point, None, async |tx, input| {
-            let plan = selection::Selection::new(input, key, selection)?;
-            plan.admit(tx).await?;
-            execute(tx, plan).await
-        })
-        .await
-    }
-}
-
-impl Store {
-    query_dsl::current_item_reads! {
-    /// Enumerate non-empty date buckets without automatically counting them.
-    /// The database projection stamp and caller's view generation are bound to
-    /// every cursor. Unknown is a root tail group, never a child of every year.
-    item_date_groups => item_date_groups_at(DateGroupRequest) -> DateGroupPage;
-    /// Page unique selected Item units in their explicit order, with the actual
-    /// chosen fallback field and family. Filtering never changes source reduction.
-    item_date_members => item_date_members_at(DateMemberRequest) -> DateMemberPage;
-    /// Exact count is explicit. Threshold probes count at most T+1 unique units
-    /// inside SQL, so representation/edge multiplicity cannot inflate a Work.
-    item_date_count => item_date_count_at(DateCountRequest) -> DateCount;
-    /// Explain the production builders without ANALYZE. Group planning also
-    /// reads the SQL extrema and bounded group windows needed to plan the same
-    /// continuation; count/member EXPLAIN does not execute their data SELECT.
-    item_date_explain => item_date_explain_at(DateExplainRequest) -> Vec<String>;
+        read: Snapshot<'_>,
+        plan: &selection::Selection,
+    ) -> ItemResult<(SelectStatement, graph_queries::DateOrdering, MemberCursor)> {
+        let Snapshot { tx, input, key, .. } = read;
+        let request = self;
+        let order = graph_queries::date_order_query(&request.order)?;
+        graph_schema::require_value_indexes_at(tx, key, &order, input).await?;
+        let binding = fingerprint(key, plan, &("members", &request.filter, &order.order))?;
+        let binding = read.binding(&binding)?;
+        let cursor = MemberCursor::new(&request.after, binding, stamp(input)?)?;
+        let ordering =
+            graph_queries::DateOrdering::new(order, cursor.binding.clone(), &cursor.position)?;
+        let select = sql::members(
+            plan,
+            &request.filter,
+            &ordering,
+            input.backend(),
+            request.limit,
+        )?;
+        graph_queries::require_bindings(input.backend(), &select)?;
+        Ok((select, ordering, cursor))
     }
 
-    pub async fn item_date_groups_at(
-        &self,
-        key: &ItemSpaceKey,
-        point: &ItemReadPoint,
-        request: &DateGroupRequest,
-    ) -> ItemResult<DateGroupPage> {
-        page_limit(request.limit)?;
-        self.read_dates(key, point, &request.selection, async |tx, plan| {
-            let stamp = stamp(&plan.input)?;
-            let mut reads = Reads { tx, plans: None };
-            groups::page(&mut reads, point, key, &plan, request, stamp).await
-        })
-        .await
-    }
-
-    pub async fn item_date_members_at(
-        &self,
-        key: &ItemSpaceKey,
-        point: &ItemReadPoint,
-        request: &DateMemberRequest,
-    ) -> ItemResult<DateMemberPage> {
-        page_limit(request.limit)?;
-        self.read_dates(key, point, &request.selection, async |tx, plan| {
-            let (select, ordering, mut cursor) = member_select(tx, point, &plan, request).await?;
-            let mut rows = if cursor.done {
-                vec![]
-            } else {
-                db!(tx.query_all(&select))?
-            };
-            let has_more = rows.len() > request.limit as usize;
-            rows.truncate(request.limit as usize);
-            let mut entries = Vec::with_capacity(rows.len());
-            for row in rows {
-                let item = queries::summary(&row)?;
-                cursor.position = ordering.encode(&row, &item)?;
-                let priority: Option<i32> = row.try_get("", "date_priority")?;
-                let (field_used, family) = field_metadata(&plan.value.fields, priority)?;
-                entries.push(DateMember {
-                    item,
-                    field_used,
-                    family,
-                });
-            }
-            cursor.done = !has_more;
-            Ok(DateMemberPage {
-                entries,
-                through: encode(&cursor)?,
-                has_more,
-            })
-        })
-        .await
-    }
-
-    pub async fn item_date_count_at(
-        &self,
-        key: &ItemSpaceKey,
-        point: &ItemReadPoint,
-        request: &DateCountRequest,
-    ) -> ItemResult<DateCount> {
-        self.read_dates(key, point, &request.selection, async |tx, plan| {
-            let select = sql::count(&plan, request)?;
-            query_dsl::count(tx, &select, request.mode).await
-        })
-        .await
-    }
-
-    pub async fn item_date_explain_at(
-        &self,
-        key: &ItemSpaceKey,
-        point: &ItemReadPoint,
-        request: &DateExplainRequest,
-    ) -> ItemResult<Vec<String>> {
-        let selection = match request {
-            DateExplainRequest::Groups { request } => &request.selection,
-            DateExplainRequest::Members { request } => &request.selection,
-            DateExplainRequest::Count { request } => &request.selection,
+    async fn read(&self, read: Snapshot<'_>) -> ItemResult<DateMemberPage> {
+        let plan = self.selection.admitted(read).await?;
+        let (query, ordering, mut cursor) = self.prepare(read, &plan).await?;
+        let mut rows = if cursor.done {
+            vec![]
+        } else {
+            db!(read.tx.query_all(&query))?
         };
-        self.read_dates(key, point, selection, async |tx, plan| {
-            let result = match request {
-                DateExplainRequest::Groups { request } => {
-                    page_limit(request.limit)?;
-                    let stamp = stamp(&plan.input)?;
-                    let mut reads = Reads {
-                        tx,
-                        plans: Some(Vec::new()),
-                    };
-                    groups::page(&mut reads, point, key, &plan, request, stamp).await?;
-                    reads.plans.unwrap_or_default()
-                }
-                DateExplainRequest::Members { request } => {
-                    page_limit(request.limit)?;
-                    let (query, _, _) = member_select(tx, point, &plan, request).await?;
-                    explain(tx, &query).await?
-                }
-                DateExplainRequest::Count { request } => {
-                    explain(tx, &sql::count(&plan, request)?).await?
-                }
-            };
-            Ok(result)
+        let has_more = rows.len() > self.limit as usize;
+        rows.truncate(self.limit as usize);
+        let mut entries = Vec::with_capacity(rows.len());
+        for row in rows {
+            let item = queries::summary(&row)?;
+            cursor.position = ordering.encode(&row, &item)?;
+            let (field_used, family) =
+                field_metadata(&plan.value.fields, row.try_get("", "date_priority")?)?;
+            entries.push(DateMember {
+                item,
+                field_used,
+                family,
+            });
+        }
+        cursor.done = !has_more;
+        Ok(DateMemberPage {
+            entries,
+            through: encode(&cursor)?,
+            has_more,
         })
+    }
+}
+impl DateQuery {
+    async fn admitted(&self, read: Snapshot<'_>) -> ItemResult<selection::Selection> {
+        let plan = selection::Selection::new(read.input, read.key, self)?;
+        plan.admit(read.tx).await?;
+        Ok(plan)
+    }
+}
+impl DateCountRequest {
+    async fn read(&self, read: Snapshot<'_>) -> ItemResult<DateCount> {
+        let plan = self.selection.admitted(read).await?;
+        query_dsl::count(read.tx, &sql::count(&plan, self)?, self.mode).await
+    }
+}
+impl DateGroupRequest {
+    async fn page(
+        &self,
+        read: Snapshot<'_>,
+        plan: &selection::Selection,
+        reads: &mut Reads<'_>,
+    ) -> ItemResult<DateGroupPage> {
+        groups::page(reads, read.point, read.key, plan, self, stamp(read.input)?).await
+    }
+
+    async fn read(&self, read: Snapshot<'_>) -> ItemResult<DateGroupPage> {
+        let plan = self.selection.admitted(read).await?;
+        self.page(
+            read,
+            &plan,
+            &mut Reads {
+                tx: read.tx,
+                plans: None,
+            },
+        )
         .await
+    }
+}
+impl DateExplainRequest {
+    async fn explain(&self, read: Snapshot<'_>) -> ItemResult<Vec<String>> {
+        let selection = match self {
+            Self::Groups { request } => &request.selection,
+            Self::Members { request } => &request.selection,
+            Self::Count { request } => &request.selection,
+        };
+        let plan = selection.admitted(read).await?;
+        match self {
+            Self::Groups { request } => {
+                page_limit(request.limit)?;
+                let mut reads = Reads {
+                    tx: read.tx,
+                    plans: Some(vec![]),
+                };
+                request.page(read, &plan, &mut reads).await?;
+                Ok(reads.plans.unwrap_or_default())
+            }
+            Self::Members { request } => {
+                page_limit(request.limit)?;
+                let (select, _, _) = request.prepare(read, &plan).await?;
+                explain(read.tx, &select).await
+            }
+            Self::Count { request } => explain(read.tx, &sql::count(&plan, request)?).await,
+        }
+    }
+}
+impl Store {
+    query_dsl::snapshot_reads! {
+        /// Enumerate nonempty buckets. Unknown is a root tail group.
+        item_date_groups => item_date_groups_at(DateGroupRequest) -> DateGroupPage: read => page_limit(limit);
+        /// Page unique selected units with their actual fallback field and family.
+        item_date_members => item_date_members_at(DateMemberRequest) -> DateMemberPage: read => page_limit(limit);
+        /// Threshold mode counts at most T+1 unique units inside SQL.
+        item_date_count => item_date_count_at(DateCountRequest) -> DateCount: read => in_snapshot;
+        /// Explain the production builders in the same read snapshot.
+        item_date_explain => item_date_explain_at(DateExplainRequest) -> Vec<String>: explain => in_snapshot;
     }
 }

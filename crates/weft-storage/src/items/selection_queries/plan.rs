@@ -93,11 +93,8 @@ impl Plan {
             admission: matching.into_iter().collect(),
             indexed: Default::default(),
         };
-        plan.admission.push(ItemQuery {
-            scope: ItemQueryScope::All,
-            predicate: plan.scope.unit_predicate.clone(),
-            order: vec![],
-        });
+        plan.admission
+            .push(ItemQuery::matching(plan.scope.unit_predicate.clone()));
         plan.add_groups()?;
         let mut units = Query::select();
         units
@@ -290,19 +287,9 @@ impl Plan {
 
     pub fn add_steps(&mut self, steps: &[DateRelationStep]) -> ItemResult<()> {
         for step in steps {
-            self.admission.push(
-                ItemQuery {
-                    scope: ItemQueryScope::All,
-                    predicate: ItemPredicate::Exists {
-                        relation: step.relation.clone(),
-                        direction: step.direction,
-                        edge_predicate: step.edge_predicate.clone(),
-                        target_predicate: Box::new(step.target_predicate.clone()),
-                    },
-                    order: vec![],
-                }
-                .normalized()?,
-            );
+            let predicate = step.exists(step.target_predicate.clone());
+            self.admission
+                .push(ItemQuery::matching(predicate).normalized()?);
         }
         Ok(())
     }

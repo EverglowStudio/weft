@@ -179,25 +179,14 @@ pub(in crate::items) fn path(value: &[String]) -> ItemResult<()> {
 }
 
 pub(in crate::items) fn predicate(value: &ItemPredicate) -> ItemResult<ItemPredicate> {
-    Ok(ItemQuery {
-        scope: ItemQueryScope::All,
-        predicate: value.clone(),
-        order: vec![],
-    }
-    .normalized()?
-    .predicate)
+    Ok(ItemQuery::matching(value.clone()).normalized()?.predicate)
 }
 
 pub(in crate::items) fn steps(value: &[DateRelationStep]) -> ItemResult<Vec<DateRelationStep>> {
     value
         .iter()
         .map(|step| {
-            let normalized = predicate(&ItemPredicate::Exists {
-                relation: step.relation.clone(),
-                direction: step.direction,
-                edge_predicate: step.edge_predicate.clone(),
-                target_predicate: Box::new(step.target_predicate.clone()),
-            })?;
+            let normalized = predicate(&step.exists(step.target_predicate.clone()))?;
             let ItemPredicate::Exists {
                 relation,
                 direction,

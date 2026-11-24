@@ -73,16 +73,18 @@ pub(super) fn count_rows(
         .take()
 }
 
+pub(super) const EDGE_SUMMARY: [&str; 7] = [
+    "edge_id",
+    "parent_id",
+    "child_id",
+    "types",
+    "name",
+    "position",
+    "properties",
+];
+
 pub(super) fn edge_summary(query: &mut SelectStatement, alias: &str) {
-    for column in [
-        "edge_id",
-        "parent_id",
-        "child_id",
-        "types",
-        "name",
-        "position",
-        "properties",
-    ] {
+    for column in EDGE_SUMMARY {
         query.expr_as(col(alias, column), Alias::new(format!("edge_{column}")));
     }
     query.expr_as(
@@ -577,14 +579,16 @@ impl Snapshot<'_> {
 /// transaction and typed execution method. Only the declared request fields
 /// can supply an expected version; queries without one validate their cursor.
 macro_rules! snapshot_reads {
+    (@request $request:ident, $check:ident($field:ident)) => {{ $check($request.$field)?; $request }};
+    (@request $request:ident, in_snapshot) => { $request };
     (@request $request:ident, $normalize:ident) => { $request.$normalize()? };
     (@request $request:ident) => {{ $request.validate()?; $request }};
     (@version $request:ident) => { None };
     (@version $request:ident, $($field:ident).+) => { Some(&$request.$($field).+) };
-    ($($(#[$attr:meta])* $name:ident => $at:ident($ty:ty) -> $reply:ty : $handler:ident $(, $($field:ident).+)? $(=> $normalize:ident)? ;)+) => {$(
+    ($($(#[$attr:meta])* $name:ident => $at:ident($ty:ty) -> $reply:ty : $handler:ident $(, $($field:ident).+)? $(=> $normalize:ident $(($checked:ident))?)? ;)+) => {$(
         query_dsl::current_item_reads! { $(#[$attr])* $name => $at($ty) -> $reply; }
         pub async fn $at(&self,key:&ItemSpaceKey,point:&ItemReadPoint,request:&$ty) -> ItemResult<$reply> {
-            let request = query_dsl::snapshot_reads!(@request request $(, $normalize)?);
+            let request = query_dsl::snapshot_reads!(@request request $(, $normalize $(($checked))?)?);
             let expected = query_dsl::snapshot_reads!(@version request $(, $($field).+)?);
             self.read_item_query(key,point,expected,async |tx,input| {
                 request.$handler(query_dsl::Snapshot {tx,input,key,point}).await
@@ -659,6 +663,14 @@ pub(super) fn item_matches(
 }
 
 impl DateRelationStep {
+    pub(super) fn exists(&self, target: super::ItemPredicate) -> super::ItemPredicate {
+        super::ItemPredicate::Exists {
+            relation: self.relation.clone(),
+            direction: self.direction,
+            edge_predicate: self.edge_predicate.clone(),
+            target_predicate: Box::new(target),
+        }
+    }
     pub(super) fn endpoints(&self) -> (&'static str, &'static str) {
         match self.direction {
             super::ItemRelationDirection::Outgoing => ("parent_key", "child_key"),

@@ -132,13 +132,14 @@ impl Budget {
         [DbBackend::Sqlite, DbBackend::Postgres]
             .into_iter()
             .all(|backend| {
-                let bindings = |q: &SelectStatement| match backend {
-                    DbBackend::Sqlite => q.build(SqliteQueryBuilder).1.0.len(),
-                    DbBackend::Postgres => q.build(PostgresQueryBuilder).1.0.len(),
-                    _ => unreachable!(),
-                };
-                graph_queries::require_bindings(backend, query).is_ok()
-                    && general.is_none_or(|g| bindings(query) <= bindings(g))
+                let used = graph_queries::binding_count(backend, query);
+                used.is_ok_and(|used| {
+                    used <= graph_queries::MAX_BINDINGS
+                        && general.is_none_or(|q| {
+                            graph_queries::binding_count(backend, q)
+                                .is_ok_and(|other| used <= other)
+                        })
+                })
             })
     }
 }
