@@ -319,11 +319,11 @@ fn page_candidate_plan(query: &ItemQuery) -> CandidatePlan<'_> {
 
 /// In a narrow shuffle, SQLite otherwise prices a primary-rowid probe below
 /// the covering owner lookup. Its large Item payload is needed only after LIMIT.
-fn prefer_shuffle_cover(input: &QuerySource, matching: &mut SelectStatement) {
+fn prefer_shuffle_cover(input: &QuerySource, matching: &mut SelectStatement, alias: &str) {
     if input.backend() == DbBackend::Sqlite && !input.uses_history() {
         matching.and_where(
             sea_orm::sea_query::Func::cust("likelihood")
-                .arg(col("i", "alive").eq(Expr::Constant(true.into())))
+                .arg(col(alias, "alive").eq(Expr::Constant(true.into())))
                 .arg(Expr::Constant(0.01_f64.into()))
                 .into(),
         );
@@ -357,9 +357,10 @@ fn prepare_query(
     );
     let narrow_shuffle =
         !has_edge && matches!(query.order.as_slice(), [ItemQueryOrder::Shuffle { .. }]);
+    let input = &input.for_rank(narrow_shuffle);
     let mut select = queries::select_query(input, key, &query.scope, limit)?;
     if narrow_shuffle {
-        prefer_shuffle_cover(input, &mut select);
+        prefer_shuffle_cover(input, &mut select, "i");
         select
             .clear_selects()
             .columns(["local_id", "item_id"].map(|name| (Alias::new("i"), Alias::new(name))));
@@ -519,13 +520,14 @@ fn combined_matching(
 ) -> ItemResult<SelectStatement> {
     crdt::validate_key(key)?;
     let query = normalize::query(query)?;
+    let input = &input.for_rank(true);
     if let Some(mut select) = simple_owners::matching(input, key, &query)? {
-        prefer_shuffle_cover(input, &mut select);
+        prefer_shuffle_cover(input, &mut select, "i");
         select.column((Alias::new("i"), Alias::new("shuffle_key")));
         return Ok(select);
     }
     let mut select = eligible_item_select(input, key, &query)?;
-    prefer_shuffle_cover(input, &mut select);
+    prefer_shuffle_cover(input, &mut select, "i");
     select.columns(["local_id", "shuffle_key"].map(|name| (Alias::new("i"), Alias::new(name))));
     Ok(select)
 }

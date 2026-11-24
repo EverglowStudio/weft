@@ -301,14 +301,23 @@ fn reachable_query(
     };
     let (source, target) = endpoints(direction);
     let mut seed = Query::select();
+    let root_id = if reverse_candidate {
+        col("i", "item_id")
+    } else {
+        Expr::val(physical_keys::uuid_bytes(root)?)
+    };
+    let root_id = if input.covering_points && !reverse_candidate {
+        // Bind the root ID once for both bounds of the covering UUID seek.
+        seed.from_subquery(Query::select().expr_as(root_id, "id").to_owned(), "root_id");
+        seed.cross_join(input.table_as(QueryTable::Item, "rn"));
+        col("root_id", "id")
+    } else {
+        seed.from(input.table_as(QueryTable::Item, "rn"));
+        root_id
+    };
     seed.expr(col("rn", "local_id"))
-        .from(input.table_as(QueryTable::Item, "rn"))
         .cond_where(input.scope(key, "rn"))
-        .and_where(col("rn", "item_id").eq(if reverse_candidate {
-            col("i", "item_id")
-        } else {
-            Expr::val(physical_keys::uuid_bytes(root)?)
-        }))
+        .and_where(input.item_point(col("rn", "item_id"), root_id))
         .and_where(col("rn", "alive").eq(true));
     let mut step = Query::select();
     // SQLite preserves CROSS JOIN order. Expand the current recursive node
@@ -331,7 +340,7 @@ fn reachable_query(
         .cond_where(
             Cond::all()
                 .add(physical_keys::same_space("rn", "re"))
-                .add(col("rn", "local_id").eq(col("re", target)))
+                .add(input.item_point(col("rn", "local_id"), col("re", target)))
                 .add(col("rn", "alive").eq(true)),
         );
     let mut cte = CommonTableExpression::new();
@@ -411,10 +420,13 @@ pub(super) fn evidence(
         .cond_where(
             Cond::all()
                 .add(physical_keys::same_space(&node, &edge))
-                .add(col(&node, "local_id").eq(target_key))
+                .add(input.item_point(col(&node, "local_id"), target_key))
                 .add(col(&node, "alive").eq(true)),
         );
     let target_id = col(&node, "item_id");
+    if input.covering_points {
+        prefer_shuffle_cover(input, &mut evidence, &node);
+    }
     (evidence, edge, node, target_id)
 }
 

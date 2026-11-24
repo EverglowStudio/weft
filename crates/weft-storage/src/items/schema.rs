@@ -82,6 +82,15 @@ const REBUILD_STANDARD_INDEXES: &[(&str, &str, &[&str], bool)] = &[
     ),
 ];
 
+fn index_keys<'a>(backend: DbBackend, name: &str, columns: &'a [&'a str]) -> &'a [&'a str] {
+    // SQLite secondary indexes already carry the INTEGER PRIMARY KEY as rowid.
+    if backend == DbBackend::Sqlite && name == "weft_item_visible" {
+        &["space_id", "alive", "item_id", "shuffle_key"]
+    } else {
+        columns
+    }
+}
+
 async fn create_standard_indexes(
     tx: &DatabaseTransaction,
     indexes: &[(&str, &str, &[&str], bool)],
@@ -89,8 +98,12 @@ async fn create_standard_indexes(
     for &(name, table, columns, unique) in indexes {
         let mut index = Index::create();
         index.name(name).table(Alias::new(table));
-        for column in columns {
+        let backend = tx.get_database_backend();
+        for column in index_keys(backend, name, columns) {
             index.col(Alias::new(*column));
+        }
+        if backend == DbBackend::Postgres && name == "weft_item_natural" {
+            index.include("local_id").include("alive");
         }
         if unique {
             index.unique();
@@ -141,12 +154,18 @@ pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
     ));
     // The endpoint foreign keys include the space so a local key from another
     // library cannot satisfy them. This unique constraint survives bulk rebuild.
-    item_table.index(
-        Index::create()
-            .unique()
-            .col(item::Column::SpaceId)
-            .col(item::Column::LocalId),
-    );
+    let mut endpoint = Index::create();
+    endpoint
+        .unique()
+        .col(item::Column::SpaceId)
+        .col(item::Column::LocalId);
+    if tx.get_database_backend() == DbBackend::Postgres {
+        endpoint
+            .name("weft_item_endpoint")
+            .include("alive")
+            .include("item_id");
+    }
+    item_table.index(&mut endpoint);
     let mut edge_table = owner_table(
         schema.create_table_from_entity(edge::Entity),
         tx.get_database_backend(),
@@ -396,6 +415,7 @@ fn index_catalog(
                 )
                 .expr_as(Expr::cust(ordinary), Alias::new("ordinary"))
                 .expr_as(Expr::cust(keys), Alias::new("columns"))
+                .expr_as(Expr::Constant("".into()), Alias::new("included"))
                 .from_function(
                     Func::cust(Alias::new("pragma_index_list")).arg(table),
                     Alias::new("idx"),
@@ -427,7 +447,10 @@ async fn validate_adjacency_indexes(conn: &impl ConnectionTrait) -> ItemResult<(
             let Some(keys) = expected.remove(&name) else {
                 continue;
             };
-            if row.try_get::<bool>("", "unique_key")? || !row.try_get::<bool>("", "ordinary")? {
+            if row.try_get::<bool>("", "unique_key")?
+                || !row.try_get::<bool>("", "ordinary")?
+                || !row.try_get::<String>("", "included")?.is_empty()
+            {
                 return Err(ItemError::Schema);
             }
             let columns: String = row.try_get("", "columns")?;
@@ -554,7 +577,15 @@ async fn validate_scalar_indexes(conn: &impl ConnectionTrait) -> ItemResult<()> 
                 match table {
                     QueryTable::ValueRoute => {}
                     QueryTable::Item => {
-                        indexes.insert("weft_item_visible".to_owned(), table.indexes()[1].to_vec());
+                        if backend == DbBackend::Postgres {
+                            indexes
+                                .insert("weft_item_endpoint".into(), vec!["space_id", "local_id"]);
+                        }
+                        indexes.insert("weft_item_natural".to_owned(), vec!["space_id", "item_id"]);
+                        indexes.insert(
+                            "weft_item_visible".to_owned(),
+                            index_keys(backend, "weft_item_visible", table.indexes()[1]).to_vec(),
+                        );
                         indexes.insert(
                             "weft_item_shuffle_owner".to_owned(),
                             table.indexes()[4].to_vec(),
@@ -599,8 +630,15 @@ async fn validate_scalar_indexes(conn: &impl ConnectionTrait) -> ItemResult<()> 
                     continue;
                 };
                 let columns: String = row.try_get("", "columns")?;
+                let unique = matches!(index.as_str(), "weft_item_natural" | "weft_item_endpoint");
+                let included = match (backend, index.as_str()) {
+                    (DbBackend::Postgres, "weft_item_natural") => "local_id,alive",
+                    (DbBackend::Postgres, "weft_item_endpoint") => "alive,item_id",
+                    _ => "",
+                };
                 if !row.try_get::<bool>("", "ordinary")?
-                    || row.try_get::<bool>("", "unique_key")? != is_primary
+                    || row.try_get::<String>("", "included")? != included
+                    || row.try_get::<bool>("", "unique_key")? != (is_primary || unique)
                     || !columns
                         .split(',')
                         .map(|c| {
@@ -689,6 +727,7 @@ mod owner_layout_tests {
             "weft_item_eav_int_owner",
             "weft_item_eav_real_history_query_0",
             "weft_item_visible",
+            "weft_item_natural",
         ] {
             let tx = store.connection.begin().await.unwrap();
             tx.execute(&Index::drop().name(index).to_owned())
@@ -706,6 +745,26 @@ mod owner_layout_tests {
         let store = crate::Store::open(url).await.unwrap();
         store.close().await.unwrap();
         let conn = sea_orm::Database::connect(url).await.unwrap();
+        if conn.get_database_backend() == DbBackend::Postgres {
+            let drop = Index::drop().name("weft_item_natural").to_owned();
+            let mut natural = Index::create();
+            natural
+                .name("weft_item_natural")
+                .table("weft_item")
+                .unique()
+                .col("space_id")
+                .col("item_id");
+            for missing in [true, false] {
+                conn.execute(&drop).await.unwrap();
+                if !missing {
+                    natural.include("local_id");
+                }
+                conn.execute(&natural).await.unwrap();
+                assert_schema_rejected(url, &conn).await;
+            }
+            conn.execute(&drop).await.unwrap();
+            conn.execute(natural.include("alive")).await.unwrap();
+        }
         for (ordinal, (live_name, keys)) in ADJACENCY_INDEXES.iter().enumerate() {
             for (table, name, columns) in [
                 ("weft_item_edge", (*live_name).to_owned(), keys.to_vec()),

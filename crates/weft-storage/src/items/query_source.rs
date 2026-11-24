@@ -292,6 +292,7 @@ pub(super) struct QuerySource {
     version: ItemReadVersion,
     // Snapshot-local physical choice; the retained input keeps its owner identity.
     uses_history: bool,
+    pub(super) covering_points: bool,
     // None is a pure builder; Some(None) is an already-resolved absent space.
     space_id: Option<Option<i64>>,
 }
@@ -307,6 +308,7 @@ impl QuerySource {
             backend,
             input: None,
             uses_history: false,
+            covering_points: false,
             space_id: None,
             version: ItemReadVersion {
                 epoch: String::new(),
@@ -337,12 +339,31 @@ impl QuerySource {
             },
             version,
             uses_history,
+            covering_points: false,
             space_id: Some(super::physical_keys::find_space(tx, key).await?),
         })
     }
 
     pub(super) fn is_resolved(&self) -> bool {
         self.space_id.is_some()
+    }
+
+    pub(super) fn for_rank(&self, ranking: bool) -> std::borrow::Cow<'_, Self> {
+        let mut result = std::borrow::Cow::Borrowed(self);
+        if ranking && self.backend == DbBackend::Sqlite && !self.uses_history {
+            result.to_mut().covering_points = true;
+        }
+        result
+    }
+
+    /// A singleton range makes SQLite cost a covering composite seek alongside
+    /// its preferred rowid/unique equality probe into the full Item payload.
+    pub(super) fn item_point(&self, column: Expr, value: Expr) -> Expr {
+        if self.covering_points {
+            column.between(value.clone(), value)
+        } else {
+            column.eq(value)
+        }
     }
 
     pub(super) fn backend(&self) -> DbBackend {
@@ -550,6 +571,7 @@ mod indexed_tests {
             }),
             version,
             uses_history: true,
+            covering_points: false,
             space_id: Some(Some(space_id)),
         }
     }

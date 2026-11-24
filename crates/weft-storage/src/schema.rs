@@ -354,7 +354,9 @@ impl ProductSchema {
             expected.insert(String::new(), (true, primary.join(",")));
         }
         for row in rows {
-            if !row.try_get::<bool>("", "ordinary")? {
+            if !row.try_get::<bool>("", "ordinary")?
+                || !row.try_get::<String>("", "included")?.is_empty()
+            {
                 return Err(StoreError::Schema);
             }
             let key = if row.try_get::<bool>("", "primary_key")? {
@@ -380,16 +382,19 @@ impl ProductSchema {
 /// Inspect physical PostgreSQL keys, including predicates, direction and access method.
 pub(crate) fn postgres_index_catalog(table: &str) -> sea_orm::sea_query::SelectStatement {
     let ordinary = "x.indisvalid AND x.indisready AND x.indpred IS NULL AND x.indexprs IS NULL
-        AND am.amname = 'btree' AND x.indnatts = x.indnkeyatts AND NOT x.indnullsnotdistinct
+        AND am.amname = 'btree' AND NOT x.indnullsnotdistinct
         AND NOT EXISTS (SELECT 1 FROM unnest(x.indoption) AS opt WHERE opt <> 0)";
     let keys = "array_to_string(ARRAY(SELECT pg_get_indexdef(x.indexrelid, n, false)
         FROM generate_series(1, x.indnkeyatts) n ORDER BY n), ',')";
+    let included = "array_to_string(ARRAY(SELECT pg_get_indexdef(x.indexrelid, n, false)
+        FROM generate_series(x.indnkeyatts + 1, x.indnatts) n ORDER BY n), ',')";
     Query::select()
         .expr_as(Expr::cust("i.relname::text"), Alias::new("name"))
         .expr_as(Expr::cust("x.indisprimary"), Alias::new("primary_key"))
         .expr_as(Expr::cust("x.indisunique"), Alias::new("unique_key"))
         .expr_as(Expr::cust(ordinary), Alias::new("ordinary"))
         .expr_as(Expr::cust(keys), Alias::new("columns"))
+        .expr_as(Expr::cust(included), Alias::new("included"))
         .from_as(Alias::new("pg_index"), Alias::new("x"))
         .from_as(Alias::new("pg_class"), Alias::new("i"))
         .from_as(Alias::new("pg_class"), Alias::new("t"))

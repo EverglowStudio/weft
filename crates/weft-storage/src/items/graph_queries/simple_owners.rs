@@ -272,7 +272,7 @@ mod tests {
             let normalized = normalize::query(&query).unwrap();
             assert!(matching(&input, &key(), &normalized).unwrap().is_none());
             let mut canonical = eligible_item_select(&input, &key(), &query).unwrap();
-            prefer_shuffle_cover(&input, &mut canonical);
+            prefer_shuffle_cover(&input, &mut canonical, "i");
             canonical.columns(
                 ["local_id", "shuffle_key"].map(|name| (Alias::new("i"), Alias::new(name))),
             );
