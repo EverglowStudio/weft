@@ -182,7 +182,8 @@ async fn postgres_rejects_generated_shuffle_key() {
 
 async fn current_only_item_catalog(url: &str) {
     use crate::items::ItemSpaceKey;
-    let store = Store::open(url).await.unwrap();
+    Store::migrate(url).await.unwrap();
+    let store = Store::open_existing(url).await.unwrap();
     let key = ItemSpaceKey {
         app_id: "catalog".into(),
         workspace_id: "current".into(),
