@@ -11,6 +11,39 @@ use sea_orm::{
 
 pub(super) const SCHEMA_VERSION: i32 = 18;
 
+pub(super) const CHILDREN_KEYS: &[&str] = &[
+    "space_id",
+    "parent_key",
+    "relation_id",
+    "alive",
+    "position",
+    "edge_id",
+    "child_key",
+];
+pub(super) const PARENTS_KEYS: &[&str] = &[
+    "space_id",
+    "child_key",
+    "alive",
+    "relation_id",
+    "edge_id",
+    "parent_key",
+];
+pub(super) const RELATION_CHILDREN_KEYS: &[&str] = &[
+    "space_id",
+    "relation_id",
+    "alive",
+    "parent_key",
+    "child_key",
+    "edge_id",
+];
+pub(super) const HISTORY_VALIDITY_KEYS: [&str; 3] = ["input_epoch", "valid_from", "valid_to"];
+
+const ADJACENCY_INDEXES: [(&str, &[&str]); 3] = [
+    ("weft_item_children", CHILDREN_KEYS),
+    ("weft_item_parents", PARENTS_KEYS),
+    ("weft_item_relation_children", RELATION_CHILDREN_KEYS),
+];
+
 const REBUILD_STANDARD_INDEXES: &[(&str, &str, &[&str], bool)] = &[
     (
         "weft_item_natural",
@@ -34,46 +67,6 @@ const REBUILD_STANDARD_INDEXES: &[(&str, &str, &[&str], bool)] = &[
         "weft_item_visible",
         "weft_item",
         &["space_id", "alive", "item_id"],
-        false,
-    ),
-    (
-        "weft_item_children",
-        "weft_item_edge",
-        &[
-            "space_id",
-            "parent_key",
-            "relation_id",
-            "alive",
-            "position",
-            "edge_id",
-            "child_key",
-        ],
-        false,
-    ),
-    (
-        "weft_item_parents",
-        "weft_item_edge",
-        &[
-            "space_id",
-            "child_key",
-            "alive",
-            "relation_id",
-            "parent_key",
-            "edge_id",
-        ],
-        false,
-    ),
-    (
-        "weft_item_relation_children",
-        "weft_item_edge",
-        &[
-            "space_id",
-            "relation_id",
-            "alive",
-            "parent_key",
-            "child_key",
-            "edge_id",
-        ],
         false,
     ),
     (
@@ -105,6 +98,15 @@ async fn create_standard_indexes(
         db!(tx.execute(&index))?;
     }
     Ok(())
+}
+
+async fn create_rebuild_standard_indexes(tx: &DatabaseTransaction) -> ItemResult<()> {
+    create_standard_indexes(tx, REBUILD_STANDARD_INDEXES).await?;
+    create_standard_indexes(
+        tx,
+        &ADJACENCY_INDEXES.map(|(name, keys)| (name, "weft_item_edge", keys, false)),
+    )
+    .await
 }
 
 async fn create_property_item_owner_path_index(tx: &DatabaseTransaction) -> ItemResult<()> {
@@ -315,7 +317,7 @@ pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
         ],
     )
     .await?;
-    create_standard_indexes(tx, REBUILD_STANDARD_INDEXES).await?;
+    create_rebuild_standard_indexes(tx).await?;
     super::graph_index::create_schema(tx).await?;
     create_property_item_owner_path_index(tx).await?;
     super::graph_schema::create_schema(tx).await?;
@@ -324,7 +326,11 @@ pub async fn create_schema(tx: &DatabaseTransaction) -> ItemResult<()> {
 }
 
 pub(super) async fn drop_rebuild_indexes(tx: &DatabaseTransaction) -> ItemResult<()> {
-    for &(name, _, _, _) in REBUILD_STANDARD_INDEXES {
+    for name in REBUILD_STANDARD_INDEXES
+        .iter()
+        .map(|index| index.0)
+        .chain(ADJACENCY_INDEXES.map(|index| index.0))
+    {
         db!(tx.execute(&Index::drop().if_exists().name(name).to_owned()))?;
     }
     db!(tx.execute(
@@ -347,7 +353,7 @@ pub(super) async fn drop_rebuild_indexes(tx: &DatabaseTransaction) -> ItemResult
 }
 
 pub(super) async fn recreate_rebuild_indexes(tx: &DatabaseTransaction) -> ItemResult<()> {
-    create_standard_indexes(tx, REBUILD_STANDARD_INDEXES).await?;
+    create_rebuild_standard_indexes(tx).await?;
     super::graph_index::create_rebuild_indexes(tx).await?;
     create_property_item_owner_path_index(tx).await?;
     super::graph_schema::create_rebuild_indexes(tx).await?;
@@ -450,6 +456,75 @@ pub async fn validate_schema(conn: &impl ConnectionTrait) -> ItemResult<()> {
         return Err(ItemError::Schema);
     }
     super::retained_inputs::validate_schema(conn).await?;
+    validate_adjacency_indexes(conn).await
+}
+
+/// The adjacency key order is part of the on-disk contract, even in an empty store.
+async fn validate_adjacency_indexes(conn: &impl ConnectionTrait) -> ItemResult<()> {
+    for (table, history) in [("weft_item_edge", false), ("weft_item_edge_history", true)] {
+        let catalog = match conn.get_database_backend() {
+            DbBackend::Sqlite => {
+                let ordinary = "idx.partial = 0 AND NOT EXISTS (
+                    SELECT 1 FROM pragma_index_xinfo(idx.name) k WHERE k.key = 1
+                    AND (k.cid < 0 OR instr(k.name, ',') > 0 OR k.desc <> 0 OR k.coll <> 'BINARY'))";
+                let keys = "(SELECT group_concat(name, ',') FROM (
+                    SELECT k.name FROM pragma_index_xinfo(idx.name) k WHERE k.key = 1 ORDER BY k.seqno))";
+                Query::select()
+                    .column((Alias::new("idx"), Alias::new("name")))
+                    .expr_as(
+                        Expr::col((Alias::new("idx"), Alias::new("unique"))),
+                        Alias::new("unique_key"),
+                    )
+                    .expr_as(Expr::cust(ordinary), Alias::new("ordinary"))
+                    .expr_as(Expr::cust(keys), Alias::new("columns"))
+                    .from_function(
+                        Func::cust(Alias::new("pragma_index_list")).arg(table),
+                        Alias::new("idx"),
+                    )
+                    .to_owned()
+            }
+            DbBackend::Postgres => crate::schema::postgres_index_catalog(table),
+            _ => return Err(ItemError::Schema),
+        };
+        let mut expected = std::collections::BTreeMap::new();
+        for (ordinal, (name, columns)) in ADJACENCY_INDEXES.iter().enumerate() {
+            if history {
+                expected.insert(
+                    format!("{table}_query_{ordinal}"),
+                    [*columns, &HISTORY_VALIDITY_KEYS].concat(),
+                );
+            } else {
+                expected.insert((*name).to_owned(), columns.to_vec());
+            }
+        }
+        for row in db!(conn.query_all(&catalog))? {
+            let name: String = row.try_get("", "name")?;
+            let Some(keys) = expected.remove(&name) else {
+                continue;
+            };
+            if row.try_get::<bool>("", "unique_key")? || !row.try_get::<bool>("", "ordinary")? {
+                return Err(ItemError::Schema);
+            }
+            let columns: String = row.try_get("", "columns")?;
+            let actual = columns.split(',').map(|column| {
+                // pg_get_indexdef quotes identifiers such as "position"; SQLite returns raw names.
+                if conn.get_database_backend() == DbBackend::Postgres {
+                    column
+                        .strip_prefix('"')
+                        .and_then(|key| key.strip_suffix('"'))
+                        .unwrap_or(column)
+                } else {
+                    column
+                }
+            });
+            if !actual.eq(keys) {
+                return Err(ItemError::Schema);
+            }
+        }
+        if !expected.is_empty() {
+            return Err(ItemError::Schema);
+        }
+    }
     Ok(())
 }
 
@@ -539,6 +614,103 @@ mod owner_layout_tests {
         assert!(tx.query_all(&lookup).await.unwrap().is_empty());
         tx.rollback().await.unwrap();
         store.close().await.unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn reject_wrong_adjacency_indexes(url: &str) {
+        let store = crate::Store::open(url).await.unwrap();
+        store.close().await.unwrap();
+        let conn = sea_orm::Database::connect(url).await.unwrap();
+        for (ordinal, (live_name, keys)) in ADJACENCY_INDEXES.iter().enumerate() {
+            for (table, name, columns) in [
+                ("weft_item_edge", (*live_name).to_owned(), keys.to_vec()),
+                (
+                    "weft_item_edge_history",
+                    format!("weft_item_edge_history_query_{ordinal}"),
+                    [*keys, &HISTORY_VALIDITY_KEYS].concat(),
+                ),
+            ] {
+                let replace = |columns: &[&str]| {
+                    let mut index = Index::create();
+                    index.name(&name).table(Alias::new(table));
+                    for column in columns {
+                        index.col(Alias::new(*column));
+                    }
+                    index
+                };
+                let drop_index = Index::drop().name(&name).to_owned();
+                conn.execute(&drop_index).await.unwrap();
+                let legacy: Vec<_> = columns
+                    .iter()
+                    .map(|column| match *column {
+                        "parent_key" => "parent_id",
+                        "child_key" => "child_id",
+                        other => other,
+                    })
+                    .collect();
+                conn.execute(&replace(&legacy)).await.unwrap();
+                assert_schema_rejected(url, &conn).await;
+                conn.execute(&drop_index).await.unwrap();
+                if *live_name == "weft_item_parents" {
+                    assert_schema_rejected(url, &conn).await;
+                    let mut wrong_order = columns.clone();
+                    wrong_order.swap(4, 5);
+                    conn.execute(&replace(&wrong_order)).await.unwrap();
+                    assert_schema_rejected(url, &conn).await;
+                    conn.execute(&drop_index).await.unwrap();
+                }
+                conn.execute(&replace(&columns)).await.unwrap();
+            }
+        }
+        crate::Store::check_offline(&conn).await.unwrap();
+        crate::Store::open_existing(url)
+            .await
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn assert_schema_rejected(url: &str, conn: &sea_orm::DatabaseConnection) {
+        assert!(matches!(
+            validate_schema(conn).await,
+            Err(ItemError::Schema)
+        ));
+        assert!(matches!(
+            crate::Store::open(url).await,
+            Err(crate::StoreError::Schema)
+        ));
+        assert!(matches!(
+            crate::Store::open_existing(url).await,
+            Err(crate::StoreError::Schema)
+        ));
+        assert!(matches!(
+            crate::Store::check_offline(conn).await,
+            Err(crate::StoreError::Schema)
+        ));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn sqlite_rejects_wrong_adjacency_indexes_on_open_and_offline() {
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            directory.path().join("adjacency.sqlite").display()
+        );
+        reject_wrong_adjacency_indexes(&url).await;
+    }
+
+    #[cfg(all(feature = "postgres", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    #[ignore = "requires a fresh isolated WEFT_TEST_DATABASE_URL PostgreSQL database"]
+    async fn postgres_rejects_wrong_adjacency_indexes_on_open_and_offline() {
+        let url = std::env::var("WEFT_TEST_DATABASE_URL").unwrap();
+        assert!(url.starts_with("postgres://") || url.starts_with("postgresql://"));
+        crate::Store::migrate(&url).await.unwrap();
+        reject_wrong_adjacency_indexes(&url).await;
     }
 
     #[test]

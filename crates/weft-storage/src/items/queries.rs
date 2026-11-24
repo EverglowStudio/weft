@@ -12,8 +12,8 @@ use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, FromQueryResult, QueryFilter,
     QueryOrder, QueryResult, QuerySelect, Set,
     sea_query::{
-        Alias, Cond, Expr, ExprTrait, JoinType, OnConflict, Order, Query, SelectStatement,
-        SimpleExpr,
+        Alias, Cond, Expr, ExprTrait, IntoIden, JoinType, OnConflict, Order, Query,
+        SelectStatement, SimpleExpr, TableRef,
     },
 };
 
@@ -303,6 +303,53 @@ fn list_query_at(
     Ok(query)
 }
 
+pub(super) fn list_page_query(
+    input: &QuerySource,
+    key: &ItemSpaceKey,
+    point: &ItemReadPoint,
+    direction: &str,
+    anchor: Option<&str>,
+    after: &str,
+    limit: u32,
+) -> ItemResult<SelectStatement> {
+    let ordered = direction == "children" && anchor.is_some();
+    let (after_id, after_order) = if let Some(parent) = anchor.filter(|_| ordered) {
+        (
+            String::new(),
+            decode_ordered_cursor_at(point, key, parent, after)?,
+        )
+    } else {
+        (
+            decode_cursor_at(point, key, direction, anchor, after)?,
+            None,
+        )
+    };
+    let mut query = list_query_at(input, key, direction, anchor, limit)?;
+    if ordered {
+        if let Some((position, edge_id)) = after_order {
+            query
+                .and_where(col("e", "position").gte(position.clone()))
+                .cond_where(
+                    Cond::any()
+                        .add(col("e", "position").gt(position.clone()))
+                        .add(
+                            Cond::all()
+                                .add(col("e", "position").eq(position))
+                                .add(col("e", "edge_id").gt(edge_id)),
+                        ),
+                );
+        }
+    } else if !after_id.is_empty() {
+        let (alias, id) = if anchor.is_some() {
+            ("e", "edge_id")
+        } else {
+            ("i", "item_id")
+        };
+        query.and_where(col(alias, id).gt(physical_keys::uuid_bytes(&after_id)?));
+    }
+    Ok(query)
+}
+
 fn directory_visible(alias: &str) -> SimpleExpr {
     directory_visible_at(&QuerySource::current(), alias)
 }
@@ -342,23 +389,40 @@ pub(super) fn scope_query(
         .cond_where(input.scope(key, "i"))
         .and_where(col("i", "alive").eq(true));
     if let Some((anchor, relation, anchor_column, neighbor_column)) = neighbor {
+        let edge_scope = Cond::all()
+            .add(col("e", anchor_column).eq(physical_keys::item_key(
+                input.dictionary_space(key),
+                physical_keys::uuid_bytes(anchor)?,
+            )))
+            .add(col("e", "relation_id").eq(physical_keys::name_expr(
+                input.space(key),
+                relation.as_str(),
+            )))
+            .add(col("e", "alive").eq(true));
+        let edges = if input.uses_history() {
+            // Seek the endpoint in both arms before checking version validity. Using
+            // the retirement range as the access path can visit unrelated edges.
+            let candidates = Query::select()
+                .columns(QueryTable::Edge.columns().iter().copied().map(Alias::new))
+                .cond_where(input.scope(key, "e"))
+                .cond_where(edge_scope)
+                .to_owned();
+            TableRef::SubQuery(
+                Box::new(input.indexed_select(QueryTable::Edge, "e", candidates)),
+                Alias::new("e").into_iden(),
+            )
+        } else {
+            query.cond_where(edge_scope);
+            input.table_as(QueryTable::Edge, "e")
+        };
         query
             .join(
                 JoinType::InnerJoin,
-                input.table_as(QueryTable::Edge, "e"),
+                edges,
                 Cond::all()
                     .add(physical_keys::same_space("e", "i"))
                     .add(eq_col("e", neighbor_column, "i", "local_id")),
             )
-            .and_where(col("e", anchor_column).eq(physical_keys::item_key(
-                input.dictionary_space(key),
-                physical_keys::uuid_bytes(anchor)?,
-            )))
-            .and_where(col("e", "relation_id").eq(physical_keys::name_expr(
-                input.space(key),
-                relation.as_str(),
-            )))
-            .and_where(col("e", "alive").eq(true))
             .join(
                 JoinType::InnerJoin,
                 input.table_as(QueryTable::Item, "a"),
@@ -836,41 +900,7 @@ impl Store {
         let tx = self.item_query_snapshot().await?;
         let result = async {
             let input = QuerySource::resolve(&tx, key, point).await?;
-            let ordered = direction == "children" && anchor.is_some();
-            let (after_id, after_order) = if let Some(parent) = anchor.filter(|_| ordered) {
-                (
-                    String::new(),
-                    decode_ordered_cursor_at(point, key, parent, after)?,
-                )
-            } else {
-                (
-                    decode_cursor_at(point, key, direction, anchor, after)?,
-                    None,
-                )
-            };
-            let mut query = list_query_at(&input, key, direction, anchor, limit)?;
-            if ordered {
-                if let Some((position, edge_id)) = after_order {
-                    query
-                        .and_where(col("e", "position").gte(position.clone()))
-                        .cond_where(
-                            Cond::any()
-                                .add(col("e", "position").gt(position.clone()))
-                                .add(
-                                    Cond::all()
-                                        .add(col("e", "position").eq(position))
-                                        .add(col("e", "edge_id").gt(edge_id)),
-                                ),
-                        );
-                }
-            } else if !after_id.is_empty() {
-                let (alias, id) = if anchor.is_some() {
-                    ("e", "edge_id")
-                } else {
-                    ("i", "item_id")
-                };
-                query.and_where(col(alias, id).gt(physical_keys::uuid_bytes(&after_id)?));
-            }
+            let query = list_page_query(&input, key, point, direction, anchor, after, limit)?;
             let rows = db!(tx.query_all(&query))?;
             decode_list_at(point, rows, key, direction, anchor, after, limit)
         }

@@ -327,18 +327,7 @@ impl ProductSchema {
         }
         // PostgreSQL normalizes index DDL. Read the physical key list and
         // uniqueness, including the primary key, in the current schema only.
-        let query = Query::select()
-            .expr_as(Expr::cust("i.relname::text"), Alias::new("name"))
-            .expr_as(Expr::cust("x.indisprimary"), Alias::new("primary_key"))
-            .expr_as(Expr::cust("x.indisunique"), Alias::new("unique_key"))
-            .expr_as(Expr::cust("x.indisvalid AND x.indisready AND x.indpred IS NULL AND x.indexprs IS NULL AND am.amname = 'btree' AND x.indnatts = x.indnkeyatts AND NOT x.indnullsnotdistinct AND NOT EXISTS (SELECT 1 FROM unnest(x.indoption) AS opt WHERE opt <> 0)"), Alias::new("ordinary"))
-            .expr_as(Expr::cust("array_to_string(ARRAY(SELECT pg_get_indexdef(x.indexrelid, n, false) FROM generate_series(1, x.indnkeyatts) n ORDER BY n), ',')"), Alias::new("columns"))
-            .from_as(Alias::new("pg_index"), Alias::new("x"))
-            .from_as(Alias::new("pg_class"), Alias::new("i"))
-            .from_as(Alias::new("pg_class"), Alias::new("t"))
-            .from_as(Alias::new("pg_am"), Alias::new("am"))
-            .and_where(Expr::cust("i.oid = x.indexrelid AND t.oid = x.indrelid AND am.oid = i.relam AND t.relnamespace = current_schema()::regnamespace"))
-            .and_where(Expr::col((Alias::new("t"), Alias::new("relname"))).eq(table.name.clone())).to_owned();
+        let query = postgres_index_catalog(&table.name);
         let rows = db!(conn.query_all(&query))?;
         let primary: Vec<String> = table
             .create
@@ -386,6 +375,31 @@ impl ProductSchema {
         }
         Ok(())
     }
+}
+
+/// Inspect physical PostgreSQL keys, including predicates, direction and access method.
+pub(crate) fn postgres_index_catalog(table: &str) -> sea_orm::sea_query::SelectStatement {
+    let ordinary = "x.indisvalid AND x.indisready AND x.indpred IS NULL AND x.indexprs IS NULL
+        AND am.amname = 'btree' AND x.indnatts = x.indnkeyatts AND NOT x.indnullsnotdistinct
+        AND NOT EXISTS (SELECT 1 FROM unnest(x.indoption) AS opt WHERE opt <> 0)";
+    let keys = "array_to_string(ARRAY(SELECT pg_get_indexdef(x.indexrelid, n, false)
+        FROM generate_series(1, x.indnkeyatts) n ORDER BY n), ',')";
+    Query::select()
+        .expr_as(Expr::cust("i.relname::text"), Alias::new("name"))
+        .expr_as(Expr::cust("x.indisprimary"), Alias::new("primary_key"))
+        .expr_as(Expr::cust("x.indisunique"), Alias::new("unique_key"))
+        .expr_as(Expr::cust(ordinary), Alias::new("ordinary"))
+        .expr_as(Expr::cust(keys), Alias::new("columns"))
+        .from_as(Alias::new("pg_index"), Alias::new("x"))
+        .from_as(Alias::new("pg_class"), Alias::new("i"))
+        .from_as(Alias::new("pg_class"), Alias::new("t"))
+        .from_as(Alias::new("pg_am"), Alias::new("am"))
+        .and_where(Expr::cust(
+            "i.oid = x.indexrelid AND t.oid = x.indrelid AND am.oid = i.relam
+                             AND t.relnamespace = current_schema()::regnamespace",
+        ))
+        .and_where(Expr::col((Alias::new("t"), Alias::new("relname"))).eq(table))
+        .to_owned()
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

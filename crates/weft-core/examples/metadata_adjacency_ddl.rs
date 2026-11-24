@@ -21,14 +21,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
         (
             "weft_item_parents",
-            vec![
-                "space_id",
-                "child_key",
-                "alive",
-                "relation_id",
-                "parent_key",
-            ],
-            "edge_id",
+            vec!["space_id", "child_key", "alive", "relation_id", "edge_id"],
+            "parent_key",
         ),
     ] {
         let mut after = columns.clone();

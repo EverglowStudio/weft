@@ -178,7 +178,7 @@ pub(in crate::items) async fn create_schema(tx: &DatabaseTransaction) -> ItemRes
             for column in columns
                 .iter()
                 .copied()
-                .chain(["input_epoch", "valid_from", "valid_to"])
+                .chain(crate::items::schema::HISTORY_VALIDITY_KEYS)
             {
                 index.col(Alias::new(column));
             }

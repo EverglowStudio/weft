@@ -947,10 +947,7 @@ async fn endpoint_relation_users(
             "parent_key",
             &["relation_id", "alive", "position", "edge_id"][..],
         ),
-        (
-            "child_key",
-            &["alive", "relation_id", "parent_key", "edge_id"][..],
-        ),
+        ("child_key", &["alive", "relation_id", "edge_id"][..]),
     ] {
         let outgoing = endpoint_column == "parent_key";
         let mut after: Option<Expr> = None;
@@ -964,7 +961,6 @@ async fn endpoint_relation_users(
                 query.column(Alias::new("position"));
             } else {
                 // Self-loops were already validated in the outgoing pass.
-                query.column(Alias::new("parent_key"));
                 query.and_where(col("weft_item_edge", "parent_key").ne(endpoint.clone()));
             }
             if let Some(after) = after.take() {
@@ -991,11 +987,7 @@ async fn endpoint_relation_users(
                     Expr::value(last.try_get::<Vec<u8>>("", "position")?),
                 ]
             } else {
-                vec![
-                    alive,
-                    relation,
-                    Expr::value(last.try_get::<i64>("", "parent_key")?),
-                ]
+                vec![alive, relation]
             };
             values.push(Expr::value(last.try_get::<Vec<u8>>("", "owner_id")?));
             after = Some(Expr::tuple(values));
