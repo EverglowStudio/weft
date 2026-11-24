@@ -6,7 +6,7 @@ use crate::{
 };
 use sea_orm::{
     ActiveModelTrait,
-    sea_query::{Alias, Asterisk, IntoIden, TableRef},
+    sea_query::{Alias, Asterisk, Cond, IntoIden, TableRef},
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -267,11 +267,49 @@ async fn clone_subtree(
     Ok(Some(total))
 }
 
+#[derive(Clone)]
 struct FileVersion {
     incarnation: i64,
     bytes: weft_storage::items::ItemFile,
     mtime_ns: i64,
     revision: i64,
+}
+
+async fn load_file_versions(
+    tx: &DatabaseTransaction,
+    mount: &str,
+    sequence: i64,
+    file_ids: &[i64],
+) -> CatalogResult<BTreeMap<i64, FileVersion>> {
+    let representatives = Query::select()
+        .expr(Expr::col(vfs_entry::Column::ChildInode).min())
+        .from(vfs_entry::Entity)
+        .and_where(vfs_entry::Column::MountId.eq(mount))
+        .and_where(vfs_entry::Column::GenerationSequence.eq(sequence))
+        .and_where(vfs_entry::Column::FileId.is_in(file_ids.iter().copied()))
+        .and_where(vfs_entry::Column::Kind.eq(2))
+        .group_by_col(vfs_entry::Column::FileId)
+        .to_owned();
+    let mut versions = BTreeMap::new();
+    for row in vfs_entry::Entity::find()
+        .filter(vfs_entry::Column::MountId.eq(mount))
+        .filter(Expr::col(vfs_entry::Column::ChildInode).in_subquery(representatives))
+        .all(tx)
+        .await?
+    {
+        versions.insert(
+            row.file_id,
+            FileVersion {
+                incarnation: row.native_incarnation,
+                bytes: super::read::snapshot(&row)?
+                    .file
+                    .ok_or(CatalogError::Schema)?,
+                mtime_ns: row.mtime_ns,
+                revision: row.revision,
+            },
+        );
+    }
+    Ok(versions)
 }
 
 async fn append_derived_vfs_entries(
@@ -317,7 +355,8 @@ async fn append_derived_vfs_entries(
     let first = catalog::allocate_many(tx, mount, entries.len() as i64).await?;
     let file_ids = identities(tx, mount, &keys, first).await?;
     let mut item_keys = BTreeMap::new();
-    let mut files = BTreeMap::new();
+    let mut prior_files = BTreeMap::new();
+    let mut current_files = BTreeMap::new();
     if !canonical.is_empty() {
         let space = ItemSpaceKey {
             app_id: header.app_id.clone(),
@@ -337,39 +376,10 @@ async fn append_derived_vfs_entries(
         }
         // Fetch one representative per hard-linked file. Clones retain their content
         // incarnation even when the first occurrence in the previous generation retired.
-        let representatives = |sequence| {
-            Query::select()
-                .expr(Expr::col(vfs_entry::Column::ChildInode).min())
-                .from(vfs_entry::Entity)
-                .and_where(vfs_entry::Column::MountId.eq(mount))
-                .and_where(vfs_entry::Column::GenerationSequence.eq(sequence))
-                .and_where(vfs_entry::Column::FileId.is_in(file_ids.iter().copied()))
-                .and_where(vfs_entry::Column::Kind.eq(2))
-                .group_by_col(vfs_entry::Column::FileId)
-                .to_owned()
-        };
-        for sequence in previous.into_iter().chain([header.gen_seq]) {
-            for row in vfs_entry::Entity::find()
-                .filter(vfs_entry::Column::MountId.eq(mount))
-                .filter(
-                    Expr::col(vfs_entry::Column::ChildInode).in_subquery(representatives(sequence)),
-                )
-                .all(tx)
-                .await?
-            {
-                files.insert(
-                    row.file_id,
-                    FileVersion {
-                        incarnation: row.native_incarnation,
-                        bytes: super::read::snapshot(&row)?
-                            .file
-                            .ok_or(CatalogError::Schema)?,
-                        mtime_ns: row.mtime_ns,
-                        revision: row.revision,
-                    },
-                );
-            }
+        if let Some(sequence) = previous {
+            prior_files = load_file_versions(tx, mount, sequence, &file_ids).await?;
         }
+        current_files = load_file_versions(tx, mount, header.gen_seq, &file_ids).await?;
     }
     let revision = sql::number(sql::revision(tx).await?)?;
     let at = crate::native::now_ns()?;
@@ -398,15 +408,24 @@ async fn append_derived_vfs_entries(
                 canonical_item_id,
                 file,
             } => {
-                let version = files.entry(file_id).or_insert_with(|| FileVersion {
-                    incarnation: inode,
-                    bytes: file.clone(),
-                    mtime_ns: at,
-                    revision,
-                });
-                if &version.bytes != file {
-                    return Err(CatalogError::Conflict);
-                }
+                let version = if let Some(existing) = current_files.get(&file_id) {
+                    if &existing.bytes != file {
+                        return Err(CatalogError::Conflict);
+                    }
+                    existing.clone()
+                } else {
+                    let resolved = match prior_files.get(&file_id) {
+                        Some(prior) if &prior.bytes == file => prior.clone(),
+                        _ => FileVersion {
+                            incarnation: inode,
+                            bytes: file.clone(),
+                            mtime_ns: at,
+                            revision,
+                        },
+                    };
+                    current_files.insert(file_id, resolved.clone());
+                    resolved
+                };
                 mtime_ns = version.mtime_ns;
                 entry_revision = version.revision;
                 (
@@ -469,6 +488,42 @@ pub(super) async fn finalize_links(
     mount: &str,
     sequence: i64,
 ) -> CatalogResult<()> {
+    let conflicts = Query::select()
+        .column(vfs_entry::Column::FileId)
+        .from(vfs_entry::Entity)
+        .and_where(vfs_entry::Column::MountId.eq(mount))
+        .and_where(vfs_entry::Column::GenerationSequence.eq(sequence))
+        .and_where(vfs_entry::Column::Kind.eq(2))
+        .group_by_col(vfs_entry::Column::FileId)
+        .and_having(Expr::col(Asterisk).count().gt(1))
+        .cond_having(
+            Cond::any()
+                .add(
+                    Expr::col(vfs_entry::Column::CasHash)
+                        .min()
+                        .ne(Expr::col(vfs_entry::Column::CasHash).max()),
+                )
+                .add(
+                    Expr::col(vfs_entry::Column::Size)
+                        .min()
+                        .ne(Expr::col(vfs_entry::Column::Size).max()),
+                )
+                .add(
+                    Expr::col(vfs_entry::Column::MediaType)
+                        .min()
+                        .ne(Expr::col(vfs_entry::Column::MediaType).max()),
+                )
+                .add(
+                    Expr::col(vfs_entry::Column::NativeIncarnation)
+                        .min()
+                        .ne(Expr::col(vfs_entry::Column::NativeIncarnation).max()),
+                ),
+        )
+        .limit(1)
+        .to_owned();
+    if tx.query_one(&conflicts).await?.is_some() {
+        return Err(CatalogError::Conflict);
+    }
     let groups = Query::select()
         .column(vfs_entry::Column::FileId)
         .expr_as(Expr::col(Asterisk).count(), Alias::new("links"))

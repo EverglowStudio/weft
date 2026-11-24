@@ -1,6 +1,11 @@
 use super::*;
 use crate::entities::vfs_entry;
-use sea_orm::{DbBackend, QueryOrder, QuerySelect, QueryTrait, Statement};
+use sea_orm::{
+    ConnectionTrait, DbBackend, QueryOrder, QuerySelect, QueryTrait, Statement,
+    sea_query::{Alias, Expr, ExprTrait, Query},
+};
+use std::collections::BTreeSet;
+use std::sync::Mutex;
 
 struct Aliases {
     file: ItemFile,
@@ -540,5 +545,580 @@ async fn unchanged_head_and_reused_sibling_survive_reopen_with_exact_alias_links
         ));
     }
     assert_eq!(versions[0], versions[1]);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn partial_refresh_updates_single_file_bytes_with_new_incarnation() {
+    struct SingleFile {
+        canonical: String,
+        file: ItemFile,
+    }
+    impl DerivedNamespace for SingleFile {
+        fn prepare<'a>(
+            &'a self,
+            plan: &'a DerivedPlan,
+            _: &'a DerivedInputVersion,
+        ) -> DerivedFuture<'a, DerivedPlan> {
+            Box::pin(async move { Ok(plan.clone()) })
+        }
+        fn page<'a>(
+            &'a self,
+            binding: &'a DerivedBinding,
+            directory: &'a DerivedDirectory,
+            _: &'a str,
+            _: u32,
+        ) -> DerivedFuture<'a, DerivedPage> {
+            Box::pin(async move {
+                assert_eq!(directory, &binding.plan.root);
+                Ok(DerivedPage {
+                    entries: vec![DerivedEntry {
+                        name: "single.bin".into(),
+                        identity: b"single.bin".to_vec(),
+                        target: DerivedTarget::File {
+                            canonical_item_id: self.canonical.clone(),
+                            file: self.file.clone(),
+                        },
+                    }],
+                    through: String::new(),
+                    has_more: false,
+                })
+            })
+        }
+    }
+    let mut f = Materialized::open().await;
+    let mount = f.config.mount_id.clone();
+    let request = f.request(&id(), false);
+    let canonical = f.items["old"].clone();
+    f.catalog = f
+        .catalog
+        .clone()
+        .with_derived_namespace(Some(Arc::new(SingleFile {
+            canonical: canonical.clone(),
+            file: f.old.clone(),
+        })));
+    let (first, root0) = f.prepare(&request).await;
+    f.install(root0).await;
+    let public0 = f
+        .catalog
+        .lookup(&mount, request.parent, &request.name)
+        .await
+        .unwrap();
+    let before = f
+        .catalog
+        .lookup(&mount, public0.occurrence_id, "single.bin")
+        .await
+        .unwrap();
+    assert_eq!(before.file.as_ref(), Some(&f.old));
+
+    f.mutate(&[ItemMutation::SetFile {
+        item: ItemRef::Id(canonical.clone()),
+        file: f.new.clone(),
+    }])
+    .await;
+    f.catalog = f
+        .catalog
+        .clone()
+        .with_derived_namespace(Some(Arc::new(SingleFile {
+            canonical: canonical.clone(),
+            file: f.new.clone(),
+        })));
+    let next = f.catalog.begin_derived(&mount, &request).await.unwrap();
+    let dirty = BTreeSet::from([request.plan.root.key.clone()]);
+    let root1 = f
+        .catalog
+        .complete_derived_with_reuse(
+            &mount,
+            &next.binding,
+            &next.binding.plan,
+            Some((&first.binding, &dirty)),
+        )
+        .await
+        .unwrap();
+    f.install(root1).await;
+    let public1 = f
+        .catalog
+        .lookup(&mount, request.parent, &request.name)
+        .await
+        .unwrap();
+    let after = f
+        .catalog
+        .lookup(&mount, public1.occurrence_id, "single.bin")
+        .await
+        .unwrap();
+    assert_eq!(after.file_id, before.file_id);
+    assert_ne!(after.native_incarnation, before.native_incarnation);
+    assert_eq!(after.file.as_ref(), Some(&f.new));
+    let mut reader = f.cas.open_reader(&after.file.unwrap().hash).unwrap();
+    assert_eq!(reader.read_at(0, f.new.size).unwrap().as_ref(), NEW);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn partial_refresh_updates_shared_file_when_all_containing_dirs_are_dirty() {
+    let mut f = Materialized::open().await;
+    let mount = f.config.mount_id.clone();
+    let request = f.request(&id(), false);
+    let canonical = f.items["old"].clone();
+    f.catalog = f
+        .catalog
+        .clone()
+        .with_derived_namespace(Some(Arc::new(Aliases {
+            file: f.old.clone(),
+            canonical: canonical.clone(),
+            conflicting: false,
+        })));
+    let (first, root0) = f.prepare(&request).await;
+    f.install(root0).await;
+    let public0 = f
+        .catalog
+        .lookup(&mount, request.parent, &request.name)
+        .await
+        .unwrap();
+    let dir0 = f
+        .catalog
+        .lookup(&mount, public0.occurrence_id, "first")
+        .await
+        .unwrap();
+    let before = f
+        .catalog
+        .lookup(&mount, dir0.occurrence_id, "one.bin")
+        .await
+        .unwrap();
+
+    f.mutate(&[ItemMutation::SetFile {
+        item: ItemRef::Id(canonical.clone()),
+        file: f.new.clone(),
+    }])
+    .await;
+    f.catalog = f
+        .catalog
+        .clone()
+        .with_derived_namespace(Some(Arc::new(Aliases {
+            file: f.new.clone(),
+            canonical: canonical.clone(),
+            conflicting: false,
+        })));
+    let next = f.catalog.begin_derived(&mount, &request).await.unwrap();
+    let dirty = BTreeSet::from([
+        request.plan.root.key.clone(),
+        b"first".to_vec(),
+        b"second".to_vec(),
+    ]);
+    let root1 = f
+        .catalog
+        .complete_derived_with_reuse(
+            &mount,
+            &next.binding,
+            &next.binding.plan,
+            Some((&first.binding, &dirty)),
+        )
+        .await
+        .unwrap();
+    f.install(root1).await;
+    let public1 = f
+        .catalog
+        .lookup(&mount, request.parent, &request.name)
+        .await
+        .unwrap();
+    let mut after = Vec::new();
+    for (directory, name) in [("first", "one.bin"), ("second", "two.bin")] {
+        let dir = f
+            .catalog
+            .lookup(&mount, public1.occurrence_id, directory)
+            .await
+            .unwrap();
+        let entry = f
+            .catalog
+            .lookup(&mount, dir.occurrence_id, name)
+            .await
+            .unwrap();
+        let attrs = f
+            .catalog
+            .attributes_native(&mount, entry.occurrence_id, entry.native_incarnation)
+            .await
+            .unwrap();
+        assert_eq!(entry.file.as_ref(), Some(&f.new));
+        assert_eq!(entry.file_id, before.file_id);
+        assert_ne!(entry.native_incarnation, before.native_incarnation);
+        assert_eq!(attrs.attributes.link_count, 2);
+        after.push((
+            entry.native_incarnation,
+            attrs.attributes.modify_time_ns,
+            attrs.revision,
+        ));
+    }
+    assert_eq!(after[0], after[1]);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn partial_refresh_rejects_shared_file_byte_update_with_clean_sibling_in_both_orders() {
+    struct NestedShared {
+        file: ItemFile,
+        canonical: String,
+        dirty_before_clean: bool,
+        visited: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+    impl DerivedNamespace for NestedShared {
+        fn prepare<'a>(
+            &'a self,
+            plan: &'a DerivedPlan,
+            _: &'a DerivedInputVersion,
+        ) -> DerivedFuture<'a, DerivedPlan> {
+            Box::pin(async move { Ok(plan.clone()) })
+        }
+        fn page<'a>(
+            &'a self,
+            binding: &'a DerivedBinding,
+            directory: &'a DerivedDirectory,
+            _: &'a str,
+            _: u32,
+        ) -> DerivedFuture<'a, DerivedPage> {
+            Box::pin(async move {
+                self.visited.lock().unwrap().push(directory.key.clone());
+                let entries = if directory == &binding.plan.root {
+                    if self.dirty_before_clean {
+                        // Root compiles `dirty_a` (containing updated bytes) before `dirty_b`
+                        // clones `clean_sub` (containing stale bytes), exercising finalize_links.
+                        ["dirty_a", "dirty_b"]
+                    } else {
+                        // `second` is cloned eagerly during root processing before `first` is popped.
+                        ["first", "second"]
+                    }
+                    .map(|name| DerivedEntry {
+                        name: name.into(),
+                        identity: name.as_bytes().into(),
+                        target: DerivedTarget::Directory(DerivedDirectory {
+                            key: name.as_bytes().into(),
+                        }),
+                    })
+                    .to_vec()
+                } else if directory.key == b"dirty_b" {
+                    vec![DerivedEntry {
+                        name: "clean_sub".into(),
+                        identity: b"clean_sub".to_vec(),
+                        target: DerivedTarget::Directory(DerivedDirectory {
+                            key: b"clean_sub".to_vec(),
+                        }),
+                    }]
+                } else {
+                    let name = match directory.key.as_slice() {
+                        b"first" | b"dirty_a" => "one.bin",
+                        _ => "two.bin",
+                    };
+                    vec![DerivedEntry {
+                        name: name.into(),
+                        identity: name.as_bytes().into(),
+                        target: DerivedTarget::File {
+                            canonical_item_id: self.canonical.clone(),
+                            file: self.file.clone(),
+                        },
+                    }]
+                };
+                Ok(DerivedPage {
+                    entries,
+                    through: String::new(),
+                    has_more: false,
+                })
+            })
+        }
+    }
+
+    for dirty_before_clean in [false, true] {
+        let mut f = Materialized::open().await;
+        let mount = f.config.mount_id.clone();
+        let request = f.request(&id(), false);
+        let canonical = f.items["old"].clone();
+        let initial_visited = Arc::new(Mutex::new(Vec::new()));
+        f.catalog = f
+            .catalog
+            .clone()
+            .with_derived_namespace(Some(Arc::new(NestedShared {
+                file: f.old.clone(),
+                canonical: canonical.clone(),
+                dirty_before_clean,
+                visited: initial_visited,
+            })));
+        let (first, root0) = f.prepare(&request).await;
+        f.install(root0).await;
+
+        f.mutate(&[ItemMutation::SetFile {
+            item: ItemRef::Id(canonical.clone()),
+            file: f.new.clone(),
+        }])
+        .await;
+        let visited = Arc::new(Mutex::new(Vec::new()));
+        f.catalog = f
+            .catalog
+            .clone()
+            .with_derived_namespace(Some(Arc::new(NestedShared {
+                file: f.new.clone(),
+                canonical: canonical.clone(),
+                dirty_before_clean,
+                visited: visited.clone(),
+            })));
+        let next = f.catalog.begin_derived(&mount, &request).await.unwrap();
+        let dirty: BTreeSet<Vec<u8>> = if dirty_before_clean {
+            [
+                request.plan.root.key.clone(),
+                b"dirty_a".to_vec(),
+                b"dirty_b".to_vec(),
+            ]
+            .into()
+        } else {
+            [request.plan.root.key.clone(), b"first".to_vec()].into()
+        };
+        let result = f
+            .catalog
+            .complete_derived_with_reuse(
+                &mount,
+                &next.binding,
+                &next.binding.plan,
+                Some((&first.binding, &dirty)),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(CatalogError::Conflict)),
+            "dirty_before_clean={dirty_before_clean} got {result:?}"
+        );
+        let seen = visited.lock().unwrap().clone();
+        if dirty_before_clean {
+            assert!(seen.contains(&b"dirty_a".to_vec()));
+            assert!(seen.contains(&b"dirty_b".to_vec()));
+            assert!(!seen.contains(&b"clean_sub".to_vec()));
+        } else {
+            assert!(seen.contains(&b"first".to_vec()));
+            assert!(!seen.contains(&b"second".to_vec()));
+        }
+        f.retire(&next.binding.generation_id).await;
+        assert_eq!(f.headers().await, 1);
+
+        let public = f
+            .catalog
+            .lookup(&mount, request.parent, &request.name)
+            .await
+            .unwrap();
+        let (dir_one, dir_two) = if dirty_before_clean {
+            let dirty_a = f
+                .catalog
+                .lookup(&mount, public.occurrence_id, "dirty_a")
+                .await
+                .unwrap();
+            let dirty_b = f
+                .catalog
+                .lookup(&mount, public.occurrence_id, "dirty_b")
+                .await
+                .unwrap();
+            let clean_sub = f
+                .catalog
+                .lookup(&mount, dirty_b.occurrence_id, "clean_sub")
+                .await
+                .unwrap();
+            (dirty_a, clean_sub)
+        } else {
+            let one = f
+                .catalog
+                .lookup(&mount, public.occurrence_id, "first")
+                .await
+                .unwrap();
+            let two = f
+                .catalog
+                .lookup(&mount, public.occurrence_id, "second")
+                .await
+                .unwrap();
+            (one, two)
+        };
+        for (dir, name) in [(dir_one, "one.bin"), (dir_two, "two.bin")] {
+            let entry = f
+                .catalog
+                .lookup(&mount, dir.occurrence_id, name)
+                .await
+                .unwrap();
+            assert_eq!(entry.file.as_ref(), Some(&f.old));
+            let attrs = f
+                .catalog
+                .attributes_native(&mount, entry.occurrence_id, entry.native_incarnation)
+                .await
+                .unwrap();
+            assert_eq!(attrs.attributes.link_count, 2);
+        }
+        f.close().await;
+    }
+}
+
+async fn item_local_id(store: &Store, space: &ItemSpaceKey, item_id: &str) -> i64 {
+    let query = Query::select()
+        .column(Alias::new("local_id"))
+        .from(Alias::new("weft_item"))
+        .and_where(Expr::col(Alias::new("space_id")).eq(crate::sql::item_space(space)))
+        .and_where(Expr::col(Alias::new("item_id")).eq(crate::sql::uuid_bytes(item_id).unwrap()))
+        .to_owned();
+    store
+        .connection()
+        .query_one(&query)
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "local_id")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn sqlite_item_rebuild_reconciles_persisted_vfs_entry_item_keys_and_partial_clones() {
+    struct PartialAliases(Aliases);
+    impl DerivedNamespace for PartialAliases {
+        fn prepare<'a>(
+            &'a self,
+            plan: &'a DerivedPlan,
+            input: &'a DerivedInputVersion,
+        ) -> DerivedFuture<'a, DerivedPlan> {
+            self.0.prepare(plan, input)
+        }
+        fn page<'a>(
+            &'a self,
+            binding: &'a DerivedBinding,
+            directory: &'a DerivedDirectory,
+            after: &'a str,
+            limit: u32,
+        ) -> DerivedFuture<'a, DerivedPage> {
+            assert_ne!(
+                directory.key, b"second",
+                "clean sibling must be cloned from the reconciled generation"
+            );
+            self.0.page(binding, directory, after, limit)
+        }
+    }
+
+    let mut f = Materialized::open().await;
+    let mount = f.config.mount_id.clone();
+    let space_a = f.config.space.clone();
+    let canonical = f.items["old"].clone();
+    let request = f.request(&id(), false);
+    f.catalog = f
+        .catalog
+        .clone()
+        .with_derived_namespace(Some(Arc::new(Aliases {
+            file: f.old.clone(),
+            canonical: canonical.clone(),
+            conflicting: false,
+        })));
+    let (first, root0) = f.prepare(&request).await;
+    f.install(root0).await;
+
+    let local_id_before = item_local_id(&f.store, &space_a, &canonical).await;
+    let public0 = f
+        .catalog
+        .lookup(&mount, request.parent, &request.name)
+        .await
+        .unwrap();
+    let mut initial_inodes = Vec::new();
+    for (directory, name) in [("first", "one.bin"), ("second", "two.bin")] {
+        let dir = f
+            .catalog
+            .lookup(&mount, public0.occurrence_id, directory)
+            .await
+            .unwrap();
+        let entry = f
+            .catalog
+            .lookup(&mount, dir.occurrence_id, name)
+            .await
+            .unwrap();
+        let row = vfs_entry::Entity::find_by_id((mount.clone(), entry.occurrence_id.0 as i64))
+            .one(f.store.connection())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.item_key, Some(local_id_before));
+        initial_inodes.push(entry.occurrence_id.0 as i64);
+    }
+
+    let state_before = f.store.item_state(&space_a).await.unwrap();
+    let space_b = ItemSpaceKey {
+        app_id: "rebuild-other-space".into(),
+        workspace_id: id(),
+    };
+    let other = f
+        .store
+        .item_mutate(
+            &space_b,
+            &id(),
+            None,
+            &[create(
+                "other-file",
+                ItemContentKind::File,
+                Some(f.new.clone()),
+            )],
+        )
+        .await
+        .unwrap();
+    let other_local_id =
+        item_local_id(&f.store, &space_b, &other.created_items["other-file"]).await;
+    assert!(other_local_id > local_id_before);
+
+    let state_after = f.store.item_rebuild(&space_a).await.unwrap();
+    assert_eq!(state_after, state_before);
+    let local_id_after = item_local_id(&f.store, &space_a, &canonical).await;
+    assert_ne!(local_id_after, local_id_before);
+    assert!(local_id_after > other_local_id);
+
+    for child_inode in initial_inodes {
+        let row = vfs_entry::Entity::find_by_id((mount.clone(), child_inode))
+            .one(f.store.connection())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.item_key, Some(local_id_after));
+    }
+
+    f.catalog = f
+        .catalog
+        .clone()
+        .with_derived_namespace(Some(Arc::new(PartialAliases(Aliases {
+            file: f.old.clone(),
+            canonical: canonical.clone(),
+            conflicting: false,
+        }))));
+    f.mutate(&[ItemMutation::SetTitle {
+        item: ItemRef::Id(canonical.clone()),
+        title: "post-rebuild edit".into(),
+    }])
+    .await;
+    let next = f.catalog.begin_derived(&mount, &request).await.unwrap();
+    let dirty = BTreeSet::from([request.plan.root.key.clone(), b"first".to_vec()]);
+    let root1 = f
+        .catalog
+        .complete_derived_with_reuse(
+            &mount,
+            &next.binding,
+            &next.binding.plan,
+            Some((&first.binding, &dirty)),
+        )
+        .await
+        .unwrap();
+    f.install(root1).await;
+    let public1 = f
+        .catalog
+        .lookup(&mount, request.parent, &request.name)
+        .await
+        .unwrap();
+    for (directory, name) in [("first", "one.bin"), ("second", "two.bin")] {
+        let dir = f
+            .catalog
+            .lookup(&mount, public1.occurrence_id, directory)
+            .await
+            .unwrap();
+        let entry = f
+            .catalog
+            .lookup(&mount, dir.occurrence_id, name)
+            .await
+            .unwrap();
+        let row = vfs_entry::Entity::find_by_id((mount.clone(), entry.occurrence_id.0 as i64))
+            .one(f.store.connection())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.item_key, Some(local_id_after));
+    }
     f.close().await;
 }
