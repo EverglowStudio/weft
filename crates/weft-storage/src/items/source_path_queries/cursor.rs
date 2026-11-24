@@ -57,21 +57,19 @@ impl Position {
     }
 
     pub fn component(&self) -> ItemResult<Expr> {
-        let mut anchor = Query::select();
+        let mut anchor = rows("source_children", "anchor");
         anchor
-            .expr(col("anchor", "component"))
-            .from_as("source_children", "anchor")
-            .and_where(
-                col("anchor", "namespace_id").eq(physical_keys::uuid_bytes(&self.namespace_id)?),
-            )
-            .and_where(col("anchor", "child_kind").eq(self.kind))
-            .and_where(
-                col("anchor", "anchor_source").eq(physical_keys::uuid_bytes(&self.anchor_source)?),
-            );
+            .column(("anchor", "component"))
+            .and_where(col("anchor", "child_kind").eq(self.kind));
+        let mut identity = vec![
+            ("namespace_id", &self.namespace_id),
+            ("anchor_source", &self.anchor_source),
+        ];
         if self.kind == 2 {
-            anchor
-                .and_where(col("anchor", "path_id").eq(physical_keys::uuid_bytes(&self.path_id)?))
-                .and_where(col("anchor", "edge_id").eq(physical_keys::uuid_bytes(&self.edge_id)?));
+            identity.extend([("path_id", &self.path_id), ("edge_id", &self.edge_id)]);
+        }
+        for (column, id) in identity {
+            anchor.and_where(col("anchor", column).eq(physical_keys::uuid_bytes(id)?));
         }
         anchor.limit(1);
         Ok(Expr::from(anchor))
@@ -86,14 +84,6 @@ impl Position {
                 physical_keys::uuid_bytes(id)
             }
         };
-        let columns = [
-            "component",
-            "child_kind",
-            "namespace_id",
-            "source_id",
-            "path_id",
-            "edge_id",
-        ];
         let values = [
             self.component()?,
             Expr::val(self.kind),
@@ -103,7 +93,7 @@ impl Position {
             Expr::val(trailing(&self.edge_id)?),
         ];
         Ok(Cond::all()
-            .add(Expr::tuple(columns.map(|name| col(alias, name))).gt(Expr::tuple(values))))
+            .add(Expr::tuple(sql::KEYS.map(|name| col(alias, name))).gt(Expr::tuple(values))))
     }
 }
 

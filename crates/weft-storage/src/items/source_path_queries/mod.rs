@@ -29,7 +29,8 @@ use serde::{Deserialize, Serialize};
 
 use query_dsl::MAX_CURSOR;
 
-use query_dsl::col;
+use ItemSourceChildIdentity as Identity;
+use query_dsl::{BindRelations, Graph, Snapshot, col, field, rows};
 
 struct Prepared {
     select: SelectStatement,
@@ -67,14 +68,10 @@ async fn prepare(
     let mut plan = selection::plan(input, key, request)?;
     plan.add_steps(&request.source_steps)?;
     plan.add_index(&request.path);
-    if let Some(
-        ItemSourceChildIdentity::DirectoryHash { component_path, .. }
-        | ItemSourceChildIdentity::DirectoryPrefix { component_path, .. },
-    ) = &request.identity
-    {
-        plan.add_index(component_path);
+    if let Some(path) = request.component_path() {
+        plan.add_index(path);
     }
-    if let Some(ItemSourceChildIdentity::Files {
+    if let Some(Identity::Files {
         source_predicate,
         file_predicate,
     }) = &request.identity
@@ -84,7 +81,7 @@ async fn prepare(
         plan.add_order(validate::predicate_query(source_predicate));
         plan.add_order(validate::predicate_query(file_predicate));
     }
-    plan.admit(tx, key, input).await?;
+    plan.admit(tx).await?;
     // Page size is deliberately not an identity; a caller may change it on resume.
     let context = queries::read_point_binding(
         point,
@@ -112,7 +109,7 @@ async fn prepare(
         None
     };
     let mut hash_probe = None;
-    let components = if let Some(ItemSourceChildIdentity::DirectoryHash {
+    let components = if let Some(Identity::DirectoryHash {
         value_hash,
         component_path,
     }) = &request.identity
@@ -148,80 +145,53 @@ async fn prepare(
 }
 
 impl Store {
-    query_dsl::current_item_reads! {
-    item_source_children => item_source_children_at(ItemSourceChildrenRequest) -> ItemSourceChildrenPage;
-    /// Explain exactly the production page/lookup plan, including its anchor.
-    item_source_children_explain => item_source_children_explain_at(ItemSourceChildrenRequest) -> Vec<String>;
+    query_dsl::snapshot_reads! {
+        item_source_children => item_source_children_at(ItemSourceChildrenRequest) -> ItemSourceChildrenPage: read_page, expected => normalized;
+        item_source_children_explain => item_source_children_explain_at(ItemSourceChildrenRequest) -> Vec<String>: explain_page, expected => normalized;
+    }
+}
+
+impl ItemSourceChildrenRequest {
+    async fn prepared(&self, read: Snapshot<'_>) -> ItemResult<Prepared> {
+        prepare(read.tx, read.input, read.key, read.point, self).await
     }
 
-    /// Admission, source witnesses, resume anchors and hydration all use point.
-    pub async fn item_source_children_at(
-        &self,
-        key: &ItemSpaceKey,
-        point: &ItemReadPoint,
-        request: &ItemSourceChildrenRequest,
-    ) -> ItemResult<ItemSourceChildrenPage> {
-        let request = validate::request(request)?;
-        self.read_item_query(key, point, Some(&request.expected), async |tx, input| {
-            let mut prepared = prepare(tx, input, key, point, &request).await?;
-            let rows = db!(tx.query_all(&prepared.select))?;
-            let (entries, through, has_more) = if matches!(
-                request.identity,
-                Some(
-                    ItemSourceChildIdentity::DirectoryHash { .. }
-                        | ItemSourceChildIdentity::DirectoryPrefix { .. }
-                        | ItemSourceChildIdentity::Files { .. }
-                )
-            ) {
-                // Exact identity reads must return all matching occurrences.
-                if rows.len() > MAX_ITEM_PAGE as usize {
-                    return Err(ItemError::Capacity);
-                }
-                (
-                    rows.iter()
-                        .map(|row| sql::entry(row, &request))
-                        .collect::<ItemResult<_>>()?,
-                    String::new(),
-                    false,
-                )
-            } else {
-                let entries = prepared.cursor.page(
-                    rows,
-                    request.limit,
-                    |row| sql::entry(row, &request),
-                    |row, _| Ok(Some(cursor::Position::row(row)?)),
-                )?;
-                (entries, prepared.cursor.encode()?, !prepared.cursor.done)
-            };
-            let result = ItemSourceChildrenPage {
-                entries,
-                through,
-                has_more,
-                version: prepared.cursor.stamp,
-            };
-            result.validate()?;
-            Ok(result)
-        })
-        .await
-    }
-
-    pub async fn item_source_children_explain_at(
-        &self,
-        key: &ItemSpaceKey,
-        point: &ItemReadPoint,
-        request: &ItemSourceChildrenRequest,
-    ) -> ItemResult<Vec<String>> {
-        let request = validate::request(request)?;
-        self.read_item_query(key, point, Some(&request.expected), async |tx, input| {
-            let prepared = prepare(tx, input, key, point, &request).await?;
-            let mut result = Vec::new();
-            if let Some(probe) = prepared.hash_probe {
-                result.extend(query_dsl::explain(tx, &probe).await?);
+    async fn read_page(&self, read: Snapshot<'_>) -> ItemResult<ItemSourceChildrenPage> {
+        let mut plan = self.prepared(read).await?;
+        let rows = read.all(&plan.select).await?;
+        let entry = |row: &QueryResult| sql::entry(row, self);
+        let (entries, through, has_more) = if self.full_lookup() {
+            if rows.len() > MAX_ITEM_PAGE as usize {
+                return Err(ItemError::Capacity);
             }
-            result.extend(query_dsl::explain(tx, &prepared.select).await?);
-            transport::bounded_json(&result, MAX_ITEM_PAGE_BYTES)?;
-            Ok(result)
-        })
-        .await
+            (
+                rows.iter().map(entry).collect::<ItemResult<_>>()?,
+                String::new(),
+                false,
+            )
+        } else {
+            let entries = plan.cursor.page(rows, self.limit, entry, |row, _| {
+                Ok(Some(cursor::Position::row(row)?))
+            })?;
+            (entries, plan.cursor.encode()?, !plan.cursor.done)
+        };
+        let page = ItemSourceChildrenPage {
+            entries,
+            through,
+            has_more,
+            version: plan.cursor.stamp,
+        };
+        page.validate()?;
+        Ok(page)
+    }
+
+    async fn explain_page(&self, read: Snapshot<'_>) -> ItemResult<Vec<String>> {
+        let plan = self.prepared(read).await?;
+        let mut details = vec![];
+        for q in plan.hash_probe.iter().chain([&plan.select]) {
+            details.extend(query_dsl::explain(read.tx, q).await?);
+        }
+        transport::bounded_json(&details, MAX_ITEM_PAGE_BYTES)?;
+        Ok(details)
     }
 }

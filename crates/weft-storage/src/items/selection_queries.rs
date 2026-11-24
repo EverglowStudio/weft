@@ -4,7 +4,6 @@ mod composite;
 pub(in crate::items) mod groups;
 pub(in crate::items) mod plan;
 mod related;
-mod support;
 pub(in crate::items) mod validate;
 
 use super::{
@@ -16,8 +15,8 @@ use crate::{Store, repository::db};
 use sea_orm::{
     ConnectionTrait, DatabaseTransaction, DbBackend, QueryResult,
     sea_query::{
-        Alias, CommonTableExpression, Cond, Expr, ExprTrait, Func, JoinType, Order, Query,
-        SelectStatement, UnionType, WithClause,
+        Alias, Cond, Expr, ExprTrait, Func, JoinType, Order, Query, SelectStatement, UnionType,
+        WithClause,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -25,8 +24,8 @@ use serde::{Deserialize, Serialize};
 const CURSOR_VERSION: u8 = 4;
 use query_dsl::MAX_CURSOR;
 
-use query_dsl::col;
-fn direction_sql(value: ItemSortDirection) -> Order {
+use query_dsl::{BindRelations, Graph, Snapshot, col, count_rows, field, rows};
+pub(in crate::items) fn direction_sql(value: ItemSortDirection) -> Order {
     match value {
         ItemSortDirection::Asc => Order::Asc,
         ItemSortDirection::Desc => Order::Desc,
@@ -64,13 +63,14 @@ enum Request<'a> {
     Count(&'a ItemSelectionCountRequest),
     Assertions(&'a ItemAssertionRequest),
 }
-impl Request<'_> {
-    fn scope(&self) -> &ItemSelectionScope {
+impl<'a> Request<'a> {
+    fn scope(self) -> composite::Scope<'a> {
+        use composite::Scope::*;
         match self {
-            Self::Groups(r) => &r.scope,
-            Self::Members(r) => &r.scope,
-            Self::Count(r) => &r.scope,
-            Self::Assertions(r) => &r.selection.scope,
+            Self::Groups(r) => Units(&r.scope),
+            Self::Members(r) => Units(&r.scope),
+            Self::Count(r) => Units(&r.scope),
+            Self::Assertions(r) => Assertions(&r.selection),
         }
     }
     fn page(&self) -> (&str, Option<u32>) {
@@ -86,31 +86,16 @@ impl Request<'_> {
         if after.len() > MAX_CURSOR || limit.is_some_and(|n| !(1..=MAX_ITEM_PAGE).contains(&n)) {
             return Err(ItemError::InvalidPage);
         }
-        let mut budget = validate::Budget::default();
-        if !matches!(self, Self::Assertions(_)) {
-            budget.scope(self.scope())?;
-        }
+        let mut budget = self.scope().budget()?;
         match self {
             Self::Groups(r) => budget.selector(&r.selector)?,
             Self::Members(r) if r.order.len() > 4 => return Err(ItemError::InvalidPage),
             Self::Assertions(r) => {
-                budget.assertions(&r.selection)?;
                 assertions::validate_order(&r.order)?;
             }
             _ => {}
         }
         Ok(())
-    }
-    fn bytes(&self) -> ItemResult<()> {
-        let bound = MAX_ITEM_COMMAND_BYTES;
-        match self {
-            Self::Groups(r) => transport::bounded_json(r, bound),
-            Self::Members(r) => transport::bounded_json(r, bound),
-            Self::Assertions(r) => transport::bounded_json(r, bound),
-            Self::Count(r) => transport::bounded_json(r, bound),
-        }
-        .map(|_| ())
-        .map_err(|_| ItemError::InvalidPage)
     }
 }
 
@@ -121,7 +106,9 @@ macro_rules! request_validation {
             pub fn validate(&self) -> ItemResult<()> {
                 let request = Request::$kind(self);
                 request.raw()?;
-                request.bytes()
+                transport::bounded_json(self, MAX_ITEM_COMMAND_BYTES)
+                    .map(drop)
+                    .map_err(|_| ItemError::InvalidPage)
             }
         }
     };
@@ -148,158 +135,85 @@ struct Prepared {
     date: Option<date_queries::DateUnitPlan>,
 }
 
-async fn read_selection<T>(
-    store: &Store,
-    key: &ItemSpaceKey,
-    point: &ItemReadPoint,
-    request: Request<'_>,
-    execute: impl AsyncFnOnce(&DatabaseTransaction, Prepared) -> ItemResult<T>,
-) -> ItemResult<T> {
-    request.raw()?;
-    request.bytes()?;
-    let expected = match request {
-        Request::Assertions(r) => Some(&r.selection.expected),
-        _ => None,
-    };
-    store
-        .read_item_query(key, point, expected, async |tx, input| {
-            let selector = if let Request::Groups(r) = request {
-                Some(validate::selector(&r.selector)?)
-            } else {
-                None
-            };
-            let mut plan = if let Request::Assertions(r) = request {
-                plan::Plan::assertions(input, key, &r.selection, None)?
-            } else if let Some(selector) = &selector {
-                plan::Plan::for_groups(input, key, request.scope(), selector)?
-            } else {
-                plan::Plan::new(input, key, request.scope())?
-            };
-            if let Some(selector) = &selector {
-                plan.add_selector(selector)?;
-            }
-            let order = if let Request::Members(r) = request {
-                let order = graph_queries::date_order_query(&r.order)?;
-                plan.add_order(order.clone());
-                Some(order)
-            } else {
-                None
-            };
-            if let Request::Assertions(r) = request {
-                for order in &r.order {
-                    if let ItemAssertionOrder::EdgeInteger { path, .. } = order {
-                        plan.add_index(path);
-                    }
+impl Request<'_> {
+    async fn prepare(self, read: Snapshot<'_>) -> ItemResult<Prepared> {
+        let Snapshot { tx, input, key, .. } = read;
+        let request = self;
+        let group = if let Request::Groups(r) = request {
+            Some(&r.selector)
+        } else {
+            None
+        };
+        let (mut plan, selector) = self.scope().plan(read, group)?;
+        let order = if let Request::Members(r) = request {
+            let order = graph_queries::date_order_query(&r.order)?;
+            plan.add_order(order.clone());
+            Some(order)
+        } else {
+            None
+        };
+        if let Request::Assertions(r) = request {
+            for order in &r.order {
+                if let ItemAssertionOrder::EdgeInteger { path, .. } = order {
+                    plan.add_index(path);
                 }
             }
-            let binding = match request {
-                Request::Groups(r) => plan.binding(key, &("groups", &selector, r.direction))?,
-                Request::Members(_) => plan.binding(key, &("members", &order))?,
-                Request::Count(r) => plan.binding(key, &("count", r.mode))?,
-                Request::Assertions(r) => {
-                    composite::binding(key, &plan, &("assertions", &r.order, &r.identity))?
-                }
-            };
-            let binding = queries::read_point_binding(point, &binding)?;
-            let cursor = Cursor::new(request.page().0, binding, input.version().clone())?;
-            plan.admit(tx, key, input).await?;
-            let mut ordering = None;
-            let mut select =
-                match request {
-                    Request::Groups(r) => {
-                        let after = match &cursor.position {
-                            Position::Start => None,
-                            Position::Group { key } => Some(key),
-                            _ => return Err(ItemError::InvalidPage),
-                        };
-                        groups::select(
-                            input,
-                            key,
-                            &plan,
-                            selector.as_ref().ok_or(ItemError::InvalidPage)?,
-                            r.direction,
-                            after,
-                            tx.get_database_backend(),
-                            r.limit,
-                        )?
-                    }
-                    Request::Members(r) => {
-                        let after = match &cursor.position {
-                            Position::Start => "",
-                            Position::Member { cursor } => cursor,
-                            _ => return Err(ItemError::InvalidPage),
-                        };
-                        let sorted = graph_queries::DateOrdering::new(
-                            order.ok_or(ItemError::InvalidPage)?,
-                            cursor.binding.clone(),
-                            after,
-                        )?;
-                        let mut select = plan::units();
-                        // Keep admitted units ahead of summary hydration on SQLite.
-                        // COALESCE prevents the member cursor range from propagating
-                        // into the admitted Item lookup, preserving the binary unit ID.
-                        select
-                            .clear_selects()
-                            .cross_join(input.table_as(QueryTable::Item, "i"))
-                            .cond_where(
-                                Cond::all()
-                                    .add(input.scope(key, "i"))
-                                    .add(col("i", "item_id").eq(Func::coalesce([
-                                        col("u", "unit_id"),
-                                        col("u", "unit_id"),
-                                    ])))
-                                    .add(col("i", "alive").eq(true)),
-                            );
-                        plan::summaries(&mut select, "i");
-                        select
-                            .order_by(("i", "item_id"), Order::Asc)
-                            .limit(u64::from(r.limit) + 1);
-                        sorted.apply(input, &mut select, key, tx.get_database_backend())?;
-                        let page = if let Some(date) = &plan.date {
-                            date.ordered_unknown_page(r, &sorted, tx.get_database_backend())?
-                        } else {
-                            None
-                        };
-                        ordering = Some(sorted);
-                        page.unwrap_or_else(|| plan.finish(select))
-                    }
-                    Request::Count(r) => {
-                        let mut units = plan::units();
-                        if let DateCountMode::Threshold { threshold } = r.mode {
-                            units.limit(u64::from(threshold) + 1);
-                        }
-                        plan.finish(
-                            Query::select()
-                                .expr_as(Expr::val(1).count(), "n")
-                                .from_subquery(units, "count_units")
-                                .to_owned(),
-                        )
-                    }
-                    Request::Assertions(r) => {
-                        let after = match &cursor.position {
-                            Position::Start => None,
-                            Position::Assertion { position } => Some(position),
-                            _ => return Err(ItemError::InvalidPage),
-                        };
-                        assertions::select(input, key, &plan, r, after, tx.get_database_backend())?
-                    }
+        }
+        let binding = match request {
+            Request::Groups(r) => plan.binding(key, &("groups", &selector, r.direction))?,
+            Request::Members(_) => plan.binding(key, &("members", &order))?,
+            Request::Count(r) => plan.binding(key, &("count", r.mode))?,
+            Request::Assertions(r) => {
+                composite::binding(key, &plan, &("assertions", &r.order, &r.identity))?
+            }
+        };
+        let binding = read.binding(&binding)?;
+        let cursor = Cursor::new(request.page().0, binding, input.version().clone())?;
+        plan.admit(tx).await?;
+        let mut ordering = None;
+        let mut select = match request {
+            Request::Groups(r) => cursor.group_select(
+                &plan,
+                selector.as_ref().ok_or(ItemError::InvalidPage)?,
+                r.direction,
+                r.limit,
+            )?,
+            Request::Members(r) => {
+                let after = match &cursor.position {
+                    Position::Start => "",
+                    Position::Member { cursor } => cursor,
+                    _ => return Err(ItemError::InvalidPage),
                 };
-            if cursor.done {
-                select.and_where(Expr::val(false));
+                let sorted = graph_queries::DateOrdering::new(
+                    order.ok_or(ItemError::InvalidPage)?,
+                    cursor.binding.clone(),
+                    after,
+                )?;
+                let page = r.member_page(&plan, &sorted)?;
+                ordering = Some(sorted);
+                page
             }
-            graph_queries::require_bindings(tx.get_database_backend(), &select)?;
-            execute(
-                tx,
-                Prepared {
-                    select,
-                    cursor,
-                    ordering,
-                    date: plan.date,
-                },
-            )
-            .await
+            Request::Count(r) => plan.finish(count_rows(plan::units(), r.mode, "count_units")),
+            Request::Assertions(r) => {
+                let after = match &cursor.position {
+                    Position::Start => None,
+                    Position::Assertion { position } => Some(position),
+                    _ => return Err(ItemError::InvalidPage),
+                };
+                assertions::select(&plan, r, after)?
+            }
+        };
+        if cursor.done && !matches!(request, Request::Groups(_)) {
+            select.and_where(Expr::val(false));
+        }
+        graph_queries::require_bindings(tx.get_database_backend(), &select)?;
+        Ok(Prepared {
+            select,
+            cursor,
+            ordering,
+            date: plan.date,
         })
-        .await
+    }
 }
 
 fn bounded<T: Serialize>(value: T) -> ItemResult<T> {
@@ -308,6 +222,24 @@ fn bounded<T: Serialize>(value: T) -> ItemResult<T> {
 }
 
 impl Cursor {
+    fn group_select(
+        &self,
+        plan: &plan::Plan,
+        selector: &ItemGroupSelector,
+        direction: ItemSortDirection,
+        limit: u32,
+    ) -> ItemResult<SelectStatement> {
+        let after = match &self.position {
+            Position::Start => None,
+            Position::Group { key } => Some(key),
+            _ => return Err(ItemError::InvalidPage),
+        };
+        let mut select = groups::select(plan, selector, direction, after, limit)?;
+        if self.done {
+            select.and_where(Expr::val(false));
+        }
+        Ok(select)
+    }
     fn groups(&mut self, rows: Vec<QueryResult>, limit: u32) -> ItemResult<ItemGroupPage> {
         let entries = self.page(rows, limit, groups::group_key, |row, _| {
             Ok(Position::Group {
@@ -324,149 +256,155 @@ impl Cursor {
 }
 
 impl Store {
+    query_dsl::snapshot_reads! {
+        item_selection_groups => item_selection_groups_at(ItemGroupRequest) -> ItemGroupPage: read;
+        item_selection_members => item_selection_members_at(ItemSelectionMemberRequest) -> ItemSelectionMemberPage: read;
+        item_selection_count => item_selection_count_at(ItemSelectionCountRequest) -> DateCount: read;
+        item_selection_assertions => item_selection_assertions_at(ItemAssertionRequest) -> ItemAssertionPage: read, selection.expected;
+    }
     query_dsl::current_item_reads! {
-    /// Distinct exact group keys; no implicit per-group counts or title hydration.
-    item_selection_groups => item_selection_groups_at(ItemGroupRequest) -> ItemGroupPage;
-    /// Unique selected Item units ordered by the canonical multi-key engine.
-    item_selection_members => item_selection_members_at(ItemSelectionMemberRequest) -> ItemSelectionMemberPage;
-    /// Threshold probes return at most threshold+1 units; exact counts are explicit.
-    item_selection_count => item_selection_count_at(ItemSelectionCountRequest) -> DateCount;
-    /// Page every final assertion without collapsing repeated File targets or Works.
-    item_selection_assertions => item_selection_assertions_at(ItemAssertionRequest) -> ItemAssertionPage;
-    /// Explain the identical production builder, after the same snapshot admission.
-    item_selection_explain => item_selection_explain_at(ItemSelectionExplainRequest) -> Vec<String>;
+        item_selection_explain => item_selection_explain_at(ItemSelectionExplainRequest) -> Vec<String>;
     }
 
-    pub async fn item_selection_groups_at(
-        &self,
-        key: &ItemSpaceKey,
-        point: &ItemReadPoint,
-        request: &ItemGroupRequest,
-    ) -> ItemResult<ItemGroupPage> {
-        read_selection(
-            self,
-            key,
-            point,
-            Request::Groups(request),
-            async |tx, mut prepared| {
-                let rows = db!(tx.query_all(&prepared.select))?;
-                prepared.cursor.groups(rows, request.limit)
-            },
-        )
-        .await
-    }
-
-    pub async fn item_selection_members_at(
-        &self,
-        key: &ItemSpaceKey,
-        point: &ItemReadPoint,
-        request: &ItemSelectionMemberRequest,
-    ) -> ItemResult<ItemSelectionMemberPage> {
-        read_selection(
-            self,
-            key,
-            point,
-            Request::Members(request),
-            async |tx, mut prepared| {
-                let rows = db!(tx.query_all(&prepared.select))?;
-                let ordering = prepared.ordering.ok_or(ItemError::InvalidPage)?;
-                let entries =
-                    prepared
-                        .cursor
-                        .page(rows, request.limit, queries::summary, |row, item| {
-                            Ok(Position::Member {
-                                cursor: ordering.encode(row, item)?,
-                            })
-                        })?;
-                bounded(ItemSelectionMemberPage {
-                    entries,
-                    through: prepared.cursor.encode()?,
-                    has_more: !prepared.cursor.done,
-                    version: prepared.cursor.stamp,
-                })
-            },
-        )
-        .await
-    }
-
-    pub async fn item_selection_count_at(
-        &self,
-        key: &ItemSpaceKey,
-        point: &ItemReadPoint,
-        request: &ItemSelectionCountRequest,
-    ) -> ItemResult<DateCount> {
-        read_selection(
-            self,
-            key,
-            point,
-            Request::Count(request),
-            async |tx, prepared| query_dsl::count(tx, &prepared.select, request.mode).await,
-        )
-        .await
-    }
-
-    pub async fn item_selection_assertions_at(
-        &self,
-        key: &ItemSpaceKey,
-        point: &ItemReadPoint,
-        request: &ItemAssertionRequest,
-    ) -> ItemResult<ItemAssertionPage> {
-        read_selection(
-            self,
-            key,
-            point,
-            Request::Assertions(request),
-            async |tx, mut prepared| {
-                let rows = db!(tx.query_all(&prepared.select))?;
-                let entries = prepared.cursor.page(
-                    rows,
-                    request.limit,
-                    |row| {
-                        let (field_used, family) = match &prepared.date {
-                            Some(date) => date.field_metadata(row.try_get("", "date_priority")?)?,
-                            None => (None, None),
-                        };
-                        Ok(ItemAssertion {
-                            field_used,
-                            family,
-                            unit_id: physical_keys::uuid_result(&row, "", "unit_id")?,
-                            item: queries::summary(&row)?,
-                            edge: queries::edge_value(&row)?,
-                        })
-                    },
-                    |row, _| {
-                        Ok(Position::Assertion {
-                            position: assertions::Position::row(row, &request.order)?,
-                        })
-                    },
-                )?;
-                bounded(ItemAssertionPage {
-                    entries,
-                    through: prepared.cursor.encode()?,
-                    has_more: !prepared.cursor.done,
-                    version: prepared.cursor.stamp,
-                })
-            },
-        )
-        .await
-    }
-
+    /// Use the same snapshot, expected version, cursor and production statement as the corresponding read.
     pub async fn item_selection_explain_at(
         &self,
         key: &ItemSpaceKey,
         point: &ItemReadPoint,
         request: &ItemSelectionExplainRequest,
     ) -> ItemResult<Vec<String>> {
-        let request = match request {
+        request.validate()?;
+        let query = match request {
             ItemSelectionExplainRequest::Groups { request } => Request::Groups(request),
             ItemSelectionExplainRequest::Members { request } => Request::Members(request),
             ItemSelectionExplainRequest::Count { request } => Request::Count(request),
             ItemSelectionExplainRequest::Assertions { request } => Request::Assertions(request),
         };
-        read_selection(self, key, point, request, async |tx, prepared| {
-            let result = query_dsl::explain(tx, &prepared.select).await?;
-            bounded(result)
+        let expected = match query {
+            Request::Assertions(r) => Some(&r.selection.expected),
+            _ => None,
+        };
+        self.read_item_query(key, point, expected, async |tx, input| {
+            let plan = query
+                .prepare(Snapshot {
+                    tx,
+                    input,
+                    key,
+                    point,
+                })
+                .await?;
+            bounded(query_dsl::explain(tx, &plan.select).await?)
         })
         .await
+    }
+}
+
+impl ItemGroupRequest {
+    async fn read(&self, read: Snapshot<'_>) -> ItemResult<ItemGroupPage> {
+        let mut plan = Request::Groups(self).prepare(read).await?;
+        plan.cursor
+            .groups(read.all(&plan.select).await?, self.limit)
+    }
+}
+
+impl ItemSelectionMemberRequest {
+    fn member_page(
+        &self,
+        plan: &plan::Plan,
+        order: &graph_queries::DateOrdering,
+    ) -> ItemResult<SelectStatement> {
+        let graph = plan.graph(true);
+        let backend = plan.input.backend();
+        if let Some(date) = &plan.date
+            && let Some(page) = date.ordered_unknown_page(self, order, backend)?
+        {
+            return Ok(page);
+        }
+        // Preserve the admitted driver when a continuation also bounds Item UUID.
+        let unit = col("u", "unit_id");
+        let mut page = rows("selection_units", "u");
+        graph.item(
+            &mut page,
+            "i",
+            "item_id",
+            Func::coalesce([unit.clone(), unit]).into(),
+        );
+        plan::summaries(&mut page, "i");
+        page.order_by(("i", "item_id"), Order::Asc)
+            .limit(u64::from(self.limit) + 1);
+        order.apply(&plan.input, &mut page, &plan.key, backend)?;
+        Ok(plan.finish(page))
+    }
+
+    async fn read(&self, read: Snapshot<'_>) -> ItemResult<ItemSelectionMemberPage> {
+        let Prepared {
+            select,
+            mut cursor,
+            ordering,
+            ..
+        } = Request::Members(self).prepare(read).await?;
+        let ordering = ordering.ok_or(ItemError::InvalidPage)?;
+        let entries = cursor.page(
+            read.all(&select).await?,
+            self.limit,
+            queries::summary,
+            |row, item| {
+                Ok(Position::Member {
+                    cursor: ordering.encode(row, item)?,
+                })
+            },
+        )?;
+        bounded(ItemSelectionMemberPage {
+            entries,
+            through: cursor.encode()?,
+            has_more: !cursor.done,
+            version: cursor.stamp,
+        })
+    }
+}
+
+impl ItemSelectionCountRequest {
+    async fn read(&self, read: Snapshot<'_>) -> ItemResult<DateCount> {
+        let plan = Request::Count(self).prepare(read).await?;
+        query_dsl::count(read.tx, &plan.select, self.mode).await
+    }
+}
+
+impl ItemAssertionRequest {
+    async fn read(&self, read: Snapshot<'_>) -> ItemResult<ItemAssertionPage> {
+        let Prepared {
+            select,
+            mut cursor,
+            date,
+            ..
+        } = Request::Assertions(self).prepare(read).await?;
+        let entries = cursor.page(
+            read.all(&select).await?,
+            self.limit,
+            |row| {
+                let (field_used, family) = match &date {
+                    Some(date) => date.field_metadata(row.try_get("", "date_priority")?)?,
+                    None => (None, None),
+                };
+                Ok(ItemAssertion {
+                    field_used,
+                    family,
+                    unit_id: physical_keys::uuid_result(row, "", "unit_id")?,
+                    item: queries::summary(row)?,
+                    edge: queries::edge_value(row)?,
+                })
+            },
+            |row, _| {
+                Ok(Position::Assertion {
+                    position: assertions::Position::row(row, &self.order)?,
+                })
+            },
+        )?;
+        bounded(ItemAssertionPage {
+            entries,
+            through: cursor.encode()?,
+            has_more: !cursor.done,
+            version: cursor.stamp,
+        })
     }
 }

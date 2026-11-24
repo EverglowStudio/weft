@@ -22,13 +22,7 @@ fn constant(value: i32) -> Expr {
     Expr::Constant(value.into())
 }
 
-fn union(select: &mut Option<SelectStatement>, row: SelectStatement) {
-    if let Some(select) = select {
-        select.union(UnionType::All, row);
-    } else {
-        *select = Some(row);
-    }
-}
+use sql::union;
 
 impl<'a> Seek<'a> {
     fn calendar_select(
@@ -49,22 +43,14 @@ impl<'a> Seek<'a> {
             seek.unit_predicate = None;
         }
         let mut with = plan.admitted.clone();
-        with.cte(
-            selection::cte(
-                UNITS,
-                Query::select()
-                    .columns(["unit_id", "unit_key"])
-                    .from("date_units")
-                    .to_owned(),
-            )
-            .materialized(true)
-            .to_owned(),
-        );
-        with.cte(
-            selection::cte(PATHS, seek.paths.clone())
-                .materialized(true)
+        with.materialize(
+            UNITS,
+            Query::select()
+                .columns(["unit_id", "unit_key"])
+                .from("date_units")
                 .to_owned(),
         );
+        with.materialize(PATHS, seek.paths.clone());
         seek.with = with;
         Ok(bounded(build(&seek)?))
     }
@@ -73,12 +59,11 @@ impl<'a> Seek<'a> {
         if !matches!(plan.unit_key, UnitKey::Item)
             || plan.correlated
             || (plan.calendar_filter.is_some() && plan.calendar_member_filter.is_none())
-            || plan.value.fields.iter().any(|field| {
-                !matches!(
-                    field.source,
-                    DateSourceSelector::Unit | DateSourceSelector::Related { .. }
-                )
-            })
+            || plan
+                .value
+                .fields
+                .iter()
+                .any(|f| f.source.traversal().is_none())
         {
             return Ok(None);
         }
@@ -109,11 +94,7 @@ impl<'a> Seek<'a> {
         }
         let paths = paths.ok_or(ItemError::InvalidPage)?;
         let mut with = WithClause::new();
-        with.cte(
-            selection::cte(PATHS, paths.clone())
-                .materialized(true)
-                .to_owned(),
-        );
+        with.materialize(PATHS, paths.clone());
         Ok(Some(Self {
             plan,
             sources,
@@ -134,16 +115,10 @@ impl<'a> Seek<'a> {
         range: bool,
         mut query: SelectStatement,
     ) -> ItemResult<(SelectStatement, Expr)> {
-        let owner_kind = if matches!(
-            source,
-            DateSourceSelector::Related {
-                owner: DateSourceOwner::Edge,
-                ..
-            }
-        ) {
-            OwnerKind::Edge
-        } else {
-            OwnerKind::Item
+        let (steps, owner) = source.traversal().ok_or(ItemError::InvalidPage)?;
+        let owner_kind = match owner {
+            DateSourceOwner::Target => OwnerKind::Item,
+            DateSourceOwner::Edge => OwnerKind::Edge,
         };
         query
             .and_where(
@@ -174,17 +149,15 @@ impl<'a> Seek<'a> {
             .to_owned();
         query.and_where(Expr::exists(earlier).not());
         let key = col("seek_time", "owner_key");
-        let unit = match source {
-            DateSourceSelector::Unit => key,
-            DateSourceSelector::Related { steps, owner } => {
-                query_dsl::Graph::new(&self.plan.input, &self.plan.key, true).reverse_key(
-                    &mut query,
-                    steps,
-                    "seek",
-                    query_dsl::ReverseFrom::Owner(*owner, key),
-                )?
-            }
-            _ => return Err(ItemError::InvalidPage),
+        let unit = if steps.is_empty() {
+            key
+        } else {
+            self.plan.graph().reverse_key(
+                &mut query,
+                steps,
+                "seek",
+                query_dsl::ReverseFrom::Owner(owner, key),
+            )?
         };
         Ok((query, unit))
     }
@@ -243,11 +216,7 @@ impl<'a> Seek<'a> {
     }
 
     fn unknown(&self) -> ItemResult<SelectStatement> {
-        let unit = Query::select()
-            .expr_as(col("u", "unit_id"), "unit_id")
-            .expr_as(col("u", "unit_key"), "unit_key")
-            .to_owned();
-        let (with, raw) = self.plan.local_dates(unit)?;
+        let (with, raw) = self.plan.local_dates(selection::outer_unit())?;
         let dates = Query::select()
             .expr(constant(1))
             .from(Alias::new(raw))
@@ -296,12 +265,7 @@ pub(super) fn member_candidates(
     if !matches!(plan.value.unit, DateUnitSelector::Identity)
         || plan.calendar_filter.is_some()
         || !plan.source_groups.is_empty()
-        || !matches!(
-            filter,
-            DateMemberFilter::Group {
-                key: DateGroupKey::Day { .. }
-            } | DateMemberFilter::CalendarRange { .. }
-        )
+        || !filter.bounded_range()
     {
         return Ok(None);
     }
@@ -310,17 +274,8 @@ pub(super) fn member_candidates(
     };
     let bounds = sql::calendar_bounds(&plan.calendar, filter)?;
     let mut ranges = None;
-    for (family, lo, hi) in std::iter::once((1, bounds.start_day, bounds.end_day))
-        .chain(bounds.instants.into_iter().map(|(lo, hi)| (0, lo, hi)))
-    {
-        union(
-            &mut ranges,
-            Query::select()
-                .expr_as(constant(family), "family")
-                .expr_as(Expr::val(lo), "lo")
-                .expr_as(Expr::val(hi), "hi")
-                .to_owned(),
-        );
+    for (family, lo, hi) in sql::intervals(bounds.start_day, bounds.end_day, &bounds.instants) {
+        union(&mut ranges, sql::interval_row(constant(family), lo, hi));
     }
     let mut candidates = None;
     for (index, source) in seek.sources.iter().enumerate() {
@@ -335,14 +290,12 @@ pub(super) fn member_candidates(
         query.expr_as(key, "unit_key");
         union(&mut candidates, query);
     }
-    seek.with.cte(selection::cte(
-        "date_member_ranges",
-        ranges.ok_or(ItemError::InvalidPage)?,
-    ));
+    seek.with
+        .define("date_member_ranges", ranges.ok_or(ItemError::InvalidPage)?);
     let mut units = Query::select();
     units
         .expr_as(col("i", "item_id"), "unit_id")
-        .expr_as(col("candidate", "unit_key"), "unit_key")
+        .column(("candidate", "unit_key"))
         .from_subquery(candidates.ok_or(ItemError::InvalidPage)?, "candidate")
         .cross_join(plan.input.table_as(QueryTable::Item, "i"))
         .cond_where(plan.input.scope(&plan.key, "i"))
@@ -382,13 +335,9 @@ fn extent_select(seek: &Seek<'_>) -> ItemResult<SelectStatement> {
     // ordering/ranking/materialization of the complete selected-date relation.
     let unknown = seek.unknown()?;
     let mut with = seek.with.clone();
-    with.cte(
-        selection::cte(
-            "date_seek_extrema",
-            endpoints.ok_or(ItemError::InvalidPage)?,
-        )
-        .materialized(true)
-        .to_owned(),
+    with.materialize(
+        "date_seek_extrema",
+        endpoints.ok_or(ItemError::InvalidPage)?,
     );
     let mut query = Query::select();
     query.from_as("date_seek_extrema", "e");
@@ -438,22 +387,5 @@ fn group_select(
         .and_where(col("p", "family").eq(col("r", "family")))
         .cond_where(condition)
         .to_owned();
-    let mut with = seek.with.clone();
-    with.cte(selection::cte("date_ranges", sql::ranges(buckets)?));
-    Ok(Query::select()
-        .column(("r", "bucket_day"))
-        .from_as("date_ranges", "r")
-        .and_where(Expr::exists(dates))
-        .group_by_col(("r", "bucket_day"))
-        .order_by(
-            ("r", "bucket_day"),
-            if direction == ItemSortDirection::Asc {
-                Order::Asc
-            } else {
-                Order::Desc
-            },
-        )
-        .limit(limit as u64 + 1)
-        .with_cte(with)
-        .to_owned())
+    sql::group_page(seek.with.clone(), buckets, direction, limit, dates)
 }

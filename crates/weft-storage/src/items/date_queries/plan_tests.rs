@@ -531,8 +531,6 @@ fn single_unit_path_keeps_completed_page_and_correlated_point_lookups() {
     )
     .unwrap();
     let page = sql::members(
-        &input,
-        &key,
         &plan,
         &DateMemberFilter::All,
         &ordering,
@@ -695,7 +693,12 @@ mod unit_unknown {
         page.order_by((Alias::new("u"), Alias::new("unit_id")), Order::Asc)
             .limit(u64::from(limit) + 1);
         ordering.apply(input, &mut page, key, backend)?;
-        let mut with = plan.with_member_page(filter, page, None)?;
+        let with = if matches!(filter, DateMemberFilter::All) {
+            plan.admitted.clone()
+        } else {
+            plan.with()
+        };
+        let mut with = plan.annotate_page(with, page)?;
 
         // AnyInRange may select several dates, but all have the same priority for
         // a complete unit key. Collapse them before joining the bounded Item page.
@@ -744,7 +747,7 @@ mod unit_unknown {
         let result = async {
             let input = QuerySource::resolve(&tx, key, point).await?;
             let plan = selection::Selection::new(&input, key, &request.selection)?;
-            plan.admit(&tx, key, &input).await?;
+            plan.admit(&tx).await?;
             graph_schema::require_value_indexes_at(&tx, key, &order_query, &input).await?;
             let binding = fingerprint(
                 key,
@@ -839,7 +842,7 @@ mod unit_unknown {
             let input = QuerySource::resolve(&tx, key, point).await?;
             let plan = selection::Selection::new(&input, key, &request.selection)?;
             let select = old_count_sql(&plan, request)?;
-            plan.admit(&tx, key, &input).await?;
+            plan.admit(&tx).await?;
             graph_queries::require_bindings(tx.get_database_backend(), &select)?;
             let row = db!(tx.query_one(&select))?.ok_or(ItemError::Schema)?;
             let value: i64 = row.try_get("", "n")?;
@@ -1833,8 +1836,7 @@ mod unit_unknown {
         )
         .unwrap();
         for backend in [DbBackend::Sqlite, DbBackend::Postgres] {
-            let page =
-                sql::members(&input, &key, &plan, &member.filter, &ordering, backend, 2).unwrap();
+            let page = sql::members(&plan, &member.filter, &ordering, backend, 2).unwrap();
             let count = sql::count(&plan, &count_request(&member, DateCountMode::Exact)).unwrap();
             for statement in [page, count] {
                 graph_queries::require_bindings(backend, &statement).unwrap();
@@ -1897,16 +1899,8 @@ mod unit_unknown {
                 "",
             )
             .unwrap();
-            let page = sql::members(
-                &input,
-                &key,
-                &plan,
-                &request.filter,
-                &ordering,
-                DbBackend::Sqlite,
-                2,
-            )
-            .unwrap();
+            let page =
+                sql::members(&plan, &request.filter, &ordering, DbBackend::Sqlite, 2).unwrap();
             for sql in [
                 page.to_string(SqliteQueryBuilder),
                 page.to_string(PostgresQueryBuilder),
@@ -1953,8 +1947,7 @@ mod unit_unknown {
                 // local proof, while the single-Unit count strategy is unchanged.
                 assert!(plan.member_membership(&filter).unwrap().is_some());
                 for backend in [DbBackend::Sqlite, DbBackend::Postgres] {
-                    let actual =
-                        sql::members(&input, &key, &plan, &filter, &ordering, backend, 2).unwrap();
+                    let actual = sql::members(&plan, &filter, &ordering, backend, 2).unwrap();
                     graph_queries::require_bindings(backend, &actual).unwrap();
                     for sql in [
                         actual.to_string(SqliteQueryBuilder),

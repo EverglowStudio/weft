@@ -1,5 +1,6 @@
 //! One bounded batch with a SQL first witness for every requested unit.
 use super::*;
+use sea_orm::sea_query::{IntoIden, TableRef};
 use std::collections::BTreeMap;
 
 #[cfg(test)]
@@ -27,69 +28,47 @@ fn select(
     plan: &plan::Plan,
     steps: &[DateRelationStep],
 ) -> ItemResult<SelectStatement> {
-    if input.uses_history() {
-        let select = retained_select(input, key, plan, steps)?;
-        if [DbBackend::Sqlite, DbBackend::Postgres]
-            .into_iter()
-            .all(|backend| graph_queries::require_bindings(backend, &select).is_ok())
-        {
-            return Ok(select);
-        }
-        // A wider retained request may still fit the single correlated witness.
+    let graph = Graph::new(input, key, true);
+    let query = batch(graph, input, key, plan, steps)?;
+    if !input.uses_history() || graph_queries::require_bindings(input.backend(), &query).is_ok() {
+        return Ok(query);
     }
-    let mut first = Query::select();
-    first
-        .from(input.table_as(QueryTable::Item, "related_start"))
-        .cond_where(input.scope(key, "related_start"))
-        .and_where(col("related_start", "item_id").eq(col("u", "unit_id")))
-        .and_where(col("related_start", "alive").eq(true));
-    // Pick the first witness among this unit's neighbors. Without ordered
-    // joins SQLite can walk every target UUID in sort order for each unit,
-    // even when a unit has no qualifying edge.
-    let (target, edge) = plan::follow_ordered(
-        input,
-        &mut first,
-        key,
-        "related_start",
-        steps,
-        "related",
-        true,
-    )?;
+    // At the bind limit, a single correlated traversal still admits requests
+    // whose repeated native current/history arm parameters would exceed it.
+    let mut first = graph.rows(QueryTable::Item, "related_start");
+    first.and_where(col("related_start", "item_id").eq(col("u", "unit_id")));
+    let (target, edge) = graph.follow(&mut first, "related_start", steps, "related")?;
     first
         .expr(col(&edge, "edge_id"))
-        .order_by((Alias::new(&target), "item_id"), Order::Asc)
-        .order_by((Alias::new(&edge), "edge_id"), Order::Asc)
+        .order_by_expr(col(&target, "item_id"), Order::Asc)
+        .order_by_expr(col(&edge, "edge_id"), Order::Asc)
         .limit(1);
-    let mut query = plan::units();
-    query
+    let mut winners = plan::units();
+    let (_, endpoint) = steps.last().ok_or(ItemError::InvalidPage)?.endpoints();
+    winners
         .join(
             JoinType::LeftJoin,
             input.table_as(QueryTable::Edge, "chosen"),
-            Cond::all()
-                .add(input.scope(key, "chosen"))
+            input
+                .scope(key, "chosen")
                 .add(col("chosen", "edge_id").eq(Expr::from(first))),
         )
-        .expr_as(col("chosen", "edge_id"), "related_edge_id");
-    let endpoint = match steps.last().ok_or(ItemError::InvalidPage)?.direction {
-        ItemRelationDirection::Outgoing => "child_key",
-        ItemRelationDirection::Incoming => "parent_key",
-    };
-    query.join(
-        JoinType::LeftJoin,
-        input.table_as(QueryTable::Item, "target"),
-        Cond::all()
-            .add(input.scope(key, "target"))
-            .add(col("target", "local_id").eq(col("chosen", endpoint)))
-            .add(col("target", "alive").eq(true)),
-    );
-    plan::summaries(&mut query, "target");
-    Ok(plan.finish(query))
+        .expr_as(col("chosen", "edge_id"), "related_edge_id")
+        .join(
+            JoinType::LeftJoin,
+            input.table_as(QueryTable::Item, "target"),
+            graph
+                .live("target")
+                .add(col("target", "local_id").eq(col("chosen", endpoint))),
+        );
+    plan::summaries(&mut winners, "target");
+    Ok(plan.finish(winners))
 }
 
-/// A LEFT JOIN to a retained Edge UNION can materialize the entire relation.
-/// Put the reachable endpoints inside both native arms before joining targets.
-/// Each step keeps only the unit/target pairs needed to drive the next one.
-fn retained_select(
+/// Both read points expand the bounded unit frontier and hydrate its winners.
+/// Historical UNION arms receive the same native edge restriction as live.
+fn batch(
+    graph: Graph<'_>,
     input: &QuerySource,
     key: &ItemSpaceKey,
     plan: &plan::Plan,
@@ -100,60 +79,25 @@ fn retained_select(
     let mut previous_key = "unit_key";
     for (index, step) in steps.iter().enumerate() {
         let (from, to) = step.endpoints();
-        let reachable = Query::select()
-            .column(Alias::new(previous_key))
-            .from(Alias::new(&previous))
-            .to_owned();
         let edge = format!("related_e{index}");
+        let target = format!("related_t{index}");
         let mut edges = Query::select();
         edges
+            .columns(["space_id", "local_id", "edge_id"].map(|column| (Alias::new(&edge), column)))
             .expr_as(col(&edge, from), "from_key")
             .expr_as(col(&edge, to), "to_key")
-            .expr_as(col(&edge, "edge_id"), "edge_id")
-            .expr_as(col(&edge, "space_id"), "space_id")
-            .expr_as(col(&edge, "local_id"), "local_id")
-            .and_where(col(&edge, "space_id").eq(input.dictionary_space(key)))
-            .and_where(col(&edge, from).in_subquery(reachable))
-            .and_where(col(&edge, "relation_id").eq(physical_keys::name_expr(
-                input.dictionary_space(key),
-                &step.relation,
-            )))
-            .and_where(col(&edge, "alive").eq(Expr::Constant(true.into())));
-        let edges = input.indexed_select(QueryTable::Edge, &edge, edges);
-        let mut next = Query::select();
-        next.expr_as(col("prev", "unit_id"), "unit_id")
+            .cond_where(graph.relation(&edge, &step.relation))
+            .and_where(col(&edge, from).in_subquery(field(&previous, previous_key)));
+        let mut next = rows(&previous, "prev");
+        next.column(("prev", "unit_id"))
             .expr_as(col(&edge, "to_key"), "target_key")
-            .from_subquery(edges, Alias::new(&edge))
-            .join_as(
-                JoinType::InnerJoin,
-                Alias::new(&previous),
-                "prev",
-                col("prev", previous_key).eq(col(&edge, "from_key")),
-            )
-            // Keep the complete residual outside the union, with its original
-            // public and private Edge keys. It need not consume binds per arm.
-            .cond_where(graph_queries::date_edge_predicate(
-                input,
-                &step.edge_predicate,
-                key,
-                &edge,
-            )?);
-        let target = format!("related_t{index}");
-        plan::join_item_ordered(
-            input,
-            &mut next,
-            key,
-            &target,
-            "local_id",
-            col(&edge, "to_key"),
-            true,
-        );
-        next.cond_where(graph_queries::date_item_predicate(
-            input,
-            &step.target_predicate,
-            key,
-            &target,
-        )?);
+            .cross_join(TableRef::SubQuery(
+                Box::new(input.indexed_select(QueryTable::Edge, &edge, edges)),
+                Alias::new(&edge).into_iden(),
+            ))
+            .and_where(col("prev", previous_key).eq(col(&edge, "from_key")));
+        graph.item(&mut next, &target, "local_id", col(&edge, "to_key"));
+        next.cond_where(step.predicates(input, key, &edge, &target)?);
         if index + 1 == steps.len() {
             // Preserve the terminal edge UUID for the second ordering key.
             next.expr_as(col(&edge, "edge_id"), "edge_id")
@@ -161,7 +105,7 @@ fn retained_select(
         }
         next.distinct();
         previous = format!("related_step_{index}");
-        with.cte(plan::cte(&previous, next).materialized(true).to_owned());
+        with.materialize(&previous, next);
         previous_key = "target_key";
     }
     let first = Query::select()
@@ -183,31 +127,20 @@ fn retained_select(
                 .add(col("chosen", "edge_id").eq(Expr::from(first))),
         )
         .expr_as(col("chosen", "edge_id"), "related_edge_id")
-        .expr_as(col("chosen", "target_id"), "target_id");
-    with.cte(
-        plan::cte("related_winners", winners)
-            .materialized(true)
-            .to_owned(),
-    );
+        .column(("chosen", "target_id"));
+    with.materialize("related_winners", winners);
     // An outer LEFT JOIN cannot push these winner IDs into the retained Item
     // view. Hydrate only the (at most one per requested unit) winning targets.
-    let target_ids = Query::select()
-        .column("target_id")
-        .from("related_winners")
-        .to_owned();
+    let target_ids = field("related_winners", "target_id");
     let mut targets = Query::select();
     plan::summaries(&mut targets, "target");
     targets
         .and_where(col("target", "space_id").eq(input.dictionary_space(key)))
         .and_where(col("target", "item_id").in_subquery(target_ids))
         .and_where(col("target", "alive").eq(Expr::Constant(true.into())));
-    with.cte(
-        plan::cte(
-            "related_targets",
-            input.indexed_select(QueryTable::Item, "target", targets),
-        )
-        .materialized(true)
-        .to_owned(),
+    with.materialize(
+        "related_targets",
+        input.indexed_select(QueryTable::Item, "target", targets),
     );
     let mut query = Query::select();
     query
@@ -256,7 +189,7 @@ impl Store {
             let version = input.version().clone();
             let mut plan = plan::Plan::new(input, key, &scope)?;
             plan.add_steps(&steps)?;
-            plan.admit(tx, key, input).await?;
+            plan.admit(tx).await?;
             let select = select(input, key, &plan, &steps)?;
             graph_queries::require_bindings(tx.get_database_backend(), &select)?;
             let rows = db!(tx.query_all(&select))?;

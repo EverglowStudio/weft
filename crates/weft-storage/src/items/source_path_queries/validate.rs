@@ -1,6 +1,12 @@
 //! Reject raw excess before cloning recursive selections or serializing them.
 use super::*;
 
+pub(super) fn valid_id(id: &str) -> ItemResult<()> {
+    crdt::node_id(id)
+        .map(drop)
+        .map_err(|_| ItemError::InvalidPage)
+}
+
 pub(super) fn component(value: &str) -> ItemResult<()> {
     if value.is_empty() || matches!(value, "." | "..") || value.contains(['/', '\0']) {
         return Err(ItemError::InvalidPage);
@@ -9,22 +15,15 @@ pub(super) fn component(value: &str) -> ItemResult<()> {
 }
 
 pub(super) fn component_hash(value: &str) -> ItemResult<Vec<u8>> {
-    if value.len() != 64
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
+    if value.len() != 64 {
         return Err(ItemError::InvalidPage);
     }
-    Ok(blake3::Hash::from_hex(value)
-        .map_err(|_| ItemError::InvalidPage)?
-        .as_bytes()
-        .to_vec())
+    query_dsl::unhex(value)
 }
 
 impl ItemSourcePathPosition {
     pub fn validate(&self) -> ItemResult<()> {
-        crdt::node_id(&self.namespace_id).map_err(|_| ItemError::InvalidPage)?;
+        valid_id(&self.namespace_id)?;
         if self.components.len() > MAX_ITEM_SOURCE_PATH_DEPTH {
             return Err(ItemError::InvalidPage);
         }
@@ -36,16 +35,16 @@ impl ItemSourcePathPosition {
 }
 
 impl ItemSourceFileIdentity {
+    pub(super) fn ids(&self) -> [(&str, &str); 4] {
+        [
+            ("namespace_id", &self.namespace_id),
+            ("source_id", &self.source_id),
+            ("path_id", &self.path_id),
+            ("edge_id", &self.edge_id),
+        ]
+    }
     pub fn validate(&self) -> ItemResult<()> {
-        for id in [
-            &self.namespace_id,
-            &self.source_id,
-            &self.path_id,
-            &self.edge_id,
-        ] {
-            crdt::node_id(id).map_err(|_| ItemError::InvalidPage)?;
-        }
-        Ok(())
+        self.ids().iter().try_for_each(|(_, id)| valid_id(id))
     }
 }
 
@@ -59,133 +58,121 @@ pub(super) fn step(relation: &str) -> DateRelationStep {
 }
 
 impl ItemSourceChildrenRequest {
-    pub fn validate(&self) -> ItemResult<()> {
+    pub(super) fn full_lookup(&self) -> bool {
+        matches!(
+            self.identity,
+            Some(
+                Identity::DirectoryHash { .. }
+                    | Identity::DirectoryPrefix { .. }
+                    | Identity::Files { .. }
+            )
+        )
+    }
+
+    pub(super) fn component_path(&self) -> Option<&[String]> {
+        match &self.identity {
+            Some(
+                Identity::DirectoryPrefix { component_path, .. }
+                | Identity::DirectoryHash { component_path, .. },
+            ) => Some(component_path),
+            _ => None,
+        }
+    }
+
+    fn validate_raw(&self) -> ItemResult<()> {
         if !(1..=MAX_ITEM_PAGE).contains(&self.limit) || self.after.len() > MAX_CURSOR {
             return Err(ItemError::InvalidPage);
         }
         let mut budget = selection_validate::Budget::default();
         budget.scope(&self.scope)?;
-        if let ItemSelection::Dated { selection, .. } = &self.scope.selection {
-            for field in selection
-                .fields
-                .iter()
-                .chain(selection.constraints.iter().map(|c| &c.field))
-            {
-                if !matches!(
-                    field.source,
-                    DateSourceSelector::Unit | DateSourceSelector::Related { .. }
-                ) {
-                    return Err(ItemError::InvalidPage);
-                }
-            }
+        if let ItemSelection::Dated { selection, .. } = &self.scope.selection
+            && selection
+                .all_fields()
+                .any(|field| field.source.traversal().is_none())
+        {
+            return Err(ItemError::InvalidPage);
         }
-        for group in &self.scope.groups {
-            if let ItemGroupSelector::Property { source, .. } = &group.selector
-                && !matches!(
-                    source,
-                    DateSourceSelector::Unit | DateSourceSelector::Related { .. }
-                )
-            {
-                return Err(ItemError::InvalidPage);
-            }
+        if self
+            .scope
+            .groups
+            .iter()
+            .any(|group| group.selector.traversal().is_none())
+        {
+            return Err(ItemError::InvalidPage);
         }
         budget.steps(&self.source_steps)?;
-        // These fixed joins count against the same raw relation budget.
-        for relation in [
+        let fixed = [
             &self.namespace_relation,
             &self.path_relation,
             &self.file_relation,
-        ] {
-            budget.steps(&[step(relation)])?;
-        }
+        ]
+        .map(|name| step(name));
+        budget.steps(&fixed)?;
         selection_validate::path(&self.path)?;
         self.expected.validate()?;
         if let Some(position) = &self.position {
             position.validate()?;
         }
         if let Some(identity) = &self.identity {
+            if self.position.is_none() != matches!(identity, Identity::Namespace { .. })
+                || (self.full_lookup() && (self.limit != MAX_ITEM_PAGE || !self.after.is_empty()))
+            {
+                return Err(ItemError::InvalidPage);
+            }
+            if let Some(path) = self.component_path() {
+                selection_validate::path(path)?;
+            }
             match identity {
-                ItemSourceChildIdentity::Namespace { namespace_id } => {
-                    crdt::node_id(namespace_id).map_err(|_| ItemError::InvalidPage)?;
-                    if self.position.is_some() {
-                        return Err(ItemError::InvalidPage);
-                    }
+                Identity::Namespace { namespace_id } => {
+                    valid_id(namespace_id)?;
                 }
-                ItemSourceChildIdentity::Directory { position } => {
+                Identity::Directory { position } => {
                     position.validate()?;
-                    if self.position.is_none() || position.components.is_empty() {
+                    if position.components.is_empty() {
                         return Err(ItemError::InvalidPage);
                     }
                 }
-                ItemSourceChildIdentity::DirectoryHash {
-                    value_hash,
-                    component_path,
-                } => {
+                Identity::DirectoryHash { value_hash, .. } => {
                     component_hash(value_hash)?;
-                    selection_validate::path(component_path)?;
-                    if self.position.is_none()
-                        || self.limit != MAX_ITEM_PAGE
-                        || !self.after.is_empty()
-                    {
-                        return Err(ItemError::InvalidPage);
-                    }
                 }
-                ItemSourceChildIdentity::DirectoryPrefix {
-                    value_prefix,
-                    component_path,
-                } => {
-                    // A nonempty raw prefix may itself be "." or "..";
-                    // complete candidates still pass normal path validation.
+                Identity::DirectoryPrefix { value_prefix, .. } => {
+                    // "." and ".." can be prefixes of valid complete components.
                     if value_prefix.is_empty() || value_prefix.contains(['/', '\0']) {
                         return Err(ItemError::InvalidPage);
                     }
-                    selection_validate::path(component_path)?;
-                    if self.position.is_none()
-                        || self.limit != MAX_ITEM_PAGE
-                        || !self.after.is_empty()
-                    {
-                        return Err(ItemError::InvalidPage);
-                    }
                 }
-                ItemSourceChildIdentity::File { identity } => {
-                    identity.validate()?;
-                    if self.position.is_none() {
-                        return Err(ItemError::InvalidPage);
-                    }
-                }
-                ItemSourceChildIdentity::Files {
+                Identity::File { identity } => identity.validate()?,
+                Identity::Files {
                     source_predicate,
                     file_predicate,
                 } => {
-                    // Both trees share the selection/traversal request budget,
-                    // before any clone, normalization or serialization.
                     budget.item(source_predicate)?;
                     budget.item(file_predicate)?;
-                    if self.position.is_none()
-                        || self.limit != MAX_ITEM_PAGE
-                        || !self.after.is_empty()
-                    {
-                        return Err(ItemError::InvalidPage);
-                    }
                 }
             }
         }
         transport::bounded_json(self, MAX_ITEM_COMMAND_BYTES)?;
-        selection_validate::steps(&self.source_steps)?;
-        selection_validate::steps(&[
-            step(&self.namespace_relation),
-            step(&self.path_relation),
-            step(&self.file_relation),
-        ])?;
-        if let Some(ItemSourceChildIdentity::Files {
+        selection_validate::steps(&fixed)?;
+        Ok(())
+    }
+
+    pub fn validate(&self) -> ItemResult<()> {
+        self.normalized().map(drop)
+    }
+
+    pub(super) fn normalized(&self) -> ItemResult<Self> {
+        self.validate_raw()?;
+        let mut value = self.clone();
+        value.source_steps = selection_validate::steps(&self.source_steps)?;
+        if let Some(Identity::Files {
             source_predicate,
             file_predicate,
-        }) = &self.identity
+        }) = &mut value.identity
         {
-            predicate_query(source_predicate).normalized()?;
-            predicate_query(file_predicate).normalized()?;
+            *source_predicate = selection_validate::predicate(source_predicate)?;
+            *file_predicate = selection_validate::predicate(file_predicate)?;
         }
-        Ok(())
+        Ok(value)
     }
 }
 
@@ -197,21 +184,6 @@ pub(super) fn predicate_query(predicate: &ItemPredicate) -> ItemQuery {
     }
 }
 
-pub(super) fn request(value: &ItemSourceChildrenRequest) -> ItemResult<ItemSourceChildrenRequest> {
-    value.validate()?;
-    let mut value = value.clone();
-    value.source_steps = selection_validate::steps(&value.source_steps)?;
-    if let Some(ItemSourceChildIdentity::Files {
-        source_predicate,
-        file_predicate,
-    }) = &mut value.identity
-    {
-        *source_predicate = predicate_query(source_predicate).normalized()?.predicate;
-        *file_predicate = predicate_query(file_predicate).normalized()?.predicate;
-    }
-    Ok(value)
-}
-
 impl ItemSourceChildrenPage {
     pub fn validate(&self) -> ItemResult<()> {
         self.version.validate()?;
@@ -221,7 +193,7 @@ impl ItemSourceChildrenPage {
         for entry in &self.entries {
             match entry {
                 ItemSourceChild::Namespace { item } => {
-                    crdt::node_id(&item.id).map_err(|_| ItemError::InvalidPage)?;
+                    valid_id(&item.id)?;
                     if !item.alive {
                         return Err(ItemError::InvalidPage);
                     }
@@ -240,7 +212,7 @@ impl ItemSourceChildrenPage {
                 } => {
                     identity.validate()?;
                     component(name)?;
-                    crdt::node_id(&item.id).map_err(|_| ItemError::InvalidPage)?;
+                    valid_id(&item.id)?;
                     if item.kind != ItemContentKind::File
                         || item.file.is_none()
                         || !item.alive

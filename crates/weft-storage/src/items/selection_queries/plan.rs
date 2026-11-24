@@ -1,8 +1,10 @@
 //! A unique unit relation, admitted in the caller's read snapshot.
 use super::*;
-use sea_orm::sea_query::TableRef;
+pub(in crate::items) use query_dsl::cte;
 
 pub(in crate::items) struct Plan {
+    pub input: QuerySource,
+    pub key: ItemSpaceKey,
     pub scope: ItemSelectionScope,
     pub with: WithClause,
     pub date: Option<date_queries::DateUnitPlan>,
@@ -78,6 +80,8 @@ impl Plan {
         }
         scope.groups = normalize_groups(&scope.groups)?;
         let mut plan = Self {
+            input: input.clone(),
+            key: key.clone(),
             scope,
             with: WithClause::new(),
             date,
@@ -94,14 +98,12 @@ impl Plan {
             predicate: plan.scope.unit_predicate.clone(),
             order: vec![],
         });
-        for constraint in plan.scope.groups.clone() {
-            plan.add_selector(&constraint.selector)?;
-        }
+        plan.add_groups()?;
         let mut units = Query::select();
         units
             .from_as("selection_base", "u")
-            .expr_as(col("u", "unit_id"), "unit_id");
-        plan.constrain_units(input, key, &mut units)?;
+            .column(("u", "unit_id"));
+        plan.constrain_units(&mut units)?;
         let mut selected = cte("selection_units", units);
         if materialize_units {
             // Keep an anchor's multi-ID driver out of the assertion traversal.
@@ -109,19 +111,16 @@ impl Plan {
             // instead of seeking each selected endpoint's adjacency index.
             selected.materialized(true);
         }
-        plan.with.cte(cte("selection_base", base)).cte(selected);
+        plan.with.define("selection_base", base).cte(selected);
         Ok(plan)
     }
 
-    fn constrain_units(
-        &self,
-        input: &QuerySource,
-        key: &ItemSpaceKey,
-        units: &mut SelectStatement,
-    ) -> ItemResult<()> {
+    fn constrain_units(&self, units: &mut SelectStatement) -> ItemResult<()> {
+        let (input, key) = (&self.input, &self.key);
         // Public DateUnitPlan outputs remain one UUID column. Resolve the
         // private key once here for selection and calendar consumers.
-        join_item(input, units, key, "i", col("u", "unit_id"));
+        self.graph(false)
+            .item(units, "i", "item_id", col("u", "unit_id"));
         units.expr_as(col("i", "local_id"), "unit_key");
         let trivial = match &self.scope.unit_predicate {
             ItemPredicate::And { predicates } => predicates.is_empty(),
@@ -131,12 +130,10 @@ impl Plan {
             _ => false,
         };
         if !trivial {
-            units.cond_where(graph_queries::date_item_predicate(
-                input,
-                &self.scope.unit_predicate,
-                key,
-                "i",
-            )?);
+            units.cond_where(
+                self.graph(false)
+                    .predicate("i", &self.scope.unit_predicate)?,
+            );
         }
         units.cond_where(groups::constraints(input, key, &self.scope.groups, "u")?);
         Ok(())
@@ -146,8 +143,6 @@ impl Plan {
     /// dates. Nesting selected members here would repeat the date pipeline.
     pub(in crate::items) fn calendar_units(
         &self,
-        input: &QuerySource,
-        key: &ItemSpaceKey,
         request: &ItemSelectionDateGroupRequest,
     ) -> ItemResult<Option<SelectStatement>> {
         if !matches!(self.unit_key, date_queries::UnitKey::Item) {
@@ -170,8 +165,8 @@ impl Plan {
         let mut units = Query::select();
         units
             .from_subquery(candidates, "u")
-            .expr_as(col("u", "unit_id"), "unit_id");
-        self.constrain_units(input, key, &mut units)?;
+            .column(("u", "unit_id"));
+        self.constrain_units(&mut units)?;
         Ok(Some(units))
     }
 
@@ -200,7 +195,7 @@ impl Plan {
             .collect::<ItemResult<Vec<_>>>()?;
         scope.groups = normalize_groups(&scope.groups)?;
         scope.unit_predicate = ItemPredicate::default();
-        let candidate = assertions::candidates(input, key, &anchor, &steps)?;
+        let candidate = assertions::candidates(&anchor, &steps)?;
         // The input anchor plan is nested once. Composite constraints see the
         // proven path columns, before either dates or final pair DISTINCT.
         let mut filtered = Query::select();
@@ -229,14 +224,12 @@ impl Plan {
                 )
             })
             .transpose()?;
-        let identity = serde_json::to_vec(&(
+        let assertion_identity = Some(query_dsl::fingerprint(&(
             anchor.binding(key, &"assertion_anchor")?,
             &steps,
             &scope.groups,
             date.as_ref().map(|d| d.normalized_fingerprint()),
-        ))
-        .map_err(|_| ItemError::InvalidPage)?;
-        let assertion_identity = Some(blake3::hash(&identity).to_hex().to_string());
+        ))?);
         let selector = selector
             .map(|s| validate::selector(&unit_key.selector(s)?))
             .transpose()?;
@@ -250,26 +243,33 @@ impl Plan {
             date.as_ref().map(|d| d.select()).unwrap_or(candidates)
         };
         let mut with = WithClause::new();
-        with.cte(cte("selection_units", base));
+        with.define("selection_units", base);
         let mut result = Self {
             scope,
             with,
-            date_binding: anchor.date_binding,
-            anchor_date: anchor.date,
+            anchor_date: anchor.date.take(),
             date,
             dynamic_groups,
             unit_key,
             assertion_identity,
-            admission: anchor.admission,
-            indexed: anchor.indexed,
+            ..anchor
         };
-        for group in result.scope.groups.clone() {
-            result.add_selector(&group.selector)?;
-        }
+        result.add_groups()?;
         if let Some(selector) = selector {
             result.add_selector(&selector)?;
         }
         Ok(result)
+    }
+
+    fn add_groups(&mut self) -> ItemResult<()> {
+        for constraint in self.scope.groups.clone() {
+            self.add_selector(&constraint.selector)?;
+        }
+        Ok(())
+    }
+
+    pub fn graph(&self, ordered: bool) -> Graph<'_> {
+        Graph::new(&self.input, &self.key, ordered)
     }
 
     pub fn add_selector(&mut self, selector: &ItemGroupSelector) -> ItemResult<()> {
@@ -314,32 +314,11 @@ impl Plan {
         self.indexed.insert(path[0].clone());
     }
 
-    pub async fn admit(
-        &self,
-        tx: &DatabaseTransaction,
-        key: &ItemSpaceKey,
-        input: &QuerySource,
-    ) -> ItemResult<()> {
-        if let Some(date) = &self.anchor_date {
-            date.admit(tx, input).await?;
+    pub async fn admit(&self, tx: &DatabaseTransaction) -> ItemResult<()> {
+        for date in [&self.anchor_date, &self.date].into_iter().flatten() {
+            date.admit(tx).await?;
         }
-        if let Some(date) = &self.date {
-            date.admit(tx, input).await?;
-        }
-        for query in &self.admission {
-            graph_schema::require_value_indexes_at(tx, key, query, input).await?;
-        }
-        if !self.indexed.is_empty() {
-            let active = graph_schema::value_indexes_at(tx, key, input).await?;
-            for name in &self.indexed {
-                if !active.contains(name) {
-                    return Err(ItemError::PropertyNotIndexed {
-                        property: name.clone(),
-                    });
-                }
-            }
-        }
-        Ok(())
+        validate::indexed(tx, &self.input, &self.key, &self.admission, &self.indexed).await
     }
 
     pub fn binding(&self, key: &ItemSpaceKey, context: &impl Serialize) -> ItemResult<String> {
@@ -370,77 +349,10 @@ impl Plan {
     }
 }
 
-pub(in crate::items) fn cte(name: &str, query: SelectStatement) -> CommonTableExpression {
-    CommonTableExpression::new()
-        .table_name(Alias::new(name))
-        .query(query)
-        .to_owned()
-}
-
 pub(super) fn units() -> SelectStatement {
-    Query::select()
-        .from_as("selection_units", "u")
-        .expr_as(col("u", "unit_id"), "unit_id")
+    rows("selection_units", "u")
+        .column(("u", "unit_id"))
         .to_owned()
-}
-
-pub(in crate::items) fn join_item(
-    input: &QuerySource,
-    query: &mut SelectStatement,
-    key: &ItemSpaceKey,
-    alias: &str,
-    id: Expr,
-) {
-    join_item_ordered(input, query, key, alias, "item_id", id, false);
-}
-
-pub(in crate::items) fn join(
-    query: &mut SelectStatement,
-    table: TableRef,
-    condition: Cond,
-    ordered: bool,
-) -> &mut SelectStatement {
-    if ordered {
-        // SQLite preserves CROSS JOIN loop order; SeaQuery drops its ON clause.
-        query.cross_join(table).cond_where(condition)
-    } else {
-        query.join(JoinType::InnerJoin, table, condition)
-    }
-}
-
-pub(in crate::items) fn join_item_ordered(
-    input: &QuerySource,
-    query: &mut SelectStatement,
-    key: &ItemSpaceKey,
-    alias: &str,
-    column: &str,
-    id: Expr,
-    ordered: bool,
-) {
-    query_dsl::Graph::new(input, key, ordered).item(query, alias, column, id);
-}
-
-pub(in crate::items) fn follow(
-    input: &QuerySource,
-    query: &mut SelectStatement,
-    key: &ItemSpaceKey,
-    start: &str,
-    steps: &[DateRelationStep],
-    prefix: &str,
-) -> ItemResult<(String, String)> {
-    follow_ordered(input, query, key, start, steps, prefix, false)
-}
-
-pub(in crate::items) fn follow_ordered(
-    input: &QuerySource,
-    query: &mut SelectStatement,
-    key: &ItemSpaceKey,
-    start: &str,
-    steps: &[DateRelationStep],
-    prefix: &str,
-    ordered: bool,
-) -> ItemResult<(String, String)> {
-    query_dsl::Graph::new(input, key, ordered).follow(query, start, steps, prefix)
 }
 
 pub(in crate::items) fn summaries(query: &mut SelectStatement, alias: &str) {

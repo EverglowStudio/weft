@@ -30,6 +30,72 @@ pub(super) struct Selection {
 
 use selection_queries::validate::{path, steps as normalized_steps};
 
+impl DateSourceSelector {
+    /// Only unit-relative sources reach the SQL compiler. Assertion owners
+    /// have already been resolved against their concrete terminal witness.
+    pub(in crate::items) fn traversal(&self) -> Option<(&[DateRelationStep], DateSourceOwner)> {
+        match self {
+            Self::Unit => Some((&[], DateSourceOwner::Target)),
+            Self::Related { steps, owner } => Some((steps, *owner)),
+            _ => None,
+        }
+    }
+
+    fn owner(
+        &self,
+        graph: Graph<'_>,
+        q: &mut SelectStatement,
+        start: &str,
+        prefix: &str,
+    ) -> ItemResult<(OwnerKind, Expr)> {
+        let (steps, kind) = self.traversal().ok_or(ItemError::InvalidPage)?;
+        let (target, edge) = graph.follow(q, start, steps, prefix)?;
+        Ok(match kind {
+            DateSourceOwner::Target => (OwnerKind::Item, col(&target, "local_id")),
+            DateSourceOwner::Edge => (OwnerKind::Edge, col(&edge, "local_id")),
+        })
+    }
+}
+
+impl DateField {
+    pub(in crate::items) fn paths(&self) -> impl Iterator<Item = (i32, &[String])> {
+        [self.instant_path.as_deref(), self.civil_path.as_deref()]
+            .into_iter()
+            .enumerate()
+            .filter_map(|(family, path)| Some((family as i32, path?)))
+    }
+}
+impl DateQuery {
+    pub(in crate::items) fn all_fields(&self) -> impl Iterator<Item = &DateField> {
+        self.fields
+            .iter()
+            .chain(self.constraints.iter().map(|c| &c.field))
+    }
+    pub(in crate::items) fn all_fields_mut(&mut self) -> impl Iterator<Item = &mut DateField> {
+        self.fields
+            .iter_mut()
+            .chain(self.constraints.iter_mut().map(|c| &mut c.field))
+    }
+}
+impl DateMemberFilter {
+    pub(super) fn unknown(&self) -> bool {
+        matches!(
+            self,
+            Self::Group {
+                key: DateGroupKey::Unknown
+            }
+        )
+    }
+    pub(super) fn bounded_range(&self) -> bool {
+        matches!(
+            self,
+            Self::Group {
+                key: DateGroupKey::Day { .. }
+            } | Self::CalendarRange { .. }
+        )
+    }
+}
+
 fn path_predicate(steps: &[DateRelationStep]) -> ItemResult<ItemPredicate> {
     if steps.is_empty() || steps.len() > 4 {
         return Err(ItemError::InvalidPage);
@@ -68,10 +134,7 @@ fn admit_field(
     {
         return Err(ItemError::InvalidPage);
     }
-    for p in [&field.instant_path, &field.civil_path]
-        .into_iter()
-        .flatten()
-    {
+    for (_, p) in field.paths() {
         path(p)?;
         indexed.insert(p[0].clone());
     }
@@ -111,18 +174,13 @@ pub(super) fn source_paths(fields: &[DateField]) -> Vec<SourcePaths<'_>> {
                 });
                 result.len() - 1
             });
-        for (family, path) in [field.instant_path.as_deref(), field.civil_path.as_deref()]
-            .into_iter()
-            .enumerate()
-        {
-            if let Some(path) = path {
-                result[index].paths.push(DatePath {
-                    priority: (2 * ordinal + family) as i32,
-                    family: family as i32,
-                    path,
-                });
-            }
-        }
+        result[index]
+            .paths
+            .extend(field.paths().map(|(family, path)| DatePath {
+                priority: 2 * ordinal as i32 + family,
+                family,
+                path,
+            }));
     }
     result
 }
@@ -148,6 +206,10 @@ struct Relations<'a> {
 }
 
 impl Selection {
+    pub fn graph(&self) -> Graph<'_> {
+        Graph::new(&self.input, &self.key, true)
+    }
+
     fn relations<'a>(&'a self, correlation: Option<&'a GroupCorrelation>) -> Relations<'a> {
         Relations {
             input: &self.input,
@@ -219,12 +281,7 @@ impl Selection {
         // Check aggregate raw and expanded budgets through the canonical AST,
         // including all path predicates together rather than one-at-a-time.
         let mut predicates = vec![request.query.predicate.clone()];
-        for field in request.fields.iter().chain(
-            request
-                .constraints
-                .iter()
-                .map(|constraint| &constraint.field),
-        ) {
+        for field in request.all_fields() {
             unit_key.validate_source(&field.source)?;
             admit_field(field, &mut indexed, &mut predicates)?;
         }
@@ -263,12 +320,7 @@ impl Selection {
             }
             DateUnitSelector::Identity => {}
         }
-        for field in value.fields.iter_mut().chain(
-            value
-                .constraints
-                .iter_mut()
-                .map(|constraint| &mut constraint.field),
-        ) {
+        for field in value.all_fields_mut() {
             field.source = unit_key.source(&field.source)?;
             if let DateSourceSelector::Related { steps, .. } = &mut field.source {
                 *steps = normalized_steps(steps)?;
@@ -333,43 +385,47 @@ impl Selection {
 
     /// A complete date proof for one admitted Item. In particular, Related
     /// fields must traverse their own owners, not use LOCAL_UNIT's Unit shortcut.
-    pub fn local_dates(&self, unit: SelectStatement) -> ItemResult<(WithClause, &'static str)> {
-        let mut with = WithClause::new();
-        with.cte(cte("date_seek_local_unit", unit));
-        let selected = self.relations(None).dates(
-            &mut with,
-            "date_seek_local_unit",
-            &self.value.fields,
-            self.value.reduce,
-            "date_seek_local",
-            true,
-        )?;
-        with.cte(selected);
-        let raw = if one_unit_field(&self.value.fields).is_some() {
-            "date_seek_local_selected"
-        } else {
-            "date_seek_local_raw"
-        };
-        Ok((with, raw))
+    pub fn local_dates(&self, unit: SelectStatement) -> ItemResult<(WithClause, String)> {
+        self.compile_local("date_seek_local_unit", "date_seek_local", unit, true)
     }
 
-    pub async fn admit(
+    fn compile_local(
         &self,
-        tx: &DatabaseTransaction,
-        key: &ItemSpaceKey,
-        input: &QuerySource,
-    ) -> ItemResult<()> {
-        graph_schema::require_value_indexes_at(tx, key, &self.admission, input).await?;
-        let indexed = graph_schema::value_indexes_at(tx, key, input).await?;
-        for p in &self.indexed {
-            if !indexed.contains(p) {
-                return Err(ItemError::PropertyNotIndexed {
-                    property: p.clone(),
-                });
-            }
-        }
+        unit: &str,
+        prefix: &str,
+        row: SelectStatement,
+        constants: bool,
+    ) -> ItemResult<(WithClause, String)> {
+        let mut with = WithClause::new();
+        with.define(unit, row);
+        let selected = self.relations(None).dates(
+            &mut with,
+            unit,
+            &self.value.fields,
+            self.value.reduce,
+            prefix,
+            constants,
+        )?;
+        with.cte(selected);
+        let suffix = if one_unit_field(&self.value.fields).is_some() {
+            "selected"
+        } else {
+            "raw"
+        };
+        Ok((with, format!("{prefix}_{suffix}")))
+    }
+
+    pub async fn admit(&self, tx: &DatabaseTransaction) -> ItemResult<()> {
+        selection_queries::validate::indexed(
+            tx,
+            &self.input,
+            &self.key,
+            std::slice::from_ref(&self.admission),
+            &self.indexed,
+        )
+        .await?;
         if let DateUnitSelector::Ref { path, .. } = &self.value.unit {
-            graph_schema::require_ref_value_index_at(tx, key, &path[0], input).await?;
+            graph_schema::require_ref_value_index_at(tx, &self.key, &path[0], &self.input).await?;
         }
         Ok(())
     }
@@ -414,12 +470,7 @@ impl Selection {
         let Some(field) = self.unit_field() else {
             return Ok(None);
         };
-        if !matches!(
-            filter,
-            DateMemberFilter::Group {
-                key: DateGroupKey::Day { .. }
-            } | DateMemberFilter::CalendarRange { .. }
-        ) {
+        if !filter.bounded_range() {
             return Ok(None);
         }
         let bounds = sql::calendar_bounds(&self.calendar, filter)?;
@@ -484,50 +535,21 @@ impl Selection {
         Ok(Some(
             chosen
                 .union(UnionType::All, eligible)
-                .with_cte(
-                    WithClause::new()
-                        .cte(cte(name, limited).materialized(true).to_owned())
-                        .to_owned(),
-                )
+                .with_cte(WithClause::new().materialize(name, limited).to_owned())
                 .to_owned(),
         ))
     }
 
     pub fn unit_membership(&self, filter: &DateMemberFilter) -> ItemResult<Option<Expr>> {
-        if !matches!(
-            filter,
-            DateMemberFilter::Group {
-                key: DateGroupKey::Unknown | DateGroupKey::Day { .. }
-            } | DateMemberFilter::CalendarRange { .. }
-        ) || self.unit_field().is_none()
-        {
+        if !(filter.unknown() || filter.bounded_range()) || self.unit_field().is_none() {
             return Ok(None);
         }
-        let mut with = WithClause::new();
-        with.cte(cte(
-            LOCAL_UNIT,
-            Query::select()
-                .expr_as(col("u", "unit_id"), "unit_id")
-                .expr_as(col("u", "unit_key"), "unit_key")
-                .to_owned(),
-        ));
-        // Reuse date selection semantics, including the native Time projection,
-        // instead of introducing a second definition of a known date. Only the
-        // owners change: the outer relation already admitted this live Item.
-        let selected = self.relations(None).dates(
-            &mut with,
-            LOCAL_UNIT,
-            &self.value.fields,
-            self.value.reduce,
-            "date_local",
-            false,
-        )?;
-        with.cte(selected);
+        let (with, _) = self.compile_local(LOCAL_UNIT, "date_local", outer_unit(), false)?;
         let mut dates = sql::selected_dates_for_unit(&self.unit_key, "date_local_selected");
         Ok(Some(sql::filter_dates(
             &self.calendar,
             filter,
-            dates.with_cte(with).to_owned(),
+            dates.with_cte(with).take(),
         )?))
     }
 
@@ -545,31 +567,16 @@ impl Selection {
         if let Some(predicate) = self.unit_membership(filter)? {
             return Ok(Some(predicate));
         }
-        if matches!(
-            filter,
-            DateMemberFilter::Group {
-                key: DateGroupKey::Unknown
-            }
-        ) && !self.input.uses_history()
-        {
+        if filter.unknown() && !self.input.uses_history() {
             return Ok(Some(self.no_raw_dates(col("u", "unit_key"))?));
         }
-        let unit = Query::select()
-            .expr_as(col("u", "unit_id"), "unit_id")
-            .expr_as(col("u", "unit_key"), "unit_key")
-            .to_owned();
-        let (with, raw) = self.local_dates(unit)?;
-        let unknown = matches!(
-            filter,
-            DateMemberFilter::Group {
-                key: DateGroupKey::Unknown
-            }
-        );
+        let (with, raw) = self.local_dates(outer_unit())?;
+        let unknown = filter.unknown();
         let dates = Query::select()
             .expr(Expr::Constant(1.into()))
             .from_as(
                 Alias::new(if unknown {
-                    raw
+                    &raw
                 } else {
                     "date_seek_local_selected"
                 }),
@@ -595,34 +602,20 @@ impl Selection {
                 .collect::<ItemResult<Vec<_>>>()?;
             let mut any = Query::select();
             any.expr(Expr::Constant(1.into()));
-            let (kind, owner) = match source.source {
-                DateSourceSelector::Unit => {
-                    any.from(self.input.table_as(QueryTable::Time, "unknown_time"));
-                    (OwnerKind::Item, unit_key.clone())
-                }
-                DateSourceSelector::Related { steps, owner } => {
-                    // Isolate the correlated unit; the established ordered path
-                    // traversal checks every live edge/target and both predicates.
-                    let start = Query::select()
-                        .expr_as(unit_key.clone(), "local_id")
-                        .to_owned();
-                    any.from_subquery(start, "unknown_unit");
-                    let (target, edge) = follow_from_units(
-                        &self.input,
-                        &mut any,
-                        &self.key,
-                        "unknown_unit",
-                        steps,
-                        "unknown_source",
-                        true,
-                    )?;
-                    any.cross_join(self.input.table_as(QueryTable::Time, "unknown_time"));
-                    match owner {
-                        DateSourceOwner::Target => (OwnerKind::Item, col(&target, "local_id")),
-                        DateSourceOwner::Edge => (OwnerKind::Edge, col(&edge, "local_id")),
-                    }
-                }
-                _ => return Err(ItemError::InvalidPage),
+            let (kind, owner) = if matches!(source.source, DateSourceSelector::Unit) {
+                any.from(self.input.table_as(QueryTable::Time, "unknown_time"));
+                (OwnerKind::Item, unit_key.clone())
+            } else {
+                let start = Query::select().expr_as(unit_key.clone(), "local_id").take();
+                any.from_subquery(start, "unknown_unit");
+                let owner = source.source.owner(
+                    self.graph(),
+                    &mut any,
+                    "unknown_unit",
+                    "unknown_source",
+                )?;
+                any.cross_join(self.input.table_as(QueryTable::Time, "unknown_time"));
+                owner
             };
             any.and_where(
                 col("unknown_time", "space_id").eq(self.input.dictionary_space(&self.key)),
@@ -648,25 +641,13 @@ impl Selection {
         seek::member_candidates(self, filter)
     }
 
-    pub fn with_member_page(
+    pub fn annotate_page(
         &self,
-        filter: &DateMemberFilter,
+        mut with: WithClause,
         page: SelectStatement,
-        selected_units: Option<SelectStatement>,
     ) -> ItemResult<WithClause> {
-        let mut with = if matches!(filter, DateMemberFilter::All) {
-            // All still admits strict constraints before paging, but does not
-            // need global browse dates. Build those only for the completed page.
-            if selected_units.is_none() {
-                self.admitted.clone()
-            } else {
-                self.admitted_units(selected_units)?
-            }
-        } else {
-            self.with()
-        };
         // The completed membership/order/limit must bound annotation owners.
-        with.cte(cte(MEMBER_PAGE, page).materialized(true).to_owned());
+        with.materialize(MEMBER_PAGE, page);
         let selected = self.relations(None).dates(
             &mut with,
             MEMBER_PAGE,
@@ -690,7 +671,7 @@ impl Selection {
             // Resolve its private key at this shared entrance, not per field.
             // A missing Item must still retain the helper's All/Unknown unit.
             Query::select()
-                .expr_as(col("unit_context", "unit_id"), "unit_id")
+                .column(("unit_context", "unit_id"))
                 .expr_as(col("unit_context_item", "local_id"), "unit_key")
                 .from_subquery(units, "unit_context")
                 .join(
@@ -722,8 +703,14 @@ impl Selection {
     }
 }
 
-pub(super) use selection_queries::plan::{cte, follow};
-use selection_queries::plan::{follow_ordered as follow_from_units, join_item};
+pub(super) use query_dsl::cte;
+
+pub(super) fn outer_unit() -> SelectStatement {
+    Query::select()
+        .expr_as(col("u", "unit_id"), "unit_id")
+        .expr_as(col("u", "unit_key"), "unit_key")
+        .take()
+}
 
 fn unit_relations(
     input: &QuerySource,
@@ -733,9 +720,10 @@ fn unit_relations(
 ) -> ItemResult<WithClause> {
     if let Some(selected) = selected_units {
         let mut with = WithClause::new();
-        with.cte(cte("date_candidate_units", selected));
+        with.define("date_candidate_units", selected);
         return Ok(with);
     }
+    let graph = Graph::new(input, key, false);
     let mut eligible = graph_queries::eligible_item_select(input, key, &value.query)?;
     eligible.expr_as(col("i", "local_id"), "unit_key");
     let mut units = Query::select();
@@ -743,12 +731,12 @@ fn unit_relations(
     // Eligible IDs are already unique live Items in this query's snapshot.
     if !matches!(&value.unit, DateUnitSelector::Identity) {
         units.distinct();
-        join_item(input, &mut units, key, "date_start", col("de", "item_id"));
+        graph.item(&mut units, "date_start", "item_id", col("de", "item_id"));
     }
     let unit = match &value.unit {
         DateUnitSelector::Identity => "de".to_string(),
         DateUnitSelector::RelationPath { steps } => {
-            follow(input, &mut units, key, "date_start", steps, "unit")?.0
+            graph.follow(&mut units, "date_start", steps, "unit")?.0
         }
         DateUnitSelector::Ref {
             path,
@@ -762,13 +750,8 @@ fn unit_relations(
                         .eq(physical_keys::name_expr(input.space(key), &path[0])),
                 ),
             );
-            join_item(input, &mut units, key, "unit_ref", col("ur", "target_id"));
-            units.cond_where(graph_queries::date_item_predicate(
-                input,
-                target_predicate,
-                key,
-                "unit_ref",
-            )?);
+            graph.item(&mut units, "unit_ref", "item_id", col("ur", "target_id"));
+            units.cond_where(graph.predicate("unit_ref", target_predicate)?);
             "unit_ref".into()
         }
     };
@@ -778,8 +761,8 @@ fn unit_relations(
     );
 
     let mut with = WithClause::new();
-    with.cte(cte("date_eligible", eligible))
-        .cte(cte("date_candidate_units", units));
+    with.define("date_eligible", eligible)
+        .define("date_candidate_units", units);
     Ok(with)
 }
 
@@ -832,7 +815,7 @@ impl Relations<'_> {
                 &format!("{prefix}_selected"),
             )?);
         }
-        with.cte(cte("date_units", admitted));
+        with.define("date_units", admitted);
         Ok(with)
     }
 
@@ -840,6 +823,7 @@ impl Relations<'_> {
         let (input, key, unit_key) = (self.input, self.key, self.unit_key);
         let (correlation, groups) = (self.correlation, self.groups);
         unit_key.validate_source(source)?;
+        let graph = Graph::new(input, key, true);
         let mut owners = Query::select();
         owners.from_as(Alias::new(units), "du");
         unit_key.project_date(&mut owners, "du", false);
@@ -854,37 +838,13 @@ impl Relations<'_> {
         // All owner relations already have admitted candidate units, including
         // global calendar scans. Keep those units ahead of Item and relation
         // lookups so unrelated owners cannot drive a whole-space traversal.
-        owners
-            .cross_join(input.table_as(QueryTable::Item, "source_start"))
-            .cond_where(
-                Cond::all()
-                    .add(input.scope(key, "source_start"))
-                    .add(col("source_start", "item_id").eq(col("du", "unit_id")))
-                    .add(col("source_start", "alive").eq(true)),
-            );
+        graph.item(&mut owners, "source_start", "item_id", col("du", "unit_id"));
         if matches!(unit_key, UnitKey::Item) {
             owners.and_where(col("source_start", "local_id").eq(col("du", "unit_key")));
         }
-        let (kind, owner) = match source {
-            DateSourceSelector::Unit => (OwnerKind::Item, col("source_start", "local_id")),
-            DateSourceSelector::Related { steps, owner } => {
-                let (target, edge) = follow_from_units(
-                    input,
-                    &mut owners,
-                    key,
-                    "source_start",
-                    steps,
-                    "source",
-                    true,
-                )?;
-                unit_key.pin(&mut owners, steps, "du", "source");
-                match owner {
-                    DateSourceOwner::Edge => (OwnerKind::Edge, col(&edge, "local_id")),
-                    DateSourceOwner::Target => (OwnerKind::Item, col(&target, "local_id")),
-                }
-            }
-            _ => return Err(ItemError::InvalidPage),
-        };
+        let (steps, _) = source.traversal().ok_or(ItemError::InvalidPage)?;
+        let (kind, owner) = source.owner(graph, &mut owners, "source_start", "source")?;
+        unit_key.pin(&mut owners, steps, "du", "source");
         for group in groups {
             GroupCorrelation::constraint(group)?.apply(input, &mut owners, key, source)?;
         }
@@ -930,35 +890,29 @@ impl Relations<'_> {
             if !single_unit_path {
                 owners.distinct();
             }
-            with.cte(cte(&name, owners));
-            for DatePath {
-                priority,
-                family,
-                path,
-            } in source.paths
-            {
+            with.define(&name, owners);
+            for fact in source.paths {
                 let mut dates = Query::select();
                 unit_key.project_date(&mut dates, "do", false);
                 dates
                     .from_as(Alias::new(&name), "do")
-                    .expr_as(ordinal(priority), "priority")
-                    .expr_as(ordinal(family), "family")
+                    .expr_as(ordinal(fact.priority), "priority")
+                    .expr_as(ordinal(fact.family), "family")
                     .expr_as(col("dt", "time_key"), "time_key");
                 let matching = Cond::all()
                     .add(col("dt", "space_id").eq(space.clone()))
                     .add(col("dt", "owner_kind").eq(col("do", "owner_kind")))
                     .add(col("dt", "owner_key").eq(col("do", "owner_key")))
-                    .add(col("dt", "path_id").eq(physical_keys::path_expr(space.clone(), path)?));
+                    .add(
+                        col("dt", "path_id")
+                            .eq(physical_keys::path_expr(space.clone(), fact.path)?),
+                    );
                 // Drive the existing owner/path primary key from each field's owners.
                 // Time ahead of owners can scan the space once per field/family.
                 dates
                     .cross_join(input.table_as(QueryTable::Time, "dt"))
                     .cond_where(matching);
-                if let Some(raw) = &mut raw {
-                    raw.union(UnionType::All, dates);
-                } else {
-                    raw = Some(dates);
-                }
+                sql::union(&mut raw, dates);
             }
         }
         let raw = raw.ok_or(ItemError::InvalidPage)?;
@@ -988,20 +942,17 @@ impl Relations<'_> {
         // Rank once per complete unit witness instead of repeatedly searching raw
         // rows for a better family, value, and fallback field. AnyInRange omits the
         // time order, so every value of the first available priority remains tied.
-        let mut ranked = Query::select();
-        unit_key.project_date(&mut ranked, "d", false);
-        ranked
-            .columns(["priority", "family", "time_key"].map(|column| ("d", column)))
-            .from_as(Alias::new(&raw_name), "d")
-            .expr_window_as(Func::cust("DENSE_RANK"), window, "date_rank");
-        let mut selected = Query::select();
-        unit_key.project_date(&mut selected, "d", false);
-        selected
-            .columns(["priority", "family", "time_key"].map(|column| ("d", column)))
-            .from_as(Alias::new(&ranked_name), "d")
-            .and_where(col("d", "date_rank").eq(1))
-            .distinct();
-        with.cte(cte(&raw_name, raw)).cte(cte(&ranked_name, ranked));
+        let facts = |name: &str| {
+            let mut select = rows(name, "d");
+            unit_key.project_date(&mut select, "d", false);
+            select.columns(["priority", "family", "time_key"].map(|name| ("d", name)));
+            select
+        };
+        let mut ranked = facts(&raw_name);
+        ranked.expr_window_as(Func::cust("DENSE_RANK"), window, "date_rank");
+        let mut selected = facts(&ranked_name);
+        selected.and_where(col("d", "date_rank").eq(1)).distinct();
+        with.define(&raw_name, raw).define(&ranked_name, ranked);
         Ok(cte(&format!("{prefix}_selected"), selected))
     }
 }

@@ -159,7 +159,7 @@ async fn seek_five_fields_preserve_priority_family_nulls_and_exact_i64_extents()
             value.reduce = reduce;
             let mut plan = selection::Selection::new(&input, &key, &value).unwrap();
             plan.set_calendar_filter(&DateMemberFilter::All).unwrap();
-            plan.admit(&tx, &key, &input).await.unwrap();
+            plan.admit(&tx).await.unwrap();
             assert_eq!(
                 seek_extent_parity(&tx, &plan).await,
                 (expected, unknown),
@@ -181,7 +181,7 @@ async fn seek_mixed_three_related_two_unit_fields_match_general_and_use_time_ord
     // Retain the real supplied-unit shape, opting in via the normalized setter.
     let mut plan = related_calendar_plan(&input, &key).clone();
     plan.set_calendar_filter(&DateMemberFilter::All).unwrap();
-    plan.admit(&tx, &key, &input).await.unwrap();
+    plan.admit(&tx).await.unwrap();
     assert_eq!(
         seek_extent_parity(&tx, &plan).await,
         (
@@ -294,7 +294,7 @@ async fn seek_related_target_and_edge_ties_reduce_before_calendar_membership() {
             }
             let mut plan = selection::Selection::new(&input, &key, &value).unwrap();
             plan.set_calendar_filter(&DateMemberFilter::All).unwrap();
-            plan.admit(&tx, &key, &input).await.unwrap();
+            plan.admit(&tx).await.unwrap();
             let lo = if reduce == DateSourceReduce::Latest {
                 february
             } else {
@@ -426,7 +426,7 @@ async fn seek_mixed_direction_two_hop_sources_match_general_target_and_terminal_
         };
         let mut plan = selection::Selection::new(&input, &key, &value).unwrap();
         plan.set_calendar_filter(&DateMemberFilter::All).unwrap();
-        plan.admit(&tx, &key, &input).await.unwrap();
+        plan.admit(&tx).await.unwrap();
         assert_eq!(
             seek_extent_parity(&tx, &plan).await,
             ([Some(expected), Some(expected), None, None], false),
@@ -502,7 +502,7 @@ async fn seek_higher_path_pruning_requires_the_same_owner_and_normalized_source(
         value.fields[1].source = seek_related_source(DateSourceOwner::Target);
         let mut plan = selection::Selection::new(&input, &key, &value).unwrap();
         plan.set_calendar_filter(&DateMemberFilter::All).unwrap();
-        plan.admit(&tx, &key, &input).await.unwrap();
+        plan.admit(&tx).await.unwrap();
         assert_eq!(
             seek_extent_parity(&tx, &plan).await,
             ([Some(selected), Some(selected), None, None], false)
@@ -530,7 +530,7 @@ async fn seek_higher_path_pruning_requires_the_same_owner_and_normalized_source(
         value.reduce = reduce;
         let mut plan = selection::Selection::new(&input, &key, &value).unwrap();
         plan.set_calendar_filter(&DateMemberFilter::All).unwrap();
-        plan.admit(&tx, &key, &input).await.unwrap();
+        plan.admit(&tx).await.unwrap();
         assert_eq!(
             seek_extent_parity(&tx, &plan).await,
             ([Some(selected), Some(selected), None, None], false)
@@ -646,7 +646,7 @@ async fn seek_constraints_and_calendar_year_month_filters_match_general() {
     ] {
         let mut plan = selection::Selection::new(&input, &key, &value).unwrap();
         plan.set_calendar_filter(&filter).unwrap();
-        plan.admit(&tx, &key, &input).await.unwrap();
+        plan.admit(&tx).await.unwrap();
         assert_eq!(
             seek_extent_parity(&tx, &plan).await,
             (bounds, unknown),
@@ -695,7 +695,7 @@ async fn seek_supplied_units_remain_the_membership_authority() {
         .to_owned();
     plan.use_units(units, None).unwrap();
     plan.set_calendar_filter(&DateMemberFilter::All).unwrap();
-    plan.admit(&tx, &key, &input).await.unwrap();
+    plan.admit(&tx).await.unwrap();
     let sql = seek::extent(&plan)
         .unwrap()
         .unwrap()
@@ -794,7 +794,7 @@ async fn seek_retained_extents_and_groups_survive_date_changes_and_owner_deletio
         );
         let mut plan = selection::Selection::new(&input, &key, &query("seek-retained")).unwrap();
         plan.set_calendar_filter(&DateMemberFilter::All).unwrap();
-        plan.admit(&tx, &key, &input).await.unwrap();
+        plan.admit(&tx).await.unwrap();
         let sql = seek::extent(&plan)
             .unwrap()
             .unwrap()
@@ -1000,7 +1000,7 @@ async fn five_field_calendar_probes_all_ten_time_paths_by_owner_primary_key() {
         .await
         .unwrap();
     let plan = selection::Selection::new(&input, &key, &query("work")).unwrap();
-    plan.admit(&tx, &key, &input).await.unwrap();
+    plan.admit(&tx).await.unwrap();
     let select = sql::extent(&plan);
     let sql = select.to_string(SqliteQueryBuilder);
     assert!(sql.contains("DENSE_RANK"), "must exercise generic ranking");
@@ -1174,7 +1174,7 @@ async fn extent_matches_limit_one_with_integer_null_priority_and_membership_sema
             });
         }
         let mut plan = selection::Selection::new(&input, &key, &value).unwrap();
-        plan.admit(&tx, &key, &input).await.unwrap();
+        plan.admit(&tx).await.unwrap();
         plan.calendar_filter = Some(
             sql::date_filter(&plan.calendar, &plan.unit_key, &filter, "date_selected").unwrap(),
         );
@@ -1356,7 +1356,7 @@ async fn related_calendar_extent_groups_and_unknown_probe_targets_after_edges() 
         .await
         .unwrap();
     let plan = related_calendar_plan(&input, &key);
-    plan.admit(&tx, &key, &input).await.unwrap();
+    plan.admit(&tx).await.unwrap();
     let buckets: Vec<_> = (2020..=2028)
         .map(|year| plan.calendar.bucket(DateGroupKey::Year { year }).unwrap())
         .collect();
@@ -1463,7 +1463,7 @@ async fn combined_extent_confirms_unknown_before_paging_without_a_tail_read() {
                 value.fields[0].instant_path = None;
             }
             let plan = selection::Selection::new(&input, &key, &value).unwrap();
-            plan.admit(&tx, &key, &input).await.unwrap();
+            plan.admit(&tx).await.unwrap();
             let mut request = DateGroupRequest {
                 selection: value,
                 granularity: DateGranularity::Year,
@@ -1601,13 +1601,8 @@ async fn year_root_current_and_same_head_retained_seek_only_matching_items() {
         let input = QuerySource::resolve(&tx, &key, &point).await.unwrap();
         let request = year_root_request(related_query(), input.version().clone());
         let outer = Plan::new(&input, &key, &request.scope).unwrap();
-        outer.admit(&tx, &key, &input).await.unwrap();
-        assert!(
-            outer
-                .calendar_units(&input, &key, &request)
-                .unwrap()
-                .is_none()
-        );
+        outer.admit(&tx).await.unwrap();
+        assert!(outer.calendar_units(&request).unwrap().is_none());
         let date = outer.date.unwrap();
         let mut plan = date.plan;
         plan.set_calendar_filter(&date.filter).unwrap();
@@ -1696,10 +1691,7 @@ fn year_root_keeps_outer_units_for_constrained_or_projected_selections() {
     let request = |selection| year_root_request(selection, input.version().clone());
     let supplied = |req: ItemSelectionDateGroupRequest| {
         let outer = Plan::new(&input, &key, &req.scope).unwrap();
-        assert!(
-            outer.calendar_units(&input, &key, &req).unwrap().is_some(),
-            "{req:?}"
-        );
+        assert!(outer.calendar_units(&req).unwrap().is_some(), "{req:?}");
     };
     let mut grouped = request(value.clone());
     grouped.scope.groups.push(ItemGroupConstraint {
@@ -2012,7 +2004,7 @@ mod incremental_members {
             .await
             .unwrap();
         let date = DateUnitPlan::new(&input, key, &request.selection, &request.filter).unwrap();
-        date.admit(&tx, &input).await.unwrap();
+        date.admit(&tx).await.unwrap();
         let selected = date.select();
         assert_seek_bindings(&selected);
         for sql in [
@@ -2092,7 +2084,7 @@ mod incremental_members {
             .await
             .unwrap();
         let date = DateUnitPlan::new(&input, &key, &direct.selection, &direct.filter).unwrap();
-        date.admit(&tx, &input).await.unwrap();
+        date.admit(&tx).await.unwrap();
         let candidates = date
             .plan
             .member_candidates(&direct.filter)
@@ -2322,7 +2314,7 @@ mod incremental_members {
             .and_where(col("i", "title").eq("page-37"))
             .to_owned();
         plan.use_units(units, None).unwrap();
-        plan.admit(&tx, &key, &input).await.unwrap();
+        plan.admit(&tx).await.unwrap();
         let ordering = graph_queries::DateOrdering::new(
             graph_queries::date_order_query(&request().order).unwrap(),
             "supplied-members".into(),
@@ -2332,16 +2324,7 @@ mod incremental_members {
         // Both local membership and All must reuse the supplied admitted units.
         for filter in [day_filter(), DateMemberFilter::All] {
             assert!(plan.member_candidates(&filter).unwrap().is_none());
-            let page = sql::members(
-                &input,
-                &key,
-                &plan,
-                &filter,
-                &ordering,
-                DbBackend::Sqlite,
-                1,
-            )
-            .unwrap();
+            let page = sql::members(&plan, &filter, &ordering, DbBackend::Sqlite, 1).unwrap();
             assert_seek_bindings(&page);
             let rows = tx.query_all(&page).await.unwrap();
             assert_eq!(
@@ -2381,16 +2364,7 @@ mod incremental_members {
         ] {
             assert!(plan.unit_membership(&filter).unwrap().is_none());
             assert!(plan.member_membership(&filter).unwrap().is_some());
-            let page = sql::members(
-                &input,
-                &key,
-                &plan,
-                &filter,
-                &ordering,
-                DbBackend::Sqlite,
-                32,
-            )
-            .unwrap();
+            let page = sql::members(&plan, &filter, &ordering, DbBackend::Sqlite, 32).unwrap();
             assert_seek_bindings(&page);
             for sql in [
                 page.to_string(SqliteQueryBuilder),
@@ -2613,7 +2587,7 @@ mod ordered_unknown_members {
             .await
             .unwrap();
         let date = date_plan(&input, key, request);
-        date.admit(&tx, &input).await.unwrap();
+        date.admit(&tx).await.unwrap();
         let expected = general_ids(&tx, &input, key, &date, request).await;
         for backend in [DbBackend::Sqlite, DbBackend::Postgres] {
             let page = date

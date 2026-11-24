@@ -85,13 +85,11 @@ pub(super) fn validate_order(order: &[ItemAssertionOrder]) -> ItemResult<()> {
 }
 
 pub(super) fn select(
-    input: &QuerySource,
-    key: &ItemSpaceKey,
     plan: &plan::Plan,
     request: &ItemAssertionRequest,
     after: Option<&Position>,
-    backend: DbBackend,
 ) -> ItemResult<SelectStatement> {
+    let (input, key, backend) = (&plan.input, &plan.key, plan.input.backend());
     if let Some(after) = after {
         after.validate(&request.order)?;
     }
@@ -105,49 +103,27 @@ pub(super) fn select(
             );
     }
     let mut with = plan.with.clone();
-    with.cte(plan::cte("selection_assertions", ids));
+    with.define("selection_assertions", ids);
     let mut select = Query::select();
     select
         .from_as("selection_assertions", "a")
-        .expr_as(col("a", "unit_id"), "unit_id")
-        .expr_as(col("a", "date_priority"), "date_priority");
+        .column(("a", "unit_id"))
+        .column(("a", "date_priority"));
     // Hydrate the admitted assertion identities before touching the large Item
     // and Edge tables. SQLite may otherwise put both broad tables before `a`.
     let ordered = backend == DbBackend::Sqlite;
-    plan::join_item_ordered(
-        input,
+    let graph = Graph::new(input, key, ordered);
+    graph.item(&mut select, "i", "item_id", col("a", "item_id"));
+    graph.join(
         &mut select,
-        key,
-        "i",
-        "item_id",
-        col("a", "item_id"),
-        ordered,
-    );
-    plan::join(
-        &mut select,
-        input.table_as(QueryTable::Edge, "e"),
-        Cond::all()
-            .add(input.scope(key, "e"))
-            .add(col("e", "edge_id").eq(col("a", "edge_id")))
-            .add(col("e", "alive").eq(true)),
-        ordered,
+        QueryTable::Edge,
+        "e",
+        graph
+            .live("e")
+            .add(col("e", "edge_id").eq(col("a", "edge_id"))),
     );
     plan::summaries(&mut select, "i");
-    for column in [
-        "edge_id",
-        "parent_id",
-        "child_id",
-        "types",
-        "name",
-        "position",
-        "properties",
-    ] {
-        select.expr_as(col("e", column), Alias::new(format!("edge_{column}")));
-    }
-    select.expr_as(
-        physical_keys::name_value(col("e", "relation_id")),
-        "edge_relation",
-    );
+    query_dsl::edge_summary(&mut select, "e");
     let mut prefix = Cond::all();
     let mut resume = Cond::any();
     for (index, order) in request.order.iter().enumerate() {
@@ -216,33 +192,22 @@ pub(super) fn select(
 
 /// Carry each actual traversal until constraints and dates have been resolved.
 pub(super) fn candidates(
-    input: &QuerySource,
-    key: &ItemSpaceKey,
     plan: &plan::Plan,
     steps: &[DateRelationStep],
 ) -> ItemResult<SelectStatement> {
     let mut ids = plan::units();
     // Keep the selected units ahead of every traversal endpoint. In particular,
     // an exact anchor ID must not become a residual after scanning all edges.
-    plan::join_item_ordered(
-        input,
+    let graph = plan.graph(true);
+    graph.item(&mut ids, "assertion_start", "item_id", col("u", "unit_id"));
+    let (target, terminal) = graph.follow(&mut ids, "assertion_start", steps, "assertion")?;
+    groups::path_constraints(
+        &plan.input,
         &mut ids,
-        key,
-        "assertion_start",
-        "item_id",
-        col("u", "unit_id"),
-        true,
-    );
-    let (target, terminal) = plan::follow_ordered(
-        input,
-        &mut ids,
-        key,
-        "assertion_start",
+        &plan.scope.groups,
         steps,
         "assertion",
-        true,
     )?;
-    groups::path_constraints(input, &mut ids, &plan.scope.groups, steps, "assertion")?;
     ids.expr_as(col(&terminal, "edge_id"), "assertion_edge_id")
         .expr_as(col(&target, "item_id"), "assertion_target_id");
     for index in 0..steps.len() {
@@ -282,13 +247,5 @@ pub(super) fn count(plan: &plan::Plan, mode: DateCountMode) -> SelectStatement {
     pairs
         .expr_as(col("u", "assertion_edge_id"), "edge_id")
         .distinct();
-    if let DateCountMode::Threshold { threshold } = mode {
-        pairs.limit(u64::from(threshold) + 1);
-    }
-    plan.finish(
-        Query::select()
-            .expr_as(Expr::val(1).count(), "n")
-            .from_subquery(pairs, "pairs")
-            .to_owned(),
-    )
+    plan.finish(count_rows(pairs, mode, "pairs"))
 }

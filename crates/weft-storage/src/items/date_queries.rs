@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 
 const CURSOR_VERSION: u8 = 3;
 
-use query_dsl::col;
+use query_dsl::{BindRelations, Graph, col, count_rows, rows};
 
 type Stamp = ItemReadVersion;
 fn stamp(input: &QuerySource) -> ItemResult<Stamp> {
@@ -121,12 +121,8 @@ impl DateUnitPlan {
         field_metadata(&self.plan.value.fields, priority)
     }
     /// Admit date/source paths against the exact snapshot used by the consumer.
-    pub(in crate::items) async fn admit(
-        &self,
-        tx: &DatabaseTransaction,
-        input: &QuerySource,
-    ) -> ItemResult<()> {
-        self.plan.admit(tx, &self.plan.key, input).await
+    pub(in crate::items) async fn admit(&self, tx: &DatabaseTransaction) -> ItemResult<()> {
+        self.plan.admit(tx).await
     }
 
     /// Complete CTE-backed SELECT with the keys of the selected unit context.
@@ -146,12 +142,7 @@ impl DateUnitPlan {
     ) -> ItemResult<Option<SelectStatement>> {
         let query = &self.plan.value;
         if self.plan.input.uses_history()
-            || !matches!(
-                self.filter,
-                DateMemberFilter::Group {
-                    key: DateGroupKey::Unknown
-                }
-            )
+            || !self.filter.unknown()
             || !matches!(self.plan.unit_key, UnitKey::Item)
             || !matches!(query.unit, DateUnitSelector::Identity)
             || !matches!(query.query.scope, ItemQueryScope::All)
@@ -164,36 +155,25 @@ impl DateUnitPlan {
         {
             return Ok(None);
         }
-        let value = &query.query.predicate;
+        let plan = &self.plan;
+        let graph = Graph::new(&plan.input, &plan.key, false);
+        let matching = &query.query.predicate;
         let unit = &request.scope.unit_predicate;
-        let mut page = queries::select_query(
-            &self.plan.input,
-            &self.plan.key,
-            &query.query.scope,
-            request.limit,
-        )?;
+        let mut page =
+            queries::select_query(&plan.input, &plan.key, &query.query.scope, request.limit)?;
         if !graph_queries::apply_ordered_member_keys(
-            &self.plan.input,
-            &self.plan.key,
-            value,
+            &plan.input,
+            &plan.key,
+            matching,
             unit,
             &mut page,
         )? {
             return Ok(None);
         }
-        page.cond_where(graph_queries::date_item_predicate(
-            &self.plan.input,
-            value,
-            &self.plan.key,
-            "i",
-        )?)
-        .cond_where(graph_queries::date_item_predicate(
-            &self.plan.input,
-            unit,
-            &self.plan.key,
-            "i",
-        )?)
-        .and_where(self.plan.no_raw_dates(col("i", "local_id"))?);
+        for predicate in [matching, unit] {
+            page.cond_where(graph.predicate("i", predicate)?);
+        }
+        page.and_where(plan.no_raw_dates(col("i", "local_id"))?);
         ordering.apply(&self.plan.input, &mut page, &self.plan.key, backend)?;
         Ok(graph_queries::require_bindings(backend, &page)
             .is_ok()
@@ -219,9 +199,7 @@ impl DateUnitPlan {
         }
         self.plan
             .value
-            .fields
-            .iter()
-            .chain(self.plan.value.constraints.iter().map(|c| &c.field))
+            .all_fields()
             .any(|field| group_source::matches(selector, &field.source))
     }
 
@@ -400,8 +378,6 @@ async fn member_select(
     let ordering =
         graph_queries::DateOrdering::new(order, cursor.binding.clone(), &cursor.position)?;
     let select = sql::members(
-        input,
-        key,
         plan,
         &request.filter,
         &ordering,
@@ -422,7 +398,7 @@ impl Store {
     ) -> ItemResult<T> {
         self.read_item_query(key, point, None, async |tx, input| {
             let plan = selection::Selection::new(input, key, selection)?;
-            plan.admit(tx, key, input).await?;
+            plan.admit(tx).await?;
             execute(tx, plan).await
         })
         .await

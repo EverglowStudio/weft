@@ -72,10 +72,10 @@ pub(super) fn filter_dates(
         } => return Ok(Expr::exists(dates).not()),
         DateMemberFilter::Group { .. } | DateMemberFilter::CalendarRange { .. } => {
             let selected = calendar_bounds(calendar, filter)?;
-            let mut condition = Cond::any().add(range(1, selected.start_day, selected.end_day));
-            for (lo, hi) in selected.instants {
-                condition = condition.add(range(0, lo, hi));
-            }
+            let condition = intervals(selected.start_day, selected.end_day, &selected.instants)
+                .fold(Cond::any(), |condition, (family, lo, hi)| {
+                    condition.add(range(family, lo, hi))
+                });
             dates.cond_where(condition);
         }
         DateMemberFilter::InstantRange { start_ms, end_ms } => {
@@ -116,108 +116,112 @@ pub(super) fn member_ids(
         .to_owned())
 }
 
+/// All consumers filter the same unique units. The small range driver only
+/// narrows admission; every candidate still needs the complete local date
+/// proof. Consumers supply their final projection and its binding budget.
+enum Budget {
+    Direct(DbBackend),
+    Count,
+    Embedded,
+}
+impl Budget {
+    fn accepts(&self, query: &SelectStatement, general: Option<&SelectStatement>) -> bool {
+        if let Self::Direct(backend) = self {
+            return graph_queries::require_bindings(*backend, query).is_ok();
+        }
+        [DbBackend::Sqlite, DbBackend::Postgres]
+            .into_iter()
+            .all(|backend| {
+                let bindings = |q: &SelectStatement| match backend {
+                    DbBackend::Sqlite => q.build(SqliteQueryBuilder).1.0.len(),
+                    DbBackend::Postgres => q.build(PostgresQueryBuilder).1.0.len(),
+                    _ => unreachable!(),
+                };
+                graph_queries::require_bindings(backend, query).is_ok()
+                    && general.is_none_or(|g| bindings(query) <= bindings(g))
+            })
+    }
+}
+fn choose_members(
+    plan: &selection::Selection,
+    filter: &DateMemberFilter,
+    local: Option<Expr>,
+    driver: impl FnOnce() -> ItemResult<Option<SelectStatement>>,
+    finish: impl Fn(SelectStatement, WithClause) -> ItemResult<SelectStatement>,
+    budget: Budget,
+) -> ItemResult<SelectStatement> {
+    let units = |filter: &DateMemberFilter| member_ids(plan, filter);
+    let broad = || {
+        let with = if !matches!(budget, Budget::Count) && matches!(filter, DateMemberFilter::All) {
+            plan.admitted.clone()
+        } else {
+            plan.with()
+        };
+        finish(units(filter)?, with)
+    };
+    let Some(proof) = local else { return broad() };
+    // Embedded membership must leave room for its consumer's own parameters.
+    // Standalone pages only pay to build the global query if both drivers overflow.
+    let general = matches!(budget, Budget::Embedded).then(broad).transpose()?;
+    let mut narrowed = units(&DateMemberFilter::All)?;
+    narrowed.and_where(proof);
+    if let Some(source) = driver()? {
+        let candidate = finish(narrowed.clone(), plan.admitted_units(Some(source))?)?;
+        if budget.accepts(&candidate, general.as_ref()) {
+            return Ok(candidate);
+        }
+    }
+    let local = finish(narrowed, plan.admitted.clone())?;
+    if budget.accepts(&local, general.as_ref()) {
+        Ok(local)
+    } else {
+        general.map(Ok).unwrap_or_else(broad)
+    }
+}
+
 pub(super) fn members(
-    input: &QuerySource,
-    key: &ItemSpaceKey,
     plan: &selection::Selection,
     filter: &DateMemberFilter,
     ordering: &graph_queries::DateOrdering,
     backend: DbBackend,
     limit: u32,
 ) -> ItemResult<SelectStatement> {
-    let selected = plan.member_candidates(filter)?;
-    let bounded = selected.is_some();
-    let select = members_with_units(
-        input, key, plan, filter, ordering, backend, limit, selected, true,
-    )?;
-    // Check the completed page, including annotations and keyset predicates.
-    // Drop the optional driver first, then the local proof if either exceeds
-    // the budget of a query still supported by the general strategy.
-    if graph_queries::require_bindings(backend, &select).is_ok() {
-        return Ok(select);
-    }
-    if bounded {
-        let select = members_with_units(
-            input, key, plan, filter, ordering, backend, limit, None, true,
-        )?;
-        if graph_queries::require_bindings(backend, &select).is_ok() {
-            return Ok(select);
-        }
-    }
-    members_with_units(
-        input, key, plan, filter, ordering, backend, limit, None, false,
+    choose_members(
+        plan,
+        filter,
+        plan.member_membership(filter)?,
+        || plan.member_candidates(filter),
+        |page, with| member_page(plan, ordering, backend, limit, with, page),
+        Budget::Direct(backend),
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Keep the independent query inputs explicit at this private SQL builder."
-)]
-fn members_with_units(
-    input: &QuerySource,
-    key: &ItemSpaceKey,
+fn member_page(
     plan: &selection::Selection,
-    filter: &DateMemberFilter,
     ordering: &graph_queries::DateOrdering,
     backend: DbBackend,
     limit: u32,
-    selected_units: Option<SelectStatement>,
-    local: bool,
+    with: WithClause,
+    mut page: SelectStatement,
 ) -> ItemResult<SelectStatement> {
-    let membership = if local {
-        plan.member_membership(filter)?
-    } else {
-        None
-    };
-    let global_filter = if membership.is_some() {
-        // The correlated predicate replaces only global browse membership.
-        // Reuse the admitted units and completed-page annotation path from All.
-        &DateMemberFilter::All
-    } else {
-        filter
-    };
-    let mut page = member_ids(plan, global_filter)?;
-    if let Some(membership) = membership {
-        page.and_where(membership);
-    }
+    let (input, key) = (&plan.input, &plan.key);
     // Keep the admitted units ahead of this summary lookup in SQLite. Flattening
     // must not move a resumed Item range ahead of the selective candidate driver.
-    page.clear_selects()
-        .cross_join(input.table_as(QueryTable::Item, "i"))
-        .cond_where(
-            Cond::all()
-                .add(input.scope(key, "i"))
-                .add(col("i", "item_id").eq(col("u", "unit_id")))
-                .add(col("i", "alive").eq(true)),
-        );
+    page.clear_selects();
+    Graph::new(input, key, true).item(&mut page, "i", "item_id", col("u", "unit_id"));
     if matches!(plan.unit_key, UnitKey::Item) {
         // Local and global Item units carry the same snapshot's private key.
         // Keep summary lookup a point query even with a resumed UUID range.
         page.and_where(col("i", "local_id").eq(col("u", "unit_key")));
     }
-    let summary_columns = [
-        "item_id",
-        "kind",
-        "types",
-        "title",
-        "file_hash",
-        "file_size",
-        "media_type",
-        "alive",
-    ];
-    for column in
-        summary_columns
-            .into_iter()
-            .chain(["space_id", "local_id", "title_sort", "shuffle_key"])
-    {
-        page.expr_as(col("i", column), Alias::new(column));
-    }
+    selection_queries::plan::summaries(&mut page, "i");
+    page.columns(["space_id", "local_id", "title_sort", "shuffle_key"].map(|c| ("i", c)));
     plan.unit_key.project(&mut page, "u", true);
     page.expr_as(col("i", "local_id"), "unit_key");
     page.order_by(("u", "unit_id"), Order::Asc)
         .limit(u64::from(limit) + 1);
     ordering.apply(input, &mut page, key, backend)?;
-    let mut with = plan.with_member_page(global_filter, page, selected_units)?;
+    let mut with = plan.annotate_page(with, page)?;
 
     // AnyInRange may select several dates, but all have the same priority for
     // a complete unit key. Collapse them before joining the bounded Item page.
@@ -227,11 +231,7 @@ fn members_with_units(
         .expr(col("d", "priority"))
         .from_as("date_member_selected", "d")
         .distinct();
-    with.cte(
-        selection::cte("date_member_priorities", priorities)
-            .materialized(true)
-            .to_owned(),
-    );
+    with.materialize("date_member_priorities", priorities);
 
     let mut select = Query::select();
     select.from_as("date_member_page", "i").join_as(
@@ -240,9 +240,7 @@ fn members_with_units(
         "d",
         plan.unit_key.equal("d", "i"),
     );
-    for column in summary_columns {
-        select.expr_as(col("i", column), Alias::new(column));
-    }
+    selection_queries::plan::summaries(&mut select, "i");
     select
         .expr_as(col("d", "priority"), "date_priority")
         .order_by(("i", "item_id"), Order::Asc);
@@ -259,85 +257,33 @@ pub(super) fn selection_members(
     plan: &selection::Selection,
     filter: &DateMemberFilter,
 ) -> ItemResult<SelectStatement> {
-    let general = plan.finish(member_ids(plan, filter)?);
-    let mut members = Query::select();
-    plan.unit_key.project(&mut members, "u", true);
-    members.from_as("date_units", "u");
-    if matches!(filter, DateMemberFilter::All) {
-        return Ok(members.with_cte(plan.admitted.clone()).to_owned());
-    }
-    let Some(membership) = plan.member_membership(filter)? else {
-        return Ok(general);
-    };
-    members.and_where(membership);
-    if let Some(units) = plan.member_candidates(filter)? {
-        let with = plan.admitted_units(Some(units))?;
-        let candidate = members.clone().with_cte(with).to_owned();
-        if nonexpanding_bindings(&candidate, &general) {
-            return Ok(candidate);
-        }
-    }
-    let candidate = members.with_cte(plan.admitted.clone()).to_owned();
-    if nonexpanding_bindings(&candidate, &general) {
-        return Ok(candidate);
-    }
-    Ok(general)
-}
-
-fn nonexpanding_bindings(candidate: &SelectStatement, general: &SelectStatement) -> bool {
-    [DbBackend::Sqlite, DbBackend::Postgres]
-        .into_iter()
-        .all(|backend| {
-            let count = |select: &SelectStatement| match backend {
-                DbBackend::Sqlite => select.build(SqliteQueryBuilder).1.0.len(),
-                DbBackend::Postgres => select.build(PostgresQueryBuilder).1.0.len(),
-                _ => unreachable!(),
-            };
-            count(candidate) <= count(general)
-                && graph_queries::require_bindings(backend, candidate).is_ok()
-        })
+    choose_members(
+        plan,
+        filter,
+        plan.member_membership(filter)?,
+        || plan.member_candidates(filter),
+        |mut query, with| Ok(query.with_cte(with).take()),
+        Budget::Embedded,
+    )
 }
 
 pub(super) fn count(
     plan: &selection::Selection,
     request: &DateCountRequest,
 ) -> ItemResult<SelectStatement> {
-    let selected = plan.bounded_unit_candidates(&request.filter)?;
-    let bounded = selected.is_some();
-    let select = count_with_units(plan, request, selected)?;
-    if bounded
-        && [DbBackend::Sqlite, DbBackend::Postgres]
-            .into_iter()
-            .any(|backend| graph_queries::require_bindings(backend, &select).is_err())
-    {
-        return count_with_units(plan, request, None);
-    }
-    Ok(select)
-}
-
-fn count_with_units(
-    plan: &selection::Selection,
-    request: &DateCountRequest,
-    selected_units: Option<SelectStatement>,
-) -> ItemResult<SelectStatement> {
-    let (mut units, with) = if let Some(membership) = plan.unit_membership(&request.filter)? {
-        let mut units = member_ids(plan, &DateMemberFilter::All)?;
-        units.and_where(membership);
-        // Count needs admitted units and the same local date predicate as
-        // members, without global browse dates or completed-page annotations.
-        let with = plan.admitted_units(selected_units)?;
-        (units, with)
-    } else {
-        (member_ids(plan, &request.filter)?, plan.with())
-    };
-    if let DateCountMode::Threshold { threshold } = request.mode {
-        units.limit(u64::from(threshold) + 1);
-    }
-    Ok(Query::select()
-        .expr_as(Expr::val(1).count(), "n")
-        .from_subquery(units, "count_units")
-        .with_cte(with)
-        .to_owned())
+    let filter = &request.filter;
+    choose_members(
+        plan,
+        filter,
+        plan.unit_membership(filter)?,
+        || plan.bounded_unit_candidates(filter),
+        |units, with| {
+            Ok(count_rows(units, request.mode, "count_units")
+                .with_cte(with)
+                .take())
+        },
+        Budget::Count,
+    )
 }
 
 pub(super) fn extent(plan: &selection::Selection) -> SelectStatement {
@@ -362,8 +308,6 @@ pub(super) fn groups(
     direction: ItemSortDirection,
     limit: usize,
 ) -> ItemResult<SelectStatement> {
-    let mut with = plan.with();
-    with.cte(selection::cte("date_ranges", ranges(buckets)?));
     let mut exists = Query::select()
         .expr(Expr::val(1))
         .from_as("date_selected", "u")
@@ -372,41 +316,51 @@ pub(super) fn groups(
         .and_where(col("u", "time_key").lt(col("r", "hi")))
         .to_owned();
     calendar_membership(plan, &mut exists);
-    Ok(Query::select()
-        .column(("r", "bucket_day"))
-        .from_as("date_ranges", "r")
-        .and_where(Expr::exists(exists))
-        .group_by_col(("r", "bucket_day"))
-        .order_by(
-            ("r", "bucket_day"),
-            if direction == ItemSortDirection::Asc {
-                Order::Asc
-            } else {
-                Order::Desc
-            },
-        )
+    group_page(plan.with(), buckets, direction, limit, exists)
+}
+
+pub(super) fn group_page(
+    mut with: WithClause,
+    buckets: &[calendar::Bucket],
+    direction: ItemSortDirection,
+    limit: usize,
+    matches: SelectStatement,
+) -> ItemResult<SelectStatement> {
+    with.define("date_ranges", ranges(buckets)?);
+    let column = ("r", "bucket_day");
+    Ok(rows("date_ranges", "r")
+        .column(column)
+        .and_where(Expr::exists(matches))
+        .group_by_col(column)
+        .order_by(column, selection_queries::direction_sql(direction))
         .limit(limit as u64 + 1)
         .with_cte(with)
-        .to_owned())
+        .take())
+}
+
+pub(super) fn intervals(
+    lo: i64,
+    hi: i64,
+    instants: &[(i64, i64)],
+) -> impl Iterator<Item = (i32, i64, i64)> {
+    std::iter::once((1, lo, hi)).chain(instants.iter().map(|&(lo, hi)| (0, lo, hi)))
+}
+
+pub(super) fn interval_row(family: Expr, lo: i64, hi: i64) -> SelectStatement {
+    Query::select()
+        .expr_as(family, "family")
+        .expr_as(Expr::val(lo), "lo")
+        .expr_as(Expr::val(hi), "hi")
+        .take()
 }
 
 pub(super) fn ranges(buckets: &[calendar::Bucket]) -> ItemResult<SelectStatement> {
     let mut ranges: Option<SelectStatement> = None;
     for bucket in buckets {
-        let values = std::iter::once((1, bucket.start_day, bucket.end_day))
-            .chain(bucket.instants.iter().map(|(lo, hi)| (0, *lo, *hi)));
-        for (family, lo, hi) in values {
-            let row = Query::select()
-                .expr_as(Expr::val(bucket.start_day), "bucket_day")
-                .expr_as(Expr::val(family), "family")
-                .expr_as(Expr::val(lo), "lo")
-                .expr_as(Expr::val(hi), "hi")
-                .to_owned();
-            if let Some(ranges) = &mut ranges {
-                ranges.union(UnionType::All, row);
-            } else {
-                ranges = Some(row);
-            }
+        for (family, lo, hi) in intervals(bucket.start_day, bucket.end_day, &bucket.instants) {
+            let mut row = interval_row(Expr::val(family), lo, hi);
+            row.expr_as(Expr::val(bucket.start_day), "bucket_day");
+            union(&mut ranges, row);
         }
     }
     ranges.ok_or(ItemError::InvalidPage)
@@ -426,5 +380,14 @@ fn unknown_units(plan: &selection::Selection) -> SelectStatement {
 fn calendar_membership(plan: &selection::Selection, query: &mut SelectStatement) {
     if let Some(filter) = &plan.calendar_filter {
         query.and_where(filter.clone());
+    }
+}
+
+pub(super) fn union(target: &mut Option<SelectStatement>, query: SelectStatement) {
+    match target {
+        Some(first) => {
+            first.union(UnionType::All, query);
+        }
+        None => *target = Some(query),
     }
 }

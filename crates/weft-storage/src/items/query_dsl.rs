@@ -23,6 +23,74 @@ pub(super) fn col(alias: &str, name: &str) -> Expr {
     Expr::col((Alias::new(alias), Alias::new(name)))
 }
 
+/// The query templates only need named SELECT sources and ordinary, fenced,
+/// or inline CTEs. SeaQuery still quotes all identifiers and binds the values.
+pub(super) fn rows(table: &str, alias: &str) -> SelectStatement {
+    Query::select()
+        .from_as(Alias::new(table), Alias::new(alias))
+        .take()
+}
+pub(super) fn field(table: &str, key: &str) -> SelectStatement {
+    Query::select()
+        .column(Alias::new(key))
+        .from(Alias::new(table))
+        .take()
+}
+pub(super) fn cte(name: &str, query: SelectStatement) -> sea_orm::sea_query::CommonTableExpression {
+    sea_orm::sea_query::CommonTableExpression::new()
+        .table_name(Alias::new(name))
+        .query(query)
+        .to_owned()
+}
+pub(super) trait BindRelations {
+    fn define(&mut self, name: &str, query: SelectStatement) -> &mut Self;
+    fn materialize(&mut self, name: &str, query: SelectStatement) -> &mut Self;
+    fn inline(&mut self, name: &str, query: SelectStatement) -> &mut Self;
+}
+impl BindRelations for sea_orm::sea_query::WithClause {
+    fn define(&mut self, name: &str, query: SelectStatement) -> &mut Self {
+        self.cte(cte(name, query))
+    }
+    fn materialize(&mut self, name: &str, query: SelectStatement) -> &mut Self {
+        self.cte(cte(name, query).materialized(true).to_owned())
+    }
+    fn inline(&mut self, name: &str, query: SelectStatement) -> &mut Self {
+        self.cte(cte(name, query).materialized(false).to_owned())
+    }
+}
+
+pub(super) fn count_rows(
+    mut rows: SelectStatement,
+    mode: super::DateCountMode,
+    alias: &str,
+) -> SelectStatement {
+    if let super::DateCountMode::Threshold { threshold } = mode {
+        rows.limit(u64::from(threshold) + 1);
+    }
+    Query::select()
+        .expr_as(Expr::val(1).count(), "n")
+        .from_subquery(rows, Alias::new(alias))
+        .take()
+}
+
+pub(super) fn edge_summary(query: &mut SelectStatement, alias: &str) {
+    for column in [
+        "edge_id",
+        "parent_id",
+        "child_id",
+        "types",
+        "name",
+        "position",
+        "properties",
+    ] {
+        query.expr_as(col(alias, column), Alias::new(format!("edge_{column}")));
+    }
+    query.expr_as(
+        physical_keys::name_value(col(alias, "relation_id")),
+        "edge_relation",
+    );
+}
+
 fn call(name: &str, args: impl IntoIterator<Item = Expr>) -> Expr {
     Func::cust(Alias::new(name)).args(args).into()
 }
@@ -241,18 +309,9 @@ pub(super) async fn explain(
 
 impl super::ItemGroupSelector {
     pub(super) fn traversal(&self) -> Option<(&[DateRelationStep], super::DateSourceOwner)> {
-        use super::{DateSourceSelector, ItemGroupSelector::*};
         match self {
-            Property {
-                source: DateSourceSelector::Unit,
-                ..
-            } => Some((&[], super::DateSourceOwner::Target)),
-            Property {
-                source: DateSourceSelector::Related { steps, owner },
-                ..
-            } => Some((steps, *owner)),
-            Target { steps } => Some((steps, super::DateSourceOwner::Target)),
-            _ => None,
+            Self::Property { source, .. } => source.traversal(),
+            Self::Target { steps } => Some((steps, super::DateSourceOwner::Target)),
         }
     }
 }
@@ -279,7 +338,15 @@ impl Witness {
         input: &QuerySource,
         group: &super::ItemGroupConstraint,
     ) -> ItemResult<Expr> {
-        match (&group.selector, &group.key) {
+        self.group_key(input, &group.selector, &group.key)
+    }
+    pub(super) fn group_key(
+        &self,
+        input: &QuerySource,
+        selector: &super::ItemGroupSelector,
+        key: &ItemGroupKey,
+    ) -> ItemResult<Expr> {
+        match (selector, key) {
             (super::ItemGroupSelector::Property { path, .. }, key) => {
                 property_group(input, &self.owner(), path, key)
             }
@@ -486,6 +553,47 @@ macro_rules! current_item_reads {
 }
 pub(super) use current_item_reads;
 
+/// Bound all phases of one query to the same read transaction and dictionary.
+#[derive(Clone, Copy)]
+pub(super) struct Snapshot<'a> {
+    pub tx: &'a DatabaseTransaction,
+    pub input: &'a QuerySource,
+    pub key: &'a ItemSpaceKey,
+    pub point: &'a super::ItemReadPoint,
+}
+
+impl Snapshot<'_> {
+    pub fn binding(self, identity: &impl serde::Serialize) -> ItemResult<String> {
+        super::queries::read_point_binding(self.point, identity)
+    }
+
+    pub async fn all(self, query: &SelectStatement) -> ItemResult<Vec<sea_orm::QueryResult>> {
+        graph_queries::require_bindings(self.input.backend(), query)?;
+        Ok(db!(self.tx.query_all(query))?)
+    }
+}
+
+/// Current and historical APIs share one request admission, expected stamp,
+/// transaction and typed execution method. Only the declared request fields
+/// can supply an expected version; queries without one validate their cursor.
+macro_rules! snapshot_reads {
+    (@request $request:ident, $normalize:ident) => { $request.$normalize()? };
+    (@request $request:ident) => {{ $request.validate()?; $request }};
+    (@version $request:ident) => { None };
+    (@version $request:ident, $($field:ident).+) => { Some(&$request.$($field).+) };
+    ($($(#[$attr:meta])* $name:ident => $at:ident($ty:ty) -> $reply:ty : $handler:ident $(, $($field:ident).+)? $(=> $normalize:ident)? ;)+) => {$(
+        query_dsl::current_item_reads! { $(#[$attr])* $name => $at($ty) -> $reply; }
+        pub async fn $at(&self,key:&ItemSpaceKey,point:&ItemReadPoint,request:&$ty) -> ItemResult<$reply> {
+            let request = query_dsl::snapshot_reads!(@request request $(, $normalize)?);
+            let expected = query_dsl::snapshot_reads!(@version request $(, $($field).+)?);
+            self.read_item_query(key,point,expected,async |tx,input| {
+                request.$handler(query_dsl::Snapshot {tx,input,key,point}).await
+            }).await
+        }
+    )+};
+}
+pub(super) use snapshot_reads;
+
 impl crate::Store {
     /// Admission, version checks and execution share a single read snapshot,
     /// which must also be closed explicitly on OPFS.
@@ -609,6 +717,46 @@ impl<'a> Graph<'a> {
         self.input
             .scope(self.key, alias)
             .add(col(alias, "alive").eq(Expr::Constant(true.into())))
+    }
+
+    pub(super) fn rows(self, table: QueryTable, alias: &str) -> SelectStatement {
+        Query::select()
+            .from(self.input.table_as(table, alias))
+            .cond_where(self.live(alias))
+            .take()
+    }
+
+    pub(super) fn predicate(
+        self,
+        item: &str,
+        predicate: &super::ItemPredicate,
+    ) -> ItemResult<Cond> {
+        graph_queries::date_item_predicate(self.input, predicate, self.key, item)
+    }
+
+    pub(super) fn matches(self, alias: &str, query: &super::ItemQuery) -> ItemResult<Cond> {
+        item_matches(self.input, self.key, query, alias)
+    }
+
+    pub(super) fn edge(
+        self,
+        q: &mut SelectStatement,
+        alias: &str,
+        relation: &str,
+        endpoint: &str,
+        id: Expr,
+    ) {
+        self.join(
+            q,
+            QueryTable::Edge,
+            alias,
+            self.relation(alias, relation)
+                .add(col(alias, endpoint).eq(id)),
+        );
+    }
+
+    pub(super) fn value_path(self, alias: &str, path: &[String]) -> ItemResult<Expr> {
+        Ok(col(alias, "path_id").eq(physical_keys::path_expr(self.input.space(self.key), path)?))
     }
 
     pub(super) fn relation(self, alias: &str, name: &str) -> Cond {

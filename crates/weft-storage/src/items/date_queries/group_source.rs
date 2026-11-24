@@ -20,30 +20,22 @@ pub(in crate::items) struct GroupCorrelation {
 use query_dsl::{BoundPath, Graph, Witness, common_prefix};
 
 pub(super) fn matches(selector: &ItemGroupSelector, source: &DateSourceSelector) -> bool {
-    let Some((group, _)) = selector.traversal() else {
-        return false;
-    };
-    match source {
-        DateSourceSelector::Unit => group.is_empty(),
-        DateSourceSelector::Related { steps, .. } => common_prefix(group, steps) > 0,
-        _ => false,
-    }
+    selector
+        .traversal()
+        .zip(source.traversal())
+        .is_some_and(|((group, _), (dates, _))| {
+            (dates.is_empty() && group.is_empty()) || common_prefix(group, dates) > 0
+        })
 }
 
 impl GroupCorrelation {
     pub fn constraint(group: &ItemGroupConstraint) -> ItemResult<Self> {
-        let value = match &group.key {
-            ItemGroupKey::Scalar { .. } => GroupValue::Known(group.key.clone()),
-            ItemGroupKey::Target { id } => GroupValue::Target {
-                id: Expr::val(physical_keys::uuid_bytes(id)?),
-            },
-            ItemGroupKey::Missing => GroupValue::Missing,
-        };
         Ok(Self {
             selector: group.selector.clone(),
-            value,
+            value: GroupValue::Known(group.key.clone()),
         })
     }
+
     fn condition(&self, input: &QuerySource, witness: &Witness) -> ItemResult<Expr> {
         let owner = witness.owner();
         match (&self.selector, &self.value) {
@@ -51,9 +43,7 @@ impl GroupCorrelation {
                 Ok(owner.uuid().eq(id.clone()))
             }
             (ItemGroupSelector::Target { .. }, GroupValue::Missing) => Ok(Expr::val(false)),
-            (ItemGroupSelector::Property { path, .. }, GroupValue::Known(key)) => {
-                query_dsl::property_group(input, &owner, path, key)
-            }
+            (_, GroupValue::Known(key)) => witness.group_key(input, &self.selector, key),
             (ItemGroupSelector::Property { path, .. }, GroupValue::Missing) => {
                 query_dsl::property_group(input, &owner, path, &ItemGroupKey::Missing)
             }
@@ -100,7 +90,10 @@ impl GroupCorrelation {
                 path.branch(graph, count, groups, "group_start", "group_tail")?;
             let absent = matches!(
                 (&self.selector, &self.value),
-                (ItemGroupSelector::Target { .. }, GroupValue::Missing)
+                (
+                    ItemGroupSelector::Target { .. },
+                    GroupValue::Missing | GroupValue::Known(ItemGroupKey::Missing)
+                )
             );
             if !absent {
                 tail.and_where(self.condition(input, &path.owner(groups.len(), owner)?)?);

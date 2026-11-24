@@ -49,7 +49,7 @@ fn statement(request: &ItemSourceChildrenRequest, backend: DbBackend) -> SelectS
         workspace_id: "candidates".into(),
     };
     let input = QuerySource::current_for_backend(backend);
-    let request = validate::request(request).unwrap();
+    let request = request.normalized().unwrap();
     let plan = selection::plan(&input, &key, &request).unwrap();
     let cursor = cursor::Cursor::new("", "plan-test".into(), request.expected.clone()).unwrap();
     sql::select(

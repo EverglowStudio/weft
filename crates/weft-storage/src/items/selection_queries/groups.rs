@@ -15,35 +15,18 @@ fn owners(
     unit_key: &date_queries::UnitKey,
     units_first: bool,
 ) -> ItemResult<(SelectStatement, Witness)> {
-    let mut query = Query::select();
-    if enumerate {
-        query.from_as("selection_units", Alias::new(unit_alias));
-        if units_first {
-            // Enumerate admitted units before probing each live owner on SQLite.
-            query
-                .cross_join(input.table_as(QueryTable::Item, "w_start"))
-                .cond_where(
-                    Cond::all()
-                        .add(input.scope(key, "w_start"))
-                        .add(col("w_start", "alive").eq(true))
-                        .add(col("w_start", "item_id").eq(col(unit_alias, "unit_id"))),
-                );
-        } else {
-            plan::join_item(
-                input,
-                &mut query,
-                key,
-                "w_start",
-                col(unit_alias, "unit_id"),
-            );
-        }
+    let graph = Graph::new(input, key, units_first);
+    let id = col(unit_alias, "unit_id");
+    let mut query = if enumerate {
+        let mut q = rows("selection_units", unit_alias);
+        graph.item(&mut q, "w_start", "item_id", id);
+        q
     } else {
-        query
-            .from(input.table_as(QueryTable::Item, "w_start"))
-            .cond_where(input.scope(key, "w_start"))
-            .and_where(col("w_start", "alive").eq(true))
-            .and_where(col("w_start", "item_id").eq(col(unit_alias, "unit_id")));
-    }
+        graph
+            .rows(QueryTable::Item, "w_start")
+            .and_where(col("w_start", "item_id").eq(id))
+            .take()
+    };
     let (steps, owner) = source;
     Graph::new(input, key, false).follow(&mut query, "w_start", steps, "w")?;
     unit_key.pin(&mut query, steps, unit_alias, "w");
@@ -69,56 +52,75 @@ pub(super) fn constraints_in(
     unit: &str,
     unit_key: &date_queries::UnitKey,
 ) -> ItemResult<Cond> {
+    group_conditions(input, groups, |_, (steps, owner)| {
+        let (mut query, _) = owners(input, key, (steps, owner), unit, false, unit_key, false)?;
+        query.expr(Expr::val(1));
+        Ok((query, BoundPath::new("w_start", "w", steps.len()), None))
+    })
+}
+
+/// An independent constraint uses its complete normalized selector. A Source
+/// witness can pin a common physical prefix; its predicates are re-applied on
+/// those actual edges. Missing is absence among the same positive witnesses.
+pub(in crate::items) fn group_conditions<'a>(
+    input: &QuerySource,
+    groups: &'a [ItemGroupConstraint],
+    bind: impl Fn(
+        usize,
+        (&'a [DateRelationStep], DateSourceOwner),
+    ) -> ItemResult<(SelectStatement, BoundPath, Option<Graph<'a>>)>,
+) -> ItemResult<Cond> {
     let mut result = Cond::all();
-    let mut positive_paths = Vec::new();
-    for group in groups
-        .iter()
-        .filter(|g| !matches!(g.key, ItemGroupKey::Missing))
-    {
-        let selected = source(&group.selector)?;
-        if positive_paths.contains(&selected.0) {
+    let mut seen = Vec::new();
+    for (index, group) in groups.iter().enumerate() {
+        let (steps, owner) = source(&group.selector)?;
+        let missing = matches!(group.key, ItemGroupKey::Missing);
+        if !missing && seen.contains(&steps) {
             continue;
         }
-        positive_paths.push(selected.0);
-        let (mut q, _) = owners(input, key, selected, unit, false, unit_key, false)?;
-        q.expr(Expr::val(1));
-        qualify(input, &mut q, groups, selected.0, "w", false)?;
-        result = result.add(Expr::exists(q));
-    }
-    for group in groups
-        .iter()
-        .filter(|g| matches!(g.key, ItemGroupKey::Missing))
-    {
-        let selected = source(&group.selector)?;
-        let (mut q, owner) = owners(input, key, selected, unit, false, unit_key, false)?;
-        q.expr(Expr::val(1));
-        qualify(input, &mut q, groups, selected.0, "w", true)?;
-        q.and_where(owner.group(input, group)?.not());
-        result = result.add(Expr::not_exists(q));
+        let (mut q, path, shared) = bind(index, (steps, owner))?;
+        apply_prefixes(input, &mut q, groups, steps, &path, shared, missing)?;
+        if missing {
+            q.and_where(path.owner(steps.len(), owner)?.group(input, group)?.not());
+            result = result.add(Expr::not_exists(q));
+        } else {
+            seen.push(steps);
+            result = result.add(Expr::exists(q));
+        }
     }
     Ok(result)
 }
 
-fn qualify(
+fn apply_prefixes(
     input: &QuerySource,
     q: &mut SelectStatement,
     groups: &[ItemGroupConstraint],
-    selected: &[DateRelationStep],
-    prefix: &str,
+    steps: &[DateRelationStep],
+    path: &BoundPath,
+    shared: Option<Graph<'_>>,
     positive_only: bool,
 ) -> ItemResult<()> {
-    let path = BoundPath::new("w_start", prefix, selected.len());
     for group in groups {
-        let (steps, owner) = source(&group.selector)?;
-        if steps.is_empty() == selected.is_empty()
-            && selected.starts_with(steps)
-            && !(positive_only && matches!(group.key, ItemGroupKey::Missing))
+        let (prefix, owner) = source(&group.selector)?;
+        let matches = if shared.is_some() {
+            query_dsl::common_prefix(steps, prefix) == prefix.len()
+        } else {
+            steps.starts_with(prefix)
+        };
+        if !matches
+            || steps.is_empty() != prefix.is_empty()
+            || (positive_only && matches!(group.key, ItemGroupKey::Missing))
         {
-            q.and_where(path.owner(steps.len(), owner)?.group(input, group)?);
+            continue;
         }
+        if let Some(graph) = shared {
+            path.qualify(graph, q, prefix)?;
+        }
+        q.and_where(path.owner(prefix.len(), owner)?.group(input, group)?);
     }
     Ok(())
 }
+
 pub(super) fn path_constraints(
     input: &QuerySource,
     q: &mut SelectStatement,
@@ -126,24 +128,22 @@ pub(super) fn path_constraints(
     steps: &[DateRelationStep],
     prefix: &str,
 ) -> ItemResult<()> {
-    qualify(input, q, groups, steps, prefix, false)
+    let path = BoundPath::new("w_start", prefix, steps.len());
+    apply_prefixes(input, q, groups, steps, &path, None, false)
 }
 
 fn values(
-    input: &QuerySource,
-    key: &ItemSpaceKey,
-    scope: &ItemSelectionScope,
+    plan: &plan::Plan,
     selector: &ItemGroupSelector,
-    backend: DbBackend,
-    unit_key: &date_queries::UnitKey,
     units_first: bool,
 ) -> ItemResult<SelectStatement> {
     // Correlated witnesses become an ordinary join by making u visible in the
     // same SELECT. No lateral join or backend-specific JSON operation is needed.
     // A kind/hash lookup must remain free to start from its selective index.
     // Target enumeration and PostgreSQL retain their existing join plans.
+    let (input, key, unit_key) = (&plan.input, &plan.key, &plan.unit_key);
     let units_first = units_first
-        && backend == DbBackend::Sqlite
+        && input.backend() == DbBackend::Sqlite
         && matches!(selector, ItemGroupSelector::Property { .. });
     let selected_source = source(selector)?;
     let (mut query, witness) = owners(
@@ -155,13 +155,12 @@ fn values(
         unit_key,
         units_first,
     )?;
-    qualify(
+    path_constraints(
         input,
         &mut query,
-        &scope.groups,
+        &plan.scope.groups,
         selected_source.0,
         "w",
-        false,
     )?;
     unit_key.project(&mut query, "u", false);
     query.distinct();
@@ -307,37 +306,17 @@ pub(in crate::items) fn scalar(kind: &str, data: &[u8]) -> ItemResult<ItemScalar
     Ok(scalar)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Keep the independent query inputs explicit at this private SQL builder."
-)]
 pub(super) fn select(
-    input: &QuerySource,
-    key: &ItemSpaceKey,
     plan: &plan::Plan,
     selector: &ItemGroupSelector,
     direction: ItemSortDirection,
     after: Option<&Position>,
-    backend: DbBackend,
     limit: u32,
 ) -> ItemResult<SelectStatement> {
+    let backend = plan.input.backend();
     let mut with = plan.with.clone();
-    with.cte(plan::cte(
-        "selection_group_candidates",
-        values(
-            input,
-            key,
-            &plan.scope,
-            selector,
-            backend,
-            &plan.unit_key,
-            true,
-        )?,
-    ));
-    with.cte(plan::cte(
-        "selection_group_values",
-        dated_values(plan, selector)?,
-    ));
+    with.define("selection_group_candidates", values(plan, selector, true)?);
+    with.define("selection_group_values", dated_values(plan, selector)?);
     let absent = Query::select()
         .expr(Expr::val(1))
         .from_as("selection_group_candidates", "known")
@@ -366,7 +345,7 @@ pub(super) fn select(
         .distinct()
         .union(UnionType::Distinct, missing)
         .to_owned();
-    with.cte(plan::cte("selection_groups", all));
+    with.define("selection_groups", all);
     let rank: Expr = Expr::case(col("g", "group_kind").eq("missing"), 1_i32)
         .finally(0_i32)
         .into();
@@ -407,59 +386,35 @@ pub(super) fn select(
             (col("g", "group_data"), after.value()?)
         };
         let missing = i32::from(after.kind == "missing");
-        select.cond_where(
-            Cond::any().add(rank.clone().gt(missing)).add(
-                Cond::all().add(rank.eq(missing)).add(
-                    Cond::any()
-                        .add(compare(
-                            col("g", "group_kind"),
-                            Expr::val(&after.kind),
-                            direction,
-                        ))
-                        .add(
-                            Cond::all()
-                                .add(col("g", "group_kind").eq(&after.kind))
-                                .add(compare(value, saved, direction)),
-                        ),
-                ),
-            ),
-        );
+        let kind = col("g", "group_kind");
+        let tail = compare(value, saved, direction);
+        let later = compare(kind.clone(), Expr::val(&after.kind), direction)
+            .or(kind.eq(&after.kind).and(tail));
+        select.and_where(rank.clone().gt(missing).or(rank.eq(missing).and(later)));
     }
     Ok(select.with_cte(with).to_owned())
 }
 
 pub(super) async fn lookup(
     tx: &DatabaseTransaction,
-    input: &QuerySource,
-    key: &ItemSpaceKey,
     plan: &plan::Plan,
     selector: &ItemGroupSelector,
     kind: &str,
     hash: &str,
 ) -> ItemResult<ItemGroupLookupResult> {
-    let backend = tx.get_database_backend();
+    let (input, key) = (&plan.input, &plan.key);
+    let backend = input.backend();
     let ItemGroupSelector::Property { path, .. } = selector else {
         return Err(ItemError::InvalidPage);
     };
     let exact = query_dsl::hash_values(tx, input, key, path, kind, &unhex(hash)?).await?;
-    let mut values = values(
-        input,
-        key,
-        &plan.scope,
-        selector,
-        backend,
-        &plan.unit_key,
-        false,
-    )?;
+    let mut values = values(plan, selector, false)?;
     values
         .and_where(col("gp", "value_kind").eq(kind))
         .and_where(col("gp", "value_data").is_in(exact));
     let mut with = plan.with.clone();
-    with.cte(plan::cte("selection_group_candidates", values));
-    with.cte(plan::cte(
-        "selection_group_values",
-        dated_values(plan, selector)?,
-    ));
+    with.define("selection_group_candidates", values);
+    with.define("selection_group_values", dated_values(plan, selector)?);
     let result = Query::select()
         .columns(["group_kind", "group_data"])
         .from("selection_group_values")

@@ -12,18 +12,15 @@ pub(super) fn slice(value: Expr, start: Expr, length: Option<Expr>) -> Expr {
 }
 
 pub(super) fn find(value: Expr, needle: &[u8], backend: DbBackend) -> ItemResult<Expr> {
-    Ok(match backend {
-        DbBackend::Sqlite => Func::cust("instr")
-            .args([value, Expr::val(needle.to_vec())])
-            .into(),
-        // The ordinary bytea function takes (haystack, needle). PostgreSQL's
-        // POSITION(needle IN haystack) syntax reverses these in its parser.
-        // Qualifying the function avoids that SQL keyword production.
-        DbBackend::Postgres => Func::cust(Alias::new("pg_catalog.position"))
-            .args([value, Expr::val(needle.to_vec())])
-            .into(),
+    // The ordinary Postgres bytea function takes (haystack, needle).
+    let name = match backend {
+        DbBackend::Sqlite => "instr",
+        DbBackend::Postgres => "pg_catalog.position",
         _ => return Err(ItemError::Schema),
-    })
+    };
+    Ok(Func::cust(Alias::new(name))
+        .args([value, Expr::val(needle.to_vec())])
+        .into())
 }
 
 pub(super) fn text(value: Expr, backend: DbBackend) -> ItemResult<Expr> {
@@ -68,28 +65,23 @@ pub(super) fn minimum_uuid(value: Expr, backend: DbBackend) -> ItemResult<Expr> 
 }
 
 pub(super) fn valid(value: Expr, backend: DbBackend) -> ItemResult<Cond> {
-    let first = slice(value.clone(), Expr::val(1_i32), Some(Expr::val(1_i32)));
-    let last = slice(value.clone(), length(value.clone()), Some(Expr::val(1_i32)));
+    // Whole path components, including both boundaries, can be checked with
+    // the same three byte sequences. SQLite concatenation needs its BLOB cast.
+    let slash = Expr::val(b"/".to_vec());
+    let concat = sea_orm::sea_query::BinOper::Custom("||");
+    let padded = slash
+        .clone()
+        .binary(concat, value.clone())
+        .binary(concat, slash);
+    let padded = if backend == DbBackend::Sqlite {
+        padded.cast_as("blob")
+    } else {
+        padded
+    };
     let no_nul = find(value.clone(), b"\0", backend)?.eq(0_i32);
-    let mut result = Cond::all()
-        .add(length(value.clone()).gt(0_i32))
-        .add(first.ne(b"/".to_vec()))
-        .add(last.ne(b"/".to_vec()))
-        .add(no_nul.clone())
-        .add(value.clone().ne(b".".to_vec()))
-        .add(value.clone().ne(b"..".to_vec()));
-    for needle in [b"//".as_slice(), b"/./", b"/../"] {
-        result = result.add(find(value.clone(), needle, backend)?.eq(0_i32));
-    }
-    for component in [b".".as_slice(), b".."] {
-        let mut start = component.to_vec();
-        start.push(b'/');
-        let mut end = vec![b'/'];
-        end.extend(component);
-        let count = i32::try_from(start.len()).map_err(|_| ItemError::InvalidPage)?;
-        result = result
-            .add(slice(value.clone(), Expr::val(1_i32), Some(Expr::val(count))).ne(start))
-            .add(slice(value.clone(), length(value.clone()).sub(count - 1), None).ne(end));
+    let mut result = Cond::all().add(no_nul.clone());
+    for forbidden in [b"//".as_slice(), b"/./", b"/../"] {
+        result = result.add(find(padded.clone(), forbidden, backend)?.eq(0_i32));
     }
     // String projections contain UTF-8. Guard PostgreSQL's NUL rejection inside
     // CASE, since WHERE expression evaluation order is deliberately unspecified.
@@ -136,15 +128,9 @@ pub(super) fn prefix(
             .and_where(col("path_value", "value_key").lt(upper));
     }
     let n = i32::try_from(prefix.len()).map_err(|_| ItemError::Capacity)?;
+    let path = eav::text_bytes(backend, "path_value");
     query
-        .and_where(length(eav::text_bytes(backend, "path_value")).gt(n))
-        .and_where(
-            slice(
-                eav::text_bytes(backend, "path_value"),
-                Expr::val(1_i32),
-                Some(Expr::val(n)),
-            )
-            .eq(prefix.as_bytes().to_vec()),
-        );
+        .and_where(length(path.clone()).gt(n))
+        .and_where(slice(path, Expr::val(1), Some(Expr::val(n))).eq(prefix.as_bytes().to_vec()));
     Ok(())
 }

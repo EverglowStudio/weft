@@ -8,7 +8,7 @@ pub(super) struct Witnesses<'a> {
 }
 
 impl Witnesses<'_> {
-    fn graph(&self) -> query_dsl::Graph<'_> {
+    pub(super) fn graph(&self) -> query_dsl::Graph<'_> {
         query_dsl::Graph::new(
             self.input,
             self.key,
@@ -40,20 +40,12 @@ impl Witnesses<'_> {
             .column(("filename_source_edge", "parent_key"))
             .from_subquery(files, "filename_files");
         let graph = self.graph();
-        let by_child = |alias, relation, child| {
-            graph
-                .relation(alias, relation)
-                .add(col(alias, "child_key").eq(child))
-        };
-        graph.join(
+        graph.edge(
             &mut owners,
-            QueryTable::Edge,
             "filename_file_edge",
-            by_child(
-                "filename_file_edge",
-                &self.request.file_relation,
-                col("filename_files", "local_id"),
-            ),
+            &self.request.file_relation,
+            "child_key",
+            col("filename_files", "local_id"),
         );
         graph.item(
             &mut owners,
@@ -61,15 +53,12 @@ impl Witnesses<'_> {
             "local_id",
             col("filename_file_edge", "parent_key"),
         );
-        graph.join(
+        graph.edge(
             &mut owners,
-            QueryTable::Edge,
             "filename_source_edge",
-            by_child(
-                "filename_source_edge",
-                &self.request.path_relation,
-                col("filename_path", "local_id"),
-            ),
+            &self.request.path_relation,
+            "child_key",
+            col("filename_path", "local_id"),
         );
         Ok(owners)
     }
@@ -90,16 +79,11 @@ impl Witnesses<'_> {
         let source = self.source();
         let graph = self.graph();
         let mut query = Query::select();
-        if let Some(ItemSourceChildIdentity::DirectoryHash { component_path, .. }) =
-            &request.identity
-        {
+        if let Some(Identity::DirectoryHash { component_path, .. }) = &request.identity {
             query
                 .from(input.table_as(QueryTable::String, "component_value"))
                 .cond_where(input.scope(key, "component_value"))
-                .and_where(
-                    col("component_value", "path_id")
-                        .eq(physical_keys::path_expr(input.space(key), component_path)?),
-                )
+                .and_where(graph.value_path("component_value", component_path)?)
                 .and_where(
                     col("component_value", "value_key").is_in(
                         components
@@ -119,7 +103,7 @@ impl Witnesses<'_> {
                 "local_id",
                 col("component_value", "owner_key"),
             );
-        } else if let Some(ItemSourceChildIdentity::Files {
+        } else if let Some(Identity::Files {
             source_predicate,
             file_predicate,
         }) = &request.identity
@@ -141,7 +125,7 @@ impl Witnesses<'_> {
                 "item_id",
                 col("source_matches", "item_id"),
             );
-        } else if let Some(ItemSourceChildIdentity::File { identity }) = &request.identity {
+        } else if let Some(Identity::File { identity }) = &request.identity {
             query
                 .from(input.table_as(QueryTable::Item, &source))
                 .cond_where(graph.live(&source))
@@ -152,11 +136,7 @@ impl Witnesses<'_> {
         let namespace_edge = self.namespace_edge(namespace);
         let source_first = matches!(
             request.identity,
-            Some(
-                ItemSourceChildIdentity::DirectoryHash { .. }
-                    | ItemSourceChildIdentity::Files { .. }
-                    | ItemSourceChildIdentity::File { .. }
-            )
+            Some(Identity::DirectoryHash { .. } | Identity::Files { .. } | Identity::File { .. })
         );
         if source_first {
             graph.join(
@@ -177,44 +157,29 @@ impl Witnesses<'_> {
             );
         }
 
-        // Prefix lookup is a residual on Source-owned members, not a global EAV
-        // prefix scan. Do not truncate either the member or the actual component.
-        if let Some(ItemSourceChildIdentity::DirectoryPrefix { component_path, .. }) =
-            &request.identity
-        {
-            self.graph().join(
-                &mut query,
-                QueryTable::String,
-                "component_value",
-                input
-                    .owner_match("component_value", &OwnerRef::item(&source))
-                    .add(
-                        col("component_value", "path_id")
-                            .eq(physical_keys::path_expr(input.space(key), component_path)?),
-                    ),
-            );
+        let join_string =
+            |q: &mut SelectStatement, alias: &str, path: &[String]| -> ItemResult<()> {
+                graph.join(
+                    q,
+                    QueryTable::String,
+                    alias,
+                    input
+                        .owner_match(alias, &OwnerRef::item(&source))
+                        .add(graph.value_path(alias, path)?),
+                );
+                Ok(())
+            };
+        if let Some(Identity::DirectoryPrefix { component_path, .. }) = &request.identity {
+            join_string(&mut query, "component_value", component_path)?;
         }
-        let namespace_id = col("namespace_e0", "child_id");
-        let namespace_item = Query::select()
+        let namespace = "namespace_t0";
+        let exists = graph
+            .rows(QueryTable::Item, namespace)
             .expr(Expr::val(1_i32))
-            .from(input.table_as(QueryTable::Item, "namespace_t0"))
-            .cond_where(input.scope(key, "namespace_t0"))
-            .and_where(col("namespace_t0", "local_id").eq(col("namespace_e0", "child_key")))
-            .and_where(col("namespace_t0", "alive").eq(true))
-            .to_owned();
-        query.and_where(Expr::exists(namespace_item));
-
-        self.graph().join(
-            &mut query,
-            QueryTable::String,
-            "path_value",
-            input
-                .owner_match("path_value", &OwnerRef::item(&source))
-                .add(
-                    col("path_value", "path_id")
-                        .eq(physical_keys::path_expr(input.space(key), &request.path)?),
-                ),
-        );
+            .and_where(col(namespace, "local_id").eq(col("namespace_e0", "child_key")))
+            .take();
+        query.and_where(Expr::exists(exists));
+        join_string(&mut query, "path_value", &request.path)?;
         // Conflicting scalar entries cannot describe one exact path.
         let other = Query::select()
             .expr(Expr::val(1_i32))
@@ -246,19 +211,13 @@ impl Witnesses<'_> {
             Expr::val(start),
             None,
         );
-        if matches!(
-            request.identity,
-            Some(ItemSourceChildIdentity::Files { .. })
-        ) {
+        if matches!(request.identity, Some(Identity::Files { .. })) {
             let (_, separator) = bytes::component(tail.clone(), backend)?;
             query.and_where(separator.eq(0_i32));
         }
         if matches!(
             request.identity,
-            Some(
-                ItemSourceChildIdentity::DirectoryHash { .. }
-                    | ItemSourceChildIdentity::DirectoryPrefix { .. }
-            )
+            Some(Identity::DirectoryHash { .. } | Identity::DirectoryPrefix { .. })
         ) {
             let (component, separator) = bytes::component(tail.clone(), backend)?;
             query.and_where(separator.gt(0_i32)).and_where(
@@ -266,9 +225,7 @@ impl Witnesses<'_> {
                     .clone()
                     .eq(eav::text_bytes(backend, "component_value")),
             );
-            if let Some(ItemSourceChildIdentity::DirectoryPrefix { value_prefix, .. }) =
-                &request.identity
-            {
+            if let Some(Identity::DirectoryPrefix { value_prefix, .. }) = &request.identity {
                 let length = i32::try_from(value_prefix.len()).map_err(|_| ItemError::Capacity)?;
                 query.and_where(
                     bytes::slice(component, Expr::val(1_i32), Some(Expr::val(length)))
@@ -278,7 +235,7 @@ impl Witnesses<'_> {
         }
 
         query
-            .expr_as(namespace_id, "namespace_id")
+            .expr_as(col("namespace_e0", "child_id"), "namespace_id")
             .expr_as(col(&source, "item_id"), "witness_source")
             .expr_as(tail, "tail");
         Ok(query)
@@ -287,44 +244,27 @@ impl Witnesses<'_> {
     /// This relation is always inlined behind a known candidate Source UUID.
     /// Reusing its definition keeps date/group predicates and their bindings once.
     pub(super) fn qualified_sources(&self, plan: &plan::Plan) -> ItemResult<SelectStatement> {
-        let input = self.input;
-        let key = self.key;
         let source = self.source();
-        Ok(Query::select()
-            .expr_as(col(&source, "item_id"), "item_id")
-            .expr_as(col(&source, "local_id"), "local_id")
-            .from(input.table_as(QueryTable::Item, &source))
-            .cond_where(input.scope(key, &source))
-            .and_where(col(&source, "alive").eq(true))
-            .and_where(Expr::exists(selection::qualifies(
-                input,
-                key,
-                plan,
-                self.request,
-                &source,
-                self.input.backend() == DbBackend::Sqlite,
-            )?))
-            .to_owned())
+        Ok(self
+            .graph()
+            .rows(QueryTable::Item, &source)
+            .columns(["item_id", "local_id"].map(|name| (Alias::new(&source), name)))
+            .and_where(self.qualifies(plan, &source)?)
+            .take())
     }
 
     fn has_file(&self, id: Expr) -> ItemResult<Expr> {
-        let input = self.input;
-        let mut file = Query::select();
+        let mut file = self.graph().rows(QueryTable::Item, "namespace_source");
         file.expr(Expr::val(1_i32))
-            .from(input.table_as(QueryTable::Item, "namespace_source"))
-            .cond_where(input.scope(self.key, "namespace_source"))
-            .and_where(col("namespace_source", "item_id").eq(id))
-            .and_where(col("namespace_source", "alive").eq(true));
+            .and_where(col("namespace_source", "item_id").eq(id));
         self.follow_file(&mut file, "namespace_source")?;
         Ok(Expr::exists(file))
     }
 
     pub(super) fn live_sources(&self) -> ItemResult<SelectStatement> {
-        Ok(Query::select()
-            .column(("source_qualified", "item_id"))
-            .from("source_qualified")
+        Ok(field("source_qualified", "item_id")
             .and_where(self.has_file(col("source_qualified", "item_id"))?)
-            .to_owned())
+            .take())
     }
 
     pub(super) fn files(&self) -> ItemResult<SelectStatement> {
@@ -353,14 +293,7 @@ impl Witnesses<'_> {
         let mut query = self.sources(namespace, &[])?;
         let source = self.source();
         query
-            .and_where(Expr::exists(selection::qualifies(
-                self.input,
-                self.key,
-                plan,
-                self.request,
-                &source,
-                self.input.backend() == DbBackend::Sqlite,
-            )?))
+            .and_where(self.qualifies(plan, &source)?)
             .and_where(self.has_file(col(&source, "item_id"))?);
         Ok(query)
     }
@@ -384,15 +317,10 @@ impl Witnesses<'_> {
             "file",
         )?;
         query.and_where(col(&file, "kind").eq("file"));
-        if let Some(ItemSourceChildIdentity::Files { file_predicate, .. }) = &request.identity {
-            query.cond_where(graph_queries::date_item_predicate(
-                self.input,
-                file_predicate,
-                self.key,
-                &file,
-            )?);
+        if let Some(Identity::Files { file_predicate, .. }) = &request.identity {
+            query.cond_where(self.graph().predicate(&file, file_predicate)?);
         }
-        if let Some(ItemSourceChildIdentity::File { identity }) = &request.identity {
+        if let Some(Identity::File { identity }) = &request.identity {
             query
                 .and_where(col(&path, "item_id").eq(physical_keys::uuid_bytes(&identity.path_id)?))
                 .and_where(col(&edge, "edge_id").eq(physical_keys::uuid_bytes(&identity.edge_id)?));
@@ -412,7 +340,7 @@ impl Witnesses<'_> {
             .cond_where(input.scope(key, "namespace_endpoint"))
             .and_where(col("namespace_endpoint", "relation_id").eq(Expr::Constant(relation.into())))
             .and_where(col("namespace_endpoint", "alive").eq(true));
-        if let Some(ItemSourceChildIdentity::Namespace { namespace_id }) = &self.request.identity {
+        if let Some(Identity::Namespace { namespace_id }) = &self.request.identity {
             matches.and_where(
                 col("namespace_endpoint", "child_key").eq(physical_keys::item_key(
                     input.space(key),

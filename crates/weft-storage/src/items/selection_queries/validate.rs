@@ -133,10 +133,7 @@ impl Budget {
                 .chain(dates.constraints.iter().map(|c| &c.field))
             {
                 self.source(&field.source)?;
-                for p in [&field.instant_path, &field.civil_path]
-                    .into_iter()
-                    .flatten()
-                {
+                for (_, p) in field.paths() {
                     path(p)?;
                 }
             }
@@ -161,11 +158,8 @@ impl Budget {
                 if selection.fields.len() > 8 || selection.constraints.len() > 4 {
                     return Err(ItemError::InvalidPage);
                 }
-                for field in &selection.fields {
+                for field in selection.all_fields() {
                     self.source(&field.source)?;
-                }
-                for constraint in &selection.constraints {
-                    self.source(&constraint.field.source)?;
                 }
             }
         }
@@ -237,4 +231,25 @@ pub(super) fn selector(value: &ItemGroupSelector) -> ItemResult<ItemGroupSelecto
     };
     *path = steps(path)?;
     Ok(selector)
+}
+
+pub(in crate::items) async fn indexed(
+    tx: &DatabaseTransaction,
+    input: &QuerySource,
+    key: &ItemSpaceKey,
+    queries: &[ItemQuery],
+    required: &std::collections::BTreeSet<String>,
+) -> ItemResult<()> {
+    for q in queries {
+        graph_schema::require_value_indexes_at(tx, key, q, input).await?;
+    }
+    if !required.is_empty() {
+        let available = graph_schema::value_indexes_at(tx, key, input).await?;
+        if let Some(name) = required.iter().find(|name| !available.contains(*name)) {
+            return Err(ItemError::PropertyNotIndexed {
+                property: name.clone(),
+            });
+        }
+    }
+    Ok(())
 }

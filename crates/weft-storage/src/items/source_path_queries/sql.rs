@@ -2,7 +2,7 @@
 use super::*;
 use sea_orm::sea_query::UnionType;
 
-const KEYS: [&str; 6] = [
+pub(super) const KEYS: [&str; 6] = [
     "component",
     "child_kind",
     "namespace_id",
@@ -27,8 +27,7 @@ fn candidates(backend: DbBackend) -> ItemResult<SelectStatement> {
 fn directory_candidates(backend: DbBackend) -> ItemResult<SelectStatement> {
     // Namespace + complete component is the entire directory identity. The
     // minimum is a candidate only; it must still prove this Source's full graph.
-    Ok(Query::select()
-        .from_as("source_child_candidates", "c")
+    Ok(rows("source_child_candidates", "c")
         .columns(["namespace_id", "component"].map(|column| ("c", column)))
         .expr_as(
             bytes::minimum_uuid(col("c", "witness_source"), backend)?,
@@ -72,19 +71,22 @@ fn directories(backend: DbBackend) -> SelectStatement {
     let mut result = Query::select();
     result
         .from_as("source_directory_candidates", "d")
-        .expr_as(col("d", "component"), "component")
+        .column(("d", "component"))
         .expr_as(Expr::val(1_i32), "child_kind")
-        .expr_as(col("d", "namespace_id"), "namespace_id");
-    for key in ["source_id", "path_id", "edge_id"] {
-        result.expr_as(Expr::val(Vec::<u8>::new()), Alias::new(key));
-    }
+        .column(("d", "namespace_id"));
+    empty_file_keys(&mut result);
     result.expr_as(anchor, "anchor_source");
     result
 }
 
+fn empty_file_keys(query: &mut SelectStatement) {
+    for column in ["source_id", "path_id", "edge_id"] {
+        query.expr_as(Expr::val(Vec::<u8>::new()), Alias::new(column));
+    }
+}
+
 fn directory_children() -> SelectStatement {
-    Query::select()
-        .from_as("source_directory_matches", "c")
+    rows("source_directory_matches", "c")
         .columns(KEYS.map(|column| ("c", column)))
         .column(("c", "anchor_source"))
         .and_where(col("c", "anchor_source").is_not_null())
@@ -92,57 +94,43 @@ fn directory_children() -> SelectStatement {
 }
 
 fn exact(request: &ItemSourceChildrenRequest) -> ItemResult<Cond> {
-    let mut result = Cond::all();
-    match &request.identity {
-        None => {}
-        Some(ItemSourceChildIdentity::Namespace { namespace_id }) => {
-            result = result
-                .add(col("c", "child_kind").eq(0_i32))
-                .add(col("c", "namespace_id").eq(physical_keys::uuid_bytes(namespace_id)?));
+    let Some(identity) = &request.identity else {
+        return Ok(Cond::all());
+    };
+    let id = |column, value: &str| -> ItemResult<Expr> {
+        Ok(col("c", column).eq(physical_keys::uuid_bytes(value)?))
+    };
+    let (kind, mut matched) = match identity {
+        Identity::Namespace { namespace_id } => {
+            (0, Cond::all().add(id("namespace_id", namespace_id)?))
         }
-        Some(ItemSourceChildIdentity::Directory { position }) => {
+        Identity::Directory { position } => {
             let parent = request.position.as_ref().ok_or(ItemError::InvalidPage)?;
-            if position.namespace_id != parent.namespace_id
-                || position.components.len() != parent.components.len() + 1
-                || !position.components.starts_with(&parent.components)
-            {
-                return Ok(result.add(Expr::val(false)));
+            let Some((name, ancestors)) = position.components.split_last() else {
+                return Err(ItemError::InvalidPage);
+            };
+            if position.namespace_id != parent.namespace_id || ancestors != parent.components {
+                return Ok(Cond::all().add(Expr::val(false)));
             }
-            result = result
-                .add(col("c", "child_kind").eq(1_i32))
-                .add(
-                    col("c", "namespace_id").eq(physical_keys::uuid_bytes(&position.namespace_id)?),
-                )
-                .add(
-                    col("c", "component").eq(position
-                        .components
-                        .last()
-                        .ok_or(ItemError::InvalidPage)?
-                        .as_bytes()
-                        .to_vec()),
-                );
+            (
+                1,
+                Cond::all()
+                    .add(id("namespace_id", &position.namespace_id)?)
+                    .add(col("c", "component").eq(name.as_bytes().to_vec())),
+            )
         }
-        Some(
-            ItemSourceChildIdentity::DirectoryHash { .. }
-            | ItemSourceChildIdentity::DirectoryPrefix { .. },
-        ) => {
-            result = result.add(col("c", "child_kind").eq(1_i32));
+        Identity::DirectoryHash { .. } | Identity::DirectoryPrefix { .. } => (1, Cond::all()),
+        Identity::File { identity } => {
+            let mut exact = Cond::all();
+            for (column, value) in identity.ids() {
+                exact = exact.add(id(column, value)?);
+            }
+            (2, exact)
         }
-        Some(ItemSourceChildIdentity::File { identity }) => {
-            result = result
-                .add(col("c", "child_kind").eq(2_i32))
-                .add(
-                    col("c", "namespace_id").eq(physical_keys::uuid_bytes(&identity.namespace_id)?),
-                )
-                .add(col("c", "source_id").eq(physical_keys::uuid_bytes(&identity.source_id)?))
-                .add(col("c", "path_id").eq(physical_keys::uuid_bytes(&identity.path_id)?))
-                .add(col("c", "edge_id").eq(physical_keys::uuid_bytes(&identity.edge_id)?));
-        }
-        Some(ItemSourceChildIdentity::Files { .. }) => {
-            result = result.add(col("c", "child_kind").eq(2_i32));
-        }
-    }
-    Ok(result)
+        Identity::Files { .. } => (2, Cond::all()),
+    };
+    matched = matched.add(col("c", "child_kind").eq(kind));
+    Ok(matched)
 }
 
 fn order(query: &mut SelectStatement, alias: &str) {
@@ -155,9 +143,7 @@ fn order(query: &mut SelectStatement, alias: &str) {
 /// inside both native current/history arms: an outer LEFT JOIN cannot prevent
 /// SQLite from materializing an unconstrained retained view first.
 fn hydration(input: &QuerySource, key: &ItemSpaceKey, with: &mut WithClause) {
-    let edge_ids = Query::select()
-        .column("edge_id")
-        .from("source_child_page")
+    let edge_ids = field("source_child_page", "edge_id")
         .and_where(Expr::col("child_kind").eq(2_i32))
         .to_owned();
     let mut edges = Query::select();
@@ -178,16 +164,11 @@ fn hydration(input: &QuerySource, key: &ItemSpaceKey, with: &mut WithClause) {
             ]
             .map(|column| ("hydration_edge", column)),
         )
-        .cond_where(input.scope(key, "hydration_edge"))
-        .and_where(col("hydration_edge", "edge_id").in_subquery(edge_ids))
-        .and_where(col("hydration_edge", "alive").eq(true));
-    with.cte(
-        plan::cte(
-            "source_page_edges",
-            input.indexed_select(QueryTable::Edge, "hydration_edge", edges),
-        )
-        .materialized(true)
-        .to_owned(),
+        .cond_where(Graph::new(input, key, true).live("hydration_edge"))
+        .and_where(col("hydration_edge", "edge_id").in_subquery(edge_ids));
+    with.materialize(
+        "source_page_edges",
+        input.indexed_select(QueryTable::Edge, "hydration_edge", edges),
     );
 
     let mut item_keys = Query::select();
@@ -198,28 +179,20 @@ fn hydration(input: &QuerySource, key: &ItemSpaceKey, with: &mut WithClause) {
         )
         .from("source_child_page")
         .and_where(Expr::col("child_kind").eq(0_i32))
-        .union(
-            UnionType::Distinct,
-            Query::select()
-                .column("child_key")
-                .from("source_page_edges")
-                .to_owned(),
-        );
+        .union(UnionType::Distinct, field("source_page_edges", "child_key"));
     let mut items = Query::select();
     plan::summaries(&mut items, "hydration_item");
     items
         .column(("hydration_item", "space_id"))
         .column(("hydration_item", "local_id"))
-        .from_subquery(item_keys, "page_keys")
-        .cross_join(input.table_as(QueryTable::Item, "hydration_item"))
-        .cond_where(input.scope(key, "hydration_item"))
-        .and_where(col("hydration_item", "local_id").eq(col("page_keys", "local_id")))
-        .and_where(col("hydration_item", "alive").eq(true));
-    with.cte(
-        plan::cte("source_page_items", items)
-            .materialized(true)
-            .to_owned(),
+        .from_subquery(item_keys, "page_keys");
+    Graph::new(input, key, true).item(
+        &mut items,
+        "hydration_item",
+        "local_id",
+        col("page_keys", "local_id"),
     );
+    with.materialize("source_page_items", items);
 }
 
 pub(super) fn select(
@@ -241,7 +214,7 @@ pub(super) fn select(
     // Source candidate. The plan still supplies normalization and admission.
     let mut with = WithClause::new();
     if let Some(position) = &request.position {
-        with.cte(plan::cte(
+        with.define(
             "source_path_candidates",
             witnesses.sources(
                 physical_keys::item_key(
@@ -250,59 +223,38 @@ pub(super) fn select(
                 ),
                 components,
             )?,
-        ))
-        .cte(
-            plan::cte("source_child_candidates", candidates(backend)?)
-                .materialized(true)
-                .to_owned(),
         )
+        .materialize("source_child_candidates", candidates(backend)?)
         // Each consumer supplies one candidate UUID. Never materialize this
         // reusable qualification as a scan of every Item in the space.
-        .cte(
-            plan::cte("source_qualified", witnesses.qualified_sources(plan)?)
-                .materialized(false)
-                .to_owned(),
-        );
+        .inline("source_qualified", witnesses.qualified_sources(plan)?);
         let mut children = if matches!(
             request.identity,
-            Some(ItemSourceChildIdentity::File { .. } | ItemSourceChildIdentity::Files { .. })
+            Some(Identity::File { .. } | Identity::Files { .. })
         ) {
             witnesses.files()?
         } else {
-            with.cte(
-                plan::cte("source_live", witnesses.live_sources()?)
-                    .materialized(false)
-                    .to_owned(),
-            )
-            .cte(plan::cte(
-                "source_directory_candidates",
-                directory_candidates(backend)?,
-            ))
-            .cte(
-                plan::cte("source_directory_matches", directories(backend))
-                    .materialized(true)
-                    .to_owned(),
-            );
+            with.inline("source_live", witnesses.live_sources()?)
+                .define(
+                    "source_directory_candidates",
+                    directory_candidates(backend)?,
+                )
+                .materialize("source_directory_matches", directories(backend));
             directory_children()
         };
         if request.identity.is_none() {
             children.union(UnionType::All, witnesses.files()?);
         }
-        with.cte(plan::cte("source_children", children));
+        with.define("source_children", children);
     } else {
-        with.cte(plan::cte(
+        with.define(
             "source_namespace_ids",
             witnesses.namespace_ids(namespace_relation)?,
-        ))
-        .cte(
-            plan::cte("source_child_candidates", witnesses.namespaces(plan)?)
-                .materialized(true)
-                .to_owned(),
         )
-        .cte(plan::cte(
+        .materialize("source_child_candidates", witnesses.namespaces(plan)?)
+        .define(
             "source_children",
-            Query::select()
-                .from_as("source_child_candidates", "c")
+            rows("source_child_candidates", "c")
                 .columns(["namespace_id", "child_kind", "component"].map(|name| ("c", name)))
                 .expr_as(col("c", "witness_source"), "anchor_source")
                 .expr_as(Expr::val(Vec::<u8>::new()), "source_id")
@@ -310,7 +262,7 @@ pub(super) fn select(
                 .expr_as(Expr::val(Vec::<u8>::new()), "edge_id")
                 .and_where(col("c", "witness_source").is_not_null())
                 .to_owned(),
-        ));
+        );
     }
     let mut page = Query::select();
     page.from_as("source_children", "c")
@@ -324,11 +276,7 @@ pub(super) fn select(
         page.cond_where(position.resume("c")?);
     }
     order(&mut page, "c");
-    with.cte(
-        plan::cte("source_child_page", page)
-            .materialized(true)
-            .to_owned(),
-    );
+    with.materialize("source_child_page", page);
     hydration(input, key, &mut with);
     let mut result = Query::select();
     result
@@ -361,24 +309,7 @@ pub(super) fn select(
             .add(col("page_item", "alive").eq(true)),
     );
     plan::summaries(&mut result, "page_item");
-    for column in [
-        "edge_id",
-        "parent_id",
-        "child_id",
-        "types",
-        "name",
-        "position",
-        "properties",
-    ] {
-        result.expr_as(
-            col("page_edge", column),
-            Alias::new(format!("edge_{column}")),
-        );
-    }
-    result.expr_as(
-        physical_keys::name_value(col("page_edge", "relation_id")),
-        "edge_relation",
-    );
+    query_dsl::edge_summary(&mut result, "page_edge");
     order(&mut result, "c");
     Ok(result.with_cte(with).to_owned())
 }
