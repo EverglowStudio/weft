@@ -332,8 +332,8 @@ is no upgrade path that rewrites an existing catalog during open.
 The two additional indexes on the existing Item storage edge projection are explicitly
 constructed with SeaQuery:
 
-- `weft_mount_graph_name`: `(app_id, workspace_id, parent_id, relation, alive, name, edge_id)`.
-- `weft_mount_graph_id`: `(app_id, workspace_id, parent_id, relation, alive, edge_id)`.
+- `weft_mount_graph_name`: `(space_id, parent_key, relation_id, alive, name, edge_id)`.
+- `weft_mount_graph_id`: `(space_id, parent_key, relation_id, alive, edge_id)`.
 
 Queries select bounded metadata from real Item storage Item/Entry projections. This crate
 does not copy platform schema, CRDT checkpoints or the full graph. Public
