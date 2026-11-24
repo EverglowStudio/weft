@@ -8,7 +8,7 @@ use sea_orm::{
     ActiveModelTrait,
     sea_query::{Alias, Asterisk, IntoIden, TableRef},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 fn identity(value: &DerivedTarget) -> CatalogResult<String> {
     match value {
@@ -218,9 +218,9 @@ async fn clone_subtree(
         .one(&catalog.connection)
         .await?;
     let Some(root) = root else { return Ok(None) };
-    let mut pending = vec![(root, child.inode)];
+    let mut pending = VecDeque::from([(root, child.inode)]);
     let mut total = 0u32;
-    while let Some((old_parent, new_parent)) = pending.pop() {
+    while let Some((old_parent, new_parent)) = pending.pop_front() {
         let mut after = -1;
         loop {
             let tx = catalog.begin().await?;
@@ -246,7 +246,7 @@ async fn clone_subtree(
                 for (i, row) in rows.iter_mut().enumerate() {
                     let inode = first + i as i64;
                     if row.kind == 1 {
-                        pending.push((row.child_inode, inode));
+                        pending.push_back((row.child_inode, inode));
                     }
                     row.generation_sequence = header.gen_seq;
                     row.child_inode = inode;
